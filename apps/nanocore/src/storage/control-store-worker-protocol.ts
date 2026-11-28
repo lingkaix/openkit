@@ -272,6 +272,7 @@ import {
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import {
   NanoHostCleanupOccurrenceSchema,
+  NanoHostHarnessCloseProofSchema,
   NanoHostUnenqueuedTurnStartSchema,
   NanoHostWorkerRecoveryState,
   NanoHostWorkspaceCleanupProofSchema,
@@ -903,6 +904,7 @@ const nanoHostRecoveryClassification = z.discriminatedUnion('kind', [
           originPhysicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
         }),
         NanoHostWorkspaceCleanupProofSchema,
+        NanoHostHarnessCloseProofSchema,
       ])
       .optional(),
   }),
@@ -946,7 +948,9 @@ const nanoHostRecoveryClassificationInput = z
     ({ workspaceIdentity, classification }) =>
       Boolean(workspaceIdentity) ===
       (classification.kind === 'transition' &&
-        classification.cleanupResult?.kind === 'workspace-cleaned')
+        (classification.cleanupResult?.kind === 'workspace-cleaned' ||
+          (classification.toState === 'physical-cleaned' &&
+            classification.cleanupResult?.kind === 'harness-close')))
   );
 
 const cleanupOnlyClassification = z.strictObject({

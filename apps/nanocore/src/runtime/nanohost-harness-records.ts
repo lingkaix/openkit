@@ -24,6 +24,7 @@ import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   applyNanoHostWorkerSubmission,
+  type NanoHostRecoveryLease,
   type readNanoHostCleanupOnly,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
@@ -44,6 +45,7 @@ import {
 } from './execution-attempt-records.js';
 import {
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
+  readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
@@ -61,7 +63,10 @@ import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
 } from './nanohost-runtime-target-records.js';
-import { getWorkerBackendSession } from './worker-backend-session-records.js';
+import {
+  getWorkerBackendSession,
+  readNanoHostWorkerLease,
+} from './worker-backend-session-records.js';
 import { hashWorkerRouteToken } from './worker-control-gateway.js';
 import {
   getWorkerStorageBinding,
@@ -2574,6 +2579,171 @@ function requireConsumedHarnessResult(
       throw new Error('NanoHost idle Core consumer namespace conflicts.');
   }
   return consumption;
+}
+
+/**
+ * Reads the original Turn's close from its retained Harness slot and Workspace invocation.
+ * A consumed local result covers only its binding. A later fenced observation covers the old Sandbox.
+ */
+export function readNanoHostRecoveredHarnessClose(
+  coreDb: CoreDb,
+  owner: NanoHostHarnessDb,
+  workspace: WorkspaceDb,
+  lease: NanoHostRecoveryLease,
+  target: NanoHostRuntimeTargetRecord,
+  cleanupUnknownAt?: string
+) {
+  const { attempt, grant } = lease;
+  const original = readNanoHostWorkerLease(owner, grant, attempt);
+  if (!original || !workspace.sqlite.readonly || workspace.workspaceId !== attempt.workspaceId)
+    return null;
+  const { session, binding } = original;
+  const harness = requireHarness(owner, binding.harnessInstanceId);
+  const operationId = harness.operation_id;
+  const sequence = harness.operation_sequence;
+  const sandbox = owner.sqlite
+    .prepare(`SELECT 1 FROM sandbox_runtime_records
+      WHERE sandbox_runtime_id=? AND sandbox_binding_ref=? AND runtime_target_id=?
+        AND origin_physical_epoch=?`)
+    .get(
+      harness.sandbox_runtime_id,
+      session.sandboxBindingRef,
+      target.targetId,
+      session.originPhysicalEpoch
+    );
+  if (
+    attempt.phase !== 'closing' ||
+    attempt.fenceRef !== null ||
+    !['cleanup-pending', 'cleanup-failed'].includes(session.state) ||
+    !sandbox ||
+    harness.operation !== 'session.close' ||
+    !operationId ||
+    sequence === null ||
+    sequence <= binding.harnessSequence ||
+    target.targetId !== session.runtimeTargetId ||
+    target.deploymentId !== session.deploymentId ||
+    !target.ready ||
+    !target.freshEmpty ||
+    !target.predecessorFenced ||
+    !target.physicalEpoch ||
+    !/^[a-f0-9]{64}$/.test(target.physicalEpoch)
+  )
+    return null;
+  const command = requireHarnessCloseCommand(harness);
+  if (
+    operationId !== harnessOperationId(harness, 'session.close', sequence, command) ||
+    command.agentSessionId !== attempt.agentSessionId
+  )
+    return null;
+  const steps = workspace.sqlite
+    .prepare(`SELECT e.id AS executionId, s.step_id AS stepId
+    FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
+    WHERE e.work_id=? AND e.definition_version=?
+      AND json_extract(s.control_json,'$.kind')='inspect-cleanup'
+      AND json_extract(s.control_json,'$.attemptId')=?
+      AND json_extract(s.control_json,'$.operationId')=?
+      AND json_extract(s.invocation_json,'$.carriage.operation')='session.close' LIMIT 2`)
+    .all(
+      attempt.turnId,
+      WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
+      attempt.attemptId,
+      operationId
+    ) as { executionId: string; stepId: string }[];
+  if (steps.length !== 1) return null;
+  const { executionId, stepId } = steps[0]!;
+  const close = readExecutionJournalInvocation(workspace, {
+    execution: { owner: { kind: 'workspace', workspaceId: workspace.workspaceId }, executionId },
+    stepId,
+  });
+  if (
+    close.carriage.requestId !== operationId ||
+    close.carriage.sequence !== sequence ||
+    close.carriage.bindingRef !== harness.harness_binding_ref
+  )
+    return null;
+  const receipt = readRetainedHarnessResult(harness);
+  if (
+    receipt &&
+    (receipt.result.operationId !== operationId || receipt.result.sequence !== sequence)
+  )
+    return null;
+
+  if (harness.operation_state === 'settled') {
+    if (
+      close.state !== 'completed' ||
+      !receipt ||
+      target.connectionGeneration !== Number(grant.generation) ||
+      target.physicalEpoch !== session.originPhysicalEpoch
+    )
+      return null;
+    const result = requireHarnessResult('session.close', receipt.result, harness.max_active_turns);
+    if (
+      result.disposition !== 'succeeded' ||
+      result.body.state !== 'closed' ||
+      result.body.privateState !== 'absent' ||
+      !isDeepStrictEqual(receipt.retained.consumerContext, {
+        workspaceId: attempt.workspaceId,
+        threadId: attempt.threadId,
+      }) ||
+      !isDeepStrictEqual(close.control.outputRefs, [receipt.resultFingerprint])
+    )
+      return null;
+    const consumption = requireConsumedHarnessResult(coreDb, harness);
+    if (!consumption) return null;
+    const consumer = harnessConsumerSchema.parse(readJsonObject(consumption));
+    if (
+      !('turnId' in consumer) ||
+      consumer.turnId !== attempt.turnId ||
+      consumer.workspaceId !== attempt.workspaceId ||
+      consumer.executionId !== executionId ||
+      !readExecutionJournalLinkedInspections(workspace, close.ref).some(
+        ({ inspection }) =>
+          inspection.ref.execution.executionId === executionId &&
+          inspection.ref.stepId === consumer.stepId &&
+          inspection.state === 'completed' &&
+          inspection.control.kind === 'consume-receipt' &&
+          inspection.control.attemptId === attempt.attemptId &&
+          inspection.control.operationId === operationId &&
+          inspection.control.fingerprint ===
+            commandInputHash({
+              child: close.control.fingerprint,
+              result: receipt.resultFingerprint,
+            }) &&
+          isDeepStrictEqual(inspection.control.inputRefs, [receipt.resultFingerprint]) &&
+          isDeepStrictEqual(inspection.control.outputRefs, [receipt.resultFingerprint]) &&
+          isDeepStrictEqual(
+            readExecutionJournalInvocation(workspace, inspection.ref).carriage,
+            close.carriage
+          )
+      )
+    )
+      return null;
+    return { operationId, sequence, absence: false };
+  }
+
+  if (
+    !(harness.operation_state === 'dispatched' && close.state === 'intent') &&
+    !(harness.operation_state === 'unknown' && close.state === 'unknown')
+  )
+    return null;
+  if (
+    (receipt && receipt.result.disposition !== 'unknown') ||
+    target.connectionGeneration <= Number(grant.generation) ||
+    target.physicalEpoch === session.originPhysicalEpoch ||
+    target.observedAt <= harness.updated_at ||
+    target.observedAt <= session.updatedAt ||
+    (cleanupUnknownAt !== undefined && target.observedAt <= cleanupUnknownAt)
+  )
+    return null;
+  if (close.state === 'unknown') {
+    const ended = readExecutionJournalEndedStep(workspace, close.ref);
+    if (BigInt(Date.parse(target.observedAt)) * 1_000_000n <= ended.span.endTimeUnixNano)
+      return null;
+  }
+  const receiver = readHarnessConsumerContext(owner, harness, command);
+  if (receiver.workspaceId !== attempt.workspaceId || receiver.threadId !== attempt.threadId)
+    return null;
+  return { operationId, sequence, absence: true };
 }
 
 /**

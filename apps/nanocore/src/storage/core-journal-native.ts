@@ -120,6 +120,7 @@ import {
   getWorkerStorageBindingForSandbox,
   releaseWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
+import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import {
   type CoreSchedulerQueueEntry,
   requireSchedulerAdmissionEntry,
@@ -185,6 +186,7 @@ import {
   nanoHostWorkerLineage,
 } from './nanohost-worker-binding.js';
 import { StoredEventV1Schema } from './retained-work-events-v1.js';
+import { StoredItemPayloadV1Schema } from './retained-work-items-v1.js';
 import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
 import { recordContainmentGapInDb } from './security-canary-audit-native.js';
 import type {
@@ -207,7 +209,11 @@ import {
   nativeProductScope,
   readNativeProductEntries,
 } from './workspace-file-records.js';
-import { requireCompleteBackendWorkspaceHandleHandoff } from './workspace-handoff-read.js';
+import {
+  listBackendWorkspaceHandles,
+  listWorkspaceMaterializationRecords,
+  requireCompleteBackendWorkspaceHandleHandoff,
+} from './workspace-handoff-read.js';
 
 function requireNanoHostEvidence<T>(result: StorageResult<'nanohost', T> | undefined): T {
   if (result?.state !== 'ready')
@@ -1768,7 +1774,7 @@ export type NanoHostRecoveryReleaseInput = Pick<
   >;
   readonly proof: {
     readonly outcomeRef: string;
-    readonly inputDisposition: {
+    readonly inputDisposition?: {
       readonly kind: 'consumed' | 'non-submission';
       readonly digest: string;
     };
@@ -2803,8 +2809,20 @@ function readCoreNanoHostRecoveryRelease(
       .prepare('SELECT 1 FROM control_execution_steps WHERE execution_id=? AND step_id=?')
       .get(grant.execution.executionId, terminalReleaseStepId) !== undefined;
   const readProof = () => {
-    if (!('workspaceSteps' in input))
+    if (!('workspaceSteps' in input)) {
+      if (
+        attempt.disposition === 'unknown' &&
+        readNanoHostWorkerLease({ sqlite: readers.native }, grant, attempt)
+      )
+        return readCoreNanoHostSubmittedUnknownReleaseProof(
+          db,
+          input,
+          lease,
+          readers,
+          receiptExists
+        );
       return readCoreNanoHostPreparationReleaseProof(db, input, lease, readers);
+    }
     if (attempt.disposition !== 'accepted') return null;
     const target = getNanoHostRuntimeTarget({ sqlite: readers.native }, input.target.targetId);
     const physical =
@@ -2858,6 +2876,187 @@ function readCoreNanoHostRecoveryRelease(
       proof,
     },
     readProof,
+  };
+}
+
+/** Fences a submitted attempt without resolving its unknown Worker delivery or consuming input. */
+function readCoreNanoHostSubmittedUnknownReleaseProof(
+  db: CoreDb,
+  input: Pick<ControlNanoHostPreparationReleaseInput, 'target' | 'fenceRef'>,
+  lease: NanoHostRecoveryLease,
+  { native, workspace }: { readonly native: FinalNativeReader; readonly workspace: WorkspaceDb },
+  receiptExists: boolean
+): NanoHostRecoveryReleaseInput['proof'] | null {
+  const { attempt, grant } = lease;
+  if (
+    attempt.disposition !== 'unknown' ||
+    !readNanoHostWorkerLease({ sqlite: native }, grant, attempt)
+  )
+    return null;
+  const target = getNanoHostRuntimeTarget({ sqlite: native }, input.target.targetId);
+  const physical =
+    target &&
+    readNanoHostPhysicalCleanupReceipt(native, lease, target, (session) =>
+      verifyNanoHostCleanupSubmitPlacement(db, native, lease, session)
+    );
+  if (
+    !physical ||
+    physical.session.state !== 'cleaned' ||
+    physical.session.workspaceHandoffState !== 'complete' ||
+    physical.target.identityId !== input.target.identityId ||
+    physical.target.deploymentId !== input.target.deploymentId ||
+    physical.cleanup.connectionGeneration !== input.target.connectionGeneration ||
+    physical.cleanup.physicalEpoch !== input.target.physicalEpoch ||
+    input.fenceRef !== `worker-backend:${attempt.attemptId}:${physical.observedAt}` ||
+    (!receiptExists &&
+      !verifyNanoHostTerminalDrainAndRevocation(native, lease, input.fenceRef, true)) ||
+    !native.readonly ||
+    !workspace.sqlite.readonly ||
+    workspace.workspaceId !== attempt.workspaceId ||
+    workspace.dataRoot !== db.dataRoot
+  )
+    return null;
+
+  const owner = { kind: 'workspace' as const, workspaceId: attempt.workspaceId };
+  const turn = readProduct(workspace.sqlite, owner, 'turn', attempt.turnId);
+  const teardown = listWorkspaceRuntimeEvidence(workspace, attempt.workspaceId).find(
+    (evidence) => evidence.id === workerBackendTeardownEvidenceId(attempt.inputRef)
+  );
+  if (
+    !turn ||
+    turn.record.threadId !== attempt.threadId ||
+    turn.record.agentSessionId !== attempt.agentSessionId ||
+    !['failed', 'interrupted'].includes(String(turn.record.status)) ||
+    attempt.outcomeRef !== `turn:${attempt.turnId}:${turn.record.status}` ||
+    !teardown ||
+    teardown.phase !== 'teardown' ||
+    teardown.turnId !== attempt.turnId ||
+    teardown.agentSessionId !== attempt.agentSessionId ||
+    teardown.outcome !== 'succeeded' ||
+    teardown.completedAt !== physical.observedAt
+  )
+    return null;
+  const scope = { ...nativeProductScope(db.dataRoot, owner), sqlite: workspace.sqlite };
+  const terminal = readNativeProductEntries(scope, attempt.turnId, 'event')
+    .map(({ value }) => StoredEventV1Schema.parse(value))
+    .filter((event) => event.event === 'turn.completed' || event.data.type === 'turn-completed');
+  const event = terminal[0];
+  if (
+    terminal.length !== 1 ||
+    event?.event !== 'turn.completed' ||
+    event.data.type !== 'turn-completed' ||
+    event.timestamp !== turn.record.completedAt ||
+    event.data.stopReason !== (turn.record.status === 'failed' ? 'error' : 'aborted') ||
+    !terminalEventMatchesTerminal(event.data, attempt.turnId, turn.record, turn.record)
+  )
+    return null;
+
+  const [execution, duplicate] = workspace.sqlite
+    .prepare('SELECT id FROM control_executions WHERE work_id=? LIMIT 2')
+    .all(attempt.turnId) as { id: string }[];
+  if (!execution || duplicate) return null;
+  const ref = { owner, executionId: execution.id };
+  const root = readExecutionJournalRoot(workspace, ref);
+  if (
+    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    root.workId !== attempt.turnId ||
+    root.openSteps.some((step) => {
+      const { control, carriage } = readExecutionJournalInvocation(workspace, step);
+      return (
+        carriage.operation !== 'worker.release' ||
+        control.kind !== 'release' ||
+        carriage.bindingRef !== attempt.bindingRef ||
+        control.attemptId !== attempt.attemptId ||
+        control.workId !== attempt.turnId ||
+        !isDeepStrictEqual(control.inputRefs, [attempt.turnId, attempt.inputRef])
+      );
+    }) ||
+    root.fingerprint !==
+      commandInputHash({
+        turnId: attempt.turnId,
+        attemptId: attempt.attemptId,
+        bindingRef: attempt.bindingRef,
+        packageSnapshotId: attempt.inputRef,
+      })
+  )
+    return null;
+  const admission = requireSchedulerExecutionAttemptAdmissionContext(db, attempt.attemptId);
+  const hasWorkerOutput =
+    native
+      .prepare(`SELECT 1 FROM worker_control_records WHERE turn_id=? AND package_snapshot_id=?
+    UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id=? AND package_snapshot_id=? LIMIT 1`)
+      .get(attempt.turnId, attempt.inputRef, attempt.turnId, attempt.inputRef) !== undefined ||
+    readNativeProductEntries(scope, attempt.turnId, 'item').some(
+      ({ value }) => readRetainedV1(value, StoredItemPayloadV1Schema.parse).type !== 'user-message'
+    );
+  const hasWorkspaceInputs =
+    listBackendWorkspaceHandles(workspace, attempt.workspaceId).some(
+      (handle) => handle.packageSnapshotId === attempt.inputRef
+    ) ||
+    listWorkspaceMaterializationRecords(workspace, attempt.workspaceId).some(
+      (record) => record.packageSnapshotId === attempt.inputRef
+    ) ||
+    listWorkspaceReconciliationRecords(workspace, attempt.workspaceId).some(
+      (record) =>
+        record.affectedRecordIds.includes(attempt.attemptId) ||
+        record.affectedRecordIds.includes(attempt.inputRef)
+    );
+  const handoffs: ExecutionHandoff[] = [];
+  for (const [key, kind, stepKind, operation] of workerHandoffSteps) {
+    const rows = workspace.sqlite
+      .prepare(`SELECT step_id AS stepId FROM control_execution_steps
+      WHERE execution_id=? AND json_extract(invocation_json,'$.carriage.operation')=? LIMIT 2`)
+      .all(ref.executionId, operation) as { stepId: string }[];
+    const [row] = rows;
+    if (!row) {
+      if (key === 'terminal' || hasWorkerOutput || (key === 'collection' && hasWorkspaceInputs))
+        return null;
+      handoffs.push({
+        kind,
+        owner,
+        ref: teardown.id,
+        digest: commandInputHash({ kind, grant, teardown }),
+      });
+      continue;
+    }
+    if (rows.length !== 1) return null;
+    const step = { execution: ref, stepId: row.stepId };
+    const ended = readExecutionJournalEndedStep(workspace, step);
+    const { carriage } = readExecutionJournalInvocation(workspace, step);
+    if (
+      ended.state !== 'completed' ||
+      ended.control.kind !== stepKind ||
+      ended.control.attemptId !== attempt.attemptId ||
+      ended.control.workId !== attempt.turnId ||
+      !isDeepStrictEqual(ended.control.actor, admission.triggerActor) ||
+      !isDeepStrictEqual(ended.control.authorityRefs, [
+        attempt.turnId,
+        attempt.agentSessionId,
+        attempt.attemptId,
+      ]) ||
+      carriage.bindingRef !== attempt.bindingRef ||
+      !isDeepStrictEqual(ended.control.inputRefs, [attempt.turnId, attempt.inputRef])
+    )
+      return null;
+    handoffs.push({
+      kind,
+      owner,
+      ref: `workspace-step/v1:${owner.workspaceId}:${ref.executionId}:${row.stepId}`,
+      digest: nanoHostTerminalReleaseWorkspaceStep(ended, carriage).digest,
+    });
+  }
+  return {
+    outcomeRef: attempt.outcomeRef,
+    cleanupDigest: commandInputHash({
+      grant,
+      cleanup: physical.cleanup,
+      occurrence: physical.occurrence,
+    }),
+    drainAndRevocationDigest: commandInputHash({
+      operation: grant.operationId,
+      fence: input.fenceRef,
+    }),
+    handoffs,
   };
 }
 
@@ -2990,7 +3189,7 @@ export function releaseCoreNanoHostRecoveryInDb(
     !hasCompleteExecutionHistory(db, grant.execution) ||
     attempt.outcomeRef !== input.proof.outcomeRef ||
     (firstCause === 'turn-start-failed' &&
-      input.proof.inputDisposition.kind !== 'non-submission') ||
+      input.proof.inputDisposition?.kind !== 'non-submission') ||
     input.proof.handoffs.length !== handoffKinds.size ||
     input.proof.handoffs.length + missing.length !== workerHandoffSteps.length ||
     (abandonment
@@ -3013,7 +3212,11 @@ export function releaseCoreNanoHostRecoveryInDb(
         handoff.owner.kind !== 'workspace' || handoff.owner.workspaceId !== attempt.workspaceId
     ) ||
     !isDeepStrictEqual(
-      readProof(lease, input.target, input.fenceRef, input.coveredScopeRefs),
+      input.proof.inputDisposition
+        ? readProof(lease, input.target, input.fenceRef, input.coveredScopeRefs)
+        : readers &&
+            !abandonment &&
+            readCoreNanoHostSubmittedUnknownReleaseProof(db, input, lease, readers, false),
       input.proof
     )
   )
@@ -3083,6 +3286,7 @@ export function releaseCoreNanoHostRecoveryInDb(
       return { state: 'unknown' };
     if (
       attempt.disposition !== 'accepted' &&
+      input.proof.inputDisposition !== undefined &&
       !isDeepStrictEqual(
         readCoreNanoHostPreparationReleaseProof(db, input, lease, readers),
         input.proof
@@ -3116,7 +3320,7 @@ export function releaseCoreNanoHostRecoveryInDb(
       !input.acceptedWorkspace ||
       !readers?.workspace.sqlite.readonly ||
       !readers.native.readonly ||
-      input.proof.inputDisposition.kind !== 'consumed'
+      input.proof.inputDisposition?.kind !== 'consumed'
     )
       return { state: 'unknown' };
     try {

@@ -125,6 +125,8 @@ import {
   drainNanoHostSandboxAdmission,
   inspectNanoHostIdleCloseConsumption,
   readNanoHostReadyBindingCleanup,
+  readNanoHostRecoveredHarnessClose,
+  removeNanoHostSandboxRuntimeByBinding,
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
@@ -155,7 +157,10 @@ import {
   readRetainedRuntimeProvenance,
   recordWorkerRuntimeProvenanceMetadata,
 } from '../runtime/worker-runtime-provenance.js';
-import { WorkerStorageBindingError } from '../runtime/worker-storage-binding-records.js';
+import {
+  getWorkerStorageBindingForSandbox,
+  WorkerStorageBindingError,
+} from '../runtime/worker-storage-binding-records.js';
 import { WorkspaceCollectionError } from '../runtime/workspace-collect-wire.js';
 import {
   PreservedWorkspaceCaptureRefusal,
@@ -2393,18 +2398,50 @@ function applyNanoHostOwnerMutation(
                 (cleanup) => inspectCoreNanoHostOrphanAudit(core, cleanup)
               ),
             };
-          const apply = (workspace?: WorkspaceDb) =>
-            applyNanoHostRecoveryMutation(
+          const apply = (workspace?: WorkspaceDb) => {
+            const closeResult =
+              classification.kind === 'transition' &&
+              classification.toState === 'physical-cleaned' &&
+              classification.cleanupResult?.kind === 'harness-close'
+                ? classification.cleanupResult
+                : undefined;
+            const close =
+              closeResult && classification.kind === 'transition' && workspace
+                ? readNanoHostRecoveredHarnessClose(
+                    core,
+                    { sqlite },
+                    workspace,
+                    lease,
+                    classification.target,
+                    proof.cleanupUnknownAt
+                  )
+                : null;
+            const value = applyNanoHostRecoveryMutation(
               sqlite,
               { ...classification, ...expected },
               verifyPlacement,
               {
+                verifyHarnessClose: () =>
+                  !!close &&
+                  close.operationId === closeResult?.operationId &&
+                  close.sequence === closeResult.sequence &&
+                  (!close.absence ||
+                    !getWorkerStorageBindingForSandbox(
+                      { sqlite },
+                      {
+                        sandboxBindingRef: session.sandboxBindingRef,
+                      }
+                    )),
                 readIdleDelete: (session) => readConsumedIdleDelete(core, session),
                 verifyWorkspaceCleanup: (proof, exactSession) =>
                   workspace !== undefined &&
                   matchesNanoHostCleanupInspection(workspace, proof, exactSession, 'completed'),
               }
             );
+            if (close?.absence)
+              removeNanoHostSandboxRuntimeByBinding({ sqlite }, session.sandboxBindingRef);
+            return value;
+          };
           const workspaceId = lease.attempt.workspaceId;
           return {
             kind: mutation.kind,
@@ -6344,12 +6381,10 @@ function receive(value: unknown, cohort?: WriteRequest['cohort']): void {
     if (
       (value.operation === 'execution-attempt' && value.input.kind === 'native-reconnect-arm') ||
       (value.operation === 'vault' &&
-        (value.input.kind === 'reference-login-observe' ||
-          (vaultPeerScope !== undefined &&
-            (owner.scopeDb?.scope !== vaultPeerScope ||
-              !value.nanoHostPeers ||
-              (vaultPeerScope === 'core' &&
-                value.nanoHostPeers.coreIdentity !== owner.identity))) ||
+        ((vaultPeerScope !== undefined &&
+          (owner.scopeDb?.scope !== vaultPeerScope ||
+            !value.nanoHostPeers ||
+            (vaultPeerScope === 'core' && value.nanoHostPeers.coreIdentity !== owner.identity))) ||
           (value.input.kind === 'reference-login-state' &&
             'coreConfirmedQuarantine' in value.input.record &&
             value.input.record.coreConfirmedQuarantine.binding.replacement !== undefined))) ||

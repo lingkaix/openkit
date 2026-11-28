@@ -1,4 +1,4 @@
-import { EventEmitter, once } from 'node:events';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect, constants, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
@@ -271,21 +271,16 @@ describe('Harness delivery localization through real Core and shim owners', () =
             outgoing: import('node:http2').Http2ServerResponse;
           };
           const response = bindings.outgoing;
-          const diagnosticResponse = Object.assign(new EventEmitter(), { writableFinished: true });
-          // Keep native H2 completion intact; inject only the observer's terminal binding.
-          bindings.outgoing = diagnosticResponse as import('node:http2').Http2ServerResponse;
-          const end = response.end.bind(response);
-          response.end = ((...args: Parameters<typeof response.end>) => {
+          // Delay the real completion observer in the same finish event, before the next sample.
+          response.prependOnceListener('finish', () => {
             const count = delayHistogram.count;
             const until = performance.now() + 1125;
             while (performance.now() < until) {
               /* The response observer must run before Node can sample this block. */
             }
             expect(delayHistogram.count).toBe(count);
-            diagnosticResponse.emit('finish');
             delaySource.nextSampleMs = 1125;
-            return end(...args);
-          }) as typeof response.end;
+          });
         }
         pollIncoming = (context.env as { incoming: import('node:http2').Http2ServerRequest })
           .incoming;

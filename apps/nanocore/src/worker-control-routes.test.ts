@@ -5170,7 +5170,15 @@ describe('worker control routes', () => {
       await waitForHeartbeatNativeObservation(() => Atomics.load(gate, 1) === 1);
       // Main still sees open authority while the earlier native revocation waits before COMMIT.
       expect(requireNanoHostExecutionAttempt(coreDb, attemptId)).toEqual(before);
-      const postedBefore = heartbeatNativeInterception.postedHeartbeats;
+      const client = getControlStoreWorkerClient();
+      const pause = client.pauseForDataRootBackup.bind(client);
+      const enteringCoreHold = Promise.withResolvers<void>();
+      const coreKey = `core:${serverStoragePath(dataRoot, 'control-kernel')}`;
+      using _hold = vi.spyOn(client, 'pauseForDataRootBackup').mockImplementation((database) => {
+        const waiting = pause(database);
+        if (database === coreKey) enteringCoreHold.resolve();
+        return waiting;
+      });
       let settled = false;
       const heartbeat = Promise.resolve()
         .then(() =>
@@ -5189,10 +5197,11 @@ describe('worker control routes', () => {
             return { error };
           }
         );
-      await waitForHeartbeatNativeObservation(
-        () => heartbeatNativeInterception.postedHeartbeats === postedBefore + 1 || settled
-      );
-      expect(heartbeatNativeInterception.postedHeartbeats).toBe(postedBefore + 1);
+      const waiting = await Promise.race([
+        enteringCoreHold.promise.then(() => true),
+        heartbeat.then(() => false),
+      ]);
+      expect(waiting).toBe(true);
       expect(settled).toBe(false);
       expect(gateway.getSessionSnapshot(lineage.packageSnapshotId)?.heartbeat).toEqual(
         memoryBefore

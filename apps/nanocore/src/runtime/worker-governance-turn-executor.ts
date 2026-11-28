@@ -94,6 +94,7 @@ import {
   hasCoreWorkerFinalIntake,
   inspectAcceptedNanoHostFinalInDb,
   type NanoHostAcceptedFinalCommitment,
+  readNanoHostFinalCloseDecision,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import {
@@ -177,6 +178,7 @@ import {
   bindNanoHostAttemptPreparation,
   bindSchedulerExecutionAttemptSession,
   closeSchedulerExecutionAttemptWithFence,
+  ExecutionAttemptRefusal,
   finalizeSchedulerExecutionAttemptInput,
   isSchedulerExecutionBusyRefusal,
   listOpenSchedulerExecutionAttempts,
@@ -192,6 +194,7 @@ import {
   createExecutionStepJournalReader,
   decodeExecutionJournalSpan,
   readExecutionJournalInvocation,
+  readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
@@ -216,6 +219,10 @@ import type {
   NanoHostTransferredCleanupClaim,
   NanoHostUndispatchedCleanupClaim,
 } from './nanohost-cleanup-continuation.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostSandboxIdFromBackendSessionId,
+} from './nanohost-effect-identity.js';
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
 import { requireReleasedLoginPredecessor } from './nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
@@ -1105,7 +1112,28 @@ export async function withPreparedWorkerSubmission<Value>(
         attemptId: input.attemptId,
         ...(input.now ? { observedAt: input.now() } : {}),
       });
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof ExecutionAttemptRefusal &&
+        error.message === 'Execution authority was revoked before the operation.'
+      ) {
+        let original: WorkerSubmissionAttempt;
+        try {
+          original = requireSchedulerExecutionAttempt(input.coreDb, input.attemptId);
+        } catch {
+          throw new NanoHostSubmissionHeld();
+        }
+        if (
+          original.phase === 'closing' &&
+          original.terminalCause === 'authority-revoked' &&
+          original.bindingRef === input.bindingRef &&
+          original.inputRef === input.inputRef &&
+          original.disposition === 'not_accepted' &&
+          original.operationId === null &&
+          original.deadline === null
+        )
+          throw error;
+      }
       throw new NanoHostSubmissionHeld();
     }
     const { attempt } = decision;
@@ -1266,10 +1294,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   private readonly workerControlGateway: WorkerControlGateway | null;
   /** Live lifecycle ownership through cleanup and terminal publication; never restored. */
   private readonly activeTurnExecutions = new Map<string, Promise<unknown>>();
-  /** Holds the original live owner's terminal publication while Vault proves physical removal. */
+  /** Joins the original Turn and its preparation claim to the same credential removal. */
   private readonly credentialRemovalCloseouts = new Map<
     string,
     {
+      readonly scope: 'grant' | 'binding';
       readonly collected: PromiseWithResolvers<void>;
       readonly removed: PromiseWithResolvers<boolean>;
     }
@@ -2453,6 +2482,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     try {
       await execution;
     } finally {
+      const removal = context?.attemptId && this.credentialRemovalCloseouts.get(context.attemptId);
+      // Vault joins the inner execution. Only the caller's preparation claim waits for removal.
+      if (removal && removal.scope === 'grant') await removal.removed.promise;
       if (this.activeTurnExecutions.get(turnId) === execution)
         this.activeTurnExecutions.delete(turnId);
     }
@@ -3463,21 +3495,18 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (originals.some(({ attemptId }) => this.credentialRemovalCloseouts.has(attemptId)))
       throw new Error('Credential removal already has an original closeout owner.');
     const closeouts = originals.map((attempt) => {
-      const gate =
-        scope === 'binding'
-          ? {
-              collected: Promise.withResolvers<void>(),
-              removed: Promise.withResolvers<boolean>(),
-            }
-          : undefined;
-      if (gate) this.credentialRemovalCloseouts.set(attempt.attemptId, gate);
+      const gate = {
+        scope,
+        collected: Promise.withResolvers<void>(),
+        removed: Promise.withResolvers<boolean>(),
+      };
+      this.credentialRemovalCloseouts.set(attempt.attemptId, gate);
       return { attempt, gate, execution: this.activeTurnExecutions.get(attempt.turnId) };
     });
     try {
       await this.finishCredentialRemoval(store, selectedSessions, cleanups, closeouts, scope);
     } finally {
       for (const { attempt, gate, execution } of closeouts) {
-        if (!gate) continue;
         gate.removed.resolve(false);
         const retireGate = () => this.credentialRemovalCloseouts.delete(attempt.attemptId);
         if (execution) void execution.then(retireGate, retireGate);
@@ -3494,12 +3523,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     closeouts: readonly {
       readonly attempt: ReturnType<typeof requireSchedulerExecutionAttempt>;
       readonly execution: Promise<unknown> | undefined;
-      readonly gate:
-        | {
-            readonly collected: PromiseWithResolvers<void>;
-            readonly removed: PromiseWithResolvers<boolean>;
-          }
-        | undefined;
+      readonly gate: {
+        readonly scope: 'grant' | 'binding';
+        readonly collected: PromiseWithResolvers<void>;
+        readonly removed: PromiseWithResolvers<boolean>;
+      };
     }[],
     scope: 'grant' | 'binding'
   ): Promise<void> {
@@ -3636,7 +3664,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     await Promise.all(
       attempts.map(({ execution, gate }) => {
         const finished = execution?.catch(() => undefined);
-        return gate ? Promise.race([gate.collected.promise, finished]) : finished;
+        return gate.scope === 'binding'
+          ? Promise.race([gate.collected.promise, finished])
+          : finished;
       })
     );
     for (const [planId, binding] of bindingRevocations) {
@@ -3684,7 +3714,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       if (resident()) throw new Error('Credential revocation has no exact physical removal proof.');
     }
     if (scope === 'binding') {
-      for (const { gate } of attempts) gate?.removed.resolve(true);
+      for (const { gate } of attempts) gate.removed.resolve(true);
       await Promise.all(attempts.map(({ execution }) => execution?.catch(() => undefined)));
       for (const attempt of originalCloseouts.values())
         this.assertCredentialRemovalCloseout(store, attempt);
@@ -3697,6 +3727,52 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         if (error instanceof StoreRecordNotFoundError) continue;
         throw error;
       }
+      if (scope === 'grant' && session.status === 'busy' && session.stale && cleanups.size) {
+        const original = attempts.find(({ attempt }) => attempt.agentSessionId === agentSessionId);
+        if (original) {
+          const attempt = requireSchedulerExecutionAttempt(coreDb, original.attempt.attemptId);
+          const turn = store.getTurnById(original.attempt.turnId);
+          const stillOwnsTurn =
+            attempt.phase === 'closing' &&
+            attempt.disposition === 'accepted' &&
+            attempt.fenceRef === null &&
+            attempt.operationId === original.closing.operationId &&
+            attempt.agentSessionId === agentSessionId &&
+            turn.status === 'running' &&
+            turn.agentSessionId === agentSessionId &&
+            turn.threadId === attempt.threadId &&
+            workspaceIdForOwner(turn.owner) === attempt.workspaceId;
+          if (
+            stillOwnsTurn &&
+            requireNanoHostObservation(
+              coreDb,
+              (sqlite) => {
+                const placement = getWorkerBackendSession({ sqlite }, attempt.attemptId);
+                const anchor = placement && cleanups.get(placement.sandboxBindingRef);
+                return (
+                  !!placement &&
+                  !!anchor &&
+                  placement.workspaceId === attempt.workspaceId &&
+                  placement.threadId === attempt.threadId &&
+                  placement.turnId === attempt.turnId &&
+                  placement.agentSessionId === agentSessionId &&
+                  placement.runtimeTargetId === anchor.runtimeTargetId &&
+                  placement.deploymentId === anchor.deploymentId &&
+                  placement.originPhysicalEpoch === anchor.originPhysicalEpoch &&
+                  !hasCoreWorkerFinalIntake(coreDb, attempt.attemptId) &&
+                  readNanoHostFinalCloseDecision(coreDb, sqlite, attempt.attemptId, placement)
+                    .state === 'absent' &&
+                  this.hasConsumedGrantRemovalDelete(coreDb, placement)
+                );
+              },
+              this.readNanoHostEnvironment
+            )
+          ) {
+            // The grant and physical removal are settled. The original Turn still owns Session close.
+            continue;
+          }
+        }
+      }
       const close =
         scope === 'binding'
           ? session.status !== 'closed'
@@ -3706,6 +3782,69 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         ...(close ? { status: 'closed' as const } : {}),
         updatedAt: this.currentTime(),
       });
+    }
+  }
+
+  /** Reads the matched delete already consumed by the Turn that grant removal joined. */
+  private hasConsumedGrantRemovalDelete(
+    coreDb: CoreDb,
+    placement: WorkerBackendSessionRecord
+  ): boolean {
+    const { attemptId, turnId, workspaceId, sandboxBindingRef } = placement;
+    const sandboxId = nanoHostSandboxIdFromBackendSessionId(placement.backendSessionId);
+    const { requestId } = createNanoHostEffectRequest(placement, attemptId, 'sandbox.delete', {
+      attemptId,
+      sandboxId,
+    });
+    const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId);
+    try {
+      return workspace.sqlite
+        .transaction(() => {
+          const rows = workspace.sqlite
+            .prepare(`SELECT e.id AS executionId, s.step_id AS stepId
+            FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
+            WHERE e.work_id=? AND e.definition_version=?
+              AND json_extract(s.control_json,'$.attemptId')=?
+              AND json_extract(s.control_json,'$.kind')='inspect-cleanup'
+              AND json_extract(s.invocation_json,'$.carriage.operation')='sandbox.delete'
+              AND json_extract(s.invocation_json,'$.carriage.requestId')=? LIMIT 2`)
+            .all(turnId, WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION, attemptId, requestId) as {
+            executionId: string;
+            stepId: string;
+          }[];
+          if (rows.length !== 1) return false;
+          const { executionId, stepId } = rows[0]!;
+          const deletion = readExecutionJournalInvocation(workspace, {
+            execution: { owner: { kind: 'workspace', workspaceId }, executionId },
+            stepId,
+          });
+          const result = commandInputHash({ sandboxId, state: 'deleted' });
+          if (
+            deletion.state !== 'completed' ||
+            deletion.control.kind !== 'inspect-cleanup' ||
+            deletion.control.operationId !== requestId ||
+            deletion.carriage.bindingRef !== sandboxBindingRef ||
+            deletion.control.target?.targetId !== placement.runtimeTargetId ||
+            !isDeepStrictEqual(deletion.control.outputRefs, [result])
+          )
+            return false;
+          return (
+            readExecutionJournalLinkedInspections(workspace, deletion.ref).filter(
+              ({ inspection }) =>
+                inspection.state === 'completed' &&
+                inspection.control.kind === 'consume-receipt' &&
+                inspection.control.attemptId === attemptId &&
+                inspection.control.operationId === requestId &&
+                inspection.control.fingerprint ===
+                  commandInputHash({ child: deletion.control.fingerprint, result }) &&
+                isDeepStrictEqual(inspection.control.inputRefs, [result]) &&
+                isDeepStrictEqual(inspection.control.outputRefs, [result])
+            ).length === 1
+          );
+        })
+        .deferred();
+    } finally {
+      workspace.sqlite.close();
     }
   }
 
@@ -4697,7 +4836,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         workspaceDb?.sqlite.close();
         workspaceDb = null;
         const removalCloseout = this.credentialRemovalCloseouts.get(executionAttempt.attemptId);
-        if (removalCloseout) {
+        if (removalCloseout?.scope === 'binding') {
           removalCloseout.collected.resolve();
           if (!(await removalCloseout.removed.promise)) throw nanoHostCloseoutHeld();
         }

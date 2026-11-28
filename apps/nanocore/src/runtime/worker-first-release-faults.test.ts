@@ -37,6 +37,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import {
   type CoreDb,
+  openAdmittedWorkspaceReadDb,
   openBootVerifiedWorkspaceDb,
   openCoreDb,
   openCoreReadDb,
@@ -417,7 +418,8 @@ async function faultFixture({
     harnessResultSettled: runtime.acceptNanoHostHarnessResult,
     harnessCommandDeliveryFailed: runtime.failNanoHostHarnessDelivery,
   });
-  let admitted = false;
+  let physical: object | undefined;
+  let generation = 1;
   let dropNextPoll = false;
   let droppedStatus = 200;
   let resetNextPoll = false;
@@ -431,13 +433,14 @@ async function faultFixture({
   let heldPoll: { entered: () => void; release: Promise<void> } | undefined;
   const listener = getRequestListener(app.fetch);
   const server = createServer((request, response) => {
-    if (!admitted) {
+    const connection = readNanoHostPhysicalConnectionContext(request)!;
+    if (physical !== connection) {
+      physical = connection;
       authority.admit({
-        connectionGeneration: 1,
+        connectionGeneration: generation,
         identityId: target.identityId,
-        physicalConnection: readNanoHostPhysicalConnectionContext(request)!,
+        physicalConnection: connection,
       });
-      admitted = true;
     }
     if (heldPoll && request.url === '/worker-control/harness/poll') {
       const hold = heldPoll;
@@ -507,7 +510,8 @@ async function faultFixture({
   await once(server, 'listening');
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing fault fixture address.');
-  const client = connect(`http://127.0.0.1:${address.port}`);
+  const connectWorker = () => connect(`http://127.0.0.1:${address.port}`);
+  let client = connectWorker();
 
   /** Posts on the real authenticated native H2 route; a reset without headers is the injected lost response. */
   const post = async (
@@ -828,6 +832,33 @@ async function faultFixture({
       expect(result.state).toBe('ready');
       expect(readTarget().ready).toBe(false);
     },
+    connectFreshEpoch: async () => {
+      if (!physical) throw new Error('Missing original Worker connection.');
+      const closed = once(client, 'close');
+      client.destroy();
+      await closed;
+      const { closedGeneration, authoritativeGeneration } =
+        await authority.closePhysicalConnection(physical);
+      if (closedGeneration !== generation)
+        throw new Error('Original Worker connection generation changed.');
+      const observedAt = new Date().toISOString();
+      await transitionTestNativeRuntimeTargetFields('close', coreDb, {
+        targetId: target.identityId,
+        closedGeneration,
+        authoritativeGeneration,
+        observedAt,
+      });
+      const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+        ...target,
+        targetId: target.identityId,
+        observedAt,
+      });
+      generation = allocated.connectionGeneration;
+      client = connectWorker();
+      expect(
+        await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'f'.repeat(64) })
+      ).toEqual({ status: 204, body: '' });
+    },
     maintenance: () =>
       runNanoHostAttemptRecoveryMaintenance(coreDb, {
         executionBackend: runtime.turnExecutor.executionBackend!,
@@ -839,6 +870,59 @@ async function faultFixture({
         isTurnExecutionActive: runtime.isTurnExecutionActive,
         projectRecoveredTurn: async () => {
           throw new Error('Active worker must retain its original terminal owner.');
+        },
+      }),
+    recoverFailedTurn: () =>
+      runNanoHostAttemptRecoveryMaintenance(coreDb, {
+        ...recovery,
+        store,
+        admittedNanoHostRecovery: {
+          state: 'ready',
+          value: bindBootNanoHostAttemptRecovery(
+            nanoHostStorage.value.owner,
+            { coreDb, reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus },
+            {
+              isTurnExecutionActive: runtime.isTurnExecutionActive,
+              cleanupClaimedBackendSession: runtime.cleanupClaimedBackendSession,
+              restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
+              inspectIdleCleanup: (identity) =>
+                runtime.executionReconciler.inspectIdleCleanup(identity),
+              commitPhysicalTransition: (transition, authorize) =>
+                nanoHostStorage.value.owner.classifyRecovery(
+                  transition,
+                  authorize ? { authorize } : undefined
+                ),
+              commitOrphanAudit: nanoHostStorage.value.owner.commitOrphanAudit,
+              commitOrphanRetirement: (retirement, audit) =>
+                nanoHostStorage.value.owner.classifyRecovery({ ...retirement, audit }),
+            }
+          ),
+        },
+        firstClaimedCleanupOperation: runtime.firstClaimedCleanupOperation,
+        ...(runtime.releaseRecoveryScopes
+          ? { releaseRecoveryScopes: runtime.releaseRecoveryScopes }
+          : {}),
+        projectRecoveredTurn: async (subject) => {
+          const original = store.getTurnById(subject.turnId);
+          if (original.status !== 'failed' || !original.error || !original.completedAt)
+            throw new Error('Recovery requires the original failed Turn.');
+          const admission = requireSchedulerExecutionAttemptAdmissionContext(
+            coreDb,
+            subject.attemptId
+          );
+          const terminal = await terminalizeGovernedWorkerTurn({
+            agentSessionId: subject.agentSessionId,
+            completedAt: original.completedAt,
+            errorCode: original.error.code,
+            message: original.error.message,
+            outcome: 'failed',
+            requestId: admission.requestId,
+            store,
+            turnId: subject.turnId,
+          });
+          if (terminal.status !== 'failed')
+            throw new Error('Recovery changed the original failed Turn.');
+          return { status: terminal.status };
         },
       }),
     reopenMaintenance: async (workspaceId: string) => {
@@ -2073,7 +2157,7 @@ describe('first-release worker faults (real Core crossings)', () => {
     async (finished) => {
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
       vi.setSystemTime(vi.getRealSystemTime());
-      const f = await faultFixture({ alignFixtureWall: true });
+      const f = await faultFixture({ alignFixtureWall: true, useLayoutDeploymentId: true });
       try {
         const opened = await f.dispatch('session.open');
         await f.result(opened, {
@@ -2153,14 +2237,14 @@ describe('first-release worker faults (real Core crossings)', () => {
         expect(
           onNative(f.coreDb, (owner) =>
             getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
-          )?.state
-        ).toBe('cleaned');
-        expect(f.effects.map((effect) => effect.kind)).toContain('sandbox.delete');
+          )
+        ).toMatchObject({ state: 'launching', physicalCleanedAt: null });
+        expect(f.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
         expect(f.coreDb.sqlite.prepare('PRAGMA integrity_check').get()).toEqual({
           integrity_check: 'ok',
         });
         markSchedulerAttemptForTerminalTurn(f.coreDb, turn);
-        // D97/D111: terminal failure and physical cleanup cannot prove unread output or evidence.
+        // D97/D111: a prompt terminal failure cannot prove physical absence or unread evidence.
         expect(
           requireSchedulerExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease'))
         ).toMatchObject({
@@ -2169,6 +2253,153 @@ describe('first-release worker faults (real Core crossings)', () => {
           operationId: expect.any(String),
           fenceRef: null,
         });
+        const attemptId = testEntityId('attempt', 'fault-lease');
+        const { readExecutionJournalRoot } = await import('./execution-journal.js');
+        const { readNanoHostRecoveryLease } = await import(
+          '../storage/nanohost-recovery-native.js'
+        );
+        const { readRetainedNanoHostSubmission } = await import(
+          '../storage/nanohost-submitted-lease.js'
+        );
+        const readReceipt = () => {
+          const original = readRetainedNanoHostSubmission(f.coreDb, attemptId);
+          if (!original) throw new Error('Missing original submission after Poll loss.');
+          return readAdmittedTestNanoHost(
+            f.coreDb,
+            (sqlite) => readNanoHostRecoveryLease(sqlite, original.lease).proof.physicalCleanup
+          );
+        };
+        const releaseCount = () =>
+          f.coreDb.sqlite
+            .prepare(`SELECT count(*) FROM control_execution_steps WHERE state='completed'
+              AND step_id='worker-terminal-release'
+              AND json_extract(control_json,'$.attemptId')=?`)
+            .pluck()
+            .get(attemptId);
+        expect(readReceipt()).toBeUndefined();
+        expect(releaseCount()).toBe(0);
+        expect(
+          readExecutionJournalRoot(f.coreDb, { owner: { kind: 'server' }, executionId: attemptId })
+            .exclusionRefs
+        ).toEqual([
+          `workspace:${lineage.workspaceId}`,
+          `thread:${lineage.threadId}`,
+          `turn:${lineage.turnId}`,
+          `session:${lineage.agentSessionId}`,
+        ]);
+
+        // A physical receipt cannot replace the original Workspace handoff proof.
+        await vi.advanceTimersByTimeAsync(1);
+        await f.connectFreshEpoch();
+        const { workerBackendTeardownEvidenceId } = await import('./runtime-evidence.js');
+        const { ControlNanoHostPreparationReleaseInputSchema } = await import(
+          '../storage/core-journal-codecs.js'
+        );
+        const { inspectCoreNanoHostRecoveryRelease } = await import(
+          '../storage/core-journal-native.js'
+        );
+        const teardownId = workerBackendTeardownEvidenceId(lineage.packageSnapshotId);
+        const cut = cutRefusalRequest(
+          (request) => request.operation === 'nanohost-terminal-release',
+          async (post) => {
+            const workspace = openWorkspaceDb(f.coreDb.dataRoot, lineage.workspaceId);
+            try {
+              const row = workspace.sqlite
+                .prepare(
+                  'SELECT completed_at AS completedAt FROM runtime_evidence WHERE runtime_evidence_id=?'
+                )
+                .get(teardownId) as { completedAt: string };
+              expect(readReceipt()).toMatchObject({ observedAt: row.completedAt });
+              const write = workspace.sqlite.prepare(
+                'UPDATE runtime_evidence SET completed_at=? WHERE runtime_evidence_id=?'
+              );
+              expect(write.run('2000-01-01T00:00:00.000Z', teardownId).changes).toBe(1);
+              try {
+                return await post();
+              } finally {
+                write.run(row.completedAt, teardownId);
+              }
+            } finally {
+              workspace.sqlite.close();
+            }
+          }
+        );
+        const firstCause = requireSchedulerExecutionAttempt(f.coreDb, attemptId).terminalCause;
+        try {
+          await expect(f.recoverFailedTurn()).rejects.toMatchObject({
+            errors: [
+              expect.objectContaining({ code: 'owner-recovery-required', commit: 'not-committed' }),
+            ],
+          });
+        } finally {
+          cut.mockRestore();
+        }
+        expect(releaseCount()).toBe(0);
+        expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toMatchObject({
+          phase: 'closing',
+          disposition: 'unknown',
+          terminalCause: firstCause,
+          fenceRef: null,
+        });
+        expect(
+          readExecutionJournalRoot(f.coreDb, { owner: { kind: 'server' }, executionId: attemptId })
+            .exclusionRefs
+        ).toHaveLength(4);
+
+        let originalRequest:
+          | ReturnType<typeof ControlNanoHostPreparationReleaseInputSchema.parse>
+          | undefined;
+        const observe = cutRefusalRequest(
+          (request) => {
+            if (request.operation === 'nanohost-terminal-release')
+              originalRequest = ControlNanoHostPreparationReleaseInputSchema.parse(request.input);
+            return false;
+          },
+          (post) => post()
+        );
+        try {
+          await expect(f.recoverFailedTurn()).resolves.toBeUndefined();
+        } finally {
+          observe.mockRestore();
+        }
+        const receipt = readReceipt();
+        expect(receipt).toMatchObject({ observedAt: expect.any(String) });
+        expect(releaseCount()).toBe(1);
+        expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toMatchObject({
+          phase: 'closed',
+          disposition: 'unknown',
+          terminalCause: firstCause,
+        });
+        expect(f.store.getTurnById(turn.id)).toEqual(turn);
+        if (!originalRequest) throw new Error('Missing original Core release request.');
+        const reopenRelease = (input: NonNullable<typeof originalRequest>) => {
+          const core = openCoreReadDb(f.coreDb.dataRoot);
+          const workspace = openAdmittedWorkspaceReadDb(f.coreDb.dataRoot, lineage.workspaceId);
+          try {
+            return readAdmittedTestNanoHost(core, (native) =>
+              inspectCoreNanoHostRecoveryRelease(core, input, { native, workspace })
+            );
+          } finally {
+            workspace.sqlite.close();
+            core.sqlite.close();
+          }
+        };
+        const committed = reopenRelease(originalRequest);
+        expect(committed).toMatchObject({
+          state: 'settled',
+          receipt: { stepId: 'worker-terminal-release' },
+        });
+        expect(reopenRelease({ ...originalRequest, fenceRef: 'wrong-fence' })).toEqual({
+          state: 'unknown',
+        });
+        await expect(f.recoverFailedTurn()).resolves.toBeUndefined();
+        expect(reopenRelease(originalRequest)).toEqual(committed);
+        expect(readReceipt()).toEqual(receipt);
+        expect(releaseCount()).toBe(1);
+        expect(f.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
+        expect(
+          f.store.getTurnEvents(turn.id).filter((event) => event.event === 'turn.completed')
+        ).toHaveLength(1);
       } finally {
         await f.close();
         vi.useRealTimers();

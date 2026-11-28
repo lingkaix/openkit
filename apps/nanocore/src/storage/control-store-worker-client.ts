@@ -4992,7 +4992,8 @@ class ControlStoreWorkerClient {
                 () => {
                   if (
                     classification.kind === 'transition' &&
-                    classification.cleanupResult?.kind === 'workspace-cleaned'
+                    (classification.cleanupResult?.kind === 'workspace-cleaned' ||
+                      classification.cleanupResult?.kind === 'harness-close')
                   )
                     return withCoreHold((identity) =>
                       withWorkspaceForAttempt(lease.grant.attemptId, (workspaceIdentity) =>

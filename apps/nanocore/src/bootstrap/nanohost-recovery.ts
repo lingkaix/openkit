@@ -11,7 +11,10 @@ import {
   NanoHostCleanupFinalWon,
   type NanoHostUndispatchedCleanupClaim,
 } from '../runtime/nanohost-cleanup-continuation.js';
-import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
+import {
+  readNanoHostReadyBindingCleanup,
+  readNanoHostRecoveredHarnessClose,
+} from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from '../runtime/worker-governance-backend.js';
@@ -380,7 +383,10 @@ export function bindBootNanoHostAttemptRecovery(
   const hold = { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' } as const;
   const { coreDb } = closeout;
 
-  const settleCleanup = async (input: PhysicalTransition): Promise<BootCleanupResult> => {
+  const settleCleanup = async (
+    input: PhysicalTransition,
+    authorize?: () => boolean
+  ): Promise<BootCleanupResult> => {
     if (!cleanupOwners) return hold;
     const { target, expectedSession: session, expectedRecovery: proof } = input;
     const lease = readRetainedNanoHostSubmission(coreDb, input.lease.grant.attemptId)?.lease;
@@ -393,7 +399,7 @@ export function bindBootNanoHostAttemptRecovery(
       return hold;
     // A late final can advance the Core attempt. It cannot replace this claim or its original result.
     const settled = await cleanupOwners
-      .commitPhysicalTransition({ ...input, lease })
+      .commitPhysicalTransition({ ...input, lease }, authorize)
       .catch(() => null);
     const receipt = owner.read((sqlite) =>
       readNanoHostPhysicalCleanupReceipt(sqlite, lease, target, (original) =>
@@ -542,13 +548,49 @@ export function bindBootNanoHostAttemptRecovery(
     settleClaimAbsence: async ({ lease, session, proof, target, identity, now }) => {
       if (
         !cleanupOwners ||
-        !proof.cleanupOccurrence ||
         (lease.attempt.phase === 'closing' && lease.attempt.fenceRef !== null) ||
-        !isDeepStrictEqual(identity, cleanupIdentity(session)) ||
-        target.physicalEpoch === session.originPhysicalEpoch ||
-        (proof.cleanupUnknownAt !== undefined && target.observedAt <= proof.cleanupUnknownAt)
+        !isDeepStrictEqual(identity, cleanupIdentity(session))
       )
         return hold;
+      if (
+        proof.cleanupOccurrence
+          ? target.physicalEpoch === session.originPhysicalEpoch ||
+            (proof.cleanupUnknownAt !== undefined && target.observedAt <= proof.cleanupUnknownAt)
+          : lease.attempt.phase !== 'closing'
+      )
+        return hold;
+
+      const inspectClose = () => {
+        const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, session.workspaceId);
+        try {
+          const read = owner.readWorkerCompletion((sqlite) => {
+            if (
+              !isDeepStrictEqual(
+                getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId),
+                target
+              ) ||
+              !verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, session) ||
+              inspectAcceptedNanoHostFinalInDb(coreDb, sqlite, lease.grant.attemptId).state !==
+                'settled'
+            )
+              return null;
+            return readNanoHostRecoveredHarnessClose(
+              coreDb,
+              { sqlite },
+              workspace,
+              lease,
+              target,
+              proof.cleanupUnknownAt
+            );
+          });
+          return read.state === 'ready' ? read.value : null;
+        } finally {
+          workspace.sqlite.close();
+        }
+      };
+      const close = proof.cleanupOccurrence ? null : inspectClose();
+      if (!proof.cleanupOccurrence && !close) return hold;
+
       const assertCurrent = () => {
         if (cleanupOwners.isTurnExecutionActive(lease.grant.turnId))
           throw new ControlProductPreconditionError();
@@ -565,37 +607,53 @@ export function bindBootNanoHostAttemptRecovery(
             target.freshEmpty &&
             target.predecessorFenced &&
             target.physicalEpoch &&
-            target.identityId === proof.cleanupOccurrence?.identityId &&
+            (!proof.cleanupOccurrence ||
+              target.identityId === proof.cleanupOccurrence.identityId) &&
             target.deploymentId === session.deploymentId &&
             verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, session)
           );
         });
-        if (read.state !== 'ready' || !read.value) throw new ControlProductPreconditionError();
+        if (
+          read.state !== 'ready' ||
+          !read.value ||
+          (close && !isDeepStrictEqual(close, inspectClose()))
+        )
+          throw new ControlProductPreconditionError();
       };
       assertCurrent();
-      const result = await cleanupOwners.cleanupClaimedBackendSession(identity, {
-        target,
-        assertCurrent,
-        admit: () => {
-          throw new ControlProductPreconditionError();
-        },
-      });
+      const result =
+        close && !close.absence
+          ? null
+          : await cleanupOwners.cleanupClaimedBackendSession(identity, {
+              target,
+              assertCurrent,
+              admit: () => {
+                throw new ControlProductPreconditionError();
+              },
+              ...(close ? { retainFencedSandbox: true } : {}),
+            });
       if (
-        result.kind !== 'fenced-absence' ||
-        result.originPhysicalEpoch !== session.originPhysicalEpoch
+        result &&
+        (result.kind !== 'fenced-absence' ||
+          result.originPhysicalEpoch !== session.originPhysicalEpoch)
       )
         return hold;
       assertCurrent();
-      return settleCleanup({
-        lease,
-        expectedSession: session,
-        expectedRecovery: proof,
-        kind: 'transition',
-        target,
-        toState: 'physical-cleaned',
-        cleanupResult: result,
-        observedAt: now(),
-      });
+      return settleCleanup(
+        {
+          lease,
+          expectedSession: session,
+          expectedRecovery: proof,
+          kind: 'transition',
+          target,
+          toState: 'physical-cleaned',
+          cleanupResult: close
+            ? { kind: 'harness-close', operationId: close.operationId, sequence: close.sequence }
+            : result!,
+          observedAt: now(),
+        },
+        close ? () => !cleanupOwners.isTurnExecutionActive(lease.grant.turnId) : undefined
+      );
     },
     restoreClaimResult: async (lease, now) => {
       if (

@@ -50,6 +50,8 @@ export interface NanoHostCleanupCarriage {
   readonly assertCurrent: () => void;
   /** Native-only expiry must preserve capture sources without publishing them. */
   readonly captureReadOnly?: boolean;
+  /** The absence CAS still needs the original Harness slot. It removes the fenced projection. */
+  readonly retainFencedSandbox?: true;
   /** The original materialization has no Native Worker submission. */
   readonly cleanupOnly?: true;
 }

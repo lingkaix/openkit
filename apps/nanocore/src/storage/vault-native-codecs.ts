@@ -2404,8 +2404,12 @@ export function vaultNanoHostPeerScope(input: ControlVaultInput): 'core' | 'work
   if (input.kind === 'thread-login-activate' || input.kind === 'thread-login-remove')
     return 'workspace';
   if (
-    (input.kind === 'reference-advance' || input.kind === 'receipt-create') &&
-    input.record.loginBinding?.replacement
+    input.kind === 'reference-login-observe' ||
+    ((input.kind === 'reference-advance' || input.kind === 'receipt-create') &&
+      (input.record.loginBinding?.replacement || input.record.loginBinding?.refreshContext)) ||
+    (input.kind === 'reference-login-state' &&
+      'coreConfirmedQuarantine' in input.record &&
+      input.record.coreConfirmedQuarantine.binding.refreshContext)
   )
     return 'core';
   return undefined;

@@ -1190,7 +1190,9 @@ export function applyControlVault(
     applyHarnessLoginNativeEffect(db, request, activationRead, nativeRead.nanoHost);
     result = { kind: request.kind, value: null };
   } else if (request.kind === 'reference-login-observe') {
-    const value = applyHarnessLoginNativeEffect(db, request);
+    if (!nativeRead?.nanoHost || !nativeRead.nanoHost.native.readonly)
+      throw new ControlProductPreconditionError();
+    const value = applyHarnessLoginNativeEffect(db, request, undefined, nativeRead.nanoHost);
     if (!value) throw new ControlProductPreconditionError();
     result = { kind: request.kind, value };
   } else {
@@ -1342,7 +1344,13 @@ export function applyControlVault(
       case 'reference-advance':
         if (request.record.loginBinding) {
           const authority = request.record.loginBinding;
-          requireLoginAccessBinding(db, authority, initialWorkspace, initialPackage);
+          requireLoginAccessBinding(
+            db,
+            authority,
+            initialWorkspace,
+            initialPackage,
+            nativeRead?.nanoHost?.native
+          );
           if (
             request.record.referenceId !== authority.reference.referenceId ||
             request.record.currentVersion !== authority.binding.materialVersion + 1 ||
@@ -1367,7 +1375,13 @@ export function applyControlVault(
             getVaultInjectionReceipt(db, authority.binding.receiptId)
           )
             throw new ControlProductPreconditionError();
-          requireLoginAccessBinding(db, authority.binding, initialWorkspace, initialPackage);
+          requireLoginAccessBinding(
+            db,
+            authority.binding,
+            initialWorkspace,
+            initialPackage,
+            nativeRead?.nanoHost?.native
+          );
         }
         const reference = requireVaultReference(db, request.record.referenceId);
         if (reference.login!.quarantined !== request.record.quarantined)
@@ -1420,7 +1434,8 @@ export function applyControlVault(
               db,
               authority,
               initialWorkspace,
-              initialPackage
+              initialPackage,
+              nativeRead?.nanoHost?.native
             );
             if (
               request.record.planId !== authority.planId ||
@@ -1773,7 +1788,8 @@ function requireLoginAccessBinding(
     Extract<ControlVaultInput, { kind: 'receipt-create' }>['record']['loginBinding']
   >,
   workspaceDb: WorkspaceDb | undefined,
-  preparedPackage: PreparedControlVaultRead['consumerPackage'] | undefined
+  preparedPackage: PreparedControlVaultRead['consumerPackage'] | undefined,
+  native: Database.Database | undefined
 ) {
   const { binding, reference, requester, attemptId, planId, receiptId, previousReceiptId } =
     authority;
@@ -1828,9 +1844,9 @@ function requireLoginAccessBinding(
   )
     throw new ControlProductPreconditionError();
   if (previousReceiptId !== undefined) {
-    if (!authority.refreshContext) throw new ControlProductPreconditionError();
+    if (!authority.refreshContext || !native?.readonly) throw new ControlProductPreconditionError();
     try {
-      requireHarnessLoginBinding(db, authority.refreshContext, now);
+      requireHarnessLoginBinding(db, authority.refreshContext, now, { sqlite: native });
     } catch {
       throw new ControlProductPreconditionError();
     }
@@ -1942,7 +1958,7 @@ function applyHarnessLoginNativeEffect(
   db: CoreDb | WorkspaceDb,
   input: Effect,
   prepared?: PreparedHarnessLoginActivationRead,
-  activation?: HarnessLoginPeers
+  peers?: HarnessLoginPeers
 ): VaultReferenceRecord | null {
   const replacing =
     input.kind === 'thread-login-activate' && input.record.replacement !== undefined;
@@ -1954,15 +1970,16 @@ function applyHarnessLoginNativeEffect(
     db.scope === 'core'
       ? { kind: 'workspace' as const, workspaceId: context.workspaceId }
       : { kind: 'server' as const };
-  const reader = activation
-    ? undefined
-    : (() => {
-        const scope = nativeProductScope(db.dataRoot, otherScope);
-        return openControlStoreProductReadHandle(scope.path, scope.owner);
-      })();
+  const reader =
+    db.scope === 'workspace' && peers
+      ? undefined
+      : (() => {
+          const scope = nativeProductScope(db.dataRoot, otherScope);
+          return openControlStoreProductReadHandle(scope.path, scope.owner);
+        })();
   try {
     const coreDb =
-      activation?.core ?? (db.scope === 'core' ? db : bindCoreSqlite(reader!.sqlite, db.dataRoot));
+      peers?.core ?? (db.scope === 'core' ? db : bindCoreSqlite(reader!.sqlite, db.dataRoot));
     const workspaceDb =
       db.scope === 'workspace'
         ? db
@@ -1981,7 +1998,7 @@ function applyHarnessLoginNativeEffect(
       coreDb,
       context,
       admissionNow,
-      activation ? { sqlite: activation.native } : undefined
+      peers ? { sqlite: peers.native } : undefined
     );
     const snapshot = AgentEnvironmentPackageSchema.parse(
       prepared
@@ -1998,7 +2015,7 @@ function applyHarnessLoginNativeEffect(
       original.threadId !== context.threadId ||
       original.agentSessionId !== context.agentSessionId ||
       original.turnId !== context.turnId ||
-      (activation &&
+      (peers &&
         original.requestId !==
           requireSchedulerExecutionAttemptAdmissionContext(coreDb, context.leaseId).requestId) ||
       snapshot.llm.mode !== 'harness'

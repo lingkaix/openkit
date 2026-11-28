@@ -3740,11 +3740,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.requireLaterFreshRuntimeTarget(identity.runtimeTargetId, epoch, identity.deploymentId);
         if (durableSandbox) {
           await this.handoffSandboxAgentSessionProofs(durableSandbox.sandboxBindingRef);
+          if (recovery.carriage.retainFencedSandbox) recovery.carriage.assertCurrent();
           await this.releaseWorkerStorageForSandbox(durableSandbox.sandboxBindingRef);
-          await removeNanoHostSandboxRuntimeByBinding(
-            this.harnessWriter(),
-            durableSandbox.sandboxBindingRef
-          );
+          if (!recovery.carriage.retainFencedSandbox)
+            await removeNanoHostSandboxRuntimeByBinding(
+              this.harnessWriter(),
+              durableSandbox.sandboxBindingRef
+            );
           this.forgetSharedSandbox(durableSandbox.sandboxCompatibilityKey);
         } else {
           await this.releaseWorkerStorageForFailedMaterialization(pendingStorage);

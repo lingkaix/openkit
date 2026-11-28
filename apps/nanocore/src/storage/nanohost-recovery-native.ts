@@ -693,8 +693,16 @@ export function matchesNanoHostCleanupInspection(
   );
 }
 
+/** Private reference to an original Harness command, independently read by the deciding writer. */
+export const NanoHostHarnessCloseProofSchema = z.strictObject({
+  kind: z.literal('harness-close'),
+  operationId: z.string().regex(/^[a-f0-9]{64}$/),
+  sequence: z.number().int().nonnegative().safe(),
+});
+
 /** Readers on the pinned peer openings held through a first Native receipt write. */
 export interface NanoHostCleanupProofReaders {
+  readonly verifyHarnessClose?: () => boolean;
   readonly readIdleDelete?: (
     session: WorkerBackendSessionRecord
   ) => Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | null;
@@ -723,6 +731,7 @@ export type NanoHostRecoveryMutation = {
       readonly cleanupResult?:
         | NanoHostClaimedCleanupResult
         | NanoHostWorkspaceCleanupProof
+        | z.output<typeof NanoHostHarnessCloseProofSchema>
         | undefined;
     }
   | { readonly kind: 'finish-cleanup' }
@@ -1055,14 +1064,16 @@ export function applyNanoHostAuditedOrphanRetirement(
 export function verifyNanoHostTerminalDrainAndRevocation(
   sqlite: Database.Database,
   lease: NanoHostRecoveryLease,
-  recoveryFenceRef?: string
+  recoveryFenceRef?: string,
+  submittedUnknownRecovery?: true
 ): boolean {
   const { attempt, grant } = lease;
   const fenceRef = recoveryFenceRef ?? attempt.fenceRef;
   if (
     attempt.phase === 'open' ||
     (recoveryFenceRef === undefined && attempt.phase !== 'closed') ||
-    attempt.disposition !== 'accepted' ||
+    (attempt.disposition !== 'accepted' &&
+      !(submittedUnknownRecovery && recoveryFenceRef && attempt.disposition === 'unknown')) ||
     !fenceRef ||
     (attempt.fenceRef !== null && attempt.fenceRef !== fenceRef) ||
     (attempt.phase === 'closed' && attempt.fenceRef !== fenceRef) ||
@@ -1298,6 +1309,13 @@ export function applyNanoHostRecoveryMutation(
             result.originPhysicalEpoch === session.originPhysicalEpoch &&
             target.physicalEpoch !== result.originPhysicalEpoch &&
             (!proof.cleanupUnknownAt || target.observedAt > proof.cleanupUnknownAt);
+          break;
+        case 'harness-close':
+          proved =
+            !original &&
+            !proof.physicalCleanup &&
+            attempt.phase === 'closing' &&
+            cleanupReaders?.verifyHarnessClose?.() === true;
           break;
         case 'workspace-cleaned':
           proved =

@@ -241,6 +241,7 @@ function* completeBackendHandoffSteps(
         packageInput?.access === 'read-write' &&
         packageInput.source.kind === 'git' &&
         snapshot?.base.commit &&
+        snapshot.base.commit !== canonicalSnapshot.base.commit &&
         workSlot &&
         (synchronousLeafReads
           ? workspaceSnapshotAcceptedCommitIsKnown(
