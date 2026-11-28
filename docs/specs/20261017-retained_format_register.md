@@ -93,6 +93,7 @@ The named fresh-root cutover freezes the target below. Compare the predecessor a
 | Workspace-bound Harness Login required feature | `worker.harness-login.v1` | Same string | Worker Login and the feature registry |
 | Host storage identity, native volume layout and image index | Identity `schemaVersion` 1, shipped image `org.openkit.storage.version` string `"1"`, private image index `format_version` 1 | Identity 1, shipped image label string `"1"`, and private image index 1 | NanoHost physical storage. A retained volume records its actual image layout family and version. |
 | All six security-trigger tables | SQL `schema_version` 1 | 1 | Security-trigger service |
+| Owner-local intent records `server_work_intents` and `communication_intents` | Absent | SQL `schema_version` 1, unique original request ID | Server work and Communication, each for its own file |
 | Artifact Review, Human Judgement, candidate sets, Goals, cards, Plans and Task facts | `schemaVersion` or `schema_version` 1 on owned row or record formats | 1 | Workspace and each work family |
 | Workspace synchronization and snapshot-chain rows | `schema_version` 1 | 1 | Workspace Synchronization |
 | Generative UI presentations and export features | `schema_version` 1, `workspace.generative-ui.native-v1`, `urn:openkit:a2ui:catalog:native:v1` | Same | Generative UI |
