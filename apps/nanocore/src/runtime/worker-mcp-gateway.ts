@@ -1706,7 +1706,7 @@ function reportMcpCredentialFailure(error: unknown, stage: 'resolve' | 'cleanup'
   }
 }
 
-/** Resolves every current Vault grant into the exact catalog-declared transport sink. */
+/** Resolves current grants into the exact catalog-declared transport sink with the admitted actor in either Audit scope. */
 export async function resolveWorkerMcpCredentials(input: {
   /** Rechecks the caller's existing live or captured authority after the Main writer hold settles. */
   readonly current?: () => boolean;
@@ -1793,13 +1793,11 @@ export async function resolveWorkerMcpCredentials(input: {
         ownerScope: input.resolved.scope === 'server' ? 'server' : 'workspace',
         planId,
         resolvingPath: 'grant',
+        ...(input.environmentPackage.scope.triggerActor
+          ? { actor: input.environmentPackage.scope.triggerActor }
+          : {}),
         ...(input.resolved.scope === 'server'
-          ? {
-              consumerWorkspaceId: input.environmentPackage.scope.workspaceId,
-              ...(input.environmentPackage.scope.triggerActor
-                ? { actor: input.environmentPackage.scope.triggerActor }
-                : {}),
-            }
+          ? { consumerWorkspaceId: input.environmentPackage.scope.workspaceId }
           : { workspaceId: input.environmentPackage.scope.workspaceId }),
       }).resolve({
         referenceId: reference!.referenceId,

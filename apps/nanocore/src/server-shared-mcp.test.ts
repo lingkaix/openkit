@@ -10,7 +10,7 @@ import { resolveWorkspaceMcpServer, type WorkspaceMcpServerCatalog } from '@open
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultWorkerControlGateway } from './app.js';
-import { listServerAuditEvents } from './audit-events.js';
+import { listServerAuditEvents, listWorkspaceAuditEvents } from './audit-events.js';
 import {
   createOpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
@@ -54,6 +54,7 @@ import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
 import { admitTestNativeEnvironment } from './test-support/native-environment.js';
 import { createNativeCommandTurn } from './test-support/native-task-admission.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
+import { VaultBackendError } from './vault/vault-backend.js';
 import { getVaultGrant, revokeVaultGrant } from './vault/vault-grants.js';
 import { advanceActiveVaultReferenceVersion } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
@@ -1392,6 +1393,66 @@ describe.skipIf(process.platform === 'win32')(
         }
       }
     );
+
+    it('links Workspace MCP resolution outcomes to the admitted actor without duplicate use records', async () => {
+      for (const outcome of ['succeeded', 'failed'] as const) {
+        // Each package starts without a cached schema, so discovery must resolve its credential.
+        const f = await workspaceStdioFixture();
+        const db = f.workspaceDbs[0]!;
+        const observedUseIds = new Set(listVaultUseRecords(db).map((use) => use.useId));
+        if (outcome === 'failed')
+          f.materialResolution.mockImplementationOnce(() => {
+            throw new VaultBackendError('reference-not-found', 'Synthetic resolution failure.');
+          });
+        const initialResolutions = f.materialResolution.mock.calls.length;
+        const result = await f.worker.list();
+        expect(f.materialResolution).toHaveBeenCalledTimes(initialResolutions + 1);
+        if (outcome === 'succeeded')
+          expect(result.body).toMatchObject({ result: { tools: expect.any(Array) } });
+        else expectRefusal(result);
+        const added = listVaultUseRecords(db).filter((use) => !observedUseIds.has(use.useId));
+        // Vault's Plan-before-Use-before-Receipt rule requires one resolution record, not a second producer.
+        expect(added).toHaveLength(1);
+        const use = added[0]!;
+        observedUseIds.add(use.useId);
+        expect(use).toMatchObject({
+          vaultReferenceId: f.reference.referenceId,
+          grantId: f.grant.grantId,
+          ownerScope: 'workspace',
+          workspaceId: f.workspaceId,
+          agentSessionId: f.worker.pkg.scope.agentSessionId,
+          planId: expect.any(String),
+          capabilityCallId: expect.any(String),
+          auditEventId: expect.any(String),
+          outcome,
+          failureCode: outcome === 'failed' ? 'reference-not-found' : null,
+        });
+        const audit = listWorkspaceAuditEvents(db, f.workspaceId).find(
+          (event) => event.id === use.auditEventId
+        );
+        // Core Vault requires reference, scope, actor context and injection-path auditability.
+        expect(audit).toMatchObject({
+          action: 'vault.resolve',
+          actor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
+          workspaceId: f.workspaceId,
+          agentSessionId: use.agentSessionId,
+          capabilityCallId: use.capabilityCallId,
+          vaultGrantId: use.grantId,
+          resource: `vault:${use.vaultReferenceId}`,
+          outcome,
+        });
+        expect(JSON.stringify({ use, audit })).not.toContain(JSON.stringify(canary).slice(1, -1));
+        await revokeVaultGrant(f.coreDb, { grantId: f.grant.grantId });
+        const resolutions = f.materialResolution.mock.calls.length;
+        expectRefusal(await f.worker.call('must-not-resolve'));
+        expect(f.materialResolution).toHaveBeenCalledTimes(resolutions);
+        expect(
+          listVaultUseRecords(db)
+            .map((use) => use.useId)
+            .sort()
+        ).toEqual([...observedUseIds].sort());
+      }
+    });
 
     it('rechecks a grant revoked after material resolution before registering a new child', async () => {
       const f = await workspaceStdioFixture();

@@ -24,6 +24,8 @@ The optional `WorkerGovernanceBackend.deliverCredentialAccess` port receives ref
 
 MCP terminal Items retain existing-policy-redacted arguments and serialized results. Timeline and live previews keep their existing bounds; the lineage body owner returns the canonical redacted body, and result digests cover its exact stored bytes. Boot and terminal repair validate ledger/AEP metadata while preserving an already-canonical body. A missing body cannot be recovered from the metadata-only ledger and stays null without replaying the Tool.
 
+`worker-mcp-gateway.ts` passes the admitted actor to the existing Vault Audit producer for both Workspace and Server MCP resolution. Run `pnpm --filter @openkit/nanocore exec vitest run src/server-shared-mcp.test.ts --maxWorkers=2` for the [Vault injection owner's](../../../../docs/specs/20260703-vault_secret_injection.md) use lineage, failure and revocation checks.
+
 The MCP gateway preserves typed upstream HTTP status and exact refused semantic-result bytes for the original terminal Audit. Upstream 429 emits a structured application warning even during pre-call discovery; no upstream body enters that log or the Audit.
 
 The worker protocol and native dispatcher import the unchanged backend cleanup request and reply schemas from `worker-backend-cleanup-codecs.ts`. Types, SQL, cleanup projection and native transaction bodies remain in `worker-backend-cleanup-projection.ts`; the codec links to its input type through an erased import.
