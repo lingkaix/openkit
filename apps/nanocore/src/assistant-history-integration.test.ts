@@ -24,6 +24,7 @@ import { createApp } from './test-support/app.js';
 import { confirmContextDefaultsForApp } from './test-support/context-defaults.js';
 import {
   createDemoWorkspaceForUser,
+  retainSharedAssistantTurn,
   seedRetainedPersonalWorkspace,
 } from './test-support/demo-store.js';
 import {
@@ -508,6 +509,60 @@ describe('Assistant history Tool through canonical Items and real R2', () => {
       'completed'
     );
     expect(traces(f, submitted.turn.id)).toEqual(files);
+  });
+
+  it('admits only shared history to a shared answer even when the actor can read private history', async () => {
+    const f = await fixture([{ query: PAST_QUERY, mode: 'exact', limit: 2 }]);
+    const threadId = f.sharedItem.threadId;
+    await retainSharedAssistantTurn(
+      f.store,
+      f.selectors.workspaceId,
+      threadId,
+      LOCAL_USER_ID,
+      'Retained shared conversation.'
+    );
+    const privateRead = await f.app.request(
+      ...operationRequest('thread.read', {
+        workspaceId: f.selectors.workspaceId,
+        threadId: f.privateItem.threadId,
+      })
+    );
+    expect(privateRead.status).toBe(200);
+    let observed = false;
+    f.beforeAnswer(() => {
+      const output = toolResults(f.requests)[0]!;
+      // Mediation's Tool owner must restrict observations before inference, not redact the final answer.
+      expect(output.result.hits.map((hit) => hit.reference.itemId)).toEqual([f.sharedItem.id]);
+      for (const forbidden of [PRIVATE_DETAIL, f.privateItem.id, FOREIGN_DETAIL, f.foreignItem.id])
+        expect(output.bytes).not.toContain(forbidden);
+      observed = true;
+    }, SHARED_DETAIL);
+    const response = await f.app.request(
+      ...operationRequest(
+        'conversation.submit',
+        { workspaceId: f.selectors.workspaceId, threadId },
+        {
+          body: JSON.stringify({
+            input: 'Find earlier shared notes through conversation history.',
+            requestId: randomUUID(),
+            targetRef: 'internal-role:assistant',
+            artifactRefs: [],
+          }),
+        }
+      )
+    );
+    expectHistoryTool(f.requests);
+    expect(f.scriptErrors).toEqual([]);
+    expect(observed).toBe(true);
+    expect(response.status, await response.clone().text()).toBe(200);
+    const submitted = SubmitConversationResponseSchema.parse(await response.json());
+    expect(submitted.turn.threadId).toBe(threadId);
+    const published = f.store
+      .listThreadItems(f.selectors.workspaceId, threadId)
+      .filter((item) => item.type === 'assistant-message');
+    expect(published.some((item) => item.text === SHARED_DETAIL)).toBe(true);
+    for (const forbidden of [PRIVATE_DETAIL, f.privateItem.id, FOREIGN_DETAIL, f.foreignItem.id])
+      expect(JSON.stringify(published)).not.toContain(forbidden);
   });
 
   it('rejects model-supplied identity and cross-Workspace bindings before retrieval or trace publication', async () => {
