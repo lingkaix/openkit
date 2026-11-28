@@ -2871,6 +2871,10 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
       snapshotId: inputRef,
       scope: { ...prepared.scope, workspaceId, threadId, turnId, agentSessionId, requestId: null },
     });
+    await recordAgentEnvironmentPackageSnapshot(workspace, {
+      createdAt: environmentPackage.createdAt,
+      environmentPackage,
+    });
     const session = f.read().session;
     const intents = prepareWorkerTurnJournalIntents(
       workspace,
@@ -3828,6 +3832,10 @@ it.each([
     ...prepared,
     snapshotId: inputRef,
     scope: { ...prepared.scope, workspaceId, threadId, turnId, agentSessionId, requestId: null },
+  });
+  await recordAgentEnvironmentPackageSnapshot(workspace, {
+    createdAt: pkg.createdAt,
+    environmentPackage: pkg,
   });
   const [materialize, terminal, release] = prepareWorkerTurnJournalIntents(
     workspace,

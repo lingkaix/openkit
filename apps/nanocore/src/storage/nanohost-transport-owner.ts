@@ -105,14 +105,15 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
     const original = owner.read((sqlite) =>
       prepareNanoHostRuntimeTargetTransition(sqlite, input, occurrenceId)
     );
-    return original.state === 'ready'
-      ? await owner.transitionRuntimeTarget(kernel, original.value)
-      : original;
+    if (original.state === 'ready') return owner.transitionRuntimeTarget(kernel, original.value);
+    // This close could not prepare a post. Its refusal says nothing about an earlier write.
+    if (input.kind === 'close') throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    return original;
   };
   try {
     return await (owner.afterWorkerControlAcknowledgement?.(submit) ?? submit());
   } catch (error) {
-    if (error instanceof ControlStoreWorkerError)
+    if (error instanceof ControlStoreWorkerError && input.kind !== 'close')
       return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
     throw error;
   }

@@ -2847,9 +2847,19 @@ describe('worker control routes', () => {
         store,
         workerControlGateway: gateway,
       });
-      const resumeNativeWrites = await getControlStoreWorkerClient().pauseForDataRootBackup(
-        `core:${coreDbPath(coreDb.dataRoot)}`
+      const controlWriter = getControlStoreWorkerClient();
+      const resumeNativeWrites = await controlWriter.pauseForDataRootBackup(
+        `server-owner:${serverStoragePath(coreDb.dataRoot, 'nanohost')}`
       );
+      const evidenceStarted = Promise.withResolvers<void>();
+      const writeEvidence = controlWriter.workerControlEvidence.bind(controlWriter);
+      const evidenceProducer = vi
+        .spyOn(controlWriter, 'workerControlEvidence')
+        .mockImplementation((...args) => {
+          const pending = writeEvidence(...args);
+          evidenceStarted.resolve();
+          return pending;
+        });
       let responseSettled = false;
       const responsePromise = app
         .request('/api/worker-control/events/append', {
@@ -2874,6 +2884,7 @@ describe('worker control routes', () => {
           return response;
         });
       try {
+        await Promise.race([evidenceStarted.promise, responsePromise]);
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(responseSettled).toBe(false);
         expect(
@@ -2883,6 +2894,7 @@ describe('worker control routes', () => {
         ).toEqual([]);
       } finally {
         resumeNativeWrites();
+        evidenceProducer.mockRestore();
       }
       const response = await responsePromise;
       const body = (await response.json()) as { code: string; message: string };

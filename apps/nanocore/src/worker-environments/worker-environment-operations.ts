@@ -37,6 +37,7 @@ import {
   selectWorkerStorageBinding,
   settleWorkerStoragePurge,
   type WorkerStorageBinding,
+  WorkerStorageBindingError,
   type WorkerStorageContributor,
   type WriteNanoHostStoragePurge,
   type WriteNanoHostStorageTransition,
@@ -71,6 +72,28 @@ export class WorkerEnvironmentOperationError extends Error {
     super(message);
     this.name = 'WorkerEnvironmentOperationError';
   }
+}
+
+/** Returns a product refusal only after the admitted Native read finishes successfully. */
+export function observeWorkerEnvironment<Value>(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  query: (sqlite: CoreDb['sqlite']) => Value,
+  read?: Parameters<typeof requireNanoHostObservation>[2]
+): Value {
+  const result = requireNanoHostObservation(
+    coreDb,
+    (sqlite) => {
+      try {
+        return { kind: 'value', value: query(sqlite) } as const;
+      } catch (error) {
+        if (!(error instanceof WorkerEnvironmentOperationError)) throw error;
+        return { kind: 'refusal', error } as const;
+      }
+    },
+    read
+  );
+  if (result.kind === 'refusal') throw result.error;
+  return result.value;
 }
 
 /** In-process Worker environment operations shared by public routes and private administration. */
@@ -139,7 +162,7 @@ export function createWorkerEnvironmentOperations(
   const inflightCommands =
     dependencies.inflightCommands ?? new WeakMap<FsStore, Map<string, InflightIdempotentCommand>>();
   const observe = <Value>(query: (sqlite: CoreDb['sqlite']) => Value) =>
-    requireNanoHostObservation(dependencies.coreDb, query, dependencies.readNanoHost);
+    observeWorkerEnvironment(dependencies.coreDb, query, dependencies.readNanoHost);
   const readBinding = (
     workspaceId: string,
     storageRef: string,
@@ -193,20 +216,27 @@ export function createWorkerEnvironmentOperations(
             'Worker environment layout does not match the requested layout.'
           );
         }
-        return selectWorkerStorageBinding(owner, {
-          adjudicatedThreadIds: input.adjudicatedThreadIds,
-          authorizeContributor,
-          expectedRevision: input.expectedRevision,
-          goalId: input.goalId,
-          layout: binding.layout,
-          purpose: input.purpose,
-          responsibleUserId: context.actor.userId,
-          storageRef: input.storageRef,
-          taskId: input.taskId,
-          threadId: input.threadId,
-          workspaceId: context.workspaceId,
-        });
+        try {
+          return selectWorkerStorageBinding(owner, {
+            adjudicatedThreadIds: input.adjudicatedThreadIds,
+            authorizeContributor,
+            expectedRevision: input.expectedRevision,
+            goalId: input.goalId,
+            layout: binding.layout,
+            purpose: input.purpose,
+            responsibleUserId: context.actor.userId,
+            storageRef: input.storageRef,
+            taskId: input.taskId,
+            threadId: input.threadId,
+            workspaceId: context.workspaceId,
+          });
+        } catch (error) {
+          if (error instanceof WorkerStorageBindingError) return error;
+          throw error;
+        }
       });
+      // Only an acknowledged read can carry the selection owner's original refusal.
+      if (selected instanceof WorkerStorageBindingError) throw selected;
       return SelectWorkerEnvironmentResponseSchema.parse({ selected: projectBinding(selected) });
     },
 

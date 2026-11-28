@@ -45,8 +45,10 @@ import {
 } from '../runtime/worker-storage-bindings.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
-import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
-import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
+import {
+  observeWorkerEnvironment,
+  WorkerEnvironmentOperationError,
+} from './worker-environment-operations.js';
 import type {
   DeriveWorkerEnvironmentAffectedStorageInput,
   ReadWorkerEnvironmentResolvedCandidate,
@@ -449,7 +451,7 @@ function deriveResidentGroup(
 ): ResidentGroup {
   requireWorkspaceAuthority(dependencies.coreDb, actor, replaceNow.workspaceId);
   requireSourceThread(dependencies.store, replaceNow.workspaceId, replaceNow.threadId);
-  return requireNanoHostObservation(
+  return observeWorkerEnvironment(
     dependencies.coreDb,
     (sqlite) => {
       const selectedRows = sqlite
@@ -545,7 +547,7 @@ function requireCurrentCandidateAudiences(
   requireWorkspaceAuthority(dependencies.coreDb, actor, replacement.workspaceId);
   requireSourceThread(dependencies.store, replacement.workspaceId, replacement.threadId);
   if (!request.affectedStorage.length) return;
-  requireNanoHostObservation(
+  observeWorkerEnvironment(
     dependencies.coreDb,
     (sqlite) => {
       for (const affected of request.affectedStorage) {

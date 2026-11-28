@@ -2760,7 +2760,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           },
           recheckAuthority
         );
-        await this.revokeCredentialBindings(store, [original.scope.agentSessionId]);
+        await this.revokeCredentialBindings(store, [original.scope.agentSessionId], 'binding');
         await getControlStoreWorkerClient().vault(coreDb, 'binding-revoke-receipts-complete', {
           planId: plan.planId,
           removal: 'proven',
@@ -3224,7 +3224,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           },
           recheckAuthority
         );
-        await this.revokeCredentialBindings(store, [original.scope.agentSessionId]);
+        await this.revokeCredentialBindings(store, [original.scope.agentSessionId], 'binding');
         await getControlStoreWorkerClient().vault(coreDb, 'binding-revoke-receipts-complete', {
           planId: plan.planId,
           removal: 'proven',
@@ -3383,11 +3383,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
    *
    * @param store Existing AgentSession and Turn owner.
    * @param agentSessionIds Sessions selected from the revoked grants' immutable injection lineage.
+   * @param scope A binding command must prove its own removal before publishing a terminal outcome.
    * @throws When current ownership or physical removal cannot be proved; revoked facts remain authoritative.
    */
   public async revokeCredentialBindings(
     store: FsStore,
-    agentSessionIds: readonly string[]
+    agentSessionIds: readonly string[],
+    scope: 'grant' | 'binding' = 'grant'
   ): Promise<void> {
     if (!this.coreDb) throw new Error('Credential revocation requires Core runtime authority.');
     const coreDb = this.coreDb;
@@ -3461,17 +3463,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (originals.some(({ attemptId }) => this.credentialRemovalCloseouts.has(attemptId)))
       throw new Error('Credential removal already has an original closeout owner.');
     const closeouts = originals.map((attempt) => {
-      const gate = {
-        collected: Promise.withResolvers<void>(),
-        removed: Promise.withResolvers<boolean>(),
-      };
-      this.credentialRemovalCloseouts.set(attempt.attemptId, gate);
+      const gate =
+        scope === 'binding'
+          ? {
+              collected: Promise.withResolvers<void>(),
+              removed: Promise.withResolvers<boolean>(),
+            }
+          : undefined;
+      if (gate) this.credentialRemovalCloseouts.set(attempt.attemptId, gate);
       return { attempt, gate, execution: this.activeTurnExecutions.get(attempt.turnId) };
     });
     try {
-      await this.finishCredentialRemoval(store, selectedSessions, cleanups, closeouts);
+      await this.finishCredentialRemoval(store, selectedSessions, cleanups, closeouts, scope);
     } finally {
       for (const { attempt, gate, execution } of closeouts) {
+        if (!gate) continue;
         gate.removed.resolve(false);
         const retireGate = () => this.credentialRemovalCloseouts.delete(attempt.attemptId);
         if (execution) void execution.then(retireGate, retireGate);
@@ -3488,11 +3494,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     closeouts: readonly {
       readonly attempt: ReturnType<typeof requireSchedulerExecutionAttempt>;
       readonly execution: Promise<unknown> | undefined;
-      readonly gate: {
-        readonly collected: PromiseWithResolvers<void>;
-        readonly removed: PromiseWithResolvers<boolean>;
-      };
-    }[]
+      readonly gate:
+        | {
+            readonly collected: PromiseWithResolvers<void>;
+            readonly removed: PromiseWithResolvers<boolean>;
+          }
+        | undefined;
+    }[],
+    scope: 'grant' | 'binding'
   ): Promise<void> {
     const coreDb = this.coreDb!;
     const attempts = await Promise.all(
@@ -3592,8 +3601,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         db.sqlite.close();
       }
     }
-    const stopped = await Promise.allSettled(
-      attempts.map(async ({ attempt, closing, execution }) => {
+    const stopped = await Promise.allSettled([
+      ...attempts.map(async ({ attempt, closing, execution }) => {
         if (!execution)
           throw new Error('Credential revocation requires the existing live or recovery owner.');
         // Already-closing work keeps its accepted closeout; no second cancellation or fresh effect.
@@ -3602,16 +3611,33 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             coreDb,
             await this.executionBackend.cancel(schedulerExecutionCorrelation(closing))
           );
-      })
-    );
+      }),
+      // Grant withdrawal has already revoked every associated route. Keep its original stale
+      // projection even if the later, wider Sandbox removal cannot be proved.
+      ...(scope === 'grant'
+        ? [...selectedSessions].map(async (agentSessionId) => {
+            try {
+              store.getAgentSession(agentSessionId);
+            } catch (error) {
+              if (error instanceof StoreRecordNotFoundError) return;
+              throw error;
+            }
+            await store.updateAgentSession(agentSessionId, {
+              stale: true,
+              updatedAt: this.currentTime(),
+            });
+          })
+        : []),
+    ]);
     const stopFailure = stopped.find((result) => result.status === 'rejected');
     if (stopFailure?.status === 'rejected') throw stopFailure.reason;
     // Collect from the original binding before removal can take it away. The live owner
     // keeps its final and waits at publication while Vault obtains the placement result.
     await Promise.all(
-      attempts.map(({ execution, gate }) =>
-        Promise.race([gate.collected.promise, execution?.catch(() => undefined)])
-      )
+      attempts.map(({ execution, gate }) => {
+        const finished = execution?.catch(() => undefined);
+        return gate ? Promise.race([gate.collected.promise, finished]) : finished;
+      })
     );
     for (const [planId, binding] of bindingRevocations) {
       if (!this.executionBackend.revokeCredentialBinding)
@@ -3657,10 +3683,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       if (resident()) throw new Error('Credential revocation has no exact physical removal proof.');
     }
-    for (const { gate } of attempts) gate.removed.resolve(true);
-    await Promise.all(attempts.map(({ execution }) => execution?.catch(() => undefined)));
-    for (const attempt of originalCloseouts.values())
-      this.assertCredentialRemovalCloseout(store, attempt);
+    if (scope === 'binding') {
+      for (const { gate } of attempts) gate?.removed.resolve(true);
+      await Promise.all(attempts.map(({ execution }) => execution?.catch(() => undefined)));
+      for (const attempt of originalCloseouts.values())
+        this.assertCredentialRemovalCloseout(store, attempt);
+    }
     for (const agentSessionId of selectedSessions) {
       let session: ReturnType<FsStore['getAgentSession']>;
       try {
@@ -3669,9 +3697,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         if (error instanceof StoreRecordNotFoundError) continue;
         throw error;
       }
+      const close =
+        scope === 'binding'
+          ? session.status !== 'closed'
+          : session.status === 'busy' || session.status === 'idle';
       await store.updateAgentSession(agentSessionId, {
         stale: true,
-        ...(session.status === 'closed' ? {} : { status: 'closed' as const }),
+        ...(close ? { status: 'closed' as const } : {}),
         updatedAt: this.currentTime(),
       });
     }
