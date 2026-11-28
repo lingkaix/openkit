@@ -2879,15 +2879,14 @@ describe('SimulatedTurnExecutor', () => {
       );
       expect(dashboardResponse.status).toBe(200);
       const dashboard = ThreadDashboardResponseSchema.parse(await dashboardResponse.json());
-      expect(dashboard.taskInputs).toEqual([]);
-      expect(dashboard.coverage?.taskInputs).toBe('unavailable');
+      expect(dashboard.taskInputs).toHaveLength(2);
+      expect(dashboard.coverage?.taskInputs).toBe('available');
       const sourceDb = openWorkspaceDb(coreDb.dataRoot, workspaceId);
       try {
-        // The Context Package owner still verifies both actual worker objectives;
-        // the bounded dashboard does not perform the complete historical census.
-        expect(
-          projectThreadTaskInputs({ coreDb, store, workspaceDb: sourceDb, threadId })
-        ).toHaveLength(2);
+        // The dashboard uses the same Context Package owner projection as its independent source read.
+        expect(projectThreadTaskInputs({ coreDb, store, workspaceDb: sourceDb, threadId })).toEqual(
+          dashboard.taskInputs
+        );
       } finally {
         sourceDb.sqlite.close();
       }

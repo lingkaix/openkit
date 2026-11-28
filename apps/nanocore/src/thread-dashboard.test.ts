@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
+import {
+  readWorkerContextPackageTrace,
+  type WorkerContextPackageTrace,
+} from './context/worker-context-package.js';
 import * as evidenceBundles from './evidence-bundles.js';
+import {
+  createStructuredWorkerDelegationRequest,
+  serializeStructuredWorkerDelegationRequest,
+} from './internal-agents/delegation.js';
 import { raiseRecordedPendingRequest } from './runtime/pending-request-flow.js';
 import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
@@ -19,6 +27,14 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+
+vi.mock('./context/worker-context-package.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./context/worker-context-package.js')>();
+  return {
+    ...actual,
+    readWorkerContextPackageTrace: vi.fn(actual.readWorkerContextPackageTrace),
+  };
+});
 
 /** Creates the real in-process Thread operation with current ordinary-user Workspace authority. */
 async function ordinaryActivityFixture() {
@@ -83,6 +99,31 @@ async function publishActivityBody(
     },
     bodies: [{ id: 'content', bytes, mediaType: 'text/plain', boundary: 'outward-assistant-v1' }],
   });
+}
+
+/** Compact structured worker request used to prove exact dashboard objective extraction. */
+function structuredRequestText(objective: string): string {
+  return serializeStructuredWorkerDelegationRequest(
+    createStructuredWorkerDelegationRequest({
+      acceptanceCriteria: ['The dashboard returns only the proven objective.'],
+      constraints: { maxContextTokens: 4_096, maxWorkerIterations: 1 },
+      contextRefs: [
+        { kind: 'workspace', id: 'ws_00000000-0000-7000-8000-000000000001' },
+        { kind: 'thread', id: 'th_00000000-0000-7000-8000-000000000001' },
+      ],
+      escalationConditions: [],
+      expectedArtifacts: [],
+      objective,
+      resources: [],
+      reviewContext: null,
+      reviewPolicy: {
+        instructions: 'Review the worker result.',
+        required: false,
+        reviewers: ['human'],
+      },
+      verification: [{ description: 'Report the bounded result.', kind: 'manual' }],
+    })
+  );
 }
 
 describe('thread dashboard app API', () => {
@@ -326,6 +367,137 @@ describe('thread dashboard app API', () => {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }
   });
+
+  it('projects the proven structured objective through its exact initiating Item', async () => {
+    const f = await ordinaryActivityFixture();
+    try {
+      const thread = await f.store.createThread(f.workspaceId, 'Proven dashboard task input');
+      const turn = await f.store.createTurn(
+        f.workspaceId,
+        thread.id,
+        'Run proven worker request.',
+        f.actor
+      );
+      const unprovenText = structuredRequestText('Do not expose this unproven objective.');
+      const provenText = structuredRequestText('Implement the exact proven dashboard objective.');
+      const createRequestItem = async (key: string, text: string, second: number) =>
+        f.store.createItem({
+          id: testEntityId('it', key),
+          owner: { kind: 'workspace', workspaceId: f.workspaceId },
+          threadId: thread.id,
+          turnId: turn.id,
+          type: 'user-message',
+          status: 'completed',
+          actor: f.actor,
+          text,
+          createdAt: `2026-09-22T00:00:${second}.000Z`,
+          completedAt: `2026-09-22T00:00:${second}.000Z`,
+        });
+      await createRequestItem('unproven-dashboard-request', unprovenText, 10);
+      const proven = await createRequestItem('proven-dashboard-request', provenText, 20);
+      vi.mocked(readWorkerContextPackageTrace).mockReturnValue({
+        workerRequestItemId: proven.id,
+        workerRequestDigest: `sha256:${createHash('sha256').update(provenText).digest('hex')}`,
+      } as WorkerContextPackageTrace);
+
+      const response = await f.app.request(
+        ...operationRequest('thread.dashboard', { workspaceId: f.workspaceId, threadId: thread.id })
+      );
+
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.taskInputs).toEqual([
+        { itemId: proven.id, objective: 'Implement the exact proven dashboard objective.' },
+      ]);
+      expect(JSON.stringify(body.taskInputs)).not.toContain('unproven objective');
+      expect(body.coverage.taskInputs).toBe('available');
+      expect(readWorkerContextPackageTrace).toHaveBeenCalledWith(
+        expect.objectContaining({ threadId: thread.id, turnId: turn.id })
+      );
+    } finally {
+      vi.mocked(readWorkerContextPackageTrace).mockRestore();
+      await shutdownControlStoreWorkerClient();
+      closeWorkspaceProductReadHandles(f.dataRoot);
+      f.coreDb.sqlite.close();
+      rmSync(f.dataRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a bounded dashboard when verified objective history exceeds the response budget', async () => {
+    const f = await ordinaryActivityFixture();
+    try {
+      const thread = await f.store.createThread(f.workspaceId, 'Bounded proven task inputs');
+      const provenByItemId = new Map<string, { objective: string; text: string; turnId: string }>();
+      const provenByTurnId = new Map<string, { itemId: string; text: string }>();
+      for (let index = 0; index < 6; index += 1) {
+        const objective = `${'汉'.repeat(1_999)}${index}`;
+        const text = structuredRequestText(objective);
+        const turn = await f.store.createTurn(
+          f.workspaceId,
+          thread.id,
+          `Run large worker request ${index}.`,
+          f.actor
+        );
+        const item = await f.store.createItem({
+          id: testEntityId('it', `large-proven-dashboard-request-${index}`),
+          owner: { kind: 'workspace', workspaceId: f.workspaceId },
+          threadId: thread.id,
+          turnId: turn.id,
+          type: 'user-message',
+          status: 'completed',
+          actor: f.actor,
+          text,
+          createdAt: `2026-09-22T00:01:${String(index).padStart(2, '0')}.000Z`,
+          completedAt: `2026-09-22T00:01:${String(index).padStart(2, '0')}.000Z`,
+        });
+        provenByItemId.set(item.id, { objective, text, turnId: turn.id });
+        provenByTurnId.set(turn.id, { itemId: item.id, text });
+        await f.store.completeTurn(turn.id, {
+          status: 'completed',
+          completedAt: `2026-09-22T00:02:${String(index).padStart(2, '0')}.000Z`,
+        });
+      }
+      vi.mocked(readWorkerContextPackageTrace).mockImplementation(({ turnId }) => {
+        const proven = provenByTurnId.get(turnId);
+        if (!proven) throw new Error(`No proven request for ${turnId}.`);
+        return {
+          workerRequestItemId: proven.itemId,
+          workerRequestDigest: `sha256:${createHash('sha256').update(proven.text).digest('hex')}`,
+        } as WorkerContextPackageTrace;
+      });
+      expect(
+        Buffer.byteLength(
+          [...provenByItemId.values()].map(({ objective }) => objective).join(''),
+          'utf8'
+        )
+      ).toBe(35_988);
+
+      const response = await f.app.request(
+        ...operationRequest('thread.dashboard', { workspaceId: f.workspaceId, threadId: thread.id })
+      );
+
+      expect(response.status).toBe(200);
+      const responseText = await response.text();
+      expect(Buffer.byteLength(responseText)).toBeLessThanOrEqual(32_768);
+      const body = JSON.parse(responseText);
+      expect(body.coverage.taskInputs).toBe('unavailable');
+      expect(body.taskInputs.length).toBeGreaterThan(0);
+      expect(body.taskInputs.length).toBeLessThan(6);
+      for (const entry of body.taskInputs) {
+        const proven = provenByItemId.get(entry.itemId);
+        expect(proven).toBeDefined();
+        expect(entry.objective).toBe(proven?.objective);
+        expect(entry.objective).toHaveLength(2_000);
+      }
+    } finally {
+      vi.mocked(readWorkerContextPackageTrace).mockRestore();
+      await shutdownControlStoreWorkerClient();
+      closeWorkspaceProductReadHandles(f.dataRoot);
+      f.coreDb.sqlite.close();
+      rmSync(f.dataRoot, { recursive: true, force: true });
+    }
+  });
+
   it('projects only this Thread participants and the authenticated viewer without private profile fields', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-thread-authors-'));
     const coreDb = openCoreDb(dataRoot);
@@ -1311,7 +1483,7 @@ describe('thread dashboard app API', () => {
       coverage: {
         turns: 'current-run',
         artifacts: 'referenced-window',
-        taskInputs: 'unavailable',
+        taskInputs: 'available',
         runtimeActivity: 'unavailable',
       },
       attention: { items: [], more: false },

@@ -11,7 +11,7 @@ Thread dashboard reads validate the authenticated viewer id and bounded particip
 
 Dashboard work status contains selected Agent, active Turn status, pending attention counts and latest Artifact; active-work rows contain no mode field. Conversation, Task and Goal operation results and their exact lineage prove the selected workflow.
 
-The bounded dashboard declares current-run and referenced-window coverage. Historical `taskInputs` objectives and complete runtime activity are unavailable in this projection; the client does not infer their absence or reconstruct them from message JSON. Their source owners retain full verification.
+The bounded dashboard declares current-run and referenced-window coverage. `taskInputs` objective summaries are NanoCore-verified projections; the client does not infer them from message JSON. Complete runtime activity remains unavailable in this projection, and its source owner retains full verification.
 
 Governance reads forward optional `turnId`, `capabilityCallId` and `itemId` selectors to the same shared read operations. Pass the returned cursor to continue the original filtered list; the client does not count or filter a loaded page as if it were a complete server result, and the read mints no mutation identity.
 
