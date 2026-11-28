@@ -6538,6 +6538,17 @@ describe('createConfiguredTurnExecutor', () => {
         sandboxBindingRef: cleanupAnchor.sandboxBindingRef,
         originPhysicalEpoch: cleanupAnchor.originPhysicalEpoch,
       });
+      const deliver = resident.sessionDispatch.effect.bind(resident.sessionDispatch);
+      resident.sessionDispatch.effect = async (connectionOrRequest, carried) => {
+        const request = carried ?? (connectionOrRequest as NanoHostSessionEffectRequest);
+        const result = carried
+          ? await deliver(connectionOrRequest, carried)
+          : await deliver(request);
+        // The outside receiver completes the original delete with the Sandbox it removed.
+        return request.kind === 'sandbox.delete'
+          ? { state: 'deleted', sandboxId: request.input.sandboxId }
+          : result;
+      };
       // Invoke the existing wider-cleanup producer with the resident's actual identities.
       await (
         resident.backend as unknown as {
@@ -6555,6 +6566,15 @@ describe('createConfiguredTurnExecutor', () => {
         },
         true
       );
+      const originalDelete = resident.effects.find((request) => request.kind === 'sandbox.delete');
+      expect(originalDelete).toMatchObject({
+        requestId: expect.any(String),
+        input: { sandboxId: created.input.sandboxId },
+      });
+      expect(readConsumedIdleDelete(resident.coreDb, cleanupAnchor)).toMatchObject({
+        kind: 'idle-deleted',
+        requestId: originalDelete!.requestId,
+      });
       captured.push(
         ...resident.effects.map((request) => ({ producer: 'runtime-reference', request }))
       );
