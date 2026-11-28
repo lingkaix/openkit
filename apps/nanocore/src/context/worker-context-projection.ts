@@ -66,6 +66,9 @@ export interface WorkerContextProjectionInput {
   readonly workspaceDb: WorkspaceDb;
   /** Thread whose immutable traces are inspected. */
   readonly threadId: string;
+  readonly readNativeBackendHandoff?: Parameters<
+    typeof createWorkerContextPackageAuthorityStepReader
+  >[0]['readNativeBackendHandoff'];
 }
 
 /**

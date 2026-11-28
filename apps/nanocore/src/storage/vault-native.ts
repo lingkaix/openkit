@@ -7,7 +7,8 @@ import {
   responsibleUserIdForActor,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import type Database from 'better-sqlite3';
 import { recordServerAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { requireCurrentDeploymentAdmin } from '../auth/access-token-store.js';
 import {
@@ -26,8 +27,17 @@ import {
   assertCurrentWorkerCredentialAuthority,
   readVaultRequesterAuthority,
 } from '../runtime/worker-credential-authority.js';
+import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { isServerMcpGrant, isServerMcpReference } from '../vault/server-mcp-authority.js';
-import { recordControlCommandRequestRecordInDb } from './command-request-records.js';
+import {
+  insertNanoHostEpochFenceReservation,
+  inspectNanoHostEpochFenceReceipt,
+  readNanoHostEpochFenceRecord,
+  recordControlCommandRequestRecordInDb,
+  vaultEpochFenceOccurrence,
+  vaultEpochMayAuthorizeWriter,
+  writeNanoHostEpochFenceReceipt,
+} from './command-request-records.js';
 import {
   ControlProductPreconditionError,
   decode,
@@ -36,6 +46,8 @@ import {
 } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import { bindCoreSqlite, bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
+import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import {
   NATIVE_THREAD_LOGIN_FEATURE,
   NativeThreadLoginSchema,
@@ -43,6 +55,7 @@ import {
 } from './native-thread-login.js';
 import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
 import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
+import { type StorageDecision, storageRequestId } from './storage-owner.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
   assertAllowedInjectionPaths,
@@ -63,6 +76,7 @@ import {
   type CreateVaultReferenceInput,
   type CreateVaultReferenceResult,
   type CreateVaultUseRecordInput,
+  decodeVaultCredentialWriterJson,
   getVaultGrant,
   getVaultInjectionPlan,
   getVaultInjectionReceipt,
@@ -81,6 +95,7 @@ import {
   requireVaultUseRecord,
   type VaultCredentialWriter,
   VaultCredentialWriterSchema,
+  type VaultEpochPlacement,
   VaultGrantNarrowingError,
   type VaultGrantRecord,
   type VaultInjectionPlanRecord,
@@ -89,6 +104,7 @@ import {
   type VaultUseDb,
   type VaultUseRecord,
   vaultCredentialWriterOf,
+  vaultNanoHostPeerScope,
 } from './vault-native-codecs.js';
 import type {
   PreparedControlVaultRead,
@@ -792,7 +808,13 @@ function changeVaultCredentialWriter(
   const writer = vaultCredentialWriterOf(reference);
   if (writer.generation !== input.expectedGeneration) throw credentialFamilyBusy();
   if (input.action === 'delegate') {
-    if (writer.mode !== 'core' || getVaultInjectionReceipt(db, input.receiptId))
+    if (
+      writer.mode !== 'core' ||
+      getVaultInjectionReceipt(db, input.receiptId) ||
+      (input.placement &&
+        input.placement.deploymentId !== readDataRootLayoutMarker(db.dataRoot).deploymentId) ||
+      !vaultEpochMayAuthorizeWriter(db, input.placement)
+    )
       throw credentialFamilyBusy();
     writeVaultCredentialWriter(
       db,
@@ -802,6 +824,7 @@ function changeVaultCredentialWriter(
         mode: 'gateway',
         holder: input.receiptId,
         state: 'pending',
+        ...(input.placement && { placement: input.placement }),
       },
       input.now
     );
@@ -849,57 +872,141 @@ function settleVaultCredentialWriter(
           state: 'active',
         }
       : {
+          ...writer,
           generation: nextWriterGeneration(writer),
-          mode: 'gateway',
-          holder: receiptId,
           state: 'fenced',
         }
   );
 }
 
-/** Applies unproved receipt revocation cascades without granting Core material authority. */
-function fenceVaultCredentialWriterReceipts(
-  db: CoreDb,
-  receiptIds: ReadonlySet<string>
-): ReadonlySet<string> {
-  const holders = new Set<string>();
-  const references = new Set<string>();
-  for (const receiptId of receiptIds) {
-    const receipt = getVaultInjectionReceipt(db, receiptId);
-    const grant = receipt && getVaultGrant(db, receipt.grantId);
-    if (grant) references.add(grant.vaultReferenceId);
-  }
-  for (const referenceId of references) {
-    const reference = requireVaultReference(db, referenceId);
-    const writer = vaultCredentialWriterOf(reference);
-    if (writer.mode === 'gateway' && receiptIds.has(writer.holder)) {
-      settleVaultCredentialWriter(db, reference, writer.holder, 'fenced');
-      holders.add(writer.holder);
+/** A scoped epoch census includes reservations that have not written a delivery receipt yet. */
+function vaultEpochHolders(db: CoreDb, placement: VaultEpochPlacement) {
+  const rows = db.sqlite
+    .prepare(`SELECT reference_id AS referenceId, credential_writer_json AS writer
+    FROM vault_references WHERE credential_writer_json IS NOT NULL`)
+    .all() as {
+    referenceId: string;
+    writer: string;
+  }[];
+  const holders: { referenceId: string; holder: string }[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const writer = decodeVaultCredentialWriterJson(row.writer);
+    if (writer.mode === 'core') continue;
+    if (!writer.placement) {
+      if (writer.state !== 'fenced') return null;
+      continue;
     }
+    if (
+      writer.placement.deploymentId !== placement.deploymentId ||
+      writer.placement.runtimeTargetId !== placement.runtimeTargetId ||
+      writer.placement.physicalEpoch !== placement.physicalEpoch
+    )
+      continue;
+    if (writer.placement.generation !== placement.generation) {
+      if (writer.state !== 'fenced') return null;
+      continue;
+    }
+    if (seen.has(writer.holder)) return null;
+    seen.add(writer.holder);
+    holders.push({ referenceId: row.referenceId, holder: writer.holder });
   }
   return holders;
 }
 
-/** Settles holder receipts from one invalidated physical Epoch on the same Core transaction. */
+/** Closes writer admission and captures the exact census before NanoHost stages its final intent. */
+export function reserveVaultEpochFenceInDb(
+  db: CoreDb,
+  placement: VaultEpochPlacement,
+  completeHistory: boolean,
+  verifyRetiringPlacement: (original: VaultEpochPlacement) => boolean
+): StorageDecision<NanoHostEpochInvalidation> {
+  assertControlProductWriter(db.sqlite);
+  if (readDataRootLayoutMarker(db.dataRoot).deploymentId !== placement.deploymentId)
+    return { state: 'conflict' };
+  if (!verifyRetiringPlacement(placement)) return { state: 'unknown' };
+  const occurrence = vaultEpochFenceOccurrence(placement);
+  const requestId = storageRequestId(occurrence);
+  const existing = readNanoHostEpochFenceRecord(db, requestId);
+  if (existing.state === 'reserved') return { state: 'settled', receipt: existing.intent };
+  if (existing.state === 'settled') return { state: 'settled', receipt: existing.receipt.intent };
+  if (existing.state === 'unknown' || !completeHistory) return { state: 'unknown' };
+  let holders: ReturnType<typeof vaultEpochHolders>;
+  try {
+    holders = vaultEpochHolders(db, placement);
+  } catch {
+    return { state: 'unknown' };
+  }
+  if (!holders || holders.length > 4096 || !vaultEpochMayAuthorizeWriter(db, placement))
+    return { state: 'unknown' };
+  const target = {
+    runtimeTargetId: placement.runtimeTargetId,
+    physicalEpoch: placement.physicalEpoch,
+    holderReceiptIds: holders.map(({ holder }) => holder).sort(),
+  };
+  const intent = {
+    ...occurrence,
+    target,
+    requestId,
+    expectedGeneration: placement.generation,
+    inputDigest: sha256CanonicalJson(target),
+  };
+  insertNanoHostEpochFenceReservation(db, intent);
+  return { state: 'settled', receipt: intent };
+}
+
+/** Fences the exact complete predecessor set and retains the original epoch receipt in one Core commit. */
+export function fenceNanoHostEpochInDb(
+  db: CoreDb,
+  intent: NanoHostEpochInvalidation,
+  completeHistory: boolean,
+  verifyInvalidation: (original: NanoHostEpochInvalidation) => boolean
+): StorageDecision<NanoHostEpochReceipt> {
+  assertControlProductWriter(db.sqlite);
+  if (intent.deploymentId !== readDataRootLayoutMarker(db.dataRoot).deploymentId)
+    return { state: 'conflict' };
+  const prior = inspectNanoHostEpochFenceReceipt(db, intent, completeHistory);
+  if (prior.state !== 'absent') return prior;
+  const reservation = readNanoHostEpochFenceRecord(db, intent.requestId);
+  if (
+    intent.expectedGeneration === null ||
+    reservation.state !== 'reserved' ||
+    !verifyInvalidation(intent)
+  )
+    return { state: 'unknown' };
+  const placement = {
+    deploymentId: intent.deploymentId,
+    runtimeTargetId: intent.target.runtimeTargetId,
+    physicalEpoch: intent.target.physicalEpoch,
+    generation: intent.expectedGeneration,
+  };
+  let observed: ReturnType<typeof vaultEpochHolders>;
+  try {
+    observed = vaultEpochHolders(db, placement);
+  } catch {
+    return { state: 'unknown' };
+  }
+  const originalHolders = new Set(reservation.intent.target.holderReceiptIds);
+  if (!observed || observed.some(({ holder }) => !originalHolders.has(holder)))
+    return { state: 'unknown' };
+  const revoke =
+    db.sqlite.prepare(`UPDATE vault_injection_receipts SET revocation_status='stale-session'
+    WHERE receipt_id=? AND revocation_status='active'`);
+  for (const { referenceId, holder } of observed) {
+    settleVaultCredentialWriter(db, requireVaultReference(db, referenceId), holder, 'fenced');
+  }
+  for (const holder of originalHolders) revoke.run(holder);
+  return { state: 'settled', receipt: writeNanoHostEpochFenceReceipt(db, intent) };
+}
+
+/** The closed legacy RuntimeTarget path cannot make an independently verified epoch decision. */
 export function fenceVaultCredentialWritersForEpoch(
   db: CoreDb,
-  targetId: string,
-  physicalEpoch: string
-): void {
+  _targetId: string,
+  _physicalEpoch: string
+): never {
   assertControlProductWriter(db.sqlite);
-  const receipts = db.sqlite
-    .prepare(`SELECT r.receipt_id AS receiptId FROM vault_injection_receipts r
-      JOIN agent_session_runtime_bindings b ON b.agent_session_id = r.agent_session_id
-      JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-      JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-      WHERE s.runtime_target_id = ? AND s.origin_physical_epoch = ?`)
-    .all(targetId, physicalEpoch) as { receiptId: string }[];
-  const receiptIds = new Set(receipts.map((receipt) => receipt.receiptId));
-  const holders = fenceVaultCredentialWriterReceipts(db, receiptIds);
-  const revoke = db.sqlite.prepare(
-    "UPDATE vault_injection_receipts SET revocation_status='stale-session' WHERE receipt_id=? AND revocation_status='active'"
-  );
-  for (const receiptId of holders) revoke.run(receiptId);
+  throw new ControlProductPreconditionError();
 }
 
 /** Repeats the exact pending holder and current use authority in the receipt transaction. */
@@ -923,6 +1030,7 @@ function activateVaultCredentialWriter(
   }
   if (
     writer.state !== 'pending' ||
+    !vaultEpochMayAuthorizeWriter(db, writer.placement) ||
     writer.holder !== input.receiptId ||
     input.expectedVersion !== reference.currentVersion ||
     input.expectedWriterGeneration !== writer.generation ||
@@ -976,6 +1084,12 @@ function completeVaultBindingRevocation(
     .run(input.planId);
 }
 
+/** Query-only authority held by the existing admitted owner during activation. */
+interface HarnessLoginPeers {
+  readonly core: CoreDb;
+  readonly native: Database.Database;
+}
+
 /** Runs one original Vault SQL stage inside its admitted savepoint; no material or external effect is owned here. */
 export function applyControlVault(
   db: CoreDb | WorkspaceDb,
@@ -983,6 +1097,7 @@ export function applyControlVault(
   nativeRead?: {
     readonly prepared: PreparedNativeVaultRead | undefined;
     readonly policyState: NativeRuntimePolicyPublication | undefined;
+    readonly nanoHost?: HarnessLoginPeers;
     readonly policyIdentity?:
       | import('./control-store-worker-protocol.js').ControlPolicyGrant['policy']
       | undefined;
@@ -1000,9 +1115,19 @@ export function applyControlVault(
       request.record.loginBinding) ||
     (request.kind === 'reference-login-state' && 'coreConfirmedQuarantine' in request.record)
   ) {
-    if (db.scope !== 'core' || !nativeRead?.prepared || 'kind' in nativeRead.prepared)
+    if (
+      db.scope !== 'core' ||
+      !nativeRead?.prepared ||
+      'kind' in nativeRead.prepared ||
+      (vaultNanoHostPeerScope(request) === 'core' && !nativeRead.nanoHost?.native.readonly)
+    )
       throw new ControlProductPreconditionError();
-    nativeRead.prepared.assertCurrent(db, input, nativeRead.policyState);
+    nativeRead.prepared.assertCurrent(
+      db,
+      input,
+      nativeRead.policyState,
+      nativeRead.nanoHost?.native
+    );
     initialWorkspace = nativeRead.prepared.workspaceDb;
     initialPackage = nativeRead.prepared.consumerPackage;
   }
@@ -1019,10 +1144,11 @@ export function applyControlVault(
       !prepared ||
       !('kind' in prepared) ||
       prepared.kind !== 'login-activation' ||
-      !nativeRead?.policyIdentity
+      !nativeRead?.policyIdentity ||
+      !nativeRead.nanoHost
     )
       throw new ControlProductPreconditionError();
-    prepared.assertCurrent(db, input, nativeRead.policyIdentity);
+    prepared.assertCurrent(db, input, nativeRead.policyIdentity, nativeRead.nanoHost.native);
     activationRead = prepared;
   }
   if (
@@ -1054,10 +1180,14 @@ export function applyControlVault(
   } else if (request.kind === 'use-create') {
     result = { kind: request.kind, value: createVaultUseRecord(db, definedFields(request.record)) };
   } else if (request.kind === 'thread-login-remove') {
-    applyHarnessLoginRemoval(db, request);
+    if (!nativeRead?.nanoHost || !nativeRead.nanoHost.native.readonly)
+      throw new ControlProductPreconditionError();
+    applyHarnessLoginRemoval(db, request, nativeRead.nanoHost);
     result = { kind: request.kind, value: null };
   } else if (request.kind === 'thread-login-activate') {
-    applyHarnessLoginNativeEffect(db, request, activationRead);
+    if (!nativeRead?.nanoHost || !nativeRead.nanoHost.native.readonly)
+      throw new ControlProductPreconditionError();
+    applyHarnessLoginNativeEffect(db, request, activationRead, nativeRead.nanoHost);
     result = { kind: request.kind, value: null };
   } else if (request.kind === 'reference-login-observe') {
     const value = applyHarnessLoginNativeEffect(db, request);
@@ -1768,45 +1898,39 @@ type Effect = Extract<
  */
 function applyHarnessLoginRemoval(
   db: CoreDb | WorkspaceDb,
-  input: Extract<ControlVaultInput, { kind: 'thread-login-remove' }>
+  input: Extract<ControlVaultInput, { kind: 'thread-login-remove' }>,
+  peers: HarnessLoginPeers
 ): null {
   if (db.scope !== 'workspace' || db.workspaceId !== input.record.workspaceId)
     throw new Error('Native Login removal scope conflicts.');
-  const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-  const reader = openControlStoreProductReadHandle(scope.path, scope.owner);
-  try {
-    const coreDb = bindCoreSqlite(reader.sqlite, db.dataRoot);
-    const now = requireNanoHostLoginRemoval(coreDb, input.record);
-    const owner = { kind: 'workspace' as const, workspaceId: db.workspaceId };
-    const thread = readProduct(db.sqlite, owner, 'thread', input.record.threadId);
-    if (!thread) throw new Error('Native Login removal Thread is unavailable.');
-    const previous =
-      thread.record.login === undefined
-        ? undefined
-        : NativeThreadLoginSchema.parse(thread.record.login);
-    if ((previous?.referenceId ?? null) !== input.record.expectedReferenceId)
-      throw new Error('Native Login removal affinity changed.');
-    if (!previous?.referenceId) return null;
-    const raw = db.sqlite
-      .prepare('SELECT record_json FROM control_threads WHERE id=? AND revision=?')
-      .get(input.record.threadId, thread.revision) as { record_json: string } | undefined;
-    if (!raw) throw new Error('Native Login removal revision changed.');
-    const replacement = {
-      ...JSON.parse(raw.record_json),
-      login: nextNativeThreadLogin(previous, null, now),
-      requiredFeatures: [...THREAD_REQUIRED_FEATURES, NATIVE_THREAD_LOGIN_FEATURE],
-    };
-    decode('thread', replacement, owner);
-    const changed = db.sqlite
-      .prepare(
-        'UPDATE control_threads SET revision=revision+1,record_json=? WHERE id=? AND revision=?'
-      )
-      .run(JSON.stringify(replacement), input.record.threadId, thread.revision);
-    if (changed.changes !== 1) throw new Error('Native Login removal revision changed.');
-    return null;
-  } finally {
-    reader.close();
-  }
+  const now = requireNanoHostLoginRemoval(peers.core, input.record, { sqlite: peers.native });
+  const owner = { kind: 'workspace' as const, workspaceId: db.workspaceId };
+  const thread = readProduct(db.sqlite, owner, 'thread', input.record.threadId);
+  if (!thread) throw new Error('Native Login removal Thread is unavailable.');
+  const previous =
+    thread.record.login === undefined
+      ? undefined
+      : NativeThreadLoginSchema.parse(thread.record.login);
+  if ((previous?.referenceId ?? null) !== input.record.expectedReferenceId)
+    throw new Error('Native Login removal affinity changed.');
+  if (!previous?.referenceId) return null;
+  const raw = db.sqlite
+    .prepare('SELECT record_json FROM control_threads WHERE id=? AND revision=?')
+    .get(input.record.threadId, thread.revision) as { record_json: string } | undefined;
+  if (!raw) throw new Error('Native Login removal revision changed.');
+  const replacement = {
+    ...JSON.parse(raw.record_json),
+    login: nextNativeThreadLogin(previous, null, now),
+    requiredFeatures: [...THREAD_REQUIRED_FEATURES, NATIVE_THREAD_LOGIN_FEATURE],
+  };
+  decode('thread', replacement, owner);
+  const changed = db.sqlite
+    .prepare(
+      'UPDATE control_threads SET revision=revision+1,record_json=? WHERE id=? AND revision=?'
+    )
+    .run(JSON.stringify(replacement), input.record.threadId, thread.revision);
+  if (changed.changes !== 1) throw new Error('Native Login removal revision changed.');
+  return null;
 }
 
 /**
@@ -1817,7 +1941,8 @@ function applyHarnessLoginRemoval(
 function applyHarnessLoginNativeEffect(
   db: CoreDb | WorkspaceDb,
   input: Effect,
-  prepared?: PreparedHarnessLoginActivationRead
+  prepared?: PreparedHarnessLoginActivationRead,
+  activation?: HarnessLoginPeers
 ): VaultReferenceRecord | null {
   const replacing =
     input.kind === 'thread-login-activate' && input.record.replacement !== undefined;
@@ -1829,18 +1954,15 @@ function applyHarnessLoginNativeEffect(
     db.scope === 'core'
       ? { kind: 'workspace' as const, workspaceId: context.workspaceId }
       : { kind: 'server' as const };
-  const reader = prepared
+  const reader = activation
     ? undefined
     : (() => {
         const scope = nativeProductScope(db.dataRoot, otherScope);
         return openControlStoreProductReadHandle(scope.path, scope.owner);
       })();
   try {
-    const coreDb = prepared
-      ? prepared.coreDb
-      : db.scope === 'core'
-        ? db
-        : bindCoreSqlite(reader!.sqlite, db.dataRoot);
+    const coreDb =
+      activation?.core ?? (db.scope === 'core' ? db : bindCoreSqlite(reader!.sqlite, db.dataRoot));
     const workspaceDb =
       db.scope === 'workspace'
         ? db
@@ -1855,7 +1977,12 @@ function applyHarnessLoginNativeEffect(
       return refuse();
     const admissionNow = new Date().toISOString();
     if (record.now > admissionNow) return refuse();
-    requireHarnessLoginBinding(coreDb, context, admissionNow);
+    requireHarnessLoginBinding(
+      coreDb,
+      context,
+      admissionNow,
+      activation ? { sqlite: activation.native } : undefined
+    );
     const snapshot = AgentEnvironmentPackageSchema.parse(
       prepared
         ? prepared.consumerPackage
@@ -1871,6 +1998,9 @@ function applyHarnessLoginNativeEffect(
       original.threadId !== context.threadId ||
       original.agentSessionId !== context.agentSessionId ||
       original.turnId !== context.turnId ||
+      (activation &&
+        original.requestId !==
+          requireSchedulerExecutionAttemptAdmissionContext(coreDb, context.leaseId).requestId) ||
       snapshot.llm.mode !== 'harness'
     )
       return refuse();

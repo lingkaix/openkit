@@ -277,7 +277,7 @@ export async function startIsolatedWebStack(
       );
       web = webChild;
       let webStdout = '';
-      let webStderr = '';
+      let webFailureCode = 'web.reason-unavailable';
       let webInstanceOwnsPort = false;
       webChild.stdout.on('data', (bytes: Buffer) => {
         webStdout = `${webStdout}${bytes.toString('utf8')}`.slice(-4_000);
@@ -286,13 +286,11 @@ export async function startIsolatedWebStack(
         }
       });
       webChild.stderr.on('data', (bytes: Buffer) => {
-        webStderr = `${webStderr}${bytes.toString('utf8')}`.slice(-4_000);
+        if (bytes.toString('utf8').includes(`Port ${webPort} is already in use`))
+          webFailureCode = 'web.listener-in-use';
       });
       const webOwnsPort = () => webInstanceOwnsPort;
-      const webFailureDetail = () => {
-        const tail = webStderr.trim().split('\n').slice(-8).join('\n').trim();
-        return tail ? `stderr tail:\n${tail}` : undefined;
-      };
+      const webFailureDetail = () => webFailureCode;
       try {
         await waitForHttp(webUrl, webChild, webOwnsPort, webFailureDetail);
         await waitForHttp(`${webUrl}/src/main.tsx`, webChild, webOwnsPort, webFailureDetail);

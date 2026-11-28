@@ -2,6 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ThreadSchema } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
 import type { z } from 'zod';
 import type { ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
 import { readRuntimeConfigPolicySource } from '../config/runtime-config-files.js';
@@ -55,7 +56,8 @@ export interface PreparedControlVaultRead {
   assertCurrent(
     coreDb: CoreDb,
     input: ControlVaultInput,
-    policyState: NativeRuntimePolicyPublication | undefined
+    policyState: NativeRuntimePolicyPublication | undefined,
+    native?: Database.Database
   ): void;
   /** Idempotently closes this preparation's actual readonly Workspace handle. */
   close(): void;
@@ -70,7 +72,8 @@ export interface PreparedHarnessLoginActivationRead {
   assertCurrent(
     db: WorkspaceDb,
     input: ControlVaultInput,
-    policy: ControlPolicyGrant['policy']
+    policy: ControlPolicyGrant['policy'],
+    native: Database.Database
   ): void;
   close(): void;
 }
@@ -79,18 +82,20 @@ type PreparedVaultPolicyRead = Omit<PreparedControlVaultRead, 'assertCurrent'> &
   assertCurrent(
     core: CoreDb,
     input: ControlVaultInput,
-    identity: ControlPolicyGrant['policy']
+    identity: ControlPolicyGrant['policy'],
+    native?: Database.Database
   ): void;
 };
 
 /** Preserves the initial stages' actual Core transaction and active publication authority. */
 export async function prepareControlVaultRead(
   coreDb: CoreDb,
-  input: ControlVaultInput
+  input: ControlVaultInput,
+  readNative?: <Value>(read: (sqlite: Database.Database) => Value) => Value
 ): Promise<PreparedControlVaultRead | undefined> {
   if (input.kind === 'thread-login-activate' && input.record.loginBinding)
     throw new ControlProductPreconditionError();
-  const read = await prepareVaultPolicyRead(coreDb, input);
+  const read = await prepareVaultPolicyRead(coreDb, input, undefined, readNative);
   if (!read) return undefined;
   return {
     workspaceDb: read.workspaceDb,
@@ -99,16 +104,21 @@ export async function prepareControlVaultRead(
     },
     sampleHead: read.sampleHead,
     close: read.close,
-    assertCurrent(actual, command, publication) {
+    assertCurrent(actual, command, publication, native) {
       if (!actual.sqlite.inTransaction || publication?.state !== 'active' || !publication.identity)
         throw new ControlProductPreconditionError();
-      read.assertCurrent(actual, command, {
-        serverRevision: publication.identity.serverRevision,
-        workspaceRevision:
-          publication.identity.workspaceRevisions.find(
-            (entry) => entry.workspaceId === read.workspaceDb.workspaceId
-          )?.revision ?? null,
-      });
+      read.assertCurrent(
+        actual,
+        command,
+        {
+          serverRevision: publication.identity.serverRevision,
+          workspaceRevision:
+            publication.identity.workspaceRevisions.find(
+              (entry) => entry.workspaceId === read.workspaceDb.workspaceId
+            )?.revision ?? null,
+        },
+        native
+      );
     },
   };
 }
@@ -117,7 +127,8 @@ export async function prepareControlVaultRead(
 export async function prepareHarnessLoginActivationRead(
   db: WorkspaceDb,
   input: Extract<ControlVaultInput, { kind: 'thread-login-activate' }>,
-  coreDb: CoreDb
+  coreDb: CoreDb,
+  readNative: <Value>(read: (sqlite: Database.Database) => Value) => Value
 ): Promise<PreparedHarnessLoginActivationRead> {
   const { record } = input;
   const binding = record.loginBinding;
@@ -147,7 +158,7 @@ export async function prepareHarnessLoginActivationRead(
     binding.reference.login?.accountId !== record.accountId
   )
     throw new ControlProductPreconditionError();
-  const read = await prepareVaultPolicyRead(coreDb, input, db);
+  const read = await prepareVaultPolicyRead(coreDb, input, db, readNative);
   if (!read) throw new ControlProductPreconditionError();
   return {
     kind: 'login-activation',
@@ -157,10 +168,10 @@ export async function prepareHarnessLoginActivationRead(
     },
     sampleHead: read.sampleHead,
     close: read.close,
-    assertCurrent(actual, command, policy) {
+    assertCurrent(actual, command, policy, native) {
       if (actual !== db || !db.sqlite.inTransaction || coreDb.sqlite.inTransaction)
         throw new ControlProductPreconditionError();
-      read.assertCurrent(coreDb, command, policy);
+      read.assertCurrent(coreDb, command, policy, native);
     },
   };
 }
@@ -199,7 +210,8 @@ function databaseIdentity(path: string, sqlite?: CoreDb['sqlite']): string {
 async function prepareVaultPolicyRead(
   coreDb: CoreDb,
   input: ControlVaultInput,
-  committingWorkspace?: WorkspaceDb
+  committingWorkspace?: WorkspaceDb,
+  readNative?: <Value>(read: (sqlite: Database.Database) => Value) => Value
 ): Promise<PreparedVaultPolicyRead | undefined> {
   const parsed = ControlVaultInputSchema.parse(input);
   const quarantine =
@@ -361,13 +373,21 @@ async function prepareVaultPolicyRead(
       workspaceId,
       consumer.snapshotId
     );
-    if (binding.replacement)
-      initialReplacement = assertHarnessLoginReplacement(
-        coreDb,
-        workspaceDb,
-        consumerRecord.snapshot,
-        binding.replacement
-      );
+    const readReplacement = (replacement: NonNullable<typeof binding.replacement>) =>
+      readNative
+        ? readNative((sqlite) =>
+            assertHarnessLoginReplacement(
+              coreDb,
+              workspaceDb,
+              consumerRecord.snapshot,
+              replacement,
+              {
+                sqlite,
+              }
+            )
+          )
+        : assertHarnessLoginReplacement(coreDb, workspaceDb, consumerRecord.snapshot, replacement);
+    if (binding.replacement) initialReplacement = readReplacement(binding.replacement);
     const callerRecord =
       caller.kind === 'worker'
         ? caller.lineage.packageSnapshotId === consumer.snapshotId
@@ -456,12 +476,7 @@ async function prepareVaultPolicyRead(
         )
           throw new ControlProductPreconditionError();
         if (binding.replacement) {
-          const current = assertHarnessLoginReplacement(
-            coreDb,
-            workspaceDb,
-            consumerRecord.snapshot,
-            binding.replacement
-          );
+          const current = readReplacement(binding.replacement);
           if (!isDeepStrictEqual(current, initialReplacement))
             throw new ControlProductPreconditionError();
           replacementRead = current;
@@ -471,7 +486,8 @@ async function prepareVaultPolicyRead(
       assertCurrent(
         actualCore: CoreDb,
         actualInput: ControlVaultInput,
-        policyIdentity: ControlPolicyGrant['policy']
+        policyIdentity: ControlPolicyGrant['policy'],
+        native?: Database.Database
       ) {
         assertOpen();
         const sampled = head;
@@ -517,13 +533,17 @@ async function prepareVaultPolicyRead(
             binding.replacement,
             replacementRead,
             consumerRecord.snapshot,
-            new Date().toISOString()
+            new Date().toISOString(),
+            native ? { sqlite: native } : undefined
           );
           PolicyInterception.assertVaultStorageAudience(
             actualCore,
             workspaceDb,
             consumerRecord.snapshot,
-            proof.workspaceDocument
+            proof.workspaceDocument,
+            native
+              ? (read) => ({ state: 'ready', owner: 'nanohost', value: read(native) })
+              : undefined
           );
         }
       },

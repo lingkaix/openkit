@@ -9,8 +9,10 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Worker, type WorkerOptions } from 'node:worker_threads';
 import type { JsonOperationId } from '@openkit/app-api-schemas';
 import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import { expect, it, onTestFinished, vi } from 'vitest';
@@ -31,10 +33,6 @@ import { OperationError } from './operation-error.js';
 import { closeRetrievalServices } from './retrieval-service.js';
 import { recordAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-ledger.js';
 import { commandInputHash } from './runtime/idempotent-command.js';
-import {
-  allocateNanoHostRuntimeTargetConnectionGeneration,
-  upsertNanoHostRuntimeTarget,
-} from './runtime/nanohost-runtime-target.js';
 import {
   markWorkerBackendWorkspaceHandoffComplete,
   recordWorkerBackendSessionMaterializing,
@@ -61,16 +59,93 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb } from './storage/db.js';
+import { openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
 import { agentSessionsRoot } from './storage/workspace-file-records.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from './test-support/agent-environment.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { transitionTestNativeRuntimeTargetFields } from './test-support/native-environment.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { selectQueuedThreadMaterialRevision } from './workspace-materials.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+
+const schemaHandoffCut = vi.hoisted(() => ({
+  gate: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)),
+  mutate: undefined as (() => void) | undefined,
+  error: undefined as unknown,
+}));
+
+// Fence only the original schema SQL savepoint after its real forecast and history publication.
+vi.mock('node:worker_threads', async (load) => {
+  const native = await load<typeof import('node:worker_threads')>();
+  return {
+    ...native,
+    Worker: class extends native.Worker {
+      constructor(filename: string | URL, options?: WorkerOptions) {
+        const hook = `
+          const { parentPort, workerData } = require('node:worker_threads');
+          const Database = require(workerData.databaseModule);
+          const gate = workerData.schemaHandoffGate;
+          let schema;
+          let forecastApproved = false;
+          parentPort.on('message', (frame) => {
+            if (frame.operation === 'schema-application') schema = frame;
+            if (schema && frame.operation === 'physical-forecast' &&
+                frame.id === schema.id && frame.decision === 'admitted') forecastApproved = true;
+          });
+          const exec = Database.prototype.exec;
+          Database.prototype.exec = function(sql) {
+            if (sql === 'SAVEPOINT control_transition' && forecastApproved &&
+                schema.database === 'workspace:' + this.name &&
+                Atomics.compareExchange(gate, 0, 1, 2) === 1) {
+              parentPort.postMessage({ schemaHandoffFinalCut: true });
+              if (Atomics.wait(gate, 0, 2, 5000) === 'timed-out')
+                throw new Error('Test Native handoff write did not finish at the final cut.');
+            }
+            return exec.call(this, sql);
+          };
+        `;
+        super(
+          hook +
+            (options?.eval ? String(filename) : `import(${JSON.stringify(String(filename))});`),
+          {
+            ...options,
+            eval: true,
+            workerData: {
+              ...((options?.workerData ?? {}) as object),
+              databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
+              schemaHandoffGate: schemaHandoffCut.gate,
+            },
+          }
+        );
+        const emit = this.emit.bind(this);
+        this.emit = ((event: string | symbol, ...args: unknown[]) => {
+          if (
+            event === 'message' &&
+            (args[0] as { schemaHandoffFinalCut?: true } | null)?.schemaHandoffFinalCut
+          ) {
+            try {
+              schemaHandoffCut.mutate?.();
+            } catch (error) {
+              schemaHandoffCut.error = error;
+            } finally {
+              Atomics.store(schemaHandoffCut.gate, 0, 3);
+              Atomics.notify(schemaHandoffCut.gate, 0);
+            }
+            return true;
+          }
+          return emit(event, ...args);
+        }) as native.Worker['emit'];
+      }
+    },
+  };
+});
 
 /** Computes the digest independently from the command and revision owners. */
 function digest(content: string): string {
@@ -508,13 +583,13 @@ async function preparedMaterial(
     agentId: agentSetup.manifest.id,
     agentSessionId,
   });
-  const target = await allocateNanoHostRuntimeTargetConnectionGeneration(f.coreDb, {
+  const target = await transitionTestNativeRuntimeTargetFields('allocate', f.coreDb, {
     deploymentId: 'fixture-deployment',
     identityId: 'fixture-host',
     observedAt: timestamp,
     targetId: 'fixture-target',
   });
-  await upsertNanoHostRuntimeTarget(f.coreDb, {
+  await transitionTestNativeRuntimeTargetFields('ready', f.coreDb, {
     ...target,
     freshEmpty: true,
     observedAt: timestamp,
@@ -808,6 +883,168 @@ it('requires the real selected Artifact original for first S39 acceptance and pr
   ).toEqual(artifact);
 });
 
+/** Prepares an exact public schema request over the original accepted Material trace. */
+async function prepareMaterialSchemaApplication(
+  p: Awaited<ReturnType<typeof preparedMaterial>>,
+  comment: string
+) {
+  const {
+    f,
+    preparedContext: { workspaceRoot },
+  } = p;
+  const knowledgeBaseId = readDefaultKnowledgeBaseId({
+    dataRoot: f.root,
+    scope: { kind: 'workspace', workspaceId: f.workspace.id },
+  });
+  const select = () =>
+    readWorkspaceNotebookSelection({ workspaceDb: f.db, workspaceRoot, knowledgeBaseId });
+  const fileAdmission = new FileStorageAdmission(f.root, () => 0n);
+  getControlStoreWorkerClient().setFileStorageAdmission(f.root, fileAdmission);
+  const invoke = createOperationInvocation({
+    coreDb: f.coreDb,
+    store: f.store,
+    dataRoot: f.root,
+    fileAdmission,
+    inflightCommands: new WeakMap(),
+    runtimeConfigManager: createRuntimeConfigManager({
+      dataRoot: f.root,
+      captureCoverage: f.store,
+    }),
+    repositoryWorkspaceDb: (id) => openWorkspaceDb(f.root, id),
+  });
+  const entry = { kind: 'public', actor: { kind: 'session', userId: f.userId } } as const;
+  const selected = select();
+  const candidate = `${selected.scopeSchemaText.trimEnd()}\n# ${comment}\n`;
+  const reviewed = await invoke(
+    'knowledge.schema.preview',
+    {
+      workspaceId: f.workspace.id,
+      requestId: randomUUID(),
+      baseRevision: selected.head.notebookCommit,
+      schemaText: candidate,
+    },
+    entry
+  );
+  const requestId = randomUUID();
+  const apply = () =>
+    invoke(
+      'knowledge.schema.apply',
+      {
+        workspaceId: f.workspace.id,
+        requestId,
+        baseRevision: reviewed.notebookRevision,
+        schemaText: candidate,
+        reviewedReport: reviewed,
+      },
+      entry
+    );
+  return { select, selected, candidate, reviewed, requestId, apply, workspaceRoot };
+}
+
+it.each(['retired opening', 'late Native handoff change'] as const)(
+  'keeps the original Material schema request uncommitted after %s',
+  async (fault) => {
+    const p = await preparedMaterial({ includeArtifact: true });
+    const { f } = p;
+    const accepted = await p.accept();
+    expect(p.verify()).toEqual(accepted);
+    const { select, selected, candidate, reviewed, requestId, apply, workspaceRoot } =
+      await prepareMaterialSchemaApplication(p, fault);
+    expect(reviewed.inventoryComplete).toBe(true);
+    let observedCut = false;
+    const client = getControlStoreWorkerClient();
+    const database = `server-owner:${serverStoragePath(f.root, 'nanohost')}`;
+    const queued = Promise.withResolvers<() => void>();
+    const post = Worker.prototype.postMessage;
+    const capture = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+      this: Worker,
+      ...args: Parameters<Worker['postMessage']>
+    ) {
+      const frame = args[0] as { operation?: string };
+      if (fault === 'retired opening' && !observedCut && frame.operation === 'schema-application') {
+        observedCut = true;
+        queued.resolve(() => post.apply(this, args));
+      } else post.apply(this, args);
+    });
+    if (fault === 'late Native handoff change') {
+      schemaHandoffCut.error = undefined;
+      schemaHandoffCut.mutate = () => {
+        observedCut = true;
+        // The cut is after writing the original forecasted history but before its SQL reference.
+        expect(
+          existsSync(
+            join(
+              workspaceRoot,
+              'knowledge',
+              'schema',
+              'history',
+              `${digest(candidate).slice(7)}.yaml`
+            )
+          )
+        ).toBe(true);
+        mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+          expect(
+            sqlite
+              .prepare(`UPDATE worker_backend_sessions SET workspace_handoff_state='pending'
+            WHERE package_snapshot_id=? AND workspace_handoff_state='complete'`)
+              .run(accepted.packageSnapshotId).changes
+          ).toBe(1);
+        });
+      };
+      Atomics.store(schemaHandoffCut.gate, 0, 1);
+    }
+    const pending = apply().then(
+      (value) => ({ state: 'committed' as const, value }),
+      (error: unknown) => ({ state: 'refused' as const, error })
+    );
+    let forward: (() => void) | undefined;
+    const audit = () =>
+      listSqliteAuditEvents(f.db.sqlite, f.workspace.id).filter(
+        (row) => row.requestId === requestId
+      );
+    const receipt = () =>
+      f.store.getCommandRequest(
+        'knowledge.schema.apply',
+        requestId,
+        { workspaceId: f.workspace.id, actorId: f.userId },
+        f.db
+      );
+    try {
+      if (fault === 'retired opening') {
+        forward = await Promise.race([
+          queued.promise,
+          pending.then(() => {
+            throw new Error('Schema returned before its original command queued.');
+          }),
+        ]);
+        await client.close(database);
+        await openAdmittedTestNanoHost(f.coreDb);
+        forward();
+        forward = undefined;
+      }
+      const outcome = await pending;
+      expect(schemaHandoffCut.error).toBeUndefined();
+      expect(observedCut).toBe(true);
+      expect(outcome.state).toBe('refused');
+      expect(select().head).toEqual(selected.head);
+      expect(audit()).toEqual([]);
+      expect(receipt()).toBeNull();
+      if (fault === 'retired opening') {
+        const applied = await apply();
+        await client.close(database);
+        await expect(apply()).resolves.toEqual(applied);
+      }
+    } finally {
+      forward?.();
+      capture.mockRestore();
+      schemaHandoffCut.mutate = undefined;
+      schemaHandoffCut.error = undefined;
+      Atomics.store(schemaHandoffCut.gate, 0, 0);
+      await pending;
+    }
+  }
+);
+
 it('recomputes schema impact when an absent named AEP becomes unreadable in another real retained Session', async () => {
   const p = await preparedMaterial({ includeArtifact: true });
   const { f } = p;
@@ -875,45 +1112,10 @@ it('recomputes schema impact when an absent named AEP becomes unreadable in anot
   expect(existsSync(absentAepPath)).toBe(false);
   expect(p.verify()).toEqual(accepted);
 
-  const workspaceRoot = p.preparedContext.workspaceRoot;
-  const knowledgeBaseId = readDefaultKnowledgeBaseId({
-    dataRoot: f.root,
-    scope: { kind: 'workspace', workspaceId: f.workspace.id },
-  });
-  const select = () =>
-    readWorkspaceNotebookSelection({ workspaceDb: f.db, workspaceRoot, knowledgeBaseId });
-  const fileAdmission = new FileStorageAdmission(f.root, () => 0n);
-  getControlStoreWorkerClient().setFileStorageAdmission(f.root, fileAdmission);
-  const invoke = createOperationInvocation({
-    coreDb: f.coreDb,
-    store: f.store,
-    dataRoot: f.root,
-    fileAdmission,
-    inflightCommands: new WeakMap(),
-    runtimeConfigManager: createRuntimeConfigManager({
-      dataRoot: f.root,
-      captureCoverage: f.store,
-    }),
-    repositoryWorkspaceDb: (id) => openWorkspaceDb(f.root, id),
-  });
-  const entry = { kind: 'public', actor: { kind: 'session', userId: f.userId } } as const;
-  const selected = select();
-  const candidate = `${selected.scopeSchemaText.trimEnd()}
-# Real strict S39 named AEP absence.
-`;
-  const reviewed = await invoke(
-    'knowledge.schema.preview',
-    {
-      workspaceId: f.workspace.id,
-      requestId: randomUUID(),
-      baseRevision: selected.head.notebookCommit,
-      schemaText: candidate,
-    },
-    entry
-  );
+  const { select, selected, reviewed, requestId, apply, workspaceRoot } =
+    await prepareMaterialSchemaApplication(p, 'Real strict S39 named AEP absence.');
   expect(reviewed.inventoryComplete).toBe(true);
   expect(reviewed.dependencyInventory.every((row) => row.complete)).toBe(true);
-  const requestId = randomUUID();
   const historyRoot = join(workspaceRoot, 'knowledge', 'schema', 'history');
   const history = () =>
     existsSync(historyRoot)
@@ -946,19 +1148,7 @@ it('recomputes schema impact when an absent named AEP becomes unreadable in anot
     rmSync(absentAepPath, { force: true });
   });
   try {
-    const [outcome] = await Promise.allSettled([
-      invoke(
-        'knowledge.schema.apply',
-        {
-          workspaceId: f.workspace.id,
-          requestId,
-          baseRevision: reviewed.notebookRevision,
-          schemaText: candidate,
-          reviewedReport: reviewed,
-        },
-        entry
-      ),
-    ]);
+    const [outcome] = await Promise.allSettled([apply()]);
     expect(injections).toBe(1);
     expect(historyPaths.length).toBeGreaterThan(0);
     // The first physical forecast contains each original history destination once. Once the
@@ -1084,6 +1274,7 @@ it('accepts a Material proposal with revision, pointer, every bound queue, Revie
     'receipt abort retains the pending Review and all original Material state'
   ).toEqual(before);
   await f.reopen();
+  await openAdmittedTestNanoHost(f.coreDb);
   expect(f.snapshot()).toEqual(before);
   f.allowReceipt();
   f.readersOnly();
@@ -1167,6 +1358,7 @@ it('clears the verified Material queue once in the native writer and replays aft
   const cleared = f.snapshot();
   expect(cleared.receipts, 'queue consumption does not invent a command receipt').toEqual(receipts);
   await f.reopen();
+  await openAdmittedTestNanoHost(f.coreDb);
   f.db.sqlite.pragma('query_only = ON');
   expect(await p.accept()).toEqual(accepted[0]!.value);
   expect(await p.accept()).toEqual(accepted[0]!.value);

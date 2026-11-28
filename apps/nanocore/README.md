@@ -424,16 +424,6 @@ The control-store foundation in `src/storage/control-store.ts` provides synchron
 
 `v0.2.0` requires a fresh Data Root installation. Keep the predecessor image and its verified cold Data Root archive together for operator recovery.
 
-A deployment whose NanoHost runtime records predate physical Epoch witnesses requires a separate one-time stopped Core/Host cutover:
-
-```bash
-pnpm --filter @openkit/nanocore run physical-epoch:migrate -- \
-  --data-root /absolute/path/to/openkit-data \
-  --backup-root /absolute/path/to/openkit-pre-witness-backup
-```
-
-First prove the predecessor NanoHost effect domain fully stopped and preserve its Image Store and retained Worker volumes. The converter uses the existing cold-backup mechanism, refuses a running Core or repeat conversion, and atomically adds the current RuntimeTarget witness and immutable Sandbox/backend-session origins. Converted origins are `pre-witness`, never reusable live handles or defaults for normal writes; readiness starts cleared. Retain `server/migrations/physical-epoch-cutover.json` as evidence and the external backup for recovery. Deploy the matched Core and Host before normal startup; follow the [operator procedure](../../skills/openkit-ops/references/nanocore-operations.en.md#convert-a-pre-witness-deployment). Pending Tasks retain ordinary interrupted/unknown recovery rather than replay.
-
 If an existing authoritative Core, User, or Workspace SQLite database fails its boot integrity check, NanoCore stops before product admission, bootstrap credential issuance, or listener binding and leaves the original file unchanged. Derived indexes remain disposable and rebuildable.
 
 In local mode, NanoCore allocates one canonical User only on a fresh data root and uses the unique recorded local User on later boots. Missing or ambiguous local User authority on an initialized root stops boot. Local requests use that exact recorded identity and need no auth header. Local mode binds to `127.0.0.1` by default; set `OPENKIT_BIND_HOST` to override the HTTP bind host.
@@ -521,6 +511,8 @@ Use the returned session cookie for protected JSON operations such as `POST /api
 Selected Skill delivery preserves the admitted complete tree through the existing `reference.import` path. Its closed file/directory union carries normalized executable flags only for files; directories carry no file payload. Context files are captured before the selected Skill trees, so the existing whole-set Skill eligibility check follows all asynchronous Context reads. Materialization captures that complete collection before its Sandbox effects and reuses those bytes for dispatch. Early admission keeps its existing complete Skill preview verification and placeholder Context lifecycle. The fixed helper installs directories and normalized modes, and Worker Shim verifies the complete installed source digest before adapter projection. `worker-skill-snapshot.test.ts`, the backend/factory/dispatcher suites and the actual local Codex consumption regression cover these distinct boundaries; local proof does not assert deployed Worker acceptance.
 
 Per-Turn file export carries accepted final-status proof and does not claim process-group absence or stop a reusable resident Harness. Physical termination proof remains with Harness and Sandbox close operations.
+
+Core releases an explicitly selected Volume from the original execution's exclusions after it verifies the original attachment and the terminal fence. NanoHost still owns the physical attachment and its generation.
 
 NanoCore derives exact typed filesystem and endpoint authorization intent from the accepted AEP and validates it before sending `sandbox.create.policyIntent`. NanoHost renders native OpenShell policy locally and refuses unknown fields or unsupported enforcement before effects. Static Provider proof compares the expected and observed digest in `src/runtime/provider-credential-binding.ts`. NanoHost verifies effective policy for that static delivery. Generic runtime evidence can still omit the digest. Delegated refresh stays dormant under [#604](https://github.com/lingkaix/openkit/issues/604).
 

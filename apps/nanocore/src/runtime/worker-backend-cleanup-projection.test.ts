@@ -234,6 +234,15 @@ describe('worker backend cleanup projection', () => {
           packageSnapshotId: 'foreign-package',
         })
       ).rejects.toMatchObject({ code: 'invalid-request', commit: 'not-committed' });
+      await expect(
+        client.projectCleanup('native-cleanup', {
+          ...cleanupInput(environmentPackage),
+          environmentPackage: {
+            ...environmentPackage,
+            agent: { ...environmentPackage.agent, agentId: 'agent_changed_cleanup_fixture' },
+          },
+        })
+      ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
       expect(listBackendWorkspaceHandles(workspaceDb, workspaceDb.workspaceId)).toEqual(
         beforeHandles
       );

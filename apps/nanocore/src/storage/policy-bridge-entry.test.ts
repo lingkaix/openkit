@@ -17,27 +17,32 @@ import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from '../runtime/agent-environment.js';
+import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import {
   createNanoHostHarnessRuntime,
-  dispatchNanoHostHarnessOperation,
   openNanoHostAgentSessionBinding,
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness.js';
-import {
-  allocateNanoHostRuntimeTargetConnectionGeneration,
-  upsertNanoHostRuntimeTarget,
-} from '../runtime/nanohost-runtime-target.js';
 import type { TurnExecutor } from '../runtime/types.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import {
+  currentAdmittedTestNanoHostOwner,
+  mutateAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
+import { prepareTestNanoHostHarnessSubmission } from '../test-support/nanohost-worker-lease.js';
+import {
+  admitTestNativeEnvironmentForRoot,
+  transitionTestNativeRuntimeTargetFields,
+} from '../test-support/native-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, createTestStore, createTestWorkspaceDb } from '../test-support/store.js';
 import { refreshWorkerCodexLogin } from '../vault/codex-login-refresh.js';
@@ -435,7 +440,6 @@ async function fixture() {
     inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
     bindingRef: sandboxBindingRef,
     sessionCompatibilityKey: 'b'.repeat(64),
-    operationId: `submit:${turn.id}`,
     now,
   });
   const backend = createEncryptedFileVaultBackend({
@@ -515,7 +519,7 @@ async function fixture() {
     ]),
     setup.logicalModels.allowed.map((model) => model.id)
   );
-  admitTestNativeEnvironment(core, setup.manifest);
+  await admitTestNativeEnvironmentForRoot(core, setup.manifest);
   const pkg = await resolveAgentEnvironmentPackage({
     coreDb: core,
     agentSetup: setup,
@@ -535,14 +539,14 @@ async function fixture() {
     createdAt: timestamp,
   });
   expect(pkg.llm.mode).toBe('harness');
-  const target = await allocateNanoHostRuntimeTargetConnectionGeneration(core, {
+  const target = await transitionTestNativeRuntimeTargetFields('allocate', core, {
     deploymentId: 'policy-bridge',
     identityId: 'policy-bridge',
     targetId: 'policy-bridge',
     observedAt: timestamp,
   });
   const physicalEpoch = 'e'.repeat(64);
-  await upsertNanoHostRuntimeTarget(core, {
+  const ready = await transitionTestNativeRuntimeTargetFields('ready', core, {
     ...target,
     ready: true,
     freshEmpty: true,
@@ -553,7 +557,10 @@ async function fixture() {
   const harnessInstanceId = `harness:${randomUUID()}`;
   const bindingId = `binding:${randomUUID()}`;
   const integrationRef = `integration:${randomUUID()}`;
-  await createNanoHostHarnessRuntime(core, {
+  // Harness records live in the admitted NanoHost file; the fixture writes through its owner, as production does.
+  const nanoHost = currentAdmittedTestNanoHostOwner(core);
+  if (!nanoHost) throw new Error('The policy bridge fixture has no admitted NanoHost owner.');
+  await createNanoHostHarnessRuntime(nanoHost, {
     maxActiveTurns: 1,
     adapterId: 'codex',
     adapterVersion: 'test',
@@ -569,7 +576,7 @@ async function fixture() {
     runtimeTargetId: target.targetId,
     timestamp,
   });
-  await openNanoHostAgentSessionBinding(core, {
+  await openNanoHostAgentSessionBinding(nanoHost, {
     agentSessionCompatibilityKey: 'b'.repeat(64),
     agentSessionId,
     agentSessionRuntimeBindingId: bindingId,
@@ -578,6 +585,13 @@ async function fixture() {
     workspaceId,
     threadId: thread.id,
     timestamp,
+  });
+  const submitted = await prepareTestNanoHostHarnessSubmission(core, {
+    admission,
+    attemptId: attempt.attemptId,
+    target: ready,
+    imageDigest: `sha256:${'a'.repeat(64)}`,
+    now,
   });
   const lineage = {
     agentSessionId,
@@ -594,7 +608,7 @@ async function fixture() {
     aepRef: 'sandbox://bridge/aep',
     contextRef: 'sandbox://bridge/context',
     contextPackageId: 'bridge-context',
-    deadline: attempt.deadline!,
+    deadline: submitted.deadline!,
   };
   const prepared = prepareNanoHostHarnessOperation(core, {
     body,
@@ -602,14 +616,18 @@ async function fixture() {
     operation: 'turn.start',
     timestamp,
   });
-  await queueNanoHostHarnessOperation(core, {
-    body,
-    prepared,
-    harnessInstanceId,
-    operation: 'turn.start',
-    timestamp,
-  });
-  const dispatched = await dispatchNanoHostHarnessOperation(core, {
+  await queueNanoHostHarnessOperation(
+    core,
+    {
+      body,
+      prepared,
+      harnessInstanceId,
+      operation: 'turn.start',
+      timestamp,
+    },
+    nanoHost.harnessTurnLifecycle
+  );
+  const dispatched = await nanoHost.harnessTurnLifecycle.dispatch({
     sandboxIntegrationBindingRef: integrationRef,
     now,
   });
@@ -809,6 +827,78 @@ afterEach(async () => {
 });
 
 describe('Policy reservation through the real two-host activation entry', () => {
+  it('commits the initial activation through the ordinary Workspace entry', async () => {
+    const f = await fixture();
+    const owner = { kind: 'workspace' as const, workspaceId: f.workspaceId };
+    const before = readProduct(f.workspace.sqlite, owner, 'thread', f.record.context.threadId)!;
+    const grants = () =>
+      transport.trace.filter(({ frame }) => frame.status === 'runtime-policy-borrow-granted');
+    expect(grants()).toHaveLength(0);
+    await expect(
+      f.client.vault(f.workspace, 'thread-login-activate', f.record)
+    ).resolves.toBeNull();
+    expect(grants()).toHaveLength(0);
+    const after = readProduct(f.workspace.sqlite, owner, 'thread', f.record.context.threadId)!;
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.record.login).toMatchObject({ referenceId: f.record.referenceId });
+  });
+
+  it('refuses a replacement request without its original Policy proof before borrowing', async () => {
+    const f = await fixture();
+    const { context } = f.record;
+    const owner = { kind: 'workspace' as const, workspaceId: f.workspaceId };
+    const before = readProduct(f.workspace.sqlite, owner, 'thread', context.threadId);
+    expect(before).toBeDefined();
+    await expect(
+      f.client.activateHarnessLoginWithPolicyBorrow(f.core, f.workspace, {
+        ...f.record,
+        replacement: {
+          context,
+          nativeResume: { locator: allocateEntityId('as'), digest: 'a'.repeat(64) },
+          previousReceiptId: 'fixture-prior-receipt',
+          clearedLogin: { referenceId: null, lastLeftAt: {} },
+        },
+      })
+    ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+    expect(
+      transport.trace.filter(({ frame }) => frame.status === 'runtime-policy-borrow-granted')
+    ).toHaveLength(0);
+    expect(readProduct(f.workspace.sqlite, owner, 'thread', context.threadId)).toEqual(before);
+  });
+
+  it('keeps the original Thread revision when the Native connection generation changes', async () => {
+    const f = await fixture();
+    const { context } = f.record;
+    const owner = { kind: 'workspace' as const, workspaceId: f.workspaceId };
+    const before = readProduct(f.workspace.sqlite, owner, 'thread', context.threadId);
+    expect(before).toBeDefined();
+    // Isolate a stale connection coordinate. All other original owner evidence stays in place.
+    const generation = readAdmittedTestNanoHost(f.core, (sqlite) =>
+      sqlite
+        .prepare('SELECT connection_generation FROM nanohost_runtime_targets WHERE target_id = ?')
+        .pluck()
+        .get(context.runtimeTargetId)
+    );
+    expect(generation).toBe(context.connectionGeneration);
+    expect(
+      mutateAdmittedTestNanoHost(f.core, (sqlite) =>
+        sqlite
+          .prepare(`UPDATE nanohost_runtime_targets SET connection_generation = connection_generation + 1
+        WHERE target_id = ? AND connection_generation = ? AND physical_epoch = ? AND ready = 1`)
+          .run(context.runtimeTargetId, context.connectionGeneration, context.physicalEpoch)
+      ).changes
+    ).toBe(1);
+    const original = requireSchedulerExecutionAttempt(f.core, context.leaseId);
+    await expect(
+      f.client.activateHarnessLoginWithPolicyBorrow(f.core, f.workspace, f.record)
+    ).rejects.toMatchObject({ commit: 'not-committed' });
+    expect(
+      transport.trace.filter(({ frame }) => frame.status === 'runtime-policy-borrow-granted')
+    ).toHaveLength(1);
+    expect(requireSchedulerExecutionAttempt(f.core, context.leaseId)).toEqual(original);
+    expect(readProduct(f.workspace.sqlite, owner, 'thread', context.threadId)).toEqual(before);
+  });
+
   it('E1 commits the existing activation and returns its reservation', async () => {
     const f = await fixture();
     const api = entry(f.client);

@@ -111,7 +111,12 @@ export function* readWorkspaceNotebookPublicationSteps(
           readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'current'>;
         }
       | { readonly reviewRequiredPageIds: readonly string[] }
-    ),
+    ) & {
+      /** Private schema apply supplies its admitted Native observer for completed-work proof. */
+      readonly readNativeBackendHandoff?: Parameters<
+        typeof verifyKnowledgeProposalWorkHistorySteps
+      >[0]['readNativeBackendHandoff'];
+    },
   synchronousLeafReads = false
 ): Generator<void, ReturnType<NotebookPublicationDependencies['revalidate']>, void> {
   const { workspaceId } = input.request;
@@ -205,7 +210,10 @@ export function* readWorkspaceNotebookPublicationSteps(
     };
     const work = synchronousLeafReads
       ? verifyKnowledgeProposalWorkHistory(workInput)
-      : yield* verifyKnowledgeProposalWorkHistorySteps(workInput);
+      : yield* verifyKnowledgeProposalWorkHistorySteps({
+          ...workInput,
+          readNativeBackendHandoff: input.readNativeBackendHandoff,
+        });
     const external = work.verifiedExternalReferences;
     const resolved = new Set(external);
     for (const reference of refs) {

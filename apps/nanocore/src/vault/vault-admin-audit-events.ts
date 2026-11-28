@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { AuditEvent } from '@openkit/protocol';
 import { allocateEntityId } from '@openkit/protocol';
 import {
+  auditEventFromRow,
   prepareAuditEvent,
   type RecordServerAuditEventInput,
   type RecordWorkspaceAuditEventInput,
@@ -11,6 +13,32 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import type { CoreDb, UserDb } from '../storage/db.js';
 import type { VAULT_ADMIN_ACTIONS } from '../storage/vault-native-codecs.js';
 import type { VaultBackendKind } from './vault-backend.js';
+
+/** Correlates the existing successful revoke Audit with the exact completed Vault receipt. */
+export function vaultBindingRevocationResource(receiptId: string): string {
+  return `vault-injection-receipt:${receiptId}`;
+}
+
+/** Reads successful completion of the same authorized request for the same receipt. */
+export function hasCompletedVaultBindingRevocation(
+  coreDb: CoreDb,
+  input: {
+    readonly workspaceId: string;
+    readonly requestId: string;
+    readonly receiptId: string;
+    readonly actor: AuditEvent['actor'];
+  }
+): boolean {
+  const rows = coreDb.sqlite
+    .prepare(`SELECT * FROM audit_events
+      WHERE workspace_id=? AND request_id=? AND action='vault.binding-revoke'
+        AND outcome='succeeded' AND resource=?`)
+    .iterate(input.workspaceId, input.requestId, vaultBindingRevocationResource(input.receiptId));
+  for (const row of rows) {
+    if (isDeepStrictEqual(auditEventFromRow(row).actor, input.actor)) return true;
+  }
+  return false;
+}
 
 /** Input for recording one server-owned vault admin audit event. */
 export interface RecordVaultAdminAuditEventInput {

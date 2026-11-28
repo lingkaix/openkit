@@ -321,6 +321,10 @@ interface Target {
   notebookRevision?: string | undefined;
   /** Restricts proof reads to exact selected identities when the caller already has a selection. */
   pageIds?: readonly string[] | undefined;
+  /** The private apply command's admitted read-set observer for strict completed-work proof. */
+  readNativeBackendHandoff?: Parameters<
+    typeof verifyKnowledgeProposalWorkHistorySteps
+  >[0]['readNativeBackendHandoff'];
 }
 
 /** Checks current self and private output authority without requiring an existing User notebook. */
@@ -707,7 +711,15 @@ export function currentKnowledgeReferenceProofs(
 
 /** Runs the same complete owner predicate in released contributions for native preparation. */
 export function* currentKnowledgeReferenceProofsSteps(
-  input: Pick<Target, 'workspaceId' | 'access' | 'notebookRevision' | 'pageIds' | 'notebookRead'>
+  input: Pick<
+    Target,
+    | 'workspaceId'
+    | 'access'
+    | 'notebookRevision'
+    | 'pageIds'
+    | 'notebookRead'
+    | 'readNativeBackendHandoff'
+  >
 ): Generator<void, ReadonlyMap<string, KnowledgePageReferenceProof>, void> {
   const { access, workspaceId } = input;
   const ownedDb =
@@ -730,6 +742,7 @@ export function* currentKnowledgeReferenceProofsSteps(
       notebookRevision: input.notebookRevision,
       pageIds: input.pageIds,
       notebookRead: input.notebookRead,
+      readNativeBackendHandoff: input.readNativeBackendHandoff,
     });
   } finally {
     ownedDb?.sqlite.close();
@@ -947,6 +960,7 @@ function* pinnedSourcesReadableSteps(
       store,
       workspaceId: input.workspaceId,
       allowImportedHistory: Boolean(store.getWorkspace(input.workspaceId).importedFrom),
+      readNativeBackendHandoff: input.readNativeBackendHandoff,
     });
     for (const reference of refs) {
       if (reference.startsWith('source:')) {
