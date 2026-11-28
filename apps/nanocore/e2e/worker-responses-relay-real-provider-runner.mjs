@@ -49,6 +49,7 @@ const EVIDENCE_ALLOWLIST = Object.freeze([
   'hostManifestDigest',
   'model',
   'opencodeImageRef',
+  'proofScope',
   'providerId',
   'status',
 ]);
@@ -255,11 +256,13 @@ export function assertWorkerResponsesRelay(observation) {
 }
 
 /**
- * Asserts that passed relay evidence retains only the secret-safe allowlist.
+ * Asserts that passed relay evidence retains only the secret-safe allowlist and relay-only scope.
+ *
+ * Relay selection does not prove a correlated function_call/function_call_output round trip.
  *
  * @param {Record<string, unknown>} record Evidence record.
  * @returns {void}
- * @throws {Error} When the record retains extra keys, incomplete assertions, or unsafe values.
+ * @throws {Error} When the record retains extra keys, incomplete assertions, an invalid proof scope, or unsafe values.
  */
 export function assertWorkerResponsesRelayEvidence(record) {
   assert(
@@ -274,6 +277,10 @@ export function assertWorkerResponsesRelayEvidence(record) {
     assert(key in record, `Relay evidence is missing required key: ${key}`);
   }
   assert(record.status === 'passed', 'Relay evidence status is not passed.');
+  assert(
+    record.proofScope === 'relay-selection-only',
+    'Relay evidence proves relay selection only; function_call/function_call_output correlation is not proved.'
+  );
   const assertions = record.assertions;
   assert(
     assertions && typeof assertions === 'object' && !Array.isArray(assertions),
@@ -375,6 +382,7 @@ export async function runWorkerResponsesRelayRealProviderTest(options = {}) {
       hostManifestDigest: prerequisites.config.hostManifestDigest,
       model: codex.model,
       opencodeImageRef: prerequisites.config.opencodeImageRef,
+      proofScope: 'relay-selection-only',
       providerId: codex.providerId,
       status: 'passed',
     };
@@ -401,7 +409,9 @@ export async function runWorkerResponsesRelayRealProviderTest(options = {}) {
       join(prerequisites.config.evidenceDir, RESULT_FILE),
       `${JSON.stringify(passedEvidence, null, 2)}\n`
     );
-    stdout(`PASS worker Responses relay L3 test evidence: ${prerequisites.config.evidenceDir}`);
+    stdout(
+      `PASS worker Responses relay L3 test evidence (proves relay selection only; function_call/function_call_output correlation is not proved): ${prerequisites.config.evidenceDir}`
+    );
     return passedEvidence;
   }
 

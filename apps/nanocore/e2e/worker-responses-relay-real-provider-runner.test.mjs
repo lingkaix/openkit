@@ -34,6 +34,7 @@ const EVIDENCE_ALLOWLIST = Object.freeze([
   'hostManifestDigest',
   'model',
   'opencodeImageRef',
+  'proofScope',
   'providerId',
   'status',
 ]);
@@ -407,6 +408,7 @@ function createPassedRelayEvidence() {
     hostManifestDigest: HOST_MANIFEST_DIGEST,
     model: MODEL_ID,
     opencodeImageRef: OPENCODE_IMAGE_REF,
+    proofScope: 'relay-selection-only',
     providerId: PROVIDER_ID,
     status: 'passed',
   };
@@ -726,6 +728,33 @@ describe('worker Responses relay real-provider L3 test policy', () => {
     );
   });
 
+  it('requires an explicit relay-only proof scope and rejects function-tool claims', async () => {
+    const { assertWorkerResponsesRelayEvidence } = await loadRunner();
+    const allowed = createPassedRelayEvidence();
+
+    assert.doesNotThrow(() => assertWorkerResponsesRelayEvidence(allowed));
+    const { proofScope: _proofScope, ...unqualified } = allowed;
+    assert.throws(
+      () => assertWorkerResponsesRelayEvidence(unqualified),
+      /Relay evidence is missing required key: proofScope$/
+    );
+    assert.throws(
+      () => assertWorkerResponsesRelayEvidence({ ...allowed, proofScope: 'function-tool' }),
+      /Relay evidence proves relay selection only; function_call\/function_call_output correlation is not proved\.$/
+    );
+    assert.throws(
+      () =>
+        assertWorkerResponsesRelayEvidence({
+          ...allowed,
+          assertions: {
+            ...allowed.assertions,
+            codexFunctionCallOutputCorrelation: true,
+          },
+        }),
+      /Relay evidence retained a forbidden assertion: codexFunctionCallOutputCorrelation$/
+    );
+  });
+
   it('rejects evidence that retains bodies, tokens, native ids, or host paths', async () => {
     const { assertWorkerResponsesRelayEvidence } = await loadRunner();
     const assertions = Object.fromEntries(EVIDENCE_ASSERTION_KEYS.map((key) => [key, true]));
@@ -735,6 +764,7 @@ describe('worker Responses relay real-provider L3 test policy', () => {
       hostManifestDigest: HOST_MANIFEST_DIGEST,
       model: MODEL_ID,
       opencodeImageRef: OPENCODE_IMAGE_REF,
+      proofScope: 'relay-selection-only',
       providerId: PROVIDER_ID,
       status: 'passed',
     };
@@ -840,16 +870,25 @@ describe('worker Responses relay real-provider L3 test policy', () => {
     const tempRoot = await mkdtemp(join(tmpdir(), 'openkit-worker-responses-relay-success-'));
     const evidenceDir = join(tempRoot, 'evidence');
     const standIn = createRelayStandIn();
+    const stdoutMessages = [];
 
     try {
       const result = await runWorkerResponsesRelayRealProviderTest({
         clients: standIn.clients,
         env: enabledEnv({ OPENKIT_L6_EVIDENCE_DIR: evidenceDir }),
         fetchImpl: refuseNetwork(),
-        stdout: () => {},
+        stdout: (message) => stdoutMessages.push(message),
       });
       const resultPath = join(evidenceDir, RESULT_FILE);
       assert.equal(result.status, 'passed');
+      assert.deepEqual(result.assertions, {
+        codexResponsesRelay: true,
+        opencodeResponsesRelay: true,
+      });
+      assert.equal(result.proofScope, 'relay-selection-only');
+      assert.deepEqual(stdoutMessages, [
+        `PASS worker Responses relay L3 test evidence (proves relay selection only; function_call/function_call_output correlation is not proved): ${evidenceDir}`,
+      ]);
       assert.deepEqual(
         standIn.configCalls.map((call) => call.operation),
         [
@@ -873,6 +912,7 @@ describe('worker Responses relay real-provider L3 test policy', () => {
 
       assert.equal(existsSync(resultPath), true);
       assert.equal(statSync(resultPath).mode & 0o777, 0o600);
+      assert.deepEqual(JSON.parse(readFileSync(resultPath, 'utf8')), result);
       assert.equal(existsSync(join(evidenceDir, FAILURE_FILE)), false);
       assert.deepEqual(
         standIn.cleanupCalls.map((call) => ({
@@ -932,6 +972,7 @@ describe('worker Responses relay real-provider L3 test policy', () => {
       hostManifestDigest: HOST_MANIFEST_DIGEST,
       model: MODEL_ID,
       opencodeImageRef: OPENCODE_IMAGE_REF,
+      proofScope: 'relay-selection-only',
       providerId: PROVIDER_ID,
       status: 'passed',
     };
