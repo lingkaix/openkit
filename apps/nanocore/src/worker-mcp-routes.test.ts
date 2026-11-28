@@ -150,7 +150,10 @@ import {
   readNanoHostThreadAgentSessionBinding,
 } from './runtime/nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target.js';
-import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
+import {
+  createNanoHostSessionDispatch,
+  type NanoHostSessionEffectRequest,
+} from './runtime/nanohost-session-dispatch.js';
 import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
 import {
   raiseRecordedPendingRequest,
@@ -4822,6 +4825,28 @@ describe('worker MCP routes', () => {
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
         readRuntimeConfig: () => runtimeConfig,
       });
+      if (fault === 'revocation') {
+        // This Worker makes MCP calls but publishes no Workspace items after revocation.
+        const dispatchEffect = native.sessionDispatch.effect.bind(native.sessionDispatch);
+        vi.spyOn(native.sessionDispatch, 'effect').mockImplementation(
+          async (requestOrConnection, carried) => {
+            const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+            if (
+              request.kind === 'file.export' &&
+              String(request.input.relativePath).endsWith('/items.jsonl')
+            ) {
+              const stagingPath = join(mkdtempSync(join(dataRoot, 'peer-')), 'capture');
+              fs.writeFileSync(stagingPath, '');
+              return {
+                stagingPath,
+                byteLength: 0,
+                sha256: `sha256:${createHash('sha256').digest('hex')}`,
+              };
+            }
+            return carried ? dispatchEffect(requestOrConnection, carried) : dispatchEffect(request);
+          }
+        );
+      }
       await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
       const workerMcpGateway = createDefaultWorkerMcpGateway(coreDb);
       const callTool = vi.spyOn(workerMcpGateway, 'callTool');
