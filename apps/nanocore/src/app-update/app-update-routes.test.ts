@@ -494,6 +494,209 @@ describe('app-update routes', () => {
     }
   });
 
+  it('tells a never-issued status id apart from a removed receipt', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-app-update-absent-reason-'));
+    const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
+    const inner = createMemoryTransport();
+    const removed = new Set<string>();
+    const transport: AppUpdateHostTransport = {
+      async invoke(command) {
+        if (command.op !== 'status') return inner.invoke(command);
+        if (removed.has(command.requestId.toLowerCase())) {
+          return {
+            ok: false,
+            code: 'app_update_not_found',
+            message: 'App-update receipt is missing.',
+          };
+        }
+        const result = await inner.invoke(command);
+        if (!result.ok && result.code === 'app_update_recovery_required') {
+          return {
+            ok: false,
+            code: 'app_update_not_found',
+            message: 'App-update receipt is missing.',
+          };
+        }
+        return result;
+      },
+    };
+    const app = createApp({
+      appUpdateHostTransport: transport,
+      coreDb,
+      dataRoot,
+    });
+
+    try {
+      const neverIssued = await app.request(
+        ...operationRequest('app-update.status', {
+          requestId: '11111111-1111-4111-8111-111111111111',
+        })
+      );
+      expect(neverIssued.status).toBe(404);
+      await expect(neverIssued.json()).resolves.toMatchObject({
+        code: 'app_update_not_found',
+        message: 'No receipt was ever created for this request ID here.',
+      });
+
+      const prepared = await app.request(
+        ...operationRequest(
+          'app-update.prepare',
+          {},
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(PREPARE_BODY),
+          }
+        )
+      );
+      const review = (await prepared.json()) as { requestId: string };
+      const started = await app.request(
+        ...operationRequest(
+          'app-update.start',
+          {},
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              maintenanceConsent: true,
+              requestId: review.requestId,
+            }),
+          }
+        )
+      );
+      expect(started.status).toBe(200);
+      removed.add(review.requestId.toLowerCase());
+      const missing = await app.request(
+        ...operationRequest('app-update.status', { requestId: review.requestId })
+      );
+      expect(missing.status).toBe(409);
+      await expect(missing.json()).resolves.toMatchObject({
+        code: 'app_update_recovery_required',
+        message: 'Receipt removed or commit-only: recovery needed.',
+      });
+      expect(listServerAuditEvents(coreDb)).toHaveLength(2);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('requires recovery for incomplete issue history and for a not-found id with a start handoff', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-app-update-history-'));
+    const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
+    const inner = createMemoryTransport();
+    const incompleteId = '22222222-2222-4222-8222-222222222222';
+    const forceNotFound = new Set<string>();
+    const transport: AppUpdateHostTransport = {
+      async invoke(command) {
+        if (command.op !== 'status') return inner.invoke(command);
+        const requestId = command.requestId.toLowerCase();
+        if (requestId === incompleteId) {
+          return {
+            ok: false,
+            code: 'app_update_recovery_required',
+            message: 'Receipt removed or commit-only: recovery needed.',
+          };
+        }
+        if (forceNotFound.has(requestId)) {
+          return {
+            ok: false,
+            code: 'app_update_not_found',
+            message: 'App-update receipt is missing.',
+          };
+        }
+        const result = await inner.invoke(command);
+        if (!result.ok && result.code === 'app_update_recovery_required') {
+          return {
+            ok: false,
+            code: 'app_update_not_found',
+            message: 'App-update receipt is missing.',
+          };
+        }
+        return result;
+      },
+    };
+    const app = createApp({
+      appUpdateHostTransport: transport,
+      coreDb,
+      dataRoot,
+    });
+
+    try {
+      const incomplete = await app.request(
+        ...operationRequest('app-update.status', { requestId: incompleteId })
+      );
+      expect(incomplete.status).toBe(409);
+      await expect(incomplete.json()).resolves.toMatchObject({
+        code: 'app_update_recovery_required',
+        message: 'Receipt removed or commit-only: recovery needed.',
+      });
+      expect(listServerAuditEvents(coreDb)).toHaveLength(0);
+
+      const neverIssued = await app.request(
+        ...operationRequest('app-update.status', {
+          requestId: '33333333-3333-4333-8333-333333333333',
+        })
+      );
+      expect(neverIssued.status).toBe(404);
+      await expect(neverIssued.json()).resolves.toMatchObject({
+        code: 'app_update_not_found',
+        message: 'No receipt was ever created for this request ID here.',
+      });
+
+      const prepared = await app.request(
+        ...operationRequest(
+          'app-update.prepare',
+          {},
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(PREPARE_BODY),
+          }
+        )
+      );
+      const review = (await prepared.json()) as { requestId: string };
+      const started = await app.request(
+        ...operationRequest(
+          'app-update.start',
+          {},
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              maintenanceConsent: true,
+              requestId: review.requestId,
+            }),
+          }
+        )
+      );
+      expect(started.status).toBe(200);
+      forceNotFound.add(review.requestId.toLowerCase());
+      const handedOff = await app.request(
+        ...operationRequest('app-update.status', { requestId: review.requestId })
+      );
+      expect(handedOff.status).toBe(409);
+      await expect(handedOff.json()).resolves.toMatchObject({
+        code: 'app_update_recovery_required',
+        message: 'Receipt removed or commit-only: recovery needed.',
+      });
+      const stillNeverIssued = await app.request(
+        ...operationRequest('app-update.status', {
+          requestId: '44444444-4444-4444-8444-444444444444',
+        })
+      );
+      expect(stillNeverIssued.status).toBe(404);
+      await expect(stillNeverIssued.json()).resolves.toMatchObject({
+        code: 'app_update_not_found',
+        message: 'No receipt was ever created for this request ID here.',
+      });
+      expect(listServerAuditEvents(coreDb)).toHaveLength(2);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
   it('records a failed handoff after an unconfigured start instead of a succeeded host send', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-app-update-unconfigured-audit-'));
     const coreDb = openCoreDb(dataRoot);

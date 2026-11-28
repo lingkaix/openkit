@@ -793,6 +793,24 @@ def assert_closed_host_output(module, body: dict) -> None:
         raise AssertionError("predicates must be JSON null before verification: %s" % body.get("predicates"))
 
 
+def _prepare_parent_receipt(module, root: Path):
+    """Read the retained base-version fixture without requiring Git history in CI."""
+    config_path = write_config(root)
+    effects = RecordingEffects()
+    effects.bind(root)
+    raw = HELPER_PATH.with_name("app-update-parent-receipt.fixture.json").read_bytes()
+    request_id = json.loads(raw)["requestId"]
+    (root / "receipts" / (request_id + ".json")).write_bytes(raw)
+    code, body = invoke(module, {"op": "status", "requestId": request_id}, config_path, effects=effects)
+    return config_path, effects, code, body
+
+
+def complete_issue_history(payload: bytes) -> bytes:
+    """Build a complete on-disk history fixture without receipt host effects."""
+    digest = hashlib.sha256(b"complete\n" + payload).hexdigest().encode("ascii")
+    return payload + b"# issued-ids-v1 complete " + digest + b"\n"
+
+
 def _prepare(module, root: Path, source=None, expected=DIGEST, now=None, effects=None, **config):
     source = source or RELEASE_SOURCE
     config.setdefault(
@@ -2198,6 +2216,514 @@ class ReceiptLifecycleTests(unittest.TestCase):
             self.assertEqual(list((root / "receipts").iterdir()), [])
             self.assertEqual(start_body["error"]["code"], "app_update_recovery_required")
             self.assertEqual(status_body["error"]["code"], "app_update_not_found")
+
+    def test_status_distinguishes_never_issued_id_from_removed_receipt(self) -> None:
+        module = load_helper()
+        never_issued = "11111111-1111-4111-8111-111111111111"
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            config_path, effects, _code, prepared = _prepare(module, root)
+            issued = prepared["requestId"]
+            receipt = root / "receipts" / (issued + ".json")
+            self.assertTrue(receipt.is_file())
+            receipt.unlink()
+            effects.calls.clear()
+            effects.http_calls.clear()
+            _code, removed = invoke(
+                module, {"op": "status", "requestId": issued}, config_path, effects=effects
+            )
+            _code, unknown = invoke(
+                module, {"op": "status", "requestId": never_issued}, config_path, effects=effects
+            )
+            _code, started = invoke(
+                module,
+                {"maintenanceConsent": True, "op": "start", "requestId": never_issued},
+                config_path,
+                effects=effects,
+            )
+            _code, removed_start = invoke(
+                module,
+                {"maintenanceConsent": True, "op": "start", "requestId": issued},
+                config_path,
+                effects=effects,
+            )
+            self.assertEqual(effects.calls, [])
+            self.assertEqual(effects.http_calls, [])
+            self.assertFalse(receipt.exists())
+            self.assertFalse((root / "receipts" / (never_issued + ".json")).exists())
+            self.assertEqual(removed["error"]["code"], "app_update_recovery_required")
+            self.assertEqual(
+                removed["error"]["message"],
+                "Receipt removed or commit-only: recovery needed.",
+            )
+            self.assertEqual(unknown["error"]["code"], "app_update_not_found")
+            self.assertEqual(
+                unknown["error"]["message"],
+                "No receipt was ever created for this request ID here.",
+            )
+            self.assertEqual(started["error"]["code"], "app_update_recovery_required")
+            self.assertEqual(started["error"]["message"], "App-update receipt is missing.")
+            self.assertEqual(removed_start["error"]["code"], "app_update_recovery_required")
+            self.assertEqual(removed_start["error"]["message"], "App-update receipt is missing.")
+            self.assertFalse(receipt.exists())
+
+    def test_trusted_new_store_unknown_id_is_not_found(self) -> None:
+        module = load_helper()
+        unknown = "33333333-3333-4333-8333-333333333333"
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            config_path = write_config(root)
+            effects = RecordingEffects()
+            _code, body = invoke(
+                module, {"op": "status", "requestId": unknown}, config_path, effects=effects
+            )
+            self.assertEqual(effects.calls, [])
+            self.assertEqual(effects.http_calls, [])
+            self.assertEqual(list((root / "receipts").iterdir()), [])
+            self.assertEqual(body["error"]["code"], "app_update_not_found")
+            self.assertEqual(
+                body["error"]["message"],
+                "No receipt was ever created for this request ID here.",
+            )
+
+    def test_lost_receipt_directory_stays_uncertain_after_start_or_prepare(self) -> None:
+        """Recreating a missing store must not turn old issued IDs into negatives."""
+        for action in ("start", "prepare"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+                module = load_helper()
+                root = Path(tmp)
+                config_path, effects, code, old = _prepare(module, root)
+                self.assertEqual(code, 0, old)
+                old_id = old["requestId"]
+                _code, read = invoke(load_helper(), {"op": "status", "requestId": old_id}, config_path, effects=effects)
+                self.assertEqual(read["stage"], "prepared")
+                receipts = root / "receipts"
+                saved = root / "saved-receipts"
+                receipts.rename(saved)
+                old_bytes = (saved / (old_id + ".json")).read_bytes()
+                _code, missing = invoke(load_helper(), {"op": "status", "requestId": old_id}, config_path, effects=effects)
+                self.assertEqual(missing["error"]["code"], "app_update_recovery_required")
+                self.assertFalse(receipts.exists())
+                prepare = {"op": "prepare", "source": RELEASE_SOURCE, "expectedCurrentImageId": DIGEST}
+                if action == "start":
+                    effects.calls.clear()
+                    effects.http_calls.clear()
+                    _code, refused = invoke(load_helper(), {"op": "start", "requestId": old_id,
+                                                           "maintenanceConsent": True}, config_path, effects=effects)
+                    self.assertEqual(refused["error"]["code"], "app_update_recovery_required")
+                    self.assertEqual(effects.calls, [])
+                    self.assertEqual(effects.http_calls, [])
+                    _code, reopened = invoke(load_helper(), {"op": "status", "requestId": old_id}, config_path, effects=effects)
+                    self.assertEqual(reopened["error"]["code"], "app_update_recovery_required")
+                _code, fresh = invoke(load_helper(), prepare, config_path, effects=effects)
+                self.assertEqual(fresh["stage"], "prepared")
+                _code, reread = invoke(load_helper(), {"op": "status", "requestId": fresh["requestId"]}, config_path, effects=effects)
+                self.assertEqual(reread["stage"], "prepared")
+                _code, reopened = invoke(load_helper(), {"op": "status", "requestId": old_id}, config_path, effects=effects)
+                self.assertEqual(reopened["error"]["code"], "app_update_recovery_required")
+                _code, unknown = invoke(load_helper(), {"op": "status", "requestId": str(uuid.uuid4())}, config_path, effects=effects)
+                self.assertEqual(unknown["error"]["code"], "app_update_recovery_required")
+                self.assertEqual((saved / (old_id + ".json")).read_bytes(), old_bytes)
+
+    def test_store_publication_stays_uncertain_at_loss_and_staging_pause_points(self) -> None:
+        """Observe status while initialization pauses after a check and before staging."""
+        module = load_helper()
+        cases = [(pause, action, suffix) for pause in ("checked", "staging")
+                 for action in ("start", "prepare") for suffix in ("", "/", "//", "/.")]
+        for pause, action, suffix in cases:
+            with self.subTest(pause=pause, action=action, suffix=suffix), tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+                root = Path(tmp)
+                receipts = root / "receipts"
+                saved = root / "saved-receipts"
+                config_path, effects, code, old = _prepare(module, root, receiptDir=str(receipts) + suffix)
+                self.assertEqual(code, 0, old)
+                old_id = old["requestId"]
+                _code, read = invoke(load_helper(), {"op": "status", "requestId": old_id}, config_path, effects=effects)
+                self.assertEqual(read["stage"], "prepared")
+                old_bytes = (receipts / (old_id + ".json")).read_bytes()
+                observed = []
+                staging_parents = []
+                real_exists = os.path.lexists
+                real_mkdtemp = tempfile.mkdtemp
+                real_rename = os.rename
+                lost = False
+
+                def observe(label: str) -> None:
+                    """Use the public status path while the mutating request is paused."""
+                    _code, body = invoke(load_helper(), {"op": "status", "requestId": old_id}, config_path, effects=effects)
+                    observed.append((label, (body.get("error") or {}).get("code")))
+
+                def lose_store() -> None:
+                    """Retain the original store and observe its loss without deleting bytes."""
+                    nonlocal lost
+                    real_rename(receipts, saved)
+                    lost = True
+                    observe("lost")
+
+                def checked(path) -> bool:
+                    """Lose the target after a positive existence result but before return."""
+                    exists = real_exists(path)
+                    if pause == "checked" and not lost and os.path.realpath(path) == str(receipts) and exists:
+                        lose_store()
+                    return exists
+
+                def staging(*args, **kwargs):
+                    """Inspect status and the selected parent before staging can create anything."""
+                    if kwargs.get("prefix") == ".tmp-receipts-":
+                        staging_parents.append(os.path.realpath(kwargs["dir"]))
+                        observe("before-staging")
+                    return real_mkdtemp(*args, **kwargs)
+
+                def publish(source, target, *args, **kwargs):
+                    """Observe the target at its first visible moment after publication."""
+                    result = real_rename(source, target, *args, **kwargs)
+                    if os.path.realpath(target) == str(receipts):
+                        observe("published")
+                    return result
+
+                if pause == "staging":
+                    lose_store()
+                command = {"op": "prepare", "source": RELEASE_SOURCE, "expectedCurrentImageId": DIGEST}
+                if action == "start":
+                    command = {"op": "start", "requestId": old_id, "maintenanceConsent": True}
+                effects.calls.clear()
+                effects.http_calls.clear()
+                with patch.object(module.os.path, "lexists", side_effect=checked), \
+                     patch.object(module.tempfile, "mkdtemp", side_effect=staging), \
+                     patch.object(module.os, "rename", side_effect=publish):
+                    _code, result = invoke(module, command, config_path, effects=effects)
+                self.assertTrue(lost)
+                observe("reopened")
+                for label, observed_code in observed:
+                    self.assertEqual(observed_code, "app_update_recovery_required", label)
+                self.assertEqual(staging_parents, [str(root)])
+                self.assertEqual([label for label, _code in observed], ["lost", "before-staging", "published", "reopened"])
+                if action == "start":
+                    self.assertEqual(result["error"]["code"], "app_update_recovery_required")
+                    self.assertEqual(effects.calls, [])
+                    self.assertEqual(effects.http_calls, [])
+                    _code, result = invoke(load_helper(), {"op": "prepare", "source": RELEASE_SOURCE,
+                                                          "expectedCurrentImageId": DIGEST}, config_path, effects=effects)
+                self.assertEqual(result["stage"], "prepared")
+                _code, reread = invoke(load_helper(), {"op": "status", "requestId": result["requestId"]}, config_path, effects=effects)
+                self.assertEqual(reread["stage"], "prepared")
+                _code, old_status = invoke(load_helper(), {"op": "status", "requestId": old_id}, config_path, effects=effects)
+                self.assertEqual(old_status["error"]["code"], "app_update_recovery_required")
+                self.assertEqual((saved / (old_id + ".json")).read_bytes(), old_bytes)
+
+    def test_unavailable_birth_time_fails_closed_without_blocking_issuance(self) -> None:
+        """A libc or filesystem without birth time cannot prove a fresh store empty."""
+        for libc in (SimpleNamespace(), SimpleNamespace(statx=lambda *args: 0)):
+            with self.subTest(libc=libc), tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+                module = load_helper()
+                root = Path(tmp)
+                config_path = write_config(root)
+                effects = RecordingEffects()
+                with patch.object(module.ctypes, "CDLL", return_value=libc):
+                    _code, unknown = invoke(module, {"op": "status", "requestId": str(uuid.uuid4())}, config_path, effects=effects)
+                    self.assertEqual(unknown["error"]["code"], "app_update_recovery_required")
+                    config_path, effects, code, fresh = _prepare(module, root, effects=effects)
+                    self.assertEqual(code, 0, fresh)
+                    self.assertEqual(fresh["stage"], "prepared")
+                    _code, read = invoke(module, {"op": "status", "requestId": fresh["requestId"]}, config_path, effects=effects)
+                    self.assertEqual(read["stage"], "prepared")
+                    _code, uncertain = invoke(module, {"op": "status", "requestId": str(uuid.uuid4())}, config_path, effects=effects)
+                    self.assertEqual(uncertain["error"]["code"], "app_update_recovery_required")
+
+    def test_upgrade_leftover_deleted_receipt_requires_recovery(self) -> None:
+        parent = load_helper()
+        candidate = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            config_path, effects, code, prepared = _prepare_parent_receipt(parent, root)
+            self.assertEqual(code, 0, prepared)
+            self.assertEqual(prepared["stage"], "prepared")
+            issued = prepared["requestId"]
+            receipt = root / "receipts" / (issued + ".json")
+            self.assertTrue(receipt.is_file())
+            _code, reread = invoke(
+                parent, {"op": "status", "requestId": issued}, config_path, effects=effects
+            )
+            self.assertEqual(reread["stage"], "prepared")
+            receipt.unlink()
+            self.assertFalse((root / "receipts" / "issued-ids").exists())
+            effects.calls.clear()
+            effects.http_calls.clear()
+            _code, body = invoke(
+                candidate, {"op": "status", "requestId": issued}, config_path, effects=effects
+            )
+            _code, started = invoke(
+                candidate,
+                {"maintenanceConsent": True, "op": "start", "requestId": issued},
+                config_path,
+                effects=effects,
+            )
+            self.assertEqual(effects.calls, [])
+            self.assertEqual(effects.http_calls, [])
+            self.assertFalse(receipt.exists())
+            self.assertEqual(body["error"]["code"], "app_update_recovery_required")
+            self.assertEqual(
+                body["error"]["message"],
+                "Receipt removed or commit-only: recovery needed.",
+            )
+            self.assertEqual(started["error"]["code"], "app_update_recovery_required")
+            self.assertEqual(started["error"]["message"], "App-update receipt is missing.")
+
+    def test_lost_or_truncated_issue_record_requires_recovery(self) -> None:
+        module = load_helper()
+        unknown = "44444444-4444-4444-8444-444444444444"
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            config_path, effects, _code, prepared = _prepare(module, root)
+            issued = prepared["requestId"]
+            receipt = root / "receipts" / (issued + ".json")
+            ledger = root / "receipts" / "issued-ids"
+            receipt.unlink()
+            ledger.write_bytes(ledger.read_bytes()[:-2])
+            effects.calls.clear()
+            effects.http_calls.clear()
+            _code, truncated = invoke(
+                module, {"op": "status", "requestId": issued}, config_path, effects=effects
+            )
+            _code, hidden = invoke(
+                module, {"op": "status", "requestId": unknown}, config_path, effects=effects
+            )
+            self.assertEqual(truncated["error"]["code"], "app_update_recovery_required")
+            self.assertEqual(
+                truncated["error"]["message"],
+                "Receipt removed or commit-only: recovery needed.",
+            )
+            self.assertEqual(hidden["error"]["code"], "app_update_recovery_required")
+            ledger.unlink()
+            _code, lost = invoke(
+                module, {"op": "status", "requestId": issued}, config_path, effects=effects
+            )
+            self.assertEqual(lost["error"]["code"], "app_update_recovery_required")
+            self.assertEqual(
+                lost["error"]["message"],
+                "Receipt removed or commit-only: recovery needed.",
+            )
+            self.assertFalse(receipt.exists())
+            self.assertEqual(effects.calls, [])
+
+    def test_whole_record_truncation_cannot_prove_never_issued(self) -> None:
+        """Losing zero or one whole UUID line must not establish a negative."""
+        module = load_helper()
+        for cut in (0, 37):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+                root = Path(tmp)
+                config_path, effects, code, first = _prepare(module, root)
+                self.assertEqual(code, 0, first)
+                config_path, effects, code, second = _prepare(module, root, effects=effects)
+                self.assertEqual(code, 0, second)
+                ids = [first["requestId"], second["requestId"]]
+                for request_id in ids:
+                    _code, read = invoke(module, {"op": "status", "requestId": request_id}, config_path, effects=effects)
+                    self.assertEqual(read["stage"], "prepared")
+                    (root / "receipts" / (request_id + ".json")).unlink()
+                history = root / "receipts" / "issued-ids"
+                # Two UUID records occupy 74 bytes, independent of the completeness trailer.
+                records = b"".join((request_id + "\n").encode("ascii") for request_id in sorted(ids))
+                self.assertEqual(len(records), 74)
+                history.write_bytes(records[:cut])
+                for request_id in ids + [str(uuid.uuid4())]:
+                    _code, body = invoke(load_helper(), {"op": "status", "requestId": request_id}, config_path, effects=effects)
+                    self.assertEqual(body["error"]["code"], "app_update_recovery_required")
+                # Issuance remains possible, but must not erase the uncertainty.
+                config_path, effects, code, fresh = _prepare(module, root, effects=effects)
+                self.assertEqual(code, 0, fresh)
+                self.assertIsNone(fresh.get("error"), fresh)
+                _code, read = invoke(load_helper(), {"op": "status", "requestId": fresh["requestId"]}, config_path, effects=effects)
+                self.assertEqual(read["stage"], "prepared")
+                _code, lost = invoke(module, {"op": "status", "requestId": ids[-1]}, config_path, effects=effects)
+                self.assertEqual(lost["error"]["code"], "app_update_recovery_required")
+
+    def test_cumulative_history_past_eight_mib_does_not_limit_issuance(self) -> None:
+        """Only extant receipt count, not historical UUID count, bounds prepare."""
+        module = load_helper()
+        payload = b"".join((str(uuid.UUID(int=index + 1)) + "\n").encode("ascii") for index in range(226719))
+        self.assertEqual(len(payload), 8388603)
+        for sealed in (False, True):
+            with self.subTest(sealed=sealed), tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+                root = Path(tmp)
+                config_path = write_config(root)
+                history = root / "receipts" / "issued-ids"
+                history.write_bytes(complete_issue_history(payload) if sealed else payload)
+                if not sealed:
+                    self.assertEqual(history.stat().st_size, 8388603)
+                old_id = str(uuid.UUID(int=1))
+                effects = RecordingEffects()
+                for _ in range(2):
+                    self.assertEqual(list((root / "receipts").glob("*.json")), [])
+                    config_path, effects, code, fresh = _prepare(module, root, effects=effects)
+                    self.assertEqual(code, 0, fresh)
+                    self.assertIsNone(fresh.get("error"), fresh)
+                    _code, read = invoke(load_helper(), {"op": "status", "requestId": fresh["requestId"]}, config_path, effects=effects)
+                    self.assertEqual(read["stage"], "prepared")
+                    (root / "receipts" / (fresh["requestId"] + ".json")).unlink()
+                    _code, removed = invoke(module, {"op": "status", "requestId": fresh["requestId"]}, config_path, effects=effects)
+                    self.assertEqual(removed["error"]["code"], "app_update_recovery_required")
+                self.assertGreater(history.stat().st_size, 8 * 1024 * 1024)
+                _code, unknown = invoke(module, {"op": "status", "requestId": str(uuid.uuid4())}, config_path, effects=effects)
+                expected = "app_update_not_found" if sealed else "app_update_recovery_required"
+                self.assertEqual(unknown["error"]["code"], expected)
+                _code, removed = invoke(module, {"op": "status", "requestId": old_id}, config_path, effects=effects)
+                self.assertEqual(removed["error"]["code"], "app_update_recovery_required")
+
+    def test_lost_unsealed_or_modified_history_stays_uncertain_after_issuance(self) -> None:
+        """Whole-record loss and syntactically valid edits cannot prove a negative."""
+        module = load_helper()
+        for damage in ("lost", "unsealed", "record-loss", "record-change"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+                root = Path(tmp)
+                config_path, effects, code, first = _prepare(module, root)
+                self.assertEqual(code, 0, first)
+                config_path, effects, code, second = _prepare(module, root, effects=effects)
+                self.assertEqual(code, 0, second)
+                ids = [first["requestId"], second["requestId"]]
+                for request_id in ids:
+                    (root / "receipts" / (request_id + ".json")).unlink()
+                history = root / "receipts" / "issued-ids"
+                raw = history.read_bytes()
+                if damage == "lost":
+                    history.unlink()
+                elif damage == "unsealed":
+                    history.write_bytes(b"".join((request_id + "\n").encode("ascii") for request_id in ids))
+                elif damage == "record-loss":
+                    history.write_bytes(raw[37:])
+                else:
+                    history.write_bytes(raw.replace(ids[0].encode("ascii"), str(uuid.uuid4()).encode("ascii")))
+                for request_id in ids + [str(uuid.uuid4())]:
+                    _code, body = invoke(load_helper(), {"op": "status", "requestId": request_id}, config_path, effects=effects)
+                    self.assertEqual(body["error"]["code"], "app_update_recovery_required")
+                config_path, effects, code, fresh = _prepare(module, root, effects=effects)
+                self.assertEqual(code, 0, fresh)
+                self.assertIsNone(fresh.get("error"), fresh)
+                _code, read = invoke(load_helper(), {"op": "status", "requestId": fresh["requestId"]}, config_path, effects=effects)
+                self.assertEqual(read["stage"], "prepared")
+                _code, uncertain = invoke(module, {"op": "status", "requestId": str(uuid.uuid4())}, config_path, effects=effects)
+                self.assertEqual(uncertain["error"]["code"], "app_update_recovery_required")
+
+    def test_concurrent_prepares_preserve_all_issued_ids(self) -> None:
+        """Atomic snapshot replacement must not lose another writer's UUID."""
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            config_path, effects, code, first = _prepare(module, root)
+            self.assertEqual(code, 0, first)
+            results = []
+            errors = []
+            barrier = threading.Barrier(4)
+
+            def prepare() -> None:
+                try:
+                    local_effects = RecordingEffects()
+                    local_effects.bind(root)
+                    barrier.wait(timeout=10)
+                    results.append(invoke(module, {"op": "prepare", "source": RELEASE_SOURCE,
+                                                  "expectedCurrentImageId": DIGEST}, config_path, effects=local_effects)[1])
+                except Exception as error:
+                    errors.append(error)
+
+            threads = [threading.Thread(target=prepare) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+            self.assertTrue(all(not thread.is_alive() for thread in threads))
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 4)
+            ids = [first["requestId"]]
+            for body in results:
+                self.assertIsNone(body.get("error"), body)
+                self.assertEqual(body["stage"], "prepared")
+                ids.append(body["requestId"])
+            self.assertEqual(len(set(ids)), 5)
+            for request_id in ids:
+                (root / "receipts" / (request_id + ".json")).unlink()
+                _code, removed = invoke(load_helper(), {"op": "status", "requestId": request_id}, config_path, effects=effects)
+                self.assertEqual(removed["error"]["code"], "app_update_recovery_required")
+            _code, unknown = invoke(module, {"op": "status", "requestId": str(uuid.uuid4())}, config_path, effects=effects)
+            self.assertEqual(unknown["error"]["code"], "app_update_not_found")
+
+    def test_upgrade_uncertainty_does_not_block_new_receipts(self) -> None:
+        """A deleted pre-history receipt stays uncertain after successful new issuance."""
+        parent = load_helper()
+        candidate = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            config_path, effects, code, old = _prepare_parent_receipt(parent, root)
+            self.assertEqual(code, 0, old)
+            _code, read = invoke(parent, {"op": "status", "requestId": old["requestId"]}, config_path, effects=effects)
+            self.assertEqual(read["stage"], "prepared")
+            (root / "receipts" / (old["requestId"] + ".json")).unlink()
+            config_path, effects, code, fresh = _prepare(candidate, root, effects=effects)
+            self.assertEqual(code, 0, fresh)
+            self.assertIsNone(fresh.get("error"), fresh)
+            _code, read = invoke(load_helper(), {"op": "status", "requestId": fresh["requestId"]}, config_path, effects=effects)
+            self.assertEqual(read["stage"], "prepared")
+            _code, uncertain = invoke(candidate, {"op": "status", "requestId": old["requestId"]}, config_path, effects=effects)
+            self.assertEqual(uncertain["error"]["code"], "app_update_recovery_required")
+
+    def test_issue_history_beyond_receipt_byte_limit_still_queries_and_writes(self) -> None:
+        module = load_helper()
+        old_id = "55555555-5555-4555-8555-555555555555"
+        lines = [old_id]
+        index = 0
+        payload = (old_id + "\n").encode("ascii")
+        while len(payload) <= 64 * 1024:
+            index += 1
+            lines.append("66666666-6666-4666-8666-%012x" % index)
+            payload = ("\n".join(lines) + "\n").encode("ascii")
+        self.assertGreater(len(payload), 64 * 1024)
+        self.assertGreaterEqual(len(lines), 1772)
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            config_path = write_config(root)
+            ledger = root / "receipts" / "issued-ids"
+            # Seed the same complete history using the current committed format.
+            ledger.write_bytes(complete_issue_history(payload))
+            os.chmod(ledger, 0o600)
+            fresh = "77777777-7777-4777-8777-777777777777"
+            effects = RecordingEffects()
+            _code, queried = invoke(
+                module, {"op": "status", "requestId": fresh}, config_path, effects=effects
+            )
+            _code, removed = invoke(
+                module, {"op": "status", "requestId": old_id}, config_path, effects=effects
+            )
+            self.assertEqual(queried["error"]["code"], "app_update_not_found")
+            self.assertEqual(
+                queried["error"]["message"],
+                "No receipt was ever created for this request ID here.",
+            )
+            self.assertEqual(removed["error"]["code"], "app_update_recovery_required")
+            self.assertEqual(
+                removed["error"]["message"],
+                "Receipt removed or commit-only: recovery needed.",
+            )
+            self.assertEqual(effects.calls, [])
+            self.assertEqual(list((root / "receipts").glob("*.json")), [])
+            config_path, effects, code, prepared = _prepare(module, root, effects=effects)
+            self.assertEqual(code, 0, prepared)
+            self.assertEqual(prepared["stage"], "prepared")
+            self.assertGreater(ledger.stat().st_size, 64 * 1024)
+            self.assertEqual(len(list((root / "receipts").glob("*.json"))), 1)
+            effects.calls.clear()
+            effects.http_calls.clear()
+            _code, still_removed = invoke(
+                module, {"op": "status", "requestId": old_id}, config_path, effects=effects
+            )
+            _code, written = invoke(
+                module,
+                {"op": "status", "requestId": prepared["requestId"]},
+                config_path,
+                effects=effects,
+            )
+            self.assertEqual(still_removed["error"]["code"], "app_update_recovery_required")
+            self.assertEqual(written["stage"], "prepared")
+            self.assertEqual(effects.calls, [])
+            self.assertEqual(effects.http_calls, [])
 
     def test_status_without_the_configured_receipt_directory_requires_recovery(self) -> None:
         module = load_helper()

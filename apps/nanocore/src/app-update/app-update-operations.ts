@@ -148,16 +148,18 @@ export function createAppUpdateOperationImplementations(input: {
     'app-update.status': async (input, context) => {
       requireHuman(context);
       const result = await invoke({ op: 'status', requestId: input.requestId });
-      if (
-        !result.ok &&
-        result.code === 'app_update_not_found' &&
-        coreDb &&
-        hasAppUpdateStartHandoff(coreDb, input.requestId)
-      ) {
+      if (!result.ok && result.code === 'app_update_not_found') {
+        if (coreDb && hasAppUpdateStartHandoff(coreDb, input.requestId)) {
+          throw new OperationError(
+            'app_update_recovery_required',
+            'Receipt removed or commit-only: recovery needed.',
+            409
+          );
+        }
         throw new OperationError(
-          'app_update_recovery_required',
-          'A previous App-update start returned a receipt for this ID. Inspect the missing receipt before taking further action.',
-          409
+          'app_update_not_found',
+          'No receipt was ever created for this request ID here.',
+          404
         );
       }
       return status(result);

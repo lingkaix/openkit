@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import hashlib
 import io
@@ -31,6 +32,13 @@ STDIN_LIMIT_BYTES = 16 * 1024
 STDIN_DEADLINE_SECONDS = 10
 RECEIPT_LIMIT_BYTES = 64 * 1024
 RECEIPT_CAPACITY = 1000
+# Request IDs written by this helper. Not a receipt and not execution authority.
+ISSUED_RECORD_NAME = "issued-ids"
+# Cumulative history outlives deleted receipts and has no receipt-size ceiling.
+ISSUED_RECORD_TRAILER = b"# issued-ids-v1 "
+_STATX_MTIME = 0x00000040
+_STATX_BTIME = 0x00000800
+_AT_FDCWD = -100
 # Current default: ~1.15 GB uncompressed App plus pull/extraction headroom and receipts.
 RELEASE_MIN_FREE_BYTES = 3 * 1024 ** 3
 # Match the four shipped journals checked by release preflight.
@@ -658,6 +666,76 @@ def _require_compatibility(value: Any) -> Dict[str, Any]:
     }
 
 
+def _directory_still_at_birth(path: str) -> bool:
+    """True when the directory mtime is still its birth time.
+
+    A missing issue ledger proves that nothing was written only while the directory has never held an entry. Creating or removing an entry advances mtime past birth. Without a birth time, a negative answer is unproved.
+    """
+    syscall = getattr(_directory_still_at_birth, "syscall", None)
+    if syscall is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        syscall = getattr(libc, "statx", None)
+        if syscall is None:
+            return False
+        syscall.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+        syscall.restype = ctypes.c_int
+        _directory_still_at_birth.syscall = syscall
+    buf = ctypes.create_string_buffer(256)
+    if syscall(_AT_FDCWD, os.fsencode(path), 0, _STATX_MTIME | _STATX_BTIME, buf) != 0:
+        return False
+    raw = bytes(buf.raw[:256])
+    mask = int.from_bytes(raw[0:4], "little")
+    if (mask & (_STATX_MTIME | _STATX_BTIME)) != (_STATX_MTIME | _STATX_BTIME):
+        return False
+
+    def stamp(offset: int) -> Optional[Tuple[int, int]]:
+        sec = int.from_bytes(raw[offset : offset + 8], "little", signed=True)
+        nsec = int.from_bytes(raw[offset + 8 : offset + 12], "little")
+        if sec <= 0 or nsec > 999_999_999:
+            return None
+        return (sec, nsec)
+
+    birth = stamp(80)
+    modified = stamp(112)
+    return birth is not None and birth == modified
+
+
+def _encode_issued_history(issued: Set[str], complete: bool) -> bytes:
+    """Bind all retained UUIDs and their completeness state in one snapshot."""
+    payload = b"".join((value + "\n").encode("ascii") for value in sorted(issued))
+    state = b"complete" if complete else b"uncertain"
+    digest = hashlib.sha256(state + b"\n" + payload).hexdigest().encode("ascii")
+    return payload + ISSUED_RECORD_TRAILER + state + b" " + digest + b"\n"
+
+
+def _parse_issued_history(raw: bytes) -> Tuple[Set[str], bool]:
+    """Read retained UUIDs and prove completeness with the committed trailer.
+
+    Plain histories from earlier helpers and damaged snapshots remain uncertain. Keep their readable IDs when issuing again, but never restore a negative proof.
+    """
+    boundary = raw.rfind(b"\n", 0, -1) if raw.endswith(b"\n") else -1
+    payload, trailer = raw[:boundary + 1], raw[boundary + 1:-1]
+    complete = False
+    if trailer.startswith(ISSUED_RECORD_TRAILER):
+        fields = trailer[len(ISSUED_RECORD_TRAILER):].split(b" ")
+        if len(fields) == 2 and fields[0] in {b"complete", b"uncertain"}:
+            digest = hashlib.sha256(fields[0] + b"\n" + payload).hexdigest().encode("ascii")
+            complete = fields[0] == b"complete" and fields[1] == digest
+    else:
+        payload = raw
+    issued: Set[str] = set()
+    for piece in payload.splitlines(keepends=True):
+        try:
+            text = piece[:-1].decode("ascii") if piece.endswith(b"\n") else ""
+        except UnicodeDecodeError:
+            text = ""
+        if UUID_RE.fullmatch(text) is None:
+            complete = False
+        else:
+            issued.add(text.lower())
+    return issued, complete
+
+
 class AppUpdateHelper:
     """Filesystem receipts plus mocked-or-real host effects."""
 
@@ -669,7 +747,52 @@ class AppUpdateHelper:
         self.now = now
         # A status probe must observe a missing receipt store, not initialize it.
         if initialize_receipts:
-            os.makedirs(self.config["receiptDir"], mode=0o700, exist_ok=True)
+            self._ensure_receipt_directory()
+
+    def _ensure_receipt_directory(self) -> None:
+        """Publish a missing store only after committing its historical uncertainty.
+
+        Missing storage cannot distinguish first use from loss in an existing deployment. Stage the uncertain empty history before exposing the replacement directory so interruption cannot leave a falsely fresh store.
+        """
+        directory = os.path.realpath(self.config["receiptDir"])
+        if os.path.lexists(directory):
+            try:
+                # Inspect without creating: the directory can vanish after the check.
+                with os.scandir(directory):
+                    return
+            except FileNotFoundError:
+                pass
+        parent = os.path.dirname(directory)
+        os.makedirs(parent, exist_ok=True)
+        staged = tempfile.mkdtemp(prefix=".tmp-receipts-", dir=parent)
+        history = os.path.join(staged, ISSUED_RECORD_NAME)
+        try:
+            fd = os.open(history, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(_encode_issued_history(set(), False))
+                handle.flush()
+                os.fsync(handle.fileno())
+            fd = os.open(staged, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.rename(staged, directory)
+            except OSError:
+                # Another initializer can have published the store first.
+                if not os.path.isdir(directory):
+                    raise
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            if os.path.exists(staged):
+                if os.path.exists(history):
+                    os.unlink(history)
+                os.rmdir(staged)
 
     def handle(self, command: Mapping[str, Any]) -> Dict[str, Any]:
         op = command["op"]
@@ -2388,6 +2511,21 @@ class AppUpdateHelper:
                         pass
                 except OSError as directory_error:
                     raise HelperError("app_update_recovery_required", "App-update receipt directory is unavailable.") from directory_error
+                issued = self._read_issued_ids()
+                if issued is None:
+                    raise HelperError(
+                        "app_update_recovery_required",
+                        "Receipt removed or commit-only: recovery needed.",
+                    ) from error
+                if request_id.lower() in issued:
+                    raise HelperError(
+                        "app_update_recovery_required",
+                        "Receipt removed or commit-only: recovery needed.",
+                    ) from error
+                raise HelperError(
+                    "app_update_not_found",
+                    "No receipt was ever created for this request ID here.",
+                ) from error
             raise HelperError(missing_code, "App-update receipt is missing.") from error
         except OSError as error:
             raise HelperError("app_update_recovery_required", "App-update receipt could not be inspected.") from error
@@ -2466,6 +2604,8 @@ class AppUpdateHelper:
         payload = json.dumps(dict(receipt), separators=(",", ":"), sort_keys=True).encode("utf-8")
         if len(payload) > RECEIPT_LIMIT_BYTES:
             raise HelperError("app_update_recovery_required", "App-update receipt exceeds the 64 KiB limit.")
+        # Commit the ID before publishing its receipt so receipt loss cannot erase issuance.
+        self._remember_issued(str(receipt["requestId"]))
         fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -2477,6 +2617,71 @@ class AppUpdateHelper:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+
+    def _issued_record_path(self) -> str:
+        """Locate issuance evidence, which is separate from execution receipts."""
+        return os.path.join(self.config["receiptDir"], ISSUED_RECORD_NAME)
+
+    def _read_issued_history(self) -> Optional[Tuple[Set[str], bool]]:
+        """Read the snapshot without a cumulative size cap; None means unsafe I/O."""
+        path = self._issued_record_path()
+        try:
+            metadata = os.lstat(path)
+        except FileNotFoundError:
+            # Only a directory that has never held an entry proves an empty past.
+            return set(), _directory_still_at_birth(self.config["receiptDir"])
+        except OSError:
+            return None
+        if not stat.S_ISREG(metadata.st_mode):
+            return None
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, "rb") as handle:
+                return _parse_issued_history(handle.read())
+        except OSError:
+            return None
+
+    def _read_issued_ids(self) -> Optional[Set[str]]:
+        """Return IDs only when the snapshot proves a negative for all other IDs."""
+        history = self._read_issued_history()
+        return history[0] if history is not None and history[1] else None
+
+    def _remember_issued(self, request_id: str) -> None:
+        """Atomically commit a UUID snapshot before publishing its receipt.
+
+        A directory flock serializes snapshot writers across file replacement. The trailer binds the full payload and the sticky completeness state. Missing, damaged, or pre-history stores can still issue, but stay uncertain.
+        """
+        request_id = str(request_id).strip().lower()
+        if UUID_RE.fullmatch(request_id) is None:
+            raise HelperError("app_update_recovery_required", "App-update receipt identity is contradictory.")
+        directory = self.config["receiptDir"]
+        try:
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as error:
+            raise HelperError("app_update_recovery_required", "App-update receipt directory is unavailable.") from error
+        tmp = None
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            history = self._read_issued_history()
+            if history is None:
+                raise HelperError("app_update_recovery_required", "App-update receipt directory is unavailable.")
+            known, complete = history
+            if request_id in known:
+                return
+            known.add(request_id)
+            fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(_encode_issued_history(known, complete))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self._issued_record_path())
+            os.fsync(descriptor)
+        except OSError as error:
+            raise HelperError("app_update_recovery_required", "App-update receipt directory is unavailable.") from error
+        finally:
+            if tmp is not None and os.path.exists(tmp):
+                os.unlink(tmp)
+            os.close(descriptor)
 
 
 def host_error(code: str, message: str) -> Dict[str, Any]:

@@ -1,0 +1,58 @@
+{
+  "appStopped": false,
+  "approvalSummary": {
+    "expectedCurrentImageId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "interruptionScope": "NanoCore, Web and active client connections on this deployment are interrupted. NanoHost may keep its process or be restarted by its service supervisor during replacement (#934).",
+    "observedCurrentImageId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "recoveryLimitations": [
+      "Restoration requires the configured migration-free assessment; apply rechecks it before stopping.",
+      "No automatic rollback across data migrations.",
+      "No automatic resume or replay of interrupted product work.",
+      "The final preflight is not an admission barrier; work may arrive before shutdown closes admission.",
+      "Published release attribution, smoke, retained-auth and NanoHost verification remain apply-time checks."
+    ],
+    "safetyEvidence": {
+      "deploymentBindings": true,
+      "preflight": {
+        "counts": {
+          "closingAttempts": 0,
+          "inFlightCommands": 0,
+          "openAttempts": 0,
+          "pendingTurns": 0,
+          "queuedAdmissions": 0,
+          "runningTurns": 0
+        },
+        "observedAt": "2026-10-14T00:00:00.000Z",
+        "state": "idle",
+        "workspaceCount": 2
+      }
+    },
+    "targetRelease": {
+      "appDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "tag": "v0.1.0"
+    }
+  },
+  "candidateBoot": null,
+  "candidateImageId": null,
+  "completedAt": null,
+  "error": null,
+  "expectedCurrentImageId": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "jobId": null,
+  "outcome": "prepared",
+  "predicates": null,
+  "preparedAt": "1970-01-12T13:46:40.000Z",
+  "preparedHelperSha256": "18438d5fda52735b821240112434d2c3eb84013d4c38b8a9b41630c92450cd8c",
+  "previousAppRestored": null,
+  "previousBoot": null,
+  "previousImageId": null,
+  "requestId": "b556bdca-332e-42e4-8b2d-51ffb69594e7",
+  "schemaVersion": 1,
+  "source": {
+    "appDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tag": "v0.1.0"
+  },
+  "stage": "prepared",
+  "startedAt": null
+}
