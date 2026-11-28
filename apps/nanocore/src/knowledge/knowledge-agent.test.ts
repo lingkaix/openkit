@@ -72,7 +72,11 @@ type Transport = Parameters<LLMGatewayProviderDispatcher['createResponses']>[2];
 type ProviderResponse = Awaited<ReturnType<LLMGatewayProviderDispatcher['createResponses']>>;
 
 /** Only the external Responses transport is replaced; Core, publication and the retrieval Kernel are real. */
-async function fixture(withServerKnowledge = false, emptyOverview = false) {
+async function fixture(
+  withServerKnowledge = false,
+  emptyOverview = false,
+  evidence?: { title: string; content: string }
+) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'km-query-proof-'));
   const store = createTestStore({ dataRoot });
   const workspace = await store.createWorkspace('Knowledge query proof');
@@ -99,7 +103,9 @@ async function fixture(withServerKnowledge = false, emptyOverview = false) {
       visibility: 'workspace',
     }
   );
-  const captured = 'The heliotrope launch uses the cobalt gate. No launch date is documented.';
+  const captured =
+    evidence?.content ??
+    'The heliotrope launch uses the cobalt gate. No launch date is documented.';
   const now = new Date().toISOString();
   const sourceInput = {
     id: allocateEntityId('ks'),
@@ -180,7 +186,7 @@ async function fixture(withServerKnowledge = false, emptyOverview = false) {
         path: 'launch-evidence.md',
         content: serializeKnowledgePageFixture(
           {
-            title: 'Heliotrope launch',
+            title: evidence?.title ?? 'Heliotrope launch',
             content: captured,
             sourceReferences: [sourceReference],
             createdAt: now,
@@ -254,7 +260,8 @@ async function fixture(withServerKnowledge = false, emptyOverview = false) {
     const content = serializeKnowledgePageFixture(
       {
         title: 'Heliotrope launch policy',
-        content: 'The heliotrope launch requires cobalt approval from the Server owner.',
+        content:
+          'The heliotrope launch gate requires cobalt approval from the Server owner. No launch date is documented.',
         sourceReferences: [],
         createdAt: timestamp,
         updatedAt: timestamp,
@@ -416,10 +423,10 @@ async function fixture(withServerKnowledge = false, emptyOverview = false) {
     outputTurnId: turn.id,
     ...(withServerKnowledge ? { serverKnowledgeActor: serverActor } : {}),
   };
-  const ask = () =>
+  const ask = (question = 'Which launch gate and date?') =>
     askKnowledgeAgent(dependencies, {
       workspaceId: workspace.id,
-      question: 'Which launch gate and date?',
+      question,
       caller: 'internal-agent',
       access,
       capabilityCallId: askingCall.id,
@@ -490,6 +497,44 @@ function toolOutput(request: TransportRequest, name: string, callId = `call-${na
   expect(result, `Missing actual ${name} result`).toBeDefined();
   return result!.output!;
 }
+
+it.each([
+  { query: 'gate', sufficient: false },
+  { query: 'GATE gate', sufficient: false },
+  { query: 'cobalt absent', sufficient: false },
+  { query: 'launch absent', sufficient: false },
+  { query: 'launch', sufficient: true },
+  { query: 'COBALT gate', sufficient: true },
+  { query: '测试', sufficient: false, content: '测试 修复', title: 'Notes' },
+  { query: '测试 修复', sufficient: true, content: '测试 修复', title: 'Notes' },
+  { query: '测试', sufficient: true, content: '测试 修复', title: '测试' },
+  { query: '検索', sufficient: false, content: '検索の改善', title: 'Notes' },
+  { query: '検索 改善', sufficient: true, content: '検索の改善', title: 'Notes' },
+  { query: '検索', sufficient: true, content: '検索の改善', title: '検索' },
+])('enforces answer sufficiency for $query ($sufficient, $title)', async (testCase) => {
+  const f = await fixture(
+    false,
+    false,
+    testCase.content ? { title: testCase.title!, content: testCase.content } : undefined
+  );
+  const pageId = formatReferenceUri({ scopeId: f.workspaceScope, objectId: 'launch-evidence' });
+  const responses = [
+    call('knowledge.retrieval', { query: testCase.query }),
+    call('knowledge.page.read', { pageId }),
+    message('A cited answer.', [pageId], null),
+    message('There is not enough evidence.', [], 'The page does not meet answer sufficiency.'),
+  ];
+  let step = 0;
+  f.createResponses.mockImplementation(async () => responses[step++]!);
+
+  const result = await f.ask(testCase.query);
+
+  expect(result.citations).toHaveLength(testCase.sufficient ? 1 : 0);
+  expect(result.answer).toBe(
+    testCase.sufficient ? 'A cited answer.' : 'There is not enough evidence.'
+  );
+  expect(f.createResponses).toHaveBeenCalledTimes(testCase.sufficient ? 3 : 4);
+});
 
 // Two real Git notebooks, Kernel selections and exact Source revalidation use the same allowance as bounded maintenance integration.
 it('keeps real Workspace and Server selections distinct while reading exact pages and Source bytes with isolated work usage', async () => {

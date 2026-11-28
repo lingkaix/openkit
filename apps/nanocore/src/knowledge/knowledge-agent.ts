@@ -34,15 +34,18 @@ import {
   readAuthorizedUserMemoryPages,
   readAuthorizedWorkspaceNotebookPages,
 } from '../retrieval-knowledge-adapter.js';
+import { getRetrievalService } from '../retrieval-service.js';
 import { MCP_RESULT_MAX_BYTES } from '../runtime/worker-mcp-gateway.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { receiveContextInfluence } from '../security/context-influence.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { retrieveUserMemory, retrieveWorkspaceKnowledge } from '../storage/index-rebuild.js';
 import { AuthorizedHistory } from './notebook-history.js';
 import {
   parseOkfDocument,
   resolveRegisteredKnowledgeSourceReference,
+  stringFrontmatterField,
   stringListFrontmatterField,
 } from './okf.js';
 import {
@@ -240,7 +243,10 @@ export async function askKnowledgeAgent(
           ? (stringListFrontmatterField(navigation.document, 'source_refs') ?? [])
           : [],
       });
-    const read = new Map<string, { candidate: KnowledgeRetrievalCandidate; content: string }>();
+    const read = new Map<
+      string,
+      { candidate: KnowledgeRetrievalCandidate; content: string; sufficient: boolean }
+    >();
     const readSources = new Map<string, { pageId: string; sourceId: string; digest: string }>();
     const serverContext = {
       coreDb: input.access.coreDb,
@@ -529,7 +535,28 @@ export async function askKnowledgeAgent(
           await receive(sourceMetadata);
           if (!page || page.contentDigest !== candidate.contentDigest)
             throw new Error('Selected page changed.');
-          read.set(pageId, { candidate, content: page.content });
+          const document = parseOkfDocument({ path: page.path, content: page.content }).document;
+          if (!document) throw new Error('Selected page is invalid.');
+          const language = stringFrontmatterField(document, 'language');
+          const ownerRoot = memory
+            ? resolveDataRootPath(dataRoot, 'users', userId)
+            : parseReferenceScope(candidate.reference.scopeId)?.kind === 'server'
+              ? resolveDataRootPath(dataRoot, 'server')
+              : resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
+          // The Retrieval Kernel contract requires its tokenizer, not substrings or repeated terms.
+          const analysis = await getRetrievalService(dataRoot, ownerRoot).analyze(
+            input.question,
+            stringFrontmatterField(document, 'title') ?? candidate.reference.objectId,
+            document.body,
+            language === 'zh' || language === 'ja' || language === 'unicode' ? language : undefined
+          );
+          assertCurrent();
+          const queryTerms = new Set(analysis.query_terms);
+          const bodyTerms = new Set(analysis.body_terms);
+          const sufficient =
+            [...queryTerms].filter((term) => bodyTerms.has(term)).length >= 2 ||
+            (queryTerms.size === 1 && analysis.title_terms.some((term) => queryTerms.has(term)));
+          read.set(pageId, { candidate, content: page.content, sufficient });
           const content = page.content.slice(offset, offset + 16_384);
           return {
             content: [
@@ -726,6 +753,8 @@ export async function askKnowledgeAgent(
             ((!answer.citationIds.length || serverUnavailable) && !answer.uncertainty)
           )
             throw new Error('Knowledge answer lacks cited evidence or stated uncertainty.');
+          if (answer.citationIds.some((id) => !read.get(id)!.sufficient))
+            return 'Each cited page must match two distinct question terms in its body, or the sole question term in its title. Read sufficient evidence, or submit knowledge.result without citations and with explicit uncertainty. Do not speculate.';
         },
       });
       const answer = answerSchema.parse(JSON.parse(result.text));

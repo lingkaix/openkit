@@ -284,10 +284,10 @@ Knowledge Governance, Core Policy, Thread Visibility, the Policy Model, and Poli
 
 - `packages/retrieval-kernel/`
 - `apps/nanocore/src/`
+- `apps/nanocore/src/knowledge/knowledge-agent.ts` applies kernel query, title, and body analysis at the cited-answer admission boundary. Its regression suite covers distinct body terms, one-term title matches, repeated query terms, and Chinese and Japanese answers.
 
 ## Implementation Gaps
 
-- Accepted answer sufficiency of two distinct body terms, or one title term - the tokenizer can analyze a query, and the active Knowledge Manager answer path does not apply that predicate - #779
 - License and provenance bytes in both target images - source notice corrections do not close the inspection - #249
 
 ## Decisions
