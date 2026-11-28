@@ -1,11 +1,15 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { allocateEntityId, PolicyDocumentV1Schema } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { listServerAuditEvents } from '../audit-events.js';
+import { listServerAuditEvents, listWorkspaceAuditEvents } from '../audit-events.js';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
@@ -19,7 +23,11 @@ import {
 } from '../capability/usage-ledger.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { createOperationEngine } from '../operation-invocation.js';
+import { admitOperation } from '../operation-resolvers.js';
+import { recordPolicyWriteDecision } from '../policy/configuration.js';
 import { listServerPermissionDecisions } from '../policy/permission-decisions.js';
+import { EMPTY_POLICY_DOCUMENT, preparePolicyDocument } from '../policy/statements.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { type ProviderCredentialResolver, ProviderRegistry } from '../providers/registry.js';
 import type { ControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
@@ -187,6 +195,7 @@ async function fixture(missingKey = false, enabled = true, managedConfiguration 
       return {
         calls: listWorkspaceCapabilityCalls(db, workspaceId),
         usage: listWorkspaceUsageRecords(db, workspaceId),
+        audits: listWorkspaceAuditEvents(db, workspaceId),
         rows: db.sqlite.prepare('SELECT * FROM capability_calls').all(),
       };
     } finally {
@@ -566,34 +575,177 @@ describe('public Gateway decision Audit call linkage', () => {
       });
     }
 
-    it(`${endpoint} disabled policy denies without a call link or Provider effects`, async () => {
-      const f = await fixture(true, false);
+    it(`${endpoint} rejects invalid Workspace attribution before selecting a Server owner`, async () => {
+      const f = await fixture(true, false, true);
+      const owner = await openTestServerWork(f.coreDb, f.manager!);
       try {
-        await f.admitServerLedger();
-        const response = await f.post(endpoint);
-        expect(response.status).toBe(403);
-        expect(await response.json()).toMatchObject({ error: { code: 'gateway_disabled' } });
-        const decisions = listServerPermissionDecisions(f.coreDb);
-        expect(decisions).toHaveLength(1);
-        expect(decisions[0]).toMatchObject({ result: 'deny', reasonCode: 'gateway_disabled' });
-        expect(decisions[0]?.contextSummary).not.toHaveProperty('capabilityCallId');
-        const audits = listServerAuditEvents(f.coreDb).filter(
-          (event) => event.permissionDecisionId === decisions[0]?.decisionId
-        );
-        expect(audits).toHaveLength(1);
-        expect(audits[0]).toMatchObject({
-          id: decisions[0]?.auditEventId,
-          capabilityCallId: null,
+        // Exercise the real route owner without the outer ingress guard masking owner selection.
+        const app = new Hono<{ Variables: AuthVariables }>();
+        app.use('*', async (context, next) => {
+          context.set('actor', {
+            kind: 'local',
+            userId: 'usr_00000000-0000-7000-8000-000000000001',
+          });
+          await next();
         });
+        registerLlmGatewayRoutes({
+          app,
+          coreDb: f.coreDb,
+          serverWork: owner.binding,
+          llmGatewayDispatcher: f.dispatcher,
+          resolveGatewayProvider: (providerId, model, _context, registry) =>
+            resolveProviderProfileToLLMConfig(
+              registry.get(providerId)!,
+              f.credentialResolver,
+              model
+            ),
+          runtimeConfig: () => f.manager!.current(),
+        });
+        const request = {
+          model: 'tier',
+          ...(endpoint === 'responses'
+            ? { input: 'Hello' }
+            : { messages: [{ role: 'user', content: 'Hello' }] }),
+        };
+        const response = await app.request(`/v1/${endpoint}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ...request, metadata: { openkit: { workspaceId: 42 } } }),
+        });
+        // Evidence Records, Failure And Recovery: invalid authority-bearing fields fail before rows.
+        const responseBody = await response.text();
+        const workspace = f.read();
+        expect(workspace.calls).toEqual([]);
+        expect(workspace.usage).toEqual([]);
+        expect(listServerCapabilityCalls(f.coreDb, owner.reader)).toEqual([]);
+        expect(listServerUsageRecords(f.coreDb, owner.reader)).toEqual([]);
+        expect(response.status, responseBody).toBe(400);
+        expect(
+          [...workspace.audits, ...listServerAuditEvents(f.coreDb)].filter(
+            (event) => event.capabilityCallId != null || event.resource?.startsWith('call:')
+          )
+        ).toEqual([]);
+        expect(f.credentialResolver).not.toHaveBeenCalled();
+        expect(f.primary.state.callCount).toBe(0);
+        expect(f.backup.state.callCount).toBe(0);
+
+        // Omitted attribution remains legal Server work, not an invalid Workspace selector.
+        const control = await app.request(`/v1/${endpoint}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(request),
+        });
+        expect(control.status).toBe(403);
+        await control.text();
+        const calls = listServerCapabilityCalls(f.coreDb, owner.reader);
+        expect(calls).toEqual([expect.objectContaining({ status: 'denied' })]);
         expect(f.read().calls).toEqual([]);
-        expect(f.readServerCalls()).toEqual([]);
+        expect(f.read().usage).toEqual([]);
+        expect(listServerUsageRecords(f.coreDb, owner.reader)).toEqual([]);
+        expect(
+          listServerAuditEvents(f.coreDb).filter(
+            (event) =>
+              event.action === 'server-work.settle-call' &&
+              event.resource === `call:${calls[0]!.id}`
+          )
+        ).toEqual([expect.objectContaining({ outcome: 'succeeded' })]);
         expect(f.credentialResolver).not.toHaveBeenCalled();
         expect(f.primary.state.callCount).toBe(0);
         expect(f.backup.state.callCount).toBe(0);
       } finally {
+        owner.reader.close();
         await f.close();
       }
     });
+
+    for (const attributed of [true, false]) {
+      it(`${endpoint} disabled policy finishes one denied ${attributed ? 'Workspace' : 'Server'} call without usage or Provider contact`, async () => {
+        const f = await fixture(true, false);
+        try {
+          await f.admitServerLedger();
+          const response = await f.post(endpoint, false, attributed);
+          expect(response.status).toBe(403);
+          expect(await response.json()).toMatchObject({ error: { code: 'gateway_disabled' } });
+          expect(f.credentialResolver).not.toHaveBeenCalled();
+          expect(f.primary.state.callCount).toBe(0);
+          expect(f.backup.state.callCount).toBe(0);
+          const workspace = f.read();
+          const calls = attributed ? workspace.calls : f.readServerCalls();
+          // Audit/Usage Evidence Records, Failure And Recovery: pre-contact policy refusal
+          // finishes one attributable call as denied, with linked Audit and no measured usage.
+          expect(attributed ? workspace.usage : f.readServerUsage()).toEqual([]);
+          expect(attributed ? f.readServerCalls() : workspace.calls).toEqual([]);
+          expect(calls).toHaveLength(1);
+          const call = calls[0]!;
+          expect(call).toMatchObject({
+            status: 'denied',
+            owner: attributed
+              ? { kind: 'workspace', workspaceId: f.workspaceId }
+              : { kind: 'server' },
+          });
+          expect(call.completedAt).not.toBeNull();
+          // Split Server ownership audits successful settlement of the denied call, not a denial
+          // of settlement itself; Workspace-owned Call/Audit finish together at their local owner.
+          const terminalAudits = attributed
+            ? workspace.audits.filter(
+                (event) =>
+                  event.capabilityCallId === call.id && event.action === 'capability.finish'
+              )
+            : listServerAuditEvents(f.coreDb).filter(
+                (event) =>
+                  event.resource === `call:${call.id}` && event.action === 'server-work.settle-call'
+              );
+          expect(terminalAudits).toEqual([
+            expect.objectContaining({ outcome: attributed ? 'denied' : 'succeeded' }),
+          ]);
+          const decisions = listServerPermissionDecisions(f.coreDb);
+          expect(decisions).toHaveLength(1);
+          expect(decisions[0]).toMatchObject({
+            result: 'deny',
+            reasonCode: 'gateway_disabled',
+            contextSummary: { capabilityCallId: call.id },
+          });
+          const decisionAudits = listServerAuditEvents(f.coreDb).filter(
+            (event) => event.permissionDecisionId === decisions[0]?.decisionId
+          );
+          expect(decisionAudits).toEqual([
+            expect.objectContaining({
+              id: decisions[0]?.auditEventId,
+              capabilityCallId: call.id,
+            }),
+          ]);
+        } finally {
+          await f.close();
+        }
+      });
+
+      it(`${endpoint} disabled policy cannot attribute ${attributed ? 'Workspace' : 'Server'} work to a disabled User`, async () => {
+        const f = await fixture(true, false);
+        try {
+          await f.admitServerLedger();
+          f.coreDb.sqlite.transaction(() =>
+            disableCanonicalUser(f.coreDb, 'usr_00000000-0000-7000-8000-000000000001')
+          )();
+          const response = await f.post(endpoint, false, attributed);
+          expect(response.status).toBeGreaterThanOrEqual(400);
+          await response.text();
+          // GatewayCallContext requires current authority before attribution, even on refusal.
+          expect(f.read().calls).toEqual([]);
+          expect(f.read().usage).toEqual([]);
+          expect(f.readServerCalls()).toEqual([]);
+          expect(f.readServerUsage()).toEqual([]);
+          for (const event of [...f.read().audits, ...listServerAuditEvents(f.coreDb)])
+            expect(event.capabilityCallId).toBeNull();
+          for (const decision of listServerPermissionDecisions(f.coreDb))
+            expect(decision.contextSummary).not.toHaveProperty('capabilityCallId');
+          expect(f.credentialResolver).not.toHaveBeenCalled();
+          expect(f.primary.state.callCount).toBe(0);
+          expect(f.backup.state.callCount).toBe(0);
+        } finally {
+          await f.close();
+        }
+      });
+    }
 
     it(`${endpoint} denied Workspace access creates no call or false Audit join`, async () => {
       const f = await fixture(true);
@@ -650,6 +802,263 @@ describe('public Gateway decision Audit call linkage', () => {
         expect(f.primary.state.callCount).toBe(1);
         expect(f.backup.state.callCount).toBe(0);
         expect(f.credentialResolver).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    });
+  }
+});
+
+describe('conversation.submit pre-contact policy refusal', () => {
+  it('records denial when the last policy recheck closes the route after admission', async () => {
+    const f = await fixture();
+    try {
+      await f.admitServerLedger();
+      const userId = 'usr_00000000-0000-7000-8000-000000000001';
+      const thread = await f.store.createThread(
+        f.workspaceId,
+        'Refused at the last policy recheck'
+      );
+      const reviewThread = await f.store.createThread(f.workspaceId, 'Review route restriction');
+      const reviewTurn = await f.store.createTurn(f.workspaceId, reviewThread.id, 'Review policy', {
+        kind: 'user',
+        id: userId,
+      });
+      const entry = { kind: 'public', actor: { kind: 'local', userId } } as const;
+      const prepared = preparePolicyDocument({
+        current: EMPTY_POLICY_DOCUMENT,
+        proposed: PolicyDocumentV1Schema.parse({
+          schemaVersion: 1,
+          statements: [
+            {
+              id: 'close-conversation-after-admission',
+              kind: 'permission',
+              state: 'active',
+              effect: 'prohibit',
+              grant: { kind: 'ordinary' },
+              author: { kind: 'human', id: userId },
+              authority: { kind: 'human', userId },
+              authoredAt: '2026-01-01T00:00:00.000Z',
+              scope: {
+                subjects: [{ kind: 'human', id: userId }],
+                actions: ['workspace.configure'],
+                resources: [
+                  {
+                    kind: 'container',
+                    container: {
+                      owner: { kind: 'server' },
+                      kind: 'route-group-switch',
+                      id: 'conversation',
+                    },
+                  },
+                ],
+              },
+              lifetime: {
+                anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+              },
+            },
+          ],
+        }),
+        userId,
+        now: new Date().toISOString(),
+      });
+      let policy = EMPTY_POLICY_DOCUMENT;
+      let entryRechecks = 0;
+      const submit = vi.fn(async () => {
+        throw new Error('Policy refusal must precede conversation execution.');
+      });
+      const invoke = createOperationEngine(
+        { 'conversation.submit': submit },
+        {
+          coreDb: f.coreDb,
+          dataRoot: f.dataRoot,
+          store: f.store,
+          readRuntimePolicy: () => policy,
+        }
+      );
+      await expect(
+        invoke(
+          'conversation.submit',
+          {
+            workspaceId: f.workspaceId,
+            threadId: thread.id,
+            requestId,
+            input: 'Do not start a Turn after the route closes.',
+            targetRef: 'internal-role:assistant',
+          },
+          {
+            ...entry,
+            recheckEntry: async () => {
+              entryRechecks += 1;
+              if (entryRechecks !== 2) return;
+              // The real engine has admitted the scope, but has not invoked its implementation.
+              expect(f.read().calls).toEqual([]);
+              await recordPolicyWriteDecision({
+                coreDb: f.coreDb,
+                actor: entry.actor,
+                candidate: {
+                  artifactId: allocateEntityId('ar'),
+                  contentDigest: policyDigest(prepared.document),
+                },
+                proposal: {
+                  schemaVersion: 1,
+                  proposer: { kind: 'human', id: userId },
+                  rationale: 'Close conversation entry after its first admission.',
+                  baseRevision: policyDigest(EMPTY_POLICY_DOCUMENT),
+                  proposed: prepared.document,
+                  validation: 'valid',
+                },
+                requestId: randomUUID(),
+                threadId: reviewThread.id,
+                turnId: reviewTurn.id,
+              });
+              policy = prepared.document;
+            },
+          }
+        )
+      ).rejects.toMatchObject({ code: 'route_group_unavailable', status: 403 });
+      expect(entryRechecks).toBe(2);
+      expect(submit).not.toHaveBeenCalled();
+      expect(f.store.listThreadTurns(f.workspaceId, thread.id)).toEqual([]);
+      const { calls, usage, audits } = f.read();
+      // The same pre-contact denial contract applies to the real engine's final policy check.
+      expect(calls).toEqual([expect.objectContaining({ status: 'denied' })]);
+      expect(
+        audits.filter(
+          (event) => event.action === 'capability.finish' && event.capabilityCallId === calls[0]!.id
+        )
+      ).toEqual([expect.objectContaining({ outcome: 'denied', requestId })]);
+      expect(usage).toEqual([]);
+      expect(f.readServerCalls()).toEqual([]);
+      expect(f.readServerUsage()).toEqual([]);
+      expect(f.credentialResolver).not.toHaveBeenCalled();
+      expect(f.primary.state.callCount).toBe(0);
+      expect(f.backup.state.callCount).toBe(0);
+    } finally {
+      await f.close();
+    }
+  });
+
+  for (const currentAuthority of [true, false]) {
+    it(`admitOperation ${currentAuthority ? 'retains one denied call for current authority' : 'does not invent attribution without current authority'}`, async () => {
+      const f = await fixture();
+      try {
+        await f.admitServerLedger();
+        const userId = 'usr_00000000-0000-7000-8000-000000000001';
+        const thread = await f.store.createThread(f.workspaceId, 'Pre-contact policy refusal');
+        const definition = OPERATION_DEFINITIONS['conversation.submit'];
+        const input = {
+          workspaceId: f.workspaceId,
+          threadId: thread.id,
+          requestId,
+          input: 'Do not contact a Provider when this operation is denied.',
+          targetRef: 'internal-role:assistant',
+        };
+        const entry = { kind: 'public', actor: { kind: 'local', userId } } as const;
+        const dependencies = { coreDb: f.coreDb, dataRoot: f.dataRoot, store: f.store };
+        // Reach a valid operation through its real admission owner before adding the policy fault.
+        const admitted = await admitOperation(definition, input, entry, dependencies);
+        admitted.release?.();
+        expect(f.read().calls).toEqual([]);
+        const policy = PolicyDocumentV1Schema.parse({
+          schemaVersion: 1,
+          statements: [
+            {
+              id: 'deny-conversation-entry',
+              kind: 'permission',
+              state: 'active',
+              effect: 'prohibit',
+              grant: { kind: 'ordinary' },
+              author: { kind: 'human', id: userId },
+              authority: { kind: 'human', userId },
+              authoredAt: '2026-01-01T00:00:00.000Z',
+              scope: {
+                subjects: [{ kind: 'human', id: userId }],
+                actions: ['workspace.configure'],
+                resources: [
+                  {
+                    kind: 'container',
+                    container: {
+                      owner: { kind: 'server' },
+                      kind: 'route-group-switch',
+                      id: 'conversation',
+                    },
+                  },
+                ],
+              },
+              lifetime: {
+                anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+              },
+            },
+          ],
+        });
+        const prepared = preparePolicyDocument({
+          current: EMPTY_POLICY_DOCUMENT,
+          proposed: policy,
+          userId,
+          now: new Date().toISOString(),
+        });
+        const turn = await f.store.createTurn(f.workspaceId, thread.id, 'Review refusal policy', {
+          kind: 'user',
+          id: userId,
+        });
+        // A loaded Policy needs its real native human admission, not a fabricated receipt.
+        await recordPolicyWriteDecision({
+          coreDb: f.coreDb,
+          actor: entry.actor,
+          candidate: {
+            artifactId: allocateEntityId('ar'),
+            contentDigest: policyDigest(prepared.document),
+          },
+          proposal: {
+            schemaVersion: 1,
+            proposer: { kind: 'human', id: userId },
+            rationale: 'Restrict conversation entry before any Provider contact.',
+            baseRevision: policyDigest(EMPTY_POLICY_DOCUMENT),
+            proposed: prepared.document,
+            validation: 'valid',
+          },
+          requestId: randomUUID(),
+          threadId: thread.id,
+          turnId: turn.id,
+        });
+        if (!currentAuthority)
+          f.coreDb.sqlite.transaction(() => disableCanonicalUser(f.coreDb, userId))();
+        await expect(
+          admitOperation(definition, input, entry, {
+            ...dependencies,
+            readRuntimePolicy: () => prepared.document,
+          })
+        ).rejects.toMatchObject(
+          currentAuthority ? { code: 'route_group_unavailable', status: 403 } : { status: 403 }
+        );
+        expect(f.credentialResolver).not.toHaveBeenCalled();
+        expect(f.primary.state.callCount).toBe(0);
+        expect(f.backup.state.callCount).toBe(0);
+        expect(f.readServerCalls()).toEqual([]);
+        expect(f.readServerUsage()).toEqual([]);
+        const { calls, usage, audits } = f.read();
+        expect(usage).toEqual([]);
+        // Failure And Recovery requires a denied call, but GatewayCallContext forbids
+        // attributing any record to an actor whose current authority cannot be established.
+        if (currentAuthority) {
+          expect(calls).toHaveLength(1);
+          expect(calls[0]).toMatchObject({
+            status: 'denied',
+            owner: { kind: 'workspace', workspaceId: f.workspaceId },
+          });
+          expect(calls[0]?.completedAt).not.toBeNull();
+          expect(
+            audits.filter(
+              (event) =>
+                event.capabilityCallId === calls[0]?.id && event.action === 'capability.finish'
+            )
+          ).toEqual([expect.objectContaining({ outcome: 'denied', requestId })]);
+        } else {
+          expect(calls).toEqual([]);
+          for (const event of [...audits, ...listServerAuditEvents(f.coreDb)])
+            expect(event.capabilityCallId).toBeNull();
+        }
       } finally {
         await f.close();
       }

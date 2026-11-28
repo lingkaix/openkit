@@ -41,6 +41,7 @@ import {
   ModelRequestAdmissionError,
 } from '../context/model-request-admission.js';
 import type { FsStore } from '../lib/store.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { OperationError } from '../operation-error-core.js';
 import { recordGatewayPolicyDecision } from '../policy/permission-decisions.js';
 import type {
@@ -187,7 +188,9 @@ interface DurableLlmGatewayCall extends GatewayCallLedgerBinding {
   onCollectionStop?: ModelCaptureContext['onCollectionStop'];
   observationStop?: ObservationCollectionStoppedError;
   /** Seals exact native observation before terminal status becomes visible. */
-  beforeFinished?: (status: 'succeeded' | 'failed' | 'aborted' | 'timed-out') => Promise<void>;
+  beforeFinished?: (
+    status: 'succeeded' | 'failed' | 'denied' | 'aborted' | 'timed-out'
+  ) => Promise<void>;
   /** Rechecks live authority after every storage wait and before Provider contact or disclosure. */
   assertAuthority?: () => void | Promise<void>;
 }
@@ -525,7 +528,7 @@ async function recordLlmGatewayUsage(input: {
  */
 async function finishDurableLlmGatewayCall(
   durableCall: DurableLlmGatewayCall | null,
-  status: 'succeeded' | 'failed' | 'aborted' | 'timed-out',
+  status: 'succeeded' | 'failed' | 'denied' | 'aborted' | 'timed-out',
   errorCode?: string,
   beforeDisclosure?: () => void | Promise<void>
 ): Promise<void> {
@@ -585,6 +588,7 @@ async function finishDurableLlmGatewayStreamCall(
  *
  * @param metadata Request metadata object.
  * @returns Durable lineage when workspace attribution is present.
+ * @throws When an explicit Workspace identifier is not a non-empty string.
  */
 function readPublicLlmGatewayLineage(metadata: unknown): PublicLlmGatewayLineage | null {
   if (!metadata || typeof metadata !== 'object') {
@@ -598,11 +602,8 @@ function readPublicLlmGatewayLineage(metadata: unknown): PublicLlmGatewayLineage
   }
 
   const record = openkit as Record<string, unknown>;
-  const workspaceId = readPublicGatewayString(record.workspaceId);
-
-  if (!workspaceId) {
-    return null;
-  }
+  if (!Object.hasOwn(record, 'workspaceId')) return null;
+  const workspaceId = z.string().trim().min(1).parse(record.workspaceId);
 
   const threadId = readPublicGatewayString(record.threadId);
   const turnId = readPublicGatewayString(record.turnId);
@@ -3518,26 +3519,6 @@ export function registerLlmGatewayRoutes({
       assertAgentWorkAvailable();
       const input = GatewayChatCompletionRequestSchema.parse(await c.req.json());
 
-      if (!isGatewayEnabled()) {
-        await recordLlmGatewayPolicyDecision({
-          action: 'llm.gateway.chat_completions',
-          providerId: null,
-          reasonCode: 'gateway_disabled',
-          result: 'deny',
-          route: '/v1/chat/completions',
-        });
-        return c.json(
-          {
-            error: {
-              message: 'Gateway is disabled by policy.',
-              type: 'invalid_request_error',
-              code: 'gateway_disabled',
-            },
-          },
-          403
-        );
-      }
-
       const authorityActor = { kind: 'user', id: c.get('actor').userId } as const;
       if (
         publicGatewayAuthorityDenied({
@@ -3549,6 +3530,61 @@ export function registerLlmGatewayRoutes({
         })
       ) {
         return asApiError('Workspace access denied.', 'workspace_access_denied', 403);
+      }
+
+      if (!isGatewayEnabled()) {
+        const metadata = (input as { metadata?: unknown }).metadata;
+        const producer = coreDb && !readPublicLlmGatewayLineage(metadata) ? serverWork : undefined;
+        return await withServerGatewayResponseProducer(producer, async () => {
+          // Policy refusal is still a call, but never a Provider-contact admission.
+          const durableCall = await startPublicLlmGatewayCall({
+            ...(coreDb ? { coreDb } : {}),
+            authorityActor,
+            authentication: auditAuthenticationFromActor(c.get('actor')),
+            serverWork,
+            logicalModelId: input.model,
+            assertAuthority: () => {
+              if (
+                publicGatewayAuthorityDenied({
+                  actor: authorityActor,
+                  requestActor: c.get('actor'),
+                  ...(coreDb ? { coreDb } : {}),
+                  metadata,
+                  ...(requestStore ? { store: requestStore(c) } : {}),
+                })
+              )
+                throw new OpenAICompatibleProviderError({
+                  ...WORKSPACE_ACCESS_DENIED,
+                  type: 'invalid_request_error',
+                });
+            },
+            endpoint: 'chat_completions',
+            metadata,
+            request: input,
+          });
+          try {
+            await recordLlmGatewayPolicyDecision({
+              action: 'llm.gateway.chat_completions',
+              ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
+              providerId: null,
+              reasonCode: 'gateway_disabled',
+              result: 'deny',
+              route: '/v1/chat/completions',
+            });
+          } finally {
+            await finishDurableLlmGatewayCall(durableCall, 'denied', 'gateway_disabled');
+          }
+          return c.json(
+            {
+              error: {
+                message: 'Gateway is disabled by policy.',
+                type: 'invalid_request_error',
+                code: 'gateway_disabled',
+              },
+            },
+            403
+          );
+        });
       }
 
       const assertAuthority = () =>
@@ -3727,26 +3763,6 @@ export function registerLlmGatewayRoutes({
       assertAgentWorkAvailable();
       const input = GatewayResponsesRequestSchema.parse(await c.req.json());
 
-      if (!isGatewayEnabled()) {
-        await recordLlmGatewayPolicyDecision({
-          action: 'llm.gateway.responses',
-          providerId: null,
-          reasonCode: 'gateway_disabled',
-          result: 'deny',
-          route: '/v1/responses',
-        });
-        return c.json(
-          {
-            error: {
-              message: 'Gateway is disabled by policy.',
-              type: 'invalid_request_error',
-              code: 'gateway_disabled',
-            },
-          },
-          403
-        );
-      }
-
       const authorityActor = { kind: 'user', id: c.get('actor').userId } as const;
       if (
         publicGatewayAuthorityDenied({
@@ -3758,6 +3774,61 @@ export function registerLlmGatewayRoutes({
         })
       ) {
         return asApiError('Workspace access denied.', 'workspace_access_denied', 403);
+      }
+
+      if (!isGatewayEnabled()) {
+        const metadata = (input as { metadata?: unknown }).metadata;
+        const producer = coreDb && !readPublicLlmGatewayLineage(metadata) ? serverWork : undefined;
+        return await withServerGatewayResponseProducer(producer, async () => {
+          // Policy refusal is still a call, but never a Provider-contact admission.
+          const durableCall = await startPublicLlmGatewayCall({
+            ...(coreDb ? { coreDb } : {}),
+            authorityActor,
+            authentication: auditAuthenticationFromActor(c.get('actor')),
+            serverWork,
+            logicalModelId: input.model,
+            assertAuthority: () => {
+              if (
+                publicGatewayAuthorityDenied({
+                  actor: authorityActor,
+                  requestActor: c.get('actor'),
+                  ...(coreDb ? { coreDb } : {}),
+                  metadata,
+                  ...(requestStore ? { store: requestStore(c) } : {}),
+                })
+              )
+                throw new OpenAICompatibleProviderError({
+                  ...WORKSPACE_ACCESS_DENIED,
+                  type: 'invalid_request_error',
+                });
+            },
+            endpoint: 'responses',
+            metadata,
+            request: input,
+          });
+          try {
+            await recordLlmGatewayPolicyDecision({
+              action: 'llm.gateway.responses',
+              ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
+              providerId: null,
+              reasonCode: 'gateway_disabled',
+              result: 'deny',
+              route: '/v1/responses',
+            });
+          } finally {
+            await finishDurableLlmGatewayCall(durableCall, 'denied', 'gateway_disabled');
+          }
+          return c.json(
+            {
+              error: {
+                message: 'Gateway is disabled by policy.',
+                type: 'invalid_request_error',
+                code: 'gateway_disabled',
+              },
+            },
+            403
+          );
+        });
       }
 
       const assertAuthority = () =>

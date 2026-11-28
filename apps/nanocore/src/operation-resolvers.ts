@@ -8,10 +8,12 @@ import { OPERATION_DEFINITIONS, operationUsesBootstrapSecret } from '@openkit/ap
 import Database from 'better-sqlite3';
 import { HTTPException } from 'hono/http-exception';
 import { getOpenKitAccessTokenRecord } from './auth/access-token-store.js';
+import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
 import {
   authorizedWorkspaceSet,
   authorizeWorkspace,
   currentWorkerLineageWorkspaceAuthority,
+  currentWorkspaceAuthority,
   DeploymentAdminRequiredError,
   evaluateCoreConfirmedLoginQuarantine,
   evaluateProductAuthorization,
@@ -22,6 +24,7 @@ import {
 } from './auth/operation-authorizer.js';
 import { readAutomationOperationLineage } from './automation-operations.js';
 import { assertScopeAdmitted } from './bootstrap/readiness.js';
+import { finishCapabilityCall, startCapabilityCall } from './capability/usage-ledger.js';
 import { normalizeCapabilityRequestId } from './capability/usage-ledger-native.js';
 import {
   coordinatorOperationBindings,
@@ -46,7 +49,7 @@ import { PolicyInterception } from './policy/interception.js';
 import { readRecoveryOperationLineage } from './runtime/worker-recovery.js';
 import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import type { CoreDb, WorkspaceDb } from './storage/db.js';
+import { type CoreDb, openWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';
 import { readTurnOperationLineage } from './turn-operation-implementations.js';
 import { recheckCoreConfirmedLoginQuarantine } from './vault/codex-login-refresh.js';
 import {
@@ -276,9 +279,11 @@ export async function admitOperation(
             responsibleUserId: token.ownerUserId,
           }
         : { kind: 'user' as const, id: entry.actor.userId };
-  const assertExposureAvailable = () => {
+  let scope: AdmittedOperationScope;
+  // Initial admission and later checks await the same denied-call publication before refusing.
+  const assertExposureAvailable = async () => {
     if (
-      !PolicyInterception.isExposureAvailable({
+      PolicyInterception.isExposureAvailable({
         coreDb: dependencies.coreDb,
         policy:
           dependencies.readRuntimePolicy?.() ??
@@ -286,10 +291,51 @@ export async function admitOperation(
         exposure: definition.exposure,
       })
     )
-      throw new OperationError('route_group_unavailable', 'Resource is unavailable.', 403);
+      return;
+    if (
+      definition === OPERATION_DEFINITIONS['conversation.submit'] &&
+      entry.kind === 'public' &&
+      scope.kind === 'workspace' &&
+      coreDb &&
+      currentWorkspaceAuthority(
+        coreDb,
+        scope.workspaceId,
+        actorRef,
+        'llm.gateway.use',
+        true,
+        entry.actor
+      )
+    ) {
+      const workspaceDb = openWorkspaceReadDb(coreDb.dataRoot, scope.workspaceId);
+      try {
+        const call = await startCapabilityCall({
+          workspaceDb,
+          workspaceId: scope.workspaceId,
+          authorityActor: actorRef,
+          authentication: auditAuthenticationFromActor(entry.actor),
+          capabilityId: 'llm.gateway.use',
+          family: 'llm',
+          operation: 'conversation.submit',
+          threadId: selector(input, 'threadId'),
+          requestId: null,
+          auditLineage: { commandRequestId: selector(input, 'requestId') },
+          redactionClass: 'metadata-only',
+          serviceRef: 'llm-gateway',
+        });
+        await finishCapabilityCall({
+          workspaceDb,
+          callId: call.id,
+          status: 'denied',
+          errorCode: 'route_group_unavailable',
+        });
+      } finally {
+        workspaceDb.sqlite.close();
+      }
+    }
+    throw new OperationError('route_group_unavailable', 'Resource is unavailable.', 403);
   };
-  assertExposureAvailable();
-  let scope: AdmittedOperationScope;
+  // Conversation refusal needs its authenticated owner before retaining denied inference evidence.
+  if (definition !== OPERATION_DEFINITIONS['conversation.submit']) await assertExposureAvailable();
   let resolvedLineage: AdmittedOperationContext['resolvedLineage'];
   let mutationWorkspaceId: string | undefined;
   switch (definition.scope.kind) {
@@ -538,6 +584,7 @@ export async function admitOperation(
     default:
       return unknownStrategy(definition.scope);
   }
+  if (definition === OPERATION_DEFINITIONS['conversation.submit']) await assertExposureAvailable();
   if (definition.mutationTarget)
     mutationWorkspaceId = resolveMutationTarget(
       definition.mutationTarget,
@@ -603,8 +650,8 @@ export async function admitOperation(
     input,
     context,
     release,
-    assertExposureAvailable: () => {
-      assertExposureAvailable();
+    assertExposureAvailable: async () => {
+      await assertExposureAvailable();
       assertExecutionAvailable();
     },
   };

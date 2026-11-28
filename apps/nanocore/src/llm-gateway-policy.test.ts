@@ -60,9 +60,11 @@ describe('LLM gateway policy controls', () => {
 
   it('can disable agent gateway chat completions', async () => {
     const coreDb = createTestCoreDb();
+    const provider = createConfiguredProviderOptions({ enabled: false });
     const app = createApp({
-      ...createConfiguredProviderOptions({ enabled: false }),
+      ...provider,
       coreDb,
+      store: await createTestServerWorkStore(coreDb, provider),
     });
 
     try {
