@@ -1,6 +1,6 @@
 ---
 status: Accepted
-implementation: Partial
+implementation: Implemented
 kind: boundary
 aspect: architecture
 ---
@@ -183,7 +183,7 @@ Focused tests cover parsing, strict flat inputs, shared schema refinements, mapp
 
 ## Implementation Gaps
 
-- An already known admitted budget receives a fixed 60-second margin - On main, strict inputs carry no admitted budget and every matched call uses the 660-second fallback - #756
+None.
 
 ## Decisions
 

@@ -82,7 +82,7 @@ and are not listed here.
 - `docs/specs/20260813-internal_agent_runtime.md` — Accepted, Partial — Owns the bounded runtime used by every NanoCore-internal model-using role.
 - `docs/specs/20260909-deployment_host_requirements.md` — Accepted, Implemented — Owns which machines may run NanoCore and the packaged NanoHost, and how a side-effect-free check reports that fact.
 - `docs/specs/20260909-internal_agent_resource_integration.md` — Accepted, Partial — Owns trusted assembly of selected Skills, internal MCP bindings, and native Kernel and UI Tools for the internal Assistant.
-- `docs/specs/20260910-agent_operator_skill.md` — Accepted, Partial — Owns the distributable operations Skill and the administrator CLI that travels with it.
+- `docs/specs/20260910-agent_operator_skill.md` — Accepted, Implemented — Owns the distributable operations Skill and the administrator CLI that travels with it.
 - `docs/specs/20260910-app_update_delivery.md` — Accepted, Partial — Owns how one configured deployment replaces NanoCore and Web.
 - `docs/specs/20261020-compute_neutrality_target.md` — Draft, Partial — This document records the proposed placement mapping and the accepted v0.2.0 backend qualification and scoped release contract.
 
