@@ -40,6 +40,10 @@ interface WebCancellationRecord {
 }
 
 test('cleans the owned Web process trees after runner cancellation and restarts cleanly', async () => {
+  // The nested runner must not clean artifacts owned by the outer runner.
+  const outerArtifact = test.info().outputPath('outer-runner.txt');
+  mkdirSync(dirname(outerArtifact), { recursive: true });
+  writeFileSync(outerArtifact, 'outer runner artifact');
   const fixtureRoot = mkdtempSync(join(webRoot, '.web-cancel-proof-'));
   const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
     stdio: 'ignore',
@@ -49,6 +53,7 @@ test('cleans the owned Web process trees after runner cancellation and restarts 
   try {
     expect(unrelated.pid).toBeGreaterThan(0);
     record = await runWebCancellationFixture(fixtureRoot);
+    expect(existsSync(outerArtifact), 'The nested runner must preserve outer artifacts').toBe(true);
     expect(record.corePid).toBeGreaterThan(0);
     expect(record.webPid).toBeGreaterThan(0);
     expect(record.coreTree.length).toBeGreaterThan(1);
@@ -111,9 +116,10 @@ async function runWebCancellationFixture(fixtureRoot: string): Promise<WebCancel
   const specPath = join(fixtureRoot, 'web-cancel-entry.spec.ts');
   const configPath = join(fixtureRoot, 'playwright.config.mjs');
   writeFileSync(specPath, webCancellationFixtureSource());
+  // Playwright otherwise uses the enclosing package's test-results and removes outer traces.
   writeFileSync(
     configPath,
-    `export default { testDir: ${JSON.stringify(fixtureRoot)}, testMatch: 'web-cancel-entry.spec.ts', workers: 1, timeout: 60_000, reporter: 'line' };\n`
+    `export default { testDir: ${JSON.stringify(fixtureRoot)}, outputDir: ${JSON.stringify(join(fixtureRoot, 'test-results'))}, testMatch: 'web-cancel-entry.spec.ts', workers: 1, timeout: 60_000, reporter: 'line' };\n`
   );
 
   const runner = spawn(process.execPath, [playwrightEntrypoint, 'test', '--config', configPath], {
