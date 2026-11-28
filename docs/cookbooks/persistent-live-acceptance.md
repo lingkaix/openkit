@@ -61,6 +61,43 @@ Choose a small real user task with an output that can be checked independently, 
 
 Inspect the actual terminal result and meaningful output, then retrieve only the relevant Artifacts, Evidence, Audit and Usage. Store the report as ordinary evidence or an Artifact. Benchmark reports additionally identify input/check revisions, model/configuration, budget and sample count; do not claim improvement from a single noisy sample. An unavailable Worker remains an unmet mode-one observation, even if an internal chat reply works.
 
+## External Events Through Scheduled Pull
+
+Use this recipe for the live acceptance in [Scheduler Recurring Triggers](../specs/20260711-scheduler_recurring_event_triggers.md#external-events-through-scheduled-pull). Follow the [operator guidance](../../skills/openkit-ops/references/using-openkit.en.md#external-events-through-scheduled-polls) through public surfaces. This is a manual acceptance recipe, not an offline test or a new runner.
+
+### Prerequisites And Skip
+
+Obtain separate authorization for the selected deployment, Provider quota, source reads, test messages, human approval, and the final external effect. Use an existing prepared real Worker and an admitted MCP source with a dedicated test inbox and recipient. Keep credentials in the protected connection configuration described above. Record the build identity, source/tool binding, Workspace, responsible user, authorized effect, and evidence location without credential values.
+
+If this authorization or these live inputs are absent, record `SKIPPED` with the specific missing prerequisite before starting. For example: `SKIPPED: no authorized deployment, live MCP source, test recipient, or Provider quota supplied.` A skip leaves live acceptance unverified. Once the attempt starts, record a failed or incomplete observation instead of converting a runtime error into a skip.
+
+Run the offline admission checks independently:
+
+```bash
+pnpm --filter @openkit/nanocore exec vitest run src/external-trigger-command-behavior.test.ts src/runtime/external-trigger-service.test.ts --reporter=tap-flat
+```
+
+These checks exercise real admission and retained state. They do not run a real poll Worker, read a live source, generate a draft, or execute an approved effect. In particular, an admitted pending case without an AgentSession or Items is not a completed workload.
+
+### Execute And Observe
+
+1. Connect through the authorized public client. Discover and describe `automation.create`, `automation.update`, and `automation.history` before use. Select the existing source binding and a Workspace-visible poll Thread. Record the poll Skill and handling input used for this attempt.
+2. Put a uniquely marked synthetic inbound message in the authorized test source. Retain its stable source identity. Ask the real Worker to draft a bounded reply in an isolated case and wait for human approval before sending it.
+3. Create the ordinary paused fixed-interval automation. Its poll input selects the MCP source, uses stable source event keys, and requests each case through `automation.event-admit`. Activate it with a current-or-future UTC `scheduledAt`. Do not call event admission as a human or inject a synthetic Worker result.
+4. Observe an accepted occurrence and its actual poll Turn. Retain the real Worker's source-tool read and event-admission result. Check that the case Thread differs from the poll Thread and carries only the bounded handling input, not the poll history or native continuation.
+5. Observe the case Worker's draft and pending effect approval. Inspect the draft, exact recipient, and captured effect arguments. Before granting approval, check that the source has no sent reply for this marker.
+6. Let a later poll observe the same source event while the case waits. Check that it returns the original case references without another case or send. Add a second marked message and check that it gets a distinct case Thread while the first waits. Do not change an accepted event's key to obtain another attempt.
+7. Have the authorized human grant the captured approval through the ordinary product surface. Observe the resumed Worker and terminal case result. Independently read the test recipient or source sent record and correlate the effect with its captured approval and Audit record. Repeat for the second case only within the authorized effect scope.
+8. Pause the attempt's automation through its current revision. Retain the poll, occurrence, case, approval, Audit, and source-result references. Preserve accepted work and evidence. Remove only attempt-owned source messages when separately authorized; do not reset the deployment or change shared bindings.
+
+### Decide The Live Result
+
+Record UTC start/end, exact component identities, stable event keys, poll and case ids, and the evidence for each observation. Keep source content and private identifiers in the private evidence directory.
+
+A live pass needs actual source reads by scheduled Workers, isolated case execution, a generated draft, human approval, and an independently observed approved effect with Audit. Repeated source observation must retain the original case, while distinct events get distinct cases. A queue receipt, helper result, fake NanoHost, fabricated transcript, or unrelated successful Worker cannot satisfy these observations.
+
+If a source read, admission, approval, or effect result is unknown, preserve that uncertainty and inspect the existing records. Do not retry the effect or create replacement work to make the recipe pass. Report offline results and the live result separately. Missing live evidence leaves the workflow unverified even when all offline checks pass.
+
 ## Mode Two: External Agent Uses The Product
 
 Start a fresh MCP-capable AgentSession outside the source checkout with the secure remote connection already available. Provide only the user persona and goal. Do not provide the outcome predicates, implementation guidance, the expected answer, or a fixed sequence of operations. Normal host instructions and public documentation are allowed. Keep engineering SSH tools out of the Actor's product flow; the Agent in a separate authorized operator phase, or another operator, can use them for diagnosis after the attempt.

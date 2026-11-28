@@ -466,6 +466,8 @@ That command runs L0-L2 verification, NanoCore e2e, and built-artifact smoke tes
 
 The former end-user interface L6 story was removed when the L6 catalog became the outcome stories under [`tests/stories/`](../../tests/stories/README.md). L6 has no committed runner; execute it with a real MCP-capable agent only when accepting provider quota use, and reduce deterministic defects to the lowest sufficient L1-L5 regression.
 
+For external-event pull acceptance, use the [persistent live recipe](../../docs/cookbooks/persistent-live-acceptance.md#external-events-through-scheduled-pull). Its offline admission checks do not qualify the live source, Worker draft, human approval, or external effect. Without the separately authorized live prerequisites, report the live recipe as skipped with its reason.
+
 ## Server Mode Auth
 
 Policy candidate preparation checks the original scope of withdrawn restrictions and the current scope of changed bindings and direct grants before application. It refuses self-relaxation of a prohibition, approval condition or required gate. Review-agent decision and Audit subjects retain the direct human requester separately from the agent's responsible human. Run `src/policy/policy-ceiling.test.ts`, `src/policy/agent-attribution.test.ts` and the existing Policy and configuration suites for this first runtime-security cut; route and Thread audience guards exist. Complete disclosure containment remains [#534](https://github.com/lingkaix/openkit/issues/534). Shared conversations remain [#247](https://github.com/lingkaix/openkit/issues/247).

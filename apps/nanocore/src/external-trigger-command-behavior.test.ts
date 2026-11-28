@@ -31,6 +31,25 @@ describe('external event command-log behavior', () => {
     expect(reopened.entry.inputRef).toEqual(first.entry.inputRef);
   });
 
+  it('keeps offline event admission pending after a later poll and reopen without Worker evidence', async () => {
+    const f = await externalTriggerFixture();
+    const first = await f.admit(EVENT, 'Draft a reply; wait for human approval before sending.');
+    expect(first.duplicate).toBe(false);
+    expect(first.turn.threadId).not.toBe(f.source.threadId);
+    await f.nextPoll();
+    await f.reopen();
+    const repeated = await f.admit(EVENT, 'Changed source content must not restart the case.');
+    expect(repeated.duplicate).toBe(true);
+    expect(repeated.admission).toEqual(first.admission);
+    expect(repeated.turn.id).toBe(first.turn.id);
+    // Scheduled-pull acceptance requires real Worker and effect evidence beyond this admission seam.
+    for (const result of [first, repeated]) {
+      expect(result.turn.status).toBe('pending');
+      expect(result.turn.agentSessionId ?? null).toBeNull();
+      expect(result.turn.items).toEqual([]);
+    }
+  });
+
   it('refuses a corrupt retained sourceTurnId with 409 recovery_required', async () => {
     const f = await externalTriggerFixture();
     const first = await f.admit(EVENT, 'Original event.');
