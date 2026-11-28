@@ -4742,6 +4742,78 @@ describe('Worker Harness resident AgentSessions', () => {
     }
   );
 
+  it.each([5, 1_500])(
+    'reserves a fresh heartbeat from Core acceptance with %i ms transit and spreads the recovery send gaps',
+    async (transitMs) => {
+      const clock = controlSchedulingTime();
+      const integration = fakeIntegration();
+      const fetch = integration.client.workerControlFetch;
+      const live = observation();
+      const sends: number[] = [];
+      let launchAt = 0;
+      let deadline = Infinity;
+      let recovered = false;
+      let expired = false;
+      vi.spyOn(integration.client, 'workerControlFetch').mockImplementation(async (url, init) => {
+        const body = JSON.parse(init.body);
+        if (body.record?.event.data.status === 'turn.started') live.resolve();
+        if (!url.endsWith('/heartbeat')) return fetch(url, init);
+        if (body.sequence === 0) return fetch(url, init);
+        const sentAt = performance.now();
+        if (body.sequence === 1) launchAt = sentAt;
+        else {
+          sends.push(sentAt - launchAt);
+          // Forwarding loses requests until 28 seconds after Core accepted the launch proof.
+          if (sentAt < launchAt + transitMs + 28_000) return new Promise(() => {});
+        }
+        await delay(transitMs);
+        if (performance.now() >= deadline) {
+          expired = true;
+          return {
+            ok: false,
+            status: 403,
+            text: async () => JSON.stringify({ code: 'worker_control_lease_not_live' }),
+          };
+        }
+        deadline = performance.now() + 30_000;
+        if (body.sequence > 1) recovered = true;
+        const response = await fetch(url, init);
+        return {
+          ...response,
+          text: async () => {
+            if (body.sequence === 1) await delay(6_000);
+            return response.text();
+          },
+        };
+      });
+      const f = harnessFixture({ integration });
+      const agentSessionId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+      const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
+      f.fake.script.push({ kind: 'hold' });
+      try {
+        await f.open(agentSessionId);
+        await f.start(agentSessionId, turnId);
+        await live.promise;
+        await clock.advance(34_000);
+        // The liveness owner renews only a new sequence accepted before the 30-second cutoff.
+        expect(expired).toBe(false);
+        expect(recovered).toBe(true);
+        const outageSends = sends.filter((at) => at <= 28_000 + transitMs);
+        expect(outageSends.at(-1)).toBeGreaterThanOrEqual(28_000 + transitMs);
+        const afterLaunchBody = outageSends.filter((at) => at >= 6_000 + transitMs);
+        expect(afterLaunchBody[0]).toBeLessThanOrEqual(6_000 + transitMs);
+        expect(
+          Math.max(...afterLaunchBody.slice(1).map((at, index) => at - afterLaunchBody[index]!))
+        ).toBeLessThanOrEqual(5_501);
+      } finally {
+        f.fake.residents[0]?.finish();
+        await clock.advance(11_000);
+        await f.settle(agentSessionId);
+        clock.restore();
+      }
+    }
+  );
+
   it.each([
     'late-replay',
     'lost-next',

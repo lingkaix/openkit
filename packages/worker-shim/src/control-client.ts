@@ -15,6 +15,7 @@ import { containTurnLifecycleRecorder, type TurnLifecycleRecorder } from './turn
 const WORKER_CONTROL_OUTAGE_BUDGET_MS = 300_000;
 // Leave two seconds of the Core lease window for the reserved request to reach Core.
 const HEARTBEAT_RESERVE_MS = 28_000;
+const HEARTBEAT_DEADLINE_MS = 30_000;
 const PERIODIC_HEARTBEAT = { message: 'Worker shim running.', status: 'running' } as const;
 
 /** Internal Turn entry point for the bounded post-launch heartbeat schedule. */
@@ -153,6 +154,8 @@ export class WorkerControlClient {
   private confirmedHeartbeatSequence = -1;
   private firstLaunchHeartbeatAt: number | undefined;
   private heartbeatReserveAt = Number.NEGATIVE_INFINITY;
+  private lastPeriodicHeartbeatAt = Number.NEGATIVE_INFINITY;
+  private spreadHeartbeatSends = false;
   private heartbeatReservationWake: AbortController | undefined;
   private heartbeatOutage = false;
   private waitingForHeartbeatSlot = false;
@@ -227,7 +230,8 @@ export class WorkerControlClient {
     if (this.nextHeartbeatSequence === 1 && attempts.size > 0) return false;
     if (
       attempts.size === 2 ||
-      this.shouldReserveHeartbeatSlot(this.heartbeatReserveAt - performance.now())
+      this.shouldReserveHeartbeatSlot(this.heartbeatReserveAt - performance.now()) ||
+      this.heartbeatSpacingDelay() > 0
     ) {
       this.waitingForHeartbeatSlot = true;
       try {
@@ -247,6 +251,7 @@ export class WorkerControlClient {
     const sequence = this.nextHeartbeatSequence;
     if (sequence >= 2) this.nextHeartbeatSequence += 1;
     const status: { code?: number } = {};
+    this.lastPeriodicHeartbeatAt = performance.now();
     onSend();
     const request = this.postHeartbeat(
       { ...PERIODIC_HEARTBEAT, sequence },
@@ -274,10 +279,24 @@ export class WorkerControlClient {
       if (isRetryableFailure(error) && sequence < (this.lastHeartbeatAck?.sequence ?? -1))
         return false;
       this.requireRetryable(error);
+      if (error instanceof WorkerControlError && error.code === 'worker_control_request_timeout')
+        this.spreadHeartbeatSends = true;
       this.heartbeatOutage = true;
       if (isReconnectRequired(error)) await this.reconnect(error, signal);
       return false;
     }
+  }
+
+  /** Shares the remaining shift after timeout across sends that fit the two request slots. */
+  private heartbeatSpacingDelay(): number {
+    if (!this.spreadHeartbeatSends) return 0;
+    const remaining = this.heartbeatReserveAt - this.lastPeriodicHeartbeatAt;
+    if (remaining <= 0 || !Number.isFinite(remaining)) return 0;
+    const sends = Math.max(
+      1,
+      Math.floor(remaining / (LIFECYCLE_DEFAULTS.workerControlRequestMs / 2))
+    );
+    return this.lastPeriodicHeartbeatAt + remaining / sends - performance.now();
   }
 
   /** Protects the deadline send without pushing its ordinary cadence past the reserve. */
@@ -300,7 +319,9 @@ export class WorkerControlClient {
     const attempts = this.heartbeatAttempts;
     while (!stopScheduling.aborted && !signal.aborted && !this.reconnecting) {
       const untilReserve = this.heartbeatReserveAt - performance.now();
-      if (attempts.size < 2 && !this.shouldReserveHeartbeatSlot(untilReserve)) return true;
+      const reserveSlot = this.shouldReserveHeartbeatSlot(untilReserve);
+      const untilSpacing = this.heartbeatSpacingDelay();
+      if (attempts.size < 2 && !reserveSlot && untilSpacing <= 0) return true;
 
       const completions = [...attempts].map(([sequence, { request }]) =>
         request.then(
@@ -315,7 +336,7 @@ export class WorkerControlClient {
 
       const wake = new AbortController();
       this.heartbeatReservationWake = wake;
-      const timer = delay(Math.ceil(untilReserve), true, {
+      const timer = delay(Math.ceil(reserveSlot ? untilReserve : untilSpacing), true, {
         signal: AbortSignal.any([wake.signal, signal, stopScheduling]),
       }).catch(() => true);
       try {
@@ -532,7 +553,15 @@ export class WorkerControlClient {
           if (code === 200 && sequence > this.confirmedHeartbeatSequence) {
             this.confirmedHeartbeatSequence = sequence;
             if (sequence > 0) {
-              this.heartbeatReserveAt = anchor + HEARTBEAT_RESERVE_MS;
+              // Core's liveness window starts at acceptance, not at the first send. Headers
+              // bound acceptance from above; the first send still bounds expiry from below.
+              // If that interval is empty, retain the conservative send-based reserve.
+              const reserveAt = performance.now() + HEARTBEAT_RESERVE_MS;
+              this.heartbeatReserveAt =
+                reserveAt < anchor + HEARTBEAT_DEADLINE_MS
+                  ? reserveAt
+                  : anchor + HEARTBEAT_RESERVE_MS;
+              this.spreadHeartbeatSends = false;
               this.heartbeatReservationWake?.abort();
             }
           }
