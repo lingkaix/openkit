@@ -46,7 +46,7 @@ export function gatewayCapabilitiesForProfile(
   const subscriptionFamily = resolveProviderSubscriptionFamily(profile);
 
   if (profileId === 'openai' || vendorId === 'openai') {
-    return { chatCompletions: 'native', responses: 'native', decisions: 'native' };
+    return { chatCompletions: 'bridged', responses: 'native', decisions: 'native' };
   }
 
   if (subscriptionFamily === 'openai-codex' || subscriptionFamily === 'xai') {

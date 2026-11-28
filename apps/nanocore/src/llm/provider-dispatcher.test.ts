@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
 import { zstdDecompressSync } from 'node:zlib';
 import {
   createModels,
@@ -7,10 +8,12 @@ import {
   fauxToolCall,
   type StreamOptions,
 } from '@earendil-works/pi-ai';
+import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import { describe, expect, it, vi } from 'vitest';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
+import { gatewayCapabilitiesForProfile } from '../providers/profile-capabilities.js';
 import { asPiAiGatewayClientDouble } from '../test-support/pi-ai-gateway-client-double.js';
 import {
   executeGatewayPlan,
@@ -51,7 +54,452 @@ function piProviderConfig(
   } as unknown as ResolvedLLMProviderConfig;
 }
 
+type SingleWire = 'chat' | 'responses';
+
+const singleWireArguments = '{"query":"openkit"}';
+const singleWireToolParameters = {
+  type: 'object',
+  properties: { query: { type: 'string' } },
+  required: ['query'],
+  additionalProperties: false,
+};
+
+/** Encodes one JSON value as an SSE data frame. */
+function dataFrame(value: Record<string, unknown>): string {
+  return `data: ${JSON.stringify(value)}\n\n`;
+}
+
+/** Supplies one complete tool call through upstream argument deltas on a Chat-only wire. */
+function chatOnlyToolSse(model: string): string {
+  const chunk = (delta: Record<string, unknown>, finishReason?: string, usage?: unknown) =>
+    dataFrame({
+      id: 'chatcmpl_single_wire',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model,
+      choices: [{ index: 0, delta, ...(finishReason ? { finish_reason: finishReason } : {}) }],
+      ...(usage ? { usage } : {}),
+    });
+  return [
+    chunk({ role: 'assistant' }),
+    chunk({
+      tool_calls: [
+        {
+          index: 0,
+          id: 'call_single_wire',
+          type: 'function',
+          function: { name: 'lookup', arguments: '' },
+        },
+      ],
+    }),
+    chunk({ tool_calls: [{ index: 0, function: { arguments: '{"query":' } }] }),
+    chunk({ tool_calls: [{ index: 0, function: { arguments: '"openkit"}' } }] }),
+    chunk({}, 'tool_calls', {
+      prompt_tokens: 11,
+      prompt_tokens_details: { cached_tokens: 2 },
+      completion_tokens: 3,
+      completion_tokens_details: { reasoning_tokens: 0 },
+      total_tokens: 14,
+    }),
+    'data: [DONE]\n\n',
+  ].join('');
+}
+
+/** Supplies one complete function call through upstream argument deltas on a Responses-only wire. */
+function responsesOnlyToolSse(model: string): string {
+  const item = {
+    id: 'fc_single_wire',
+    type: 'function_call',
+    call_id: 'call_single_wire',
+    name: 'lookup',
+    arguments: singleWireArguments,
+    status: 'completed',
+  };
+  return [
+    dataFrame({
+      type: 'response.created',
+      response: { id: 'resp_single_wire', model, status: 'in_progress' },
+    }),
+    dataFrame({
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { ...item, arguments: '', status: 'in_progress' },
+    }),
+    dataFrame({
+      type: 'response.function_call_arguments.delta',
+      output_index: 0,
+      item_id: 'fc_single_wire',
+      delta: '{"query":',
+    }),
+    dataFrame({
+      type: 'response.function_call_arguments.delta',
+      output_index: 0,
+      item_id: 'fc_single_wire',
+      delta: '"openkit"}',
+    }),
+    dataFrame({ type: 'response.output_item.done', output_index: 0, item }),
+    dataFrame({
+      type: 'response.completed',
+      response: {
+        id: 'resp_single_wire',
+        model,
+        status: 'completed',
+        output: [item],
+        usage: {
+          input_tokens: 11,
+          input_tokens_details: { cached_tokens: 2 },
+          output_tokens: 3,
+          output_tokens_details: { reasoning_tokens: 0 },
+          total_tokens: 14,
+        },
+      },
+    }),
+    'data: [DONE]\n\n',
+  ].join('');
+}
+
+/** Runs one local upstream that records requests and refuses every method except its single native wire. */
+async function recordingSingleWireUpstream(
+  wire: SingleWire,
+  model: string
+): Promise<{
+  readonly baseUrl: string;
+  readonly close: () => Promise<void>;
+  readonly requests: { path: string | undefined; payload: Record<string, unknown> }[];
+}> {
+  const requests: { path: string | undefined; payload: Record<string, unknown> }[] = [];
+  const expectedPath = wire === 'chat' ? '/v1/chat/completions' : '/v1/responses';
+  const server: Server = createServer((request, response) => {
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const encoded = Buffer.concat(chunks);
+      const decoded =
+        request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(encoded) : encoded;
+      requests.push({ path: request.url, payload: JSON.parse(decoded.toString('utf8')) });
+      if (request.url !== expectedPath) {
+        response.writeHead(404, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'wire unavailable' } }));
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(wire === 'chat' ? chatOnlyToolSse(model) : responsesOnlyToolSse(model));
+    })().catch((error: unknown) => response.destroy(error as Error));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Single-wire fixture unavailable.');
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve()))
+      );
+    },
+    requests,
+  };
+}
+
+/** Creates one dispatcher and provider profile whose only stock transport is the requested wire. */
+async function singleWireFixture(wire: SingleWire) {
+  const stock = wire === 'chat' ? deepseekProvider() : openaiProvider();
+  const models = createModels();
+  models.setProvider(stock);
+  const api = wire === 'chat' ? 'openai-completions' : 'openai-responses';
+  const model = models.getModels().find((candidate) => candidate.api === api);
+  if (!model) throw new Error(`Single-wire ${api} fixture model unavailable.`);
+  const upstream = await recordingSingleWireUpstream(wire, model.id);
+  const provider = piProviderConfig({
+    adapterId: stock.id,
+    baseUrl: upstream.baseUrl,
+    displayName: `${wire} single-wire fixture`,
+    gatewayCapabilities: gatewayCapabilitiesForProfile({
+      baseUrl: upstream.baseUrl,
+      displayName: `${wire} single-wire fixture`,
+      id: stock.id,
+      kind: 'direct',
+      models: [model.id],
+      vendor: stock.id,
+    }),
+    id: `single_wire_${wire}`,
+    models: [model.id],
+  });
+  return {
+    dispatcher: new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient({ models }) }),
+    model,
+    provider,
+    upstream,
+  };
+}
+
+/** Creates the representable Chat caller used by the single-wire matrix. */
+function singleWireChatRequest(
+  model: string,
+  stream: boolean
+): OpenAICompatibleChatCompletionRequest {
+  return {
+    model,
+    messages: [{ role: 'user', content: 'Look up OpenKit.' }],
+    max_tokens: 32,
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: 'lookup',
+          description: 'Look up a value.',
+          parameters: singleWireToolParameters,
+        },
+      },
+    ],
+    tool_choice: { type: 'function', function: { name: 'lookup' } },
+    ...(stream ? { stream: true } : {}),
+  };
+}
+
+/** Creates the representable Responses caller used by the single-wire matrix. */
+function singleWireResponsesRequest(
+  model: string,
+  stream: boolean
+): OpenAICompatibleResponsesRequest {
+  return {
+    model,
+    input: 'Look up OpenKit.',
+    max_output_tokens: 32,
+    tools: [
+      {
+        type: 'function',
+        name: 'lookup',
+        description: 'Look up a value.',
+        parameters: singleWireToolParameters,
+      },
+    ],
+    tool_choice: { type: 'function', name: 'lookup' },
+    ...(stream ? { stream: true } : {}),
+  };
+}
+
+/** Parses data frames from one public SSE body. */
+function publicSseFrames(body: string): Record<string, unknown>[] {
+  return body
+    .split('\n\n')
+    .map((frame) => frame.trim())
+    .filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]')
+    .map((frame) => JSON.parse(frame.slice('data: '.length)) as Record<string, unknown>);
+}
+
 describe('LLMGatewayProviderDispatcher pi-ai routing', () => {
+  it.each(
+    (['chat', 'responses'] as const).flatMap((wire) =>
+      (['chat', 'responses'] as const).flatMap((caller) =>
+        (['json', 'sse'] as const).map((mode) => ({ wire, caller, mode }))
+      )
+    )
+  )(
+    'qualifies a $wire-only upstream for a public $caller $mode caller without an alternate-wire retry',
+    async ({ wire, caller, mode }) => {
+      const fixture = await singleWireFixture(wire);
+      expect(fixture.provider.gatewayCapabilities).toMatchObject(
+        wire === 'chat'
+          ? { chatCompletions: 'native', responses: 'bridged' }
+          : { chatCompletions: 'bridged', responses: 'native' }
+      );
+      const onUsage = vi.fn();
+      try {
+        let chatResponse: OpenAICompatibleChatCompletionResponse | undefined;
+        let responsesResponse: OpenAICompatibleResponsesResponse | undefined;
+        let sseBody: string | undefined;
+        if (caller === 'chat') {
+          const request = singleWireChatRequest(fixture.model.id, mode === 'sse');
+          if (mode === 'json') {
+            chatResponse = await fixture.dispatcher.createChatCompletion(
+              fixture.provider,
+              request,
+              {
+                onUsage,
+              }
+            );
+          } else {
+            sseBody = await new Response(
+              await fixture.dispatcher.createChatCompletionStream(fixture.provider, request, {
+                onUsage,
+              })
+            ).text();
+          }
+        } else {
+          const request = singleWireResponsesRequest(fixture.model.id, mode === 'sse');
+          if (mode === 'json') {
+            responsesResponse = await fixture.dispatcher.createResponses(
+              fixture.provider,
+              request,
+              {
+                onUsage,
+              }
+            );
+          } else {
+            sseBody = await new Response(
+              await fixture.dispatcher.createResponsesStream(fixture.provider, request, { onUsage })
+            ).text();
+          }
+        }
+
+        expect(fixture.upstream.requests).toHaveLength(1);
+        const outgoing = fixture.upstream.requests[0]!;
+        expect(outgoing.path).toBe(wire === 'chat' ? '/v1/chat/completions' : '/v1/responses');
+        expect(outgoing.payload.model).toBe(fixture.model.id);
+        expect(outgoing.payload.stream).toBe(true);
+        expect(outgoing.payload.tools).toEqual(
+          wire === 'chat'
+            ? [
+                {
+                  type: 'function',
+                  function: {
+                    name: 'lookup',
+                    description: 'Look up a value.',
+                    parameters: singleWireToolParameters,
+                    strict: false,
+                  },
+                },
+              ]
+            : [
+                {
+                  type: 'function',
+                  name: 'lookup',
+                  description: 'Look up a value.',
+                  parameters: singleWireToolParameters,
+                  strict: false,
+                },
+              ]
+        );
+        expect(outgoing.payload.tool_choice).toEqual(
+          wire === 'chat'
+            ? { type: 'function', function: { name: 'lookup' } }
+            : { type: 'function', name: 'lookup' }
+        );
+        expect(onUsage).toHaveBeenCalledOnce();
+        expect(onUsage).toHaveBeenCalledWith(
+          expect.objectContaining({ input: 9, output: 3, cacheRead: 2, totalTokens: 14 })
+        );
+
+        if (caller === 'chat' && chatResponse) {
+          expect(chatResponse.choices[0]?.finish_reason).toBe('tool_calls');
+          expect(chatResponse.choices[0]?.message.tool_calls).toEqual([
+            {
+              id: 'call_single_wire',
+              type: 'function',
+              function: { name: 'lookup', arguments: singleWireArguments },
+            },
+          ]);
+          expect(chatResponse.usage).toEqual({
+            prompt_tokens: 11,
+            prompt_tokens_details: { cached_tokens: 2 },
+            completion_tokens: 3,
+            total_tokens: 14,
+          });
+        }
+        if (caller === 'responses' && responsesResponse) {
+          expect(responsesResponse.status).toBe('completed');
+          expect(responsesResponse.output).toEqual([
+            expect.objectContaining({
+              type: 'function_call',
+              call_id: 'call_single_wire',
+              name: 'lookup',
+              arguments: singleWireArguments,
+              status: 'completed',
+            }),
+          ]);
+          expect(responsesResponse.usage).toEqual({
+            input_tokens: 11,
+            input_tokens_details: { cached_tokens: 2 },
+            output_tokens: 3,
+            output_tokens_details: { reasoning_tokens: 0 },
+            total_tokens: 14,
+          });
+        }
+        if (sseBody !== undefined) {
+          expect(sseBody).toContain('data: [DONE]');
+          const frames = publicSseFrames(sseBody);
+          if (caller === 'chat') {
+            type ChatFrame = {
+              choices?: {
+                delta?: {
+                  tool_calls?: { function?: { arguments?: string } }[];
+                };
+                finish_reason?: string | null;
+              }[];
+              usage?: unknown;
+            };
+            const chatFrames = frames as ChatFrame[];
+            const argumentDelta = chatFrames
+              .flatMap((frame) => frame.choices ?? [])
+              .flatMap((choice) => choice.delta?.tool_calls ?? [])
+              .map((toolCall) => toolCall.function?.arguments ?? '')
+              .join('');
+            const terminal = chatFrames.find((frame) =>
+              (frame.choices ?? []).some((choice) => choice.finish_reason)
+            );
+            expect(argumentDelta).toBe(singleWireArguments);
+            expect(terminal?.choices?.[0]?.finish_reason).toBe('tool_calls');
+            expect(terminal?.usage).toEqual({
+              prompt_tokens: 11,
+              prompt_tokens_details: { cached_tokens: 2 },
+              completion_tokens: 3,
+              total_tokens: 14,
+            });
+          } else {
+            const argumentDelta = frames
+              .filter((frame) => frame.type === 'response.function_call_arguments.delta')
+              .map((frame) => frame.delta as string)
+              .join('');
+            const terminal = frames.find((frame) => frame.type === 'response.completed');
+            const terminalResponse = terminal?.response as Record<string, unknown> | undefined;
+            expect(argumentDelta).toBe(singleWireArguments);
+            expect(terminalResponse?.status).toBe('completed');
+            expect(terminalResponse?.usage).toEqual({
+              input_tokens: 11,
+              input_tokens_details: { cached_tokens: 2 },
+              output_tokens: 3,
+              output_tokens_details: { reasoning_tokens: 0 },
+              total_tokens: 14,
+            });
+          }
+        }
+      } finally {
+        await fixture.upstream.close();
+      }
+    }
+  );
+
+  it.each(['json', 'sse'] as const)(
+    'rejects Responses verbosity on a chat-only upstream before credential resolution: %s',
+    async (mode) => {
+      const fixture = await singleWireFixture('chat');
+      const provider = { ...fixture.provider, apiKey: null };
+      const request = {
+        ...singleWireResponsesRequest(fixture.model.id, mode === 'sse'),
+        text: { verbosity: 'low' },
+      };
+      try {
+        const act = async () => {
+          if (mode === 'json') {
+            await fixture.dispatcher.createResponses(provider, request);
+          } else {
+            await new Response(
+              await fixture.dispatcher.createResponsesStream(provider, request)
+            ).text();
+          }
+        };
+        await expect(act()).rejects.toMatchObject({
+          code: 'unsupported_gateway_feature',
+          status: 400,
+        });
+        expect(fixture.upstream.requests).toEqual([]);
+      } finally {
+        await fixture.upstream.close();
+      }
+    }
+  );
+
   it.each([
     { declarations: 'anchored', codex: false },
     { declarations: 'absent', codex: false },
