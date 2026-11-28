@@ -14,11 +14,16 @@ import {
 } from './notebook-publication.js';
 import { validateNotebookCandidate } from './notebook-validation.js';
 import { parseOkfDocument, stringListFrontmatterField } from './okf.js';
-import { admitUserMemorySources } from './scoped-knowledge-sources.js';
+import {
+  admitUserMemorySources,
+  deriveManagedSourceAccess,
+  readUserKnowledgeSourceMetadata,
+} from './scoped-knowledge-sources.js';
 import {
   type PinnedScopedNotebook,
   pinScopedNotebook,
   prepareScopedNotebookReader,
+  readScopedNotebookPublicationFacts,
   resolveScopedNotebookOwner,
   ScopedNotebookAccessError,
   type ScopedNotebookContext,
@@ -211,6 +216,37 @@ export async function publishScopedNotebook(
           registeredSources,
           resolvedReferences: new Map(),
           suppressedPageIds: suppressions.map(({ payload }) => payload.pageId),
+          admitEmbeddedCapture: (mount, knowledgeBaseId) =>
+            deriveManagedSourceAccess({
+              owner: { dataRoot: input.coreDb.dataRoot, ownerScope: owner.ownerScope },
+              knowledgeBaseId,
+              mount,
+              consumer: 'native',
+              mode: 'read-only',
+              access: {
+                store: input.store,
+                coreDb: input.coreDb,
+                actor: producer,
+                requestActor: input.actor!,
+              },
+            }),
+          admitEmbeddedSource: (id, digest) => {
+            if (!userDb) {
+              // Keep the direct editor's source_refs restriction; reuse the Server owner's per-Source predicate for embeds.
+              const admit = readScopedNotebookPublicationFacts(
+                'server',
+                input,
+                input.actor!,
+                {}
+              ).admitEmbeddedSource;
+              if (!admit) throw new NotebookError('invalid_request');
+              admit(id, digest);
+              return;
+            }
+            const source = readUserKnowledgeSourceMetadata({ ...input, userDb }, id, 'model');
+            if (!source || (digest !== undefined && source.contentDigest !== digest))
+              throw new NotebookError('invalid_request');
+          },
         };
       },
     },

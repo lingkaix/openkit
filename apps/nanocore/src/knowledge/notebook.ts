@@ -906,7 +906,7 @@ export class KnowledgeNotebook {
     readonly baseRevision: string;
     readonly changes: Readonly<Record<string, string | null>>;
     readonly metadata: NotebookCommitMetadata;
-    /** Native package admission supplies already-validated Source pointers for the same commit. */
+    /** Native Source admission supplies validated additions or refreshed capture facts for the same commit. */
     readonly sourcePointers?: Readonly<Record<string, string>>;
   }): string {
     return this.finishPlumbing(this.prepareSteps(input));
@@ -948,8 +948,7 @@ export class KnowledgeNotebook {
     if (!Object.hasOwn(entries, 'index.md')) throw new NotebookError('invalid_request');
     for (const [id, content] of Object.entries(input.sourcePointers ?? {})) {
       KnowledgeSourceIdSchema.parse(id);
-      if (Object.hasOwn(sources, id) || Buffer.byteLength(content) > FILE_BYTES)
-        throw new NotebookError('invalid_request');
+      if (Buffer.byteLength(content) > FILE_BYTES) throw new NotebookError('invalid_request');
       sources[id] = (yield { args: ['hash-object', '-w', '--stdin'], input: content }).trim();
     }
     return yield* this.createCommitSteps(entries, metadata.data, input.baseRevision, sources);

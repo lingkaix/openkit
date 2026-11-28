@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -19,7 +19,10 @@ import {
 } from '../test-support/knowledge-proposal-authority.js';
 import { testServerWorkOptions } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { publishWorkspaceNotebook } from './notebook-publication.js';
+import {
+  type NotebookPublicationDependencies,
+  publishWorkspaceNotebook,
+} from './notebook-publication.js';
 import { readWorkspaceNotebookSelection } from './notebook-workspace-selection.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from './okf.js';
 
@@ -73,13 +76,24 @@ async function fixture(initialFiles: Readonly<Record<string, string>> = {}) {
     ).count,
   };
   const repositoryPath = join(workspaceRoot, 'knowledge', 'notebook.git');
-  const revalidate = vi.fn(() => ({
-    pageScopeId: `page/workspace/${workspaceId}/${knowledgeBaseId}`,
-    scopeSchemaText: selection.scopeSchemaText,
-    reviewRequiredPageIds: [] as string[],
-    registeredSources: new Map<string, string | null>(),
-    resolvedReferences: new Map<string, ReadonlySet<string>>(),
-  }));
+  const revalidate = vi.fn(
+    (): ReturnType<NotebookPublicationDependencies['revalidate']> => ({
+      pageScopeId: `page/workspace/${workspaceId}/${knowledgeBaseId}`,
+      scopeSchemaText: selection.scopeSchemaText,
+      reviewRequiredPageIds: [] as string[],
+      registeredSources: new Map<string, string | null>(),
+      resolvedReferences: new Map<string, ReadonlySet<string>>(),
+      admitEmbeddedSource: () => {},
+      admitEmbeddedCapture: (mount, knowledgeBaseId) => ({
+        basis: 'knowledge',
+        ownerScope: { kind: 'workspace', workspaceId },
+        knowledgeBaseId,
+        mount: mount.name,
+        pathPrefix: 'sources',
+        mode: 'read-only',
+      }),
+    })
+  );
   const dependencies = {
     store,
     workspaceDb,
@@ -125,6 +139,200 @@ function currentFixtureRevision(f: {
 }
 
 describe('Notebook publication through existing Audit and command receipts', () => {
+  it('admits an embedded raw original and pins its Source in the same commit, including receipt replay', async () => {
+    const f = await fixture();
+    const raw = join(f.dataRoot, 'workspaces', workspaceId, 'knowledge', 'raw', 'sources');
+    mkdirSync(raw, { recursive: true });
+    const bytes = 'Exact embedded original.\n';
+    writeFileSync(join(raw, 'diagram.txt'), bytes);
+    const request = {
+      ...f.request,
+      changes: [
+        {
+          path: 'index.md',
+          content:
+            '---\nokf_version: "0.2"\n---\n# Notebook\n\n![Diagram](../raw/sources/diagram.txt)\n',
+        },
+      ],
+    };
+    const result = await f.publish(request);
+    const notebook = f.notebook;
+    const pointers = Object.entries(notebook.readSourcePointers(result.notebookRevision));
+    expect(pointers).toHaveLength(1);
+    const [id, pointer] = pointers[0]!;
+    const parsed = parseOkfDocument({ path: `sources/${id}.md`, content: pointer });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) throw new Error('Expected admitted SourceSummary.');
+    const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+    expect(parsed.document.frontmatter).toMatchObject({
+      type: 'SourceSummary',
+      contentRef: { contentDigest: digest, locator: { path: 'sources/diagram.txt' } },
+      byteLength: Buffer.byteLength(bytes),
+    });
+    expect(notebook.readRevision(result.notebookRevision).metadata.sourceReferences).toEqual([
+      `source:${id}@${digest}`,
+    ]);
+    expect(notebook.readSourcePointers(f.initial)).toEqual({});
+    expect(notebook.readRevision(result.notebookRevision).files['index.md']).toBe(
+      request.changes[0]!.content
+    );
+    unlinkSync(join(raw, 'diagram.txt'));
+    expect(await f.publish(request)).toEqual(result);
+    expect(f.notebook.readSourcePointers(result.notebookRevision)).toEqual(
+      Object.fromEntries(pointers)
+    );
+  });
+
+  it('repins existing embedded Sources and repeats native Source admission before publication', async () => {
+    const f = await fixture();
+    const raw = join(f.dataRoot, 'workspaces', workspaceId, 'knowledge', 'raw', 'sources');
+    mkdirSync(raw, { recursive: true });
+    writeFileSync(join(raw, 'diagram.txt'), 'Exact original.');
+    const request = {
+      ...f.request,
+      changes: [
+        {
+          path: 'index.md',
+          content:
+            '---\nokf_version: "0.2"\n---\n# Notebook\n\n![Diagram](../raw/sources/diagram.txt)\n',
+        },
+      ],
+    };
+    const first = await f.publish(request);
+    const pins = f.notebook.readRevision(first.notebookRevision).metadata.sourceReferences;
+    const admitEmbeddedSource = vi.fn();
+    f.revalidate.mockReturnValue({ ...f.revalidate(), admitEmbeddedSource });
+    const next = {
+      ...request,
+      requestId: randomUUID(),
+      baseRevision: first.notebookRevision,
+      summary: 'Keep embedded evidence',
+    };
+    const second = await f.publish(next);
+    expect(admitEmbeddedSource.mock.calls.length).toBeGreaterThan(1);
+    expect(f.notebook.readRevision(second.notebookRevision).metadata.sourceReferences).toEqual(
+      pins
+    );
+    expect(f.notebook.readSourcePointers(second.notebookRevision)).toEqual(
+      f.notebook.readSourcePointers(first.notebookRevision)
+    );
+    admitEmbeddedSource.mockImplementation(() => {
+      throw new Error('Current Source admission revoked.');
+    });
+    await expect(f.publish(request)).rejects.toThrow('Current Source admission revoked.');
+    await expect(
+      f.publish({ ...next, requestId: randomUUID(), baseRevision: second.notebookRevision })
+    ).rejects.toThrow('Current Source admission revoked.');
+    expect(f.notebook.publishedRevision()).toBe(second.notebookRevision);
+  });
+
+  it.each(['new', 'changed'] as const)(
+    'keeps protected heads and exact saved Review evidence immutable for %s embedded originals',
+    async (original) => {
+      const f = await fixture();
+      const raw = join(f.dataRoot, 'workspaces', workspaceId, 'knowledge', 'raw', 'sources');
+      mkdirSync(raw, { recursive: true });
+      writeFileSync(join(raw, 'diagram.txt'), 'Exact original.');
+      let request = {
+        ...f.request,
+        changes: [
+          {
+            path: 'index.md',
+            content:
+              '---\nokf_version: "0.2"\n---\n# Notebook\n\n![Diagram](../raw/sources/diagram.txt)\n',
+          },
+        ],
+      };
+      if (original === 'changed') {
+        const first = await f.publish(request);
+        request = {
+          ...request,
+          requestId: randomUUID(),
+          baseRevision: first.notebookRevision,
+          changes: request.changes.map(({ path, content }) => ({
+            path,
+            content: content.replace('# Notebook', '# Reviewed notebook'),
+          })),
+        };
+        writeFileSync(join(raw, 'diagram.txt'), 'Changed original awaiting native admission.');
+      }
+      const base = request.baseRevision;
+      const before = f.notebook.readRevision(base);
+      const pointers = f.notebook.readSourcePointers(base);
+      f.revalidate.mockReturnValue({ ...f.revalidate(), reviewRequiredPageIds: ['index'] });
+      await expect(f.publish(request)).rejects.toMatchObject({ code: 'review_required' });
+      expect(f.notebook.publishedRevision()).toBe(base);
+      expect(f.notebook.readSourcePointers(base)).toEqual(pointers);
+      const proposalId = 'kp_00000000-0000-7000-8000-000000000001';
+      const candidateRevision = await f.notebook.prepareAsync({
+        baseRevision: base,
+        changes: { 'index.md': request.changes[0]!.content },
+        metadata: {
+          summary: 'Saved review',
+          changeRequest: { requestId: request.requestId, inputDigest: commandInputHash(request) },
+          producer,
+          authority: { kind: 'proposal', proposalId },
+          sourceReferences: before.metadata.sourceReferences,
+        },
+      });
+      await expect(
+        publishWorkspaceNotebook(
+          { ...f, notebook: f.notebook, reviewedCandidate: { proposalId, candidateRevision } },
+          request
+        )
+      ).rejects.toMatchObject({ code: 'review_required' });
+      expect(f.notebook.publishedRevision()).toBe(base);
+      expect(f.notebook.readRevision(base)).toEqual(before);
+      expect(f.notebook.readRevision(candidateRevision).metadata.sourceReferences).toEqual(
+        before.metadata.sourceReferences
+      );
+      expect(f.notebook.readSourcePointers(candidateRevision)).toEqual(pointers);
+    }
+  );
+
+  it('counts auto-admitted Source pointers in the existing 256 changed-file bound', async () => {
+    const f = await fixture();
+    const raw = join(f.dataRoot, 'workspaces', workspaceId, 'knowledge', 'raw', 'sources');
+    mkdirSync(raw, { recursive: true });
+    const embeds = Array.from({ length: 256 }, (_, index) => {
+      writeFileSync(join(raw, `${index}.txt`), 'An exact bounded original.');
+      return `![Original ${index}](../raw/sources/${index}.txt)`;
+    });
+    await expect(
+      f.publish({
+        ...f.request,
+        changes: [
+          {
+            path: 'index.md',
+            content: `---\nokf_version: "0.2"\n---\n# Notebook\n\n${embeds.join('\n')}\n`,
+          },
+        ],
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(f.notebook.publishedRevision()).toBe(f.initial);
+    expect(f.notebook.readSourcePointers(f.initial)).toEqual({});
+  });
+
+  it('does not admit embeds outside raw/sources or Markdown code examples', async () => {
+    const f = await fixture();
+    const raw = join(f.dataRoot, 'workspaces', workspaceId, 'knowledge', 'raw');
+    mkdirSync(raw, { recursive: true });
+    writeFileSync(join(raw, 'image.png'), 'Outside the native Source prefix.');
+    mkdirSync(join(raw, 'sources'), { recursive: true });
+    writeFileSync(join(raw, 'sources', 'example.txt'), 'An available file mentioned only as code.');
+    const result = await f.publish({
+      ...f.request,
+      changes: [
+        {
+          path: 'topic/index.md',
+          content:
+            '# Topic\n\n![Outside](../../raw/image.png)\n`![Example](../../raw/sources/example.txt)`\n',
+        },
+      ],
+    });
+    expect(f.notebook.readSourcePointers(result.notebookRevision)).toEqual({});
+    expect(f.notebook.readRevision(result.notebookRevision).metadata.sourceReferences).toEqual([]);
+  });
   it('refuses a differing admitted schema for an ordinary Notebook update', async () => {
     const f = await fixture();
     const before = f.selectNotebook();

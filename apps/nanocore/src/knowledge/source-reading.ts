@@ -2,6 +2,10 @@ import { join, resolve } from 'node:path';
 import { LocalStorage, type StorageResult } from '@openkit/storage';
 import { readKnowledgeMounts } from '../config/knowledge-base.js';
 import { deriveManagedSourceAccess } from './managed-source-access.js';
+
+/** Reuse native admission through the existing Source dependency boundary, without a new owner cycle. */
+export { deriveManagedSourceAccess } from './managed-source-access.js';
+
 import { readSourceText } from './source-bytes.js';
 import {
   type SourcePointer,

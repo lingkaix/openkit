@@ -36,7 +36,10 @@ import {
   stringListFrontmatterField,
   validateScopeKnowledgeSchema,
 } from './okf.js';
-import { readUserKnowledgeSourceMetadata } from './scoped-knowledge-sources.js';
+import {
+  deriveManagedSourceAccess,
+  readUserKnowledgeSourceMetadata,
+} from './scoped-knowledge-sources.js';
 import {
   listServerKnowledgeSources,
   readServerKnowledgeSourceMetadata,
@@ -445,6 +448,27 @@ export function readScopedNotebookPublicationFacts(
           ?.reviewRequiredPageIds ?? [],
       registeredSources,
       resolvedReferences,
+      admitEmbeddedCapture: (mount, knowledgeBaseId) =>
+        deriveManagedSourceAccess({
+          owner: { dataRoot: dependencies.coreDb.dataRoot, ownerScope: { kind: 'server' } },
+          knowledgeBaseId,
+          mount,
+          consumer: 'native',
+          mode: 'read-only',
+          access: {
+            coreDb: dependencies.coreDb,
+            actor: { kind: 'user', id: actor.userId },
+            requestActor: actor,
+          },
+        }),
+      admitEmbeddedSource: (id, digest) => {
+        const source = readServerKnowledgeSourceMetadata(
+          { coreDb: dependencies.coreDb, actor },
+          id
+        );
+        if (!source || (digest !== undefined && source.contentDigest !== digest))
+          throw new NotebookError('invalid_request');
+      },
     };
   }
   const [, context, files, changedPaths = []] = input;
@@ -561,5 +585,23 @@ export function readScopedNotebookPublicationFacts(
     registeredSources,
     resolvedReferences,
     suppressedPageIds,
+    admitEmbeddedCapture: (mount, knowledgeBaseId) =>
+      deriveManagedSourceAccess({
+        owner: { dataRoot: context.coreDb.dataRoot, ownerScope: owner.ownerScope },
+        knowledgeBaseId,
+        mount,
+        consumer: 'native',
+        mode: 'read-only',
+        access: {
+          coreDb: context.coreDb,
+          actor: { kind: 'user', id: context.actor!.userId },
+          requestActor: context.actor!,
+        },
+      }),
+    admitEmbeddedSource: (id, digest) => {
+      const source = readUserKnowledgeSourceMetadata(context, id, 'model');
+      if (!source || (digest !== undefined && source.contentDigest !== digest))
+        throw new NotebookError('invalid_request');
+    },
   };
 }

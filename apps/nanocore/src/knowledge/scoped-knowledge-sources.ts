@@ -27,6 +27,9 @@ import { type SourceMetadataSchema, sourceNotebookRoot } from './source-pointers
 import { publishCapturedSource, readPublishedSourcePointers } from './source-publication.js';
 import { readManagedSourceText } from './source-reading.js';
 
+/** Native Notebook owners reuse the Source reader's exact managed-byte authority. */
+export { deriveManagedSourceAccess } from './source-reading.js';
+
 const OPERATION = 'knowledge.source.register';
 const RequestSchema = RegisterKnowledgeSourceRequestSchema.pick({
   requestId: true,

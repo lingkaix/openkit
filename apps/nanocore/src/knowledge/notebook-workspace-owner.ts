@@ -16,6 +16,7 @@ import type { FsStore } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { deriveManagedSourceAccess } from './managed-source-access.js';
 import { type KnowledgeNotebook, NotebookError } from './notebook.js';
 import type { NotebookPublicationDependencies, NotebookUpdate } from './notebook-publication.js';
 import {
@@ -305,5 +306,25 @@ export function* readWorkspaceNotebookPublicationSteps(
     registeredSources,
     resolvedReferences,
     reviewRequiredPageIds,
+    admitEmbeddedCapture: (mount, knowledgeBaseId) =>
+      deriveManagedSourceAccess({
+        owner: { dataRoot: input.coreDb.dataRoot, ownerScope: { kind: 'workspace', workspaceId } },
+        knowledgeBaseId,
+        mount,
+        consumer: 'native',
+        mode: 'read-only',
+        access: {
+          store: input.store,
+          coreDb: input.coreDb,
+          actor: input.actor,
+          ...(input.requestActor ? { requestActor: input.requestActor } : {}),
+        },
+      }),
+    admitEmbeddedSource: (id, digest) => {
+      const source = sourceRecords.get(id);
+      if (!source || (digest !== undefined && source.contentDigest !== digest))
+        throw new NotebookError('invalid_request');
+      if (source.originatingThreadId) permitThreadDisclosure(source.originatingThreadId);
+    },
   };
 }

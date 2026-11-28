@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 // Real Notebook publication and LocalStorage original delivery require local filesystem effects.
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
@@ -26,6 +26,8 @@ import { corruptTestWorkspaceNotebookCommit } from '../test-support/workspace-no
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { resolveKnowledgeMeaningReference } from './knowledge-meaning-reference.js';
 import { KnowledgeNotebook } from './notebook.js';
+import { publishWorkspaceNotebook } from './notebook-publication.js';
+import { readWorkspaceNotebookPublicationFacts } from './notebook-workspace-owner.js';
 import { parseOkfDocument, updateOkfFrontmatter } from './okf.js';
 import {
   readServerKnowledgeSource,
@@ -111,6 +113,138 @@ function retained(
 }
 
 describe('pinned raw Source meaning receiver', () => {
+  it('refreshes an embedded Source in a new publication while retained pins stay exact or unavailable', async () => {
+    const f = await fixture();
+    const selection = readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id);
+    const root = join(f.dataRoot, 'workspaces', f.workspace.id, 'knowledge', 'raw', 'sources');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'meaning.txt'), content);
+    writeFileSync(join(root, '..', 'image.png'), content);
+    const request = {
+      workspaceId: f.workspace.id,
+      requestId: randomUUID(),
+      baseRevision: selection.head.notebookCommit,
+      summary: 'Embed exact domain meaning',
+      changes: [
+        {
+          path: 'index.md',
+          content:
+            '---\nokf_version: "0.2"\n---\n# Meaning\n\n![Meaning](../raw/sources/meaning.txt)\n![Outside](../raw/image.png)\n',
+        },
+      ],
+    };
+    const publish = async (edit = request) => {
+      const selected = readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id);
+      return publishWorkspaceNotebook(
+        {
+          store: f.store,
+          workspaceDb: f.workspaceDb,
+          notebook: selected.notebook,
+          producer: { kind: 'user', id: f.userId },
+          inflightCommands: new WeakMap(),
+          revalidate: (preparedSelection) =>
+            readWorkspaceNotebookPublicationFacts({
+              store: f.store,
+              coreDb: f.coreDb,
+              workspaceDb: f.workspaceDb,
+              requestActor: f.access.requestActor,
+              actor: { kind: 'user', id: f.userId },
+              notebook: selected.notebook,
+              scopeSchemaText: selected.scopeSchemaText,
+              request: edit,
+              reviewRequiredPageIds: [],
+              ...(preparedSelection ? { preparedSelection } : {}),
+            }),
+        },
+        edit
+      );
+    };
+    const result = await publish();
+    const notebook = readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id).notebook;
+    const historical = notebook.readRevision(result.notebookRevision);
+    const [pin] = historical.metadata.sourceReferences;
+    expect(pin).toMatch(/^source:ks_.+@sha256:[a-f0-9]{64}$/);
+    const reference = formatReferenceUri(
+      {
+        scopeId: `raw/workspace/${f.workspace.id}/${selection.head.knowledgeBaseId}`,
+        objectId: 'sources/meaning.txt',
+      },
+      pin!.slice(pin!.indexOf('@') + 1)
+    );
+    expect(await f.read(reference)).toMatchObject({
+      status: 'available',
+      content,
+      contentDigest: digest,
+    });
+    const outside = formatReferenceUri(
+      {
+        scopeId: `raw/workspace/${f.workspace.id}/${selection.head.knowledgeBaseId}`,
+        objectId: 'image.png',
+      },
+      digest
+    );
+    expect(Object.keys(notebook.readSourcePointers(result.notebookRevision))).toHaveLength(1);
+    expect(await f.read(outside)).toEqual(unavailable(outside));
+    const originalPointers = notebook.readSourcePointers(result.notebookRevision);
+    const [sourceId] = Object.keys(originalPointers);
+    const replacement = 'Replacement bytes must not render as the historical original.';
+    const replacementDigest = `sha256:${createHash('sha256').update(replacement).digest('hex')}`;
+    writeFileSync(join(root, 'meaning.txt'), replacement);
+    expect(await f.read(reference)).toEqual(unavailable(reference));
+    const nextRequest = {
+      ...request,
+      requestId: randomUUID(),
+      baseRevision: result.notebookRevision,
+      changes: request.changes.map(({ path, content }) => ({
+        path,
+        content: content.replace('# Meaning', '# Updated meaning'),
+      })),
+    };
+    const next = await publish(nextRequest);
+    const current = readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id);
+    const currentPointers = current.notebook.readSourcePointers(next.notebookRevision);
+    expect(Object.keys(currentPointers)).toEqual([sourceId]);
+    expect(current.notebook.readRevision(next.notebookRevision).metadata.sourceReferences).toEqual([
+      `source:${sourceId}@${replacementDigest}`,
+    ]);
+    const updated = parseSourcePointer(
+      { dataRoot: f.dataRoot, ownerScope: { kind: 'workspace', workspaceId: f.workspace.id } },
+      sourceId!,
+      currentPointers[sourceId!]!,
+      current
+    );
+    expect(updated.source.contentDigest).toBe(replacementDigest);
+    expect(updated.fields).toMatchObject({
+      byteLength: Buffer.byteLength(replacement),
+      contentRef: { contentDigest: replacementDigest, locator: { path: 'sources/meaning.txt' } },
+    });
+    const nextReference = formatReferenceUri(
+      {
+        scopeId: `raw/workspace/${f.workspace.id}/${selection.head.knowledgeBaseId}`,
+        objectId: 'sources/meaning.txt',
+      },
+      replacementDigest
+    );
+    expect(await f.read(nextReference)).toMatchObject({
+      status: 'available',
+      content: replacement,
+      contentDigest: replacementDigest,
+    });
+    expect(await f.read(reference)).toEqual(unavailable(reference));
+    expect(await publish(request)).toEqual(result);
+    expect(readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id).head.notebookCommit).toBe(
+      next.notebookRevision
+    );
+    expect(await publish(nextRequest)).toEqual(next);
+    expect(readTestWorkspaceNotebookSelection(f.dataRoot, f.workspace.id).head.notebookCommit).toBe(
+      next.notebookRevision
+    );
+    unlinkSync(join(root, 'meaning.txt'));
+    expect(await f.read(reference)).toEqual(unavailable(reference));
+    expect(await f.read(nextReference)).toEqual(unavailable(nextReference));
+    expect(current.notebook.readSourcePointers(result.notebookRevision)).toEqual(originalPointers);
+    expect(current.notebook.readRevision(result.notebookRevision)).toEqual(historical);
+  });
   it('delivers admitted Server original UTF-8 and refuses wrong pins, KBs and changed bytes uniformly', async () => {
     const f = await fixture();
     const writer = {

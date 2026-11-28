@@ -27,6 +27,12 @@ import { notebookWriteInfluence } from '../security/notebook-influence.js';
 import { prepareWorkspaceKnowledgeSelection } from '../storage/control-store-knowledge.js';
 import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
+import {
+  type NotebookEmbedAdmission,
+  notebookEmbeddedRawPaths,
+  prepareNotebookEmbeds,
+  refreshEmbeddedSourcePointer,
+} from './notebook-embeds.js';
 import { NotebookError } from './notebook-error.js';
 import {
   prepareNotebookCandidateValidation,
@@ -115,7 +121,9 @@ export interface NotebookPublicationDependencies {
   ) => Promise<KnowledgeNotebook>;
   /** Refreshes operation-local disclosure bytes when projection selects a new Workspace head. */
   readonly prepareWorkspaceProjection?: (selection: WorkspaceNotebookSelection) => Promise<void>;
-  readonly revalidate: (preparedSelection?: WorkspaceNotebookSelection) => {
+  readonly revalidate: (
+    preparedSelection?: WorkspaceNotebookSelection
+  ) => NotebookEmbedAdmission & {
     /** Exact retained local base admitted by the native owner, never a page-supplied scope. */
     readonly pageScopeId?: string;
     readonly reviewRequiredPageIds: readonly string[];
@@ -676,6 +684,61 @@ async function publishAdmittedNotebook(
     }
     for (const [id, content] of Object.entries(dependencies.sourcePointers ?? {}))
       expected[`@sources/${id}.md`] = content;
+    const embedPaths = new Set(
+      Object.entries(candidate.files).flatMap(([path, content]) =>
+        notebookEmbeddedRawPaths(path, content)
+      )
+    );
+    if (pageScope?.family === 'page' && operation !== 'knowledge.package.import') {
+      const facts = dependencies.revalidate();
+      for (const [id, content] of Object.entries(
+        dependencies.notebook.readSourcePointers(revision)
+      )) {
+        const pointer = decodeSourcePointer({
+          ownerScope,
+          knowledgeBaseId: pageScope.knowledgeBaseId,
+          scopeSchemaText: facts.scopeSchemaText,
+          id,
+          content,
+        });
+        if (
+          embedPaths.has(pointer.fields.contentRef.locator.path) &&
+          candidate.metadata.sourceReferences.includes(
+            `source:${id}@${pointer.source.contentDigest}`
+          )
+        ) {
+          if (!facts.admitEmbeddedSource) throw new NotebookError('invalid_request');
+          // The retained commit and evidence bind the historical digest; replay checks current authority on the Source identity.
+          facts.admitEmbeddedSource(id);
+        }
+        const original = expected[`@sources/${id}.md`];
+        if (original === content) continue;
+        if (
+          !embedPaths.has(pointer.fields.contentRef.locator.path) ||
+          pointer.fields.captureChannel !== operation ||
+          !candidate.metadata.sourceReferences.includes(
+            `source:${id}@${pointer.source.contentDigest}`
+          )
+        )
+          throw new NotebookError('recovery_required');
+        if (
+          original !== undefined &&
+          refreshEmbeddedSourcePointer({
+            id,
+            content: original,
+            observed: {
+              reference: pointer.fields.contentRef,
+              byteLength: pointer.fields.byteLength,
+              mediaType: pointer.fields.mediaType,
+            },
+            capturedAt: pointer.fields.capturedAt,
+            operation,
+          }) !== content
+        )
+          throw new NotebookError('recovery_required');
+        expected[`@sources/${id}.md`] = content;
+      }
+    }
     if (
       Object.keys(expected).length !== Object.keys(candidateContent).length ||
       Object.entries(expected).some(([path, content]) => candidateContent[path] !== content)
@@ -813,6 +876,26 @@ async function publishAdmittedNotebook(
           pageScope.workspaceId !== dependencies.owner.workspaceDb.workspaceId)
       )
         throw new NotebookError('invalid_request');
+      const embeds =
+        pageScope?.family === 'page' && operation !== 'knowledge.package.import'
+          ? await prepareNotebookEmbeds({
+              dataRoot: dependencies.store.getDataRoot()!,
+              ownerScope,
+              knowledgeBaseId: pageScope.knowledgeBaseId,
+              scopeSchemaText: admission.scopeSchemaText,
+              files: Object.fromEntries(
+                Object.entries(files).filter(
+                  ([path]) => !admission.suppressedPageIds?.includes(path.slice(0, -3))
+                )
+              ),
+              pointers: dependencies.notebook.readSourcePointers(request.baseRevision),
+              operation,
+              ...(preparedSelection ? { workspaceSelection: preparedSelection } : {}),
+              revalidate: dependencies.revalidate,
+            })
+          : undefined;
+      if (dependencies.reviewedCandidate && embeds && Object.keys(embeds.sourcePointers).length)
+        throw new NotebookError('review_required');
       const workspaceSelection = preparedSelection;
       if (
         workspaceSelection &&
@@ -827,8 +910,31 @@ async function publishAdmittedNotebook(
         candidate: { files },
         ...admission,
       });
-      const validated = check(dependencies.revalidate());
-      if (validated.errors.length) throw new NotebookError('invalid_request');
+      const validation = check(dependencies.revalidate());
+      const validated = {
+        ...validation,
+        sourceReferences: [
+          ...new Set([...validation.sourceReferences, ...(embeds?.sourceReferences ?? [])]),
+        ].sort(),
+      };
+      if (
+        validated.errors.length ||
+        new Set([
+          ...validated.changedPaths,
+          ...Object.keys(embeds?.sourcePointers ?? {}).map((id) => `@sources/${id}.md`),
+        ]).size > 256
+      )
+        throw new NotebookError('invalid_request');
+      // Acceptance cannot add new digest evidence to an immutable reviewed candidate.
+      if (
+        dependencies.reviewedCandidate &&
+        !isDeepStrictEqual(
+          dependencies.notebook.inspectRevision(dependencies.reviewedCandidate.candidateRevision)
+            .metadata.sourceReferences,
+          validated.sourceReferences
+        )
+      )
+        throw new NotebookError('review_required');
       if (
         !dependencies.reviewedCandidate &&
         validated.changedPaths.some((path) =>
@@ -853,7 +959,7 @@ async function publishAdmittedNotebook(
               content === null ? null : files[path]!,
             ])
           ),
-          ...(dependencies.sourcePointers ? { sourcePointers: dependencies.sourcePointers } : {}),
+          sourcePointers: { ...dependencies.sourcePointers, ...embeds?.sourcePointers },
           metadata: {
             summary: request.summary,
             changeRequest: { requestId: request.requestId, inputDigest },
@@ -908,7 +1014,11 @@ async function publishAdmittedNotebook(
           )
             throw new NotebookError('conflict');
         }
+        embeds?.revalidate();
         const finalValidation = check(finalAdmission);
+        const finalReferences = [
+          ...new Set([...finalValidation.sourceReferences, ...(embeds?.sourceReferences ?? [])]),
+        ].sort();
         if (
           !dependencies.reviewedCandidate &&
           validated.changedPaths.some((path) =>
@@ -918,7 +1028,7 @@ async function publishAdmittedNotebook(
           throw new NotebookError('review_required');
         if (
           finalValidation.errors.length ||
-          !isDeepStrictEqual(finalValidation.sourceReferences, validated.sourceReferences)
+          !isDeepStrictEqual(finalReferences, validated.sourceReferences)
         )
           throw new NotebookError('invalid_request');
       };

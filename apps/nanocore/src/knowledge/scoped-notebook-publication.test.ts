@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -135,6 +135,75 @@ function notebook(input: Parameters<typeof resolveScopedNotebookOwner>[0]): Know
 }
 
 describe('internal direct User and Server Notebook publication', () => {
+  it.each(['user', 'server'] as const)(
+    'auto-admits a native %s raw embed with the same scope and immutable digest',
+    async (target) => {
+      const f = await fixture();
+      const writer = f[target];
+      const owner = resolveScopedNotebookOwner(writer);
+      const raw = join(owner.notebookRoot, 'raw', 'sources');
+      mkdirSync(raw, { recursive: true });
+      const bytes = 'Scoped embedded original.\n';
+      writeFileSync(join(raw, 'embedded.txt'), bytes);
+      const request = edit(
+        target === 'user' ? f.initialUser : f.initialServer,
+        owner.ownerScope,
+        '![Original](../raw/sources/embedded.txt)\n'
+      );
+      const result = await publishScopedNotebook(writer, request);
+      const saved = notebook(writer);
+      const pointers = Object.keys(saved.readSourcePointers(result.notebookRevision));
+      expect(pointers).toHaveLength(1);
+      expect(saved.readRevision(result.notebookRevision).metadata.sourceReferences).toEqual([
+        `source:${pointers[0]}@sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+      ]);
+      expect(await publishScopedNotebook(writer, request)).toEqual(result);
+    }
+  );
+  it.each(['user', 'server'] as const)(
+    'replays both completed %s requests after the same Source advances to a new version',
+    async (target) => {
+      const f = await fixture();
+      const writer = f[target];
+      const owner = resolveScopedNotebookOwner(writer);
+      const raw = join(owner.notebookRoot, 'raw', 'sources');
+      mkdirSync(raw, { recursive: true });
+      writeFileSync(join(raw, 'embedded.txt'), 'Version A.');
+      const firstRequest = edit(
+        target === 'user' ? f.initialUser : f.initialServer,
+        owner.ownerScope,
+        '![Original](../raw/sources/embedded.txt)\n'
+      );
+      const first = await publishScopedNotebook(writer, firstRequest);
+      const pointers = notebook(writer).readSourcePointers(first.notebookRevision);
+      const [sourceId] = Object.keys(pointers);
+      expect(Object.keys(pointers)).toHaveLength(1);
+      const bytes = 'Version B replaces the original at the same path.';
+      writeFileSync(join(raw, 'embedded.txt'), bytes);
+      const secondRequest = {
+        ...firstRequest,
+        requestId: randomUUID(),
+        baseRevision: first.notebookRevision,
+        changes: firstRequest.changes.map(({ path, content }) => ({
+          path,
+          content: content!.replace('Direct note', 'Updated note'),
+        })),
+      };
+      const second = await publishScopedNotebook(writer, secondRequest);
+      expect(Object.keys(notebook(writer).readSourcePointers(second.notebookRevision))).toEqual([
+        sourceId,
+      ]);
+      expect(
+        notebook(writer).readRevision(second.notebookRevision).metadata.sourceReferences
+      ).toEqual([`source:${sourceId}@sha256:${createHash('sha256').update(bytes).digest('hex')}`]);
+      expect(await publishScopedNotebook(writer, firstRequest)).toEqual(first);
+      expect(notebook(writer).publishedRevision()).toBe(second.notebookRevision);
+      expect(await publishScopedNotebook(writer, secondRequest)).toEqual(second);
+      expect(notebook(writer).publishedRevision()).toBe(second.notebookRevision);
+      expect(notebook(writer).readSourcePointers(first.notebookRevision)).toEqual(pointers);
+    }
+  );
+
   it('cleans only the exact confirmed suppressed page while its links stay unavailable', async () => {
     const f = await fixture();
     const ownerScope = resolveScopedNotebookOwner(f.user).ownerScope;

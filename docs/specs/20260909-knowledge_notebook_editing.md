@@ -120,7 +120,7 @@ When implemented (`#263`), an administrator operation may mask a page's exact co
 
 ## Implementation Gaps
 
-- Embedded raw-file auto-admission, digest pinning in `sourceReferences`, and referrer rewrite on raw rename or move - Not implemented in the notebook publisher - #507
+- Embedded raw-file auto-admission, digest pinning in `sourceReferences`, and referrer rewrite on raw rename or move - Partial: direct publication admits eligible originals and pins digests; exact saved Review candidates must already contain the required evidence, and rename/move referrer rewrites remain unimplemented - #507
 - Administrator page masking and reserved `masks.json` tombstones - Not implemented - #263
 - Proposal candidate ref (`refs/proposals/<proposalId>`) pruning - Proposal refs and Review evidence are retained without pruning - #564
 - Complete native-stage retirement for User and Server proposal and forget orchestration - Residual Main-stage orchestration remains in User and Server proposal and forget paths - #616

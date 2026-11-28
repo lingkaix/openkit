@@ -196,7 +196,7 @@ One minimal local Knowledge package round-trip fixture verifies default-mount ra
 ## Implementation Gaps
 
 - Storage access-lease producer - Storage enforces transient `basis: 'lease'` inputs and this specification owns the lease record under ordinary Policy grants, but no production service issues or persists storage leases - #765
-- Embedded-file auto-admission, commit digest evidence, and raw rename referrer rewriting - Notebook validation and publication exclude embedded image tokens and do not auto-admit missing `SourceSummary` pointers or rewrite referencing pages on raw-file or page moves - #507
+- Embedded-file auto-admission, commit digest evidence, and raw rename referrer rewriting - Partial: direct publication admits eligible originals and retains commit digest evidence; exact saved Review candidates must already contain the required evidence, and move referrer rewrites remain unimplemented - #507
 - Authenticated Knowledge raw-byte delivery route - NanoCore does not expose the per-object authenticated raw-byte proxy route with HTTP `Range` and digest `ETag` caching - #765
 - Non-local Storage backend adapters and host-side leased Worker bind mounts - Only the local filesystem Storage backend is implemented; S3-compatible, cloud-drive, NAS, and NanoHost adapters and host-side leased Worker bind mounts are not implemented - #268, #269, #270, #272
 - On-demand mount metadata/digest index and User/Server `SourceSummary` virtual editing - Storage scan returns `path`, `kind`, and `byteLength` without a retained mount media/digest index, and `@sources/<id>.md` virtual descriptive editing is implemented only for Workspace scope - #765
