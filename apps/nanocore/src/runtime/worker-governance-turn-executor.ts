@@ -1128,8 +1128,11 @@ export async function withPreparedWorkerSubmission<Value>(
           original.terminalCause === 'authority-revoked' &&
           original.bindingRef === input.bindingRef &&
           original.inputRef === input.inputRef &&
-          original.disposition === 'not_accepted' &&
-          original.operationId === null &&
+          (original.operationId === null
+            ? original.disposition === 'not_accepted'
+            : original.operationId !== operationId &&
+              original.disposition === 'accepted' &&
+              !readRetainedNanoHostSubmission(input.coreDb, original.attemptId)) &&
           original.deadline === null
         )
           throw error;

@@ -155,7 +155,7 @@ export function readNanoHostPreparationOccurrence(
   session: WorkerBackendSessionRecord,
   target: NanoHostRuntimeTargetRecord,
   cleanup: ReturnType<typeof readNanoHostCleanupOnly>,
-  attachmentCheck: 'current' | 'committed-release' = 'current'
+  attachmentCheck: 'current' | 'committed-release' | 'revoked-before-submit' = 'current'
 ): 'image' | 'sandbox-create' | undefined {
   if (attempt.deadline !== null || !attempt.operationId) return;
   if (
@@ -168,6 +168,7 @@ export function readNanoHostPreparationOccurrence(
       FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
       WHERE e.work_id=? AND e.definition_version=?
         AND json_extract(s.control_json,'$.attemptId')=?
+        AND json_extract(s.control_json,'$.kind')='materialize'
         AND json_extract(s.invocation_json,'$.carriage.operation')='sandbox.create'
         AND json_extract(s.invocation_json,'$.carriage.requestId')=? LIMIT 2`)
     .all(
@@ -182,6 +183,25 @@ export function readNanoHostPreparationOccurrence(
     execution: { owner: { kind: 'workspace', workspaceId: workspace.workspaceId }, executionId },
     stepId,
   });
+  if (attachmentCheck === 'revoked-before-submit') {
+    const root = readExecutionJournalRoot(workspace, original.ref.execution);
+    if (
+      root.phase !== 'open' ||
+      !isDeepStrictEqual(root.exclusionRefs, [attempt.attemptId, attempt.bindingRef]) ||
+      original.state !== 'completed' ||
+      target.physicalEpoch !== session.originPhysicalEpoch ||
+      sqlite
+        .prepare(`SELECT 1 FROM harness_instance_records h
+        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
+        LEFT JOIN agent_session_runtime_bindings b ON h.harness_instance_id=b.harness_instance_id
+        WHERE s.sandbox_binding_ref=? AND (
+          b.agent_session_runtime_binding_id IS NOT NULL OR h.active_turn_count>0
+          OR h.operation_state IN ('queued','dispatched','unknown')
+        ) LIMIT 1`)
+        .get(session.sandboxBindingRef)
+    )
+      return;
+  }
   const [
     turnId,
     packageSnapshotId,
@@ -231,7 +251,10 @@ export function readNanoHostPreparationOccurrence(
     attachment.deploymentId !== session.deploymentId ||
     attachment.runtimeTargetId !== session.runtimeTargetId ||
     attachment.attachmentGeneration <= 0 ||
-    String(attachment.attachmentGeneration) !== generation
+    String(attachment.attachmentGeneration) !== generation ||
+    (attachmentCheck === 'revoked-before-submit' &&
+      (attachment.state !== 'attached' ||
+        attachment.currentSandboxBindingRef !== session.sandboxBindingRef))
   )
     return;
   const retained = attachment.state === 'idle' && cleanup?.proof?.occurrence;
@@ -453,7 +476,8 @@ export function applyNanoHostCleanupOnlyMutation(
   mutation: CleanupOnlyNanoHostMutation,
   target: NanoHostRuntimeTargetRecord,
   observedAt: string,
-  readyBindingProof?: string
+  readyBindingProof?: string,
+  revokedBeforeSubmit = false
 ): WorkerBackendSessionRecord {
   assertControlProductWriter(sqlite);
   const current = readNanoHostCleanupOnly(sqlite, attempt);
@@ -523,7 +547,8 @@ export function applyNanoHostCleanupOnlyMutation(
     if (
       proof ||
       !['materializing', 'materialized'].includes(session.state) ||
-      session.workspaceHandoffState !== (readyBindingProof ? 'complete' : 'pending') ||
+      session.workspaceHandoffState !==
+        (readyBindingProof || revokedBeforeSubmit ? 'complete' : 'pending') ||
       !isDeepStrictEqual(
         prepareNanoHostCleanupOccurrence(session, target, mutation.occurrence.firstOperation),
         mutation.occurrence

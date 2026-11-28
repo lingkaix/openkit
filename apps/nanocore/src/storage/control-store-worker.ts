@@ -487,6 +487,7 @@ import {
 import { applyWorkspaceCaptureInDb, prepareWorkspaceCapture } from './workspace-capture-native.js';
 import { applyControlWorkspaceDeletion } from './workspace-deletion-native.js';
 import { syncCanonicalTree } from './workspace-file-records.js';
+import { requireCompleteBackendWorkspaceHandleHandoff } from './workspace-handoff-read.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 import {
   commitWorkspaceQueueInputBatch,
@@ -2534,6 +2535,27 @@ function applyNanoHostOwnerMutation(
                     : undefined;
                 if ((input.readyBinding || input.unenqueued) && !readyBindingProof)
                   throw new ControlProductPreconditionError();
+                const revokedBeforeSubmit =
+                  input.classification.kind === 'claim' &&
+                  !readyBindingProof &&
+                  session.workspaceHandoffState === 'complete' &&
+                  attempt.phase === 'closing' &&
+                  attempt.terminalCause === 'authority-revoked' &&
+                  attempt.disposition === 'accepted' &&
+                  attempt.operationId !== null &&
+                  attempt.deadline === null &&
+                  !grant;
+                if (revokedBeforeSubmit) {
+                  try {
+                    requireCompleteBackendWorkspaceHandleHandoff(workspace, pkg.snapshot, {
+                      backendKind: session.backendKind,
+                      backendVersion: session.backendVersion,
+                      workerSessionId: session.backendSessionId,
+                    });
+                  } catch {
+                    throw new ControlProductPreconditionError();
+                  }
+                }
                 if (
                   !readyBindingProof &&
                   attempt.operationId !== null &&
@@ -2546,7 +2568,8 @@ function applyNanoHostOwnerMutation(
                     attempt,
                     session,
                     input.target,
-                    coordinates
+                    coordinates,
+                    revokedBeforeSubmit ? 'revoked-before-submit' : 'current'
                   );
                   if (
                     !occurrence ||
@@ -2587,7 +2610,8 @@ function applyNanoHostOwnerMutation(
                     input.classification,
                     input.target,
                     input.observedAt,
-                    readyBindingProof
+                    readyBindingProof,
+                    revokedBeforeSubmit
                   ),
                 };
               })
