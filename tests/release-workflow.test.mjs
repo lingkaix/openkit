@@ -785,8 +785,16 @@ test('only complete L0-L2 shards, whole-owner coverage and NanoCore e2e read exa
     );
     for (const later of job.steps.slice(2)) {
       if (later.uses?.startsWith('actions/upload-artifact@')) {
-        assert.equal(later.if, name === 'l0-l2-shards' ? 'always()' : undefined);
-        assert.equal(later.with['if-no-files-found'], 'error');
+        const failureEvidence =
+          name === 'nano-core-e2e' && later.name === 'Upload NanoCore e2e failure evidence';
+        assert.equal(
+          later.if,
+          name === 'l0-l2-shards' ? 'always()' : failureEvidence ? 'failure()' : undefined
+        );
+        assert.equal(later.with['if-no-files-found'], failureEvidence ? 'ignore' : 'error');
+        if (failureEvidence) {
+          assert.equal(later.with.path, 'apps/nanocore/test-results/nanocore-e2e/');
+        }
       } else if (later.name === 'Restore exact-commit execution evidence') {
         assert.equal(later.if, "steps.reuse.outputs.reused == 'true'");
       } else if (later.name === 'Inspect runner CPU and memory') {

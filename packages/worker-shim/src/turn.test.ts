@@ -18,13 +18,88 @@ import { createOpenCodeAdapter, OPENCODE_PROVIDER_ID } from './adapters/opencode
 import { projectPiTurnSettlement } from './adapters/pi.js';
 import type { SandboxIntegrationClient } from './integration-client.js';
 import { emitRuntimeFact } from './runtime-capture.js';
-import { runResidentTurn } from './turn.js';
+import { redactDiagnosticOutput, runResidentTurn } from './turn.js';
 
 const CAUSE_CANARIES = [
   'sk-FAKE_40e1',
   '/private/customer/project/payroll.txt',
   'CONFIDENTIAL_PROMPT_CANARY',
 ];
+
+describe('diagnostic output redaction', () => {
+  it.each(['token', 'secret', 'password', 'api_key', 'api-key', 'api key', 'apiKey'])(
+    'redacts the quoted JSON %s field value',
+    (label) => {
+      const input = `{"${label}":"synthetic-json-credential"}`;
+      expect(redactDiagnosticOutput(input, [])).toBe(`{"${label}":"[redacted]"}`);
+    }
+  );
+
+  it.each([
+    ['bare colon', '$LABEL: $VALUE'],
+    ['bare equals', '$LABEL=$VALUE'],
+    ['compact JSON', '{"$LABEL":"$VALUE"}'],
+    ['spaced JSON', '{"$LABEL": "$VALUE"}'],
+    ['single-quoted object', "{'$LABEL':'$VALUE'}"],
+    ['single-quoted YAML', "$LABEL: '$VALUE with spaces'"],
+    ['double-quoted YAML', '$LABEL: "$VALUE with spaces"'],
+    ['shell export', 'export $UPPER_LABEL=$VALUE'],
+    ['single-quoted shell export', "export $UPPER_LABEL='$VALUE with spaces'"],
+    ['double-quoted shell export', 'export $UPPER_LABEL="$VALUE with spaces"'],
+    ['URL query', '?$LABEL=$VALUE&detail=useful-query-diagnostic'],
+    ['header line', '$UPPER_LABEL: $VALUE'],
+    ['escaped JSON quote', '{"$LABEL":"prefix\\"$VALUE with spaces"}'],
+    ['escaped YAML quote', "$LABEL: 'prefix''$VALUE with spaces'"],
+  ])('redacts %s for each existing credential label', (_syntax, template) => {
+    for (const label of [
+      'token',
+      'secret',
+      'password',
+      'api_key',
+      'api-key',
+      'api key',
+      'apiKey',
+    ]) {
+      for (const stream of ['stdout', 'stderr']) {
+        const marker = `synthetic-${stream}-syntax-credential`;
+        const fragment = template
+          .replaceAll('$UPPER_LABEL', label.toUpperCase())
+          .replaceAll('$LABEL', label)
+          .replaceAll('$VALUE', marker);
+        const output = redactDiagnosticOutput(
+          `${stream}: fixture error; exit code 73\n${fragment}\nuseful diagnostic after credential`,
+          []
+        );
+        expect(output).not.toContain(marker);
+        expect(output).not.toContain('with spaces');
+        expect(output).toContain(`${stream}: fixture error; exit code 73`);
+        expect(output).toContain('useful diagnostic after credential');
+        if (template.includes('&detail=')) {
+          expect(output).toContain('&detail=useful-query-diagnostic');
+        }
+      }
+    }
+  });
+
+  it('redacts mixed-case labels and Bearer headers without removing ordinary errors', () => {
+    const output = redactDiagnosticOutput(
+      'fixture error; exit code 73\nPaSsWoRd: synthetic-mixed-case\naUtHoRiZaTiOn: bEaReR synthetic-bearer\nuseful diagnostic',
+      []
+    );
+    expect(output).not.toContain('synthetic-mixed-case');
+    expect(output).not.toContain('synthetic-bearer');
+    expect(output).toContain('fixture error; exit code 73');
+    expect(output).toContain('useful diagnostic');
+
+    const bareValue = redactDiagnosticOutput(
+      'password: synthetic-prefix&synthetic-suffix\nfixture error; exit code 73',
+      []
+    );
+    expect(bareValue).not.toContain('synthetic-prefix');
+    expect(bareValue).not.toContain('synthetic-suffix');
+    expect(bareValue).toContain('fixture error; exit code 73');
+  });
+});
 
 describe('normalized Turn failure cause', () => {
   it.each([

@@ -1,5 +1,7 @@
 # Worker Shim
 
+`src/turn.ts` exports the shared diagnostic redactor used by Turn summaries and NanoCore failure-evidence uploads. It removes exact credential values and values under the existing credential labels in bare, quoted JSON or YAML, shell, URL query, and header syntax, without dropping ordinary error text. Run `pnpm --filter @openkit/worker-shim exec vitest run src/turn.test.ts --maxWorkers=1` for the syntax controls and existing Turn regressions.
+
 Pi final-status publication follows the host's correlated model-loop settlement, even when SDK prompt cleanup stays pending. The native held-prompt regression in `src/adapters/pi.test.ts` also checks that periodic heartbeats stop after final publication.
 
 Artifact notices carry optional worker-announced `digest` and `collectionHint` through the control client, bounded HTTP reader, original sequence fingerprint and durable notice. Restart and exact replay preserve the supplied text; omitted fields stay omitted. These descriptive values neither prove collected bytes nor authorize collection or canonical Artifact publication.

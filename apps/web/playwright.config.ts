@@ -13,6 +13,7 @@ export default defineConfig({
   timeout: 60_000,
   use: {
     ...devices['Desktop Chrome'],
+    screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
   },
 });

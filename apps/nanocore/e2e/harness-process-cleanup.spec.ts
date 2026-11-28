@@ -1,7 +1,15 @@
 // openkit-test-platform: posix
 
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -101,6 +109,213 @@ test('cleans every positively identified fixture process at success, failure, an
   }
   expect(cleanupErrors, 'Emergency proof cleanup failed').toEqual([]);
 }, 180_000);
+
+test('writes harness output evidence when the owning test fails', async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), 'openkit-nanocore-evidence-proof-'));
+  const evidenceRoot = join(fixtureRoot, 'evidence');
+  const specPath = join(fixtureRoot, 'failure-evidence.spec.ts');
+  const configPath = join(fixtureRoot, 'vitest.config.mjs');
+  const preloadPath = join(fixtureRoot, 'evidence-probe-preload.cjs');
+  const stdoutMarker = 'synthetic-stdout-evidence-secret';
+  const stderrMarker = 'synthetic-stderr-evidence-secret';
+  const envMarker = 'synthetic-environment-evidence-secret';
+  const stdoutJsonMarker = 'synthetic-stdout-json-evidence-secret';
+  const stderrJsonMarker = 'synthetic-stderr-json-evidence-secret';
+  let output = '';
+
+  try {
+    writeFileSync(
+      preloadPath,
+      `delete process.env.NODE_OPTIONS;\nprocess.stdout.write('stdout diagnostic Authorization: Bearer ${stdoutMarker}\\n');\nprocess.stderr.write('stderr diagnostic token=${stderrMarker}\\n');\nprocess.stdout.write('stdout json {"password":"${stdoutJsonMarker}"}\\n');\nprocess.stderr.write('stderr json {"token":"${stderrJsonMarker}"}\\n');\nprocess.stdout.write('exact credential ' + process.env.SYNTHETIC_EVIDENCE_API_KEY + '\\n');\n`
+    );
+    writeFileSync(
+      specPath,
+      `
+      import { it } from 'vitest';
+      import { startNanoCoreHarness } from ${JSON.stringify(harnessModulePath)};
+      it('writes harness output evidence after failure', async () => {
+        const harness = await startNanoCoreHarness({
+          seedDemoWorkspace: false,
+          env: {
+            NODE_OPTIONS: '--require ' + ${JSON.stringify(preloadPath)},
+            SYNTHETIC_EVIDENCE_API_KEY: ${JSON.stringify(envMarker)},
+          },
+        });
+        await harness.stop();
+        throw new Error('intentional failure evidence boundary failure');
+      });
+    `
+    );
+    writeFileSync(
+      configPath,
+      `export default { test: { include: [${JSON.stringify(specPath)}], pool: 'forks', testTimeout: 60_000 } };`
+    );
+    const runner = spawn(
+      process.execPath,
+      [vitestEntrypoint, 'run', '--root', nanoCoreRoot, '--config', configPath],
+      {
+        cwd: nanoCoreRoot,
+        env: { ...process.env, OPENKIT_NANOCORE_E2E_EVIDENCE_ROOT: evidenceRoot },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+    runner.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString('utf8');
+    });
+    runner.stderr.on('data', (chunk: Buffer) => {
+      output += chunk.toString('utf8');
+    });
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit) => runner.once('close', (code, signal) => resolveExit({ code, signal }))
+    );
+    expect(exit.code, `the intentional nested failure must fail its runner\n${output}`).not.toBe(0);
+
+    const entries = existsSync(evidenceRoot) ? readdirSync(evidenceRoot) : [];
+    expect(entries, `failure evidence was not written\n${output}`).toHaveLength(1);
+    const evidenceDirectory = join(evidenceRoot, entries[0]!);
+    expect(
+      readFileSync(join(evidenceDirectory, 'stdout.log'), 'utf8'),
+      `evidence stdout did not retain the boot diagnostic\n${output}`
+    ).toContain('App server is running');
+    expect(existsSync(join(evidenceDirectory, 'stderr.log'))).toBe(true);
+    const stdoutEvidence = readFileSync(join(evidenceDirectory, 'stdout.log'), 'utf8');
+    const stderrEvidence = readFileSync(join(evidenceDirectory, 'stderr.log'), 'utf8');
+    expect(stdoutEvidence).toContain('stdout diagnostic');
+    expect(stderrEvidence).toContain('stderr diagnostic');
+    expect(stdoutEvidence).toContain('exact credential [redacted]');
+    expect(stdoutEvidence).not.toContain(stdoutMarker);
+    expect(stdoutEvidence).not.toContain(envMarker);
+    expect(stderrEvidence).not.toContain(stderrMarker);
+    expect(stdoutEvidence).not.toContain(stdoutJsonMarker);
+    expect(stderrEvidence).not.toContain(stderrJsonMarker);
+    expect(stdoutEvidence).toContain('Authorization: Bearer [redacted]');
+    expect(stderrEvidence).toContain('token=[redacted]');
+    expect(stdoutEvidence).toContain('"password":"[redacted]"');
+    expect(stderrEvidence).toContain('"token":"[redacted]"');
+    expect(JSON.parse(readFileSync(join(evidenceDirectory, 'summary.json'), 'utf8'))).toMatchObject(
+      {
+        testName: 'writes harness output evidence after failure',
+        corePid: expect.any(Number),
+        exitCode: 0,
+        signalCode: null,
+      }
+    );
+  } finally {
+    rmSync(fixtureRoot, { force: true, recursive: true });
+  }
+}, 90_000);
+
+test('redacts ordinary credential syntax from both failure evidence streams', async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), 'openkit-nanocore-redaction-proof-'));
+  const evidenceRoot = join(fixtureRoot, 'evidence');
+  const specPath = join(fixtureRoot, 'redaction.spec.ts');
+  const configPath = join(fixtureRoot, 'vitest.config.mjs');
+  const preloadPath = join(fixtureRoot, 'stand-in.cjs');
+  const templates = [
+    'password: $VALUE',
+    'token=$VALUE',
+    '{"password":"$VALUE"}',
+    '{"secret": "$VALUE"}',
+    "{'api_key':'$VALUE'}",
+    "password: '$VALUE with spaces'",
+    'secret: "$VALUE with spaces"',
+    'export PASSWORD=$VALUE',
+    "export TOKEN='$VALUE with spaces'",
+    'export API_KEY="$VALUE with spaces"',
+    '?apiKey=$VALUE&detail=useful-query-diagnostic',
+    'Authorization: Bearer $VALUE',
+    'API-KEY: $VALUE',
+    'PaSsWoRd: $VALUE',
+    'aUtHoRiZaTiOn: bEaReR $VALUE',
+    '{"api key":"prefix\\"$VALUE with spaces"}',
+    "secret: 'prefix''$VALUE with spaces'",
+    'password: prefix&$VALUE',
+  ];
+  const streams = ['stdout', 'stderr'] as const;
+  const markers = streams.flatMap((stream) =>
+    templates.map((_, index) => `synthetic-${stream}-credential-${index}`)
+  );
+  const testNameMarker = 'synthetic-test-name-credential';
+  const testName = `fixture error; exit code 73 {"password":"${testNameMarker}"}`;
+  let output = '';
+
+  try {
+    const streamWrites = streams.map((stream, streamIndex) => {
+      const text = [
+        `${stream}: fixture error; exit code 73`,
+        ...templates.map((template, index) =>
+          template.replaceAll('$VALUE', markers[streamIndex * templates.length + index]!)
+        ),
+        'useful diagnostic after credentials',
+      ].join('\n');
+      return `require('node:fs').writeSync(${streamIndex + 1}, ${JSON.stringify(text)});`;
+    });
+    writeFileSync(preloadPath, `${streamWrites.join('\n')}\nprocess.exit(73);\n`);
+    writeFileSync(
+      specPath,
+      `import { it } from 'vitest';
+      import { startNanoCoreHarness } from ${JSON.stringify(harnessModulePath)};
+      it(${JSON.stringify(testName)}, async () => {
+        await startNanoCoreHarness({
+          seedDemoWorkspace: false,
+          env: { NODE_OPTIONS: '--require ' + ${JSON.stringify(preloadPath)} },
+        });
+      });`
+    );
+    writeFileSync(
+      configPath,
+      `export default { test: { include: [${JSON.stringify(specPath)}], pool: 'forks', testTimeout: 30_000 } };`
+    );
+    const runner = spawn(
+      process.execPath,
+      [vitestEntrypoint, 'run', '--root', nanoCoreRoot, '--config', configPath],
+      {
+        cwd: nanoCoreRoot,
+        env: { ...process.env, OPENKIT_NANOCORE_E2E_EVIDENCE_ROOT: evidenceRoot },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000,
+      }
+    );
+    runner.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString('utf8');
+    });
+    runner.stderr.on('data', (chunk: Buffer) => {
+      output += chunk.toString('utf8');
+    });
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit) => runner.once('close', (code, signal) => resolveExit({ code, signal }))
+    );
+    expect(exit).toEqual({ code: 1, signal: null });
+    expect(output).toContain('NanoCore exited before health check passed: 73');
+    const entries = existsSync(evidenceRoot) ? readdirSync(evidenceRoot) : [];
+    expect(
+      entries,
+      'the stand-in child must reach the actual failure-evidence writer'
+    ).toHaveLength(1);
+    const directory = join(evidenceRoot, entries[0]!);
+    for (const stream of streams) {
+      const evidence = readFileSync(join(directory, `${stream}.log`), 'utf8');
+      for (const marker of markers) expect(evidence).not.toContain(marker);
+      expect(evidence).not.toContain('with spaces');
+      expect(evidence).toContain(`${stream}: fixture error; exit code 73`);
+      expect(evidence).toContain('useful diagnostic after credentials');
+      expect(evidence).toContain('&detail=useful-query-diagnostic');
+      expect(evidence).toContain('Authorization: Bearer [redacted]');
+      expect(evidence).toContain('"password":"[redacted]"');
+    }
+    expect(entries[0]).not.toContain(testNameMarker);
+    const summary = JSON.parse(readFileSync(join(directory, 'summary.json'), 'utf8'));
+    expect(summary).toMatchObject({
+      testName: 'fixture error; exit code 73 {"password":"[redacted]"}',
+      corePid: expect.any(Number),
+      exitCode: 73,
+      signalCode: null,
+    });
+    expect(summary.corePid).toBeGreaterThan(0);
+  } finally {
+    rmSync(fixtureRoot, { force: true, recursive: true });
+  }
+}, 90_000);
 
 test.each(['running', 'restart'] as const)(
   'preserves a caller replacement of a harness-created directory during %s',
@@ -278,7 +493,11 @@ async function runBoundaryFixture(
     [vitestEntrypoint, 'run', '--root', nanoCoreRoot, '--config', configPath],
     {
       cwd: nanoCoreRoot,
-      env: { ...process.env, OPENKIT_CLEANUP_RECORD_ROOT: fixtureRoot },
+      env: {
+        ...process.env,
+        OPENKIT_CLEANUP_RECORD_ROOT: fixtureRoot,
+        OPENKIT_NANOCORE_E2E_EVIDENCE_ROOT: join(fixtureRoot, 'evidence'),
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     }
   );

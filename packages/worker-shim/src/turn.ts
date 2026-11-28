@@ -1839,13 +1839,17 @@ function summarizeProcessOutput(output: string, credentialValues: readonly strin
 }
 
 /**
- * Removes common token-bearing fragments from process diagnostics.
+ * Removes exact credentials and common token-bearing fragments from process diagnostics.
+ * Quoted field values are consumed as a unit so spaces and escaped quotes cannot leak suffixes.
  *
  * @param output Raw process output.
  * @param credentialValues Exact child credential values to remove.
  * @returns Output with exact values and common secret shapes removed.
  */
-function redactDiagnosticOutput(output: string, credentialValues: readonly string[]): string {
+export function redactDiagnosticOutput(
+  output: string,
+  credentialValues: readonly string[]
+): string {
   let redacted = output;
   const exactForms = new Set(
     credentialValues.flatMap((value) => [value, JSON.stringify(value).slice(1, -1)])
@@ -1857,9 +1861,20 @@ function redactDiagnosticOutput(output: string, credentialValues: readonly strin
     }
   }
 
+  // Only query values end at '&'; elsewhere it can be part of a bare credential.
+  const field = String.raw`\b(?:token|secret|password|api[ _-]?key)["']?\s*[:=]\s*`;
+  const quotedValue = String.raw`"(?:\\.|[^"\\])*"|'(?:''|\\.|[^'\\])*'`;
+
   return redacted
     .replace(/\bAuthorization:\s*Bearer\s+\S+/gi, 'Authorization: Bearer [redacted]')
-    .replace(/\b(token|secret|password|api[ _-]?key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+    .replace(
+      new RegExp(`((?<![?&])${field})(${quotedValue}|\\S+)`, 'gi'),
+      (_match, prefix: string, value: string) => {
+        const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : '';
+        return `${prefix}${quote}[redacted]${quote}`;
+      }
+    )
+    .replace(new RegExp(`([?&]${field})(${quotedValue}|[^\\s&]+)`, 'gi'), '$1[redacted]')
     .replace(
       /\b(?:sk-[A-Za-z0-9_-]+|hf_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|okt_[A-Za-z0-9_-]+)\b/g,
       '[redacted]'

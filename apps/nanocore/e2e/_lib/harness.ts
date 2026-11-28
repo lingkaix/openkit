@@ -1,10 +1,12 @@
 import { type ChildProcess, type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, rmSync } from 'node:fs';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { onTestFailed } from 'vitest';
+import { redactDiagnosticOutput } from '../../../../packages/worker-shim/src/turn.js';
 import {
   seedDemoWorkspaceAuthority,
   seedDemoWorkspaceDataRoot as seedSharedDemoWorkspaceDataRoot,
@@ -45,6 +47,7 @@ interface SseEventEnvelope {
 }
 
 const nanoCoreRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const defaultFailureEvidenceRoot = join(nanoCoreRoot, 'test-results', 'nanocore-e2e');
 
 /** One fixture-owned NanoCore process whose harness may outlive runner control. */
 interface ActiveHarnessProcess {
@@ -206,6 +209,7 @@ export async function startNanoCoreHarness(
     dataRootIdentity,
   };
   trackHarnessProcess(active);
+  registerFailureEvidence(child, output, sensitiveEnvironmentValues(env));
 
   try {
     await waitForHealth(baseUrl, child, output);
@@ -510,6 +514,60 @@ function captureProcessOutput(process: ChildProcessWithoutNullStreams): Captured
       };
     },
   };
+}
+
+/** Writes one harness run's bounded server diagnostics after its owning test fails. */
+function registerFailureEvidence(
+  child: ChildProcessWithoutNullStreams,
+  output: CapturedProcessOutput,
+  secrets: readonly string[]
+): void {
+  onTestFailed(async ({ task }) => {
+    const evidenceRoot =
+      process.env.OPENKIT_NANOCORE_E2E_EVIDENCE_ROOT ?? defaultFailureEvidenceRoot;
+    const testName = redactDiagnosticOutput(task.name, secrets);
+    const directory = join(evidenceRoot, `${evidenceSlug(testName)}-${randomUUID()}`);
+    await mkdir(directory, { recursive: true });
+    const summary = {
+      testName,
+      corePid: child.pid,
+      exitCode: child.exitCode,
+      signalCode: child.signalCode,
+    };
+    await Promise.all([
+      writeFile(
+        join(directory, 'stdout.log'),
+        redactDiagnosticOutput(output.stdout(), secrets),
+        'utf8'
+      ),
+      writeFile(
+        join(directory, 'stderr.log'),
+        redactDiagnosticOutput(output.stderr(), secrets),
+        'utf8'
+      ),
+      writeFile(join(directory, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8'),
+    ]);
+  });
+}
+
+/** Returns exact environment values whose keys normally carry credentials. */
+function sensitiveEnvironmentValues(env: NodeJS.ProcessEnv): string[] {
+  return Object.entries(env).flatMap(([name, value]) =>
+    value !== undefined &&
+    /(?:secret|token|password|credential|key|cookie|session|auth[-_]?json)/iu.test(name)
+      ? [value]
+      : []
+  );
+}
+
+/** Returns a bounded path-safe representation of a test name. */
+function evidenceSlug(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, '-')
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, 80);
+  return slug || 'unnamed-test';
 }
 
 /**
