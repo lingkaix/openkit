@@ -1,0 +1,3 @@
+# Relative exclude-newer cooldowns require uv 0.9.17 or newer; package-scoped overrides require uv 0.9.25 or newer.
+# For a reviewed exact-version exception, pass --exclude-newer-package <package>=false only on that one exact-version command; the override is package-scoped.
+exclude-newer = "3 days"

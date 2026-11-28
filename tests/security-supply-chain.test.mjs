@@ -9,9 +9,10 @@ import { test } from 'node:test';
  * Independent oracle for Development Security "Supply-Chain Controls".
  *
  * The configuration files are the subject, read as parsed configuration
- * properties: pnpm's dependency-resolution settings, and the pull-request graph of
- * the CI workflow, which must hold no write permission and must publish nothing to
- * a registry. `yaml` is resolved from the checkout under test, so the oracle stays
+ * properties: pnpm, Cargo and uv dependency-resolution settings, and the
+ * pull-request graph of the CI workflow, which must hold no write permission and
+ * must publish nothing to a registry. `yaml` is resolved from the checkout under
+ * test, so the oracle stays
  * anchored on the candidate it is run against.
  */
 
@@ -19,11 +20,48 @@ const require = createRequire(join(process.cwd(), 'package.json'));
 const { parse } = require('yaml');
 const settings = parse(readFileSync(join(process.cwd(), 'pnpm-workspace.yaml'), 'utf8'));
 const workflow = parse(readFileSync(join(process.cwd(), '.github/workflows/ci.yml'), 'utf8'));
+const cargoConfig = readFileSync(join(process.cwd(), '.cargo/config.toml'), 'utf8');
+const uvConfig = readFileSync(join(process.cwd(), 'uv.toml'), 'utf8');
+const workerDockerfile = readFileSync(join(process.cwd(), 'containers/workers/Dockerfile'), 'utf8');
 
 /** A security exemption names one exact version, for example `pkg@1.2.3`. */
 const exactVersion = /^(?:@[^/@]+\/)?[^/@]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/u;
 /** A pinned action names a full commit sha, never a tag or a branch. */
 const commitPin = /^[^@\s]+@[0-9a-f]{40}$/u;
+
+/** Reads one string assignment from the small owned TOML configuration files. */
+function tomlString(source, table, key) {
+  let current = '';
+  for (const line of source.split('\n')) {
+    const tableMatch = line.match(/^\[([^\]]+)\]\s*(?:#.*)?$/u);
+    if (tableMatch) {
+      current = tableMatch[1].trim();
+      continue;
+    }
+    if (current !== table) continue;
+    const assignment = line.match(/^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"\s*(?:#.*)?$/u);
+    if (assignment?.[1] === key) return assignment[2];
+  }
+  return undefined;
+}
+
+/** True when a semantic version is at least the required minimum. */
+function versionAtLeast(version, minimum) {
+  const actual = version.split('.').map(Number);
+  const required = minimum.split('.').map(Number);
+  if (actual.length !== 3 || actual.some((part) => !Number.isInteger(part))) return false;
+  for (let index = 0; index < 3; index += 1) {
+    if (actual[index] !== required[index]) return actual[index] > required[index];
+  }
+  return true;
+}
+
+/** Extracts a captured exact version or fails with the owning file's description. */
+function capturedVersion(source, pattern, description) {
+  const match = source.match(pattern);
+  assert.ok(match, `${description} is not pinned exactly`);
+  return match[1];
+}
 
 /** Returns the scopes a job would hold as writable. */
 function writeScopes(permissions) {
@@ -139,6 +177,76 @@ test('pnpm enforces the dependency age rule, build allowlist and exotic-subdepen
   for (const exemption of exemptions) {
     assert.match(exemption, exactVersion, `${exemption} must exempt one exact version`);
   }
+});
+
+test('Cargo and uv enforce the same three-day dependency age rule', () => {
+  assert.equal(
+    tomlString(cargoConfig, 'registry', 'global-min-publish-age'),
+    '3 days',
+    'Cargo resolution uses the native three-day publish-age rule'
+  );
+  assert.equal(
+    tomlString(cargoConfig, 'resolver', 'incompatible-publish-age'),
+    'deny',
+    'Cargo refuses versions inside the publish-age window'
+  );
+  assert.equal(
+    tomlString(uvConfig, '', 'exclude-newer'),
+    '3 days',
+    'uv resolution uses the native three-day upload-age rule'
+  );
+
+  const copy = 'COPY --chmod=0644 uv.toml /etc/uv/uv.toml';
+  const install = 'uv pip install --config-file /etc/uv/uv.toml';
+  const copyIndex = workerDockerfile.indexOf(copy);
+  const installIndex = workerDockerfile.indexOf(install);
+  assert.notEqual(copyIndex, -1, 'the worker image carries the owned uv configuration');
+  assert.ok(
+    installIndex > copyIndex,
+    'the worker Python tool install explicitly consumes the owned uv configuration'
+  );
+});
+
+test('the pinned Cargo and uv tools support their native age settings', () => {
+  const rustPins = [
+    [
+      'apps/nanohost/mise.toml',
+      readFileSync(join(process.cwd(), 'apps/nanohost/mise.toml'), 'utf8'),
+      /^rust\s*=\s*"(\d+\.\d+\.\d+)"\s*$/mu,
+    ],
+    [
+      'packages/retrieval-kernel/mise.toml',
+      readFileSync(join(process.cwd(), 'packages/retrieval-kernel/mise.toml'), 'utf8'),
+      /^rust\s*=\s*"(\d+\.\d+\.\d+)"\s*$/mu,
+    ],
+    [
+      'containers/test-env/Dockerfile',
+      readFileSync(join(process.cwd(), 'containers/test-env/Dockerfile'), 'utf8'),
+      /^ENV RUST_VERSION=(\d+\.\d+\.\d+)\s*$/mu,
+    ],
+    [
+      'containers/app/Dockerfile',
+      readFileSync(join(process.cwd(), 'containers/app/Dockerfile'), 'utf8'),
+      /^ENV RUST_VERSION=(\d+\.\d+\.\d+)\s*$/mu,
+    ],
+  ];
+  for (const [owner, source, pattern] of rustPins) {
+    const pin = capturedVersion(source, pattern, `${owner} Rust`);
+    assert.ok(
+      versionAtLeast(pin, '1.100.0'),
+      `${owner} Rust ${pin} cannot enforce Cargo publish-age resolution`
+    );
+  }
+
+  const uvPin = capturedVersion(
+    workerDockerfile,
+    /^FROM ghcr\.io\/astral-sh\/uv:(\d+\.\d+\.\d+)@sha256:/mu,
+    'worker uv'
+  );
+  assert.ok(
+    versionAtLeast(uvPin, '0.9.25'),
+    `worker uv ${uvPin} cannot enforce relative upload-age resolution and package-scoped overrides`
+  );
 });
 
 test('the pull-request graph holds no write permission and publishes nothing to a registry', () => {

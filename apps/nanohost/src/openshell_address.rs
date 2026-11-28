@@ -184,7 +184,7 @@ fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
     hash.update(incarnation.as_bytes());
     let digest = hash.finalize();
     let mut name = String::from("nh-");
-    for bytes in digest[..10].chunks_exact(5) {
+    for bytes in digest[..10].as_chunks::<5>().0 {
         let mut group: u64 = 0;
         for byte in bytes {
             group = (group << 8) | u64::from(*byte);

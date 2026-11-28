@@ -181,6 +181,7 @@ RUN test -x /usr/local/lib/openkit/worker-shim/dist/credential-helper-cli.js \
 COPY --chmod=0755 containers/workers/smoke-common.sh /usr/local/bin/openkit-worker-common-smoke
 COPY --chmod=0755 containers/workers/openkit-worker-common-base-smoke.sh /usr/local/bin/openkit-worker-common-base-smoke
 COPY --chmod=0644 containers/workers/python-tools.txt /usr/local/lib/openkit/python-tools.txt
+COPY --chmod=0644 uv.toml /etc/uv/uv.toml
 
 RUN /usr/sbin/groupmod --new-name sandbox node \
   && /usr/sbin/usermod --login sandbox --home /sandbox --shell /bin/bash node \
@@ -209,7 +210,7 @@ RUN /usr/sbin/groupmod --new-name sandbox node \
     /workspace/scratch \
     /workspace/.openkit/cache \
   && uv venv --python "${PYTHON_VERSION}" /opt/openkit/venv \
-  && uv pip install --python /opt/openkit/venv/bin/python --no-build --no-deps --require-hashes -r /usr/local/lib/openkit/python-tools.txt \
+  && uv pip install --config-file /etc/uv/uv.toml --python /opt/openkit/venv/bin/python --no-build --no-deps --require-hashes -r /usr/local/lib/openkit/python-tools.txt \
   && uv cache clean \
   && rm -rf /sandbox/.cache/uv /sandbox/.cache/mise \
     /sandbox/.local/bin /sandbox/.local/share/mise /sandbox/.local/state/gh \

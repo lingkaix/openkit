@@ -240,7 +240,7 @@ fn decode_digest(value: &str) -> Result<[u8; 32]> {
         return Err(error("invalid-request", "invalid comparison digest"));
     }
     let mut bytes = [0u8; 32];
-    for (i, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (i, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
         bytes[i] = digit(pair[0]) * 16 + digit(pair[1]);
     }

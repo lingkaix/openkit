@@ -1,7 +1,7 @@
 FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS retrieval-builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ENV RUST_VERSION=1.97.1
+ENV RUST_VERSION=1.100.0
 ENV CARGO_HOME="/usr/local/cargo"
 ENV CARGO_BUILD_JOBS="1"
 ENV RUSTUP_HOME="/usr/local/rustup"

@@ -20,7 +20,7 @@ ENV OPENKIT_BIND_HOST="127.0.0.1"
 # this unquoted ENV is the parseable image mirror, and rustup below consumes
 # ${RUST_VERSION} rather than a second hard-coded literal. Containers pin their
 # own versions and do not install mise (docs/toolchain.md).
-ENV RUST_VERSION=1.97.1
+ENV RUST_VERSION=1.100.0
 ARG TARGETARCH
 ENV RUSTUP_HOME="/usr/local/rustup"
 ENV CARGO_HOME="/usr/local/cargo"
