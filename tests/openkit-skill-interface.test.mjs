@@ -1797,6 +1797,41 @@ test('credential.store accepts one token or one complete recovery envelope and s
   assert.doesNotMatch(JSON.stringify(result), /requestId|tokenId|ownerUserId|expiresAt|okt_/u);
 });
 
+test('credential.delete removes only the selected named slot', async () => {
+  const { operationCatalog } = await operations();
+  const operation = operationCatalog.find((entry) => entry.id === 'credential.delete');
+  const endpoint = 'https://openkit.example.test';
+
+  assert.equal(operation.inputSchema.safeParse({}).success, true);
+  assert.equal(operation.inputSchema.safeParse({ destination: 'automation' }).success, true);
+  assert.equal(operation.inputSchema.safeParse({ destination: 'admin' }).success, false);
+  assert.equal(
+    operation.inputSchema.safeParse({ destination: 'automation', extra: true }).success,
+    false
+  );
+
+  const calls = [];
+  const credentialStore = {
+    deleteNamedToken(input) {
+      calls.push(['named', input]);
+      return true;
+    },
+    deleteToken(input) {
+      calls.push(['endpoint', input]);
+      return true;
+    },
+  };
+  assert.deepEqual(
+    operation.handler({ credentialStore, endpoint }, { destination: 'automation' }),
+    { deleted: true }
+  );
+  assert.deepEqual(calls, [['named', { baseUrl: endpoint, destination: 'automation' }]]);
+
+  calls.length = 0;
+  assert.deepEqual(operation.handler({ credentialStore, endpoint }, {}), { deleted: true });
+  assert.deepEqual(calls, [['endpoint', { baseUrl: endpoint }]]);
+});
+
 test('catalog search is concise and describe returns one machine-readable input contract', async () => {
   const { describeOperation, searchOperations } = await operations();
   const results = searchOperations('workspace');

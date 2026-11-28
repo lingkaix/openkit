@@ -22,14 +22,13 @@ import {
 } from '../apps/nanocore/dist/catalog/skill-source.js';
 import { isValidCredentialDestination } from './openkit-secrets.mjs';
 
-const EMPTY_INPUT = z.object({}).strict();
 const CREDENTIAL_DESTINATION = z
   .string()
   .refine(isValidCredentialDestination, {
     message: 'A non-reserved named credential destination is required.',
   })
   .describe(
-    'Required local slot: 1-64 lowercase letters, digits, underscores or hyphens, starting with a letter; admin, endpoint, default, current and the token prefix are reserved.'
+    'Named local slot: 1-64 lowercase letters, digits, underscores or hyphens, starting with a letter; admin, endpoint, default, current and the token prefix are reserved.'
   );
 const OPENKIT_ACCESS_TOKEN = z.string().regex(/^okt_[A-Za-z0-9_-]+$/);
 const ADMIN_RECOVERY_CREDENTIAL = strictScope({
@@ -525,13 +524,33 @@ export const operationCatalog = [
     id: 'credential.delete',
     source: 'local-only',
     clientMethod: null,
-    localReason: 'Deletes the configured endpoint credential without a NanoCore request.',
+    localReason: 'Deletes endpoint or named credential storage without a NanoCore request.',
     group: 'credential',
-    summary: 'Delete the configured endpoint credential.',
+    summary: 'Delete the configured endpoint credential or one named credential slot.',
     mutating: true,
-    inputSchema: EMPTY_INPUT,
-    handler: ({ credentialStore, endpoint }) => {
-      if (typeof credentialStore?.deleteToken !== 'function' || !endpoint) {
+    inputSchema: strictScope({ destination: CREDENTIAL_DESTINATION.optional() }),
+    handler: ({ credentialStore, endpoint }, input) => {
+      if (!endpoint) {
+        throw localError(
+          'credential_storage_unavailable',
+          'Endpoint credential storage is unavailable.'
+        );
+      }
+      if (input.destination !== undefined) {
+        if (typeof credentialStore?.deleteNamedToken !== 'function') {
+          throw localError(
+            'credential_storage_unavailable',
+            'Named credential storage is unavailable.'
+          );
+        }
+        return {
+          deleted: credentialStore.deleteNamedToken({
+            baseUrl: endpoint,
+            destination: input.destination,
+          }),
+        };
+      }
+      if (typeof credentialStore?.deleteToken !== 'function') {
         throw localError(
           'credential_storage_unavailable',
           'Endpoint credential storage is unavailable.'
