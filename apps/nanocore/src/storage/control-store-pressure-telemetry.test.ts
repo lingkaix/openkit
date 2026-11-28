@@ -40,8 +40,9 @@ it('samples bounded committed latency and physical body growth on the exact obse
       emit
     );
     const observedCommits = 130;
+    const knownCommitMs = 40;
     for (let index = 0; index < observedCommits; index++)
-      telemetry.observe(index, 0, index, () => pressure);
+      telemetry.observe(knownCommitMs, 0, index, () => pressure);
     recordObservationBodyGrowth(sqlite, 52);
     recordObservationBodyGrowth(sibling, 100);
     telemetry.observe(undefined, 1, 4_999, () => pressure);
@@ -58,19 +59,16 @@ it('samples bounded committed latency and physical body growth on the exact obse
       databaseBytes: statSync(path).size,
       checkpointDue: true,
       walPressure: false,
-      commitP99Ms: expect.any(Number),
+      commitP99Ms: knownCommitMs,
       commitSamples: expect.any(Number),
       bodyGrowthBytes: 52,
       cutoffResponses: 3,
       windowMs: 5_000,
     });
-    // Bounded window over the commits just observed, independent of the ring length.
+    // At most 128 successful COMMIT timings. P99 is the known non-zero duration.
     const commitSamples = sample.commitSamples as number;
-    const commitP99Ms = sample.commitP99Ms as number;
-    expect(commitSamples).toBeGreaterThan(0);
-    expect(commitSamples).toBeLessThan(observedCommits);
-    expect(commitP99Ms).toBeGreaterThanOrEqual(0);
-    expect(commitP99Ms).toBeLessThan(observedCommits);
+    expect(commitSamples).toBeGreaterThanOrEqual(1);
+    expect(commitSamples).toBeLessThanOrEqual(128);
     // Admission can reach the pressure threshold with no new successful COMMIT.
     telemetry.observe(undefined, 0, 10_000, () => ({
       ...pressure,

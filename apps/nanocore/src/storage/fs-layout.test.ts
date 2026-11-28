@@ -511,17 +511,10 @@ describe('ensureLayout', () => {
     const root = await mkdtemp(join(tmpdir(), 'openkit-layout-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
     const markerPath = join(root, 'server', 'layout.json');
-    let caught: unknown;
-    expect(() => {
-      try {
-        readDataRootLayoutMarker(root);
-      } catch (error) {
-        caught = error;
-        throw error;
-      }
-    }).toThrow(Error);
-    // Absence must stay distinct from a marker the operator has to replace.
-    expect(caught).not.toMatchObject({ code: 'data_root_layout_unsupported' });
+    // The read interface keeps the readable absence error. Access denial is a different fault.
+    expect(() => readDataRootLayoutMarker(root)).toThrow(
+      expect.objectContaining({ code: 'ENOENT' })
+    );
     expect(existsSync(markerPath)).toBe(false);
     expect(existsSync(join(root, 'workspaces'))).toBe(false);
   });
@@ -533,8 +526,14 @@ describe('ensureLayout', () => {
       onTestFinished(() => rmSync(root, { recursive: true, force: true }));
       const markerPath = join(root, 'server', 'layout.json');
       mkdirSync(markerPath, { recursive: true });
+      const retainedPath = join(markerPath, 'retained-marker.json');
+      const retained = Buffer.from(
+        '{"schemaVersion":1,"layoutVersion":1,"kept":"original-directory-marker"}\n'
+      );
+      writeFileSync(retainedPath, retained);
 
-      expect(() => ensureLayout(root)).toThrow();
+      expect(() => ensureLayout(root)).toThrow(expect.objectContaining({ code: 'EISDIR' }));
+      expect(readFileSync(retainedPath)).toEqual(retained);
       expect(statSync(markerPath).isDirectory()).toBe(true);
       expect(existsSync(join(root, 'workspaces'))).toBe(false);
       expect(readdirSync(root).filter((name) => name !== 'server')).toEqual([]);
