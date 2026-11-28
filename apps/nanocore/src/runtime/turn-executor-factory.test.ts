@@ -29148,6 +29148,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             const oldHarnessId = wire.harnessInstanceId;
             const runActualScheduler = schedulerOwners.runSchedulerDispatchLoop;
             let schedulerArrival = Promise.withResolvers<void>();
+            let retirementCloseout: Promise<void> | undefined;
             observeSchedulerDispatch = vi.spyOn(schedulerOwners, 'runSchedulerDispatchLoop')
               .mockImplementation((...args) => {
                 // Retain this actual controller before a cold restart reassigns native.
@@ -29183,6 +29184,15 @@ describe('inert initial private Login exchange through the concrete backend sess
                 return publicDispatch;
               });
             const dispatched = async () => {
+              if (retirementCloseout) {
+                const original = retirementCloseout;
+                retirementCloseout = undefined;
+                try {
+                  return await original;
+                } finally {
+                  schedulerArrival = Promise.withResolvers<void>();
+                }
+              }
               // Public HTTP acceptance can precede dispatch; join its actual entry signal,
               // not the response or a speculative mock-results read in the same microtask.
               await schedulerArrival.promise;
@@ -29291,10 +29301,18 @@ describe('inert initial private Login exchange through the concrete backend sess
             }
             // OLD may retire A and then refuse its changed frozen Login snapshot. This is a
             // truthful failed user request, not the deciding activation check or an auto retry.
+            const retirementAdmissions = vi.spyOn(productOwners, 'observeTurnAdmission');
+            replacementDiagnosticSpies.push(retirementAdmissions);
+            const beforeRetirement = retirementAdmissions.mock.results.length;
             replacementRetirement = userTurn(app, 'Explicit first B request retires A');
             const retired = await replacementRetirement;
             // HTTP acceptance acknowledges admission, not the later preparation outcome.
             expect(retired.status).toBe(202);
+            const retirement = retirementAdmissions.mock.results[beforeRetirement];
+            if (retirement?.type !== 'return')
+              throw new Error('Missing original public retirement admission.');
+            // The first public closeout belongs to A. Preserve the fresh scheduler signal for B.
+            retirementCloseout = retirement.value.closeout;
             // Continuity wraps a changed post-close Login snapshot in its public refusal.
             await expect(dispatched()).rejects.toMatchObject({ code: 'recovery_required',
               message: 'The AgentSession runtime binding changed after scheduler dispatch.' });
