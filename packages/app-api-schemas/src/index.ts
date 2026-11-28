@@ -36,6 +36,7 @@ export * from './goal.js';
 export * from './governance-operations.js';
 export * from './inbound-credential-operations.js';
 export * from './inbound-credentials.js';
+export * from './integrity-operations.js';
 export * from './knowledge-agent.js';
 export * from './knowledge-manager.js';
 export * from './knowledge-notebook.js';

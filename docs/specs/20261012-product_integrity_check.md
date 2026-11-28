@@ -1,6 +1,6 @@
 ---
 status: Accepted
-implementation: Not Started
+implementation: Partial
 kind: concept
 aspect: contract-evolution
 ---
@@ -197,7 +197,7 @@ A non-administrator receives the existing denial and no `results` entry. An inva
 
 ## Implementation Gaps
 
-- `integrity.workspace.check` evaluates `usage-attribution` and `terminal-turn-consistency` - no declaration, handler, or result schema exists - #229
+- `integrity.workspace.check` evaluates `usage-attribution` and `terminal-turn-consistency` - strict request and descriptive result schemas and an uncomposed family declaration exist; bounded read-only evaluation, administrator admission, operation composition, and L1 to L3 invariant fixtures remain unimplemented - #229
 
 ## Decisions
 
