@@ -3428,6 +3428,7 @@ describe('createConfiguredTurnExecutor', () => {
         environmentPackage,
         readyDigest,
         settleNext,
+        sessionDispatch,
         session: backend.sessions.get(environmentPackage.snapshotId),
         effects,
       };
@@ -3480,6 +3481,7 @@ describe('createConfiguredTurnExecutor', () => {
       environmentPackage,
       readyDigest,
       settleNext,
+      sessionDispatch,
       session: capturedSession,
       effects,
     };
@@ -7419,6 +7421,7 @@ describe('createConfiguredTurnExecutor', () => {
         finish = resolve;
       });
       const f = await admitIdleSupplyResident(`capture_${boundary}`, {
+        finishAfterLiveCheck: boundary === 'release',
         onCollection: async (request) => {
           if (request.input.mode === 'baseline')
             return {
@@ -7430,11 +7433,69 @@ describe('createConfiguredTurnExecutor', () => {
           return await capture;
         },
       });
-      const backend = f.backend as typeof f.backend & { readonly sessions: Map<string, unknown> };
+      const backend = f.backend as typeof f.backend & {
+        readonly sessions: Map<string, unknown>;
+        inspectTerminalHarnessSession(session: unknown): Promise<void>;
+      };
       const session = f.session as { nativeSessionReusable: boolean };
       backend.sessions.set(f.environmentPackage.snapshotId, session);
+      const dispatchEffect = f.sessionDispatch.effect.bind(f.sessionDispatch);
+      f.sessionDispatch.effect = async (
+        requestOrConnection: object,
+        carried?: NanoHostSessionEffectRequest
+      ) => {
+        const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+        const result = carried
+          ? await dispatchEffect(requestOrConnection, carried)
+          : await dispatchEffect(request);
+        // The original idle cleanup reader verifies this exact Sandbox in the delete receipt.
+        return request.kind === 'sandbox.delete'
+          ? { sandboxId: request.input.sandboxId, state: 'deleted' }
+          : result;
+      };
       let settled = false;
       try {
+        if (boundary === 'release') {
+          // The original release collector still owns its live binding and has not released Core.
+          await publishTestNanoHostWorkerFinal(f.coreDb, f.environmentPackage.snapshotId);
+          const inspection = backend.inspectTerminalHarnessSession(session);
+          await f.settleNext('session.inspect', {
+            childState: 'running',
+            cleanupState: 'clean',
+            nativeHandleDigest: f.readyDigest,
+            nativeHandleState: 'ready',
+            state: 'open',
+          });
+          await inspection;
+        }
+        const original = f.environmentPackage.scope;
+        const successor =
+          boundary === 'successor'
+            ? await completeNanoHostPackage({
+                scope: {
+                  ...original,
+                  agentSessionId: testEntityId('as', 'capture_collection_successor'),
+                  turnId: testEntityId('tu', 'capture_collection_successor'),
+                },
+                snapshotId: 'snapshot_capture_collection_successor',
+              })
+            : undefined;
+        const admissionAttemptId = testEntityId('attempt', 'capture_collection_successor');
+        if (successor) {
+          const { scope } = successor;
+          await new FsStore({ dataRoot: f.coreDb.dataRoot }).createTurn(
+            scope.workspaceId,
+            scope.threadId,
+            'Collect before the successor',
+            scope.triggerActor,
+            null,
+            { turnId: scope.turnId }
+          );
+          bindNanoHostWorkerLineage(f.coreDb, successor, {
+            attemptId: admissionAttemptId,
+            sandboxBindingRef: 'lease-binding:capture-collection-successor',
+          });
+        }
         const operation =
           boundary === 'turn-end'
             ? backend.collectWorkspaceChanges!(f.environmentPackage.snapshotId, true)
@@ -7443,9 +7504,15 @@ describe('createConfiguredTurnExecutor', () => {
                   failedCloseout: true,
                 })
               : backend.prepareAgentSessionContinuity!({
+                  ...(successor
+                    ? {
+                        admissionAgentSessionId: successor.scope.agentSessionId,
+                        admissionAttemptId,
+                      }
+                    : {}),
                   agentSessionCompatibilityKey: sessionCompatibilityDigest(f.environmentPackage),
                   agentSessionId: f.environmentPackage.scope.agentSessionId,
-                  environmentPackage: f.environmentPackage,
+                  environmentPackage: successor ?? f.environmentPackage,
                   reuseAllowed: false,
                   threadId: f.environmentPackage.scope.threadId,
                   workspaceId: f.environmentPackage.scope.workspaceId,

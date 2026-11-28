@@ -29,8 +29,6 @@ import { recordAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-le
 import * as attemptActionOwners from './runtime/execution-attempt-records.js';
 import { commandInputHash } from './runtime/idempotent-command.js';
 import {
-  acceptNanoHostAttemptHeartbeat,
-  bindNanoHostAttemptRouteTokenHashes,
   requireNanoHostExecutionAttempt,
   resolveNanoHostAttemptTokenBinding,
 } from './runtime/nanohost-attempt-records.js';
@@ -113,12 +111,14 @@ import { createTestAgentSetup } from './test-support/agent-environment.js';
 import { createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
-import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import {
   ensureLocalUser,
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from './test-support/local-user.js';
-import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
+import {
+  seedTestNanoHostHeartbeat,
+  submitTestNanoHostWorkerLease,
+} from './test-support/nanohost-worker-lease.js';
 import {
   recordTestNativeRuntimeTarget,
   transitionTestNativeRuntimeTargetFields,
@@ -3508,7 +3508,6 @@ describe('worker control routes', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       ownerUserId: LOCAL_USER_ID,
     });
-    const gateway = durableWorkerControlGateway(coreDb);
     const workspaceDb = openWorkspaceDb(coreDb.dataRoot, lineage.workspaceId);
     applyScopedMigrations(workspaceDb);
     await recordAgentEnvironmentPackageSnapshot(workspaceDb, {
@@ -3548,16 +3547,27 @@ describe('worker control routes', () => {
       ),
       workspaceId: lineage.workspaceId,
     });
-    const submittedAttempt = recordTestExecutionAttempt(coreDb, {
-      entry: requireSchedulerAdmissionEntry(coreDb, 'queue_final_status'),
-      attemptId: testEntityId('attempt', 'lease_final_status'),
-      agentSessionId: lineage.agentSessionId,
-      inputRef: lineage.packageSnapshotId,
-      bindingRef: 'lease-binding:lease_final_status',
-      sessionCompatibilityKey: 'fixture-compatibility',
-      now: () => '2099-07-05T00:00:02.000Z',
-      operationId: `fixture-submit:${String(testEntityId('attempt', 'lease_final_status'))}`,
-    });
+    await admittedRouteNanoHost(coreDb);
+    const binding = 'lease-binding:lease_final_status';
+    const backendLeaseId = testEntityId('attempt', 'lease_final_status');
+    const submittedAttempt = submitTestNanoHostWorkerLease(
+      coreDb,
+      requireSchedulerAdmissionEntry(coreDb, 'queue_final_status'),
+      binding,
+      {
+        agentSessionId: lineage.agentSessionId,
+        packageSnapshotId: lineage.packageSnapshotId,
+        workerCapabilityTokenHash: hashWorkerRouteToken(workerRouteToken(binding, 'capability')),
+        workerControlTokenHash: hashWorkerRouteToken(workerRouteToken(binding, 'worker-control')),
+        workerInferenceTokenHash: hashWorkerRouteToken(workerRouteToken(binding, 'inference')),
+      },
+      { attemptId: backendLeaseId, observedAt: '2099-07-05T00:00:02.000Z' }
+    );
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      sqlite
+        .prepare('UPDATE worker_backend_sessions SET backend_session_id=? WHERE attempt_id=?')
+        .run('sandbox_final_status', backendLeaseId)
+    );
     attemptActionOwners.acceptSchedulerExecutionObservation(coreDb, {
       ...attemptActionOwners.schedulerExecutionCorrelation(submittedAttempt),
       disposition: 'accepted',
@@ -3565,33 +3575,13 @@ describe('worker control routes', () => {
       fenceRef: null,
       outcomeRef: null,
     });
-    bindNanoHostAttemptRouteTokenHashes(coreDb, {
-      attemptId: testEntityId('attempt', 'lease_final_status'),
-      now: () => '2099-07-05T00:00:03.000Z',
-      sandboxBindingRef: 'lease-binding:lease_final_status',
-      workerCapabilityTokenHash: hashWorkerRouteToken(
-        workerRouteToken('lease-binding:lease_final_status', 'capability')
-      ),
-      workerControlTokenHash: hashWorkerRouteToken(
-        workerRouteToken('lease-binding:lease_final_status', 'worker-control')
-      ),
-      workerInferenceTokenHash: hashWorkerRouteToken(
-        workerRouteToken('lease-binding:lease_final_status', 'inference')
-      ),
-    });
-    const backendLeaseId = await recordWorkerControlBackendSession(
-      coreDb,
-      environmentPackage,
-      lineage,
-      'lease-binding:lease_final_status',
-      'sandbox_final_status'
-    );
-    acceptNanoHostAttemptHeartbeat(coreDb, {
+    seedTestNanoHostHeartbeat(coreDb, {
       heartbeatTimeoutMs: 30_000,
-      attemptId: testEntityId('attempt', 'lease_final_status'),
+      attemptId: backendLeaseId,
       now: () => '2099-07-05T00:00:10.000Z',
       workerSequence: 1,
     });
+    const gateway = durableWorkerControlGateway(coreDb);
     const registration = registerDurableWorkerControlSession(
       gateway,
       environmentPackage,
@@ -3651,7 +3641,8 @@ describe('worker control routes', () => {
       )
       .all(lineage.turnId);
 
-    expect(failed.status).toBe(500);
+    expect(failed.status).toBe(503);
+    expect(await failed.json()).toMatchObject({ code: 'worker_observation_storage_unavailable' });
     expect(listBackendWorkspaceHandles(workspaceDb, lineage.workspaceId)).toEqual(pendingHandles);
     expect.soft(recordsAfterFailure).toEqual([]);
     expect.soft(fingerprintsAfterFailure).toEqual([]);
@@ -3662,6 +3653,8 @@ describe('worker control routes', () => {
     );
 
     coreDb.sqlite.exec('DROP TRIGGER reject_final_status_release');
+    await shutdownControlStoreWorkerClient();
+    await reopenRouteNanoHost(coreDb);
     const rebuiltGateway = durableWorkerControlGateway(coreDb);
     const rebuiltApp = createApp({
       coreDb,
@@ -3696,7 +3689,9 @@ describe('worker control routes', () => {
           ORDER BY operation`
       )
       .all(lineage.turnId);
-    const acceptedEvents = listWorkerControlAcceptedEvents(coreDb, lineage);
+    const acceptedEvents = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      listWorkerControlAcceptedEvents({ sqlite }, lineage)
+    );
     const transcriptImport = await importWorkerTranscript(
       store,
       environmentPackage,
@@ -3750,7 +3745,16 @@ describe('worker control routes', () => {
     ).toEqual({ status: 'rejected', reason: 'attempt-not-live' });
 
     const reconcileAcceptedFinalStatus = vi.fn(async () => undefined);
+    const storage = await admittedRouteNanoHost(coreDb);
+    const originalLease = requireNanoHostExecutionAttempt(coreDb, backendLeaseId);
     await runNanoHostAttemptRecoveryMaintenance(coreDb, {
+      admittedNanoHostRecovery: {
+        state: 'ready',
+        value: bindBootNanoHostAttemptRecovery(storage.value.owner, {
+          coreDb,
+          reconcileAcceptedFinalStatus,
+        }),
+      },
       executionBackend: {
         id: 'nanohost',
         submit: vi.fn(),
@@ -3764,7 +3768,7 @@ describe('worker control routes', () => {
       restoreBackendSession: vi.fn(),
       projectRecoveredTurn: vi.fn(),
       reconcileAcceptedFinalStatus,
-      now: () => new Date(Date.now() + 60_000).toISOString(),
+      now: () => new Date(Date.parse(originalLease.deadline!) + 1).toISOString(),
     });
     expect(reconcileAcceptedFinalStatus).toHaveBeenCalledOnce();
     expect(listBackendWorkspaceHandles(workspaceDb, lineage.workspaceId)).toEqual(pendingHandles);
