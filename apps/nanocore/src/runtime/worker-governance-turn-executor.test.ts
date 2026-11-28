@@ -5690,7 +5690,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             : 'worker_governance_turn_failed',
         message:
           inference === 'unsupported-feature'
-            ? 'The Gateway cannot preserve the requested features for the selected model route. Choose a compatible model route and start a new Task.'
+            ? 'The Gateway cannot preserve the requested features for the selected model route. Choose a compatible model route and start a new Task in the same Thread to continue its native conversation. If you need a fresh native conversation, start the Task in a new Thread.'
             : inference === 'native-cause'
               ? 'DeepSeek model returned a completed response with no content.'
               : inference === 'native-summary'

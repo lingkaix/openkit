@@ -551,7 +551,7 @@ describe('governed worker turn failure projection', () => {
         code: errorCode,
         message:
           errorCode === 'unsupported_gateway_feature'
-            ? 'The Gateway cannot preserve the requested features for the selected model route. Choose a compatible model route and start a new Task.'
+            ? 'The Gateway cannot preserve the requested features for the selected model route. Choose a compatible model route and start a new Task in the same Thread to continue its native conversation. If you need a fresh native conversation, start the Task in a new Thread.'
             : 'Worker execution stopped during NanoCore restart recovery.',
       };
       const completedAt = '2026-07-15T00:00:45.000Z';
