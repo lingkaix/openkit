@@ -2128,6 +2128,51 @@ class ClosedStdinTests(unittest.TestCase):
 
 
 class ReceiptLifecycleTests(unittest.TestCase):
+    def test_unknown_job_explanation_uses_the_configured_deadline(self) -> None:
+        """Status persists the same missing-job deadline that controls the transition."""
+        module = load_helper()
+        for configured_deadline in (None, 75, 75.5):
+            with self.subTest(deadline=configured_deadline), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                clock = {"t": 1_000_000.0}
+                config = (
+                    {} if configured_deadline is None
+                    else {"launchUnknownAfterSeconds": configured_deadline}
+                )
+                deadline = 30 if configured_deadline is None else configured_deadline
+                path, effects, _, prepared = _prepare(
+                    module, root, now=lambda: clock["t"], **config
+                )
+                request_id = prepared["requestId"]
+                code, started = invoke(
+                    module,
+                    {"op": "start", "requestId": request_id, "maintenanceConsent": True},
+                    path, effects, now=lambda: clock["t"],
+                )
+                self.assertEqual(code, 0, started)
+                self.assertEqual(started["stage"], "launching")
+                effects.active_units.clear()
+                clock["t"] += deadline - 0.5
+                code, waiting = invoke(
+                    module, {"op": "status", "requestId": request_id},
+                    path, effects, now=lambda: clock["t"],
+                )
+                self.assertEqual(code, 0, waiting)
+                self.assertEqual(waiting["stage"], "launching")
+                clock["t"] += 0.5
+                code, unknown = invoke(
+                    module, {"op": "status", "requestId": request_id},
+                    path, effects, now=lambda: clock["t"],
+                )
+                self.assertEqual(code, 0, unknown)
+                self.assertEqual(unknown["stage"], "unknown")
+                self.assertEqual(unknown["outcome"], "unknown")
+                expected_error = "Launch intent has no live job after %s seconds." % deadline
+                self.assertEqual(unknown["error"], expected_error)
+                receipt = root / "receipts" / (request_id + ".json")
+                saved = json.loads(receipt.read_text(encoding="utf-8"))
+                self.assertEqual(saved["error"], expected_error)
+
     def test_missing_status_is_not_found_and_start_refuses_without_new_effects(self) -> None:
         module = load_helper()
         missing = "11111111-1111-4111-8111-111111111111"

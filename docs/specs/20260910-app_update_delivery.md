@@ -146,7 +146,6 @@ A host-domain test proves that the job survives caller disconnect and App replac
 
 - Agent-mediated prepare, start, and status honor the exact user approval binding - On main, those operations return `unsupported_operation` before any host call. Preflight stays read-only and deployment-admin only - #757
 - After v0.1.0, prepare verifies the selected App digest's release attestation - On main, prepare does not verify that attestation - #690
-- The unknown-job explanation uses the configured missing-job deadline - On main, that explanation still hard-codes 30 seconds - #757
 
 ## Decisions
 

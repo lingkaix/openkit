@@ -2287,6 +2287,7 @@ class AppUpdateHelper:
             raise HelperError("app_update_unavailable", _redact(stderr or message)[:512])
 
     def _maybe_mark_unknown(self, receipt: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist an unknown result after the configured deadline without a live job."""
         if receipt["stage"] not in IN_PROGRESS_STAGES:
             return receipt
         launch_at = receipt.get("startedAt")
@@ -2298,7 +2299,7 @@ class AppUpdateHelper:
             return receipt
         set_stage(receipt, "unknown")
         receipt["completedAt"] = isoformat(self.now())
-        receipt["error"] = "Launch intent has no live job after 30 seconds."
+        receipt["error"] = "Launch intent has no live job after %s seconds." % self.config["launchUnknownAfterSeconds"]
         self._write_receipt(receipt)
         return receipt
 
