@@ -150,6 +150,20 @@ Failure before publication publishes no Workspace and MUST discard the private c
 
 This category does not own staging for an individual record inside an already published Workspace. Record staging belongs to that record's owner, carries no Workspace creation authority, and MUST NOT create, replace, or discard Workspace creation state.
 
+### Unpublished Workspace Staging
+
+File-backed Workspace setup is its own storage category: unpublished staging. It is not a live published Workspace database, and it is not the retained snapshot writer that supplies an already stopped history. `persistNewWorkspaceAtomically` is the publisher. Its callers are `ensureQuickChatWorkspace` for the personal Workspace, `createWorkspace` for a general Workspace, and `importWorkspaceSnapshot` for a retained snapshot. A store with no data root keeps those records in memory and creates no staging directory.
+
+The publisher prepares the new Workspace at `workspaces/.staging/<workspace-id>-<uuid>` with mode `0700`. It creates that directory only when the staging path and the final Workspace root are both absent, and it refuses a staging database that already holds native product rows. For a general or personal Workspace, the staged database main file has a complete journal before publication, without depending on a live WAL sidecar. Publication renames the staging directory onto the Workspace root. Every Main database connection opened on that staging directory is closed before the rename. The final native open of the published Workspace database runs only after that rename, when the staging path is gone. Retained snapshot import opens at least one read-only Main connection on the staging directory, and that connection is closed with the others before the rename. Until the rename, the Workspace is not listed and cannot be read.
+
+A failed staged migration of a general or personal Workspace publishes nothing and performs no rename onto a Workspace root. A failure the publisher catches removes that invocation's staging directory. A tree frozen before the rename is outside that catch.
+
+Startup recovery removes `workspaces/.staging` while the instance lock is held and before dispatch and upload admission. Listing Workspaces ignores a directory named `.staging`. Constructing a store does not remove staging. A root frozen before the rename is not a published Workspace; after that startup cleanup the staging tree is gone and the Workspace is still absent.
+
+The same staging parent also holds private record directories named `record-<uuid>`. Those directories publish an absent record inside an existing Workspace. They are not this category. Startup removal clears the shared parent.
+
+The strict store persistence cases cover general creation, personal creation, a complete staged database before rename, an unpublished migration failure, and, for all three callers, closed staging connections before rename and removal of staging frozen before rename.
+
 ### Item Log Invariants
 
 The [progress consent](../decisions/20261027-inline_retained_work_bodies.md#progress-durability-consent) permits a later batched or latest-wins progress class only. Effects, decisions, user input, terminal outcomes, final messages and tool results MUST retain per-Item durability.

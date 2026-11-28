@@ -76,6 +76,8 @@ An adapter must not choose product policy, schedule work, own review or workspac
 
 Adding an agent runtime must not require runtime-specific branches in Core product behavior, workflow, policy, governance, or canonical record schemas. The concrete profile, adapter, image, process harness, and conformance mechanics remain implementation contracts outside Core.
 
+The Worker Shim keeps the developer onboarding record for adopting a resident adapter. That record states how a further runtime is registered and selected. It stays independent of Gateway refusal hints.
+
 ### Agent Runtime
 
 An Agent Runtime performs bounded heavy execution under the supplied assignment and authority. It may produce candidate output, evidence, native session state, and effect requests through its adapter.
