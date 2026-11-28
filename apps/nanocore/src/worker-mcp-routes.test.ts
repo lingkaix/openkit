@@ -72,7 +72,7 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { Hono } from 'hono';
 import { applyEdits, modify, parse } from 'jsonc-parser';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   listServerAuditEvents,
   listWorkspaceAuditEvents,
@@ -4866,6 +4866,10 @@ describe('worker MCP routes', () => {
       });
       const lineageClient = new Client({ name: 'admin-lineage-route-test', version: '1.0.0' });
       const taskAdmissions = vi.spyOn(productTurnStart, 'observeTurnAdmission');
+      // The observer is shared across the file, even if this case times out before its joins finish.
+      onTestFinished(() => {
+        taskAdmissions.mockRestore();
+      });
       const submitObservation = vi.spyOn(native.executor.executionBackend!, 'submit');
       const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
       try {
@@ -5218,7 +5222,6 @@ describe('worker MCP routes', () => {
         }
         await Promise.allSettled(preparations);
         await Promise.allSettled(admissions.map((admission) => admission.closeout));
-        taskAdmissions.mockRestore();
         submitObservation.mockRestore();
         await native.restore();
         await workerMcpGateway.close();
