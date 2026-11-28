@@ -1897,7 +1897,9 @@ describe('quick chat app API', () => {
             content: serializeKnowledgePageFixture(
               {
                 title: 'Launch cadence',
-                content: 'OpenKit ships release candidates only after NanoCore smoke passes on a1.',
+                // The cited body must contain both query terms for answer sufficiency.
+                content:
+                  'Launch cadence: OpenKit ships release candidates only after NanoCore smoke passes on a1.',
                 sourceReferences: [],
                 createdAt: '2026-10-19T00:00:00.000Z',
                 updatedAt: '2026-10-19T00:00:00.000Z',
