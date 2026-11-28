@@ -1288,7 +1288,7 @@ describe('Knowledge Manager answer operation', () => {
         uncertainty: null,
       },
       {
-        query: 'Weekly',
+        query: 'Weekly smoke',
         pageId: workspacePageUri(dataRoot, 'cadence'),
         answer: 'Weekly ship after smoke.',
         uncertainty: null,
@@ -1344,7 +1344,8 @@ describe('Knowledge Manager answer operation', () => {
           {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ query: 'Weekly' }),
+            // A body-only answer needs two distinct terms; Cadence above covers title matching.
+            body: JSON.stringify({ query: 'Weekly smoke' }),
           }
         )
       );

@@ -1,5 +1,7 @@
 # Runtime
 
+The native Goal Knowledge ask/tell fixture uses the seeded `index` page identity as its one-term title query. Fresh Workspace and Server notebooks have no Goal facts. The fixture keeps both real page reads, scope-qualified citations, separate Knowledge Manager usage, and shared Goal lineage assertions.
+
 Scheduler recovery consumes the four-operation `ExecutionBackendPort` in `execution-backend.ts`. The existing Worker governance backend supplies this port and keeps its optional Login and credential operations. `execution-backend-contract.test.ts` exercises original-key read-back and scoped release with independently controlled backend evidence.
 
 `nanohost-harness-records.test.ts` covers optional Codex preparation warnings through the existing retained result, fingerprint verification and cold exact replay. Old refusal receipts without the member keep their reason. The shared reader owns the safe payload under [Codex Preparation Warning](../../../../docs/specs/20260703-worker_control_protocol.md#codex-preparation-warning); no storage migration or new receipt owner is added.

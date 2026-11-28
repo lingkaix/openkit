@@ -89,8 +89,8 @@ it('uses native Goal knowledge ask and tell with fixed shared lineage and separa
       const names = request.tools.map((tool: { name: string }) => tool.name);
       if (names.includes('goal_card_create')) {
         coordinatorInputs.push(JSON.stringify(request.input));
-        if (++coordinatorCalls === 1)
-          return call('knowledge_ask', { question: 'What is known about this Goal?' });
+        // Fresh notebook indexes have no Goal facts; their page identity supplies the title match.
+        if (++coordinatorCalls === 1) return call('knowledge_ask', { question: 'index' });
         if (coordinatorCalls === 2) {
           return call('knowledge_tell', { content: 'Explicit Goal fact.', sources: [] });
         }

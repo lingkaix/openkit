@@ -1,5 +1,7 @@
 # nanocore
 
+Knowledge answer integration fixtures must satisfy the accepted answer-sufficiency rule. `knowledge-manager.test.ts` checks a one-term title match and a two-term body match without changing answer assertions. The native Goal fixture asks about the seeded index rather than claiming that an empty notebook contains Goal facts.
+
 Internal Tool owners enforce source and destination audiences before observations enter the shared loop. The loop's shape checks and text redaction do not classify disclosure authority. The final publication owner rechecks current authority. See [Mediation](../../docs/core/mediation.md#internal-role-tool-identity-and-admission). Run `pnpm --filter @openkit/nanocore exec vitest run src/assistant-history-integration.test.ts --maxWorkers=2` for the real history-owner boundary, including private-history exclusion from a shared answer and publication refusal after source or membership changes.
 
 Black-box e2e harness failures write bounded redacted server stdout, stderr, and process-exit summaries under the ignored `test-results/nanocore-e2e/` directory. Both streams and the test name use the shared Worker Shim redactor before persistence. Nested harness proofs use `OPENKIT_NANOCORE_E2E_EVIDENCE_ROOT` only to move that evidence into their disposable fixture root; the harness writes no environment values. `e2e/harness-process-cleanup.spec.ts` checks ordinary credential syntax in both streams with a stand-in child that exits 73 before Core starts, while preserving useful diagnostics and process metadata.
