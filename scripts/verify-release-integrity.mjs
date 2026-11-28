@@ -2,11 +2,13 @@
 /** Verify controlled release SBOMs and GitHub-keyless provenance with the native Sigstore verifier. */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { isDirectStableTag, parseVersionTag } from './release-preflight.mjs';
+import { validateReleaseManifest } from './release-record.mjs';
 import { assertSbom, provenanceSubjects, sbomAssetNames, sbomName } from './release-sbom.mjs';
 import { indexPlatforms, observeIndex, publishedImages } from './release-security.mjs';
 
@@ -41,24 +43,48 @@ function signerConstraints({ repository, tag, sha }) {
 export function attestationArguments(input) {
   if (typeof input.subject !== 'string' || !input.subject || input.subject.includes('\0'))
     throw Error('Attestation subject required');
-  return ['attestation', 'verify', input.subject, ...signerConstraints(input)];
+  const args = ['attestation', 'verify', input.subject, ...signerConstraints(input)];
+  if (input.bundle === undefined && input.trustedRoot === undefined) return args;
+  if (
+    typeof input.bundle !== 'string' ||
+    !input.bundle ||
+    input.bundle.includes('\0') ||
+    typeof input.trustedRoot !== 'string' ||
+    !input.trustedRoot ||
+    input.trustedRoot.includes('\0')
+  )
+    throw Error('Offline attestation artifacts required');
+  return [...args, '--bundle', input.bundle, '--custom-trusted-root', input.trustedRoot];
 }
 function verifyNative(input) {
-  const result = spawnSync('gh', attestationArguments(input), {
-    encoding: 'utf8',
-    timeout: 180000,
-    maxBuffer: 8 * 1024 * 1024,
-    env: {
-      PATH: process.env.PATH,
-      HOME: process.env.HOME,
-      GH_TOKEN: process.env.GH_TOKEN,
-      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
-      DOCKER_CONFIG: process.env.DOCKER_CONFIG,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (result.error || result.status !== 0)
-    throw Error('Native release attestation verification refused');
+  const offline = input.bundle !== undefined;
+  // Offline verification needs no account, API, or registry credential. Isolate the gh
+  // configuration as well as credential environment variables so a caller's existing login
+  // cannot become an implicit input.
+  const offlineHome = offline ? mkdtempSync(join(tmpdir(), 'openkit-gh-offline-')) : undefined;
+  try {
+    const result = spawnSync('gh', attestationArguments(input), {
+      encoding: 'utf8',
+      timeout: 180000,
+      maxBuffer: 8 * 1024 * 1024,
+      env: {
+        PATH: process.env.PATH,
+        HOME: offline ? offlineHome : process.env.HOME,
+        ...(offline
+          ? { GH_CONFIG_DIR: offlineHome }
+          : {
+              GH_TOKEN: process.env.GH_TOKEN,
+              GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+              DOCKER_CONFIG: process.env.DOCKER_CONFIG,
+            }),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (result.error || result.status !== 0)
+      throw Error('Native release attestation verification refused');
+  } finally {
+    if (offlineHome) rmSync(offlineHome, { recursive: true, force: true });
+  }
 }
 /**
  * Candidate OCI subjects before any release tag: the admitted index and its exact platform
@@ -157,6 +183,75 @@ export function verifyCandidateBundleChecksum({ proof, bytes, repository, tag, s
     throw Error('Published bundle differs from the selected stable candidate');
 }
 
+/** Select the one release manifest in a controlled artifact directory. */
+function releaseManifestName(directory) {
+  let names;
+  try {
+    names = readdirSync(directory);
+  } catch {
+    throw Error('Attested release manifest unavailable');
+  }
+  const manifests = names.filter(
+    (name) => name.startsWith('openkit-release-') && name.endsWith('.json')
+  );
+  if (manifests.length !== 1) throw Error('Exactly one attested release manifest required');
+  return manifests[0];
+}
+
+/**
+ * Verify the attested release manifest carrying the App update digest through GitHub's native
+ * verifier, a local attestation bundle, and a local trusted root. The subject is the manifest
+ * file rather than the OCI reference because resolving an OCI reference is a registry call;
+ * this predicate is limited to offline evidence.
+ */
+export function verifyAppUpdateProvenance({
+  directory,
+  repository,
+  tag,
+  sha,
+  appDigest,
+  bundle,
+  trustedRoot,
+  verify = verifyNative,
+}) {
+  signerConstraints({ repository, tag, sha });
+  if (typeof directory !== 'string' || !directory || directory.includes('\0'))
+    throw Error('Release artifact directory required');
+  if (
+    typeof bundle !== 'string' ||
+    !bundle ||
+    bundle.includes('\0') ||
+    typeof trustedRoot !== 'string' ||
+    !trustedRoot ||
+    trustedRoot.includes('\0')
+  )
+    throw Error('Offline attestation artifacts required');
+  const manifestName = releaseManifestName(directory);
+  const subject = join(directory, manifestName);
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(subject, 'utf8'));
+  } catch {
+    throw Error('Attested release manifest refused');
+  }
+  const manifest = validateReleaseManifest(parsed);
+  const promotedSource =
+    !isDirectStableTag(tag) &&
+    !parseVersionTag(tag).includes('-') &&
+    manifest.tag.startsWith(`${tag}-`);
+  if (
+    manifestName !== `openkit-release-${manifest.tag}.json` ||
+    manifest.repository !== repository ||
+    (manifest.tag !== tag && !promotedSource) ||
+    manifest.sourceCommit !== sha
+  )
+    throw Error('Attested release identity mismatch');
+  const app = manifest.images.find((image) => image.id === 'app');
+  if (!app || app.digest !== appDigest) throw Error('Attested App digest mismatch');
+  verify({ subject, repository, tag, sha, bundle, trustedRoot });
+  return { tag, sourceCommit: sha, appDigest: app.digest };
+}
+
 /** Verify the published subject set with the actual tag's keyless signing identity. */
 export function verifyReleaseIntegrity(input) {
   const { directory, repository, tag, sha, candidateProof } = input;
@@ -198,9 +293,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         subjects: { type: 'string' },
         'verify-subjects': { type: 'string' },
         'candidate-proof': { type: 'string' },
+        'app-update-provenance': { type: 'boolean' },
+        'app-digest': { type: 'string' },
+        bundle: { type: 'string' },
+        'trusted-root': { type: 'string' },
       },
     });
-    if (values.image) {
+    if (values['app-update-provenance']) {
+      const result = verifyAppUpdateProvenance({
+        directory: values.directory && resolve(values.directory),
+        repository: values.repository,
+        tag: values.tag,
+        sha: values.sha,
+        appDigest: values['app-digest'],
+        bundle: values.bundle && resolve(values.bundle),
+        trustedRoot: values['trusted-root'] && resolve(values['trusted-root']),
+      });
+      console.log(`App update provenance verified: ${result.appDigest}`);
+    } else if (values.image) {
       signerConstraints(values);
       const subjects = candidateSubjects({
         image: values.image,
