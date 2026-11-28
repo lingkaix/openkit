@@ -368,7 +368,7 @@ describe('thread dashboard app API', () => {
     }
   });
 
-  it('projects the proven structured objective through its exact initiating Item', async () => {
+  it('keeps task input coverage unavailable even for a proven structured request', async () => {
     const f = await ordinaryActivityFixture();
     try {
       const thread = await f.store.createThread(f.workspaceId, 'Proven dashboard task input');
@@ -406,14 +406,10 @@ describe('thread dashboard app API', () => {
 
       expect(response.status).toBe(200);
       const body = await response.json();
-      expect(body.taskInputs).toEqual([
-        { itemId: proven.id, objective: 'Implement the exact proven dashboard objective.' },
-      ]);
+      expect(body.taskInputs).toEqual([]);
       expect(JSON.stringify(body.taskInputs)).not.toContain('unproven objective');
-      expect(body.coverage.taskInputs).toBe('available');
-      expect(readWorkerContextPackageTrace).toHaveBeenCalledWith(
-        expect.objectContaining({ threadId: thread.id, turnId: turn.id })
-      );
+      expect(body.coverage.taskInputs).toBe('unavailable');
+      expect(readWorkerContextPackageTrace).not.toHaveBeenCalled();
     } finally {
       vi.mocked(readWorkerContextPackageTrace).mockRestore();
       await shutdownControlStoreWorkerClient();
@@ -481,14 +477,8 @@ describe('thread dashboard app API', () => {
       expect(Buffer.byteLength(responseText)).toBeLessThanOrEqual(32_768);
       const body = JSON.parse(responseText);
       expect(body.coverage.taskInputs).toBe('unavailable');
-      expect(body.taskInputs.length).toBeGreaterThan(0);
-      expect(body.taskInputs.length).toBeLessThan(6);
-      for (const entry of body.taskInputs) {
-        const proven = provenByItemId.get(entry.itemId);
-        expect(proven).toBeDefined();
-        expect(entry.objective).toBe(proven?.objective);
-        expect(entry.objective).toHaveLength(2_000);
-      }
+      expect(body.taskInputs).toEqual([]);
+      expect(readWorkerContextPackageTrace).not.toHaveBeenCalled();
     } finally {
       vi.mocked(readWorkerContextPackageTrace).mockRestore();
       await shutdownControlStoreWorkerClient();
@@ -1471,6 +1461,7 @@ describe('thread dashboard app API', () => {
     const dashboard = await res.json();
     expect(dashboard).toMatchObject({
       turns: [{ id: questionTurn.id, status: 'running', items: [] }],
+      taskInputs: [],
       artifacts: [],
       workStatus: {
         selectedAgentId: 'agent_codex_host',
@@ -1483,7 +1474,7 @@ describe('thread dashboard app API', () => {
       coverage: {
         turns: 'current-run',
         artifacts: 'referenced-window',
-        taskInputs: 'available',
+        taskInputs: 'unavailable',
         runtimeActivity: 'unavailable',
       },
       attention: { items: [], more: false },

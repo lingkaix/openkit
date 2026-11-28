@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import * as policyKernel from '@openkit/policy-kernel';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, expect, it, vi } from 'vitest';
+import * as taskInputProjection from '../context/worker-context-projection.js';
 import { raiseRecordedPendingRequest } from '../runtime/pending-request-flow.js';
 import { listOpenThreadPendingRequests, readPendingRequest } from '../runtime/pending-requests.js';
 import * as runtimeEvidenceOwner from '../runtime/runtime-evidence.js';
@@ -104,6 +105,11 @@ it('reads the current step and latest plan without loading complete or sibling h
     dataRoot: root,
     agentManifests: [createTestAgentSetup({ agentId: 'agent_demo' }).manifest],
   });
+  const taskInputsRead = vi
+    .spyOn(taskInputProjection, 'projectThreadTaskInputs')
+    .mockImplementation(() => {
+      throw new Error('Dashboard must not project task-input history.');
+    });
   const broad = [
     'listThreadTurns',
     'listThreadItems',
@@ -134,6 +140,9 @@ it('reads the current step and latest plan without loading complete or sibling h
       startedAt: command.createdAt,
     },
   });
+  expect(body.taskInputs).toEqual([]);
+  expect(body.coverage.taskInputs).toBe('unavailable');
+  expect(taskInputsRead).not.toHaveBeenCalled();
   expect(body.latestPlan).toMatchObject({ id: plan.id, turnId: first.id, type: 'plan' });
   expect(body.turns.every((turn: { items?: unknown[] }) => !turn.items?.length)).toBe(true);
   for (const read of reads) expect(read).not.toHaveBeenCalled();

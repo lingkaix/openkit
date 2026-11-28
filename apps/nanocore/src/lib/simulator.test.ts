@@ -2879,14 +2879,28 @@ describe('SimulatedTurnExecutor', () => {
       );
       expect(dashboardResponse.status).toBe(200);
       const dashboard = ThreadDashboardResponseSchema.parse(await dashboardResponse.json());
-      expect(dashboard.taskInputs).toHaveLength(2);
-      expect(dashboard.coverage?.taskInputs).toBe('available');
+      expect(dashboard.taskInputs).toEqual([]);
+      expect(dashboard.coverage?.taskInputs).toBe('unavailable');
       const sourceDb = openWorkspaceDb(coreDb.dataRoot, workspaceId);
       try {
-        // The dashboard uses the same Context Package owner projection as its independent source read.
-        expect(projectThreadTaskInputs({ coreDb, store, workspaceDb: sourceDb, threadId })).toEqual(
-          dashboard.taskInputs
-        );
+        // The independent source projection remains available outside the bounded dashboard.
+        const taskInputs = projectThreadTaskInputs({
+          coreDb,
+          store,
+          workspaceDb: sourceDb,
+          threadId,
+        });
+        expect(taskInputs).toHaveLength(2);
+        expect(taskInputs).toEqual([
+          {
+            itemId: expect.any(String),
+            objective: 'Create a summary from the exact bound release revision.',
+          },
+          {
+            itemId: expect.any(String),
+            objective: 'Create a summary from the exact bound release revision.',
+          },
+        ]);
       } finally {
         sourceDb.sqlite.close();
       }

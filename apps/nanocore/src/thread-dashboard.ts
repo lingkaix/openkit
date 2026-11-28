@@ -6,7 +6,6 @@ import { isWorkspaceOperationAuthorized } from './auth/operation-authorizer.js';
 import { isArtifactVisible } from './auth/thread-visibility.js';
 import { boundedJsonText } from './bounded-read-text.js';
 import { resolveDefaultAgentId } from './config/runtime-config.js';
-import { projectThreadTaskInputs } from './context/worker-context-projection.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-ledger.js';
 import { readGoalAttentionScope } from './runtime/goal-owner.js';
 import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
@@ -38,10 +37,6 @@ export function readBoundedThreadDashboard(input: Parameters<typeof readThreadDa
     : null;
   const workspaceDb = coreDb ? input.repositoryWorkspaceDb(workspaceId) : undefined;
   try {
-    const taskInputs =
-      coreDb && workspaceDb
-        ? projectThreadTaskInputs({ coreDb, store, workspaceDb, threadId })
-        : [];
     return store.readThreadTimelineSnapshot(workspaceId, threadId, (snapshot) => {
       const activeTurn = snapshot.activeTurn();
       const current =
@@ -381,13 +376,14 @@ export function readBoundedThreadDashboard(input: Parameters<typeof readThreadDa
         },
         composer: { disabled: !canRun, defaultAgentId },
         itemLog: { href: '/api/app/operations/thread.timeline' },
-        taskInputs: [] as typeof taskInputs,
+        // Keep summaries unavailable until provenance verification is history-independent (#374).
+        taskInputs: [],
         pendingRequests,
         coverage: {
           turns: 'current-run' as const,
           participants: 'current-run' as const,
           artifacts: workspaceRead ? ('referenced-window' as const) : ('restricted' as const),
-          taskInputs: coreDb && workspaceDb ? ('available' as const) : ('unavailable' as const),
+          taskInputs: 'unavailable' as const,
           runtimeActivity: 'unavailable' as const,
         },
         now: {
@@ -419,27 +415,6 @@ export function readBoundedThreadDashboard(input: Parameters<typeof readThreadDa
       }
       while (Buffer.byteLength(JSON.stringify(result)) > 32768 && result.artifacts.length)
         result.artifacts.pop();
-      if (taskInputs.length) {
-        const entryBytes = taskInputs.map((entry) => Buffer.byteLength(JSON.stringify(entry)));
-        const completeBytes =
-          entryBytes.reduce((total, bytes) => total + bytes, 0) + taskInputs.length - 1;
-        const availableBaseBytes = Buffer.byteLength(JSON.stringify(result));
-        if (availableBaseBytes + completeBytes <= 32768) {
-          result.taskInputs.push(...taskInputs);
-        } else {
-          result.coverage.taskInputs = 'unavailable';
-          const unavailableBaseBytes = Buffer.byteLength(JSON.stringify(result));
-          const selected: typeof taskInputs = [];
-          let selectedBytes = 0;
-          for (let index = taskInputs.length - 1; index >= 0; index -= 1) {
-            const cost = entryBytes[index]! + (selected.length ? 1 : 0);
-            if (unavailableBaseBytes + selectedBytes + cost > 32768) break;
-            selected.push(taskInputs[index]!);
-            selectedBytes += cost;
-          }
-          result.taskInputs.push(...selected.reverse());
-        }
-      }
       if (Buffer.byteLength(JSON.stringify(result)) > 32768)
         throw new TypeError('Dashboard exceeds its bounded source budget.');
       return ThreadDashboardResponseSchema.parse(result);
