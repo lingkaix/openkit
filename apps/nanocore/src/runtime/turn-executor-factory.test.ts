@@ -25615,16 +25615,26 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     let recorderFault: { mockRestore(): void } | undefined;
     const physical = () =>
       f.effects.filter(({ kind }) => kind === 'bridge.close' || kind === 'sandbox.delete');
-    const createOwner = () =>
-      createConfiguredWorkerLifecycleRuntime({
+    const createOwner = () => {
+      const dispatch = createFactoryNanoHostDispatch(f.effects);
+      const deliver = dispatch.effect.bind(dispatch);
+      dispatch.effect = async (connectionOrRequest, carried) => {
+        const request = carried ?? (connectionOrRequest as NanoHostSessionEffectRequest);
+        const result = carried ? await deliver(connectionOrRequest, carried) : await deliver(request);
+        return request.kind === 'sandbox.delete'
+          ? { state: 'deleted', sandboxId: request.input.sandboxId }
+          : result;
+      };
+      return createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
         store,
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         env: {},
-        nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects),
+        nanoHostSessionDispatch: dispatch,
         workerControlGateway: new WorkerControlGateway(),
       });
+    };
     try {
       expect(originalAttempt.phase).toBe('closed');
       expect(originalAttempt.fenceRef).not.toBeNull();
