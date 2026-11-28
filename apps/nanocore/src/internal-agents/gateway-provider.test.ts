@@ -866,6 +866,163 @@ describe('internal Agent Gateway provider', () => {
     });
   });
 
+  it.each([
+    ['ENOTFOUND', 'dns_failure'],
+    ['EAI_AGAIN', 'dns_failure'],
+    ['ECONNRESET', 'connection_reset'],
+    ['ECONNREFUSED', 'connection_refused'],
+    ['ERR_TLS_CERT_ALTNAME_INVALID', 'tls_failure'],
+    ['CERT_HAS_EXPIRED', 'tls_failure'],
+    ['ETIMEDOUT', 'timeout'],
+    ['UND_ERR_CONNECT_TIMEOUT', 'timeout'],
+    ['private-code-canary', undefined],
+    ['ECONNRESET credential-canary https://host.invalid', undefined],
+  ])('logs only a fixed transport cause for %s without changing closeout', async (code, cause) => {
+    const capture = await captureBinding();
+    const original = new Error('exception-canary credential-canary https://host.invalid');
+    original.cause = Object.assign(new Error('body-canary'), { code });
+    const log = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const createResponses = vi.fn(async (_provider, _input, context) => {
+      context.transport.onProviderHandoff();
+      throw original;
+    });
+    const provider = createInternalAgentGatewayProvider({
+      capture,
+      logicalModel,
+      resolveLogicalModelSupply() {
+        return { logicalModel: this.logicalModel, registry: fixtureGatewayRegistry };
+      },
+      dispatcher: { createResponses },
+      resolveGatewayProvider: () =>
+        ({
+          id: 'provider',
+          models: ['model'],
+          gatewayCapabilities: {},
+          modelMetadata: { model: { tool_call: true, limit: { context: 64_000, output: 8_000 } } },
+        }) as never,
+      promptCacheScope: {
+        sessionId: 'internal',
+        workspaceId: workspaceIdForOwner(capture.turn.owner),
+      },
+      usageEndpoint: 'responses',
+      callContext: {
+        workspaceId: workspaceIdForOwner(capture.turn.owner),
+        authorityActor: capture.turn.triggerActor,
+        family: 'llm',
+        operation: 'administration',
+        capabilityId: 'inference.local.administration',
+        redactionClass: 'metadata-only',
+      },
+    });
+    await expect(provider(request())).rejects.toBe(original);
+    expect(createResponses).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(log.mock.calls[0]![0]))).toEqual({
+      code: 'internal_gateway_call_failed',
+      message: 'Internal Gateway logical call failed.',
+      phase: 'transport',
+      failureKind: 'unknown',
+      ...(cause === undefined ? {} : { transportCause: cause }),
+      workspaceId: workspaceIdForOwner(capture.turn.owner),
+      threadId: capture.threadId,
+      turnId: capture.turnId,
+      capabilityCallId: expect.any(String),
+      corr: expect.any(String),
+      attempt: 0,
+    });
+    const calls = listWorkspaceCapabilityCalls(
+      capture.workspaceDb,
+      workspaceIdForOwner(capture.turn.owner)
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ status: 'failed', errorCode: 'internal_inference_failed' });
+    expect(calls[0]?.extensions?.['openkit.gateway/routeLineage']?.entries).toEqual([
+      {
+        kind: 'attempt',
+        routeMemberId: 'primary',
+        providerProfileId: 'provider',
+        providerModel: 'model',
+        selectionReason: 'primary',
+        attemptOrder: 0,
+        retryIndex: 0,
+        failureKind: 'unknown',
+        outputBegan: false,
+        terminalResult: 'failed',
+      },
+    ]);
+  });
+
+  it.each(['transport', 'unknown', 'pre-transport', 'provider-response'] as const)(
+    'keeps only the final %s attempt transport cause',
+    async (finalPhase) => {
+      const capture = await captureBinding();
+      const log = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const createResponses = vi.fn(async (provider, _input, context) => {
+        context.transport.onProviderHandoff();
+        if (provider.id === 'provider')
+          throw new GatewayAttemptFailure(
+            { kind: 'auth_rejected', settled: true },
+            Object.assign(new Error('first-exception-canary'), { code: 'ECONNRESET' })
+          );
+        if (finalPhase === 'provider-response')
+          throw new GatewayAttemptFailure(
+            { kind: 'auth_rejected', settled: true, status: 401 },
+            Object.assign(new Error('http-exception-canary'), { code: 'ENOTFOUND' })
+          );
+        throw Object.assign(new Error('final-exception-canary'), {
+          code: finalPhase === 'transport' ? 'ENOTFOUND' : 'private-code-canary',
+        });
+      });
+      const provider = createInternalAgentGatewayProvider({
+        capture,
+        logicalModel: {
+          ...logicalModel,
+          routes: [
+            ...logicalModel.routes,
+            { ...logicalModel.routes[0]!, id: 'backup', providerProfileId: 'backup' },
+          ],
+        },
+        resolveLogicalModelSupply() {
+          return { logicalModel: this.logicalModel, registry: fixtureGatewayRegistry };
+        },
+        dispatcher: { createResponses },
+        resolveGatewayProvider: (id) => {
+          if (id === 'backup' && finalPhase === 'pre-transport')
+            throw new Error('resolution-exception-canary');
+          return {
+            id,
+            models: ['model'],
+            gatewayCapabilities: {},
+            modelMetadata: {
+              model: { tool_call: true, limit: { context: 64_000, output: 8_000 } },
+            },
+          } as never;
+        },
+        promptCacheScope: {
+          sessionId: 'internal',
+          workspaceId: workspaceIdForOwner(capture.turn.owner),
+        },
+        usageEndpoint: 'responses',
+      });
+      await expect(provider(request())).rejects.toBeInstanceOf(Error);
+      expect(createResponses).toHaveBeenCalledTimes(finalPhase === 'pre-transport' ? 1 : 2);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(log.mock.calls[0]![0]))).toEqual({
+        code: 'internal_gateway_call_failed',
+        message: 'Internal Gateway logical call failed.',
+        phase: finalPhase === 'unknown' ? 'transport' : finalPhase,
+        failureKind: finalPhase === 'provider-response' ? 'auth_rejected' : 'unknown',
+        ...(finalPhase === 'transport' ? { transportCause: 'dns_failure' } : {}),
+        ...(finalPhase === 'provider-response' ? { httpStatus: 401 } : {}),
+        workspaceId: workspaceIdForOwner(capture.turn.owner),
+        threadId: capture.threadId,
+        turnId: capture.turnId,
+        corr: expect.any(String),
+        attempt: 1,
+      });
+    }
+  );
+
   it('emits one diagnostic after retry and failover exhaustion', async () => {
     vi.useFakeTimers();
     try {

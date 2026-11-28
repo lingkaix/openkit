@@ -159,6 +159,7 @@ export function createInternalAgentGatewayProvider(
     let callFinished = false;
     let failurePhase: InternalGatewayFailurePhase = 'pre-transport';
     let observedStatus: number | undefined;
+    let observedTransportCause: ReturnType<typeof internalGatewayTransportCause>;
     let dispatchCorrelation: { corr: string; attempt: number } | undefined;
     try {
       requireObservationAdmission();
@@ -203,6 +204,7 @@ export function createInternalAgentGatewayProvider(
           // Resolution can fail before the producer runs; evidence belongs to this member only.
           failurePhase = 'pre-transport';
           observedStatus = undefined;
+          observedTransportCause = undefined;
           dispatchCorrelation = correlation;
         },
         resolveGatewayProvider: (id, model, context) =>
@@ -365,6 +367,8 @@ export function createInternalAgentGatewayProvider(
               } else if (observedStatus !== undefined) {
                 failurePhase = 'provider-response';
               }
+              if (failurePhase === 'transport')
+                observedTransportCause = internalGatewayTransportCause(error);
               throw error;
             });
           executionStarted = true;
@@ -439,6 +443,9 @@ export function createInternalAgentGatewayProvider(
             message: 'Internal Gateway logical call failed.',
             phase: failurePhase,
             failureKind: internalGatewayFailureKind(error),
+            ...(observedTransportCause === undefined
+              ? {}
+              : { transportCause: observedTransportCause }),
             ...(observedStatus === undefined ? {} : { httpStatus: observedStatus }),
             ...(call?.context.requestId ? { requestId: call.context.requestId } : {}),
             ...(workspaceDb.scope === 'workspace'
@@ -460,6 +467,41 @@ export function createInternalAgentGatewayProvider(
   };
   return (request) =>
     withServerWorkProducer(options.capture?.serverWork?.binding, () => execute(request));
+}
+
+/** Maps at most four Error causes to fixed log-only classes without copying codes or text. */
+function internalGatewayTransportCause(
+  error: unknown
+):
+  | 'dns_failure'
+  | 'connection_reset'
+  | 'connection_refused'
+  | 'tls_failure'
+  | 'timeout'
+  | undefined {
+  try {
+    for (let depth = 0; depth < 4 && error instanceof Error; depth++) {
+      switch ((error as NodeJS.ErrnoException).code) {
+        case 'ENOTFOUND':
+        case 'EAI_AGAIN':
+          return 'dns_failure';
+        case 'ECONNRESET':
+          return 'connection_reset';
+        case 'ECONNREFUSED':
+          return 'connection_refused';
+        case 'ERR_TLS_CERT_ALTNAME_INVALID':
+        case 'CERT_HAS_EXPIRED':
+          return 'tls_failure';
+        case 'ETIMEDOUT':
+        case 'UND_ERR_CONNECT_TIMEOUT':
+          return 'timeout';
+      }
+      error = error.cause;
+    }
+  } catch {
+    // Optional diagnostics must not replace an upstream failure if an error property throws.
+  }
+  return undefined;
 }
 
 /** Projects only the existing closed Gateway kind; private codes and exception text stay private. */
