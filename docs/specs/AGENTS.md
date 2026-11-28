@@ -13,4 +13,4 @@ Read [`README.md`](README.md) and [`docs/documentation-model.md`](../documentati
 - Do not include `Open Questions` or `Deferred / Future Work` sections in an `Accepted` specification; file deferrals and open design questions as GitHub issues (**G10**).
 - Link to [`docs/core/`](../core/README.md) documents and peer specifications instead of restating their rules, follow [`docs/writing.md`](../writing.md) for skeleton text and sweep rules (`R-SCHEMA`, `R-NUM`, `R-LABEL`, `R-DIGEST`, `R-TIME`), and follow [`docs/core/contract-evolution.md`](../core/contract-evolution.md) for retained-data continuity and first-party surface replacement.
 - Keep execution plans and working evidence in `docs/changes/` or uncommitted `temp/` space, never in `docs/specs/`, and never link from a specification to `docs/changes/` or `docs/audits/` (**G11**).
-- After adding, deleting, or editing a specification, run `node scripts/generate-doc-index.mjs`, `node scripts/validate-doc-model.mjs`, and `node scripts/validate-spec-lifecycle.mjs`.
+- After adding, deleting, or editing a specification, run `node scripts/generate-doc-index.mjs` and `node scripts/validate-doc-model.mjs`.

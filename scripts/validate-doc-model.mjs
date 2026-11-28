@@ -3,6 +3,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseFrontmatter, validateFields } from './lib/doc-fields.mjs';
+import { validateSpecLifecycle } from './validate-spec-lifecycle.mjs';
 
 // Governance documents are a filename enumeration.
 const GOVERNANCE_FILES = new Set([
@@ -202,16 +203,17 @@ function classifyPath(path) {
 /**
  * Validates the documentation corpus against the documentation model.
  *
- * Covers closed-set membership, per-type metadata, change-bundle membership, and
- * change-record, audit-record, and manual rules. Specification lifecycle content
- * and metadata are owned by `validate-spec-lifecycle.mjs`, story artifacts by
+ * Covers closed-set membership, per-type metadata, change-bundle membership,
+ * change-record, audit-record, and manual rules, plus specification frontmatter
+ * and Implementation Gaps. Story artifacts are owned by
  * `validate-story-schema.mjs`, and index freshness by
- * `generate-doc-index.mjs --check`; this validator does not duplicate them.
+ * `generate-doc-index.mjs --check`.
  *
  * @param {string} repoRoot Repository root.
+ * @param {{reportUnconverted?: (path: string) => void}} [options] Optional lifecycle report.
  * @returns {string[]} Stable repository-relative validation errors.
  */
-export function validateDocModel(repoRoot) {
+export function validateDocModel(repoRoot, options = {}) {
   const errors = [];
 
   for (const { path, type } of classifyDocuments(repoRoot)) {
@@ -269,6 +271,7 @@ export function validateDocModel(repoRoot) {
   }
 
   validateChangeBundles(repoRoot, errors);
+  errors.push(...validateSpecLifecycle(repoRoot, options));
 
   return errors.sort();
 }
@@ -1194,7 +1197,11 @@ function toRepositoryPath(repoRoot, path) {
 const scriptPath = fileURLToPath(import.meta.url);
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
   const repoRoot = resolve(dirname(scriptPath), '..');
-  const errors = validateDocModel(repoRoot);
+  const errors = validateDocModel(repoRoot, {
+    reportUnconverted: process.argv.includes('--report-unconverted')
+      ? (path) => console.warn(`${path}: Implementation Gaps not yet converted (report only).`)
+      : undefined,
+  });
 
   if (errors.length > 0) {
     console.error(errors.join('\n'));

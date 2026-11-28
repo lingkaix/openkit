@@ -52,7 +52,7 @@ function createFixture(root = mkdtempSync(join(tmpdir(), 'doc-model-'))) {
   );
   writeFileSync(
     join(root, 'docs/specs/20260101-sample_design.md'),
-    '---\nstatus: Accepted\nimplementation: Implemented\naspect: process\n---\n# Sample Design\n\n' +
+    '---\nstatus: Accepted\nkind: boundary\nimplementation: Implemented\naspect: process\n---\n# Sample Design\n\n' +
       '## Owns\n\nOne design decision. And more.\n'
   );
   writeFileSync(
@@ -1496,7 +1496,7 @@ describe('guide and Implementation path validation', () => {
     const path = 'docs/specs/20260101-sample_design.md';
     writeFileSync(
       join(root, path),
-      '# Spec\n\n```md\n## Implementation\n`apps/example.ts`\n```\n\n## Implementation ##\n\n[Source][code]\n\n~~~md\n## Example\n~~~\n\n`apps/missing.ts`\n\n## Decisions\n\n[code]: ../../packages/missing.ts\n`apps/outside.ts`\n'
+      '---\nstatus: Accepted\nkind: concept\nimplementation: Partial\naspect: process\n---\n# Spec\n\n```md\n## Implementation\n`apps/example.ts`\n```\n\n## Implementation ##\n\n[Source][code]\n\n~~~md\n## Example\n~~~\n\n`apps/missing.ts`\n\n## Decisions\n\n[code]: ../../packages/missing.ts\n`apps/outside.ts`\n'
     );
     const errors = validateDocModel(root);
     assert.equal(new Set(errors).size, 2, errors.join(' | '));
@@ -1514,7 +1514,7 @@ describe('guide and Implementation path validation', () => {
     const path = 'docs/specs/20260101-sample_design.md';
     writeFileSync(
       join(root, path),
-      '# Spec\n\n## Implementation\n\n`apps/<name>/`\n`packages/*/src`\n`pnpm build`\n\n[external](https://example.com/src.ts)\n'
+      '---\nstatus: Accepted\nkind: concept\nimplementation: Partial\naspect: process\n---\n# Spec\n\n## Implementation\n\n`apps/<name>/`\n`packages/*/src`\n`pnpm build`\n\n[external](https://example.com/src.ts)\n'
     );
     const errors = validateDocModel(root);
     assert.equal(errors.length, 1, errors.join(' | '));
