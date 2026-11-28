@@ -163,6 +163,7 @@ These rules apply to people and agents alike:
 | Workflow lint | Workflow changed | Workflow changed | Workflow changed | — | Yes |
 | pnpm rules | Every install | Every install | Every install | — | Every install |
 | Image scan | — | — | Diagnostic | Latest release, daily | Candidates, blocking |
+| OpenSSF Scorecard | — | — | — | Weekly repository scan, artifact only | — |
 | SBOM and attestation | — | — | — | — | Generate and verify |
 | Register due dates | — | — | — | Weekly maintainer review | Open K and C ids in the release record |
 
