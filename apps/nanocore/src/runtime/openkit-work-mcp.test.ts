@@ -273,7 +273,8 @@ it('keeps current Work admission body work flat as irrelevant Item history grows
     const fixture = await submissionFixture();
     const items = [];
     const fileIds = new Set<string>();
-    // Both byte representations must grow under a public full-history intervention.
+    // Small Items stay ordinary inline history; only explicit oversize specimens exercise the
+    // current file representation under a public full-history intervention.
     const fileCount = count === 1 ? 1 : 2;
     for (let index = 0; index < count + fileCount; index++) {
       items.push(
@@ -321,8 +322,13 @@ it('keeps current Work admission body work flat as irrelevant Item history grows
     for (const item of items) {
       const body = controlObserver.bodyReads.get(item.id);
       expect(body?.count).toBeGreaterThan(0);
-      if (fileIds.has(item.id)) expect(body!.byteLength).toBeGreaterThan(65_536);
-      else expect(body!.byteLength).toBeLessThanOrEqual(65_536);
+      if (fileIds.has(item.id)) {
+        expect(body!.inlineBodies).toBe(0);
+        expect(body!.fileBodies).toBe(body!.count);
+      } else {
+        expect(body!.inlineBodies).toBe(body!.count);
+        expect(body!.fileBodies).toBe(0);
+      }
     }
     console.info('PERF-READ Work history control', JSON.stringify([...controlObserver.bodyReads]));
     console.info('PERF-READ Work admission', JSON.stringify(samples.at(-1)));

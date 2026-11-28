@@ -81,7 +81,8 @@ async function history(f: Awaited<ReturnType<typeof fixture>>, count: number, fi
     expect(await f.store.createItem(item)).toEqual(item);
     expected.push(item);
   }
-  // One short-arm file and two long-arm files expose file-history growth independently.
+  // Small messages stay ordinary inline history; only these explicitly oversize specimens
+  // exercise the current file representation.
   const fileIds = new Set<string>();
   for (let index = 0; index < fileCount; index++) {
     const item = message(turn, count + index, '.'.repeat(65_537));
@@ -167,8 +168,13 @@ function expectHistoryBodies(store: FsStore, h: Awaited<ReturnType<typeof histor
   for (const item of h.expected) {
     const body = observer.bodyReads.get(item.id);
     expect(body?.count).toBeGreaterThan(0);
-    if (h.fileIds.has(item.id)) expect(body!.byteLength).toBeGreaterThan(65_536);
-    else expect(body!.byteLength).toBeLessThanOrEqual(65_536);
+    if (h.fileIds.has(item.id)) {
+      expect(body!.inlineBodies).toBe(0);
+      expect(body!.fileBodies).toBe(body!.count);
+    } else {
+      expect(body!.inlineBodies).toBe(body!.count);
+      expect(body!.fileBodies).toBe(0);
+    }
   }
   console.info('PERF-READ history control', JSON.stringify([...observer.bodyReads]));
 }
