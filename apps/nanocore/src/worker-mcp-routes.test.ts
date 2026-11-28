@@ -144,12 +144,12 @@ import {
   readRetainedMcpToolSchemaSnapshot,
   recordMcpToolSchemaSnapshot,
 } from './runtime/mcp-tool-schema-snapshots.js';
-import { bindNanoHostAttemptRouteTokenHashes } from './runtime/nanohost-attempt-records.js';
 import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
   readNanoHostThreadAgentSessionBinding,
 } from './runtime/nanohost-harness.js';
+import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target.js';
 import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
 import {
@@ -167,6 +167,7 @@ import {
   getSchedulerPreparationClaims,
   runSchedulerDispatchLoop,
 } from './runtime/scheduler-dispatch-loop.js';
+import { getWorkerBackendSession } from './runtime/worker-backend-sessions.js';
 import { getWorkerCheckpoint } from './runtime/worker-checkpoints.js';
 import type { WorkerControlGateway } from './runtime/worker-control-gateway.js';
 import { isAlreadyDecidedWorkerMcpItem } from './runtime/worker-mcp-decision.js';
@@ -206,6 +207,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createMcpHttpStub } from './test-support/mcp-http-stub.js';
+import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
@@ -5122,7 +5124,6 @@ describe('worker MCP routes', () => {
           workspaceMcpServerCatalog: catalog,
           workspaceRoots: [],
         });
-        recordMcpWorkerLineage(coreDb, secondEnvironmentPackage, fresh.tokenId);
         await recordAgentEnvironmentPackageSnapshot(workspaceDb, {
           environmentPackage: secondEnvironmentPackage,
           createdAt: secondEnvironmentPackage.createdAt,
@@ -5131,13 +5132,27 @@ describe('worker MCP routes', () => {
           secondEnvironmentPackage,
           { sandboxBindingRef: `binding_${secondTurn.id}` }
         );
-        bindNanoHostAttemptRouteTokenHashes(coreDb, {
-          attemptId: testEntityId('attempt', `lease_${secondTurn.id}`),
-          sandboxBindingRef: `binding_${secondTurn.id}`,
-          workerCapabilityTokenHash: secondRegistration.workerCapabilityTokenHash,
-          workerControlTokenHash: secondRegistration.workerControlTokenHash,
-          workerInferenceTokenHash: secondRegistration.workerInferenceTokenHash,
+        const readyTarget = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+          const original = getWorkerBackendSession({ sqlite }, firstAttempt!.attemptId);
+          return original && getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId);
         });
+        if (!readyTarget) throw new Error('Original MCP RuntimeTarget is unavailable.');
+        const submittedSecond = submitTestNanoHostWorkerLease(
+          coreDb,
+          secondEntry,
+          `binding_${secondTurn.id}`,
+          secondRegistration,
+          { attemptId: testEntityId('attempt', `lease_${secondTurn.id}`), readyTarget }
+        );
+        expect(
+          acceptSchedulerExecutionObservation(coreDb, {
+            ...schedulerExecutionCorrelation(submittedSecond),
+            disposition: 'accepted',
+            execution: 'running',
+            fenceRef: null,
+            outcomeRef: null,
+          })?.disposition
+        ).toBe('accepted');
         native.executor.capabilityToken = secondRegistration.workerCapabilityToken;
         const secondPackage = native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
