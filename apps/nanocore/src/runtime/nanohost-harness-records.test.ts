@@ -172,6 +172,85 @@ describe('Workspace invocation deadline and exclusion controls', () => {
     }
   });
 
+  it.each([true, false])(
+    'retains a Codex collision refusal across cold read-back with warning=%s',
+    async (withWarning) => {
+      let db = await openOpeningBindingDb('openkit-harness-collision-refusal-');
+      const root = db.dataRoot;
+      try {
+        await seedSubmittedAttempt(db);
+        await queueNanoHostHarnessOperation(db, {
+          body: concurrentTurnStartBody(1),
+          harnessInstanceId: 'harness-1',
+          operation: 'turn.start',
+          timestamp: now,
+        });
+        const command = (await dispatchNanoHostHarnessOperation(db, {
+          sandboxIntegrationBindingRef: 'integration-binding-1',
+          now: () => now,
+        }))!;
+        const result = {
+          schemaVersion: 2 as const,
+          harnessInstanceId: command.harnessInstanceId,
+          operationId: command.operationId,
+          sequence: command.sequence,
+          disposition: 'refused' as const,
+          body: {
+            reasonCode: 'dependency_failed',
+            ...(withWarning
+              ? {
+                  diagnostics: [
+                    {
+                      code: 'native_config_collision',
+                      message:
+                        'Warning: an authored MCP entry conflicts with a protected OpenKit id. Rename the authored entry before retrying this Turn.',
+                    },
+                  ],
+                }
+              : {}),
+          },
+        };
+        expect(
+          await settleNanoHostHarnessOperation(db, {
+            sandboxIntegrationBindingRef: 'integration-binding-1',
+            result,
+            timestamp: now,
+          })
+        ).toBe('settled');
+        const stored = db.sqlite
+          .prepare('SELECT result_json, result_fingerprint FROM harness_instance_records')
+          .get() as { result_json: string; result_fingerprint: string };
+        expect(JSON.parse(stored.result_json)).toEqual(result);
+        expect(stored.result_fingerprint).toBe(
+          createHash('sha256').update(stored.result_json).digest('hex')
+        );
+        db.sqlite.close();
+        db = openCoreDb(root);
+        await expect(
+          settleNanoHostHarnessOperation(db, {
+            sandboxIntegrationBindingRef: 'integration-binding-1',
+            result,
+            timestamp: now,
+          })
+        ).resolves.toBe('replayed');
+        expect(db.sqlite.prepare('SELECT result_json FROM harness_instance_records').get()).toEqual(
+          { result_json: stored.result_json }
+        );
+        if (withWarning) {
+          await expect(
+            settleNanoHostHarnessOperation(db, {
+              sandboxIntegrationBindingRef: 'integration-binding-1',
+              result: { ...result, body: { reasonCode: 'dependency_failed' } },
+              timestamp: now,
+            })
+          ).rejects.toThrow(/replay|conflict/i);
+        }
+      } finally {
+        if (db.sqlite.open) db.sqlite.close();
+      }
+    }
+  );
+
   it('T4 lets an independent Workspace Harness progress without changing an unknown sibling', async () => {
     const db = await openActiveTurnDb('openkit-harness-unknown-sibling-');
     onTestFinished(() => rmSync(db.dataRoot, { recursive: true, force: true }));

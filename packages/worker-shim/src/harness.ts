@@ -5,12 +5,14 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isEntityId, isRecord } from '@openkit/protocol';
 import {
+  HARNESS_CODEX_CONFIG_COLLISION_WARNING,
   HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
   HarnessCommandBodySchemas,
   type HarnessCommandEnvelope,
   HarnessCommandEnvelopeReaderSchema,
   HarnessExhaustedBoundSchema,
   type HarnessRefusalReason,
+  HarnessRefusedBodySchema,
   type HarnessResultEnvelope,
   HarnessResultEnvelopeSchema,
   type HarnessSessionOpenBody,
@@ -745,7 +747,16 @@ class ResidentRuntime {
           throw harnessError('dependency_failed');
         },
         (error: unknown) => {
-          throw Object.assign(harnessError('dependency_failed'), { cause: error, startupFailure });
+          // Never forward the generic native envelope: its text and paths may contain private data.
+          const diagnostics =
+            this.adapterId === 'codex' && isRecord(error) && error.code === 'codex_mcp_id_collision'
+              ? [HARNESS_CODEX_CONFIG_COLLISION_WARNING]
+              : undefined;
+          throw Object.assign(harnessError('dependency_failed'), {
+            cause: error,
+            startupFailure,
+            ...(diagnostics ? { diagnostics } : {}),
+          });
         }
       ),
     ]);
@@ -1131,8 +1142,15 @@ export class WorkerHarness {
         'startupFailure' in error
           ? WorkerStartupFailureSchema.safeParse(error.startupFailure).data
           : undefined;
+      const diagnostics =
+        command.operation === 'turn.start' &&
+        reasonCode(error) === 'dependency_failed' &&
+        isRecord(error)
+          ? HarnessRefusedBodySchema.shape.diagnostics.safeParse(error.diagnostics).data
+          : undefined;
       return result(command, 'refused', {
         reasonCode: reasonCode(error),
+        ...(diagnostics ? { diagnostics } : {}),
         ...(command.operation === 'session.open' &&
         isRecord(error) &&
         (error.retainedSessionWork === 'suspended' || error.retainedSessionWork === 'queued')
@@ -1599,7 +1617,6 @@ export async function runWorkerHarness(
     process.stdout.write('OPENKIT_WORKER_SHIM_ENTRY_V1\n');
     await integration.ready;
     while (!options.signal?.aborted) {
-      const pollDeadline = new LifecycleDeadline(LIFECYCLE_DEFAULTS.harnessPollMinimumMs);
       const response = await requestWithOutageBudget(
         integration,
         HARNESS_POLL_PATH,
@@ -1615,6 +1632,8 @@ export async function runWorkerHarness(
         options.signal
       );
       if (response.status === 204) {
+        // Start after the response so request preparation cannot shorten the next empty-poll gap.
+        const pollDeadline = new LifecycleDeadline(LIFECYCLE_DEFAULTS.harnessPollMinimumMs);
         // A timer may fire early against the monotonic clock, so wait until the minimum elapsed.
         for (;;) {
           const remaining = pollDeadline.remainingMs();

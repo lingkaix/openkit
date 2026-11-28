@@ -35,6 +35,7 @@ import {
   HarnessSuccessBodySchemas,
   type HarnessTurnStartBody,
   type HarnessTurnSteerBody,
+  parseHarnessResultBody,
   WorkerControlHeartbeatRequestSchema,
 } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -5992,6 +5993,95 @@ describe('Worker Harness resident AgentSessions', () => {
       });
     }
   });
+
+  it('carries a safe rename warning from the original Codex preparation collision', async () => {
+    const f = harnessFixture({ adapterId: 'codex' });
+    const sessionId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+    const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
+    const authoredId = 'openkit-work';
+    const secret = credential(`capability-${sessionId}`);
+    const request = CodexAppServer.prototype.request;
+    const native = vi.spyOn(CodexAppServer.prototype, 'request').mockImplementation(async function (
+      this: CodexAppServer,
+      method,
+      ...args
+    ) {
+      const reply = await request.call(this, method, ...args);
+      return method === 'config/read'
+        ? { config: { mcp_servers: { [authoredId]: { command: `/private/${secret}` } } } }
+        : reply;
+    });
+    vi.spyOn(f.fake.adapter, 'openSession').mockImplementation((input) =>
+      openCodexCutoffPeer(input, f.sandboxRoot, false, false, false, {
+        alreadySent: false,
+        pause: () => undefined,
+        sent: () => {
+          throw new Error('A colliding Turn must not reach native turn/start.');
+        },
+        interrupted: () => {},
+      })
+    );
+    try {
+      expect(await f.open(sessionId)).toMatchObject({ disposition: 'succeeded' });
+      f.writePackage(sessionId, turnId, { mcpIds: [authoredId] });
+      const receipt = await f.send('turn.start', f.startBody(sessionId, turnId));
+      expect(native.mock.calls.map(([method]) => method)).toContain('config/read');
+      expect(receipt).toMatchObject({
+        disposition: 'refused',
+        body: { reasonCode: 'dependency_failed' },
+      });
+      expect(receipt.body.startupFailure).toEqual({ stage: 'native_spawn', reason: 'failed' });
+      expect(f.integration.finalStatuses.at(-1)?.body.diagnostics?.native).toContain(
+        'Rename your authored entry'
+      );
+      expect(receipt).toMatchObject({
+        disposition: 'refused',
+        body: {
+          reasonCode: 'dependency_failed',
+          diagnostics: [
+            {
+              code: 'native_config_collision',
+              message:
+                'Warning: an authored MCP entry conflicts with a protected OpenKit id. Rename the authored entry before retrying this Turn.',
+            },
+          ],
+        },
+      });
+      const readBack = parseHarnessResultBody('turn.start', JSON.parse(JSON.stringify(receipt)));
+      expect(readBack).toEqual(receipt.body);
+      expect(readBack.diagnostics as unknown[]).toHaveLength(1);
+      expect(JSON.stringify(receipt)).not.toContain(authoredId);
+      expect(JSON.stringify(receipt)).not.toContain(secret);
+      expect(JSON.stringify(receipt)).not.toContain('/private/');
+      expect(JSON.stringify(receipt)).not.toContain('codex_mcp_id_collision');
+    } finally {
+      await f.send('session.close', f.selector(sessionId));
+      native.mockRestore();
+    }
+  });
+
+  it.each(['codex', 'pi'])(
+    'does not copy generic adapter diagnostics into a %s refusal',
+    async (adapterId) => {
+      const f = harnessFixture({ adapterId });
+      const sessionId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+      await f.open(sessionId);
+      f.fake.script.push({
+        kind: 'reject',
+        error: Object.assign(new Error('private cause'), {
+          code: adapterId === 'codex' ? 'unrelated_failure' : 'codex_mcp_id_collision',
+          diagnostics: [
+            { code: 'native_config_collision', message: 'x'.repeat(20_000), path: '/private/path' },
+          ],
+        }),
+      });
+      const result = await f.start(sessionId, 'tu_00000000-0000-7e49-8268-e35715b55d0c');
+      expect(result.disposition).toBe('refused');
+      expect(result.body.reasonCode).toBe('dependency_failed');
+      expect(result.body).not.toHaveProperty('diagnostics');
+      await f.send('session.close', f.selector(sessionId));
+    }
+  );
 
   it('keeps a pending binding non-reusable after a refused first native Turn', async () => {
     const f = harnessFixture();

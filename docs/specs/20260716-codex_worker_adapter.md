@@ -77,6 +77,8 @@ A channel, malformed, unknown, duplicate, contradictory, or uncorrelated termina
 
 The first bound Turn applies the working directory and MCP once. The exact managed HTTP overlay wins. This pin cannot replace a protected authored non-HTTP entry, so that collision refuses before thread configuration and before the prompt, with a rename warning, instead of only the credential-free warning in [Adapter Base Contract](20260629-worker_runtime_communication_model.md#adapter-base-contract). The complete selected Skill-root set is refreshed on each Turn, including the empty set, without deleting native local Skills, under [Static Supply Projection](20260629-worker_runtime_communication_model.md#static-supply-projection). That refresh is not a managed MCP re-list.
 
+A preparation collision also reaches the shared refusal through the credential-free rename hint owned by [Worker Control Protocol](20260703-worker_control_protocol.md#codex-preparation-warning). The adapter's detailed error stays out of the shared refusal.
+
 Retaining close is qualified only for an idle, settled, completed or requested-interrupted, text-only, paginated history. It uses `thread/read` with `includeTurns` on the same thread, the exact native order and terminals, and a contiguous retained prefix. The close fence spans that barrier and a normal EOF stop. It requires stdout and stderr EOF and a byte-identical prefix after exit. A context-changing close notification invalidates the proof. A forced stop cannot fill in missing flush proof.
 
 `token_usage_record` is allowed only for the same Thread and root Turn, inside the live barrier between its context and the raw terminal. Accounting replaces neither the text nor the terminal fact.
@@ -121,10 +123,11 @@ Native system defaults stay enabled below the user and session layers. Image app
 - A deployed Sandbox proves whole-home credential absence, external-authority isolation, native plugins and hooks, image defaults, and the loaded system requirements - On main, local synthetic probes do not close that proof - #120
 - Host-managed Login and server-side compaction are qualified on the real Worker path, and a cross-account continuation is qualified or refused - On main, the Login path exists and that Worker-path qualification is open - #604
 - Opt-in App Server provenance export runs before native work, while the rollout forest is retained either way - On main, that export refuses and has no collector - #770
-- A preparation-error warning reaches the shared control refusal without a credential - On main, the control refusal does not carry that warning - #770
 - Native system defaults stay enabled below the user and session layers, and the image applies them with protected precedence - On main, image qualification of that precedence is not established - #770
 
 ## Decisions
+
+- [Codex preparation warning carriage](../decisions/20261129-codex_preparation_warning_carriage.md)
 
 - [Control Kernel And Service Storage](../decisions/20261120-control_kernel_and_service_storage.md)
 

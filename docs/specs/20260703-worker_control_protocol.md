@@ -116,11 +116,19 @@ Interrupt applies only to the addressed Turn. It creates no steer delivery and c
 
 The current shim session pulls. Each poll carries the full scoped Worker inventory, observed Worker state, exit evidence and the outstanding original-operation receipts. The reply carries Core's full desired set for that Sandbox incarnation, desired Turn state for interrupt, and pending keyed Turn input and steer. Replacing a carrier starts a full exchange. Core's connection generation fences old sessions. A session-local revision orders desired sets within the current session. Reject an old session or superseded revision before applying effects. The same desired Worker state cannot realize the same start twice.
 
+After an empty private Harness poll response completes, the shim waits for its current default minimum monotonic polling interval. Request preparation cannot consume that wait or shorten the next poll interval.
+
 Core derives each one-shot operation's key from the existing Core operation ID, target Worker ID and payload digest. Only the existing qualified input and steer boundaries supply effect evidence. The inventory carries original keyed outcomes and interrupt settlement. Keep a produced receipt until Core acknowledges the original key. Preserve the original operation on a lost reply. A negative read-back requires a quiescent receiver and either the original key absent from complete authoritative history or the original sequence unchanged. Missing, overwritten or uncorrelated evidence leaves the effect unknown. A generic key lookup is outside this interface.
 
 Core admits start with the exact Worker incarnation, adapter, work slot, admitted AgentSession and permitted resume reference. Initialize a new work slot before its native runtime starts under [Session Static Workspace Materialization](20260704-session_static_workspace_materialization.md). Keep the exact input, context, attempt and per-Turn credential binding under [Envelope](#envelope). Existing static public environment and Vault declarations must match the current admitted package. An absent environment map carries only the meaning the admitted package permits. Conflicting environment does not patch an active child. Typed desired inputs and reports follow [Descriptive Readers And Exact Emitters](#descriptive-readers-and-exact-emitters). Caller-supplied executables, arbitrary shell or environment, host paths, provider endpoints and unadmitted operations fail before native contact.
 
 A keyed Turn input receipt proves correlated native admission within the addressed Turn. The owner retains exact pending or ready handle evidence when the adapter qualifies deferred native creation. Read-only confirmation and work-slot startup retain the existing typed diagnostic, native-handle and exact evidence requirements. Unknown input whose acceptance cannot be resolved ends the Worker. Keep the original exclusion until its owners settle it. Local stop revokes native continuation authority, preserves retained data and retires only the disposable control slots once the owning collection and cleanup barriers hold.
+
+### Codex Preparation Warning
+
+A Codex configuration-collision `turn.start` dependency refusal carries the optional warning defined by `HarnessRefusedBodySchema` in `packages/worker-protocol/src/harness-control.ts`. It carries exactly one fixed, bounded `native_config_collision` rename hint. The warning contains no authored entry id, path, credential, or exception text. Other refusals do not carry this warning. The producer must not forward the generic native diagnostics array.
+
+The retained result reader preserves the warning on the same receipt. A receipt without the optional member keeps its original refusal reason. Existing fingerprint verification, receipt identity, and exact replay rules remain unchanged. [Codex Worker Adapter](20260716-codex_worker_adapter.md#deviations-from-the-base-contract) owns the native collision condition.
 
 ### Live-Steer Operation Boundary
 
@@ -328,6 +336,8 @@ During an active Turn, qualify the poll cadence under saturating permitted infer
 - Observation cutoff on the Worker channel - Exact omission acknowledgement, sender fencing and final-status sequencing await qualification - #951
 
 ## Decisions
+
+- [Codex preparation warning carriage](../decisions/20261129-codex_preparation_warning_carriage.md)
 
 - [Control Kernel And Service Storage](../decisions/20261120-control_kernel_and_service_storage.md)
 

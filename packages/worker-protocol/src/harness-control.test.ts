@@ -849,6 +849,58 @@ describe('Harness descriptive diagnostics', () => {
   });
 });
 
+describe('Codex preparation warning carriage', () => {
+  const warning = {
+    code: 'native_config_collision',
+    message:
+      'Warning: an authored MCP entry conflicts with a protected OpenKit id. Rename the authored entry before retrying this Turn.',
+  };
+  const receipt = {
+    disposition: 'refused' as const,
+    body: { reasonCode: 'dependency_failed', diagnostics: [warning] },
+  };
+
+  it('preserves one safe warning and the original reason, including old receipts', () => {
+    expect(isHarnessResultBodyValid('turn.start', receipt)).toBe(true);
+    expect(parseHarnessResultBody('turn.start', receipt)).toEqual(receipt.body);
+    expect(
+      parseHarnessResultBody('turn.start', {
+        ...receipt,
+        body: { ...receipt.body, diagnostics: [{ ...warning, path: '/ignored-addition' }] },
+      })
+    ).toEqual(receipt.body);
+    const oldReceipt = { ...receipt, body: { reasonCode: 'dependency_failed' } };
+    expect(isHarnessResultBodyValid('turn.start', oldReceipt)).toBe(true);
+    expect(parseHarnessResultBody('turn.start', oldReceipt)).toEqual(oldReceipt.body);
+  });
+
+  it('rejects foreign operations, dispositions, reasons, and unsafe warning payloads', () => {
+    for (const operation of HarnessOperationSchema.options.filter(
+      (name) => name !== 'turn.start'
+    )) {
+      expect(isHarnessResultBodyValid(operation, receipt)).toBe(false);
+      expect(() => parseHarnessResultBody(operation, receipt)).toThrow();
+    }
+    for (const disposition of ['succeeded', 'unknown'] as const) {
+      const invalid = { ...receipt, disposition };
+      expect(isHarnessResultBodyValid('turn.start', invalid)).toBe(false);
+      expect(() => parseHarnessResultBody('turn.start', invalid)).toThrow();
+    }
+    for (const body of [
+      { ...receipt.body, reasonCode: 'busy' },
+      { ...receipt.body, diagnostics: [] },
+      { ...receipt.body, diagnostics: [warning, warning] },
+      { ...receipt.body, diagnostics: [{ ...warning, code: 'unknown' }] },
+      { ...receipt.body, diagnostics: [{ ...warning, message: '/private/path secret' }] },
+      { ...receipt.body, diagnostics: [{ ...warning, message: 'x'.repeat(257) }] },
+    ]) {
+      const invalid = { ...receipt, body };
+      expect(isHarnessResultBodyValid('turn.start', invalid)).toBe(false);
+      expect(() => parseHarnessResultBody('turn.start', invalid)).toThrow();
+    }
+  });
+});
+
 describe('private live-steer carriage', () => {
   it('queues references only and materializes bounded exact user text on the live exchange', () => {
     expect(HarnessOperationSchema.safeParse('turn.steer').success).toBe(true);
