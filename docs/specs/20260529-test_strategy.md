@@ -1,7 +1,7 @@
 ---
 status: Accepted
 kind: process
-implementation: Partial
+implementation: Implemented
 aspect: process
 ---
 # OpenKit Test Strategy
@@ -358,7 +358,7 @@ For worker scheduling, high-risk coverage means launch authorization, exact work
 
 ## Implementation Gaps
 
-- Web staging browser e2e entrypoint and directory - `pnpm --filter @openkit/web e2e:staging` and `apps/web/e2e/staging/` do not exist, although `scripts/docker/e2e-app.sh` still calls `e2e:staging` - #516
+None.
 
 ## Decisions
 

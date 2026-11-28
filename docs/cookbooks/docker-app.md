@@ -110,7 +110,7 @@ Run the host-side packaged UI e2e after building the app image:
 scripts/docker/e2e-app.sh
 ```
 
-The script starts `openkit/app:dev` with a temporary data root, seeds a redaction-safe provider profile that uses `secretRef: "env:OPENKIT_APP_E2E_SECRET"`, enables the simulator executor, publishes only the public Caddy route, and runs `pnpm --filter @openkit/web e2e:staging` against that route. The Web package has no `e2e:staging` script, so this run fails until [#516](https://github.com/lingkaix/openkit/issues/516) is fixed.
+The script starts `openkit/app:dev` in server mode with a temporary data root, seeds a redaction-safe provider profile that uses `secretRef: "env:OPENKIT_APP_E2E_SECRET"`, enables the simulator executor, publishes only the public Caddy route, and runs `pnpm --filter @openkit/web e2e:staging` against that route. The staging browser test completes first-owner bootstrap and sign-in, checks packaged health and UI routes, and verifies that the seeded provider secret does not reach browser markup, storage, console output, or container logs.
 
 Override the image, host port, data root, provider id, or fixture secret when needed:
 

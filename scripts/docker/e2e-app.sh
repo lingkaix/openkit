@@ -53,18 +53,30 @@ const providersRoot = path.join(configRoot, 'providers');
 fs.mkdirSync(providersRoot, { recursive: true });
 fs.writeFileSync(
   path.join(configRoot, 'server.jsonc'),
-  `${JSON.stringify({ schemaVersion: 1, mode: 'local' }, null, 2)}\n`
+  `${JSON.stringify(
+    {
+      schemaVersion: 1,
+      mode: 'server',
+      server: { bind: { host: '127.0.0.1' } },
+    },
+    null,
+    2
+  )}\n`
 );
 fs.writeFileSync(
   path.join(providersRoot, 'app-redaction.provider.jsonc'),
   `${JSON.stringify(
     {
+      schemaVersion: 1,
       id: providerId,
       displayName: 'App Redaction Provider',
       kind: 'custom',
       baseUrl: 'https://provider.example.com/v1',
       models: ['app-redaction-model'],
       defaultModel: 'app-redaction-model',
+      modelMetadata: {
+        'app-redaction-model': { limit: { context: 64000, output: 8000 }, tool_call: true },
+      },
       secretRef: 'env:OPENKIT_APP_E2E_SECRET',
       readiness: { status: 'ready' },
     },
@@ -83,6 +95,7 @@ fs.writeFileSync(
         {
           id: 'app-redaction-model',
           displayName: 'App Redaction Model',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
           routes: [
             {
               id: 'app-redaction-primary',
@@ -104,13 +117,17 @@ start_container() {
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   mkdir -p "${DATA_ROOT}.backups"
   chmod 700 "${DATA_ROOT}.backups"
+  local auth_secret
+  auth_secret="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
   docker run \
     --detach \
     --name "${CONTAINER_NAME}" \
     --publish "127.0.0.1:${PORT}:8080" \
     --volume "${DATA_ROOT}:/data/openkit" \
     --volume "${DATA_ROOT}.backups:/data/openkit.backups" \
-    --env OPENKIT_CORE_MODE=local \
+    --env OPENKIT_CORE_MODE=server \
+    --env "BETTER_AUTH_SECRET=${auth_secret}" \
+    --env "BETTER_AUTH_URL=${BASE_URL}" \
     --env OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR=1 \
     --env "OPENKIT_APP_E2E_SECRET=${SECRET}" \
     "${IMAGE}" >/dev/null
@@ -142,9 +159,35 @@ wait_for_url() {
 
 run_playwright() {
   OPENKIT_APP_E2E_BASE_URL="${BASE_URL}" \
+    OPENKIT_APP_E2E_DATA_ROOT="${DATA_ROOT}" \
     OPENKIT_APP_E2E_PROVIDER_ID="${PROVIDER_ID}" \
     OPENKIT_APP_E2E_SECRET="${SECRET}" \
     pnpm --filter @openkit/web e2e:staging
+}
+
+assert_secret_not_in_container_logs() {
+  local log_file
+  log_file="$(mktemp "${TMPDIR:-/tmp}/openkit-app-e2e-logs.XXXXXX")"
+
+  if ! docker logs "${CONTAINER_NAME}" >"${log_file}" 2>&1; then
+    rm -f "${log_file}"
+    echo "Container logs could not be read." >&2
+    return 1
+  fi
+
+  # Match only after the complete read; grep -q can close a pipe early and hide a match through pipefail.
+  local grep_status=0
+  grep -F -q -- "${SECRET}" "${log_file}" || grep_status=$?
+  rm -f "${log_file}"
+
+  if [[ "${grep_status}" -eq 0 ]]; then
+    echo "Container logs exposed the configured e2e secret." >&2
+    return 1
+  fi
+  if [[ "${grep_status}" -ne 1 ]]; then
+    echo "Container logs could not be checked." >&2
+    return 1
+  fi
 }
 
 trap cleanup EXIT
@@ -159,3 +202,4 @@ seed_data_root
 start_container
 wait_for_url "${BASE_URL}/api/health"
 run_playwright
+assert_secret_not_in_container_logs
