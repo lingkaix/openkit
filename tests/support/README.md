@@ -4,7 +4,11 @@ This directory contains repository-level support with current consumers in more 
 
 `demo-data.mjs` owns deterministic demo-workspace seeding used by NanoCore e2e, Web e2e, and the local deterministic Story stack. The Demo Workspace Thread it creates is current workspace-visible Thread history (`openkit.thread-visibility.v1`), not unclassified predecessor data. Its consumers test their own boundary behavior; this directory does not duplicate those assertions.
 
+`posix-process-observation.mjs` owns observation-only exact process incarnation and target-subtree reads for NanoCore and Web harness cleanup proofs. It enumerates child links from every thread of each target process, including Node Worker threads. It never signals a process and never scans sibling argument vectors.
+
 `openshell-worker-policy.json` captures the non-secret native policy produced by the former NanoCore renderer. NanoHost uses those unchanged bytes to characterize its local rendering of Core-owned typed intent and admission into the current OpenShell SDK type.
+
+`vitest-global-setup.mjs` isolates worker temporary files for one invocation. Teardown checks the original root's device and inode and preserves replacement directories and symlinks. Run its replacement regressions with `node --test --test-name-pattern='teardown preserves a caller replacement' tests/vitest-temporary-directory.test.mjs`.
 
 Keep support dependency-light, deterministic, and limited to demonstrated reuse. Add behavior tests at the owning consumer layer instead of creating a support-only mirror suite.
 

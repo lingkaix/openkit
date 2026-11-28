@@ -268,6 +268,8 @@ pnpm -w verify:full
 
 The real-provider, real-subscription, real-task-mode, and worker Responses relay L3 gates are explicit opt-ins and return a clean skip when their required environment is absent.
 
+The harness cleanup and process observation regressions run with `pnpm --filter @openkit/nanocore exec vitest run --config vitest.e2e.config.ts e2e/harness-process-cleanup.spec.ts e2e/process-observation.spec.ts`. Harness-created roots retain their device and inode identity across restarts; cleanup preserves replacement directories and symlinks. Process observation follows children from every fixture thread without reading sibling process arguments.
+
 ## Local Integration
 
 Conversation-target discovery and submission share one Thread-scoped catalog. Existing Worker targets use only the requested Thread's current AgentSession, exclude terminal history, and distinguish ready or idle availability from busy, stale, or unready state. Starter catalogs include no existing Worker continuation; a foreign Thread target is rejected before execution. This projection does not enumerate running Sandboxes.

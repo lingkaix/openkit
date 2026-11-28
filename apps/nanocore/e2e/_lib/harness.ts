@@ -1,6 +1,7 @@
-import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { type ChildProcess, type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstatSync, rmSync } from 'node:fs';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,6 +13,8 @@ import { shutdownControlStoreWorkerClient } from '../../dist/storage/control-sto
 
 export interface NanoCoreHarness {
   baseUrl: string;
+  /** Positive process id recorded when this fixture spawned NanoCore. */
+  corePid: number;
   dataRoot: string;
   /** Marks the start of a child stderr window and returns its safe fingerprint reader. */
   startStderrFingerprint(): () => string;
@@ -23,6 +26,8 @@ export interface NanoCoreHarness {
 export interface NanoCoreHarnessOptions {
   coreMode?: 'local' | 'server';
   dataRoot?: string;
+  /** Explicitly transfers runner-disconnect cleanup ownership of a caller-provided data root. */
+  removeDataRootOnDisconnect?: boolean;
   env?: Record<string, string | undefined>;
   /** Fixed listener port reused across process restart. */
   port?: number;
@@ -40,6 +45,87 @@ interface SseEventEnvelope {
 }
 
 const nanoCoreRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+/** One fixture-owned NanoCore process whose harness may outlive runner control. */
+interface ActiveHarnessProcess {
+  /** Direct child recorded by the fixture's own spawn call; termination does not use its streams. */
+  child: ChildProcess;
+  /** Exact data root used by this fixture, including a restart reuse. */
+  dataRoot: string;
+  /** Directory incarnation owned at creation or explicit cleanup transfer, not just its path. */
+  dataRootIdentity?: DataRootIdentity;
+  /** Shared in-flight termination so concurrent cleanup does not duplicate ownership. */
+  termination?: Promise<void>;
+}
+
+/** Filesystem identity retained across ordinary harness restarts. */
+interface DataRootIdentity {
+  dev: number;
+  ino: number;
+}
+
+const activeHarnessProcesses = new Set<ActiveHarnessProcess>();
+const harnessCreatedDataRoots = new Map<string, DataRootIdentity>();
+let runnerDisconnectCleanupRegistered = false;
+
+/** Tracks one positive-PID fixture child and arms runner-disconnect cleanup in forked workers. */
+function trackHarnessProcess(active: ActiveHarnessProcess): void {
+  activeHarnessProcesses.add(active);
+  if (runnerDisconnectCleanupRegistered || !process.connected) return;
+  runnerDisconnectCleanupRegistered = true;
+  process.once('disconnect', cleanupHarnessesAfterRunnerDisconnect);
+}
+
+/** Stops one tracked child once and releases its registration after termination settles. */
+function stopTrackedHarnessProcess(active: ActiveHarnessProcess): Promise<void> {
+  active.termination ??= stopProcess(active.child).then(
+    () => {
+      activeHarnessProcesses.delete(active);
+    },
+    (error: unknown) => {
+      active.termination = undefined;
+      throw error;
+    }
+  );
+  return active.termination;
+}
+
+/** Reaps every live harness fixture synchronously after the test runner relinquishes its worker. */
+function cleanupHarnessesAfterRunnerDisconnect(): void {
+  // A disconnecting worker can exit before promise continuations, so this final cleanup is
+  // synchronous. Only roots created here or explicitly handed over are disposable fixture state.
+  const failures: string[] = [];
+  for (const entry of [...activeHarnessProcesses]) {
+    activeHarnessProcesses.delete(entry);
+    if (entry.child.exitCode === null && entry.child.signalCode === null) {
+      try {
+        const delivered = entry.child.kill('SIGKILL');
+        if (!delivered && entry.child.exitCode === null && entry.child.signalCode === null) {
+          failures.push(`could not deliver SIGKILL to positive child PID ${entry.child.pid}`);
+        }
+      } catch (error) {
+        failures.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (entry.dataRootIdentity) {
+      try {
+        removeOwnedDataRoot(entry.dataRoot, entry.dataRootIdentity);
+      } catch (error) {
+        failures.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+  }
+  if (failures.length === 0) return;
+  for (const message of failures) {
+    try {
+      process.stderr.write(`NanoCore e2e runner-disconnect cleanup failed: ${message}\n`);
+    } catch {
+      // The disconnected runner may already have closed this reporting channel.
+    }
+  }
+  process.exitCode = 1;
+}
+
 const stderrFrameNames = new Map<string, string>();
 for (const file of [
   'runtime/goal-owner',
@@ -66,7 +152,17 @@ export async function startNanoCoreHarness(
   options: NanoCoreHarnessOptions = {}
 ): Promise<NanoCoreHarness> {
   const port = options.port ?? (await findOpenPort());
+  const createdDataRoot = options.dataRoot === undefined;
   const dataRoot = options.dataRoot ?? (await mkdtemp(join(tmpdir(), 'openkit-nanocore-e2e-')));
+  if (createdDataRoot) {
+    const identity = readDataRootIdentity(dataRoot);
+    if (!identity) throw new Error('Harness-created data root is not a directory.');
+    harnessCreatedDataRoots.set(dataRoot, identity);
+  }
+  const dataRootIdentity =
+    options.removeDataRootOnDisconnect === true
+      ? readDataRootIdentity(dataRoot)
+      : harnessCreatedDataRoots.get(dataRoot);
   const coreMode = options.coreMode ?? 'local';
   const env: NodeJS.ProcessEnv = {
     ...processEnv(),
@@ -100,21 +196,41 @@ export async function startNanoCoreHarness(
   const output = captureProcessOutput(child);
   const baseUrl = `http://127.0.0.1:${port}`;
 
+  if (child.pid === undefined || child.pid <= 0) {
+    if (!options.dataRoot) await removeDataRoot(dataRoot);
+    throw new Error('NanoCore harness could not record a positive child process id.');
+  }
+  const active: ActiveHarnessProcess = {
+    child,
+    dataRoot,
+    dataRootIdentity,
+  };
+  trackHarnessProcess(active);
+
   try {
     await waitForHealth(baseUrl, child, output);
   } catch (error) {
     // Failed-start tests retain caller-owned evidence but must never leak a writer.
-    await killProcess(child);
-    if (!options.dataRoot) await removeDataRoot(dataRoot);
+    activeHarnessProcesses.delete(active);
+    try {
+      await killProcess(child);
+    } finally {
+      if (!options.dataRoot) await removeDataRoot(dataRoot);
+      activeHarnessProcesses.delete(active);
+    }
     throw error;
   }
 
   return {
     baseUrl,
+    corePid: child.pid,
     dataRoot,
     startStderrFingerprint: output.startStderrFingerprint,
-    kill: () => killProcess(child),
-    stop: () => stopProcess(child),
+    kill: async () => {
+      await killProcess(child);
+      activeHarnessProcesses.delete(active);
+    },
+    stop: () => stopTrackedHarnessProcess(active),
   };
 }
 
@@ -161,11 +277,29 @@ export async function completeServerBootstrap(harness: NanoCoreHarness): Promise
   return body.token;
 }
 
-/**
- * Removes one temporary data root created by the harness.
- */
+/** Reads a directory incarnation without following a caller's replacement symlink. */
+function readDataRootIdentity(dataRoot: string): DataRootIdentity | undefined {
+  try {
+    const stat = lstatSync(dataRoot);
+    return stat.isDirectory() ? { dev: stat.dev, ino: stat.ino } : undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+/** Removes an owned directory only while its path still names the recorded incarnation. */
+function removeOwnedDataRoot(dataRoot: string, identity: DataRootIdentity): void {
+  const current = readDataRootIdentity(dataRoot);
+  if (current?.dev !== identity.dev || current.ino !== identity.ino) return;
+  rmSync(dataRoot, { force: true, recursive: true });
+  harnessCreatedDataRoots.delete(dataRoot);
+}
+
+/** Removes an explicitly supplied temporary root, but never a replacement of a harness-owned root. */
 export async function removeDataRoot(dataRoot: string): Promise<void> {
-  await rm(dataRoot, { force: true, recursive: true });
+  const identity = harnessCreatedDataRoots.get(dataRoot) ?? readDataRootIdentity(dataRoot);
+  if (identity) removeOwnedDataRoot(dataRoot, identity);
 }
 
 /**
@@ -426,27 +560,54 @@ async function waitForHealth(
 }
 
 /**
- * Terminates a spawned NanoCore process.
+ * Terminates a spawned NanoCore process within explicit TERM and KILL deadlines.
+ *
+ * @param process Positive-PID child recorded by this fixture's spawn call.
+ * @throws {Error} When signal delivery fails or the child remains live after both deadlines.
  */
-async function stopProcess(process: ChildProcessWithoutNullStreams): Promise<void> {
-  if (process.exitCode !== null || process.signalCode !== null) return;
-
-  const exited = new Promise<void>((resolve) => process.once('exit', () => resolve()));
-  const timeout = setTimeout(() => process.kill('SIGKILL'), 2_000);
-  process.kill('SIGTERM');
-  try {
-    await exited;
-  } finally {
-    clearTimeout(timeout);
-  }
+async function stopProcess(process: ChildProcess): Promise<void> {
+  await terminateProcessWithSignals(process, ['SIGTERM', 'SIGKILL']);
 }
 
-/** Immediately kills a spawned NanoCore process and waits for exit. */
+/** Immediately kills a spawned NanoCore process and waits for exit within an explicit deadline. */
 async function killProcess(process: ChildProcessWithoutNullStreams): Promise<void> {
-  if (process.exitCode !== null || process.signalCode !== null) return;
-  const exited = new Promise<void>((resolve) => process.once('exit', () => resolve()));
-  process.kill('SIGKILL');
-  await exited;
+  await terminateProcessWithSignals(process, ['SIGKILL']);
+}
+
+/** Delivers the bounded signal sequence only to the child recorded at fixture spawn. */
+async function terminateProcessWithSignals(
+  process: ChildProcess,
+  signals: NodeJS.Signals[]
+): Promise<void> {
+  for (const signal of signals) {
+    if (process.exitCode !== null || process.signalCode !== null) return;
+    const delivered = process.kill(signal);
+    if (!delivered && process.exitCode === null && process.signalCode === null) {
+      throw new Error(
+        `NanoCore harness could not deliver ${signal} to its positive child PID ${process.pid}.`
+      );
+    }
+    if (await waitForProcessExit(process, 2_000)) return;
+  }
+  throw new Error(
+    `NanoCore harness child PID ${process.pid} remained alive after the ${signals.join(' and ')} cleanup deadlines.`
+  );
+}
+
+/** Waits for a direct child exit without treating a cleanup deadline as success. */
+async function waitForProcessExit(process: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (process.exitCode !== null || process.signalCode !== null) return true;
+  return await new Promise((resolve) => {
+    const timeout = setTimeout(() => {
+      process.off('exit', exited);
+      resolve(false);
+    }, timeoutMs);
+    const exited = () => {
+      clearTimeout(timeout);
+      resolve(true);
+    };
+    process.once('exit', exited);
+  });
 }
 
 /**

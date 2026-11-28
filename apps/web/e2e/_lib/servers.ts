@@ -1,4 +1,5 @@
 import { type ChildProcessByStdio, spawn } from 'node:child_process';
+import { lstatSync } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -26,12 +27,16 @@ type HarnessChildProcess = ChildProcessByStdio<null, Readable, Readable>;
  * Running isolated web e2e stack.
  */
 export interface IsolatedWebStack {
+  /** Positive process id recorded when this fixture spawned NanoCore. */
+  corePid: number;
   /** Core HTTP base URL. */
   coreUrl: string;
   /** Temporary NanoCore data root. */
   dataRoot: string;
   /** Web HTTP base URL. */
   webUrl: string;
+  /** Positive process id recorded when this fixture spawned the Web server launcher. */
+  webPid: number;
   /** Restarts only NanoCore on the stack's existing port and data root. */
   restartCore(): Promise<void>;
   /** Stops all spawned processes and removes every stack-owned temporary root. */
@@ -85,7 +90,15 @@ export async function startIsolatedWebStack(
   const stackRoot = await mkdtemp(join(tmpdir(), 'openkit-web-e2e-'));
   const dataRoot = options.dataRoot ?? join(stackRoot, 'data-root');
   const fixtureRoot = join(stackRoot, 'fixture');
-  const cleanupRoots = options.dataRoot ? [dataRoot, stackRoot] : [stackRoot];
+  const cleanupRoots = new Map<string, { dev: number; ino: number }>();
+  cleanupRoots.set(stackRoot, lstatSync(stackRoot));
+  /** Removes only the directory incarnation captured at creation or explicit caller transfer. */
+  const removeCleanupRoot = async (root: string, identity: { dev: number; ino: number }) => {
+    const current = lstatSync(root, { throwIfNoEntry: false });
+    if (!current?.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino)
+      return;
+    await rm(root, { force: true, recursive: true });
+  };
   const webUrls = webPorts.map((port) => `http://127.0.0.1:${port}`);
   const mode = options.mode ?? 'local';
   let corePort = corePorts[0]!;
@@ -113,6 +126,11 @@ export async function startIsolatedWebStack(
       mkdir(fixtureRoot, { recursive: true }),
     ]);
 
+    if (options.dataRoot) {
+      const identity = lstatSync(dataRoot);
+      if (identity.isDirectory()) cleanupRoots.set(dataRoot, identity);
+    }
+
     if (mode === 'server' && !options.dataRoot) {
       await mkdir(join(dataRoot, 'config'), { recursive: true });
       await writeServerConfig();
@@ -126,7 +144,7 @@ export async function startIsolatedWebStack(
   } catch (error) {
     await Promise.allSettled([
       ...(assistantProvider ? [assistantProvider.stop()] : []),
-      ...cleanupRoots.map((root) => rm(root, { force: true, recursive: true })),
+      ...[...cleanupRoots].map(([root, identity]) => removeCleanupRoot(root, identity)),
     ]);
     throw error;
   }
@@ -203,7 +221,7 @@ export async function startIsolatedWebStack(
     ]);
     await Promise.all([
       ...(assistantProvider ? [assistantProvider.stop()] : []),
-      ...cleanupRoots.map((root) => rm(root, { force: true, recursive: true })),
+      ...[...cleanupRoots].map(([root, identity]) => removeCleanupRoot(root, identity)),
     ]);
   };
 
@@ -294,9 +312,15 @@ export async function startIsolatedWebStack(
     throw error;
   }
 
+  if (core.pid === undefined || core.pid <= 0 || web?.pid === undefined || web.pid <= 0) {
+    await stop();
+    throw new Error('Isolated Web stack could not record positive Core and Web child process ids.');
+  }
   return {
+    corePid: core.pid,
     coreUrl,
     dataRoot,
+    webPid: web.pid,
     webUrl,
     restartCore,
     stop,

@@ -7,7 +7,9 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -15,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import setupTemporaryDirectory from './support/vitest-global-setup.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const setup = join(root, 'tests/support/vitest-global-setup.mjs');
@@ -54,6 +57,33 @@ test('every Vitest configuration starts with the shared temporary-directory setu
   );
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
+
+for (const replacement of ['directory', 'symlink']) {
+  test(`temporary-directory teardown preserves a caller replacement ${replacement}`, () => {
+    const fixture = mkdtempSync(join(tmpdir(), 'vitest-root-ownership-'));
+    const teardown = setupTemporaryDirectory();
+    const runRoot = tmpdir();
+    try {
+      renameSync(runRoot, join(fixture, 'original'));
+      if (replacement === 'directory') mkdirSync(runRoot);
+      else {
+        const target = join(fixture, 'caller');
+        mkdirSync(target);
+        symlinkSync(target, runRoot, 'dir');
+      }
+      const marker = join(runRoot, 'caller-marker');
+      writeFileSync(marker, 'caller directory must survive');
+      teardown();
+      assert.equal(existsSync(runRoot), true);
+      assert.equal(readFileSync(marker, 'utf8'), 'caller directory must survive');
+      assert.equal(existsSync(join(fixture, 'original')), true);
+    } finally {
+      teardown();
+      rmSync(runRoot, { recursive: true, force: true });
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+}
 
 for (const projects of [false, true]) {
   for (const failing of [false, true]) {

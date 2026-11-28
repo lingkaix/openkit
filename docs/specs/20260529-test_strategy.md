@@ -253,7 +253,11 @@ Tests must not read from or write to a developer's persistent `data/` directory 
 
 Tests must not require global ports when dynamic ports are practical.
 
-Tests must clean up child processes even when assertions fail.
+Tests must clean up child processes after successful completion, assertion failure, and runner cancellation.
+
+Harness cleanup must act only on positively identified fixture-owned processes and must never target unrelated processes.
+
+Harness termination must be bounded, and each repeated run must start from clean fixture-owned state or report the cleanup failure explicitly.
 
 Tests must avoid wall-clock sleeps when they can wait on a state transition, HTTP response, SSE event, DOM condition, or process output.
 
