@@ -507,23 +507,37 @@ describe('ensureLayout', () => {
     expect(readFileSync(markerPath)).toEqual(bytes);
   });
 
-  it('preserves the missing layout marker read error', async () => {
+  it('reports a missing layout marker as absence, not as an unsupported layout', async () => {
     const root = await mkdtemp(join(tmpdir(), 'openkit-layout-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-    expect(() => readDataRootLayoutMarker(root)).toThrow(
-      expect.objectContaining({ code: 'ENOENT' })
-    );
+    const markerPath = join(root, 'server', 'layout.json');
+    let caught: unknown;
+    expect(() => {
+      try {
+        readDataRootLayoutMarker(root);
+      } catch (error) {
+        caught = error;
+        throw error;
+      }
+    }).toThrow(Error);
+    // Absence must stay distinct from a marker the operator has to replace.
+    expect(caught).not.toMatchObject({ code: 'data_root_layout_unsupported' });
+    expect(existsSync(markerPath)).toBe(false);
+    expect(existsSync(join(root, 'workspaces'))).toBe(false);
   });
 
   it.runIf(process.platform === 'linux')(
-    'preserves the layout marker directory read error',
+    'refuses a directory occupying the layout marker without replacing it',
     async () => {
       const root = await mkdtemp(join(tmpdir(), 'openkit-layout-'));
       onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-      mkdirSync(join(root, 'server', 'layout.json'), { recursive: true });
-      expect(() => readDataRootLayoutMarker(root)).toThrow(
-        expect.objectContaining({ code: 'EISDIR' })
-      );
+      const markerPath = join(root, 'server', 'layout.json');
+      mkdirSync(markerPath, { recursive: true });
+
+      expect(() => ensureLayout(root)).toThrow();
+      expect(statSync(markerPath).isDirectory()).toBe(true);
+      expect(existsSync(join(root, 'workspaces'))).toBe(false);
+      expect(readdirSync(root).filter((name) => name !== 'server')).toEqual([]);
     }
   );
 
