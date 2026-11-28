@@ -94,6 +94,8 @@ The package `test` command remains the full-suite command. Adding `-- <file>` to
 
 The isolated stack records cleanup-root device and inode identities and preserves caller replacements, including symlinks. `e2e/harness-process-cleanup.spec.ts` checks root replacement and runner cancellation; its process observer includes children spawned by every fixture thread without reading sibling arguments. The nested cancellation runner keeps its `outputDir` inside its disposable fixture root so Playwright cannot remove the outer runner's artifacts. The cancellation test checks that an outer artifact survives.
 
+Run `pnpm --filter @openkit/web exec playwright test e2e/names-routes-search.spec.ts` for the redirect and Search smoke. Search result checks first wait for the visible loading state to end because cross-Workspace results require an asynchronous server read; keyboard and result assertions remain separate from that wait.
+
 The local simulator fixture seeds only the current native RuntimeTarget readiness evidence after Core startup; retired scheduler baseline and capacity rows are not fixture prerequisites. Scheduler fixtures use the current FIFO admission schema and its closed denial reasons.
 
 Local Web specs that require an Assistant reply pass `withAssistant: true` to `startIsolatedWebStack`. The fixture confirms the context Policy as the local owner and serves a deterministic reply through a loopback Provider.

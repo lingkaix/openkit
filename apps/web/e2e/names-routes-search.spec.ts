@@ -151,6 +151,10 @@ test.describe('Search palette', () => {
     await page.keyboard.type('Quarterly');
     const dialog = page.getByRole('dialog', { name: 'Search' });
     const option = dialog.getByRole('menuitem', { name: THREAD_NAME, exact: true });
+    // Cross-Workspace results require the asynchronous server search to finish.
+    await expect(dialog.getByRole('status').filter({ hasText: 'Searching…' })).toBeHidden({
+      timeout: 30_000,
+    });
     await expect(option).toBeVisible();
     // Focus stays in the input; the arrow keys move the virtual focus between results.
     await page.keyboard.press('ArrowDown');
@@ -171,6 +175,9 @@ test.describe('Search palette', () => {
     await page.keyboard.press('Control+Enter');
     await expect(page).toHaveURL(/\/search\?q=Quarterly$/);
     await expect(page.getByRole('heading', { level: 1, name: 'Search' })).toBeVisible();
+    await expect(page.getByRole('status', { name: 'Loading', exact: true })).toBeHidden({
+      timeout: 30_000,
+    });
     const result = page.getByRole('link', { name: THREAD_NAME });
     await expect(result).toBeVisible();
     await expect(result.locator('mark')).toHaveText('Quarterly');
