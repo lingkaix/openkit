@@ -136,6 +136,20 @@ When an admitted Workspace lifecycle closes its exact canonical database before 
 
 A dependent close MUST bind the same Workspace identity, actual root, exact canonical App path and current inode, using only already-open children. Failed or unknown child close MUST prevent Workspace database close. App rollback MUST be one ordered owner publication: verify immutable candidate content before admission, then recheck path, inode, size and receipt before rename, directory synchronization and reopen.
 
+### Workspace Creation Staging
+
+Workspace creation staging is transitional storage for one unpublished Workspace candidate. It is not control authority, inventory, backup, export, or a readable projection. The creating operation owns the candidate until verified publication or discard. The candidate remains private working storage: unrelated operations MUST NOT read, reuse, complete, or publish it, and its canonical Workspace location MUST be absent before preparation begins. Ordinary discovery, inventory, admission, backup, export, and control access MUST NOT treat the private candidate as an existing Workspace.
+
+Before publication, the owning operation MUST prepare a complete candidate in private storage: Workspace configuration, the initial Knowledge Base binding and Notebook state, canonical Workspace control records, immutable Item and event payloads, verified Turn input content, and independently file-owned records required by the Workspace. The owning operation MUST verify committed authority records and immutable payload content by reading them back from the candidate before publication. Preparation MUST NOT publish partial effects outside the candidate except through the owning publication boundary.
+
+Every private storage handle used to prepare or verify the candidate MUST close before publication. The canonical control database for the published Workspace MUST NOT open before the candidate crosses the publication boundary.
+
+Publication is one owning durable boundary. It may begin only after complete preparation and verification. At that boundary, the complete candidate becomes canonical Workspace storage through one ordered publication, and candidate content and containing storage MUST be synchronized before publication is acknowledged as successful.
+
+Failure before publication publishes no Workspace and MUST discard the private candidate. Startup recovery MUST discard an abandoned pre-publication candidate before live admission. If the candidate becomes visible before final acknowledgement, visibility is not acknowledgement. The operation MUST NOT claim successful publication or assume discard. A candidate that has crossed into canonical visibility is no longer unpublished staging, MUST NOT be removed by staging cleanup, and is governed by ordinary published Workspace ownership and recovery.
+
+This category does not own staging for an individual record inside an already published Workspace. Record staging belongs to that record's owner, carries no Workspace creation authority, and MUST NOT create, replace, or discard Workspace creation state.
+
 ### Item Log Invariants
 
 The [progress consent](../decisions/20261027-inline_retained_work_bodies.md#progress-durability-consent) permits a later batched or latest-wins progress class only. Effects, decisions, user input, terminal outcomes, final messages and tool results MUST retain per-Item durability.
