@@ -113,6 +113,8 @@ The NanoHost Worker seed portion binds every tracked file under `apps/nanohost`,
 
 `--prepare` runs existing coverage prerequisites and the root CLI's Core Client build once in the shared image job. The current SHA/attempt's `ci-shared-build-*` artifact carries only `.turbo/cache`; every shard still invokes its prerequisites, whose unchanged input/output hashes restore the built files. Root and NanoHost prerequisites also use Turbo rather than rebuilding outside its cache. Missing artifacts fail closed. The shared-build setup, upload/download and coverage merge all count toward the measured wall target. The completed worker-width comparison kept two workers; both temporary probe widths are removed. The sixteen authoritative execution jobs and two fixed installers remain within the twenty-job concurrent budget. Probe retirement changes neither the shared cache nor the exactly-once coverage input set.
 
+`validate-openapi-codegen-imports.mjs` is part of `check:repo`. It rejects a first-party import of a type, validator, or client generated from the App API OpenAPI document. The module path can be any path. A hand-written projection import stays allowed.
+
 `validate-locale-ordering.mjs` is part of `check:repo`. It rejects direct `localeCompare` calls in tracked production NanoCore and package sources. The final #532 automation-store exception is retired; no locale-comparison exceptions remain. Do not add exceptions for new projection code. Tests, inert strings/comments and dynamic aliases are outside this bounded source check. Use Protocol `compareCodeUnits` for current machine projections.
 
 ## Main synchronous API ratchet

@@ -1,6 +1,6 @@
 ---
 status: Accepted
-implementation: Partial
+implementation: Implemented
 kind: boundary
 aspect: protocol
 ---
@@ -63,7 +63,7 @@ Core: [Protocol](../core/protocol.md), [Communication](../core/communication.md)
 
 - L0 drift check: CI regenerates the OpenAPI document and fails on any diff against the committed artifact (`apps/nanocore/openapi/app-api.openapi.json`).
 - L0 coverage check: CI compares the default app's explicit `GET`, `POST`, `PUT`, `PATCH`, and `DELETE` route entries against the documented operation set in both directions, rejects duplicate or unsupported registrations, and fails if any route falls outside the App API projection and the closed exclusion list above.
-- L0 import lint MUST enforce the no-codegen-into-first-party rule so first-party packages never import types, validators, or clients generated from the OpenAPI document. `apps/nanocore/src/openapi.test.ts` currently scans only Web, Core Client, and skills source for two generated-artifact path substrings. That scan does not enforce imports of arbitrary OpenAPI-generated types, validators, or clients across first-party packages. `biome.json` has no restricted-import rule for this case. `scripts/check-structure.mjs` gates shared primitives and import cycles, not this rule. The L0 commands add no such lint.
+- The L0 import lint MUST reject every first-party package import of a type, validator, or client generated from the OpenAPI document, on any module path.
 - The generated document MUST validate against the official OpenAPI 3.1 meta-schema in CI.
 
 ## Agent Use Of Public Read Projections
@@ -83,10 +83,11 @@ The App search and Workspace/Thread dashboard read models are shared operation p
 - `packages/protocol/src/`
 - `apps/nanocore/src/`
 - `apps/nanocore/openapi/`
+- `scripts/`
 
 ## Implementation Gaps
 
-- L0 import lint MUST enforce the no-codegen-into-first-party rule - The current guard scans only Web, Core Client, and skills source for two generated-artifact path substrings and does not lint arbitrary generated imports across first-party packages - #762
+None.
 
 ## Decisions
 

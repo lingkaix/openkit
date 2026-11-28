@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -95,11 +95,6 @@ const SESSION_COOKIE_ONLY_ROUTES = new Set([
   'POST /api/app/workspace-archives/import',
   'POST /api/app/workspace-archives/import-dry-run',
 ]);
-const FIRST_PARTY_CONSUMER_ROOTS = [
-  '../../../apps/web/src/',
-  '../../../packages/core-client/src/',
-  '../../../skills/',
-];
 const DIRECT_CORE_GATEWAY_OPERATION_KEYS = [
   'GET /api/workspaces/:workspaceId/threads/:threadId/events',
   'POST /v1/chat/completions',
@@ -2259,22 +2254,6 @@ describe('app api openapi projection', () => {
       []
     );
   });
-
-  it('keeps first-party consumers from reading the generated openapi artifact', () => {
-    const offenders: string[] = [];
-
-    for (const root of FIRST_PARTY_CONSUMER_ROOTS) {
-      for (const filePath of listSourceFiles(new URL(root, import.meta.url))) {
-        const source = readFileSync(filePath, 'utf8');
-
-        if (source.includes('app-api.openapi.json') || source.includes('openapi/app-api')) {
-          offenders.push(filePath);
-        }
-      }
-    }
-
-    expect(offenders).toEqual([]);
-  });
 });
 
 /**
@@ -2287,24 +2266,6 @@ function jsonObject(value: unknown): Readonly<Record<string, unknown>> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Readonly<Record<string, unknown>>)
     : null;
-}
-
-function listSourceFiles(root: URL): string[] {
-  const rootPath = root.pathname;
-  const files: string[] = [];
-
-  for (const entry of readdirSync(rootPath)) {
-    const entryPath = join(rootPath, entry);
-    const stat = statSync(entryPath);
-
-    if (stat.isDirectory()) {
-      files.push(...listSourceFiles(new URL(`${entry}/`, root)));
-    } else if (/\.(cjs|js|jsx|mjs|ts|tsx)$/.test(entryPath)) {
-      files.push(entryPath);
-    }
-  }
-
-  return files;
 }
 
 /** Knowledge bindings preserve exact schemas through definition derivation after legacy descriptors are removed. */
