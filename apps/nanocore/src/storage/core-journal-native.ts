@@ -2503,11 +2503,10 @@ type AttemptAbandonmentKeyInspection =
   | { readonly state: 'absent' | 'conflict' }
   | {
       readonly state: 'exact';
-      readonly coveredScopeRefs: readonly string[];
-      readonly originalExclusionRefs: readonly string[];
+      readonly receipt: ExecutionStepRef;
     };
 
-/** Compares the public key with its original decision before proof reconstruction can discard evidence. */
+/** Checks the complete public key and its committed Audit, fence, and release links without live peer proof. */
 function inspectAttemptAbandonmentRequestKey(
   db: CoreDb,
   input: ControlNanoHostAttemptAbandonmentInput
@@ -2552,11 +2551,53 @@ function inspectAttemptAbandonmentRequestKey(
     const remaining = summary.remaining as string[];
     if (new Set([...released, ...remaining]).size !== released.length + remaining.length)
       return { state: 'conflict' };
-    return {
-      state: 'exact',
-      coveredScopeRefs: released,
-      originalExclusionRefs: [...released, ...remaining],
-    };
+    const { grant } = retained.lease;
+    const receipt = { execution: grant.execution, stepId: `${terminalReleaseStepId}:${auditId}` };
+    const release = readExecutionJournalInvocation(db, receipt);
+    const ended = readExecutionJournalEndedStep(db, receipt);
+    if (
+      ended.state !== 'completed' ||
+      release.control.kind !== 'release' ||
+      release.control.attemptId !== grant.attemptId ||
+      release.control.operationId !== grant.operationId ||
+      release.control.workId !== grant.turnId ||
+      release.carriage.bindingRef !== grant.bindingRef ||
+      release.control.permittingDecisionRef !== auditId ||
+      !isDeepStrictEqual(release.control.actor, audit.actor) ||
+      !ended.control.outputRefs.includes(auditId) ||
+      !ended.control.outputRefs.includes(commandInputHash(audit))
+    )
+      return { state: 'conflict' };
+    // An Audit alone is not a release receipt. Require the original settled fence in its outputs.
+    const fences = db.sqlite
+      .prepare(`SELECT step_id AS stepId FROM control_execution_steps
+        WHERE execution_id=? AND json_extract(invocation_json,'$.carriage.kernelEvidence.kind')='fence'
+          AND json_extract(invocation_json,'$.carriage.kernelEvidence.intent.occurrenceKey')=? LIMIT 2`)
+      .all(
+        grant.execution.executionId,
+        `worker-terminal-release:${grant.operationId}:${auditId}`
+      ) as {
+      stepId: string;
+    }[];
+    if (fences.length !== 1) return { state: 'conflict' };
+    const fence = readExecutionJournalInvocation(db, {
+      execution: grant.execution,
+      stepId: fences[0]!.stepId,
+    }).carriage.kernelEvidence;
+    if (
+      fence?.kind !== 'fence' ||
+      !isDeepStrictEqual(fence.intent.target, grant) ||
+      !isDeepStrictEqual(fence.proof.coveredScopeRefs, released) ||
+      fence.intent.requestId !== fences[0]!.stepId
+    )
+      return { state: 'conflict' };
+    const fenced = inspectKernelExecutionEvidence(db, fence.intent, false);
+    if (
+      fenced.state !== 'settled' ||
+      !ended.control.outputRefs.includes(fenced.receipt.receiptDigest)
+    )
+      return { state: 'conflict' };
+    return { state: 'exact', receipt };
   } catch {
     return { state: 'conflict' };
   }
@@ -2566,11 +2607,7 @@ function inspectAttemptAbandonmentRequestKey(
 function readCoreNanoHostAttemptAbandonment(
   db: CoreDb,
   input: ControlNanoHostAttemptAbandonmentInput,
-  readers: { readonly native: FinalNativeReader; readonly workspace: WorkspaceDb },
-  originalDecision?: {
-    readonly coveredScopeRefs: readonly string[];
-    readonly originalExclusionRefs: readonly string[];
-  }
+  readers: { readonly native: FinalNativeReader; readonly workspace: WorkspaceDb }
 ): {
   input: NanoHostRecoveryReleaseInput;
   readProof: () => NanoHostRecoveryReleaseInput['proof'] | null;
@@ -2590,15 +2627,13 @@ function readCoreNanoHostAttemptAbandonment(
     return null;
   const root = readExecutionJournalRoot(db, grant.execution);
   const requested = input.scopes.map(({ scopeRef }) => scopeRef);
-  const ownedScopeRefs = originalDecision?.originalExclusionRefs ?? root.exclusionRefs;
+  const ownedScopeRefs = root.exclusionRefs;
   if (
     new Set(requested).size !== requested.length ||
     requested.some((scopeRef) => !ownedScopeRefs.includes(scopeRef))
   )
     return null;
-  const coveredScopeRefs = originalDecision
-    ? [...originalDecision.coveredScopeRefs]
-    : root.exclusionRefs.filter((scopeRef) => requested.includes(scopeRef));
+  const coveredScopeRefs = root.exclusionRefs.filter((scopeRef) => requested.includes(scopeRef));
   const selection = normalizedAttemptAbandonmentSelection(input);
   if (!selection) return null;
   const session = getWorkerBackendSession({ sqlite: readers.native }, attempt.attemptId);
@@ -2784,32 +2819,16 @@ export function applyCoreNanoHostAttemptAbandonmentInDb(
   requireCurrentDeploymentAdmin(db, authorityActor);
   const key = inspectAttemptAbandonmentRequestKey(db, input);
   if (key.state === 'conflict') return { state: 'conflict', refusal: 'idempotency_key_conflict' };
+  if (key.state === 'exact') return { state: 'settled', receipt: key.receipt };
   const retained = readRetainedNanoHostSubmission(db, input.attemptId);
   if (!retained) return { state: 'unknown' };
   if (
-    key.state !== 'exact' &&
     readExecutionJournalRoot(db, retained.lease.grant.execution).revision !== input.expectedRevision
   )
     return { state: 'conflict', refusal: 'revision_conflict' };
-  const original = readCoreNanoHostAttemptAbandonment(
-    db,
-    input,
-    readers,
-    key.state === 'exact'
-      ? {
-          coveredScopeRefs: key.coveredScopeRefs,
-          originalExclusionRefs: key.originalExclusionRefs,
-        }
-      : undefined
-  );
-  if (!original)
-    return key.state === 'exact'
-      ? { state: 'conflict', refusal: 'idempotency_key_conflict' }
-      : { state: 'unknown' };
-  const result = releaseCoreNanoHostRecoveryInDb(db, original.input, original.readProof, readers);
-  return key.state === 'exact' && result.state !== 'settled'
-    ? { state: 'conflict', refusal: 'idempotency_key_conflict' }
-    : result;
+  const original = readCoreNanoHostAttemptAbandonment(db, input, readers);
+  if (!original) return { state: 'unknown' };
+  return releaseCoreNanoHostRecoveryInDb(db, original.input, original.readProof, readers);
 }
 
 /** Builds the recovery decision only from the pinned peers of the existing release command. */
