@@ -62,6 +62,7 @@ import {
 import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
+  isNanoHostPhysicalEpoch,
   type NanoHostRuntimeTargetRecord,
 } from './nanohost-runtime-target-records.js';
 import { readPendingRequest } from './pending-requests.js';
@@ -671,7 +672,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
             !target.ready ||
             !target.freshEmpty ||
             !target.physicalEpoch ||
-            !/^[0-9a-f]{64}$/.test(target.physicalEpoch) ||
+            !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
             target.physicalEpoch === session.originPhysicalEpoch
           )
             continue;

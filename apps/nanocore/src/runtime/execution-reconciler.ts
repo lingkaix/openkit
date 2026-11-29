@@ -23,7 +23,10 @@ import {
   createNanoHostEffectRequest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
-import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
+import {
+  isNanoHostPhysicalEpoch,
+  NanoHostCleanupFencePendingError,
+} from './nanohost-runtime-target-records.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance-backend.js';
@@ -231,7 +234,7 @@ export class ExecutionReconciler {
       target.ready &&
       target.freshEmpty &&
       target.physicalEpoch &&
-      /^[0-9a-f]{64}$/.test(target.physicalEpoch) &&
+      isNanoHostPhysicalEpoch(target.physicalEpoch) &&
       target.physicalEpoch !== session.originPhysicalEpoch;
     if (residentBinding !== undefined && (deleted || absent)) {
       const resident = nanoHost.readResident(residentBinding);
@@ -339,7 +342,7 @@ export class ExecutionReconciler {
       !target.freshEmpty ||
       target.deploymentId !== session.deploymentId ||
       !target.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(target.physicalEpoch)
+      !isNanoHostPhysicalEpoch(target.physicalEpoch)
     )
       throw new NanoHostCleanupFencePendingError();
     if (target.physicalEpoch !== session.originPhysicalEpoch)

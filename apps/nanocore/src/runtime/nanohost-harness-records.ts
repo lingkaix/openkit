@@ -61,6 +61,7 @@ import {
 import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
+  isNanoHostPhysicalEpoch,
   type NanoHostRuntimeTargetRecord,
 } from './nanohost-runtime-target-records.js';
 import {
@@ -307,8 +308,8 @@ export function requireReleasedLoginPredecessor(
       !oldTarget.predecessorFenced ||
       !oldTarget.freshEmpty ||
       !oldTarget.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(oldTarget.physicalEpoch) ||
-      !/^[0-9a-f]{64}$/.test(domain.originPhysicalEpoch)
+      !isNanoHostPhysicalEpoch(oldTarget.physicalEpoch) ||
+      !isNanoHostPhysicalEpoch(domain.originPhysicalEpoch)
     )
       refuse();
     if (
@@ -604,11 +605,7 @@ export function createNanoHostHarnessRuntime(
   if (!/^sha256:[0-9a-f]{64}$/.test(input.imageDigest)) {
     throw new Error('NanoHost image digest is invalid.');
   }
-  if (
-    !/^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
-      input.originPhysicalEpoch
-    )
-  ) {
+  if (!isNanoHostPhysicalEpoch(input.originPhysicalEpoch)) {
     throw new Error('NanoHost Sandbox physical Epoch origin is invalid.');
   }
   if (
@@ -2630,7 +2627,7 @@ export function readNanoHostRecoveredHarnessClose(
     !target.freshEmpty ||
     !target.predecessorFenced ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch)
+    !isNanoHostPhysicalEpoch(target.physicalEpoch)
   )
     return null;
   const command = requireHarnessCloseCommand(harness);
