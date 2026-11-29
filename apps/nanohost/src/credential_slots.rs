@@ -3,15 +3,16 @@
 //! Owns the stable A/B credential slots outside Runtime Epoch identity: writing
 //! and reading `0600` service credential files and their non-secret companion
 //! metadata, and selecting the usable higher issuance-generation material for
-//! the configured NanoHost identity and deployment.
+//! the registered Core-issued Host identity and configured deployment.
 //!
 //! This module is the S-2b-2 credential owner under the NanoCore-session role
 //! boundary. It does not open a NanoCore session, perform TLS, fall back after
 //! authentication rejection, search outside the two declared slots, or invent a
 //! second secret format.
 //!
-//! The selection and write APIs are intentionally unused by `main` until a later
-//! session lease consumes them; dead_code is allowed until that consumer lands.
+//! The service resolves the canonical Host from usable declared companions before
+//! exact slot matching. The configured name never supplies identity authority;
+//! NanoCore still verifies the Token and the native client checks its exact reply binding.
 
 #![allow(dead_code)]
 
@@ -43,10 +44,10 @@ pub struct SlotPairPaths {
     pub slot_b_companion: PathBuf,
 }
 
-/// Configured NanoHost identity and deployment used to filter companion metadata.
+/// Exact identity and deployment context used to filter companion metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialSelectionContext {
-    /// Configured NanoHost identity id.
+    /// Expected registered Host identity when selecting a credential.
     pub identity_id: String,
     /// Declared deployment id.
     pub deployment_id: String,
@@ -147,6 +148,76 @@ pub fn select_usable_credential(
         service_uid,
     );
     select_from_usable_slots(slot_a, slot_b)
+}
+
+/// Resolves the Core-issued Host from usable declared slots for exactly one deployment.
+///
+/// The configured name supplies no identity. Conflicting canonical Hosts fail closed,
+/// and the caller must still select with this exact context and verify Core admission.
+/// No old named identity is imported or retained as an alias.
+pub fn registered_host_context(
+    paths: &SlotPairPaths,
+    deployment_id: &str,
+) -> Option<CredentialSelectionContext> {
+    let _lock = SlotPairLock::acquire(paths).ok()?;
+    #[cfg(unix)]
+    let service_uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let service_uid = 0;
+    let mut registered = None;
+    for (slot, secret_path, companion_path) in [
+        (
+            CredentialSlot::A,
+            &paths.slot_a_secret,
+            &paths.slot_a_companion,
+        ),
+        (
+            CredentialSlot::B,
+            &paths.slot_b_secret,
+            &paths.slot_b_companion,
+        ),
+    ] {
+        let Some(companion) = read_service_slot_file(companion_path, service_uid)
+            .and_then(|contents| parse_companion_metadata(&contents))
+        else {
+            continue;
+        };
+        if companion.deployment_id != deployment_id
+            || !canonical_host_identity(&companion.identity_id)
+        {
+            continue;
+        }
+        let context = CredentialSelectionContext {
+            identity_id: companion.identity_id,
+            deployment_id: companion.deployment_id,
+        };
+        if load_usable_slot(slot, secret_path, companion_path, &context, service_uid).is_none() {
+            continue;
+        }
+        if registered.as_ref().is_some_and(|prior| prior != &context) {
+            return None;
+        }
+        registered = Some(context);
+    }
+    registered
+}
+
+/// Admits only the independent Host UUIDv7 shape at the companion boundary.
+fn canonical_host_identity(value: &str) -> bool {
+    let Some(uuid) = value.strip_prefix("host_") else {
+        return false;
+    };
+    let bytes = uuid.as_bytes();
+    bytes.len() == 36
+        && bytes[14] == b'7'
+        && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_digit() || matches!(*byte, b'a'..=b'f')
+            }
+        })
 }
 
 /// Chooses among at most two independently loaded usable slots.
@@ -872,6 +943,101 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Startup obtains identity from the safe companion, then keeps exact slot matching.
+    #[test]
+    fn resolves_only_a_core_issued_host_for_the_configured_deployment() {
+        let fixture = Fixture::new();
+        let context = CredentialSelectionContext {
+            identity_id: "host_00000000-0000-7001-8000-000000000001".to_string(),
+            deployment_id: DEPLOYMENT.to_string(),
+        };
+        write_credential_slot(
+            &fixture.paths,
+            CredentialSlot::A,
+            &SlotWriteMaterial {
+                token_id: "tok_a".to_string(),
+                issuance_generation: 1,
+                identity_id: context.identity_id.clone(),
+                deployment_id: context.deployment_id.clone(),
+                secret: SECRET_A.to_string(),
+            },
+        )
+        .expect("write fixture slot");
+        assert!(matches!(
+            select_usable_credential(&fixture.paths, &fixture.context),
+            SelectedCredential::Empty
+        ));
+        let registered =
+            registered_host_context(&fixture.paths, DEPLOYMENT).expect("registered Host");
+        assert!(registered == context);
+        assert!(matches!(
+            select_usable_credential(&fixture.paths, &registered),
+            SelectedCredential::Usable {
+                slot: CredentialSlot::A,
+                ..
+            }
+        ));
+        assert!(registered_host_context(&fixture.paths, "another-deployment").is_none());
+    }
+
+    /// Neither old names nor conflicting canonical Host companions supply startup authority.
+    #[test]
+    fn rejects_old_named_and_conflicting_registered_host_companions() {
+        let fixture = Fixture::new();
+        for identity in [
+            IDENTITY,
+            "host_00000000-0000-5001-8000-000000000001",
+            "host_00000000-0000-7001-c000-000000000001",
+            "host_00000000-0000-7001-8000-00000000000A",
+        ] {
+            let context = CredentialSelectionContext {
+                identity_id: identity.to_string(),
+                deployment_id: DEPLOYMENT.to_string(),
+            };
+            write_credential_slot(
+                &fixture.paths,
+                CredentialSlot::A,
+                &SlotWriteMaterial {
+                    token_id: "tok_a".to_string(),
+                    issuance_generation: 1,
+                    identity_id: context.identity_id,
+                    deployment_id: context.deployment_id,
+                    secret: SECRET_A.to_string(),
+                },
+            )
+            .expect("write fixture slot");
+            assert!(registered_host_context(&fixture.paths, DEPLOYMENT).is_none());
+        }
+        for (slot, identity, generation, secret) in [
+            (
+                CredentialSlot::A,
+                "host_00000000-0000-7001-8000-000000000001",
+                1,
+                SECRET_A,
+            ),
+            (
+                CredentialSlot::B,
+                "host_00000000-0000-7001-8000-000000000002",
+                2,
+                SECRET_B,
+            ),
+        ] {
+            write_credential_slot(
+                &fixture.paths,
+                slot,
+                &SlotWriteMaterial {
+                    token_id: "tok_fixture".to_string(),
+                    issuance_generation: generation,
+                    identity_id: identity.to_string(),
+                    deployment_id: DEPLOYMENT.to_string(),
+                    secret: secret.to_string(),
+                },
+            )
+            .expect("write fixture slot");
+        }
+        assert!(registered_host_context(&fixture.paths, DEPLOYMENT).is_none());
     }
 
     #[test]

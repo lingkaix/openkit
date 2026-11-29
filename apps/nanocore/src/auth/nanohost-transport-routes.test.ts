@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import {
   existsSync,
   mkdirSync,
@@ -7,6 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -19,12 +21,14 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createCoreClient } from '../../../../packages/core-client/src/index.js';
 import { listServerAuditEvents } from '../audit-events.js';
 import { createBootReadinessSnapshot } from '../bootstrap/readiness.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import type {
   AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   RecordNanoHostRuntimeTargetConnectionCloseInput,
   UpsertNanoHostRuntimeTargetInput,
 } from '../runtime/nanohost-runtime-target.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target.js';
 import { mutateNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { createDataRootAdminOperationImplementations } from '../storage/data-root-admin-operations.js';
@@ -43,7 +47,11 @@ import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
 import { createOpenKitAccessTokenRecord } from './access-token-store.js';
 import type { BetterAuthServer } from './middleware.js';
 import * as nanoHostOperations from './nanohost-operations.js';
-import { createNanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
+import transportRevision from './nanohost-transport-revision.json' with { type: 'json' };
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from './nanohost-transport-session.js';
 import {
   createNanoHostTransportTokenRecord,
   revokeNanoHostTransportTokenRecord,
@@ -200,7 +208,7 @@ function configuredNanoHost(slotRoot: string) {
       },
     },
     deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
-    identityId: 'integration_nanohost_primary',
+    identityId: 'host_00000000-0000-7001-8000-000000000001',
     rendezvousUrl: 'https://nanocore.example:8443',
   };
 }
@@ -553,12 +561,157 @@ describe('NanoHost transport App API safe-sink routes', () => {
     }
   });
 
+  it.each(['ready', 'pending-successor', 'registration-read-failed'] as const)(
+    'reload fences the Core-issued Host with a %s connection',
+    async (state) => {
+      const f = await administrationFixture();
+      const authority = createNanoHostTransportSessionAuthority();
+      const clients: ReturnType<typeof connect>[] = [];
+      const connections: object[] = [];
+      let server: ReturnType<typeof createServer> | undefined;
+      try {
+        const enrolled = await f.client.operations['nanohost.enroll']({
+          targetSlot: 'A',
+          expiresAt: '2999-01-01T00:00:00.000Z',
+        });
+        expect(enrolled.identityId === f.config.identityId).toBe(false);
+        mkdirSync(join(f.dataRoot, 'config'), { recursive: true });
+        const configPath = join(f.dataRoot, 'config', 'server.jsonc');
+        const writeConfig = (credentialRef: string) =>
+          writeFileSync(
+            configPath,
+            JSON.stringify({ schemaVersion: 1, nanohost: { ...f.config, credentialRef } })
+          );
+        writeConfig(f.config.credentialRef);
+        const manager = createRuntimeConfigManager({ dataRoot: f.dataRoot });
+        const app = createApp({
+          coreDb: f.coreDb,
+          dataRoot: f.dataRoot,
+          mode: 'server',
+          nanoHostStorage: f.nanoHostStorage,
+          runtimeConfigManager: manager,
+          nanohostTransportSessionAuthority: authority,
+        });
+        server = createServer(async (request, response) => {
+          connections.push(readNanoHostPhysicalConnectionContext(request)!);
+          const result = await app.fetch(
+            new Request('http://fixture/api/nanohost/transport/session/admit', {
+              method: 'POST',
+              headers: {
+                authorization: String(request.headers.authorization),
+                'content-type': 'application/json',
+                'x-openkit-nanohost-transport-revision': String(transportRevision),
+              },
+              body: '{}',
+            }),
+            { incoming: request }
+          );
+          response.writeHead(result.status).end(await result.text());
+        });
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const address = server.address();
+        if (!address || typeof address === 'string')
+          throw new Error('Missing reload test address.');
+        const admit = async () => {
+          const client = connect(`http://127.0.0.1:${address.port}`);
+          clients.push(client);
+          const request = client.request({
+            ':method': 'POST',
+            ':path': '/',
+            authorization: `Bearer ${readFileSync(f.config.credentialSlots.A.secretPath, 'utf8').trim()}`,
+          });
+          let status: unknown;
+          request.on('response', (headers) => {
+            status = headers[':status'];
+          });
+          request.resume();
+          request.end('{}');
+          await once(request, 'end');
+          expect(status).toBe(200);
+        };
+        await admit();
+        expect(authority.mayCarryWork(connections[0]!)).toBe(true);
+        await readyFixtureTarget(f.coreDb, {
+          targetId: f.config.identityId,
+          identityId: enrolled.identityId,
+          deploymentId: f.config.deploymentId,
+          observedAt: new Date().toISOString(),
+          connectionGeneration: 1,
+          predecessorFenced: true,
+          ready: true,
+          freshEmpty: true,
+          physicalEpoch: 'a'.repeat(64),
+        });
+        const target = () =>
+          getNanoHostRuntimeTarget(
+            { sqlite: nativeFixtures.get(f.coreDb)!.sqlite },
+            f.config.identityId
+          );
+        expect(target()?.ready).toBe(true);
+        if (state !== 'ready') {
+          await admit();
+          expect(authority.mayCarryWork(connections[1]!)).toBe(false);
+        }
+        writeConfig('nanohost-transport:changed');
+        const beforeReload = target();
+        if (state === 'registration-read-failed') {
+          const reader = f.nanoHostStorage.value.owner.read((sqlite) => sqlite);
+          if (reader.state !== 'ready') throw new Error('Reload fixture reader unavailable.');
+          const prepare = reader.value.prepare.bind(reader.value);
+          let refused = 0;
+          const fault = vi.spyOn(reader.value, 'prepare').mockImplementation((sql: string) => {
+            if (sql.includes('SELECT identity_id FROM nanohost_integration_identities')) {
+              refused++;
+              throw new Error('Synthetic registration read failure.');
+            }
+            return prepare(sql);
+          });
+          try {
+            await expect(manager.reload({ mode: 'safe' })).rejects.toThrow();
+            expect(refused).toBe(1);
+          } finally {
+            fault.mockRestore();
+          }
+        } else {
+          await manager.reload({ mode: 'safe' });
+        }
+        expect(authority.mayCarryWork(connections[0]!)).toBe(false);
+        expect(authority.authoritativeGeneration(enrolled.identityId)).toBeNull();
+        if (state === 'registration-read-failed') {
+          expect(JSON.stringify(target()) === JSON.stringify(beforeReload)).toBe(true);
+        } else {
+          expect(target()?.ready).toBe(false);
+          expect(target()?.freshEmpty).toBe(false);
+          expect(target()?.physicalEpoch).toBeNull();
+        }
+        if (state !== 'ready') {
+          await authority.closePhysicalConnection(connections[0]!);
+          expect(authority.mayCarryWork(connections[1]!)).toBe(false);
+          expect(authority.authoritativeGeneration(enrolled.identityId)).toBeNull();
+        }
+      } finally {
+        // Join the same Native owner's close publications in order before socket destruction.
+        for (const connection of connections) await authority.closePhysicalConnection(connection);
+        await authority.closeAllPhysicalConnections();
+        for (const client of clients) client.destroy();
+        if (server?.listening) {
+          server.close();
+          await once(server, 'close');
+        }
+        await shutdownControlStoreWorkerClient();
+        f.coreDb.sqlite.close();
+      }
+    }
+  );
+
   it.each(['active', 'decommissioned'] as const)(
     'does not import an old %s registration through the configured name',
     async (status) => {
       const f = await administrationFixture();
       try {
         const sqlite = nativeFixtures.get(f.coreDb)!.sqlite;
+        const legacyIdentityId = 'integration_old_named_registration';
         sqlite
           .prepare(
             `INSERT INTO nanohost_integration_identities
@@ -566,7 +719,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
              VALUES (?, ?, ?, ?, ?)`
           )
           .run(
-            f.config.identityId,
+            legacyIdentityId,
             f.config.deploymentId,
             status,
             '2026-01-01T00:00:00.000Z',
@@ -584,12 +737,24 @@ describe('NanoHost transport App API safe-sink routes', () => {
           )
         );
         expect(response.status).toBe(409);
+        const issue = await f.app.request(
+          ...operationRequest(
+            'nanohost.token-issue',
+            {},
+            {
+              method: 'POST',
+              headers: f.headers,
+              body: JSON.stringify({ targetSlot: 'A', expiresAt: '2999-01-01T00:00:00.000Z' }),
+            }
+          )
+        );
+        expect(issue.status).toBe(409);
         expect(
           sqlite
             .prepare(
               'SELECT COUNT(*) AS count FROM nanohost_integration_identities WHERE identity_id = ? AND status = ?'
             )
-            .get(f.config.identityId, status)
+            .get(legacyIdentityId, status)
         ).toEqual({ count: 1 });
         expect(
           sqlite.prepare('SELECT COUNT(*) AS count FROM nanohost_transport_tokens').get()
@@ -1617,7 +1782,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       writeFileSync(blocked, 'not-a-directory');
       insertActiveNanoHostIdentity(
         coreDb,
-        'integration_nanohost_primary',
+        'host_00000000-0000-7001-8000-000000000001',
         'dep_00000000-0000-7bdd-bdc3-910a52eaec87'
       );
       const admin = createOpenKitAccessTokenRecord(coreDb, {

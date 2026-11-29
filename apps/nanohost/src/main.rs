@@ -194,6 +194,22 @@ fn parse_nanohost_session_inputs(
     })
 }
 
+/// Selects the registered Host from declared deployment slots, never from the configured name.
+fn registered_session_credentials(
+    inputs: &NanoHostSessionInputs,
+) -> Option<(
+    CredentialSelectionContext,
+    nanocore_session::CredentialPresentationOutcome,
+)> {
+    let context = credential_slots::registered_host_context(
+        &inputs.slot_paths,
+        &inputs.selection_context.deployment_id,
+    )?;
+    let presentation =
+        nanocore_session::select_and_present_credential(&inputs.slot_paths, &context);
+    Some((context, presentation))
+}
+
 /// One completed effect retained until its matching result is acknowledged.
 enum ExecutedEffectResult {
     /// Existing bounded JSON result, including the exact optional-export absence fact.
@@ -1132,16 +1148,11 @@ async fn run_sessions(
     mut fence_started: Option<SystemTime>,
     initial_startup_deadline: tokio::time::Instant,
 ) -> Result<(), NanoHostRunFailure> {
-    let selection_context = session_inputs.selection_context.clone();
     let route_projection = coordinator.outer_route_projection();
     let mut reconnect_after = None;
     let mut initial_startup_deadline = Some(initial_startup_deadline);
     let mut pending_result: Option<(PolledEffectCommand, ExecutedEffectResult)> = None;
     loop {
-        let presentation = nanocore_session::select_and_present_credential(
-            &session_inputs.slot_paths,
-            &selection_context,
-        );
         let terminal_connect = |reason| {
             OuterSessionFailure::terminal(
                 OuterSessionStage::Connect,
@@ -1150,6 +1161,11 @@ async fn run_sessions(
                 reason,
             )
             .with_reconnect_after(reconnect_after)
+        };
+        let Some((selection_context, presentation)) =
+            registered_session_credentials(&session_inputs)
+        else {
+            return Err(terminal_connect("outer-session credential unavailable").into());
         };
         let (io, startup_deadline) = loop {
             // Outage retries preserve a healthy Epoch; each successor attempt gets one budget.
@@ -1740,6 +1756,56 @@ mod tests {
     use crate::epoch_coordinator::{RuntimeBackend, configured_backend};
     use crate::nanocore_session::{OuterSessionFailure, OuterSessionOperation, OuterSessionStage};
 
+    /// Subprocess fixture for the real Core enrollment regression, not a standalone oracle.
+    ///
+    /// The Core test always supplies its fixture and verifies actual admission counts.
+    /// Like the existing slot subprocess fixtures, ordinary Cargo runs do not supply a peer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn core_enrollment_client_fixture() {
+        let Ok(path) = std::env::var("OPENKIT_CORE_ENROLLMENT_FIXTURE") else {
+            return;
+        };
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read enrollment fixture"))
+                .expect("parse enrollment fixture");
+        let environment: BTreeMap<String, String> = serde_json::from_value(
+            fixture
+                .get("environment")
+                .expect("fixture environment")
+                .clone(),
+        )
+        .expect("parse fixture environment");
+        let inputs = parse_nanohost_session_inputs(&environment).expect("valid session inputs");
+        // Reuse the existing inert coordinator fixture: no daemon, backend, or container starts.
+        let root = std::path::Path::new(&path)
+            .parent()
+            .expect("fixture parent")
+            .join("native-client-runtime-fixture");
+        std::fs::create_dir_all(&root).expect("create native fixture root");
+        let (coordinator, _) =
+            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
+        let result = super::run_sessions(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+        match result {
+            // The Core test stops the service only after the native client validates admission.
+            // This is a deliberate out-of-scope readiness refusal, not readiness acceptance.
+            Err(NanoHostRunFailure::OuterSession(failure))
+                if failure.reason() == "outer-session readiness rejected"
+                    && failure.status() == Some(409) => {}
+            Err(NanoHostRunFailure::OuterSession(failure)) => panic!(
+                "native client refused: {} status={:?}",
+                failure.reason(),
+                failure.status()
+            ),
+            _ => panic!("native service must reach the post-admission boundary"),
+        }
+    }
+
     /// Only proved cleanup or pre-helper refusal can settle an import as effect-local failure.
     #[test]
     fn import_failure_settlement_requires_definite_local_proof() {
@@ -1782,7 +1848,10 @@ mod tests {
     /// Returns the exact non-secret execution-host environment projection.
     fn valid_nanohost_environment() -> BTreeMap<String, String> {
         [
-            ("OPENKIT_NANOHOST_IDENTITY_ID", "integration_nanohost_main"),
+            (
+                "OPENKIT_NANOHOST_IDENTITY_ID",
+                "host_00000000-0000-7001-8000-000000000001",
+            ),
             ("OPENKIT_NANOHOST_DEPLOYMENT_ID", "deployment-main"),
             (
                 "OPENKIT_NANOHOST_NANOCORE_RENDEZVOUS_URL",
@@ -2006,7 +2075,7 @@ mod tests {
                                 let payload = if path.ends_with("/session/admit") {
                                     Some(
                                         serde_json::json!({"connectionGeneration": 1, "deploymentId": "deployment-main",
-                                        "identityId": "integration_nanohost_main", "mayCarryWork": true, "role": "authoritative"}),
+                                        "identityId": "host_00000000-0000-7001-8000-000000000001", "mayCarryWork": true, "role": "authoritative"}),
                                     )
                                 } else if is_create_result {
                                     assert_eq!(
@@ -2232,7 +2301,7 @@ mod tests {
                     let payload = if path.ends_with("/session/admit") {
                         Some(serde_json::json!({
                             "connectionGeneration": 1, "deploymentId": "deployment-main",
-                            "identityId": "integration_nanohost_main", "mayCarryWork": true, "role": "authoritative"
+                            "identityId": "host_00000000-0000-7001-8000-000000000001", "mayCarryWork": true, "role": "authoritative"
                         }))
                     } else if path.ends_with("/sandbox.create/result") {
                         assert!(clean, "uncertain cleanup cannot publish a definite result");
@@ -2369,8 +2438,6 @@ mod tests {
     /// Exercises the actual TCP timeout arm and production invalidation export without host effects.
     #[tokio::test]
     async fn tcp_startup_deadline_exports_epoch_creation_failure() {
-        use crate::credential_slots::SlotPairPaths;
-        use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
         use tokio::net::{TcpSocket, TcpStream};
 
         struct FixtureRoot(std::path::PathBuf);
@@ -2396,22 +2463,8 @@ mod tests {
             "fixture must prove a pending TCP connection before paused time starts"
         );
         let url = format!("https://{address}");
-        let inputs = super::NanoHostSessionInputs {
-            rebuild_marker: root.0.join("fence-started"),
-            transport: prepare_verified_session_transport(&url, &TlsTrustMaterial::Platform)
-                .unwrap(),
-            rendezvous_url: url,
-            slot_paths: SlotPairPaths {
-                slot_a_secret: root.0.join("absent-a"),
-                slot_a_companion: root.0.join("absent-a-metadata"),
-                slot_b_secret: root.0.join("absent-b"),
-                slot_b_companion: root.0.join("absent-b-metadata"),
-            },
-            selection_context: super::CredentialSelectionContext {
-                identity_id: "fixture-host".into(),
-                deployment_id: "fixture-deployment".into(),
-            },
-        };
+        std::fs::create_dir_all(&root.0).unwrap();
+        let inputs = loopback_session_inputs(&root.0, &url);
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
         let reports = coordinator.fixture_invalidation_reports(&root.0);
@@ -2552,7 +2605,7 @@ mod tests {
                     assert_eq!(bytes, b"{}");
                     let body = serde_json::json!({
                         "connectionGeneration": generation, "deploymentId": "deployment-main",
-                        "identityId": "integration_nanohost_main", "mayCarryWork": true, "role": "authoritative"
+                        "identityId": "host_00000000-0000-7001-8000-000000000001", "mayCarryWork": true, "role": "authoritative"
                     });
                     let mut response = respond
                         .send_response(
@@ -2745,7 +2798,7 @@ mod tests {
                     assert_eq!(bytes, b"{}");
                     let payload = serde_json::json!({
                         "connectionGeneration": 1, "deploymentId": "deployment-main",
-                        "identityId": "integration_nanohost_main", "mayCarryWork": true, "role": "authoritative"
+                        "identityId": "host_00000000-0000-7001-8000-000000000001", "mayCarryWork": true, "role": "authoritative"
                     });
                     let mut response = respond
                         .send_response(
@@ -2905,7 +2958,7 @@ mod tests {
                 let payload = serde_json::json!({
                     "connectionGeneration": connection_index + 1,
                     "deploymentId": "deployment-main",
-                    "identityId": "integration_nanohost_main",
+                    "identityId": "host_00000000-0000-7001-8000-000000000001",
                     "mayCarryWork": true,
                     "role": "authoritative"
                 });

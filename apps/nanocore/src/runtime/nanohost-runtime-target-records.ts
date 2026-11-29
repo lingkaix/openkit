@@ -438,7 +438,7 @@ export function readConfiguredNanoHostRuntimeTargetStatus(input: {
     : getNanoHostRuntimeTarget(input.coreDb!, input.nanoHostConfig.identityId);
   if (
     !target ||
-    target.identityId !== input.nanoHostConfig.identityId ||
+    target.targetId !== input.nanoHostConfig.identityId ||
     target.deploymentId !== input.nanoHostConfig.deploymentId
   ) {
     return {

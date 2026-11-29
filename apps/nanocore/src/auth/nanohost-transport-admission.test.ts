@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
@@ -14,6 +16,7 @@ import { applyMigrations } from '../storage/migrate.js';
 import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
+  readAdmittedTestNanoHostSettled,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
@@ -108,7 +111,6 @@ describe('NanoHost transport production admission', () => {
             : {}),
         });
       });
-    let client: ReturnType<typeof connect> | undefined;
     let server: ReturnType<typeof createServer> | undefined;
     try {
       applyMigrations(coreDb);
@@ -169,21 +171,19 @@ describe('NanoHost transport production admission', () => {
       expect(responses.every((response) => response.status >= 400)).toBe(true);
       const delivered = configs.filter((config) => existsSync(config.credentialSlots.A.secretPath));
       expect(delivered.length).toBe(1);
-      const counts = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) => ({
-          registrations: (
-            sqlite
-              .prepare('SELECT COUNT(*) AS count FROM nanohost_integration_identities')
-              .get() as {
-              count: number;
-            }
-          ).count,
-          authorizations: (
-            sqlite.prepare('SELECT COUNT(*) AS count FROM nanohost_transport_tokens').get() as {
-              count: number;
-            }
-          ).count,
-        }));
+      const readCounts = (sqlite: ReturnType<typeof openCoreDb>['sqlite']) => ({
+        registrations: (
+          sqlite.prepare('SELECT COUNT(*) AS count FROM nanohost_integration_identities').get() as {
+            count: number;
+          }
+        ).count,
+        authorizations: (
+          sqlite.prepare('SELECT COUNT(*) AS count FROM nanohost_transport_tokens').get() as {
+            count: number;
+          }
+        ).count,
+      });
+      const counts = () => readAdmittedTestNanoHost(coreDb, readCounts);
       const registration = () =>
         readAdmittedTestNanoHost(
           coreDb,
@@ -238,36 +238,124 @@ describe('NanoHost transport production admission', () => {
       expect(counts()).toEqual({ registrations: 1, authorizations: 1 });
       expect(registration() === identityId).toBe(true);
 
-      const admitted =
-        Promise.withResolvers<Awaited<ReturnType<typeof admitNativeNanoHostTransportConnection>>>();
-      server = createServer((request, response) => {
-        void admitNativeNanoHostTransportConnection(storage.value, authority, {
-          physicalConnection: readNanoHostPhysicalConnectionContext(request),
-          secret: readFileSync(delivered[0]!.credentialSlots.A.secretPath, 'utf8').trim(),
-          transportRevision: String(transportRevision),
-        }).then((result) => {
-          admitted.resolve(result);
-          response.end();
-        }, admitted.reject);
+      let nativeApp: ReturnType<typeof createApp>;
+      let admissions = 0;
+      let readiness = 0;
+      let bindingMatched = false;
+      server = createServer(async (request, response) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        if (request.url?.endsWith('/readiness')) {
+          // Reaching this request proves the real service loop passed exact admission binding.
+          // Stop at the A3/A2 boundary; do not fabricate readiness or start runtime effects.
+          readiness++;
+          response.writeHead(409).end();
+          return;
+        }
+        const result = await nativeApp.fetch(
+          new Request(`http://fixture${request.url}`, {
+            method: request.method,
+            headers: {
+              authorization: String(request.headers.authorization),
+              'content-type': 'application/json',
+              'x-openkit-nanohost-transport-revision': String(
+                request.headers['x-openkit-nanohost-transport-revision']
+              ),
+            },
+            body: Buffer.concat(chunks),
+          }),
+          { incoming: request }
+        );
+        const body = await result.text();
+        if (request.url?.endsWith('/admit') && result.status === 200) {
+          admissions++;
+          const admitted = JSON.parse(body) as { identityId: string; deploymentId: string };
+          bindingMatched =
+            admitted.identityId === identityId && admitted.deploymentId === deploymentId;
+        }
+        response.writeHead(result.status, Object.fromEntries(result.headers)).end(body);
       });
       server.listen(0, '127.0.0.1');
       await once(server, 'listening');
       const address = server.address();
       if (!address || typeof address === 'string') throw new Error('Missing test address.');
-      client = connect(`http://127.0.0.1:${address.port}`);
-      client.request({ ':path': '/' }).resume();
-      const login = await admitted.promise;
-      expect(login.ok).toBe(true);
-      expect(
-        login.ok && login.identityId === identityId && login.deploymentId === deploymentId
-      ).toBe(true);
-      expect(counts()).toEqual({ registrations: 1, authorizations: 1 });
+      const rendezvousUrl = `http://127.0.0.1:${address.port}`;
+      nativeApp = createApp({
+        coreDb,
+        dataRoot,
+        mode: 'server',
+        nanoHostStorage: storage,
+        nanohostTransportSessionAuthority: authority,
+        openKitConfig: {
+          nanohost: {
+            ...delivered[0]!,
+            bind: { host: '127.0.0.1', port: address.port },
+            rendezvousUrl,
+          },
+        },
+      });
+      const fixturePath = join(dataRoot, 'core-enrollment-client-fixture.json');
+      const slots = delivered[0]!.credentialSlots;
+      writeFileSync(
+        fixturePath,
+        JSON.stringify({
+          environment: {
+            OPENKIT_NANOHOST_IDENTITY_ID: configs[0]!.identityId,
+            OPENKIT_NANOHOST_DEPLOYMENT_ID: deploymentId,
+            OPENKIT_NANOHOST_NANOCORE_RENDEZVOUS_URL: rendezvousUrl,
+            OPENKIT_NANOHOST_TOKEN_SLOT_A_SECRET_FILE: slots.A.secretPath,
+            OPENKIT_NANOHOST_TOKEN_SLOT_A_COMPANION_FILE: slots.A.companionPath,
+            OPENKIT_NANOHOST_TOKEN_SLOT_B_SECRET_FILE: slots.B.secretPath,
+            OPENKIT_NANOHOST_TOKEN_SLOT_B_COMPANION_FILE: slots.B.companionPath,
+          },
+        })
+      );
+      // Exercise the shipped Rust selector and session client, including exact reply binding.
+      // A passing subprocess alone is insufficient: Core must observe admission, and the
+      // shipped service loop must reach its post-binding request before the deliberate refusal.
+      await promisify(execFile)(
+        'cargo',
+        [
+          'test',
+          '--locked',
+          '--jobs',
+          '1',
+          '--bin',
+          'nanohost',
+          'tests::core_enrollment_client_fixture',
+          '--',
+          '--exact',
+          '--test-threads=1',
+        ],
+        {
+          cwd: join(import.meta.dirname, '../../../nanohost'),
+          env: { ...process.env, OPENKIT_CORE_ENROLLMENT_FIXTURE: fixturePath },
+          // A cold, single-job Rust build took 4m23s; this is a setup bound, not a login oracle.
+          timeout: 480_000,
+          maxBuffer: 2 * 1024 * 1024,
+        }
+      ).catch((error: { stdout?: string }) => {
+        // Child diagnostics can contain fixture data; expose only our fixed failure categories.
+        const refusal = error.stdout?.match(
+          /native client refused: [a-zA-Z0-9 -]+ status=(?:Some\(\d{3}\)|None)/
+        )?.[0];
+        throw new Error(
+          `Native enrollment client fixture failed: ${refusal ?? 'fixture or compiler failure'}`
+        );
+      });
+      expect(admissions).toBe(1);
+      expect(readiness).toBe(1);
+      expect(bindingMatched).toBe(true);
+      // The native client's close publishes through the same acknowledged owner before inspection.
+      expect(await readAdmittedTestNanoHostSettled(coreDb, readCounts)).toEqual({
+        registrations: 1,
+        authorizations: 1,
+      });
       expect(registration() === identityId).toBe(true);
     } finally {
       competing.resolve();
       operations.mockRestore();
       await authority.closeAllPhysicalConnections();
-      client?.destroy();
       if (server?.listening) {
         server.close();
         await once(server, 'close');
@@ -275,7 +363,7 @@ describe('NanoHost transport production admission', () => {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
     }
-  });
+  }, 540_000);
 
   it('reports an unavailable admitted owner without verifying a token or allocating a generation', async () => {
     const unavailable = {
