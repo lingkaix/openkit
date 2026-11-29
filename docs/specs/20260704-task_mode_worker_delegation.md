@@ -279,7 +279,6 @@ For the exact qualified pin, lose an intake ACK and its volatile inbox after adm
 - The direct Task canonical hash uses logicalModelId - On main, the wire field and the hash use modelId - #745
 - Selected-Worker conversation submission uses the direct Task request shape - On main, that branch builds a different request - #745
 - The Task projection does not emit escalated-to-goal - On main, the schema still admits that unproduced member - #729
-- An authorized Coordinator request continues the existing Goal Task - On main, Coordinator dispatch creates a new Thread from a fresh request - #746
 
 ## Decisions
 

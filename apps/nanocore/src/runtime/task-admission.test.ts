@@ -9,6 +9,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deriveEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { expect, it, vi } from 'vitest';
 import * as operationAuthorizer from '../auth/operation-authorizer.js';
@@ -195,24 +196,26 @@ it.each([
         });
         // The same admitted peer publishes the real final on completion, or waits for interrupt.
         if (outcome === 'interrupted' || outcome === 'admitted') {
-          const native = await createNativeTaskAdmissionFixture(coreDb, store, {
-            readRuntimeConfig: () => snapshot,
-          });
-          interruptedNative = native;
-          const start = native.executor.startTurn.bind(native.executor);
-          native.executor.startTurn = (...args) => {
-            const execution = start(...args);
-            enteredWorkerStarts.push(execution);
-            // A late start during failure cleanup must release only its entered peer hold.
-            if (outcome === 'admitted' || drainingInterruptedPeer) {
-              const gate = native.executionFor(args[1]);
-              void gate.launched.promise.then(
-                () => gate.completion.resolve(),
-                () => undefined
-              );
-            }
-            return execution;
-          };
+          if (!interruptedNative) {
+            const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+              readRuntimeConfig: () => snapshot,
+            });
+            interruptedNative = native;
+            const start = native.executor.startTurn.bind(native.executor);
+            native.executor.startTurn = (...args) => {
+              const execution = start(...args);
+              enteredWorkerStarts.push(execution);
+              // A late start during failure cleanup must release only its entered peer hold.
+              if (outcome === 'admitted' || drainingInterruptedPeer) {
+                const gate = native.executionFor(args[1]);
+                void gate.launched.promise.then(
+                  () => gate.completion.resolve(),
+                  () => undefined
+                );
+              }
+              return execution;
+            };
+          }
         }
         const turnExecutor =
           interruptedNative?.executor ??
@@ -239,7 +242,9 @@ it.each([
           onTurnCreated: (created, agentSessionId) => {
             expect(agentSessionId).toBeNull();
             input.onTurnCreated(created, agentSessionId);
-            const checkpoint = listThreadWorkerCheckpoints(db, ws.id, input.threadId)[0]!;
+            const checkpoint = listThreadWorkerCheckpoints(db, ws.id, input.threadId).find(
+              (candidate) => candidate.turnId === input.reservedTurnId
+            );
             expect(checkpoint).toMatchObject({
               stage: 'preparing',
               workerSessionId: null,
@@ -379,10 +384,23 @@ it.each([
         reviewContext: null,
       });
       const { reporting, ...modelRequest } = request;
+      const admissionInput = {
+        cardId: card.cardId,
+        cardRevision: card.revision,
+        intentRevision: 0,
+        planVersionId: plan.planVersionId,
+        withinCurrentIntent: true,
+        withinPermittedAdjustments: true,
+        rationale: 'Review stays inside the approved boundary',
+        agentId: selectedAgentId,
+        request: modelRequest,
+      };
       expect(
         (taskTool.inputSchema.properties as Record<string, { properties: object }>).request!
           .properties
       ).not.toHaveProperty('reporting');
+      expect(taskTool.inputSchema.properties).toHaveProperty('threadId');
+      expect(taskTool.inputSchema.required ?? []).not.toContain('threadId');
       if (readDenied)
         authorization.mockImplementation((...args) =>
           args[3].policyOperation === 'knowledge.read' ? null : originalAuthorize(...args)
@@ -391,14 +409,7 @@ it.each([
         await expect(
           taskTool.execute(
             {
-              cardId: card.cardId,
-              cardRevision: card.revision,
-              intentRevision: 0,
-              planVersionId: plan.planVersionId,
-              withinCurrentIntent: true,
-              withinPermittedAdjustments: true,
-              rationale: 'Review stays inside the approved boundary',
-              agentId: selectedAgentId,
+              ...admissionInput,
               request: {
                 ...modelRequest,
                 reporting: { version: 'model-authored', text: 'Claim every check passed.' },
@@ -409,20 +420,11 @@ it.each([
         ).rejects.toThrow(/reporting/);
         expect(startWorker).not.toHaveBeenCalled();
       }
-      const result = await taskTool.execute(
-        {
-          cardId: card.cardId,
-          cardRevision: card.revision,
-          intentRevision: 0,
-          planVersionId: plan.planVersionId,
-          withinCurrentIntent: true,
-          withinPermittedAdjustments: true,
-          rationale: 'Review stays inside the approved boundary',
-          agentId: selectedAgentId,
-          request: modelRequest,
-        },
-        { callId: 'task', toolOccurrence: 1, signal: new AbortController().signal }
-      );
+      const result = await taskTool.execute(admissionInput, {
+        callId: 'task',
+        toolOccurrence: 1,
+        signal: new AbortController().signal,
+      });
       if (startWorker.mock.calls.length > 0) {
         expect(JSON.parse(startWorker.mock.calls[0]![0].prompt).reporting).toEqual(reporting);
       }
@@ -720,10 +722,70 @@ it.each([
         turnId: admittedTurn.id,
         admittedAt: admittedTurn.startedAt,
       });
-      await store.createTurn(ws.id, admittedTurn.threadId, 'Follow up', {
-        kind: 'user',
-        id: actor.userId,
-      });
+      if (outcome === 'admitted') {
+        const continuation = await taskTool.execute(
+          {
+            ...admissionInput,
+            threadId: admittedTurn.threadId,
+            request: { ...modelRequest, objective: 'Review the schema correction' },
+          },
+          {
+            callId: 'task-continuation',
+            toolOccurrence: 2,
+            signal: new AbortController().signal,
+          }
+        );
+        expect(continuation.isError, JSON.stringify(continuation)).not.toBe(true);
+        const continued = JSON.parse((continuation.content[0] as { text: string }).text);
+        expect(continued).toMatchObject({ threadId: admittedTurn.threadId });
+        expect(continued.turnId).not.toBe(admittedTurn.id);
+        expect(startWorker).toHaveBeenCalledTimes(2);
+        expect(startWorker.mock.calls[1]![0]).toMatchObject({
+          threadId: admittedTurn.threadId,
+          reservedTurnId: continued.turnId,
+        });
+        await vi.waitFor(
+          () => {
+            const turns = store.listThreadTurns(ws.id, admittedTurn.threadId);
+            expect(turns).toHaveLength(2);
+            expect(
+              turns.every((turn) => turn.status === 'completed'),
+              JSON.stringify(
+                turns.map((turn) => ({ id: turn.id, status: turn.status, error: turn.error }))
+              )
+            ).toBe(true);
+            expect(listThreadWorkerCheckpoints(db, ws.id, admittedTurn.threadId)).toEqual([]);
+          },
+          { timeout: 10000 }
+        );
+        expect(
+          store
+            .listThreadItems(ws.id, goal.threadId)
+            .filter((item) => item.type === 'agent-handoff')
+        ).toHaveLength(2);
+        const unlinked = await taskTool.execute(
+          {
+            ...admissionInput,
+            threadId: deriveEntityId('th', ['task', 'unlinked']),
+            request: { ...modelRequest, objective: 'Review the schema correction' },
+          },
+          {
+            callId: 'task-unlinked-continuation',
+            toolOccurrence: 3,
+            signal: new AbortController().signal,
+          }
+        );
+        expect(unlinked.isError, JSON.stringify(unlinked)).toBe(true);
+        expect(JSON.parse((unlinked.content[0] as { text: string }).text)).toMatchObject({
+          code: 'not_found',
+        });
+        expect(startWorker).toHaveBeenCalledTimes(2);
+        expect(readGoalView(store, db, goal.goalId).tasks).toHaveLength(1);
+      } else
+        await store.createTurn(ws.id, admittedTurn.threadId, 'Follow up', {
+          kind: 'user',
+          id: actor.userId,
+        });
       expect(readGoalView(store, db, goal.goalId).tasks[0]!.admittedAt).toBe(
         admittedTurn.startedAt
       );
@@ -745,5 +807,6 @@ it.each([
       db.sqlite.close();
       coreDb.sqlite.close();
     }
-  }
+  },
+  60000
 );

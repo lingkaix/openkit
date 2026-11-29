@@ -488,6 +488,39 @@ export function applyControlAdmission(
         'missing_task',
         'A missing linked Task remains unresolved; it cannot authorize a duplicate.'
       );
+    const existingRow = db.sqlite
+      .prepare(
+        'SELECT schema_version AS schemaVersion,thread_id,goal_id,card_id,payload_json FROM goal_card_tasks WHERE thread_id=?'
+      )
+      .get(threadId) as
+      | {
+          schemaVersion: unknown;
+          thread_id: string;
+          goal_id: string;
+          card_id: string;
+          payload_json: string;
+        }
+      | undefined;
+    if (existingRow) {
+      const existing = readRetainedV1(existingRow, () =>
+        StoredGoalCardTaskV1Schema.parse(JSON.parse(existingRow.payload_json))
+      );
+      // A later Turn cites the same association; validate its identity without inserting another link.
+      if (
+        existing.threadId !== threadId ||
+        existing.goalId !== goal.goalId ||
+        existing.cardId !== card.cardId ||
+        existing.planVersionId !== plan.planVersionId ||
+        existingRow.thread_id !== threadId ||
+        existingRow.goal_id !== goal.goalId ||
+        existingRow.card_id !== card.cardId
+      )
+        throw new GoalCommandError(
+          'admission_conflict',
+          'The selected Task is linked to another Goal, card or Plan.'
+        );
+      return;
+    }
     const link = StoredGoalCardTaskV1Schema.parse({
       goalId: goal.goalId,
       cardId: card.cardId,
