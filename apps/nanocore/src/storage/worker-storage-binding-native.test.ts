@@ -673,6 +673,134 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
   }
 });
 
+/** Fresh successor readiness cannot free the original target slot while its unknown claim remains held. */
+it('A4.7 denies a successor Volume on a renewed target without qualified original release', async () => {
+  const f = await admittedPlacementFixture();
+  const reserved = await f.write();
+  const unknown = await f.write({
+    kind: 'mark-unknown',
+    storageRef: f.storageRef,
+    expectedRevision: reserved.revision,
+    attachmentGeneration: reserved.attachmentGeneration,
+    now: f.command.now,
+  });
+  await shutdownControlStoreWorkerClient();
+  const setup = new Database(f.path, { fileMustExist: true });
+  let original: WorkerStoragePlacementRecord;
+  let target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>;
+  try {
+    original = getWorkerStoragePlacement(
+      { sqlite: setup },
+      { createAttemptId: f.attempt.attemptId }
+    )!;
+    // This is only the A3 successor-ready premise, without A6.4's original-ingress/detach reference.
+    setup
+      .prepare(`UPDATE nanohost_runtime_targets SET physical_epoch = ?, connection_generation = 2,
+      ready = 1, fresh_empty = 1, predecessor_fenced = 1 WHERE target_id = ?`)
+      .run(testEntityId('hepoch', 'a4-held-target-successor'), f.command.runtimeTargetId);
+    target = getNanoHostRuntimeTarget({ sqlite: setup }, f.command.runtimeTargetId)!;
+    expect(target.physicalEpoch).not.toBe(original.originHostEpochId);
+  } finally {
+    setup.close();
+  }
+  const admitted = await f.reopen();
+  const threadId = testEntityId('th', 'a4-held-target-successor');
+  const entry = await createTestQueueEntry(f.coreDb, {
+    workspaceId: f.command.workspaceId,
+    threadId,
+    backendId: 'nanohost',
+    queueEntryId: 'queue-a4-held-target-successor',
+    requestedAgentId: 'agent_worker',
+    text: 'Attempt a disjoint Volume on the still-held target.',
+    triggerActor: { kind: 'user', id: ensureLocalUser(f.coreDb) },
+    turnId: testEntityId('tu', 'a4-held-target-successor'),
+  });
+  const attempt = createSchedulerExecutionAttempt(f.coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  expect(attempt.attemptId).not.toBe(f.attempt.attemptId);
+  let successorStorageRef: string | undefined;
+  const owner: AdmittedWorkerStorageAttachment = {
+    ...f.runtimeOwner,
+    attemptId: attempt.attemptId,
+    target,
+    read: admitted.value.owner.read,
+    write: (input, authority) => {
+      if (input.kind !== 'create-and-reserve')
+        throw new Error('Unexpected held-target fixture command.');
+      successorStorageRef = input.storageRef;
+      return admitted.value.owner.writeStorageAttachment(input, authority);
+    },
+    placement: {
+      ...f.runtimeOwner.placement!,
+      createOperationId: 'fixture-held-target-successor-create',
+      createPayloadDigest: `sha256:${'e'.repeat(64)}`,
+      providerWorkspace: 'disjoint-successor-address-namespace',
+      providerRequestUuid: '00000000-0000-4000-8000-000000000004',
+      projection: {
+        ...f.command.placement.projection,
+        sandboxBindingRef: 'fixture-held-target-successor-binding',
+        sandboxIntegrationBindingRef: 'fixture-held-target-successor-integration',
+      },
+    },
+    isCurrentAttempt: () =>
+      requireSchedulerExecutionAttempt(f.coreDb, attempt.attemptId).phase === 'open',
+  };
+  let refusal: unknown;
+  try {
+    await createAndReserveWorkerStorageAttachment(
+      f.coreDb,
+      {
+        agentSessionId: testEntityId('as', 'a4-held-target-successor'),
+        runtimeTargetId: target.targetId,
+        deploymentId: target.deploymentId,
+        workspaceId: f.command.workspaceId,
+        threadId,
+        responsibleUserId: f.command.responsibleUserId,
+        purpose: f.command.purpose,
+        layout: f.command.layout,
+        now: f.command.now,
+        authorizeContributor: () => true,
+      },
+      owner
+    );
+  } catch (error) {
+    refusal = error;
+  }
+  await shutdownControlStoreWorkerClient();
+  const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    const held = independent
+      .prepare(`SELECT r.sandbox_runtime_id, r.create_attempt_id, r.runtime_target_id,
+      r.storage_ref, r.origin_host_epoch_id, r.provider_workspace, r.release_proof_ref,
+      b.state AS writer_state, b.attachment_generation FROM sandbox_runtime_records r
+      LEFT JOIN worker_storage_bindings b ON b.storage_ref = r.storage_ref
+      WHERE r.release_proof_ref IS NULL ORDER BY r.sandbox_runtime_id`)
+      .all();
+    expect(held, `Committed target holders: ${JSON.stringify(held)}`).toHaveLength(1);
+    expect(
+      getWorkerStoragePlacement({ sqlite: independent }, { createAttemptId: f.attempt.attemptId })
+    ).toEqual(original);
+    expect(getWorkerStorageBinding({ sqlite: independent }, { storageRef: f.storageRef })).toEqual(
+      unknown
+    );
+    expect(refusal).toMatchObject({ code: 'occupied' });
+    expect(successorStorageRef).toEqual(expect.stringMatching(/^wst_/));
+    expect(successorStorageRef).not.toBe(f.storageRef);
+    expect(
+      getWorkerStorageBinding({ sqlite: independent }, { storageRef: successorStorageRef! })
+    ).toBeNull();
+    expect(
+      independent
+        .prepare('SELECT count(*) AS count FROM worker_storage_contributors WHERE storage_ref = ?')
+        .get(successorStorageRef)
+    ).toEqual({ count: 0 });
+  } finally {
+    independent.close();
+  }
+});
+
 /** Existing owner transitions supply a non-idle and then revised idle association without SQL state seeds. */
 it('A4.2 rejects a non-idle association and a stale revision before exact current admission', async () => {
   const f = await admittedPlacementFixture();
