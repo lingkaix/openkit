@@ -927,7 +927,7 @@ test('first covered prerelease passes a complete mechanical publication check', 
   assert.equal(checkPublication(evidence(), { now }).tag, 'v0.1.0-rc.6');
 });
 
-test('v0.2.0 is eligible only with all reviewed qualification reports on the exact C and predecessor', () => {
+test('v0.2.0 is eligible only with the reviewed fitness reports on exact C', () => {
   const r = repository();
   const input = evidence();
   input.tag = 'v0.2.0';
@@ -935,9 +935,7 @@ test('v0.2.0 is eligible only with all reviewed qualification reports on the exa
     migrationFree: false,
     configurationCompatible: false,
     retainedDataCompatible: false,
-    recovery: 'fresh-root-paired-restore',
-    previousAppImageId: `sha256:${'a'.repeat(64)}`,
-    provenance: 'reviewed-pair',
+    provenance: 'reviewed-fresh-install',
   };
   const notes = path.join(r.root, 'release-notes');
   const assessmentFile = path.join(notes, `${input.tag}.manifest.json`);
@@ -966,7 +964,6 @@ test('v0.2.0 is eligible only with all reviewed qualification reports on the exa
     workerReadiness: report('1'.repeat(64)),
     storageSchema: report('2'.repeat(64)),
     storageDegraded: report('3'.repeat(64)),
-    pairedRestore: { ...report('4'.repeat(64)), previousAppImageId: assessment.previousAppImageId },
   };
   const proof = {
     tag: input.tag,
@@ -985,7 +982,7 @@ test('v0.2.0 is eligible only with all reviewed qualification reports on the exa
     );
   assert.equal(admit(qualification).status, 'eligible');
   assert.throws(() => admit(undefined), /candidate qualification/u);
-  for (const name of ['workerReadiness', 'storageSchema', 'storageDegraded', 'pairedRestore']) {
+  for (const name of ['workerReadiness', 'storageSchema', 'storageDegraded']) {
     const missing = { ...qualification };
     delete missing[name];
     assert.throws(() => admit(missing), /candidate qualification/u, name);
@@ -1012,12 +1009,25 @@ test('v0.2.0 is eligible only with all reviewed qualification reports on the exa
     () =>
       admit({
         ...qualification,
-        pairedRestore: {
-          ...qualification.pairedRestore,
-          previousAppImageId: `sha256:${'b'.repeat(64)}`,
-        },
+        workerReadiness: { ...qualification.workerReadiness, evidenceSha256: 'not-a-sha256' },
       }),
-    /candidate qualification refused: pairedRestore/u
+    { message: 'Exact candidate qualification refused: workerReadiness' }
+  );
+  assert.throws(
+    () =>
+      admit({
+        ...qualification,
+        workerReadiness: { ...qualification.workerReadiness, unexpected: true },
+      }),
+    { message: 'Exact candidate qualification refused: workerReadiness' }
+  );
+  assert.throws(
+    () => admit({ ...qualification, pairedRestore: report('4'.repeat(64)) }),
+    /candidate qualification/u
+  );
+  assert.throws(
+    () => admit({ ...qualification, assessmentSha256: 'f'.repeat(64) }),
+    /reviewed recovery assessment required/u
   );
   const changedAssessment = { ...assessment, configurationCompatible: true };
   writeFileSync(assessmentFile, JSON.stringify(changedAssessment));

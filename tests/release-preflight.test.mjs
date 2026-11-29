@@ -589,7 +589,6 @@ test('the predecessor reader shares the closed manifest transition and attachmen
     migrationFree: false,
     configurationCompatible: false,
     retainedDataCompatible: false,
-    recovery: 'fresh-root-paired-restore',
   };
   const observe = (tag, assertions, attachedTag = tag) => {
     const manifest = JSON.stringify({
@@ -651,6 +650,8 @@ test('the predecessor reader shares the closed manifest transition and attachmen
   for (const [tag, assertions] of [
     ['v0.2.1', freshRoot],
     ['v0.2.0', compatible],
+    ['v0.2.0', { ...freshRoot, recovery: 'fresh-root-paired-restore' }],
+    ['v0.2.0', { ...freshRoot, previousAppImageId: `sha256:${'b'.repeat(64)}` }],
     ['v0.2.1', { ...compatible, recovery: 'unknown' }],
   ])
     await assert.rejects(observe(tag, assertions), /predecessor recovery transition refused/u);

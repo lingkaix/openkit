@@ -203,15 +203,21 @@ export function compatibleTransitionFacts(facts) {
   );
 }
 
-/** Admit the exact cutover separately from compatible updates and historical prerelease resets. */
+/** The v0.2.0 fresh install names no recovery value and binds no predecessor image. */
+export function isFreshInstallRelease(tag) {
+  return tag === 'v0.2.0';
+}
+
+/** Admit the v0.2.0 fresh install separately from compatible updates and historical prerelease resets. */
 export function admittedTransitionFacts(facts, tag) {
-  if (tag === 'v0.2.0')
+  if (isFreshInstallRelease(tag))
     return (
-      facts?.recovery === 'fresh-root-paired-restore' &&
-      facts.migrationFree === false &&
+      facts?.migrationFree === false &&
       typeof facts.configurationCompatible === 'boolean' &&
       facts.retainedDataCompatible === false &&
-      !Object.hasOwn(facts, 'forwardMigration')
+      !Object.hasOwn(facts, 'forwardMigration') &&
+      !Object.hasOwn(facts, 'previousAppImageId') &&
+      !Object.hasOwn(facts, 'recovery')
     );
   if (compatibleTransitionFacts(facts)) return facts.forwardMigration?.previousTag !== tag;
   const [core, prerelease] = parseVersionTag(tag).split(/-(.*)/su);
@@ -460,6 +466,21 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
     fail('declared from/to counts differ from the tagged source range');
 }
 
+/** Closed assessment fields. v0.2.0 omits the predecessor image and any recovery name. */
+function assessmentFieldKeys(facts, tag) {
+  if (isFreshInstallRelease(tag))
+    return ['migrationFree', 'configurationCompatible', 'retainedDataCompatible', 'provenance'];
+  return [
+    'previousAppImageId',
+    'migrationFree',
+    'configurationCompatible',
+    'retainedDataCompatible',
+    'recovery',
+    'provenance',
+    ...(facts?.recovery === 'restore-pre-update-backup' ? ['forwardMigration'] : []),
+  ];
+}
+
 /** Admit only reviewed compatibility facts; source and published digest are joined by the producer. */
 export function readReleaseAssessment(repoRoot, tag, sourceCommit) {
   if (!parseVersionTag(tag).includes('-') && !isDirectStableTag(tag))
@@ -480,16 +501,9 @@ export function readReleaseAssessment(repoRoot, tag, sourceCommit) {
   );
   noSecrets(facts);
   if (
-    !hasExactKeys(facts, [
-      'previousAppImageId',
-      'migrationFree',
-      'configurationCompatible',
-      'retainedDataCompatible',
-      'recovery',
-      'provenance',
-      ...(facts?.recovery === 'restore-pre-update-backup' ? ['forwardMigration'] : []),
-    ]) ||
-    !/^sha256:[a-f0-9]{64}$/u.test(facts.previousAppImageId ?? '') ||
+    !hasExactKeys(facts, assessmentFieldKeys(facts, tag)) ||
+    (!isFreshInstallRelease(tag) &&
+      !/^sha256:[a-f0-9]{64}$/u.test(facts.previousAppImageId ?? '')) ||
     !admittedTransitionFacts(facts, tag) ||
     !/^[a-z0-9-]+$/u.test(facts.provenance ?? '')
   )
@@ -499,13 +513,10 @@ export function readReleaseAssessment(repoRoot, tag, sourceCommit) {
   return facts;
 }
 
-/** Require the independently reviewed reports on C. The reset's restore must use its reviewed predecessor. */
+/** Require the independently reviewed reports on C. v0.2.0 binds the assessment digest and no paired restore. */
 export function validateCandidateQualification(qualification, { tag, source, assessment }) {
-  const reset = tag === 'v0.2.0';
-  const reports = [
-    'workerReadiness',
-    ...(reset ? ['storageSchema', 'storageDegraded', 'pairedRestore'] : []),
-  ];
+  const reset = isFreshInstallRelease(tag);
+  const reports = ['workerReadiness', ...(reset ? ['storageSchema', 'storageDegraded'] : [])];
   if (
     !hasExactKeys(qualification, [...reports, ...(reset ? ['assessmentSha256'] : [])]) ||
     (reset &&
@@ -515,19 +526,12 @@ export function validateCandidateQualification(qualification, { tag, source, ass
     throw Error('Exact candidate qualification and reviewed recovery assessment required');
   for (const name of reports) {
     const report = qualification[name];
-    const restore = name === 'pairedRestore';
     if (
-      !hasExactKeys(report, [
-        'sourceCommit',
-        'conclusion',
-        'evidenceSha256',
-        ...(restore ? ['previousAppImageId'] : []),
-      ]) ||
+      !hasExactKeys(report, ['sourceCommit', 'conclusion', 'evidenceSha256']) ||
       report.sourceCommit !== source ||
       report.conclusion !== 'success' ||
       typeof report.evidenceSha256 !== 'string' ||
-      !/^[a-f0-9]{64}$/u.test(report.evidenceSha256) ||
-      (restore && report.previousAppImageId !== assessment.previousAppImageId)
+      !/^[a-f0-9]{64}$/u.test(report.evidenceSha256)
     )
       throw Error(`Exact candidate qualification refused: ${name}`);
   }

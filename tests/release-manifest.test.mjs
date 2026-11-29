@@ -240,7 +240,7 @@ test('manifest admits a disclosed pre-stable reset only for a prerelease up to v
     assert.throws(() => createReleaseManifest(input), /compatibility\/recovery/, key);
   }
 });
-test('v0.2.0 manifest requires the exact fresh-root recovery binding', async (t) => {
+test('v0.2.0 manifest admits a fresh install and refuses a predecessor binding', async (t) => {
   const { readReleaseAssessment } = await import('../scripts/release-preflight.mjs');
   const dir = mkdtempSync(path.join(tmpdir(), 'release-fresh-root-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -259,9 +259,12 @@ test('v0.2.0 manifest requires the exact fresh-root recovery binding', async (t)
         image.tags.push('latest');
       });
     Object.assign(input.assertions, {
+      migrationFree: false,
       configurationCompatible,
-      recovery: 'fresh-root-paired-restore',
+      retainedDataCompatible: false,
     });
+    delete input.assertions.recovery;
+    delete input.assertions.previousAppImageId;
     const { sourceCommit, appDigest, ...facts } = input.assertions;
     const file = path.join(dir, 'release-notes', `${tag}.manifest.json`);
     writeFileSync(file, JSON.stringify(facts));
@@ -270,6 +273,9 @@ test('v0.2.0 manifest requires the exact fresh-root recovery binding', async (t)
       assert.throws(() => createReleaseManifest(input), /compatibility\/recovery/);
       continue;
     }
+    assert.equal(Object.hasOwn(facts, 'previousAppImageId'), false);
+    assert.equal(Object.hasOwn(facts, 'recovery'), false);
+    assert.equal(Object.hasOwn(facts, 'forwardMigration'), false);
     assert.deepEqual(readReleaseAssessment(dir, tag), facts);
     assert.deepEqual(createReleaseManifest(input).assertions, {
       sourceCommit,
@@ -278,9 +284,28 @@ test('v0.2.0 manifest requires the exact fresh-root recovery binding', async (t)
     });
     const published = createReleaseManifest(input);
     assert.deepEqual(validateReleaseManifest(published), published);
+    assert.throws(
+      () =>
+        createReleaseManifest({
+          ...input,
+          assertions: { ...input.assertions, sourceCommit: 'b'.repeat(40) },
+        }),
+      /compatibility\/recovery/
+    );
+    assert.throws(
+      () =>
+        createReleaseManifest({
+          ...input,
+          assertions: { ...input.assertions, appDigest: `sha256:${'c'.repeat(64)}` },
+        }),
+      /compatibility\/recovery/
+    );
     for (const change of [
       { recovery: 'unknown' },
       { recovery: 'pre-stable-reset' },
+      { recovery: 'fresh-root-paired-restore' },
+      { previousAppImageId: `sha256:${'e'.repeat(64)}` },
+      { note: 'extra' },
       {
         recovery: 'previous-image-compatible',
         migrationFree: true,
@@ -300,7 +325,7 @@ test('v0.2.0 manifest requires the exact fresh-root recovery binding', async (t)
             ...input,
             assertions: { ...input.assertions, ...change },
           }),
-        /compatibility\/recovery/
+        /compatibility\/recovery|unknown authority-bearing assertion/
       );
     }
   }
@@ -558,7 +583,11 @@ for (const stable of [false, true])
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const input = stable ? resetInput('v0.2.0') : manifestInput();
     if (stable) {
-      input.assertions.recovery = 'fresh-root-paired-restore';
+      delete input.assertions.recovery;
+      delete input.assertions.previousAppImageId;
+      input.assertions.migrationFree = false;
+      input.assertions.retainedDataCompatible = false;
+      input.assertions.configurationCompatible = false;
       input.images.forEach((image) => {
         image.prerelease = false;
         image.tags.push('latest');
@@ -603,7 +632,12 @@ for (const stable of [false, true])
       recordsDir: path.join(dir, 'reconstructed'),
     });
     assert.equal(published.assets.length, 11);
-    assert.equal(published.assertions.recovery, input.assertions.recovery);
+    if (stable) {
+      assert.equal(Object.hasOwn(published.assertions, 'recovery'), false);
+      assert.equal(Object.hasOwn(published.assertions, 'previousAppImageId'), false);
+      assert.equal(published.assertions.migrationFree, false);
+      assert.equal(published.assertions.retainedDataCompatible, false);
+    } else assert.equal(published.assertions.recovery, input.assertions.recovery);
     assert.throws(() => publicationManifest(params), /already written/);
     const original = readFileSync(path.join(params.assetsDir, name));
     writeFileSync(path.join(params.assetsDir, name), `${original}\n`);
