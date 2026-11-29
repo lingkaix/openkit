@@ -670,6 +670,74 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
   }
 });
 
+/** The admitted Native transaction must reject every stale or foreign target fact before any reservation. */
+it('A4.2 rechecks the exact original target and epoch at the Native reservation decision', async () => {
+  const f = await admittedPlacementFixture();
+  const changes: {
+    name: string;
+    runtimeTargetId?: string;
+    target?: Partial<WorkerStoragePlacementInput['target']>;
+  }[] = [
+    { name: 'unallocated-target', runtimeTargetId: 'fixture-unallocated-target' },
+    { name: 'foreign-host', target: { identityId: testEntityId('host', 'a4-foreign-authority') } },
+    { name: 'foreign-deployment', target: { deploymentId: 'fixture-foreign-deployment' } },
+    { name: 'wrong-connection-generation', target: { connectionGeneration: 2 } },
+    {
+      name: 'wrong-original-epoch',
+      target: { originHostEpochId: testEntityId('hepoch', 'a4-foreign-authority') },
+    },
+  ];
+  for (const change of changes) {
+    let refusal: unknown;
+    try {
+      await f.write({
+        ...f.command,
+        runtimeTargetId: change.runtimeTargetId ?? f.command.runtimeTargetId,
+        placement: {
+          ...f.command.placement,
+          target: { ...f.command.placement.target, ...change.target },
+        },
+      });
+    } catch (error) {
+      refusal = error;
+    }
+    const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      const counts = Object.fromEntries(
+        ['worker_storage_bindings', 'worker_storage_contributors', 'sandbox_runtime_records'].map(
+          (table) => [table, independent.prepare(`SELECT count(*) AS count FROM ${table}`).get()]
+        )
+      );
+      expect(counts, change.name).toEqual({
+        worker_storage_bindings: { count: 0 },
+        worker_storage_contributors: { count: 0 },
+        sandbox_runtime_records: { count: 0 },
+      });
+      expect(refusal, change.name).toMatchObject({ code: 'authorization_denied' });
+      expect(requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase).toBe('open');
+    } finally {
+      independent.close();
+    }
+  }
+  const valid = await f.write();
+  await shutdownControlStoreWorkerClient();
+  const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(getWorkerStorageBinding({ sqlite: independent }, { storageRef: f.storageRef })).toEqual(
+      valid
+    );
+    expect(
+      getWorkerStoragePlacement({ sqlite: independent }, { createAttemptId: f.attempt.attemptId })
+    ).toMatchObject({
+      originHostEpochId: f.command.placement.target.originHostEpochId,
+      writerGeneration: 1,
+    });
+    expect(valid.contributors).toHaveLength(1);
+  } finally {
+    independent.close();
+  }
+});
+
 /** A real original-attempt closure between preparation and posting invalidates the captured handoff. */
 it('A4.2 rechecks original Core authority at posting and leaves no extension group after closure', async () => {
   const f = await admittedPlacementFixture();
