@@ -1809,6 +1809,187 @@ it('A4.3 fresh baseline keeps a single-column held Volume exclusion key', async 
   }
 });
 
+/** The same mapping-only collision must not merge distinct routed namespaces at the persistent decision. */
+it.each(['gateway', 'workspace'] as const)(
+  'A4.3 permits same-address claims in different %s namespaces',
+  async (namespace) => {
+    mappingCollision.enabled = true;
+    new Uint8Array(mappingCollision.probe).fill(0);
+    onTestFinished(() => {
+      mappingCollision.enabled = false;
+    });
+    const f = await admittedPlacementFixture();
+    const reserved = await f.write();
+    const unknown = await f.write({
+      kind: 'mark-unknown',
+      storageRef: f.storageRef,
+      expectedRevision: reserved.revision,
+      attachmentGeneration: reserved.attachmentGeneration,
+      now: f.command.now,
+    });
+    await shutdownControlStoreWorkerClient();
+    const targetId = `fixture-a4-namespace-${namespace}`;
+    const setup = new Database(f.path, { fileMustExist: true });
+    let target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>;
+    try {
+      setup
+        .prepare(`INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id,
+      connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count)
+      VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`)
+        .run(
+          targetId,
+          testEntityId('host', `a4-namespace-${namespace}`),
+          `fixture-a4-namespace-deployment-${namespace}`,
+          testEntityId('hepoch', `a4-namespace-${namespace}`),
+          f.command.now
+        );
+      target = getNanoHostRuntimeTarget({ sqlite: setup }, targetId)!;
+    } finally {
+      setup.close();
+    }
+    const admitted = await f.reopen();
+    const threadId = testEntityId('th', `a4-namespace-${namespace}`);
+    const entry = await createTestQueueEntry(f.coreDb, {
+      workspaceId: f.command.workspaceId,
+      threadId,
+      backendId: 'nanohost',
+      queueEntryId: `queue-a4-namespace-${namespace}`,
+      requestedAgentId: 'agent_worker',
+      text: 'Reserve the disjoint routed namespace.',
+      triggerActor: { kind: 'user', id: ensureLocalUser(f.coreDb) },
+      turnId: testEntityId('tu', `a4-namespace-${namespace}`),
+    });
+    const attempt = createSchedulerExecutionAttempt(f.coreDb, {
+      entry,
+      preparationInput: { admission: entry },
+    });
+    const owner: AdmittedWorkerStorageAttachment = {
+      ...f.runtimeOwner,
+      attemptId: attempt.attemptId,
+      target,
+      read: admitted.value.owner.read,
+      write: admitted.value.owner.writeStorageAttachment,
+      placement: {
+        ...f.runtimeOwner.placement!,
+        providerGatewayRef:
+          namespace === 'gateway'
+            ? 'disjoint-namespace-gateway'
+            : f.command.placement.providerGatewayRef,
+        providerWorkspace:
+          namespace === 'workspace'
+            ? 'disjoint-namespace-workspace'
+            : f.command.placement.providerWorkspace,
+        createOperationId: `fixture-namespace-create-${namespace}`,
+        createPayloadDigest: `sha256:${'b'.repeat(64)}`,
+        providerRequestUuid: '00000000-0000-4000-8000-000000000006',
+        projection: {
+          ...f.command.placement.projection,
+          sandboxBindingRef: `fixture-namespace-binding-${namespace}`,
+          sandboxIntegrationBindingRef: `fixture-namespace-integration-${namespace}`,
+        },
+      },
+      isCurrentAttempt: () =>
+        requireSchedulerExecutionAttempt(f.coreDb, attempt.attemptId).phase === 'open',
+    };
+    const second = await createAndReserveWorkerStorageAttachment(
+      f.coreDb,
+      {
+        agentSessionId: testEntityId('as', `a4-namespace-${namespace}`),
+        runtimeTargetId: target.targetId,
+        deploymentId: target.deploymentId,
+        workspaceId: f.command.workspaceId,
+        responsibleUserId: f.command.responsibleUserId,
+        purpose: f.command.purpose,
+        threadId,
+        layout: f.command.layout,
+        now: f.command.now,
+        authorizeContributor: () => true,
+      },
+      owner
+    );
+    await shutdownControlStoreWorkerClient();
+    const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      // Mapping is faulted only in Native, as in the exclusion arm. Read committed bytes, not a non-faulted address decoder.
+      const rows = independent
+        .prepare(`SELECT sandbox_runtime_id, create_attempt_id, storage_ref, runtime_target_id,
+      provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version, release_proof_ref,
+      writer_generation FROM sandbox_runtime_records ORDER BY create_attempt_id`)
+        .all() as Record<string, unknown>[];
+      expect(rows).toHaveLength(2);
+      const first = rows.find((row) => row.create_attempt_id === f.attempt.attemptId)!;
+      const next = rows.find((row) => row.create_attempt_id === attempt.attemptId)!;
+      expect(next.provider_address).toBe(first.provider_address);
+      expect(next.sandbox_runtime_id).not.toBe(first.sandbox_runtime_id);
+      expect(next.storage_ref).not.toBe(first.storage_ref);
+      expect(next.runtime_target_id).not.toBe(first.runtime_target_id);
+      expect(next.provider_gateway_ref === first.provider_gateway_ref).toBe(
+        namespace !== 'gateway'
+      );
+      expect(next.provider_workspace === first.provider_workspace).toBe(namespace !== 'workspace');
+      expect(
+        rows.every(
+          (row) =>
+            row.release_proof_ref === null &&
+            row.writer_generation === 1 &&
+            row.provider_mapping_version === 1
+        )
+      ).toBe(true);
+      expect(
+        getWorkerStorageBinding({ sqlite: independent }, { storageRef: f.storageRef })
+      ).toEqual(unknown);
+      expect(
+        getWorkerStorageBinding({ sqlite: independent }, { storageRef: second.storageRef })
+      ).toEqual(second);
+      expect(second).toMatchObject({ state: 'reserved', attachmentGeneration: 1, revision: 2 });
+      expect(
+        independent.prepare('SELECT count(*) AS count FROM worker_storage_contributors').get()
+      ).toEqual({ count: 2 });
+    } finally {
+      independent.close();
+    }
+  }
+);
+
+/** Mapping versions and epochs must not partition the actual routed-address exclusion key. */
+it('A4.3 fresh baseline excludes epoch and mapping version from the held-address key', async () => {
+  const f = await admittedPlacementFixture();
+  await f.write();
+  await shutdownControlStoreWorkerClient();
+  const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(
+      (
+        independent
+          .prepare('PRAGMA index_info(sandbox_runtime_records_held_address_idx)')
+          .all() as { name: string }[]
+      ).map((column) => column.name)
+    ).toEqual(['provider_gateway_ref', 'provider_workspace', 'provider_address']);
+    const index = independent
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'sandbox_runtime_records_held_address_idx'"
+      )
+      .get() as { sql: string };
+    expect(
+      index.sql
+        .replace(/[`"\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    ).toMatch(/WHERE release_proof_ref IS NULL$/i);
+    expect(
+      (
+        independent.prepare('PRAGMA index_list(sandbox_runtime_records)').all() as {
+          name: string;
+          unique: number;
+          partial: number;
+        }[]
+      ).find((row) => row.name === 'sandbox_runtime_records_held_address_idx')
+    ).toMatchObject({ unique: 1, partial: 1 });
+  } finally {
+    independent.close();
+  }
+});
+
 /** A5.2's persistent half: only the actual routed-address index can reject this second legal writer. */
 it('A4.8 excludes a reopened unknown Create across epochs at the persistent address decision', async () => {
   mappingCollision.enabled = true;
