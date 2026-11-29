@@ -13,6 +13,7 @@ import { OperationError } from '../operation-error.js';
 import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
 import { WorkerStorageBindingError } from '../runtime/worker-storage-bindings.js';
 import {
+  type WorkerEnvironmentIdleStopOperation,
   WorkerEnvironmentOperationError,
   type WorkerEnvironmentOperations,
 } from './worker-environment-operations.js';
@@ -20,6 +21,8 @@ import {
 /** Joins public definitions to the same retained-storage, preparation and activation owners used by administration. */
 export function createWorkerEnvironmentOperationImplementations(dependencies: {
   readonly operations: WorkerEnvironmentOperations | null;
+  /** Absent until native retirement and original-key settlement are qualified together. */
+  readonly idleStop?: WorkerEnvironmentIdleStopOperation;
   readonly prepare?: (
     context: { actor: Actor },
     request: PrepareWorkerEnvironmentRequest
@@ -110,6 +113,15 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
               )
           : undefined
       ),
+    'worker-environment.idle-stop': (input, context) => {
+      const { workspaceId, ...request } = input;
+      return run(
+        dependencies.idleStop
+          ? () =>
+              dependencies.idleStop!({ actor: publicOperationActor(context), workspaceId }, request)
+          : undefined
+      );
+    },
     'worker-environment.purge': (input, context) => {
       const { workspaceId, ...request } = input;
       return run(

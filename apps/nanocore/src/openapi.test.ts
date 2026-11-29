@@ -1660,6 +1660,7 @@ describe('app api openapi projection', () => {
       ['post', '/api/app/operations/worker-environment.activate', 'worker-environment.activate'],
       ['post', '/api/app/operations/worker-environment.status', 'worker-environment.status'],
       ['post', '/api/app/operations/worker-environment.purge', 'worker-environment.purge'],
+      ['post', '/api/app/operations/worker-environment.idle-stop', 'worker-environment.idle-stop'],
       [
         'post',
         '/api/app/operations/administration.configuration-apply',

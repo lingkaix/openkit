@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -19,6 +19,7 @@ import {
   createWorkerEnvironmentRuntimeEffects,
   type WorkerEnvironmentRuntimeEffects,
 } from '../runtime/worker-environment-runtime-effects.js';
+import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
@@ -238,6 +239,59 @@ async function createFixture(
     threadId: thread.id,
     workspaceId: workspace.id,
   };
+}
+
+/** Seeds completed generations in the admitted Native fixture, not an active or unfenced writer. */
+function seedCompletedStorageHistory(fixture: Fixture, count: number): WorkerStorageBinding {
+  // Reachable retained history: one visible Thread contributed once in each completed generation.
+  // Seed the native rows directly instead of executing 1000 unrelated reserve/attach/release cycles.
+  const expectedRevision = count * 3 + 1;
+  mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) => {
+    sqlite.transaction(() => {
+      const insert = sqlite.prepare(`INSERT INTO worker_storage_contributors (
+      contributor_ref, storage_ref, attachment_generation, workspace_id, responsible_user_id,
+      thread_id, goal_id, task_id, purpose, work_slot_ref, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (let generation = 2; generation <= count; generation += 1) {
+        const contributor = prepareWorkerStorageContributor(
+          fixture.binding,
+          {
+            authorizeContributor: () => true,
+            layout: fixture.binding.layout,
+            purpose: 'work',
+            responsibleUserId: fixture.actor.userId,
+            threadId: fixture.threadId,
+            workspaceId: fixture.workspaceId,
+          },
+          NOW,
+          generation
+        );
+        insert.run(
+          contributor.contributorRef,
+          contributor.storageRef,
+          contributor.attachmentGeneration,
+          contributor.workspaceId,
+          contributor.responsibleUserId,
+          contributor.threadId,
+          contributor.goalId,
+          contributor.taskId,
+          contributor.purpose,
+          contributor.workSlotRef,
+          contributor.createdAt
+        );
+      }
+      sqlite
+        .prepare(
+          'UPDATE worker_storage_bindings SET attachment_generation = ?, revision = ? WHERE storage_ref = ?'
+        )
+        .run(count, expectedRevision, fixture.binding.storageRef);
+    })();
+  });
+  const binding = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+    getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
+  );
+  if (!binding) throw new Error('Expected retained storage history.');
+  return binding;
 }
 
 /** Adds another active member without changing the current administrator's credential. */
@@ -886,6 +940,202 @@ describe('Worker environment operations', () => {
     expect(JSON.stringify(status)).not.toContain(rawSandboxId);
     expect(JSON.stringify(status)).not.toContain('sandboxId');
   });
+
+  it.each([1000, 1001])(
+    'checks the complete %i-contributor purge response before reservation or effects',
+    async (count) => {
+      const purgeStorage = vi.fn(
+        async ({ binding }: Parameters<WorkerEnvironmentRuntimeEffects['purgeStorage']>[0]) => ({
+          state: 'retained' as const,
+          storageRef: binding.storageRef,
+        })
+      );
+      const fixture = await createFixture({ purgeStorage });
+      const expectedRevision = seedCompletedStorageHistory(fixture, count).revision;
+      const input = {
+        confirmation: `purge-worker-environment:${fixture.binding.storageRef}:${expectedRevision}`,
+        expectedRevision,
+        requestId: '00000000-0000-4000-8000-000000000001',
+        storageRef: fixture.binding.storageRef,
+      };
+      const result = fixture.operations.purge(
+        { actor: fixture.actor, workspaceId: fixture.workspaceId },
+        input
+      );
+      if (count === 1000) {
+        await expect(result).resolves.toMatchObject({
+          outcome: 'retained',
+          environment: { contributors: expect.any(Array) },
+        });
+        expect((await result).environment?.contributors).toHaveLength(count);
+        expect(purgeStorage).toHaveBeenCalledTimes(1);
+      } else {
+        await expect(result).rejects.toMatchObject({ code: 'unavailable' });
+        expect(purgeStorage).not.toHaveBeenCalled();
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+            getWorkerStorageBinding({ sqlite }, input)
+          )
+        ).toMatchObject({ state: 'idle', revision: expectedRevision });
+      }
+    }
+  );
+
+  it('refuses a purge request revision that differs from its stable validated preview', async () => {
+    const purgeStorage = vi.fn(
+      async ({
+        authorize,
+        binding,
+      }: Parameters<WorkerEnvironmentRuntimeEffects['purgeStorage']>[0]) => {
+        if (!authorize()) throw new Error('Current purge authority is required.');
+        return { state: 'purged' as const, storageRef: binding.storageRef };
+      }
+    );
+    const fixture = await createFixture({ purgeStorage });
+    const expectedRevision = fixture.binding.revision + 3;
+    const result = await fixture.operations
+      .purge(
+        { actor: fixture.actor, workspaceId: fixture.workspaceId },
+        {
+          confirmation: `purge-worker-environment:${fixture.binding.storageRef}:${expectedRevision}`,
+          expectedRevision,
+          requestId: '00000000-0000-4000-8000-000000000001',
+          storageRef: fixture.binding.storageRef,
+        }
+      )
+      .catch((error: unknown) => error);
+    expect(purgeStorage).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ code: 'revision_conflict' });
+    expect(
+      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, fixture.binding)
+      )
+    ).toMatchObject({ state: 'idle', revision: fixture.binding.revision, purgedAt: null });
+  });
+
+  it.each(['preview', 'successor'] as const)(
+    'refuses purge with the %s request revision when Native history grows after preview',
+    async (requestRevision) => {
+      let retainedFile: string;
+      const purgeStorage = vi.fn(
+        async ({
+          authorize,
+          binding,
+        }: Parameters<WorkerEnvironmentRuntimeEffects['purgeStorage']>[0]) => {
+          if (!authorize()) throw new Error('Current purge authority is required.');
+          rmSync(retainedFile);
+          return { state: 'purged' as const, storageRef: binding.storageRef };
+        }
+      );
+      const fixture = await createFixture({ purgeStorage });
+      const baseline = seedCompletedStorageHistory(fixture, 1000);
+      retainedFile = join(fixture.coreDb.dataRoot, 'retained-purge-race.txt');
+      const retainedBytes = 'Retained Volume bytes for the fake Host effect.';
+      writeFileSync(retainedFile, retainedBytes);
+      const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+      const attachment = await attachmentOwner(
+        fixture.coreDb,
+        fixture.workspaceId,
+        fixture.threadId
+      );
+      const previewRead = Promise.withResolvers<void>();
+      // The competing real Native lifecycle continues even when the App refuses before reservation.
+      const churn = previewRead.promise.then(async () => {
+        const reserved = await reserveWorkerStorageAttachment(
+          fixture.coreDb,
+          {
+            agentSessionId: testEntityId('as', 'purge-revision-race'),
+            authorizeContributor: () => true,
+            expectedRevision: baseline.revision,
+            layout: baseline.layout,
+            purpose: 'work',
+            responsibleUserId: fixture.actor.userId,
+            runtimeTargetId: baseline.runtimeTargetId,
+            storageRef: baseline.storageRef,
+            threadId: fixture.threadId,
+            workspaceId: fixture.workspaceId,
+          },
+          attachment
+        );
+        const attached = await activateWorkerStorageAttachment(
+          fixture.coreDb,
+          {
+            attachmentGeneration: reserved.attachmentGeneration,
+            expectedRevision: reserved.revision,
+            sandboxBindingRef: 'purge_revision_race',
+            storageRef: reserved.storageRef,
+            targets: reserved.targets,
+          },
+          attachment
+        );
+        return releaseWorkerStorageAttachment(
+          fixture.coreDb,
+          {
+            attachmentGeneration: attached.attachmentGeneration,
+            cleanupProved: true,
+            expectedRevision: attached.revision,
+            sandboxBindingRef: 'purge_revision_race',
+            storageRef: attached.storageRef,
+          },
+          owner.releaseIdleSandboxStorage
+        );
+      });
+      const decisions = admittedWorkerStoragePurgeDecisions(fixture.coreDb, owner);
+      const markPending = vi.fn(async (input: Parameters<typeof decisions.markPending>[0]) => {
+        await churn;
+        return decisions.markPending(input);
+      });
+      const operations = createWorkerEnvironmentOperations({
+        coreDb: fixture.coreDb,
+        store: fixture.store,
+        runtimeEffects: {
+          inspectImage: vi.fn(),
+          inspectStorage: vi.fn(),
+          prepareImage: vi.fn(),
+          purgeStorage,
+        },
+        readNanoHost: (query) => {
+          const observed = owner.read(query);
+          previewRead.resolve();
+          return observed;
+        },
+        purgeDecisions: { ...decisions, markPending },
+      });
+      const expectedRevision = baseline.revision + (requestRevision === 'successor' ? 3 : 0);
+      const request = operations
+        .purge(
+          { actor: fixture.actor, workspaceId: fixture.workspaceId },
+          {
+            confirmation: `purge-worker-environment:${baseline.storageRef}:${expectedRevision}`,
+            expectedRevision,
+            requestId: '00000000-0000-4000-8000-000000000001',
+            storageRef: baseline.storageRef,
+          }
+        )
+        .catch((error: unknown) => error);
+      const [refusal, successor] = await Promise.all([request, churn]);
+      expect(purgeStorage).not.toHaveBeenCalled();
+      expect(refusal).toMatchObject({ code: 'revision_conflict' });
+      expect(markPending).toHaveBeenCalledTimes(requestRevision === 'preview' ? 1 : 0);
+      expect(successor).toMatchObject({
+        state: 'idle',
+        revision: baseline.revision + 3,
+        attachmentGeneration: baseline.attachmentGeneration + 1,
+      });
+      expect(successor.contributors).toHaveLength(1001);
+      expect(
+        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+          getWorkerStorageBinding({ sqlite }, baseline)
+        )
+      ).toMatchObject({
+        state: 'idle',
+        revision: successor.revision,
+        purgedAt: null,
+        targets: baseline.targets,
+      });
+      expect(readFileSync(retainedFile, 'utf8')).toBe(retainedBytes);
+    }
+  );
 
   it('purges one exact idle association and replays its command receipt', async () => {
     let purgeCalls = 0;

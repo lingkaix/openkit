@@ -1411,6 +1411,10 @@
       "state": "active",
       "digest": "sha256:807a59a918f77c2c376c25fe824f7ba1ef2017afe39dbca22ea574a249c6b24f"
     },
+    "worker-environment.idle-stop": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "worker-environment.list": {
       "stability": "settled",
       "state": "active",

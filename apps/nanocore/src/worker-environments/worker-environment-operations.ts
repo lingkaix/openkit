@@ -3,6 +3,9 @@ import { createHash } from 'node:crypto';
 import {
   type GetWorkerEnvironmentStatusResponse,
   GetWorkerEnvironmentStatusResponseSchema,
+  type IdleStopWorkerEnvironmentRequest,
+  type IdleStopWorkerEnvironmentResponse,
+  IdleStopWorkerEnvironmentResponseSchema,
   type ListWorkerEnvironmentsQuery,
   type ListWorkerEnvironmentsResponse,
   ListWorkerEnvironmentsResponseSchema,
@@ -17,6 +20,7 @@ import {
 } from '@openkit/app-api-schemas';
 
 import { isSealedTurnTerminal } from '@openkit/protocol';
+import { ZodError } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {
   isWorkspaceOperationAuthorized,
@@ -24,7 +28,9 @@ import {
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { FsStore } from '../lib/store.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
+  IdempotencyKeyConflictError,
   type InflightIdempotentCommand,
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
@@ -139,6 +145,146 @@ export interface CreateWorkerEnvironmentOperationsInput {
   readonly store: FsStore;
   /** Process-local duplicate-collapse owner shared by public commands. */
   readonly inflightCommands?: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
+}
+
+/** Original-key, source-admitted preview. This is not durable retirement or absence proof. */
+export interface WorkerEnvironmentIdleStopPreview {
+  /** Exact original request, including on replay; a reused key cannot change its target. */
+  readonly request: IdleStopWorkerEnvironmentRequest;
+  /** Original association and writer generation, never a successor selected by storageRef. */
+  readonly binding: WorkerStorageBinding;
+  /** Safely admitted identities for the complete affected resident group. */
+  readonly affectedThreadIds: readonly string[];
+  /** Original retained result, if known; null requires the retirement owner to decide. */
+  readonly result: IdleStopWorkerEnvironmentResponse | null;
+  /** Rechecks current protected-source and affected-work authority, including replay disclosure. */
+  authorizeAffectedWork(): boolean;
+  /** Rechecks the complete original resident/Epoch/writer binding before a new effect. */
+  isCurrent(): boolean;
+}
+
+/** Existing retirement owner seam; B2/B3 must supply native drain and original-key settlement. */
+export interface WorkerEnvironmentIdleStopOwner {
+  /** Reads an original result or previews the exact current target without any mutation. */
+  inspect(
+    context: WorkerEnvironmentOperationContext,
+    request: IdleStopWorkerEnvironmentRequest
+  ): Promise<WorkerEnvironmentIdleStopPreview>;
+  /** Atomically drains only idle work and retires the original target at most once per original key. */
+  retire(input: {
+    readonly context: WorkerEnvironmentOperationContext;
+    readonly request: IdleStopWorkerEnvironmentRequest;
+    readonly preview: WorkerEnvironmentIdleStopPreview;
+    /** Must run at the effect boundary; preview alone grants no authority. */
+    readonly authorize: () => boolean;
+  }): Promise<IdleStopWorkerEnvironmentResponse>;
+}
+
+/** Standalone App command, separate from purge and configuration activation. */
+export type WorkerEnvironmentIdleStopOperation = (
+  context: WorkerEnvironmentOperationContext,
+  request: IdleStopWorkerEnvironmentRequest
+) => Promise<IdleStopWorkerEnvironmentResponse>;
+
+/** Stages Stop admission under the persistent-volume owner without installing a production effect path. */
+export function createWorkerEnvironmentIdleStopOperation(dependencies: {
+  readonly coreDb: CoreDb;
+  readonly retirementOwner: WorkerEnvironmentIdleStopOwner;
+}): WorkerEnvironmentIdleStopOperation {
+  return async (context, request) => {
+    const requireScope = () => {
+      if (
+        !isWorkspaceOperationAuthorized(dependencies.coreDb, context.actor, context.workspaceId, {
+          mutating: true,
+          policyOperation: 'workspace.write',
+        })
+      ) {
+        throw new WorkerEnvironmentOperationError(
+          WORKSPACE_ACCESS_DENIED.code,
+          WORKSPACE_ACCESS_DENIED.message
+        );
+      }
+    };
+    requireScope();
+    const preview = await dependencies.retirementOwner.inspect(context, request);
+    const requireAudience = () => {
+      requireScope();
+      if (preview.binding.workspaceId !== context.workspaceId || !preview.authorizeAffectedWork()) {
+        throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
+      }
+    };
+    requireAudience();
+    // The complete group must fit the public result before any retirement, never by truncation.
+    const affected = IdleStopWorkerEnvironmentResponseSchema.shape.affectedThreadIds.safeParse(
+      preview.affectedThreadIds
+    );
+    if (!affected.success) {
+      throw new WorkerEnvironmentOperationError(
+        'unavailable',
+        'The complete affected Worker group cannot be represented safely.'
+      );
+    }
+    if (
+      preview.request.requestId !== request.requestId ||
+      preview.request.storageRef !== request.storageRef ||
+      preview.request.expectedRevision !== request.expectedRevision
+    ) {
+      throw new IdempotencyKeyConflictError();
+    }
+    if (
+      preview.binding.storageRef !== request.storageRef ||
+      preview.binding.revision !== request.expectedRevision
+    ) {
+      throw new WorkerEnvironmentOperationError(
+        'revision_conflict',
+        'Worker environment revision changed.'
+      );
+    }
+    const requireCurrent = () => {
+      requireAudience();
+      if (!preview.isCurrent()) {
+        throw new WorkerEnvironmentOperationError(
+          'revision_conflict',
+          'Worker environment attachment changed.'
+        );
+      }
+    };
+    // Original-key replay never resolves storageRef to its current resident or repeats retirement.
+    let result = preview.result;
+    if (result === null) {
+      requireCurrent();
+      result = await dependencies.retirementOwner.retire({
+        context,
+        request,
+        preview,
+        authorize: () => {
+          try {
+            requireCurrent();
+            return true;
+          } catch {
+            return false;
+          }
+        },
+      });
+    }
+    requireAudience();
+    const response = IdleStopWorkerEnvironmentResponseSchema.parse(result);
+    // Membership is authority-bearing; a fresh preview's ordering is not the original receipt order.
+    const affectedThreads = new Set(affected.data);
+    if (
+      response.requestId !== request.requestId ||
+      response.storageRef !== request.storageRef ||
+      response.expectedRevision !== request.expectedRevision ||
+      new Set(response.affectedThreadIds).size !== affectedThreads.size ||
+      response.affectedThreadIds.some((id) => !affectedThreads.has(id))
+    ) {
+      throw new WorkerEnvironmentOperationError(
+        'unavailable',
+        'Idle-stop result does not match its original request.'
+      );
+    }
+    return response;
+  };
 }
 
 /** Joins purge to the admitted owner: the reservation rechecks Core in its commit, then the outcome settles. */
@@ -301,6 +447,23 @@ export function createWorkerEnvironmentOperations(
             input.storageRef,
             contributorAuthorizer(dependencies.store, context)
           );
+          // A newer requested revision cannot borrow an older preview's admission.
+          if (binding.revision !== input.expectedRevision) {
+            throw new WorkerEnvironmentOperationError(
+              'revision_conflict',
+              'Worker environment revision changed.'
+            );
+          }
+          // A retained or unknown outcome must be representable before reserving or attempting purge.
+          try {
+            projectBinding(binding);
+          } catch (error) {
+            if (!(error instanceof ZodError)) throw error;
+            throw new WorkerEnvironmentOperationError(
+              'unavailable',
+              'The complete Worker environment summary cannot be represented safely.'
+            );
+          }
           if (!dependencies.purgeDecisions)
             throw new WorkerEnvironmentOperationError(
               'unavailable',
@@ -309,7 +472,7 @@ export function createWorkerEnvironmentOperations(
           const { markPending, settle } = dependencies.purgeDecisions;
           const pending = await markPending({
             authorizePurge: () => hasOperationAuthority(dependencies.coreDb, context, true),
-            expectedRevision: input.expectedRevision,
+            expectedRevision: binding.revision,
             hasSurvivingReferences: () => hasSurvivingWork(dependencies, binding),
             storageRef: binding.storageRef,
           });

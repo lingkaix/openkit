@@ -141,7 +141,7 @@ export interface OperationInvocationDependencies {
   readonly providerSubscriptionOperations?: Parameters<
     typeof createProviderSubscriptionOperationImplementations
   >[0];
-  /** Boot-bound owners for public Worker environment commands. */
+  /** Boot-bound environment owners; idle-stop stays unavailable without a qualified retirement owner. */
   readonly workerEnvironmentServices?: Parameters<
     typeof createWorkerEnvironmentOperationImplementations
   >[0];
