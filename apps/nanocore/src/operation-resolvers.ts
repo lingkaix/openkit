@@ -46,6 +46,7 @@ import {
 } from './operation-error.js';
 import { readPendingOperationLineage } from './pending-request-operations.js';
 import { PolicyInterception } from './policy/interception.js';
+import { requireSchedulerExecutionAttempt } from './runtime/execution-attempt-records.js';
 import { readRecoveryOperationLineage } from './runtime/worker-recovery.js';
 import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
@@ -469,6 +470,16 @@ export async function admitOperation(
               );
               workspaceId = resolvedLineage.workspaceId;
               break;
+            case 'scheduler-attempt':
+              try {
+                workspaceId = requireSchedulerExecutionAttempt(
+                  coreDb,
+                  selector(input, definition.scope.childField)
+                ).workspaceId;
+              } catch {
+                throw denied();
+              }
+              break;
             default:
               return unknownStrategy(definition.scope);
           }
@@ -531,12 +542,18 @@ export async function admitOperation(
               ) ?? undefined;
             break;
           case 'turn':
+          case 'scheduler-attempt':
             break;
           default:
             return unknownStrategy(definition.scope);
         }
-        if (!resolvedLineage || resolvedLineage.workspaceId !== workspaceId) throw denied();
-        if (resolvedLineage.threadId)
+        if (
+          definition.scope.kind !== 'opaque-child-workspace' ||
+          definition.scope.childOwner !== 'scheduler-attempt'
+        ) {
+          if (!resolvedLineage || resolvedLineage.workspaceId !== workspaceId) throw denied();
+        }
+        if (resolvedLineage?.threadId)
           requireThreadAudience(
             store,
             coreDb,

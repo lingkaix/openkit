@@ -3,6 +3,7 @@ import {
   AgentSessionIdSchema,
   ExecutionAttemptIdSchema,
   PolicyDocumentV1Schema,
+  RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -20,6 +21,7 @@ import {
   ControlWorkerFinalStatusInputSchema,
   ControlWorkerFinalStatusPayloadSchema,
 } from './worker-control-final-status-codecs.js';
+import { ControlCoreSharingActorSchema } from './workspace-sharing-codecs.js';
 
 const text = z.string().min(1);
 const stepRef = z
@@ -225,6 +227,26 @@ export const ControlNanoHostTerminalReleaseInputSchema = z.strictObject({
 
 export type ControlNanoHostTerminalReleaseInput = z.infer<
   typeof ControlNanoHostTerminalReleaseInputSchema
+>;
+
+/** Publicly admitted scoped abandonment; proof, grant, fence and Workspace lineage are rebuilt by the owner. */
+export const ControlNanoHostAttemptAbandonmentInputSchema = z.strictObject({
+  attemptId: ExecutionAttemptIdSchema,
+  requestId: RequestIdSchema,
+  expectedRevision: z.number().int().positive().safe(),
+  actor: ControlCoreSharingActorSchema,
+  scopes: z
+    .array(
+      z.strictObject({
+        scopeRef: text.max(512),
+        missingHandoffRefs: z.array(text.max(512)).max(4),
+      })
+    )
+    .min(1)
+    .max(5),
+});
+export type ControlNanoHostAttemptAbandonmentInput = z.infer<
+  typeof ControlNanoHostAttemptAbandonmentInputSchema
 >;
 
 /** The same release command can close a positively non-submitted preparation without a consume step. */

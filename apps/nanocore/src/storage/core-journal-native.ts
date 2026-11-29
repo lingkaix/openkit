@@ -145,6 +145,7 @@ import {
   type ControlCoreJournalInput,
   type ControlCoreNanoHostAcceptedFinalResult,
   ControlCoreNanoHostAcceptedFinalResultSchema,
+  type ControlNanoHostAttemptAbandonmentInput,
   type ControlNanoHostFirstSubmissionInput,
   type ControlNanoHostFirstSubmissionResult,
   ControlNanoHostFirstSubmissionResultSchema,
@@ -170,6 +171,7 @@ import {
   readNanoHostInitialImageDecision,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostPreparationOccurrence,
+  readNanoHostRecoveryLease,
   verifyNanoHostPreparationCleanupPlacement,
   verifyNanoHostTerminalDrainAndRevocation,
 } from './nanohost-recovery-native.js';
@@ -1758,6 +1760,8 @@ export type NanoHostRecoveryReleaseInput = Pick<
   readonly firstCause: string;
   readonly abandonment?: {
     readonly actor: Actor;
+    /** Server-validated public request identity; internal proof replay remains input-bound. */
+    readonly requestId?: string;
     readonly missing: readonly {
       readonly kind: ExecutionHandoff['kind'];
       readonly scopeRef: string;
@@ -2026,9 +2030,13 @@ function terminalReleaseProposal(
 
 /** Original revision addresses a distinct decision and makes changed same-revision replay conflict. */
 function recoveryAbandonmentAuditId(input: TerminalReleaseInput | NanoHostRecoveryReleaseInput) {
-  return 'abandonment' in input && input.abandonment
-    ? deriveEntityId('aud', [abandonmentAction, input.attemptId, String(input.expectedRevision)])
-    : undefined;
+  if (!('abandonment' in input) || !input.abandonment) return undefined;
+  return deriveEntityId(
+    'aud',
+    input.abandonment.requestId
+      ? [abandonmentAction, input.attemptId, input.abandonment.requestId]
+      : [abandonmentAction, input.attemptId, String(input.expectedRevision)]
+  );
 }
 
 /** Inspects the stable release proposal against the original completed step without releasing again. */
@@ -2084,7 +2092,9 @@ export function inspectCoreNanoHostTerminalRelease(
   if (!row || !step.control.outputRefs.includes(auditId)) return { state: 'unknown' };
   const audit = auditEventFromRow(row);
   return audit.action === abandonmentAction &&
-    audit.requestId === abandonmentRequestId(input) &&
+    audit.requestId ===
+      (('abandonment' in input ? input.abandonment?.requestId : undefined) ??
+        abandonmentRequestId(input)) &&
     audit.resource === grant.execution.executionId &&
     step.control.outputRefs.includes(commandInputHash(audit)) &&
     isDeepStrictEqual(audit.actor, proposal.control.actor)
@@ -2417,6 +2427,232 @@ export function releaseCoreNanoHostTerminalInDb(
     });
     return commitTerminalReleaseEvidence(db, input, lease, workspace.handoffs, digest);
   })();
+}
+
+/** Reads one original Workspace occurrence by its owner-declared kind and operation. */
+function readAbandonmentWorkspaceStep(
+  workspace: WorkspaceDb,
+  execution: { owner: { kind: 'workspace'; workspaceId: string }; executionId: string },
+  kind: string,
+  operation: string
+) {
+  const rows = workspace.sqlite
+    .prepare(`SELECT step_id AS stepId FROM control_execution_steps
+      WHERE execution_id=? AND json_extract(control_json,'$.kind')=?
+        AND json_extract(invocation_json,'$.carriage.operation')=? LIMIT 2`)
+    .all(execution.executionId, kind, operation) as { stepId: string }[];
+  if (rows.length !== 1) return null;
+  const ref = { execution, stepId: rows[0]!.stepId };
+  const ended = readExecutionJournalEndedStep(workspace, ref);
+  const carriage = readExecutionJournalInvocation(workspace, ref).carriage;
+  return { ended, carriage, descriptor: nanoHostTerminalReleaseWorkspaceStep(ended, carriage) };
+}
+
+/** Rebuilds the administrator command only from the pinned original Core, Workspace, and Native owners. */
+function readCoreNanoHostAttemptAbandonment(
+  db: CoreDb,
+  input: ControlNanoHostAttemptAbandonmentInput,
+  readers: { readonly native: FinalNativeReader; readonly workspace: WorkspaceDb }
+): {
+  input: NanoHostRecoveryReleaseInput;
+  readProof: () => NanoHostRecoveryReleaseInput['proof'] | null;
+} | null {
+  const original = readRetainedNanoHostSubmission(db, input.attemptId);
+  if (!original) return null;
+  const { lease } = original;
+  const { attempt, grant } = lease;
+  if (
+    !attempt.terminalCause ||
+    !attempt.outcomeRef ||
+    !readers.native.readonly ||
+    !readers.workspace.sqlite.readonly ||
+    readers.workspace.dataRoot !== db.dataRoot ||
+    readers.workspace.workspaceId !== attempt.workspaceId
+  )
+    return null;
+  const root = readExecutionJournalRoot(db, grant.execution);
+  const requested = input.scopes.map(({ scopeRef }) => scopeRef);
+  if (new Set(requested).size !== requested.length) return null;
+  const coveredScopeRefs = root.exclusionRefs.filter((scopeRef) => requested.includes(scopeRef));
+  const session = getWorkerBackendSession({ sqlite: readers.native }, attempt.attemptId);
+  const currentTarget =
+    session && getNanoHostRuntimeTarget({ sqlite: readers.native }, session.runtimeTargetId);
+  if (!session || !currentTarget) return null;
+  const nativeLease = readNanoHostRecoveryLease(readers.native, lease);
+  const cleanup = nativeLease.proof.physicalCleanup;
+  if (!cleanup) return null;
+  const target = {
+    targetId: currentTarget.targetId,
+    identityId: currentTarget.identityId,
+    deploymentId: currentTarget.deploymentId,
+    connectionGeneration: cleanup.connectionGeneration,
+    physicalEpoch: cleanup.physicalEpoch,
+  };
+  const fenceRef = `worker-backend:${attempt.attemptId}:${cleanup.observedAt}`;
+  if (!verifyNanoHostTerminalDrainAndRevocation(readers.native, lease, fenceRef)) return null;
+
+  const executions = readers.workspace.sqlite
+    .prepare('SELECT id FROM control_executions WHERE work_id=? LIMIT 2')
+    .all(attempt.turnId) as { id: string }[];
+  if (executions.length !== 1) return null;
+  const execution = {
+    owner: { kind: 'workspace' as const, workspaceId: attempt.workspaceId },
+    executionId: executions[0]!.id,
+  };
+  const terminal = readAbandonmentWorkspaceStep(
+    readers.workspace,
+    execution,
+    'terminal-publication',
+    'worker.terminal-publication'
+  );
+  const output = readAbandonmentWorkspaceStep(
+    readers.workspace,
+    execution,
+    'collect',
+    'worker.collect.publication'
+  );
+  const evidence = readAbandonmentWorkspaceStep(
+    readers.workspace,
+    execution,
+    'collect',
+    'worker.collect.transcript'
+  );
+  const collection = readAbandonmentWorkspaceStep(
+    readers.workspace,
+    execution,
+    'collect',
+    'worker.collect.capture'
+  );
+  const consume = readAbandonmentWorkspaceStep(
+    readers.workspace,
+    execution,
+    'consume-receipt',
+    'turn.start'
+  );
+  const release = readAbandonmentWorkspaceStep(
+    readers.workspace,
+    execution,
+    'release',
+    'worker.release'
+  );
+  const loss = readAbandonmentWorkspaceStep(
+    readers.workspace,
+    execution,
+    'inspect-cleanup',
+    'worker.collect.transcript.loss'
+  );
+  const missingDigest = `sha256:${'0'.repeat(64)}` as const;
+  const missingStep = { stepId: 'missing-original-proof', digest: missingDigest };
+  const workspaceSteps = {
+    terminal: terminal?.descriptor ?? missingStep,
+    output: output?.descriptor ?? missingStep,
+    evidence: evidence?.descriptor ?? missingStep,
+    collection: collection?.descriptor ?? missingStep,
+    consume: consume?.descriptor ?? missingStep,
+    release: release?.descriptor ?? missingStep,
+  };
+  const refs = new Map<ExecutionHandoff['kind'], string>();
+  for (const [kind, step] of [
+    ['terminal-publication', terminal],
+    ['output', output],
+    ['evidence', evidence],
+    ['outside-workspace-collection', collection],
+  ] as const) {
+    if (step)
+      refs.set(
+        kind,
+        `workspace-step/v1:${attempt.workspaceId}:${execution.executionId}:${step.ended.ref.stepId}`
+      );
+  }
+  const missing: {
+    kind: 'evidence' | 'output' | 'outside-workspace-collection' | 'terminal-publication';
+    scopeRef: string;
+  }[] = [];
+  for (const scope of input.scopes) {
+    for (const reference of scope.missingHandoffRefs) {
+      const kind = [...refs].find(([, value]) => value === reference)?.[0];
+      if (!kind) return null;
+      missing.push({ kind, scopeRef: scope.scopeRef });
+    }
+  }
+  const actor = Object.fromEntries(
+    Object.entries(input.actor).filter(([, value]) => value !== undefined)
+  ) as unknown as Actor;
+  const abandonment = {
+    actor,
+    requestId: input.requestId,
+    missing,
+    ...(missing.some((gap) => gap.kind === 'evidence') && loss
+      ? { transcriptLoss: loss.descriptor }
+      : {}),
+    residual: { remoteCleanup: 'pending' as const, cost: 'unknown' as const },
+  };
+  const acceptedWorkspace = {
+    workspaceExecutionId: execution.executionId,
+    workspaceSteps,
+  };
+  let workspaceHandoffs: ExecutionHandoff[];
+  try {
+    workspaceHandoffs = readTerminalReleaseWorkspace(
+      db,
+      readers.workspace,
+      { ...acceptedWorkspace, fenceRef },
+      lease,
+      abandonment
+    ).handoffs;
+  } catch {
+    return null;
+  }
+  const consumeFingerprint = consume?.ended.control.inputRefs[0];
+  if (!consumeFingerprint) return null;
+  const physicalTarget = getNanoHostRuntimeTarget({ sqlite: readers.native }, target.targetId);
+  const physical =
+    physicalTarget &&
+    readNanoHostPhysicalCleanupReceipt(readers.native, lease, physicalTarget, (current) =>
+      verifyNanoHostCleanupSubmitPlacement(db, readers.native, lease, current)
+    );
+  if (!physical) return null;
+  const proof: NanoHostRecoveryReleaseInput['proof'] = {
+    outcomeRef: attempt.outcomeRef,
+    inputDisposition: { kind: 'consumed', digest: consumeFingerprint },
+    cleanupDigest: commandInputHash({
+      grant,
+      backendSessionId: physical.session.backendSessionId,
+      cleanup: physical.cleanup,
+      occurrence: physical.occurrence,
+    }),
+    drainAndRevocationDigest: commandInputHash({
+      operation: grant.operationId,
+      fence: fenceRef,
+    }),
+    handoffs: workspaceHandoffs,
+  };
+  return {
+    input: {
+      attemptId: input.attemptId,
+      target,
+      fenceRef,
+      coveredScopeRefs,
+      grant,
+      expectedRevision: input.expectedRevision,
+      firstCause: attempt.terminalCause,
+      abandonment,
+      acceptedWorkspace,
+      proof,
+    },
+    readProof: () => proof,
+  };
+}
+
+/** Applies the publicly admitted scoped-abandonment choice through the original Core writer. */
+export function applyCoreNanoHostAttemptAbandonmentInDb(
+  db: CoreDb,
+  input: ControlNanoHostAttemptAbandonmentInput,
+  readers: { readonly native: FinalNativeReader; readonly workspace: WorkspaceDb }
+): StorageDecision<ExecutionStepRef> {
+  const original = readCoreNanoHostAttemptAbandonment(db, input, readers);
+  if (!original) return { state: 'unknown' };
+  return releaseCoreNanoHostRecoveryInDb(db, original.input, original.readProof, readers);
 }
 
 /** Builds the recovery decision only from the pinned peers of the existing release command. */
@@ -3397,7 +3633,7 @@ export function releaseCoreNanoHostRecoveryInDb(
         const audit = recordServerAuditEvent({
           coreDb: db,
           auditEventId: auditId,
-          requestId: abandonmentRequestId(input),
+          requestId: abandonment.requestId ?? abandonmentRequestId(input),
           action: abandonmentAction,
           actor: { kind: 'user', id: administrator.userId },
           workspaceId: attempt.workspaceId,

@@ -2998,6 +2998,9 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   > = {
     providerCredentialConfigured,
     coreDb: options.coreDb,
+    ...(nanoHostStorage.state === 'ready'
+      ? { attemptAbandonment: nanoHostStorage.value.owner.abandonTerminalScopes }
+      : {}),
     environmentToolsForTurn: (context) => {
       if (!workerEnvironmentOperations || !workerEnvironmentPreparation) {
         throw new Error('Worker environment operations are not configured.');

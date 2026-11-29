@@ -37,6 +37,8 @@ export interface OperationRequestFacts {
   /** Existing querying lineage supplied by internal assembly, never an operation payload. */
   readonly queryContext?: { readonly threadId: string; readonly turnId?: string };
 
+  /** Server-validated public request identity supplied only by the trusted HTTP entry. */
+  readonly publicRequestId?: string;
   readonly signal?: AbortSignal;
   readonly delivery?: 'human' | 'model';
   readonly observeSuccessStatus?: (status: 200 | 201 | 202 | 204) => void;

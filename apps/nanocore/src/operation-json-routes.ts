@@ -94,7 +94,12 @@ export function registerOperationJsonRoutes(
           );
         const args = body as Record<string, unknown>;
         const requestId = c.req.header('x-openkit-request-id');
-        if (definition.mutating && Object.hasOwn(args, 'requestId') && args.requestId !== requestId)
+        if (
+          id !== 'administration.attempt-abandon' &&
+          definition.mutating &&
+          Object.hasOwn(args, 'requestId') &&
+          args.requestId !== requestId
+        )
           throw new OperationError(
             'bound_input_conflict',
             'Request identity conflicts with its header.',
@@ -107,7 +112,13 @@ export function registerOperationJsonRoutes(
         // HTTP must refuse malformed input before selecting a request store; native entries independently use the same validator.
         const entry: OperationInvocationContext = operationUsesBootstrapSecret(definition)
           ? { kind: 'bootstrap', delivery: 'human', signal: c.req.raw.signal }
-          : { kind: 'public', actor: c.get('actor'), delivery: 'human', signal: c.req.raw.signal };
+          : {
+              kind: 'public',
+              actor: c.get('actor'),
+              delivery: 'human',
+              signal: c.req.raw.signal,
+              ...(requestId === undefined ? {} : { publicRequestId: requestId }),
+            };
         parseOperationInput(definition, input, entry);
         if (id === 'composer.transcribe' && typeof args.audio === 'string')
           decodeTranscriptionAudio(args.audio);

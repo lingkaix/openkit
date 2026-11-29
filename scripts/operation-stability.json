@@ -1,6 +1,10 @@
 {
   "schemaVersion": 1,
   "operations": {
+    "administration.attempt-abandon": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "administration.cleanup-read": {
       "stability": "settled",
       "state": "active",

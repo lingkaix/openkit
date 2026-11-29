@@ -59,6 +59,11 @@ export type OperationScope =
       readonly kind: 'opaque-child-workspace';
       readonly childOwner: 'turn';
       readonly childField: string;
+    }
+  | {
+      readonly kind: 'opaque-child-workspace';
+      readonly childOwner: 'scheduler-attempt';
+      readonly childField: string;
     };
 /** Closed target strategies; record availability and effects remain with each owner. */
 export type OperationTarget =

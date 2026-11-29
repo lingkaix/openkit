@@ -222,6 +222,8 @@ import {
   ControlCoreJournalRefusalSchema,
   ControlCoreNanoHostAcceptedFinalResultSchema,
   ControlCoreNanoHostFinalDecisionSchema,
+  type ControlNanoHostAttemptAbandonmentInput,
+  ControlNanoHostAttemptAbandonmentInputSchema,
   type ControlNanoHostFirstSubmissionInput,
   ControlNanoHostFirstSubmissionInputSchema,
   type ControlNanoHostFirstSubmissionResult,
@@ -1815,6 +1817,7 @@ export type ControlWorkerCommand =
           readonly openingRequestId: number;
           readonly input:
             | ControlNanoHostTerminalReleaseInput
+            | ControlNanoHostAttemptAbandonmentInput
             | ControlNanoHostPreparationReleaseInput
             | ControlNanoHostUnusedPreparationReleaseInput
             | ControlNanoHostReadyBindingPreparationReleaseInput;
@@ -3591,6 +3594,7 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
         ? ControlNanoHostFirstSubmissionInputSchema
         : z.union([
             ControlNanoHostTerminalReleaseInputSchema,
+            ControlNanoHostAttemptAbandonmentInputSchema,
             ControlNanoHostPreparationReleaseInputSchema,
             ControlNanoHostUnusedPreparationReleaseInputSchema,
             ControlNanoHostReadyBindingPreparationReleaseInputSchema,

@@ -194,7 +194,7 @@ import {
   readExecutionJournalRoot,
   readKernelSchedulerGrantInDb,
 } from '../runtime/execution-journal.js';
-import type { ExecutionStepKind } from '../runtime/execution-step-journal.js';
+import type { ExecutionStepKind, ExecutionStepRef } from '../runtime/execution-step-journal.js';
 import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
 import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
 import type {
@@ -340,6 +340,8 @@ import {
 import {
   type ControlCoreImageResult,
   type ControlCoreJournalInput,
+  type ControlNanoHostAttemptAbandonmentInput,
+  ControlNanoHostAttemptAbandonmentInputSchema,
   type ControlNanoHostFirstSubmissionInput,
   ControlNanoHostFirstSubmissionInputSchema,
   type ControlNanoHostFirstSubmissionResult,
@@ -775,6 +777,10 @@ export interface NanoHostOwnerBinding
     fenceRef: string,
     mode?: 'recovery' | 'unused-preparation' | 'ready-binding'
   ): Promise<void>;
+  /** Rebuilds and commits one publicly admitted scoped abandonment through the original owner. */
+  abandonTerminalScopes(
+    input: ControlNanoHostAttemptAbandonmentInput
+  ): Promise<StorageDecision<ExecutionStepRef>>;
   /** Joins the current serving acknowledgement before ordinary Worker control admission. */
   afterWorkerControlAcknowledgement<Value>(
     read: () => Value | Promise<Value>,
@@ -3826,6 +3832,18 @@ class ControlStoreWorkerClient {
           const nativeIdentity = opening.identity;
           const corePath = coreDbPath(root);
           const coreKey = `core:${corePath}`;
+          if (!this.openings.has(coreKey)) {
+            const scope = nativeProductScope(root, { kind: 'server' });
+            await this.open({
+              database: coreKey,
+              path: corePath,
+              dataRoot: root,
+              create: false,
+              initialize: 'core',
+              productOwner: { kind: 'server' },
+              contentMount: scope.contentMount,
+            });
+          }
           const core = this.openings.get(coreKey);
           const coreOpeningRequestId = core?.openingRequestId;
           if (
@@ -3934,7 +3952,18 @@ class ControlStoreWorkerClient {
         } finally {
           reader.sqlite.close();
         }
+        const workspaceScope = nativeProductScope(root, { kind: 'workspace', workspaceId });
         const workspaceKey = `workspace:${workspaceDbPath(root, workspaceId)}`;
+        if (!this.openings.has(workspaceKey))
+          await this.open({
+            database: workspaceKey,
+            path: workspaceScope.path,
+            dataRoot: root,
+            create: false,
+            initialize: 'workspace',
+            productOwner: workspaceScope.owner,
+            contentMount: workspaceScope.contentMount,
+          });
         const workspace = this.openings.get(workspaceKey);
         const workspaceIdentity = workspace?.identity;
         if (
@@ -4129,6 +4158,56 @@ class ControlStoreWorkerClient {
           })
         );
       };
+
+      const abandonTerminalScopes: NanoHostOwnerBinding['abandonTerminalScopes'] = (input) =>
+        withNativeReadForCore((core, openingRequestId, nanoHostIdentity) =>
+          withWorkspaceForAttempt(input.attemptId, async (workspaceIdentity) => {
+            const reader = openCoreReadDb(root);
+            try {
+              const attempt = requireSchedulerExecutionAttempt(reader, input.attemptId);
+              const execution = {
+                owner: { kind: 'server' as const },
+                executionId: attempt.attemptId,
+              };
+              const journal = readExecutionJournalRoot(reader, execution);
+              const byScope = new Map(input.scopes.map((scope) => [scope.scopeRef, scope]));
+              if (byScope.size !== input.scopes.length)
+                throw new OperationError('invalid_request', 'Invalid operation input.', 400);
+              const canonicalScopes = [
+                ...journal.exclusionRefs.filter((scopeRef) => byScope.has(scopeRef)),
+                ...input.scopes
+                  .map(({ scopeRef }) => scopeRef)
+                  .filter((scopeRef) => !journal.exclusionRefs.includes(scopeRef))
+                  .sort(),
+              ].map((scopeRef) => {
+                const scope = byScope.get(scopeRef)!;
+                return {
+                  scopeRef,
+                  missingHandoffRefs: [...scope.missingHandoffRefs].sort(),
+                };
+              });
+              const command = ControlNanoHostAttemptAbandonmentInputSchema.parse({
+                ...input,
+                scopes: canonicalScopes,
+              });
+              const coreKey = core.command.database;
+              if (this.backupHold || this.databaseHolds.has(coreKey))
+                throw new ControlStoreWorkerError('busy', 'not-committed');
+              const reply = await this.request({
+                operation: 'nanohost-terminal-release',
+                database: coreKey,
+                openingRequestId,
+                input: command,
+                peers: { nanoHostIdentity, workspaceIdentity },
+              });
+              if (reply.operation !== 'nanohost-terminal-release')
+                throw new ControlStoreWorkerError('integrity', 'unknown');
+              return reply.result;
+            } finally {
+              reader.sqlite.close();
+            }
+          })
+        );
 
       const firstSubmission: NanoHostOwnerBinding['firstSubmission'] = (original) =>
         withNativeReadForCore(async (core, coreOpeningRequestId, nativeIdentity) => {
@@ -4608,7 +4687,7 @@ class ControlStoreWorkerClient {
           if (!producer?.active || !hasConsumedNanoHostPhysicalAdmission(connection) || closed())
             throw new ControlStoreWorkerError('precondition', 'not-committed');
           const input = structuredClone(request);
-          const coreKey = 'core:' + serverStoragePath(root, 'control-kernel');
+          const coreKey = `core:${serverStoragePath(root, 'control-kernel')}`;
           const core = this.openings.get(coreKey);
           const originalCoreOpening = core?.acknowledged ? core : undefined;
           const prepare = (facts: ControlRuntimeTargetInput, owedClose?: () => boolean) =>
@@ -4790,6 +4869,7 @@ class ControlStoreWorkerClient {
             ).value;
           },
           releaseTerminalScopes,
+          abandonTerminalScopes,
           writeStorageAttachment,
           afterWorkerControlAcknowledgement,
           afterNanoHostTransportAcknowledgement: (read, signal) =>
