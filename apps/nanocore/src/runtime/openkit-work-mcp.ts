@@ -665,10 +665,12 @@ async function submitArtifact(
     validateWorkerArtifactPath(environmentPackage, metadata.path);
   } catch (error) {
     const message = 'Choose one canonical file strictly inside an eligible output root.';
+    const correction =
+      'When the file is outside every eligible root, copy or rewrite it into one exact eligible root and resubmit that path with a new requestId.';
     throw new OperationError(
       'invalid_request',
       error instanceof Error && error.cause === WORKER_ARTIFACT_PATH_OUTSIDE_OUTPUT_ROOTS
-        ? `${message} ${workArtifactEligibleRootsGuidance(environmentPackage)}`
+        ? `${message} ${workArtifactEligibleRootsGuidance(environmentPackage)} ${correction}`
         : message,
       400
     );

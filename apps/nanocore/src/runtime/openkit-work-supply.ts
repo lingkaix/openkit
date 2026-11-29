@@ -183,7 +183,7 @@ export const OPENKIT_WORK_TOOL_DEFINITIONS = [
   {
     name: 'work.artifact.submit',
     description:
-      'Submit one finished file from an eligible output root. Finish writing first. Success returns the durable Artifact id; correction or a new file version uses a new requestId. Read the eligible roots in this package guidance. Any file media type and exact binary bytes are admitted up to 1,000,000,000 bytes per file. Material proposals separately require their supported UTF-8 text format.',
+      'Submit one finished file from an eligible output root. Before writing, choose one of the exact eligible roots appended to this Tool description and write the file inside it. Finish writing first. Success returns the durable Artifact id; correction or a new file version uses a new requestId. Any file media type and exact binary bytes are admitted up to 1,000,000,000 bytes per file. Material proposals separately require their supported UTF-8 text format.',
     inputSchema: mcpInputSchema(WorkSubmitArtifactArgsSchema),
   },
 ] as const;

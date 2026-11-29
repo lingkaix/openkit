@@ -1733,7 +1733,8 @@ describe('worker MCP routes', () => {
       const statelessTools = await statelessClient.listTools();
       expect(sessionTools.tools.map((tool) => tool.name)).toContain('kernel_apps_list');
       expect(statelessTools.tools.map((tool) => tool.name)).toContain('kernel_apps_list');
-      expect((await workClient.listTools()).tools.map((tool) => tool.name)).toEqual([
+      const workTools = (await workClient.listTools()).tools;
+      expect(workTools.map((tool) => tool.name)).toEqual([
         operationToolName('automation.event-admit'),
         operationToolName('knowledge.ask'),
         operationToolName('knowledge.tell'),
@@ -1745,6 +1746,12 @@ describe('worker MCP routes', () => {
         'work_source_view',
         'work_artifact_submit',
       ]);
+      const artifactTool = workTools.find((tool) => tool.name === 'work_artifact_submit')!;
+      const eligibleRoot = `/openkit/sessions/${environmentPackage.scope.agentSessionId}/outputs`;
+      expect(artifactTool.description).toContain(
+        'Before writing, choose one of the exact eligible roots appended to this Tool description and write the file inside it.'
+      );
+      expect(artifactTool.description?.endsWith(`Eligible roots: ${eligibleRoot}.`)).toBe(true);
       const delivered = await workClient.callTool({
         name: operationToolName('knowledge.ask'),
         arguments: { question: 'What is known?' },
