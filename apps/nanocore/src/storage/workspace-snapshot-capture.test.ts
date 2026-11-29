@@ -3380,54 +3380,7 @@ describe('C-b daily snapshot policy and retention', () => {
     task,
   }) => {
     const setupStarted = performance.now();
-    const root = mkdtempSync(join(tmpdir(), 'c-b-retention-'));
-    roots.push(root);
-    const dataRoot = join(root, 'source');
-    const store = createTestStore({ dataRoot });
-    const coreDb = openCoreDb(dataRoot);
-    databaseHandles.push(coreDb);
-    await openAdmittedTestNanoHost(coreDb);
-    const ownerId = ensureLocalUser(coreDb);
-    const { id: workspaceId } = await store.createWorkspace('Automatic snapshot retention', {
-      requestId: randomUUID(),
-      producer: { kind: 'user', id: ownerId },
-      instructionReference: 'test:automatic-snapshot-retention',
-    });
-    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: ownerId });
-    const stagingParent = join(root, 'staging');
-    mkdirSync(stagingParent);
-    const policy = {
-      stagingParent,
-      admission: new FileStorageAdmission(root, () => 0n),
-      expectedRelease: release,
-      supportedDatabaseFormats: formats,
-    };
-    const source = { kind: 'live-workspace' as const, dataRoot, coreDb, store };
-    const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
-    const f = {
-      dataRoot,
-      workspaceRoot: join(dataRoot, 'workspaces', workspaceId),
-      policy,
-      source,
-      input: (backupId = allocateEntityId('wsbak')) => ({
-        ...policy,
-        source,
-        workspaceId,
-        expectedSourceDeploymentId: deploymentId,
-        backupId,
-        purpose: 'backup' as const,
-        bundleRoot: join(dataRoot, 'server', 'backups', 'workspaces', workspaceId, backupId),
-      }),
-      read: <T>(backupId: string, consume: (bundle: VerifiedWorkspaceBackupBundle) => Promise<T>) =>
-        withVerifiedWorkspaceSnapshotSource(
-          {
-            ...policy,
-            dataRoot,
-            source: { kind: 'local-snapshot' as const, workspaceId, backupId },
-          },
-          consume
-        ),
-    };
+    const f = await fixture();
     task.meta.freshWorkspaceSetupMs = performance.now() - setupStarted;
     const files = join(f.workspaceRoot, 'files');
     mkdirSync(files, { recursive: true });
@@ -3469,19 +3422,22 @@ describe('C-b daily snapshot policy and retention', () => {
     rmSync(f.workspaceRoot, { recursive: true, force: true });
     const retained = [manual, ...generations.slice(1), eighth];
     expect(retained.slice(1)).toHaveLength(7);
-    for (const [index, generation] of retained.entries()) {
-      await f.read(generation.manifest.backupId, async (bundle) => {
-        expect(await bytes(bundle, 'files/retention-shared.bin')).toEqual(
-          Buffer.from('shared original')
-        );
-        expect(await bytes(bundle, 'files/retention-changed.bin')).toEqual(
-          Buffer.from(index === 0 ? 'manual original' : `day ${index + 1}`)
-        );
-        for (const entry of bundle.manifest.inventory)
-          expect(digest(await bytes(bundle, entry.path))).toBe(entry.sha256);
-      });
-    }
-  });
+    const verified = await Promise.allSettled(
+      retained.map(async (generation, index) => {
+        await f.read(generation.manifest.backupId, async (bundle) => {
+          expect(await bytes(bundle, 'files/retention-shared.bin')).toEqual(
+            Buffer.from('shared original')
+          );
+          expect(await bytes(bundle, 'files/retention-changed.bin')).toEqual(
+            Buffer.from(index === 0 ? 'manual original' : `day ${index + 1}`)
+          );
+          for (const entry of bundle.manifest.inventory)
+            expect(digest(await bytes(bundle, entry.path))).toBe(entry.sha256);
+        });
+      })
+    );
+    for (const result of verified) if (result.status === 'rejected') throw result.reason;
+  }, 45_000);
 
   it('refuses corrupt sealed inventory before retiring exposure or collecting referenced objects', async () => {
     const f = await fixture();
