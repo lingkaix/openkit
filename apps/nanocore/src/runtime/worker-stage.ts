@@ -6,7 +6,6 @@ import type { StopReason } from '@openkit/protocol';
 export const WORKER_TURN_STAGES = [
   'preparing',
   'running_worker',
-  'waiting_for_user',
   'completed',
   'failed',
   'aborted',

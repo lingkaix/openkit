@@ -19,7 +19,11 @@ import { ControlProductPreconditionError } from '../storage/control-store-produc
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { recordWorkerCheckpointRuntimeEvidence } from './runtime-evidence.js';
-import { isTerminalWorkerTurnStage, type WorkerTurnStage } from './worker-stage.js';
+import {
+  isTerminalWorkerTurnStage,
+  WORKER_TURN_STAGES,
+  type WorkerTurnStage,
+} from './worker-stage.js';
 
 const RetainedRetrievalTraceReferenceSchema = RetrievalTraceReferenceSchema.strip();
 
@@ -72,7 +76,7 @@ interface WorkerCheckpointRow {
   readonly task_id: string | null;
   readonly request_id: string;
   readonly request_input_hash: string;
-  readonly stage: WorkerTurnStage;
+  readonly stage: string;
   readonly iteration: number;
   readonly worker_session_id: string | null;
   readonly context_digest: string | null;
@@ -746,12 +750,17 @@ function redactOptionalText(value: string | null | undefined): string | null {
 }
 
 /**
- * Maps a worker checkpoint row to the store record.
+ * Maps a worker checkpoint row to the store record. The SQL row is raw text, so an unsupported
+ * retained stage fails closed against the accepted vocabulary.
  *
  * @param row Worker checkpoint row.
  * @returns Worker checkpoint record.
  */
 function mapWorkerCheckpointRow(row: WorkerCheckpointRow): WorkerCheckpointRecord {
+  const stage = WORKER_TURN_STAGES.find((candidate) => candidate === row.stage);
+  if (stage === undefined) {
+    throw new Error('Worker checkpoint stage is unsupported.');
+  }
   return {
     checkpointId: row.checkpoint_id,
     workspaceId: row.workspace_id,
@@ -761,7 +770,7 @@ function mapWorkerCheckpointRow(row: WorkerCheckpointRow): WorkerCheckpointRecor
     taskId: row.task_id,
     requestId: row.request_id,
     requestInputHash: row.request_input_hash,
-    stage: row.stage,
+    stage,
     iteration: row.iteration,
     workerSessionId: row.worker_session_id,
     contextDigest: row.context_digest,

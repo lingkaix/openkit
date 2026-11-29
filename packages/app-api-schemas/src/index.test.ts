@@ -4686,7 +4686,13 @@ describe('app api schemas', () => {
         { kind: 'thread', id: 'th_00000000-0000-7000-8000-000000000001' },
       ],
     });
-    for (const unownedStage of ['reviewing', 'verifying', 'saving', 'recovering']) {
+    for (const unownedStage of [
+      'reviewing',
+      'verifying',
+      'saving',
+      'recovering',
+      'waiting_for_user',
+    ]) {
       expect(WorkerRecoveryStageSchema.safeParse(unownedStage).success).toBe(false);
     }
     expect(WorkerRecoveryStageSchema.parse('failed')).toBe('failed');

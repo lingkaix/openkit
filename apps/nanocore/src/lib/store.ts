@@ -661,7 +661,6 @@ export type CommandRequestResponseKind =
   | 'goal'
   | 'goal_plan'
   | 'goal_review'
-  | 'pending_user_turn'
   | 'steering_terminal_outcome'
   | 'material'
   | 'material_revision'

@@ -1476,7 +1476,6 @@ export async function classifyDirectTaskCheckpointAfterSchedulerRecovery(
       throw directTaskModeRecoveryError(
         'The Assistant Task closeout has contradictory canonical owners.'
       );
-    if (current.stage === 'waiting_for_user') return 'live';
     if (
       !(await clearWorkerCheckpointAfterTerminalState(input.workspaceDb, {
         coreDb: input.coreDb,
@@ -1554,9 +1553,6 @@ export async function classifyDirectTaskCheckpointAfterSchedulerRecovery(
       'The boot Task checkpoint disappeared during classification.'
     );
   }
-  if (recoveredCheckpoint?.stage === 'waiting_for_user' && response.state !== 'awaiting-human') {
-    throw directTaskModeRecoveryError('The active Task Gate contradicts its Task projection.');
-  }
   if (!hasClosedDirectTaskGateReceipt(input.store, turn)) {
     throw directTaskModeRecoveryError('The closed Task Gate has no response command receipt.');
   }
@@ -1611,9 +1607,6 @@ export async function classifyDirectTaskCheckpointAfterSchedulerRecovery(
         },
       }
     );
-  }
-  if (recoveredCheckpoint.stage === 'waiting_for_user') {
-    return 'live';
   }
   if (
     !(await collectProvenTaskCheckpoint(input.workspaceDb, {
@@ -1720,9 +1713,6 @@ async function classifyConversationWorkerCheckpoint(
     throw directTaskModeRecoveryError(
       'The boot Task checkpoint disappeared during classification.'
     );
-  }
-  if (recoveredConversationCheckpoint?.stage === 'waiting_for_user') {
-    return 'live';
   }
   if (
     !(await collectProvenTaskCheckpoint(input.workspaceDb, {
@@ -5894,7 +5884,6 @@ export function createTaskStartOperation({
         throw directTaskModeRecoveryError('The Task Gate response receipt is not durable.');
       }
       if (
-        checkpoint.stage !== 'waiting_for_user' &&
         !(await collectProvenTaskCheckpoint(workspaceDb, {
           coreDb: coreDb!,
           store,

@@ -35642,7 +35642,6 @@
                   "enum": [
                     "preparing",
                     "running_worker",
-                    "waiting_for_user",
                     "completed",
                     "failed",
                     "aborted"
@@ -184256,5 +184255,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:4da07637649931e9a474d761fe28b3e76fed68902fc8f583e2abe14f3495c7a5"
+  "x-openkit-source-digest": "sha256:3d8e56e5a1fb2f5577c1ea039583ad8be52aaa2f728dd2475bcc3bb970692b92"
 }

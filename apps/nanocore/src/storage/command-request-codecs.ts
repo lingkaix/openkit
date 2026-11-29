@@ -113,7 +113,6 @@ const COMMAND_RESPONSE_ID_SCHEMAS: Record<CommandRequestResponseKind, z.ZodType<
   goal: null,
   goal_plan: null,
   goal_review: null,
-  pending_user_turn: null,
   steering_terminal_outcome: null,
   material: MaterialIdSchema,
   material_revision: MaterialRevisionIdSchema,
