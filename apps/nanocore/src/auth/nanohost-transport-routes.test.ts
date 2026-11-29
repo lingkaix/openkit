@@ -503,8 +503,14 @@ describe('NanoHost transport App API safe-sink routes', () => {
       expect(response.status).toBe(201);
       expect(body).not.toHaveProperty('token');
       expect(JSON.stringify(body)).not.toMatch(/okt_/);
+      expect(
+        typeof body.identityId === 'string' &&
+          /^host_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+            body.identityId
+          )
+      ).toBe(true);
+      expect(body.identityId === configuredNanoHost(slotRoot).identityId).toBe(false);
       expect(body).toMatchObject({
-        identityId: 'integration_nanohost_primary',
         deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
         targetSlot: 'A',
         slotResult: { slot: 'A', status: 'written', issuanceGeneration: 1 },
@@ -517,16 +523,11 @@ describe('NanoHost transport App API safe-sink routes', () => {
         nativeFixtures
           .get(coreDb)!
           .sqlite.prepare(
-            'SELECT identity_id, deployment_id, status FROM nanohost_integration_identities'
+            `SELECT COUNT(*) AS count FROM nanohost_integration_identities
+             WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`
           )
-          .all()
-      ).toEqual([
-        {
-          deployment_id: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
-          identity_id: 'integration_nanohost_primary',
-          status: 'active',
-        },
-      ]);
+          .get(body.identityId, configuredNanoHost(slotRoot).deploymentId)
+      ).toEqual({ count: 1 });
 
       const duplicate = await app.request(
         ...operationRequest(
@@ -551,6 +552,58 @@ describe('NanoHost transport App API safe-sink routes', () => {
       coreDb.sqlite.close();
     }
   });
+
+  it.each(['active', 'decommissioned'] as const)(
+    'does not import an old %s registration through the configured name',
+    async (status) => {
+      const f = await administrationFixture();
+      try {
+        const sqlite = nativeFixtures.get(f.coreDb)!.sqlite;
+        sqlite
+          .prepare(
+            `INSERT INTO nanohost_integration_identities
+             (identity_id, deployment_id, status, created_at, decommissioned_at)
+             VALUES (?, ?, ?, ?, ?)`
+          )
+          .run(
+            f.config.identityId,
+            f.config.deploymentId,
+            status,
+            '2026-01-01T00:00:00.000Z',
+            status === 'decommissioned' ? '2026-02-01T00:00:00.000Z' : null
+          );
+        const response = await f.app.request(
+          ...operationRequest(
+            'nanohost.enroll',
+            {},
+            {
+              method: 'POST',
+              headers: f.headers,
+              body: JSON.stringify({ targetSlot: 'A', expiresAt: '2999-01-01T00:00:00.000Z' }),
+            }
+          )
+        );
+        expect(response.status).toBe(409);
+        expect(
+          sqlite
+            .prepare(
+              'SELECT COUNT(*) AS count FROM nanohost_integration_identities WHERE identity_id = ? AND status = ?'
+            )
+            .get(f.config.identityId, status)
+        ).toEqual({ count: 1 });
+        expect(
+          sqlite.prepare('SELECT COUNT(*) AS count FROM nanohost_transport_tokens').get()
+        ).toEqual({
+          count: 0,
+        });
+        expect(existsSync(f.config.credentialSlots.A.secretPath)).toBe(false);
+        expect(existsSync(f.config.credentialSlots.A.companionPath)).toBe(false);
+      } finally {
+        await shutdownControlStoreWorkerClient();
+        f.coreDb.sqlite.close();
+      }
+    }
+  );
 
   it('enroll refuses an occupied slot without overwriting it', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-enroll-occupied-'));
@@ -947,8 +1000,11 @@ describe('NanoHost transport App API safe-sink routes', () => {
           }
         )
       );
-      const enrolledBody = (await enrolled.json()) as { record: { tokenId: string } };
+      const enrolledBody = (await enrolled.json()) as {
+        record: { tokenId: string; ownerNanoHostIdentityId: string };
+      };
       expect(enrolled.status).toBe(201);
+      const issuedIdentityId = enrolledBody.record.ownerNanoHostIdentityId;
       const predecessorSlotSecret = readFileSync(config.credentialSlots.A.secretPath, 'utf8');
 
       const rotated = await app.request(
@@ -987,7 +1043,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
            WHERE owner_nanohost_identity_id = ? AND deployment_id = ?
            ORDER BY token_id`
         )
-        .all(config.identityId, config.deploymentId) as Array<{
+        .all(issuedIdentityId, config.deploymentId) as Array<{
         predecessor_token_id: string | null;
         token_hash: string;
         token_id: string;
@@ -998,7 +1054,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         {
           deploymentId: config.deploymentId,
           expiresAt: '2026-09-08T00:00:00.000Z',
-          ownerNanoHostIdentityId: config.identityId,
+          ownerNanoHostIdentityId: issuedIdentityId,
           responsibleServerAdminActorId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         }
       );
@@ -1011,7 +1067,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         {
           deploymentId: config.deploymentId,
           expiresAt: '2026-09-08T00:00:00.000Z',
-          ownerNanoHostIdentityId: config.identityId,
+          ownerNanoHostIdentityId: issuedIdentityId,
           responsibleServerAdminActorId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
         }
       );
@@ -1066,11 +1122,8 @@ describe('NanoHost transport App API safe-sink routes', () => {
         status: string;
       };
       expect(decommission.status).toBe(200);
-      expect(decommissionBody).toEqual({
-        identityId: config.identityId,
-        revokedTokenCount: 1,
-        status: 'decommissioned',
-      });
+      expect(decommissionBody.identityId === issuedIdentityId).toBe(true);
+      expect(decommissionBody).toMatchObject({ revokedTokenCount: 1, status: 'decommissioned' });
 
       const decommissionEvents = listServerAuditEvents(coreDb).filter(
         (event) => event.action === 'nanohost.transport.decommission'
@@ -1082,11 +1135,11 @@ describe('NanoHost transport App API safe-sink routes', () => {
         actor: { kind: 'user', id: 'usr_00000000-0000-7011-88df-c2b1e8466b6f' },
         category: 'system',
         outcome: 'succeeded',
-        resource: `nanohost-transport-identity:${config.identityId}`,
         severity: 'info',
         workspaceId: null,
       });
-      expect(event?.summary).toContain(config.identityId);
+      expect(event?.resource === `nanohost-transport-identity:${issuedIdentityId}`).toBe(true);
+      expect(event?.summary.includes(issuedIdentityId)).toBe(true);
       expect(event?.summary).toContain(config.deploymentId);
       expect(event?.summary).toContain('newly revoked 1');
       expect(event?.summary).toContain('retained lineage count=2');
@@ -1526,7 +1579,9 @@ describe('NanoHost transport App API safe-sink routes', () => {
           .sqlite.prepare(
             'SELECT status FROM nanohost_integration_identities WHERE identity_id = ?'
           )
-          .get(config.identityId) as { status: string };
+          .get(((await enrolled.json()) as { identityId: string }).identityId) as {
+          status: string;
+        };
         const token = nativeFixtures
           .get(coreDb)!
           .sqlite.prepare('SELECT status FROM nanohost_transport_tokens')
@@ -1906,19 +1961,12 @@ describe('NanoHost transport App API safe-sink routes', () => {
         nativeFixtures
           .get(coreDb)!
           .sqlite.prepare(
-            `SELECT identity_id, deployment_id, status, created_at, decommissioned_at
-             FROM nanohost_integration_identities`
+            `SELECT COUNT(*) AS count FROM nanohost_integration_identities
+             WHERE identity_id = ? AND deployment_id = ? AND created_at = ?
+               AND status = 'active' AND decommissioned_at IS NULL`
           )
-          .all()
-      ).toEqual([
-        {
-          created_at: original.created_at,
-          decommissioned_at: null,
-          deployment_id: config.deploymentId,
-          identity_id: config.identityId,
-          status: 'active',
-        },
-      ]);
+          .get(original.identity_id, config.deploymentId, original.created_at)
+      ).toEqual({ count: 1 });
       expect(
         nativeFixtures
           .get(coreDb)!
@@ -1953,19 +2001,14 @@ describe('NanoHost transport App API safe-sink routes', () => {
         scope: 'server-admin',
         workspaceIds: [],
       });
-      nativeFixtures
-        .get(coreDb)!
-        .sqlite.prepare(
-          `INSERT INTO nanohost_integration_identities (
-            identity_id, deployment_id, status, created_at, decommissioned_at
-          ) VALUES (?, ?, 'decommissioned', ?, ?)`
-        )
-        .run(
-          'integration_nanohost_other',
-          config.deploymentId,
-          '2026-01-01T00:00:00.000Z',
-          '2026-02-01T00:00:00.000Z'
-        );
+      // Fail inside the real Native insert, after delivery; preflight rejection cannot prove cleanup.
+      nativeFixtures.get(coreDb)!.sqlite.exec(
+        `CREATE TRIGGER test_fail_nanohost_enroll
+         BEFORE INSERT ON nanohost_integration_identities
+         BEGIN
+           SELECT RAISE(ABORT, 'forced enrollment database failure');
+         END`
+      );
       const foreignCompanion = [
         'token_id=tok_00000000-0000-7655-8cd1-7eb19d1529c7',
         'issuance_generation=1',
@@ -2031,17 +2074,9 @@ describe('NanoHost transport App API safe-sink routes', () => {
       expect(
         nativeFixtures
           .get(coreDb)!
-          .sqlite.prepare(
-            `SELECT identity_id, deployment_id, status FROM nanohost_integration_identities`
-          )
-          .all()
-      ).toEqual([
-        {
-          deployment_id: config.deploymentId,
-          identity_id: 'integration_nanohost_other',
-          status: 'decommissioned',
-        },
-      ]);
+          .sqlite.prepare('SELECT COUNT(*) AS count FROM nanohost_integration_identities')
+          .get()
+      ).toEqual({ count: 0 });
     } finally {
       restoreNativeFault();
       await shutdownControlStoreWorkerClient();
