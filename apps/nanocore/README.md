@@ -69,7 +69,7 @@ Candidate-set creation, selection and candidate-target human judgements use one 
 
 The Memory Knowledge-query fixture batches its Page and Source requests in one external model response. The real loop reads the selected Page before admitting and reading its Source; all search, content, citation, trace, isolation and usage assertions remain. This avoids an unrelated extra model round trip without changing the 30-second test bound.
 
-Knowledge proposal and reversal tests isolate independent decision and evidence scenarios. The S39 Knowledge check shares one real completed Task across delivery and proposal-lineage observations, with bounded setup and the original assertions; its cleanup remains explicit. Each test and the shared S39 setup have a 60-second bound.
+Knowledge proposal and reversal tests isolate independent decision and evidence scenarios. The S39 Knowledge check shares one real completed Task across delivery and proposal-lineage observations, with bounded setup and the original assertions; its cleanup remains explicit. Delivery, proposal-lineage checks and shared S39 setup keep their 60-second bounds. The separate live-schema setup uses the retained-trace schema case's 185-second integration budget because it creates and proves another completed Task before previewing a live Task. These schema checks are not product latency assertions.
 
 The scheduler restart adoption lineage regression publishes only its named Demo Workspace through the existing fixture owner, without an unused personal Workspace. Its positive case and six independent refusal variants still use separate real Core roots within the same test, with the original assertions and 30-second bound.
 

@@ -13477,7 +13477,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
         );
         expect((await history.next()).done).toBe(false);
         previewed = true;
-      }, 60_000);
+        // CI 46271878210 exhausted 60s while creating and proving a separate completed Task and previewing a live Task.
+        // Use the adjacent schema case's 185s integration budget; real Kernel, Git, S39 and Review setup is not a product latency assertion.
+      }, 185_000);
       afterAll(async () => {
         try {
           // Also release the owned live Task if preview failed or application was not reached.
