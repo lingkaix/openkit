@@ -10,6 +10,7 @@ import {
 } from '@openkit/protocol';
 import { type WorkerLineage, WorkerLineageSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
 import {
   KernelExecutionGrantSchema,
@@ -141,7 +142,7 @@ export const ControlNanoHostMaterializationPreparationInputSchema = z.strictObje
   agentSessionId: AgentSessionIdSchema,
   inputRef: text,
   bindingRef: text,
-  target: imageTarget.extend({ physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/) }),
+  target: imageTarget.extend({ physicalEpoch: z.string().refine(isNanoHostPhysicalEpoch) }),
   observedAt: z.iso.datetime().optional(),
 });
 
@@ -159,7 +160,7 @@ export const ControlNanoHostFirstSubmissionInputSchema = z
         runtimeTargetId: text,
         identityId: text,
         deploymentId: text,
-        physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/),
+        physicalEpoch: z.string().refine(isNanoHostPhysicalEpoch),
         connectionGeneration: z.number().int().positive().safe(),
       })
       .strict(),
@@ -399,7 +400,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
           identityId: text,
           deploymentId: text,
           connectionGeneration: z.number().int().positive().safe(),
-          physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/u),
+          physicalEpoch: z.string().refine(isNanoHostPhysicalEpoch),
         })
         .strict(),
     })

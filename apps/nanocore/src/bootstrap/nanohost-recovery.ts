@@ -15,7 +15,10 @@ import {
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
 } from '../runtime/nanohost-harness-records.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  getNanoHostRuntimeTarget,
+  isNanoHostPhysicalEpoch,
+} from '../runtime/nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from '../runtime/worker-governance-backend.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -796,7 +799,7 @@ export function bindBootNanoHostAttemptRecovery(
                 !target.freshEmpty ||
                 !target.predecessorFenced ||
                 !target.physicalEpoch ||
-                !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+                !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
                 target.deploymentId !== session.deploymentId ||
                 Number(lease.grant.generation) > target.connectionGeneration ||
                 (Number(lease.grant.generation) === target.connectionGeneration &&

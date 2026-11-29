@@ -24,6 +24,7 @@ import {
 } from '../runtime/nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
+  isNanoHostPhysicalEpoch,
   type NanoHostRuntimeTargetRecord,
 } from '../runtime/nanohost-runtime-target-records.js';
 import {
@@ -50,7 +51,7 @@ export const NanoHostCleanupOccurrenceSchema = z.strictObject({
   identityId: z.string().min(1),
   deploymentId: z.string().min(1),
   connectionGeneration: z.number().int().positive().safe(),
-  physicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
+  physicalEpoch: z.string().refine(isNanoHostPhysicalEpoch),
   firstOperation: z.enum(['bridge.close', 'sandbox.delete']),
   firstRequestId: z.string().regex(/^[a-f0-9]{64}$/),
   deleteRequestId: z.string().regex(/^[a-f0-9]{64}$/),
@@ -73,7 +74,7 @@ export type NanoHostUnenqueuedTurnStart = z.output<typeof NanoHostUnenqueuedTurn
 
 const physicalCleanup = z.strictObject({
   connectionGeneration: z.number().int().positive().safe(),
-  physicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
+  physicalEpoch: z.string().refine(isNanoHostPhysicalEpoch),
   observedAt: clock,
 });
 /** The original cleanup-only claim stays on its materialization anchor without creating a lease. */
@@ -949,7 +950,7 @@ export function verifyNanoHostPreparationCleanupPlacement(
     target.freshEmpty &&
     target.predecessorFenced &&
     target.physicalEpoch !== null &&
-    /^[a-f0-9]{64}$/.test(target.physicalEpoch) &&
+    isNanoHostPhysicalEpoch(target.physicalEpoch) &&
     includesCleanupPlacement(lease, session, receipt, target)
   );
 }
@@ -973,7 +974,7 @@ export function readNanoHostPhysicalCleanupReceipt(
     !target.freshEmpty ||
     !target.predecessorFenced ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+    !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
     target.deploymentId !== session.deploymentId ||
     !isDeepStrictEqual(target, expectedTarget)
   )
@@ -1245,7 +1246,7 @@ export function applyNanoHostRecoveryMutation(
       !target.freshEmpty ||
       !target.predecessorFenced ||
       !target.physicalEpoch ||
-      !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+      !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
       target.deploymentId !== session.deploymentId ||
       attempt.phase === 'open' ||
       !includesOriginalCleanupGeneration(input.lease, session, {

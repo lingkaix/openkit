@@ -1,12 +1,11 @@
 import { z } from 'zod';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
 import { ControlRuntimeTargetInputSchema } from './runtime-target-codecs.js';
 
 export const NanoHostEpochPlacementSchema = z.object({
   deploymentId: z.string().min(1),
   runtimeTargetId: z.string().min(1),
-  physicalEpoch: z
-    .string()
-    .regex(/^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u),
+  physicalEpoch: z.string().refine(isNanoHostPhysicalEpoch),
   generation: z.string().regex(/^[1-9][0-9]*$/),
 });
 

@@ -538,6 +538,17 @@ export function requireNanoHostPhysicalEpoch(value: string): string {
   return value;
 }
 
+/** Projects the canonical live Epoch validator into existing fail-closed reader predicates. */
+export function isNanoHostPhysicalEpoch(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    requireNanoHostPhysicalEpoch(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Validates one immutable live origin or the sole cold-cutover provenance marker. */
 export function requireStoredNanoHostPhysicalEpoch(value: string): string {
   if (value === 'pre-witness') return value;

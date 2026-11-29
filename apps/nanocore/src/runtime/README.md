@@ -259,6 +259,8 @@ An unavailable Worker observation may cite an earlier expected observation from 
 
 ## Verification
 
+Stored live NanoHost epochs use `requireNanoHostPhysicalEpoch` in `nanohost-runtime-target-records.ts`; boolean readers and private Zod envelopes use its `isNanoHostPhysicalEpoch` adapter so the factory, journal, Harness, recovery, and cleanup paths cannot apply a second grammar. This adapter preserves each caller's fail-closed return or refusal behavior. `requireStoredNanoHostPhysicalEpoch` retains the separate cold-cutover `pre-witness` provenance rule; it does not make that marker current live authority. Request IDs, native-handle fingerprints and content digests remain SHA-256 values, not runtime epochs.
+
 `nanohost-harness-records.ts` accepts only the canonical lowercase `hepoch_` UUIDv7 as the Sandbox's physical epoch origin before any SQL. Legacy 64-hex origins and foreign, uppercase, or non-v7 identifiers fail closed. The focused ingress regression checks this boundary; `idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch` also exercises actual Harness creation through the admitted owner. The real-start pairing peer uses the existing App API route with an enrolled administrator bearer, not a direct stored-row projection.
 
 The completed-work live schema fixture establishes its complete public preview in a separate 60-second setup phase before the original 60-second application/replay test. Every original assertion remains, and the same paused Task and captured history span both phases. No test finishes between them, so the shared App fixture's normal per-test Native cleanup still follows the Task release and join.
