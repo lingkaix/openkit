@@ -13,7 +13,7 @@ For a release installation, follow [Install From Published Assets](#install-from
 
 ## Upgrade From 0.1.x By Fresh Installation
 
-A 0.1.x installation does not upgrade in place to v0.2.0. On dev, a1 and a2 only, install v0.2.0 as a fresh installation. This reinstall-only cutover starts from empty data, carries no legacy IDs, and uses no compatibility shims. Follow [Install From Published Assets](#install-from-published-assets) for the new installation. Use [v0.2.0 Fresh-Root Cutover](nanocore-operations.en.md#v020-fresh-root-cutover) for the authorized sequence and paired recovery evidence. [Release Management](https://github.com/lingkaix/openkit/blob/main/docs/specs/20260829-release_management.md#v020-storage-cutover) owns the release gate.
+A 0.1.x installation does not upgrade in place to v0.2.0. On dev, a1 and a2 only, install v0.2.0 as a fresh installation. This reinstall-only cutover starts from empty data, carries no legacy IDs, and uses no compatibility shims. Follow [Install From Published Assets](#install-from-published-assets) for the new installation. Use [v0.2.0 Fresh-Root Cutover](nanocore-operations.en.md#v020-fresh-root-cutover) for the authorized sequence. [Release Management](https://github.com/lingkaix/openkit/blob/main/docs/specs/20260829-release_management.md#v020-storage-cutover) owns the release gate.
 
 ## Install From Published Assets
 
