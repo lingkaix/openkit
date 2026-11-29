@@ -2210,6 +2210,106 @@ type CorruptField = {
   value: string | number | Buffer;
 };
 
+/** A NULL SDK UUID is issued by the real producer, not manufactured later as a legal format fixture. */
+it('A4.6 preserves an absent SDK request UUID through Native creation and exact unknown recovery', async () => {
+  const f = await admittedPlacementFixture();
+  const input = {
+    agentSessionId: f.command.agentSessionId,
+    runtimeTargetId: f.command.runtimeTargetId,
+    deploymentId: f.command.deploymentId,
+    workspaceId: f.command.workspaceId,
+    threadId: f.command.threadId,
+    responsibleUserId: f.command.responsibleUserId,
+    purpose: f.command.purpose,
+    layout: f.command.layout,
+    now: f.command.now,
+    authorizeContributor: () => true,
+  };
+  const owner: AdmittedWorkerStorageAttachment = {
+    ...f.runtimeOwner,
+    placement: { ...f.runtimeOwner.placement!, providerRequestUuid: null },
+  };
+  const reserved = await createAndReserveWorkerStorageAttachment(f.coreDb, input, owner);
+  await shutdownControlStoreWorkerClient();
+  const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+  let original: WorkerStoragePlacementRecord;
+  try {
+    original = getWorkerStoragePlacement(
+      { sqlite: reader },
+      { createAttemptId: f.attempt.attemptId }
+    )!;
+    expect(
+      original.providerRequestUuid,
+      'An absent original SDK UUID must not be generated or defaulted.'
+    ).toBeNull();
+    expect(original).toMatchObject({
+      storageRef: reserved.storageRef,
+      providerNativeId: null,
+      releaseProofRef: null,
+      writerGeneration: 1,
+      providerMappingVersion: 1,
+    });
+  } finally {
+    reader.close();
+  }
+  let admitted = await f.reopen();
+  const unknown = await admitted.value.owner.writeStorageAttachment(
+    {
+      kind: 'mark-unknown',
+      storageRef: reserved.storageRef,
+      expectedRevision: reserved.revision,
+      attachmentGeneration: reserved.attachmentGeneration,
+      now: f.command.now,
+    },
+    {
+      attemptId: f.attempt.attemptId,
+      verifyBeforePost: () =>
+        requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+    }
+  );
+  await shutdownControlStoreWorkerClient();
+  admitted = await f.reopen();
+  const reopenedOwner = {
+    ...owner,
+    read: admitted.value.owner.read,
+    write: admitted.value.owner.writeStorageAttachment,
+  };
+  expect(await createAndReserveWorkerStorageAttachment(f.coreDb, input, reopenedOwner)).toEqual(
+    unknown
+  );
+  await expect(
+    createAndReserveWorkerStorageAttachment(f.coreDb, input, {
+      ...reopenedOwner,
+      placement: {
+        ...owner.placement!,
+        providerRequestUuid: f.command.placement.providerRequestUuid,
+      },
+    })
+  ).rejects.toMatchObject({ code: 'storage_fenced' });
+  await shutdownControlStoreWorkerClient();
+  const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(
+      getWorkerStoragePlacement({ sqlite: independent }, { createAttemptId: f.attempt.attemptId })
+    ).toEqual(original);
+    expect(
+      getWorkerStorageBinding({ sqlite: independent }, { storageRef: reserved.storageRef })
+    ).toEqual(unknown);
+    expect(unknown.sandboxId).toBe(reserved.sandboxId);
+    for (const table of [
+      'worker_storage_bindings',
+      'sandbox_runtime_records',
+      'worker_storage_contributors',
+    ]) {
+      expect(independent.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({
+        count: 1,
+      });
+    }
+  } finally {
+    independent.close();
+  }
+});
+
 /** Original-key recovery must fail closed inside the real Native writer, not only in an independent reader. */
 it('A4.6 refuses malformed retained authority at the admitted Native recovery entry', async () => {
   const f = await admittedPlacementFixture();
