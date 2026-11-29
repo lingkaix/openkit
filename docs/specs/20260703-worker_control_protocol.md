@@ -49,7 +49,7 @@ Each active Turn's three distinct upstream route credentials are held in live me
 
 Before the readiness exchange, the shim generates one random 32-byte process key in memory and encodes it as 43 unpadded base64url characters. The sequence-`0` `starting` heartbeat carries the unpadded base64url SHA-256 digest of those key bytes, which NanoCore immutably binds to the attempt before the native worker child starts. Sequence `1` is the first durable proof that post-launch recovery is enabled and child execution has begun; restart recovery never arms a sequence-`0`-only supervisor. The raw process key stays in shim supervisor memory only and may appear on the wire only as the request-only `reconnectKey` on an exact-next recovery heartbeat alongside the existing bearer token and exact lineage.
 
-The accepted `schemaVersion` literal for worker-control requests, responses is `2` (`openkit-worker-control-v2`), while canonical transcript, event, Artifact, provenance, workspace-change, and inner capability-summary records retain schema version `1` (`packages/worker-protocol/src/index.ts`). No protocol-version negotiation, accepted-version set, build compatibility registry, legacy adapter, or version-1 control-envelope fallback is permitted.
+The accepted `schemaVersion` literal for worker-control requests, responses is `2` (`openkit-worker-control-v2`). The private `HarnessCommandEnvelopeSchema` uses the same wire-format constant `schemaVersion: 2`. Canonical transcript, event, Artifact, provenance, workspace-change, and inner capability-summary records retain schema version `1` (`packages/worker-protocol/src/index.ts`). No protocol-version negotiation, accepted-version set, build compatibility registry, legacy adapter, or version-1 control-envelope fallback is permitted.
 
 ## Envelope
 
@@ -214,6 +214,7 @@ NanoCore verifies:
 - artifact and workspace path boundaries
 - policy decision references
 - maximum payload size
+NanoCore assigns or validates canonical product IDs; worker-supplied IDs are untrusted candidates unless the schema marks them as stable package-scoped IDs. Live event append and Turn-end transcript import deduplicate already accepted canonical Items instead of creating duplicates.
 
 After authenticated, lineage-bearing admission, NanoCore stores failed verification as quarantined evidence. Unauthenticated requests and requests without verified lineage MUST NOT create quarantine records. Failed verification never promotes records into product history.
 
