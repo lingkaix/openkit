@@ -1142,6 +1142,7 @@ fn commit_acknowledged_readiness(
 /// # Errors
 ///
 /// Returns the existing terminal session or supervised member failure.
+/// Unavailable credentials use the same phase-specific Epoch invalidation as other terminal failures.
 async fn run_sessions(
     session_inputs: NanoHostSessionInputs,
     mut coordinator: EpochCoordinator,
@@ -1161,11 +1162,6 @@ async fn run_sessions(
                 reason,
             )
             .with_reconnect_after(reconnect_after)
-        };
-        let Some((selection_context, presentation)) =
-            registered_session_credentials(&session_inputs)
-        else {
-            return Err(terminal_connect("outer-session credential unavailable").into());
         };
         let (io, startup_deadline) = loop {
             // Outage retries preserve a healthy Epoch; each successor attempt gets one budget.
@@ -1243,7 +1239,8 @@ async fn run_sessions(
         let readiness_fence = fence_started;
         let physical_epoch = coordinator.physical_epoch().to_string();
         let member_failure = coordinator.member_failure_signal();
-        let session_result = nanocore_session::scope_member_failure(
+        let session_result = match registered_session_credentials(&session_inputs) {
+            Some((selection_context, presentation)) => nanocore_session::scope_member_failure(
             member_failure.clone(),
             nanocore_session::run_outer_session(
             io,
@@ -1578,7 +1575,9 @@ async fn run_sessions(
             },
         ),
         )
-        .await;
+        .await,
+            None => Err(terminal_connect("outer-session credential unavailable")),
+        };
         match session_result {
             Ok(generation) => reconnect_after = Some(generation),
             Err(failure) => match failure.disposition() {
@@ -2435,9 +2434,89 @@ mod tests {
         assert!(!storage_targets_allowed(&policy, &outside_policy));
     }
 
+    /// Exports one report when a started fixture Epoch has no registered credential.
+    #[tokio::test]
+    async fn absent_registered_credential_exports_one_epoch_invalidation_report() {
+        use crate::credential_slots::SlotPairPaths;
+        use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
+
+        struct FixtureRoot(std::path::PathBuf);
+        impl Drop for FixtureRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "nanohost-absent-credential-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let environment = valid_nanohost_environment();
+        let inputs = super::NanoHostSessionInputs {
+            rebuild_marker: root.0.join("fence-started"),
+            transport: prepare_verified_session_transport(&url, &TlsTrustMaterial::Platform)
+                .unwrap(),
+            rendezvous_url: url,
+            slot_paths: SlotPairPaths {
+                slot_a_secret: root.0.join("absent-a"),
+                slot_a_companion: root.0.join("absent-a-metadata"),
+                slot_b_secret: root.0.join("absent-b"),
+                slot_b_companion: root.0.join("absent-b-metadata"),
+            },
+            selection_context: super::CredentialSelectionContext {
+                identity_id: environment["OPENKIT_NANOHOST_IDENTITY_ID"].clone(),
+                deployment_id: environment["OPENKIT_NANOHOST_DEPLOYMENT_ID"].clone(),
+            },
+        };
+        let (mut coordinator, _) =
+            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+        let reports = coordinator.fixture_invalidation_reports(&root.0);
+        let failure = super::run_sessions(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        )
+        .await
+        .expect_err("absent registered credential must terminate the started Epoch");
+        assert!(
+            matches!(failure, super::NanoHostRunFailure::OuterSession(ref failure)
+            if failure.reason() == "outer-session credential unavailable"
+                && failure.disposition() == crate::nanocore_session::OuterSessionDisposition::Terminal)
+        );
+        let reports = std::fs::read_dir(reports)
+            .unwrap()
+            .map(|entry| {
+                serde_json::from_slice::<serde_json::Value>(
+                    &std::fs::read(entry.unwrap().path()).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reports.len(),
+            1,
+            "absent credential must export exactly one report"
+        );
+        assert_eq!(reports[0]["trigger"], "epoch-creation-failure");
+        assert_eq!(
+            reports[0]["fields"]["readiness"],
+            "last_succeeded=unavailable"
+        );
+        assert_eq!(reports[0]["complete"], true);
+        assert!(root.0.join("fence-started").is_file());
+    }
+
     /// Exercises the actual TCP timeout arm and production invalidation export without host effects.
     #[tokio::test]
     async fn tcp_startup_deadline_exports_epoch_creation_failure() {
+        use crate::credential_slots::SlotPairPaths;
+        use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
         use tokio::net::{TcpSocket, TcpStream};
 
         struct FixtureRoot(std::path::PathBuf);
@@ -2463,8 +2542,22 @@ mod tests {
             "fixture must prove a pending TCP connection before paused time starts"
         );
         let url = format!("https://{address}");
-        std::fs::create_dir_all(&root.0).unwrap();
-        let inputs = loopback_session_inputs(&root.0, &url);
+        let inputs = super::NanoHostSessionInputs {
+            rebuild_marker: root.0.join("fence-started"),
+            transport: prepare_verified_session_transport(&url, &TlsTrustMaterial::Platform)
+                .unwrap(),
+            rendezvous_url: url,
+            slot_paths: SlotPairPaths {
+                slot_a_secret: root.0.join("absent-a"),
+                slot_a_companion: root.0.join("absent-a-metadata"),
+                slot_b_secret: root.0.join("absent-b"),
+                slot_b_companion: root.0.join("absent-b-metadata"),
+            },
+            selection_context: super::CredentialSelectionContext {
+                identity_id: "fixture-host".into(),
+                deployment_id: "fixture-deployment".into(),
+            },
+        };
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
         let reports = coordinator.fixture_invalidation_reports(&root.0);
