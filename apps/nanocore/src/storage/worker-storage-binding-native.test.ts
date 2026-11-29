@@ -20,12 +20,15 @@ import {
   getWorkerStoragePlacement,
   listHeldWorkerStoragePlacements,
   markWorkerStorageAttachmentUnknown,
+  markWorkerStoragePurgePending,
   prepareWorkerStorageContributor,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   selectWorkerStorageBinding,
+  settleWorkerStoragePurge,
   WorkerStorageBindingError,
   workerStorageProviderAddress,
+  workerStorageSchedulerRows,
 } from '../runtime/worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
@@ -668,6 +671,124 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
   } finally {
     corrupt.close();
   }
+});
+
+/** Existing owner transitions supply a non-idle and then revised idle association without SQL state seeds. */
+it('A4.2 rejects a non-idle association and a stale revision before exact current admission', async () => {
+  const f = await admittedPlacementFixture();
+  await shutdownControlStoreWorkerClient();
+  expect(workerStorageSchedulerRows(f.coreDb, f.storageRef, f.command.workspaceId)).toEqual([]);
+  const sqlite = new Database(f.path, { fileMustExist: true });
+  let initial: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
+  let pending: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
+  try {
+    initial = createWorkerStorageBinding({ sqlite }, f.command);
+    pending = markWorkerStoragePurgePending(
+      { sqlite },
+      {
+        storageRef: f.storageRef,
+        expectedRevision: initial.revision,
+        authorizePurge: () => true,
+        hasSurvivingReferences: () => false,
+        now: f.command.now,
+      }
+    );
+  } finally {
+    sqlite.close();
+  }
+  const { kind: _kind, deploymentId: _deployment, ...selected } = f.command;
+  const command = { ...selected, kind: 'reserve-existing' as const };
+  /** Compare the whole canonical group from another connection after each completed Native request. */
+  const snapshot = () => {
+    const db = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      return {
+        binding: getWorkerStorageBinding({ sqlite: db }, { storageRef: f.storageRef }),
+        claims: db.prepare('SELECT * FROM sandbox_runtime_records').all(),
+        contributors: db.prepare('SELECT * FROM worker_storage_contributors').all(),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  let admitted = await f.reopen();
+  const beforePending = snapshot();
+  let stateRefusal: unknown;
+  try {
+    await admitted.value.owner.writeStorageAttachment(
+      { ...command, expectedRevision: pending.revision },
+      {
+        attemptId: f.attempt.attemptId,
+        verifyBeforePost: () =>
+          requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+      }
+    );
+  } catch (error) {
+    stateRefusal = error;
+  }
+  expect(snapshot()).toEqual(beforePending);
+  expect(stateRefusal).toMatchObject({ code: 'storage_fenced' });
+  await shutdownControlStoreWorkerClient();
+  const settlement = new Database(f.path, { fileMustExist: true });
+  let idle: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
+  try {
+    // A definite retained/no-Host-effect purge outcome is a fixture input, not detach or physical purge proof.
+    idle = settleWorkerStoragePurge(
+      { sqlite: settlement },
+      {
+        storageRef: f.storageRef,
+        expectedRevision: pending.revision,
+        outcome: 'retained',
+        now: f.command.now,
+      }
+    );
+  } finally {
+    settlement.close();
+  }
+  expect(idle).toMatchObject({
+    state: 'idle',
+    attachmentGeneration: 0,
+    sandboxId: initial.sandboxId,
+  });
+  expect(idle.revision).toBeGreaterThan(initial.revision);
+  admitted = await f.reopen();
+  const beforeStale = snapshot();
+  let staleRefusal: unknown;
+  try {
+    await admitted.value.owner.writeStorageAttachment(
+      { ...command, expectedRevision: initial.revision },
+      {
+        attemptId: f.attempt.attemptId,
+        verifyBeforePost: () =>
+          requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+      }
+    );
+  } catch (error) {
+    staleRefusal = error;
+  }
+  expect(
+    snapshot(),
+    'Captured revision must not be silently rebased to the current idle revision.'
+  ).toEqual(beforeStale);
+  expect(staleRefusal).toMatchObject({ code: 'revision_conflict' });
+  const valid = await admitted.value.owner.writeStorageAttachment(
+    { ...command, expectedRevision: idle.revision },
+    {
+      attemptId: f.attempt.attemptId,
+      verifyBeforePost: () =>
+        requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+    }
+  );
+  await shutdownControlStoreWorkerClient();
+  const committed = snapshot();
+  expect(committed.binding).toEqual(valid);
+  expect(valid).toMatchObject({
+    attachmentGeneration: 1,
+    revision: idle.revision + 1,
+    sandboxId: initial.sandboxId,
+  });
+  expect(committed.claims).toHaveLength(1);
+  expect(committed.contributors).toHaveLength(1);
 });
 
 /** The admitted Native transaction must reject every stale or foreign target fact before any reservation. */
