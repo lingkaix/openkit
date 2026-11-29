@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalJsonText } from '@openkit/protocol';
@@ -13,12 +12,11 @@ import {
   revokeOpenKitAccessTokenRecord,
 } from './auth/access-token-store.js';
 import { createBetterAuth } from './auth/better-auth.js';
+import { ensureLocalUser } from './auth/identity.js';
 import {
   authorizeWorkspace,
-  evaluateProductAuthorization,
   isCurrentDeploymentAdministrator,
 } from './auth/operation-authorizer.js';
-import { recordCoreHarnessConsumption } from './runtime/core-journal-records.js';
 import {
   acceptSchedulerExecutionObservation,
   createSchedulerExecutionAttempt,
@@ -26,59 +24,37 @@ import {
   requireSchedulerExecutionAttempt,
 } from './runtime/execution-attempt-records.js';
 import {
+  createExecutionStepJournalReader,
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
-  settleExecutionJournalStep,
-  writeExecutionJournalIntent,
 } from './runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from './runtime/execution-step-journal.js';
-import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target-records.js';
 import {
   endWorkerTurnJournalStep,
   prepareWorkerTurnJournalIntents,
 } from './runtime/worker-governance-turn-executor.js';
 import { createSchedulerAdmissionEntry } from './scheduler-records.js';
+import { createAttemptAbandonmentStorage } from './storage/attempt-abandonment.test-support.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import {
   type NanoHostRecoveryReleaseInput,
   nanoHostTerminalReleaseWorkspaceStep,
-  releaseCoreNanoHostRecoveryInDb,
 } from './storage/core-journal-native.js';
-import {
-  type CoreDb,
-  openAdmittedWorkspaceReadDb,
-  openCoreDb,
-  openWorkspaceDb,
-  serverStoragePath,
-} from './storage/db.js';
-import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
-import {
-  matchesNanoHostCleanupInspection,
-  type NanoHostRecoveryMutation,
-  readNanoHostRecoveryLease,
-} from './storage/nanohost-recovery-native.js';
+import { serverStoragePath } from './storage/db.js';
+import type { NanoHostRecoveryMutation } from './storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';
 import {
-  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
-  readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from './test-support/agent-environment.js';
 import { testEntityId } from './test-support/entity-ids.js';
-import { ensureLocalUser } from './test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { createTestStore } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
-import {
-  acceptWorkspaceInvitation,
-  createWorkspaceInvitation,
-  getWorkspaceRegistryFact,
-  transferWorkspaceOwnership,
-} from './workspace-sharing.js';
 
 const OPERATION = 'administration.attempt-abandon';
 const PATH = `/api/app/operations/${OPERATION}`;
@@ -92,69 +68,12 @@ const workerMessageGate = vi.hoisted(() => ({
 
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
+  const { attemptAbandonmentWorker } = await import(
+    './storage/attempt-abandonment.test-support.js'
+  );
   return {
     ...actual,
-    Worker: class extends actual.Worker {
-      constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
-        if (workerMessageGate.gate === undefined) {
-          super(filename, options);
-          return;
-        }
-        const prelude = `
-          const { parentPort, workerData } = require('node:worker_threads');
-          const gate = new Int32Array(workerData.attemptAbandonmentGate);
-          const Database = require(workerData.databaseModule);
-          const prepare = Database.prototype.prepare;
-          Database.prototype.prepare = function(...args) {
-            const statement = prepare.apply(this, args);
-            const run = statement.run;
-            statement.run = function(...params) {
-              try { return run.apply(this, params); }
-              catch (error) {
-                if (error.message === 'injected abandonment interruption') {
-                  Atomics.store(gate, 3, 1);
-                  Atomics.notify(gate, 3);
-                }
-                throw error;
-              }
-            };
-            return statement;
-          };
-          const originalOn = parentPort.on.bind(parentPort);
-          let held = false;
-          parentPort.on = function(event, listener) {
-            if (event !== 'message') return originalOn(event, listener);
-            return originalOn(event, value => {
-              if (
-                !held &&
-                Atomics.load(gate, 2) === 1 &&
-                value &&
-                typeof value === 'object' &&
-                value.operation === 'nanohost-terminal-release'
-              ) {
-                held = true;
-                Atomics.store(gate, 1, 1);
-                Atomics.notify(gate, 1);
-                Atomics.wait(gate, 0, 0);
-              }
-              listener(value);
-            });
-          };
-        `;
-        const entry = options?.eval
-          ? String(filename)
-          : `import(${JSON.stringify(String(filename))});`;
-        super(prelude + entry, {
-          ...options,
-          eval: true,
-          workerData: {
-            ...options?.workerData,
-            attemptAbandonmentGate: workerMessageGate.gate,
-            databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
-          },
-        });
-      }
-    },
+    Worker: attemptAbandonmentWorker(actual.Worker, () => workerMessageGate.gate),
   };
 });
 
@@ -205,10 +124,14 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
   const hasLossInspection = proveTranscriptLoss || transcript === 'unknown-unproven';
   const closeWorkspace = fence && hasLossInspection;
   const dataRoot = mkdtempSync(join(tmpdir(), 'attempt-abandon-route-'));
-  let coreDb = openCoreDb(dataRoot);
-  applyMigrations(coreDb);
-  coreDb.sqlite.pragma('journal_mode = WAL');
-  ensureLocalUser(coreDb);
+  const gate =
+    options.workerBarrier === true
+      ? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 4)
+      : undefined;
+  if (gate) workerMessageGate.gate = gate;
+  const storage = await createAttemptAbandonmentStorage(dataRoot);
+  let coreDb = storage.coreDb;
+  await ensureLocalUser(coreDb);
   const auth = createBetterAuth(coreDb, { env: { BETTER_AUTH_URL: 'http://localhost:3000' } });
   /** Uses the real HTTP session entry; credentials remain inside this fixture. */
   async function signUp(label: string) {
@@ -233,11 +156,6 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     expect(session?.user.id === body.user.id).toBe(true);
     return { userId: body.user.id as string, email: `${label}@example.test`, cookie };
   }
-  const gate =
-    options.workerBarrier === true
-      ? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 4)
-      : undefined;
-  if (gate) workerMessageGate.gate = gate;
   const administrator = await signUp('abandon-administrator');
   const adminUserId = administrator.userId;
   const store = createTestStore({ dataRoot });
@@ -245,8 +163,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
   const workspaceId = workspaceRecord.id;
   recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: adminUserId });
   const nanoHostStorage = await openAdmittedTestNanoHost(coreDb);
-  const workspace = openWorkspaceDb(dataRoot, workspaceId);
-  applyScopedMigrations(workspace);
+  const workspace = storage.openWorkspace(workspaceId);
   const actor = { kind: 'user' as const, id: adminUserId };
   const pkg = await recordTestAgentEnvironmentPackage(workspace, {
     suffix: 'attempt_abandonment_route',
@@ -299,7 +216,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
   const retained = readRetainedNanoHostSubmission(coreDb, attempt.attemptId);
   if (!retained) throw new Error('Fixture has no retained NanoHost submission.');
   const { grant } = retained.lease;
-  addUnselectedVolumeScope(coreDb, grant.execution, adminUserId);
+  storage.recordVolumeWriter(grant.execution, adminUserId, VOLUME_SCOPE);
   const successorTurnId = testEntityId('tu', 'attempt-abandon-release-successor');
   const successorEntry = createSchedulerAdmissionEntry(coreDb, {
     backendId: 'nanohost',
@@ -330,9 +247,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       purpose: 'work',
     },
   });
-  const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    getNanoHostRuntimeTarget({ sqlite }, `test-target-${turnId}`)
-  );
+  const target = storage.target(`test-target-${turnId}`);
   if (!target) throw new Error('Fixture has no admitted NanoHost target.');
   const physicalAt = new Date(Date.parse(attempt.createdAt) + 3_000).toISOString();
   const fenceRef = `worker-backend:${attempt.attemptId}:${physicalAt}`;
@@ -435,10 +350,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       ],
     },
   };
-  const session = readAdmittedTestNanoHost(
-    coreDb,
-    (sqlite) => readNanoHostRecoveryLease(sqlite, retained.lease).session
-  );
+  const session = storage.recoveryLease(retained.lease).session;
   const cleanupDraft = workspaceIntent(
     'physical-inspection',
     'inspect-cleanup',
@@ -465,80 +377,75 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       sequence: consumeKey.sequence,
     },
   };
-  workspace.sqlite.transaction(() => {
-    for (const intent of [
-      materialize,
-      terminal,
-      release,
-      ...(failedExport ? [] : [output]),
-      evidence,
-      ...(failedExport ? [] : [collection]),
-      consume,
-      ...(hasLossInspection ? [loss] : []),
-      ...(fence ? [cleanup] : []),
-    ])
-      writeExecutionJournalIntent(workspace, intent);
-    for (const intent of [
-      materialize,
-      ...(failedExport ? [] : [output]),
-      ...(failedExport ? [] : [evidence]),
-      ...(hasLossInspection ? [loss] : []),
-      ...(failedExport ? [] : [collection]),
-      consume,
-      ...(fence ? [cleanup] : []),
-      terminal,
-      ...(fence ? [release] : []),
-    ]) {
-      const root = readExecutionJournalRoot(workspace, intent.execution.ref);
-      settleExecutionJournalStep(workspace, {
-        ref: { execution: root.ref, stepId: intent.stepId },
-        expectedExecutionRevision: root.revision,
-        state: intent === evidence ? 'unknown' : 'completed',
-        outputRefs:
-          intent === release || intent === loss
-            ? fence
-              ? [fenceRef]
-              : []
-            : intent === consume
-              ? [consumeKey.resultFingerprint]
-              : intent === cleanup
-                ? [session.backendSessionId]
-                : [],
-        span: {
-          ...intent.span,
-          endTimeUnixNano: intent.span.startTimeUnixNano,
-          status: {
-            code: intent === evidence ? 'ERROR' : 'OK',
-          },
+  for (const intent of [
+    materialize,
+    terminal,
+    release,
+    ...(failedExport ? [] : [output]),
+    evidence,
+    ...(failedExport ? [] : [collection]),
+    consume,
+    ...(hasLossInspection ? [loss] : []),
+    ...(fence ? [cleanup] : []),
+  ])
+    storage.recordWorkspaceIntent(intent);
+  for (const intent of [
+    materialize,
+    ...(failedExport ? [] : [output]),
+    ...(failedExport ? [] : [evidence]),
+    ...(hasLossInspection ? [loss] : []),
+    ...(failedExport ? [] : [collection]),
+    consume,
+    ...(fence ? [cleanup] : []),
+    terminal,
+    ...(fence ? [release] : []),
+  ]) {
+    const root = readExecutionJournalRoot(workspace, intent.execution.ref);
+    storage.settleWorkspaceStep({
+      ref: { execution: root.ref, stepId: intent.stepId },
+      expectedExecutionRevision: root.revision,
+      state: intent === evidence ? 'unknown' : 'completed',
+      outputRefs:
+        intent === release || intent === loss
+          ? fence
+            ? [fenceRef]
+            : []
+          : intent === consume
+            ? [consumeKey.resultFingerprint]
+            : intent === cleanup
+              ? [session.backendSessionId]
+              : [],
+      span: {
+        ...intent.span,
+        endTimeUnixNano: intent.span.startTimeUnixNano,
+        status: {
+          code: intent === evidence ? 'ERROR' : 'OK',
         },
-        nextPhase:
-          intent === release && closeWorkspace
-            ? 'closed'
-            : intent === release || intent === terminal
-              ? 'closing'
-              : 'open',
-        terminalCause: 'completed',
-        exclusionRefs: intent === release && closeWorkspace ? [] : root.exclusionRefs,
-      });
-    }
-  })();
+      },
+      nextPhase:
+        intent === release && closeWorkspace
+          ? 'closed'
+          : intent === release || intent === terminal
+            ? 'closing'
+            : 'open',
+      terminalCause: 'completed',
+      exclusionRefs: intent === release && closeWorkspace ? [] : root.exclusionRefs,
+    });
+  }
   if (failedExport) {
     // The production export failure owner records unknown; release remains pending with no fence.
     await endWorkerTurnJournalStep(store, workspace, evidence, 'unknown');
   }
-  coreDb.sqlite.transaction(() =>
-    recordCoreHarnessConsumption(
-      coreDb,
-      consumeKey,
-      canonicalJsonText({
-        workspaceId,
-        turnId,
-        executionId: release.execution.ref.executionId,
-        stepId: consume.stepId,
-      }),
-      physicalAt
-    )
-  )();
+  storage.recordHarnessConsumption(
+    consumeKey,
+    canonicalJsonText({
+      workspaceId,
+      turnId,
+      executionId: release.execution.ref.executionId,
+      stepId: consume.stepId,
+    }),
+    physicalAt
+  );
   acceptSchedulerExecutionObservation(coreDb, {
     ...grant,
     disposition: 'accepted',
@@ -566,9 +473,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
           }
         | { kind: 'finish-cleanup' }
     ) => {
-      const current = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        readNanoHostRecoveryLease(sqlite, lease)
-      );
+      const current = storage.recoveryLease(lease);
       const result = await nanoHostStorage.value.owner.classifyRecovery({
         ...decision,
         ...(decision.kind === 'transition' ? { target } : {}),
@@ -585,14 +490,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       step: { execution: cleanup.execution.ref, stepId: cleanup.stepId },
       invocationId: cleanup.control.invocationId,
     };
-    const cleanupReader = openAdmittedWorkspaceReadDb(dataRoot, workspaceId);
-    try {
-      expect(
-        matchesNanoHostCleanupInspection(cleanupReader, cleanupProof, session, 'completed')
-      ).toBe(true);
-    } finally {
-      cleanupReader.sqlite.close();
-    }
+    expect(storage.cleanupInspection(workspaceId, cleanupProof, session)).toBe(true);
     await classify({
       kind: 'transition',
       toState: 'physical-cleaned',
@@ -610,33 +508,15 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
         stepId: lost.stepId,
       }).state
     ).toBe('completed');
-    expect(
-      workspace.sqlite
-        .prepare('SELECT count(*) FROM control_execution_steps WHERE execution_id=? AND step_id=?')
-        .pluck()
-        .get(lost.execution.ref.executionId, lost.stepId)
-    ).toBe(1);
-    expect(
-      workspace.sqlite
-        .prepare('DELETE FROM control_execution_steps WHERE execution_id=? AND step_id=?')
-        .run(lost.execution.ref.executionId, lost.stepId).changes
-    ).toBe(1);
+    const removed = storage.removeWorkspaceStep({
+      execution: lost.execution.ref,
+      stepId: lost.stepId,
+    });
+    expect(removed.beforeCount).toBe(1);
+    expect(removed.deletedCount).toBe(1);
   }
   if (options.mismatchedTargetProof) {
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      const row = sqlite
-        .prepare(
-          'SELECT worker_recovery_json AS proofJson FROM worker_backend_sessions WHERE attempt_id=?'
-        )
-        .get(attempt.attemptId) as { proofJson: string };
-      const proof = JSON.parse(row.proofJson) as {
-        physicalCleanup: { connectionGeneration: number };
-      };
-      proof.physicalCleanup.connectionGeneration += 1;
-      sqlite
-        .prepare('UPDATE worker_backend_sessions SET worker_recovery_json=? WHERE attempt_id=?')
-        .run(canonicalJsonText(proof), attempt.attemptId);
-    });
+    storage.mismatchCleanupGeneration(attempt.attemptId);
   }
   const root = readExecutionJournalRoot(coreDb, grant.execution);
   const workspaceExecutionId = release.execution.ref.executionId;
@@ -657,24 +537,32 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       })),
   } as const;
   /** Reads only the execution selected by the original transcript occurrence, never a fixture-wide total. */
-  function readOriginalHistory() {
-    return workspace.sqlite
-      .prepare(`SELECT
-      count(CASE WHEN operation='worker.collect.transcript' THEN 1 END) AS transcript,
-      count(CASE WHEN operation='worker.collect.transcript' AND state='unknown' THEN 1 END) AS unknownTranscript,
-      count(CASE WHEN operation='worker.collect.transcript' AND state='completed' THEN 1 END) AS completedTranscript,
-      count(CASE WHEN operation='worker.collect.transcript.loss' THEN 1 END) AS loss,
-      count(CASE WHEN operation='worker.collect.transcript.loss' AND state='completed' THEN 1 END) AS completedLoss,
-      count(CASE WHEN operation='worker.collect.capture' THEN 1 END) AS capture,
-      count(CASE WHEN operation='worker.collect.capture' AND state='completed' THEN 1 END) AS completedCapture,
-      count(CASE WHEN operation='worker.collect.publication' THEN 1 END) AS publication,
-      count(CASE WHEN operation='worker.collect.publication' AND state='completed' THEN 1 END) AS completedPublication,
-      count(CASE WHEN operation='worker.release' THEN 1 END) AS release,
-      count(CASE WHEN operation='worker.release' AND state='completed' THEN 1 END) AS completedRelease,
-      count(CASE WHEN operation='worker.release' AND state='intent' THEN 1 END) AS pendingRelease
-      FROM (SELECT state, json_extract(invocation_json, '$.carriage.operation') AS operation
-        FROM control_execution_steps WHERE execution_id=?)`)
-      .get(evidenceRef.execution.executionId);
+  async function readOriginalHistory() {
+    const reader = createExecutionStepJournalReader(workspace, evidenceRef.execution.owner);
+    const ended = await reader.readEndedSteps(evidenceRef.execution);
+    const refs = [
+      ...ended.map((step) => step.ref),
+      ...readExecutionJournalRoot(workspace, evidenceRef.execution).openSteps,
+    ];
+    const occurrences = refs.map((ref) => readExecutionJournalInvocation(workspace, ref));
+    const count = (operation: string, state?: 'completed' | 'unknown' | 'intent') =>
+      occurrences.filter(
+        (step) => step.carriage.operation === operation && (!state || step.state === state)
+      ).length;
+    return {
+      transcript: count('worker.collect.transcript'),
+      unknownTranscript: count('worker.collect.transcript', 'unknown'),
+      completedTranscript: count('worker.collect.transcript', 'completed'),
+      loss: count('worker.collect.transcript.loss'),
+      completedLoss: count('worker.collect.transcript.loss', 'completed'),
+      capture: count('worker.collect.capture'),
+      completedCapture: count('worker.collect.capture', 'completed'),
+      publication: count('worker.collect.publication'),
+      completedPublication: count('worker.collect.publication', 'completed'),
+      release: count('worker.release'),
+      completedRelease: count('worker.release', 'completed'),
+      pendingRelease: count('worker.release', 'intent'),
+    };
   }
   // Core's governed-loss verifier requires these original handoffs; collection order is owned by finishLaunchedTurn.
   const releasedHistory = {
@@ -710,7 +598,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
         : transcript === 'unknown-unproven'
           ? { ...releasedHistory, loss: 0, completedLoss: 0 }
           : releasedHistory;
-  expect(readOriginalHistory()).toEqual(expectedHistory);
+  expect(await readOriginalHistory()).toEqual(expectedHistory);
   if (options.ownerUnavailable) await shutdownControlStoreWorkerClient();
   let app = createApp({
     mode: 'server',
@@ -746,35 +634,90 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       remainingScopeRefs,
       request,
     } satisfies AttemptPrestate,
-    get coreDb() {
-      return coreDb;
+    authorizeWorkspace(actor: Parameters<typeof authorizeWorkspace>[1]) {
+      return authorizeWorkspace(coreDb, actor, workspaceId, {
+        policyOperation: 'deployment.recover',
+        mutating: true,
+      });
+    },
+    currentAdministrator(actor: Parameters<typeof isCurrentDeploymentAdministrator>[1]) {
+      return isCurrentDeploymentAdministrator(coreDb, actor);
+    },
+    revokeAdministrator() {
+      revokeOpenKitAccessTokenRecord(coreDb, adminToken.tokenId);
+    },
+    issueAdministrator(ownerUserId: string) {
+      return createOpenKitAccessTokenRecord(coreDb, {
+        ownerUserId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      });
+    },
+    executionRoot(ref = grant.execution) {
+      return readExecutionJournalRoot(coreDb, ref);
+    },
+    attemptRecord() {
+      return requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+    },
+    coreInvocation(ref: Parameters<typeof readExecutionJournalInvocation>[1]) {
+      return readExecutionJournalInvocation(coreDb, ref);
+    },
+    recordWorkspaceOwner(ownerWorkspaceId: string, ownerUserId: string) {
+      recordWorkspaceOwnerMembership({ coreDb, workspaceId: ownerWorkspaceId, ownerUserId });
+    },
+    createMemberAuthorities(userIds: readonly { userId: string; email: string }[]): void {
+      const { authorization, memberships, transfer } = storage.memberAuthorities(
+        workspaceId,
+        adminUserId,
+        adminToken.tokenId,
+        userIds
+      );
+      expect(authorization.effect).toBe('allow');
+      for (const { invitation, acceptance } of memberships) {
+        expect(invitation.kind).toBe('created');
+        if (invitation.kind !== 'created')
+          throw new Error('Invitation owner did not admit the member.');
+        expect(acceptance.kind).toBe('accepted');
+      }
+      expect(transfer.kind).toBe('transferred');
     },
     auditEvents() {
       return listServerAuditEvents(coreDb).filter(
         (event) => event.action === 'scheduler.scoped-abandonment'
       );
     },
-    releaseReceiptCount() {
-      return Number(
-        coreDb.sqlite
-          .prepare(`SELECT count(*) FROM control_execution_steps WHERE execution_id=?
-            AND (step_id='worker-terminal-release' OR step_id LIKE 'worker-terminal-release:%')`)
-          .pluck()
-          .get(grant.execution.executionId)
-      );
+    async releaseReceiptCount() {
+      const reader = createExecutionStepJournalReader(coreDb, grant.execution.owner);
+      const refs = [
+        ...(await reader.readEndedSteps(grant.execution)).map((step) => step.ref),
+        ...readExecutionJournalRoot(coreDb, grant.execution).openSteps,
+      ];
+      return refs.filter(
+        (ref) =>
+          ref.stepId === 'worker-terminal-release' ||
+          ref.stepId.startsWith('worker-terminal-release:')
+      ).length;
+    },
+    async receiptStep(ref: Parameters<typeof readExecutionJournalEndedStep>[1]) {
+      const reader = createExecutionStepJournalReader(coreDb, ref.execution.owner);
+      const refs = [
+        ...(await reader.readEndedSteps(ref.execution)).map((step) => step.ref),
+        ...readExecutionJournalRoot(coreDb, ref.execution).openSteps,
+      ];
+      return refs.find((step) => step.stepId === ref.stepId);
     },
     exclusions() {
       return readExecutionJournalRoot(coreDb, grant.execution).exclusionRefs;
     },
     /** Runs the existing Core decision against these exact owners, then rolls the probe back. */
-    ownerDecision(commit = false, selection: AttemptPrestate['request'] = request) {
-      expect(readOriginalHistory()).toEqual(expectedHistory);
-      const reader = openAdmittedWorkspaceReadDb(dataRoot, workspaceId);
+    async ownerDecision(commit = false, selection: AttemptPrestate['request'] = request) {
+      expect(await readOriginalHistory()).toEqual(expectedHistory);
       const descriptor = (intent: ExecutionJournalIntent) => {
         const ref = { execution: intent.execution.ref, stepId: intent.stepId };
         return nanoHostTerminalReleaseWorkspaceStep(
-          readExecutionJournalEndedStep(reader, ref),
-          readExecutionJournalInvocation(reader, ref).carriage
+          readExecutionJournalEndedStep(workspace, ref),
+          readExecutionJournalInvocation(workspace, ref).carriage
         );
       };
       try {
@@ -850,32 +793,15 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
             }),
           },
         };
-        const rollback = Symbol('owner probe rollback');
-        const native = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite);
-        let decision: ReturnType<typeof releaseCoreNanoHostRecoveryInDb> | undefined;
-        try {
-          coreDb.sqlite
-            .transaction(() => {
-              decision = releaseCoreNanoHostRecoveryInDb(coreDb, command, () => command.proof, {
-                workspace: reader,
-                native,
-              });
-              if (!commit) throw rollback;
-            })
-            .immediate();
-        } catch (error) {
-          if (error !== rollback) throw error;
-        }
-        return decision!;
+        return storage.ownerDecision(workspaceId, command, commit);
       } finally {
-        reader.sqlite.close();
-        expect(readOriginalHistory()).toEqual(expectedHistory);
+        expect(await readOriginalHistory()).toEqual(expectedHistory);
       }
     },
     /** Reads the original failed-export hold without replacing its missing release receipt. */
-    failedExportPrestate() {
+    async failedExportPrestate() {
       const current = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
-      const history = readOriginalHistory() as { capture: number; publication: number };
+      const history = await readOriginalHistory();
       return {
         transcript: readExecutionJournalEndedStep(workspace, evidenceRef).state,
         workspacePhase: readExecutionJournalRoot(workspace, release.execution.ref).phase,
@@ -888,6 +814,9 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
         capture: history.capture,
         publication: history.publication,
       };
+    },
+    workspaceHandoffRef(stepId: string) {
+      return `workspace-step/v1:${workspaceId}:${workspaceExecutionId}:${stepId}`;
     },
     workspaceStepState(stepId: string) {
       return readExecutionJournalEndedStep(workspace, {
@@ -916,7 +845,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
         readonly contentType?: string | null;
       } = {}
     ) {
-      expect(readOriginalHistory()).toEqual(expectedHistory);
+      expect(await readOriginalHistory()).toEqual(expectedHistory);
       const headers = new Headers();
       if (init.contentType !== null)
         headers.set('content-type', init.contentType ?? 'application/json');
@@ -929,16 +858,14 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
         headers,
         body: typeof input === 'string' ? input : JSON.stringify(input),
       });
-      expect(readOriginalHistory()).toEqual(expectedHistory);
+      expect(await readOriginalHistory()).toEqual(expectedHistory);
       return response;
     },
     async postAdmin(input: unknown = request, requestId = `${REQUEST_PREFIX}01`) {
       return fixture.post(input, { cookie: administrator.cookie, requestId });
     },
     async reopen() {
-      await shutdownControlStoreWorkerClient();
-      if (coreDb.sqlite.open) coreDb.sqlite.close();
-      coreDb = openCoreDb(dataRoot);
+      coreDb = await storage.reopen();
       const reopenedNanoHost = await reopenAdmittedTestNanoHost(coreDb);
       app = createApp({
         mode: 'server',
@@ -950,11 +877,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       });
     },
     injectCloseFailure() {
-      coreDb.sqlite.exec(`CREATE TRIGGER fail_attempt_abandon_close BEFORE UPDATE OF phase
-        ON scheduler_execution_attempts WHEN NEW.phase = 'closed'
-          AND EXISTS (SELECT 1 FROM audit_events WHERE action = 'scheduler.scoped-abandonment')
-        BEGIN SELECT RAISE(ABORT, 'injected abandonment interruption'); END`);
-      return () => coreDb.sqlite.exec('DROP TRIGGER IF EXISTS fail_attempt_abandon_close');
+      return storage.injectCloseFailure();
     },
     interruptionObserved() {
       return gate !== undefined && Atomics.load(new Int32Array(gate), 3) === 1;
@@ -998,9 +921,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     },
     async dispose() {
       workerMessageGate.gate = undefined;
-      await shutdownControlStoreWorkerClient();
-      if (workspace.sqlite.open) workspace.sqlite.close();
-      if (coreDb.sqlite.open) coreDb.sqlite.close();
+      await storage.close();
       rmSync(dataRoot, { recursive: true, force: true });
     },
   };
@@ -1008,71 +929,6 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     await fixture.dispose();
   });
   return fixture;
-}
-
-/** Records an unresolved Volume writer through the kernel journal, outside the requested subset. */
-function addUnselectedVolumeScope(
-  coreDb: CoreDb,
-  execution: ReturnType<typeof readExecutionJournalRoot>['ref'],
-  actorId: string
-) {
-  coreDb.sqlite.transaction(() => {
-    const root = readExecutionJournalRoot(coreDb, execution);
-    const stepId = `write-unselected-volume-${randomUUID()}`;
-    const intent = writeExecutionJournalIntent(coreDb, {
-      execution: root,
-      stepId,
-      parentStepId: null,
-      parent: null,
-      inspectedStep: null,
-      carriage: {
-        operation: 'volume.write',
-        requestId: sha256CanonicalJson(stepId),
-        sequence: null,
-        bindingRef: null,
-      },
-      control: {
-        definitionVersion: root.definitionVersion,
-        kind: 'materialize',
-        target: {
-          backendKind: 'nanohost',
-          targetId: VOLUME_SCOPE,
-          allocationRef: null,
-        },
-        workId: root.workId,
-        operationId: null,
-        attemptId: null,
-        invocationId: stepId,
-        actor: { kind: 'user', id: actorId },
-        inputRefs: [],
-        outputRefs: [],
-        fingerprint: root.fingerprint,
-        permittingDecisionRef: null,
-        authorityRefs: ['fixture:admitted-authority:v1'],
-        retryDeclarationRef: null,
-        retryPermitted: false,
-        deadlineUnixNano: null,
-        physicalFenceRefs: [],
-      },
-      span: { ...root.span, spanId: releaseSpanId(stepId), endTimeUnixNano: null },
-    });
-    const current = readExecutionJournalRoot(coreDb, execution);
-    settleExecutionJournalStep(coreDb, {
-      ref: intent.ref,
-      expectedExecutionRevision: current.revision,
-      state: 'unknown',
-      outputRefs: [],
-      span: {
-        ...root.span,
-        spanId: releaseSpanId(stepId),
-        endTimeUnixNano: root.span.startTimeUnixNano,
-        status: { code: 'ERROR' },
-      },
-      nextPhase: 'closing',
-      terminalCause: current.terminalCause,
-      exclusionRefs: current.exclusionRefs,
-    });
-  })();
 }
 
 /** Requires the public typed refusal rather than accepting any non-success response. */
@@ -1107,16 +963,16 @@ describe('administration.attempt-abandon public route', () => {
     );
     const removeFailure = f.injectCloseFailure();
     try {
-      expect(() => f.ownerDecision(true)).toThrow('injected abandonment interruption');
+      await expect(f.ownerDecision(true)).rejects.toThrow('injected abandonment interruption');
     } finally {
       removeFailure();
     }
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
-    expect(f.ownerDecision(true).state).toBe('settled');
+    expect((await f.ownerDecision(true)).state).toBe('settled');
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
     expectAuditDecision(f.auditEvents()[0], f.prestate);
     await f.reopen();
     expect(f.exclusions()).toEqual(f.prestate.remainingScopeRefs);
@@ -1125,31 +981,23 @@ describe('administration.attempt-abandon public route', () => {
     );
     expect(f.placeSuccessor().turnId).toBe(f.successorTurnId);
     expect(
-      authorizeWorkspace(
-        f.coreDb,
-        { kind: 'session', userId: f.administrator.userId, adminTokenId: f.adminToken.tokenId },
-        f.prestate.workspaceId,
-        { policyOperation: 'deployment.recover', mutating: true }
-      )
+      f.authorizeWorkspace({
+        kind: 'session',
+        userId: f.administrator.userId,
+        adminTokenId: f.adminToken.tokenId,
+      })
     ).not.toBeNull();
-    revokeOpenKitAccessTokenRecord(f.coreDb, f.adminToken.tokenId);
+    f.revokeAdministrator();
     expect(await f.sessionIsAuthenticated()).toBe(true);
-    expect(
-      authorizeWorkspace(
-        f.coreDb,
-        { kind: 'session', userId: f.administrator.userId },
-        f.prestate.workspaceId,
-        { policyOperation: 'deployment.recover', mutating: true }
-      )
-    ).toBeNull();
-    expect(() => f.ownerDecision()).toThrow(
+    expect(f.authorizeWorkspace({ kind: 'session', userId: f.administrator.userId })).toBeNull();
+    await expect(f.ownerDecision()).rejects.toThrow(
       'Current deployment administrator authority is required.'
     );
   });
   it('releases only the explicitly selected fenced scopes and preserves the original proof history', async () => {
     const f = await attemptAbandonmentFixture();
     expect(() => f.placeSuccessor()).toThrow('Execution placement has an unresolved writer.');
-    expect(f.ownerDecision().state).toBe('settled');
+    expect((await f.ownerDecision()).state).toBe('settled');
     const foreign = {
       ...f.prestate.request,
       scopes: [
@@ -1160,23 +1008,23 @@ describe('administration.attempt-abandon public route', () => {
         },
       ],
     };
-    expect(f.ownerDecision(false, foreign).state).toBe('conflict');
+    expect((await f.ownerDecision(false, foreign)).state).toBe('conflict');
     const missingWaivers = {
       ...f.prestate.request,
       scopes: f.prestate.request.scopes.map((scope) => ({ ...scope, missingHandoffRefs: [] })),
     };
-    expect(f.ownerDecision(false, missingWaivers).state).toBe('unknown');
+    expect((await f.ownerDecision(false, missingWaivers)).state).toBe('unknown');
     const foreignResponse = await f.postAdmin(foreign, `${REQUEST_PREFIX}02`);
     await expectRefusal(foreignResponse, 409, 'recovery_required');
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     await expectRefusal(
       await f.postAdmin(missingWaivers, `${REQUEST_PREFIX}03`),
       409,
       'recovery_required'
     );
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
 
     const response = await f.postAdmin();
@@ -1193,7 +1041,7 @@ describe('administration.attempt-abandon public route', () => {
     expect(body.receipt.stepId).toMatch(/^worker-terminal-release:/);
     expect(body).not.toHaveProperty('proof');
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
     expect(f.exclusions()).toEqual(f.prestate.remainingScopeRefs);
     expect(f.workspaceStepState(f.prestate.evidenceStepId)).toBe('unknown');
     expect(f.workspaceStepState('release-transcript-loss')).toBe('completed');
@@ -1205,15 +1053,12 @@ describe('administration.attempt-abandon public route', () => {
       'Execution placement has an unresolved writer.'
     );
     expect(f.placeSuccessor().turnId).toBe(f.successorTurnId);
-    const receiptStep = f.coreDb.sqlite
-      .prepare(
-        `SELECT step_id AS stepId FROM control_execution_steps WHERE execution_id=? AND step_id=?`
-      )
-      .get(body.receipt.execution.executionId, body.receipt.stepId) as
-      | { stepId: string }
-      | undefined;
+    const receiptStep = await f.receiptStep({
+      execution: body.receipt.execution,
+      stepId: body.receipt.stepId,
+    });
     expect(receiptStep).toBeDefined();
-    const invocation = readExecutionJournalInvocation(f.coreDb, {
+    const invocation = f.coreInvocation({
       execution: body.receipt.execution,
       stepId: body.receipt.stepId,
     });
@@ -1221,6 +1066,39 @@ describe('administration.attempt-abandon public route', () => {
     expect(invocation.control.outputRefs).toContain(audit!.id);
     expect(invocation.control.outputRefs).toContain(commandInputHash(audit!));
     expectAuditDecision(audit, f.prestate);
+  });
+
+  it('refuses the whole request when an unwaived foreign ref accompanies a valid subset', async () => {
+    const f = await attemptAbandonmentFixture();
+    const foreignWorkspace = await f.store.createWorkspace('Outside the original exclusion');
+    const foreignRef = `workspace:${foreignWorkspace.id}`;
+    expect(f.prestate.originalScopeRefs).not.toContain(foreignRef);
+    expect((await f.ownerDecision()).state).toBe('settled');
+    const selection = {
+      ...f.prestate.request,
+      scopes: [...f.prestate.request.scopes, { scopeRef: foreignRef, missingHandoffRefs: [] }],
+    };
+    // Complete ownership, not an extra waiver, is the only changed owner predicate.
+    expect((await f.ownerDecision(false, selection)).state).toBe('conflict');
+    const auditBefore = f.auditEvents().length;
+    const releaseBefore = await f.releaseReceiptCount();
+    expect(auditBefore).toBe(0);
+    expect(releaseBefore).toBe(0);
+    const response = await f.postAdmin(selection);
+    const body = await response.json();
+    expect({
+      status: response.status,
+      code: body.code,
+      auditDelta: f.auditEvents().length - auditBefore,
+      releaseDelta: (await f.releaseReceiptCount()) - releaseBefore,
+      exclusions: f.exclusions(),
+    }).toEqual({
+      status: 409,
+      code: 'recovery_required',
+      auditDelta: 0,
+      releaseDelta: 0,
+      exclusions: f.prestate.originalScopeRefs,
+    });
   });
 
   it('refuses a selected Volume whose original writer has no release proof', async () => {
@@ -1233,16 +1111,16 @@ describe('administration.attempt-abandon public route', () => {
       ],
     };
     expect(f.prestate.originalScopeRefs).toContain(VOLUME_SCOPE);
-    expect(f.ownerDecision(false, selectedVolume).state).toBe('unknown');
+    expect((await f.ownerDecision(false, selectedVolume)).state).toBe('unknown');
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
     expect(() => f.placeConflictSuccessor()).toThrow(
       'Execution placement has an unresolved writer.'
     );
     await expectRefusal(await f.postAdmin(selectedVolume), 409, 'recovery_required');
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
     expect(() => f.placeConflictSuccessor()).toThrow(
       'Execution placement has an unresolved writer.'
@@ -1258,14 +1136,14 @@ describe('administration.attempt-abandon public route', () => {
         index === 0 ? { ...scope, missingHandoffRefs: [] } : scope
       ),
     };
-    expect(f.ownerDecision(false, missingOneWaiver).state).toBe('unknown');
+    expect((await f.ownerDecision(false, missingOneWaiver)).state).toBe('unknown');
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
     expect(() => f.placeSuccessor()).toThrow('Execution placement has an unresolved writer.');
     await expectRefusal(await f.postAdmin(missingOneWaiver), 409, 'recovery_required');
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
     expect(() => f.placeConflictSuccessor()).toThrow(
       'Execution placement has an unresolved writer.'
@@ -1313,7 +1191,7 @@ describe('administration.attempt-abandon public route', () => {
       'core.auth.unauthenticated'
     );
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
     expect(() => f.placeSuccessor()).toThrow('Execution placement has an unresolved writer.');
   });
@@ -1326,64 +1204,12 @@ describe('administration.attempt-abandon public route', () => {
         ...(await f.signUp(label)),
       }))
     );
-    f.coreDb.sqlite.transaction(() => {
-      const authorization = evaluateProductAuthorization(
-        f.coreDb,
-        { kind: 'session', userId: f.administrator.userId, adminTokenId: f.adminToken.tokenId },
-        { kind: 'workspace', workspaceId: f.prestate.workspaceId },
-        'membership.manage',
-        true
-      );
-      expect(authorization.effect).toBe('allow');
-      for (const user of userIds.slice(0, 2)) {
-        const invitation = createWorkspaceInvitation({
-          coreDb: f.coreDb,
-          workspaceId: f.prestate.workspaceId,
-          inviterUserId: f.administrator.userId,
-          inviteeEmail: user.email,
-          authorization,
-        });
-        expect(invitation.kind).toBe('created');
-        if (invitation.kind !== 'created')
-          throw new Error('Invitation owner did not admit the member.');
-        expect(
-          acceptWorkspaceInvitation({
-            coreDb: f.coreDb,
-            workspaceId: f.prestate.workspaceId,
-            invitationId: invitation.invitation.invitationId,
-            inviteeUserId: user.userId,
-            expectedRevision: invitation.invitation.revision,
-          }).kind
-        ).toBe('accepted');
-      }
-      expect(
-        transferWorkspaceOwnership({
-          coreDb: f.coreDb,
-          workspaceId: f.prestate.workspaceId,
-          actorUserId: f.administrator.userId,
-          targetUserId: userIds[1]!.userId,
-          expectedRegistryRevision: getWorkspaceRegistryFact(f.coreDb, f.prestate.workspaceId)!
-            .registryRevision,
-          authorization,
-        }).kind
-      ).toBe('transferred');
-    })();
+    f.createMemberAuthorities(userIds);
     const otherWorkspace = await f.store.createWorkspace('Other administrator Workspace');
-    recordWorkspaceOwnerMembership({
-      coreDb: f.coreDb,
-      workspaceId: otherWorkspace.id,
-      ownerUserId: userIds[2]!.userId,
-    });
+    f.recordWorkspaceOwner(otherWorkspace.id, userIds[2]!.userId);
     for (const user of userIds) {
       expect(await f.sessionIsAuthenticated(user)).toBe(true);
-      expect(
-        authorizeWorkspace(
-          f.coreDb,
-          { kind: 'session', userId: user.userId },
-          f.prestate.workspaceId,
-          { policyOperation: 'deployment.recover', mutating: true }
-        )
-      ).toBeNull();
+      expect(f.authorizeWorkspace({ kind: 'session', userId: user.userId })).toBeNull();
     }
     for (const [index, user] of userIds.entries()) {
       const response = await f.post(f.prestate.request, {
@@ -1398,7 +1224,7 @@ describe('administration.attempt-abandon public route', () => {
       else expect(['deployment_admin_required', 'workspace_access_denied']).toContain(body.code);
     }
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
   });
 
@@ -1410,7 +1236,7 @@ describe('administration.attempt-abandon public route', () => {
     await barrier.revokeAdministratorAndRelease();
     await expectRefusal(await pending, 403, 'deployment_admin_required');
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
     expect(() => f.placeSuccessor()).toThrow('Execution placement has an unresolved writer.');
   });
@@ -1446,7 +1272,7 @@ describe('administration.attempt-abandon public route', () => {
   ] as const)('keeps %s outside release', async (_title, variant, status, code) => {
     const f = await attemptAbandonmentFixture(variant);
     if ('transcript' in variant && variant.transcript === 'failed-export') {
-      expect(f.failedExportPrestate()).toEqual({
+      expect(await f.failedExportPrestate()).toEqual({
         transcript: 'unknown',
         workspacePhase: 'closing',
         release: 'intent',
@@ -1457,24 +1283,24 @@ describe('administration.attempt-abandon public route', () => {
       });
     }
     if ('ownerUnavailable' in variant) {
-      expect(() => f.ownerDecision()).toThrow('NanoHost fixture read: missing');
+      await expect(f.ownerDecision()).rejects.toThrow('NanoHost fixture read: missing');
     } else {
-      expect(f.ownerDecision().state).toBe('unknown');
+      expect((await f.ownerDecision()).state).toBe('unknown');
     }
     await expectRefusal(await f.postAdmin(), status, code);
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
     expect(() => f.placeSuccessor()).toThrow('Execution placement has an unresolved writer.');
   });
 
   it('permits definitive transcript loss when the accepted final and original Turn decision agree', async () => {
     const f = await attemptAbandonmentFixture({ acceptedFinal: 'matching' });
-    expect(f.ownerDecision().state).toBe('settled');
+    expect((await f.ownerDecision()).state).toBe('settled');
     const response = await f.postAdmin();
     expect(response.status).toBe(200);
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
     expect(f.exclusions()).toEqual(f.prestate.remainingScopeRefs);
     expect(f.workspaceStepState(f.prestate.evidenceStepId)).toBe('unknown');
   });
@@ -1485,18 +1311,18 @@ describe('administration.attempt-abandon public route', () => {
     const [lost, committed] = await Promise.all([f.postAdmin(), f.postAdmin()]);
     expect(lost.status).toBe(200);
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
     await lost.body?.cancel();
     expect(committed.status, await committed.clone().text()).toBe(200);
     const firstBody = await committed.json();
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
 
     const lostResponseReplay = await f.postAdmin();
     expect(lostResponseReplay.status, await lostResponseReplay.clone().text()).toBe(200);
     expect(await lostResponseReplay.json()).toEqual(firstBody);
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
 
     for (const changed of [
       { ...f.prestate.request, expectedRevision: f.prestate.expectedRevision + 1 },
@@ -1519,12 +1345,7 @@ describe('administration.attempt-abandon public route', () => {
 
     const other = await f.signUp('other-administrator');
     const otherUser = other.userId;
-    const otherToken = createOpenKitAccessTokenRecord(f.coreDb, {
-      ownerUserId: otherUser,
-      scope: 'server-admin',
-      workspaceIds: [],
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
+    const otherToken = f.issueAdministrator(otherUser);
     await expectRefusal(
       await f.post(f.prestate.request, {
         token: otherToken.secret,
@@ -1534,7 +1355,7 @@ describe('administration.attempt-abandon public route', () => {
       'idempotency_key_conflict'
     );
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
 
     await f.reopen();
     const reordered = {
@@ -1545,25 +1366,18 @@ describe('administration.attempt-abandon public route', () => {
     expect(afterReopen.status, await afterReopen.clone().text()).toBe(200);
     expect(await afterReopen.json()).toEqual(firstBody);
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
 
-    revokeOpenKitAccessTokenRecord(f.coreDb, f.adminToken.tokenId);
+    f.revokeAdministrator();
     // The session is still authenticated; only the separate administrator grant was revoked.
     expect(await f.sessionIsAuthenticated()).toBe(true);
     expect(
-      isCurrentDeploymentAdministrator(f.coreDb, {
+      f.currentAdministrator({
         kind: 'session',
         userId: f.administrator.userId,
       })
     ).toBe(false);
-    expect(
-      authorizeWorkspace(
-        f.coreDb,
-        { kind: 'session', userId: f.administrator.userId },
-        f.prestate.workspaceId,
-        { policyOperation: 'deployment.recover', mutating: true }
-      )
-    ).toBeNull();
+    expect(f.authorizeWorkspace({ kind: 'session', userId: f.administrator.userId })).toBeNull();
     const revokedReplay = await f.postAdmin(reordered);
     await expectRefusal(revokedReplay.clone(), 403, 'workspace_access_denied');
     const deniedBody = await revokedReplay.json();
@@ -1571,8 +1385,54 @@ describe('administration.attempt-abandon public route', () => {
     expect(deniedBody).not.toHaveProperty('remainingScopeRefs');
     expect(JSON.stringify(deniedBody)).not.toContain(firstBody.receipt.stepId);
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
     expect(f.exclusions()).toEqual(f.prestate.remainingScopeRefs);
+  });
+
+  it('conflicts on replay when a handoff ref changes without changing any waiver count', async () => {
+    const f = await attemptAbandonmentFixture();
+    expect((await f.ownerDecision()).state).toBe('settled');
+    expect(f.workspaceStepState('release-output')).toBe('completed');
+    const changed = {
+      ...f.prestate.request,
+      scopes: f.prestate.request.scopes.map((scope) => ({
+        ...scope,
+        missingHandoffRefs: scope.missingHandoffRefs.map(() =>
+          f.workspaceHandoffRef('release-output')
+        ),
+      })),
+    };
+    expect(changed.scopes.map((scope) => scope.missingHandoffRefs.length)).toEqual(
+      f.prestate.request.scopes.map((scope) => scope.missingHandoffRefs.length)
+    );
+    // A completed output handoff cannot waive the original unknown transcript occurrence.
+    expect((await f.ownerDecision(false, changed)).state).toBe('unknown');
+    const first = await f.postAdmin();
+    expect(first.status).toBe(200);
+    const original = await first.json();
+    const auditBefore = f.auditEvents().length;
+    const releaseBefore = await f.releaseReceiptCount();
+    expect(auditBefore).toBe(1);
+    expect(releaseBefore).toBe(1);
+    const replay = await f.postAdmin(changed);
+    const body = await replay.json();
+    expect({
+      status: replay.status,
+      code: body.code,
+      hasReceipt: Object.hasOwn(body, 'receipt'),
+      oldReceipt: JSON.stringify(body.receipt) === JSON.stringify(original.receipt),
+      auditDelta: f.auditEvents().length - auditBefore,
+      releaseDelta: (await f.releaseReceiptCount()) - releaseBefore,
+      exclusions: f.exclusions(),
+    }).toEqual({
+      status: 409,
+      code: 'idempotency_key_conflict',
+      hasReceipt: false,
+      oldReceipt: false,
+      auditDelta: 0,
+      releaseDelta: 0,
+      exclusions: f.prestate.remainingScopeRefs,
+    });
   });
 
   it('allows at most one of two different requests racing the same revision', async () => {
@@ -1585,18 +1445,18 @@ describe('administration.attempt-abandon public route', () => {
     expect(statuses).toEqual([200, 409]);
     await expectRefusal(left.status === 409 ? left : right, 409, 'revision_conflict');
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
     expect(f.exclusions()).toEqual(f.prestate.remainingScopeRefs);
   });
 
   it('rolls back Audit and release together after an interruption and recovers the same request', async () => {
     const f = await attemptAbandonmentFixture({ workerBarrier: true });
     await expectRefusal(await f.postAdmin({}, `${REQUEST_PREFIX}b1`), 400, 'invalid_request');
-    const beforeRoot = readExecutionJournalRoot(f.coreDb, {
+    const beforeRoot = f.executionRoot({
       owner: { kind: 'server' },
       executionId: f.prestate.serverExecutionId,
     });
-    const beforeAttempt = requireSchedulerExecutionAttempt(f.coreDb, f.prestate.attemptId);
+    const beforeAttempt = f.attemptRecord();
     const removeFailure = f.injectCloseFailure();
     const barrier = await f.holdWorkerMessageAfterAdmission();
     const pending = f.postAdmin();
@@ -1612,9 +1472,9 @@ describe('administration.attempt-abandon public route', () => {
     expect(interrupted!.ok).toBe(false);
     await f.reopen();
     expect(f.auditEvents()).toHaveLength(0);
-    expect(f.releaseReceiptCount()).toBe(0);
-    expect(readExecutionJournalRoot(f.coreDb, beforeRoot.ref)).toEqual(beforeRoot);
-    expect(requireSchedulerExecutionAttempt(f.coreDb, f.prestate.attemptId)).toEqual(beforeAttempt);
+    expect(await f.releaseReceiptCount()).toBe(0);
+    expect(f.executionRoot(beforeRoot.ref)).toEqual(beforeRoot);
+    expect(f.attemptRecord()).toEqual(beforeAttempt);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
     expect(() => f.placeConflictSuccessor()).toThrow(
       'Execution placement has an unresolved writer.'
@@ -1624,10 +1484,10 @@ describe('administration.attempt-abandon public route', () => {
     const recovered = await f.postAdmin();
     expect(recovered.status, await recovered.clone().text()).toBe(200);
     expect(f.auditEvents()).toHaveLength(1);
-    expect(f.releaseReceiptCount()).toBe(1);
+    expect(await f.releaseReceiptCount()).toBe(1);
     expect(f.exclusions()).toEqual(f.prestate.remainingScopeRefs);
     const body = await recovered.json();
-    const invocation = readExecutionJournalInvocation(f.coreDb, {
+    const invocation = f.coreInvocation({
       execution: body.receipt.execution,
       stepId: body.receipt.stepId,
     });
