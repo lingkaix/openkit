@@ -567,6 +567,83 @@ async fn stock_environment_provider_fresh_epoch() {
     assert!(fixture.docker(&["volume", "ls", "-q"]).trim().is_empty());
 }
 
+/// Exercise the address boundary without a Gateway; stock qualification below
+/// separately proves that the provider preserves these names and full labels.
+#[test]
+fn v1_address_round_trip_preserves_original_identity() {
+    use crate::openshell_address::{
+        AddressError, BoundAddress, EPOCH_LABEL, INCARNATION_LABEL, IncarnationRow, ProviderScope,
+    };
+
+    let vector = "sbxi_019af584-1234-7abc-8123-456789abcdef";
+    let second = "sbxi_019af584-1234-7abc-8123-456789abcdee";
+    let scope = ProviderScope {
+        gateway: "address-test-gateway",
+        workspace: "default",
+        host_epoch: "hepoch_019af584-8888-7abc-8123-456789abcdef",
+    };
+    let mut rows = [vector, second].map(|incarnation| IncarnationRow {
+        scope,
+        incarnation,
+        mapping_version: 1,
+        create_intent: "original-create",
+        native_id: None,
+        attachment_generation: 1,
+        stopped: false,
+    });
+    let mut observed = Vec::new();
+    for incarnation in [vector, second] {
+        let bound = BoundAddress::from_rows(scope, &mut rows, incarnation).unwrap();
+        let mut spec = SandboxSpec::default();
+        bound
+            .create_labels("original-create", &mut spec.labels)
+            .unwrap();
+        assert_eq!(spec.labels[INCARNATION_LABEL], incarnation);
+        assert_eq!(spec.labels[EPOCH_LABEL], scope.host_epoch);
+        let name = bound.name();
+        assert_eq!(name.len(), 19);
+        assert!(name.starts_with("nh-"));
+        assert!(
+            name[3..]
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
+        );
+        if incarnation == vector {
+            assert_eq!(name, "nh-keplbp5c6sa3ohuf");
+        }
+        spec.name = Some(name.to_owned());
+        let native_id = format!("native-{}", observed.len());
+        // A lost create reply leaves the native ID unbound, not the identity.
+        bound
+            .observe(scope.workspace, name, &native_id, &spec.labels)
+            .unwrap();
+        observed.push((spec, native_id));
+    }
+    assert_ne!(observed[0].0.name, observed[1].0.name);
+    for (row, (_, native_id)) in rows.iter_mut().zip(&observed) {
+        row.native_id = Some(native_id);
+    }
+    for (incarnation, (spec, native_id)) in [vector, second].into_iter().zip(&observed) {
+        let bound = BoundAddress::from_rows(scope, &mut rows, incarnation).unwrap();
+        bound
+            .observe(
+                scope.workspace,
+                spec.name.as_deref().unwrap(),
+                native_id,
+                &spec.labels,
+            )
+            .unwrap();
+    }
+    // A correct physical name and native ID do not authorize a foreign identity.
+    let bound = BoundAddress::from_rows(scope, &mut rows, vector).unwrap();
+    let mut foreign = observed[0].0.labels.clone();
+    foreign.insert(INCARNATION_LABEL.into(), second.into());
+    assert_eq!(
+        bound.observe(scope.workspace, bound.name(), &observed[0].1, &foreign),
+        Err(AddressError::Conflict)
+    );
+}
+
 /// The v1 qualification uses the real SDK and a fixture-owned incarnation view.
 /// The production desired-set and durable incarnation owner are separate gates.
 #[tokio::test]

@@ -252,12 +252,38 @@ mod tests {
 
     #[test]
     fn a_forced_prefix_collision_refuses_before_native_dispatch() {
-        let rows = [row(VECTOR), row(SECOND)];
-        let mut calls = 0;
-        let result = BoundAddress::bind(SCOPE, &rows, VECTOR, |_| Ok("nh-keplbp5c6sa3ohuf".into()))
+        let predecessor_epoch = "hepoch_019af584-9999-7abc-8123-456789abcdef";
+        for (epoch, stopped, native_id) in [
+            (SCOPE.host_epoch, false, None),
+            (predecessor_epoch, false, Some("foreign-native")),
+            (predecessor_epoch, true, Some("foreign-native")),
+        ] {
+            let mut rows = [row(VECTOR), row(SECOND)];
+            // Exclusion starts before create and survives stop and epoch change.
+            rows[1].scope.host_epoch = epoch;
+            rows[1].stopped = stopped;
+            rows[1].native_id = native_id;
+            let mapped = std::cell::RefCell::new(Vec::new());
+            let mut calls = 0;
+            let result = BoundAddress::bind(SCOPE, &rows, VECTOR, |incarnation| {
+                mapped.borrow_mut().push(incarnation.to_owned());
+                Ok("nh-keplbp5c6sa3ohuf".into())
+            })
             .map(|_| calls += 1);
-        assert_eq!(result, Err(AddressError::Conflict));
-        assert_eq!(calls, 0);
+            assert_eq!(result, Err(AddressError::Conflict));
+            assert_eq!(
+                calls, 0,
+                "a collision must not produce a dispatch capability"
+            );
+            assert_eq!(
+                mapped
+                    .into_inner()
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>(),
+                [VECTOR.to_owned(), SECOND.to_owned()].into_iter().collect(),
+                "no salt or replacement ID"
+            );
+        }
     }
 
     #[test]
