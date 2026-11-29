@@ -961,9 +961,7 @@ describe('NanoHost native credential ownership', () => {
     );
     await f.op('credential.revoke', { kind: 'nanohost-transport', id: enrolled.record.tokenId });
     const next = await issueSlot(f);
-    const beforeForeignAudit = audits(f);
     const foreign = await foreignAuthority(f);
-    const foreignAuditDelta = audits(f) - beforeForeignAudit;
     const decommissioned = await f.op('nanohost.decommission', {});
     expect(decommissioned.revokedTokenCount).toBe(1);
     expect(getNanoHostTransportTokenRecord(f.nativeDb, next.record.tokenId)?.status).toBe(
@@ -975,7 +973,7 @@ describe('NanoHost native credential ownership', () => {
     );
     expect(slotPresent(f, 'A')).toBe(false);
     expect(slotPresent(f, 'B')).toBe(false);
-    expect(audits(f)).toBe(5 + foreignAuditDelta);
+    expect(audits(f)).toBe(6);
     expect(JSON.stringify(enrolled).includes(oldSecret)).toBe(false);
     expect(f.db.sqlite.prepare('SELECT COUNT(*) FROM idempotency_requests').pluck().get()).toBe(0);
   });
