@@ -327,7 +327,6 @@ impl EpochMemberSpec {
 #[derive(Debug, Clone)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct EpochPlan {
-    epoch_name: String,
     epoch_root: PathBuf,
     run_root: PathBuf,
     containerd_socket: PathBuf,
@@ -465,7 +464,6 @@ impl EpochPlan {
             },
         ];
         Ok(Self {
-            epoch_name,
             epoch_root,
             run_root,
             containerd_socket,
@@ -533,9 +531,21 @@ impl EpochPlan {
     }
 }
 
-/// Derives the private physical-incarnation witness from one fresh epoch name.
-fn physical_epoch_for_plan(plan: &EpochPlan) -> String {
-    format!("{:x}", Sha256::digest(plan.epoch_name.as_bytes()))
+/// Counts only issuance at the production start entry for serial acceptance tests.
+#[cfg(test)]
+static EPOCH_ISSUANCES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts completed production starts, not fixture construction or session admission.
+#[cfg(test)]
+static RUNTIME_STARTS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns completed runtime starts and actual epoch issuances for serial acceptance tests.
+#[cfg(test)]
+pub(crate) fn runtime_start_counts() -> (u64, u64) {
+    (
+        RUNTIME_STARTS.load(Ordering::SeqCst),
+        EPOCH_ISSUANCES.load(Ordering::SeqCst),
+    )
 }
 
 /// Closed certainty-loss points retained for an accepted sandbox create.
@@ -2137,7 +2147,16 @@ impl EpochCoordinator {
             None,
         );
         let _active = startup.context().attach();
-        let physical_epoch = physical_epoch_for_plan(plan);
+        // Keep the fence beside the plan's epochs, including isolated runtime tests.
+        let fence_started_path = plan
+            .epoch_root()
+            .parent()
+            .ok_or(EpochFault::PartialStart)?
+            .join(".rebuild-fence-started");
+        // Runtime identity belongs to this start, not to the filesystem plan or connection.
+        let physical_epoch = format!("hepoch_{}", uuid::Uuid::now_v7());
+        #[cfg(test)]
+        EPOCH_ISSUANCES.fetch_add(1, Ordering::SeqCst);
         let image_store = image_store.take().ok_or(EpochFault::PartialStart)?;
         let image_backend = image_backend.take().ok_or(EpochFault::PartialStart)?;
         let persistent_volumes = persistent_volumes.take().ok_or(EpochFault::PartialStart)?;
@@ -2149,7 +2168,7 @@ impl EpochCoordinator {
                     &evidence,
                     children,
                     &fault,
-                    PathBuf::from(REBUILD_FENCE_STARTED_PATH),
+                    fence_started_path.clone(),
                     &readiness,
                 );
             };
@@ -2331,7 +2350,7 @@ impl EpochCoordinator {
                         &evidence,
                         &mut children,
                         &EpochFault::PartialStart,
-                        PathBuf::from(REBUILD_FENCE_STARTED_PATH),
+                        fence_started_path.clone(),
                         &readiness,
                     );
                     return Err(EpochFault::PartialStart);
@@ -2348,12 +2367,14 @@ impl EpochCoordinator {
         let startup_context = startup.context().span().span_context().clone();
         // Local Gateway health ends startup; later Core acknowledgement owns readiness.
         startup.finish(true);
+        #[cfg(test)]
+        RUNTIME_STARTS.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             monitor: EpochMemberMonitor::start_with_namespaces(
                 children,
                 Some(private_namespaces),
                 evidence,
-                PathBuf::from(REBUILD_FENCE_STARTED_PATH),
+                fence_started_path,
                 readiness,
                 inspection,
             ),
@@ -2491,7 +2512,7 @@ impl EpochCoordinator {
                 renewed_writer_proof: None,
                 credential_carrier: None,
                 static_provider_bindings: Vec::new(),
-                physical_epoch: "a".repeat(64),
+                physical_epoch: "hepoch_019af584-8888-7abc-8123-456789abcdef".into(),
                 startup_context: opentelemetry::trace::SpanContext::empty_context(),
                 run_root: root.join("epoch"),
                 epoch_root: root.to_path_buf(),
@@ -4676,9 +4697,8 @@ mod tests {
         MemberObservation, MemberProofKind, OPENKIT_NANOHOST_SLICE, RuntimeEffectKind,
         compose_epoch_name, dockerd_dns_arguments, finished_watched_task, gateway_cert_command,
         has_up_tap0_default_route, import_attempt_image, invalidation_report_fields,
-        invalidation_trigger, is_canonical_local_digest, physical_epoch_for_plan,
-        preflight_lifecycle_result, resolve_epoch_nameservers, run_image_metadata_command,
-        wait_for_success,
+        invalidation_trigger, is_canonical_local_digest, preflight_lifecycle_result,
+        resolve_epoch_nameservers, run_image_metadata_command, wait_for_success,
     };
     #[cfg(target_os = "linux")]
     use super::{EpochMemberSpec, spawn_member, wait_for_child_success};
@@ -6525,35 +6545,14 @@ mod tests {
     }
 
     #[test]
-    fn physical_epoch_is_stable_for_one_plan_and_changes_for_replacement() {
+    fn fresh_plan_state_and_run_paths_share_the_epoch_directory_name() {
         let state_root = Path::new("/var/lib/openkit/nanohost");
         let run_root = Path::new("/run/openkit/nanohost");
         let gateway = Path::new("/usr/lib/openkit/openshell-gateway");
         let nameservers = accepted_nameservers();
         let first = EpochPlan::fresh(state_root, run_root, gateway, &nameservers)
             .expect("first fresh plan");
-        let replacement = EpochPlan::fresh(state_root, run_root, gateway, &nameservers)
-            .expect("replacement fresh plan");
-
-        let first_physical_epoch = physical_epoch_for_plan(&first);
-        let epoch_name = first
-            .epoch_root()
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .expect("ASCII epoch name");
         assert_eq!(first.run_root().file_name(), first.epoch_root().file_name());
-        assert_eq!(
-            first_physical_epoch,
-            format!("{:x}", Sha256::digest(epoch_name.as_bytes()))
-        );
-        assert_eq!(first_physical_epoch, physical_epoch_for_plan(&first));
-        assert_eq!(first_physical_epoch.len(), 64);
-        assert!(
-            first_physical_epoch
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        );
-        assert_ne!(first_physical_epoch, physical_epoch_for_plan(&replacement));
     }
 
     #[test]
