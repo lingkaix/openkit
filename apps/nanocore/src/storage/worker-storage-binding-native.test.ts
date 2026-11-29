@@ -673,6 +673,152 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
   }
 });
 
+/** Native evidence must match the saved request even when current handoff defaults and readiness differ. */
+it('A4.5 fences mismatched request evidence for an unknown writer before binding the saved original once', async () => {
+  const f = await admittedPlacementFixture();
+  const reserved = await f.write();
+  const unknown = await f.write({
+    kind: 'mark-unknown',
+    storageRef: f.storageRef,
+    expectedRevision: reserved.revision,
+    attachmentGeneration: reserved.attachmentGeneration,
+    now: f.command.now,
+  });
+  await shutdownControlStoreWorkerClient();
+  const setup = new Database(f.path, { fileMustExist: true });
+  let original: WorkerStoragePlacementRecord;
+  let target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>;
+  try {
+    original = getWorkerStoragePlacement(
+      { sqlite: setup },
+      { createAttemptId: f.attempt.attemptId }
+    )!;
+    setup
+      .prepare(
+        `UPDATE nanohost_runtime_targets SET connection_generation = 2, physical_epoch = ? WHERE target_id = ?`
+      )
+      .run(testEntityId('hepoch', 'a4-evidence-current-context'), f.command.runtimeTargetId);
+    target = getNanoHostRuntimeTarget({ sqlite: setup }, f.command.runtimeTargetId)!;
+  } finally {
+    setup.close();
+  }
+  /** Read committed canonical bytes independently, including the still-held unknown writer. */
+  const snapshot = () => {
+    const sqlite = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      return {
+        binding: getWorkerStorageBinding({ sqlite }, { storageRef: f.storageRef }),
+        claims: sqlite
+          .prepare('SELECT * FROM sandbox_runtime_records ORDER BY sandbox_runtime_id')
+          .all(),
+        contributors: sqlite
+          .prepare('SELECT * FROM worker_storage_contributors ORDER BY contributor_ref')
+          .all(),
+      };
+    } finally {
+      sqlite.close();
+    }
+  };
+  const before = snapshot();
+  expect(before.binding).toEqual(unknown);
+  expect(original.providerNativeId).toBeNull();
+  expect(original.releaseProofRef).toBeNull();
+  const admitted = await f.reopen();
+  const owner: AdmittedWorkerStorageAttachment = {
+    ...f.runtimeOwner,
+    target,
+    read: admitted.value.owner.read,
+    write: admitted.value.owner.writeStorageAttachment,
+    placement: {
+      ...f.runtimeOwner.placement!,
+      providerGatewayRef: 'changed-current-gateway',
+      providerWorkspace: 'changed-current-workspace',
+    },
+  };
+  const mismatches: { name: string; changes: Partial<WorkerStoragePlacementRecord> }[] = [
+    { name: 'gateway', changes: { providerGatewayRef: owner.placement!.providerGatewayRef } },
+    { name: 'workspace', changes: { providerWorkspace: owner.placement!.providerWorkspace } },
+    { name: 'epoch', changes: { originHostEpochId: target.physicalEpoch } },
+    { name: 'operation', changes: { createOperationId: 'different-evidence-operation' } },
+    { name: 'digest', changes: { createPayloadDigest: `sha256:${'f'.repeat(64)}` } },
+    { name: 'principal', changes: { createPrincipalRef: 'different-evidence-principal' } },
+    {
+      name: 'deadline',
+      changes: {
+        createDeadline: new Date(Date.parse(original.createDeadline) + 1_000).toISOString(),
+      },
+    },
+    {
+      name: 'request-uuid',
+      changes: { providerRequestUuid: '00000000-0000-4000-8000-000000000005' },
+    },
+    { name: 'request-uuid-null', changes: { providerRequestUuid: null } },
+    { name: 'generation', changes: { writerGeneration: original.writerGeneration + 1 } },
+  ];
+  for (const mismatch of mismatches) {
+    let refusal: unknown;
+    try {
+      await bindWorkerStoragePlacementNativeId(
+        f.coreDb,
+        {
+          original: { ...original, ...mismatch.changes },
+          providerNativeId: `unmatched-${mismatch.name}`,
+        },
+        owner
+      );
+    } catch (error) {
+      refusal = error;
+    }
+    expect(
+      snapshot(),
+      `Unmatched ${mismatch.name} evidence must not change the canonical group.`
+    ).toEqual(before);
+    expect(refusal, mismatch.name).toMatchObject({ code: 'storage_fenced' });
+  }
+  // This is evidence supplied to the private metadata boundary, not an actual SDK receipt.
+  const bound = await bindWorkerStoragePlacementNativeId(
+    f.coreDb,
+    { original, providerNativeId: 'saved-original-native-object' },
+    owner
+  );
+  expect(bound).toEqual({ ...original, providerNativeId: 'saved-original-native-object' });
+  await shutdownControlStoreWorkerClient();
+  const reopened = await f.reopen();
+  const recoveredOwner = {
+    ...owner,
+    read: reopened.value.owner.read,
+    write: reopened.value.owner.writeStorageAttachment,
+  };
+  expect(
+    await bindWorkerStoragePlacementNativeId(
+      f.coreDb,
+      { original, providerNativeId: 'saved-original-native-object' },
+      recoveredOwner
+    )
+  ).toEqual(bound);
+  await expect(
+    bindWorkerStoragePlacementNativeId(
+      f.coreDb,
+      { original, providerNativeId: 'replacement-native-object' },
+      recoveredOwner
+    )
+  ).rejects.toMatchObject({ code: 'storage_fenced' });
+  await shutdownControlStoreWorkerClient();
+  const after = snapshot();
+  expect(after.binding).toEqual(before.binding);
+  expect(after.contributors).toEqual(before.contributors);
+  const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(
+      getWorkerStoragePlacement({ sqlite: independent }, { createAttemptId: f.attempt.attemptId })
+    ).toEqual(bound);
+    expect(listHeldWorkerStoragePlacements({ sqlite: independent }, original)).toEqual([bound]);
+    expect(listHeldWorkerStoragePlacements({ sqlite: independent }, owner.placement!)).toEqual([]);
+  } finally {
+    independent.close();
+  }
+});
+
 /** Identical configuration does not merge independent metadata associations or reserve another physical slot. */
 it('A4.1 keeps same-configuration associations distinct without reserving another target slot', async () => {
   const f = await admittedPlacementFixture();
