@@ -161,12 +161,19 @@ describe('NanoHost original epoch invalidation relay', () => {
         expectedGeneration: earlierGeneration,
       },
     };
-    let inspections = 0;
+    let originalInspections = 0;
     const kernel = {
-      inspectNanoHostEpochFence: async () => {
-        inspections += 1;
-        if (inspections === 1) return absent;
-        if (inspections === 2) {
+      inspectNanoHostEpochFence: async (query: NanoHostEpochInvalidation) => {
+        if (query.requestId === earlierReceipt.intent.requestId) {
+          return {
+            state: 'ready' as const,
+            value: { state: 'settled' as const, receipt: earlierReceipt },
+          };
+        }
+        if (query.requestId !== intent.requestId) return absent;
+        originalInspections += 1;
+        if (originalInspections === 1) return absent;
+        if (originalInspections === 2) {
           return {
             state: 'ready' as const,
             value: { state: 'settled' as const, receipt: earlierReceipt },
