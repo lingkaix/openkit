@@ -149,16 +149,37 @@ const fixtures: Array<{
   joinOperations(): Promise<void>;
   mainWrites(): number;
 }> = [];
-const identityId = 'integration_nanohost_native';
+let identityId = 'integration_nanohost_native';
 const deploymentId = 'dep_00000000-0000-7bdd-bdc3-910a52eaec87';
 const administratorId = 'usr_00000000-0000-768a-8658-44c33d82c1f5';
 const clock = new Date('2026-08-08T00:00:00.000Z');
 const expiresAt = '2999-01-01T00:00:00.000Z';
 
-/** Real Core owner with retained synthetic setup before Main mutation denial. */
+/** Checks the actual setup row, not only the enrollment response or configured name. */
+function requireEnrolledFixtureHost(
+  sqlite: Database.Database,
+  deployment: string,
+  issuedIdentity: string
+): string {
+  const registration = sqlite
+    .prepare('SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ?')
+    .get(deployment) as { identity_id: string } | undefined;
+  if (
+    !registration ||
+    registration.identity_id !== issuedIdentity ||
+    !/^host_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/.test(
+      registration.identity_id
+    )
+  )
+    throw new Error('Fixture requires the exact Core-issued Host registration.');
+  return registration.identity_id;
+}
+
+/** Real Core-issued registration setup before Main mutation denial and stage interception. */
 async function fixture(
   options: { enrolled?: boolean; authority?: boolean; useLayoutDeployment?: boolean } = {}
 ) {
+  identityId = 'integration_nanohost_native';
   const root = mkdtempSync(join(tmpdir(), 'nanohost-native-'));
   const db = openCoreDb(root);
   applyMigrations(db);
@@ -182,13 +203,6 @@ async function fixture(
   let storage = await openAdmittedTestNanoHost(db);
   const nativePath = serverStoragePath(root, 'nanohost');
   const raw = new Database(nativePath, { fileMustExist: true });
-  if (options.enrolled !== false)
-    raw
-      .prepare(
-        `INSERT INTO nanohost_integration_identities
-       (identity_id, deployment_id, status, created_at) VALUES (?, ?, 'active', ?)`
-      )
-      .run(identityId, fixtureDeploymentId, clock.toISOString());
   const actor: Actor = {
     kind: 'token',
     userId: administratorId,
@@ -202,7 +216,10 @@ async function fixture(
     B: { secretPath: join(root, 'B.token'), companionPath: join(root, 'B.meta') },
   };
   const config = {
-    identityId,
+    // Existing storage-stage witnesses address the Host that the real Core operation issues.
+    get identityId() {
+      return identityId;
+    },
     deploymentId: fixtureDeploymentId,
     credentialRef: 'nanohost-transport:primary',
     credentialSlots: slots,
@@ -212,6 +229,7 @@ async function fixture(
   const client = getControlStoreWorkerClient();
   const scope = nativeProductScope(root, { kind: 'server' });
   const database = `core:${scope.path}`;
+  const enrollTransport = storage.value.enrollTransport;
   const implementations = {
     ...createCredentialOperationImplementations({
       coreDb: db,
@@ -259,7 +277,13 @@ async function fixture(
       readNanoHostTarget: storage.value.owner.readRuntimeTarget,
       afterNanoHostTransportAcknowledgement: (read, signal) =>
         storage.value.owner.afterNanoHostTransportAcknowledgement(read, signal),
-      nanoHostEnrollment: { storage, commitEnroll: storage.value.enrollTransport },
+      nanoHostEnrollment: {
+        storage,
+        commitEnroll(input) {
+          identityId = input.record.ownerNanoHostIdentityId;
+          return enrollTransport(input);
+        },
+      },
       // As in App: Core decides Audit, the admitted Native owner decides Token stages.
       administratorTransport: {
         storage,
@@ -290,6 +314,27 @@ async function fixture(
     value: unknown,
     currentActor: Actor = actor
   ) => track(invoke(id, value, { kind: 'public', actor: currentActor }));
+  if (options.enrolled !== false) {
+    try {
+      const enrolled = await op('nanohost.enroll', { targetSlot: 'A', expiresAt });
+      requireEnrolledFixtureHost(raw, fixtureDeploymentId, enrolled.identityId);
+      // Clear only setup residue before faults and Main denial; keep the original stage oracles.
+      raw
+        .prepare('DELETE FROM nanohost_transport_tokens WHERE token_id = ?')
+        .run(enrolled.record.tokenId);
+      db.sqlite
+        .prepare('DELETE FROM audit_events WHERE action = ? AND resource = ?')
+        .run('nanohost.transport.enroll', `nanohost-transport-token:${enrolled.record.tokenId}`);
+      for (const path of [slots.A.secretPath, slots.A.companionPath]) rmSync(path, { force: true });
+      for (const index of [2, 5, 6]) Atomics.store(gate, index, 0);
+    } catch (error) {
+      await shutdownControlStoreWorkerClient();
+      raw.close();
+      db.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+      throw error;
+    }
+  }
   const connections: Array<{ client: ClientHttp2Session; server: Http2Server; physical: object }> =
     [];
   const originalPrepare = Database.prototype.prepare;
@@ -543,15 +588,49 @@ async function admitted(f: Fixture, secret: string, physical?: object) {
   return connection;
 }
 async function foreignAuthority(f: Fixture) {
-  const foreignIdentity = 'integration_nanohost_foreign';
-  f.nativeSql(`INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
-    VALUES (?, 'deploy_foreign', 'active', ?)`).run(foreignIdentity, clock.toISOString());
-  const token = await createNanoHostTransportTokenRecord(f.storage.value, {
-    deploymentId: 'deploy_foreign',
-    expiresAt,
-    ownerNanoHostIdentityId: foreignIdentity,
-    responsibleServerAdminActorId: administratorId,
+  const foreignDeployment = allocateEntityId('dep');
+  const foreignSlots = {
+    A: {
+      secretPath: join(f.root, 'foreign-A.token'),
+      companionPath: join(f.root, 'foreign-A.meta'),
+    },
+    B: {
+      secretPath: join(f.root, 'foreign-B.token'),
+      companionPath: join(f.root, 'foreign-B.meta'),
+    },
+  };
+  const operations = createNanoHostOperationImplementations({
+    coreDb: f.db,
+    mode: 'server',
+    nanoHostConfig: {
+      ...f.config,
+      identityId: 'integration_nanohost_foreign',
+      deploymentId: foreignDeployment,
+      credentialSlots: foreignSlots,
+    },
+    nanoHostEnrollment: { storage: f.storage, commitEnroll: f.storage.value.enrollTransport },
   });
+  const enroll = createOperationEngine(operations, { coreDb: f.db, dataRoot: f.root });
+  const enrolled = await enroll(
+    'nanohost.enroll',
+    { targetSlot: 'A', expiresAt },
+    { kind: 'public', actor: f.actor }
+  );
+  const foreignIdentity = requireEnrolledFixtureHost(
+    f.nativeDb.sqlite,
+    foreignDeployment,
+    enrolled.identityId
+  );
+  // This negative-control setup previously created no Audit; retain that exact stage baseline.
+  f.fixtureSql('DELETE FROM audit_events WHERE action = ? AND resource = ?').run(
+    'nanohost.transport.enroll',
+    `nanohost-transport-token:${enrolled.record.tokenId}`
+  );
+  const token = {
+    record: enrolled.record,
+    tokenId: enrolled.record.tokenId,
+    secret: readFileSync(foreignSlots.A.secretPath, 'utf8'),
+  };
   const physical = await f.physical();
   // Process-authority negative control: generation 1 is trusted synthetic input at this owner seam.
   // This does not admit a second configured RuntimeTarget or prove durable generation allocation.
