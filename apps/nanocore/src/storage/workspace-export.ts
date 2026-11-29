@@ -1102,6 +1102,13 @@ export function verifyWorkspaceExportTree(
   ) {
     throw new Error('Workspace export is missing records/agent-resource-catalog.json.');
   }
+  if (
+    !manifest.contentInventory.some(
+      (entry) => entry.path === 'workspace-files/config/workspace.jsonc'
+    )
+  ) {
+    throw new Error('Workspace export is missing workspace-files/config/workspace.jsonc.');
+  }
   if (manifest.contentDigest !== digestText(JSON.stringify(originalManifest.contentInventory))) {
     throw new Error('Workspace export manifest content digest does not match its inventory.');
   }

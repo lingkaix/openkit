@@ -271,9 +271,9 @@ function withoutUserInputResponses(text: string): string {
 }
 
 /**
- * Writes a minimal export tree fixture.
+ * Writes a minimal export tree fixture with the mandatory Workspace config.
  *
- * @param recordPath Export-relative path for the single inventory record.
+ * @param recordPath Export-relative path for the inventory record under test.
  * @param recordText Exact record bytes.
  * @returns Export root path.
  */
@@ -282,16 +282,24 @@ function writeExportTree(
   recordText: string = '{"id":"ws_00000000-0000-7000-8000-000000000001"}'
 ): string {
   const root = mkdtempSync(join(tmpdir(), 'openkit-workspace-export-'));
-  const contentInventory = [
-    {
-      path: recordPath,
-      digest: `sha256:${createHash('sha256').update(recordText).digest('hex')}`,
-      bytes: Buffer.byteLength(recordText),
-    },
-  ];
+  const workspaceConfigPath = 'workspace-files/config/workspace.jsonc';
+  const files = [{ path: recordPath, text: recordText }];
+  if (recordPath !== workspaceConfigPath) {
+    files.push({
+      path: workspaceConfigPath,
+      text: `${JSON.stringify(writeRetainedV1({ workspace: { name: 'Portable Workspace' } }))}\n`,
+    });
+  }
+  const contentInventory = files.map((file) => ({
+    path: file.path,
+    digest: `sha256:${createHash('sha256').update(file.text).digest('hex')}`,
+    bytes: Buffer.byteLength(file.text),
+  }));
 
-  mkdirSync(dirname(join(root, recordPath)), { recursive: true });
-  writeFileSync(join(root, recordPath), recordText);
+  for (const file of files) {
+    mkdirSync(dirname(join(root, file.path)), { recursive: true });
+    writeFileSync(join(root, file.path), file.text);
+  }
   writeFileSync(
     join(root, WORKSPACE_EXPORT_MANIFEST_FILE),
     JSON.stringify({
@@ -455,7 +463,10 @@ describe('workspace export verifier', () => {
     const verified = verifyWorkspaceExportTree({ exportRoot: writeExportTree() });
 
     expect(verified.manifest.workspaceId).toBe('ws_00000000-0000-7000-8000-000000000001');
-    expect(verified.checkedFiles).toEqual(['records/workspace-record.json']);
+    expect(verified.checkedFiles).toEqual([
+      'records/workspace-record.json',
+      'workspace-files/config/workspace.jsonc',
+    ]);
   });
 
   it.each([false, true])(
@@ -478,7 +489,10 @@ describe('workspace export verifier', () => {
     const path = join(root, WORKSPACE_EXPORT_MANIFEST_FILE);
     const manifest = JSON.parse(readFileSync(path, 'utf8'));
     const entry = manifest.contentInventory[0];
-    manifest.contentInventory = [{ bytes: entry.bytes, digest: entry.digest, path: entry.path }];
+    manifest.contentInventory = [
+      { bytes: entry.bytes, digest: entry.digest, path: entry.path },
+      ...manifest.contentInventory.slice(1),
+    ];
     manifest.contentDigest = `sha256:${createHash('sha256').update(JSON.stringify(manifest.contentInventory)).digest('hex')}`;
     writeFileSync(path, JSON.stringify(manifest));
     expect(verifyWorkspaceExportTree({ exportRoot: root }).manifest.contentDigest).toBe(
@@ -546,6 +560,23 @@ describe('workspace export verifier', () => {
       );
     }
   );
+
+  it('rejects a portable Workspace config missing from the inventory', () => {
+    const root = writeExportTree();
+    const configPath = 'workspace-files/config/workspace.jsonc';
+    rmSync(join(root, configPath));
+    const manifestPath = join(root, WORKSPACE_EXPORT_MANIFEST_FILE);
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    manifest.contentInventory = manifest.contentInventory.filter(
+      (entry: { path: string }) => entry.path !== configPath
+    );
+    manifest.contentDigest = `sha256:${createHash('sha256').update(JSON.stringify(manifest.contentInventory)).digest('hex')}`;
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+
+    expect(() => verifyWorkspaceExportTree({ exportRoot: root })).toThrow(
+      'Workspace export is missing workspace-files/config/workspace.jsonc.'
+    );
+  });
 
   it('rejects a portable Workspace config without its required name', () => {
     const configText = `${JSON.stringify(writeRetainedV1({ workspace: {} }))}\n`;
