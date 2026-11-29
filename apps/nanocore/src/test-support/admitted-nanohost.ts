@@ -1,10 +1,17 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { prepareNanoHostOwner } from '../app.js';
+import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
+import { createNanoHostOperationImplementations } from '../auth/nanohost-operations.js';
+import { createOperationEngine } from '../operation-invocation.js';
 import type { CreateConfiguredTurnExecutorOptions } from '../runtime/turn-executor-factory.js';
 import type { WorkerGovernanceTurnExecutorOptions } from '../runtime/worker-governance-turn-executor.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 
@@ -25,6 +32,74 @@ export async function openAdmittedTestNanoHost(coreDb: CoreDb) {
   const provisioned = await worker.provisionServerOwner(dataRoot, nanoHostStoreDescriptor);
   if (provisioned.state !== 'ready') throw new Error(`NanoHost provision: ${provisioned.reason}`);
   return reopenAdmittedTestNanoHost(coreDb);
+}
+
+/** Enrolls a real Core-issued Host and returns its first credential only to the private fixture caller. */
+export async function enrollAdmittedTestNanoHost(
+  coreDb: CoreDb,
+  storage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>
+) {
+  const administratorId = allocateEntityId('usr');
+  const now = Date.now();
+  const expiresAt = new Date(now + 60_000).toISOString();
+  coreDb.sqlite
+    .prepare(`INSERT INTO users (id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at)
+      VALUES (?, 'Native Fixture Administrator', ?, false, NULL, ?, ?, 'human', NULL)`)
+    .run(administratorId, `${administratorId}@example.invalid`, now, now);
+  const admin = createOpenKitAccessTokenRecord(coreDb, {
+    ownerUserId: administratorId,
+    scope: 'server-admin',
+    workspaceIds: [],
+    expiresAt,
+  });
+  const credentialSlots = {
+    A: {
+      secretPath: join(coreDb.dataRoot, 'enrollment-A.token'),
+      companionPath: join(coreDb.dataRoot, 'enrollment-A.meta'),
+    },
+    B: {
+      secretPath: join(coreDb.dataRoot, 'enrollment-B.token'),
+      companionPath: join(coreDb.dataRoot, 'enrollment-B.meta'),
+    },
+  };
+  const { deploymentId } = readDataRootLayoutMarker(coreDb.dataRoot);
+  const commitEnroll = storage.value.enrollTransport;
+  if (!commitEnroll) throw new Error('Native fixture requires the writable enrollment owner.');
+  const implementations = createNanoHostOperationImplementations({
+    coreDb,
+    mode: 'server',
+    nanoHostConfig: {
+      identityId: 'native-session-fixture',
+      deploymentId,
+      credentialRef: 'nanohost-transport:fixture',
+      credentialSlots,
+      bind: { host: '127.0.0.1', port: 4318 },
+      rendezvousUrl: 'http://127.0.0.1',
+    },
+    nanoHostEnrollment: { storage, commitEnroll },
+  });
+  const invoke = createOperationEngine(implementations, { coreDb, dataRoot: coreDb.dataRoot });
+  const enrolled = await invoke(
+    'nanohost.enroll',
+    { targetSlot: 'A', expiresAt },
+    {
+      kind: 'public',
+      actor: {
+        kind: 'token',
+        userId: administratorId,
+        tokenId: admin.tokenId,
+        tokenScope: 'server-admin',
+        tokenWorkspaceIds: [],
+      },
+    }
+  );
+  if (!isEntityId('host', enrolled.identityId))
+    throw new Error('Native fixture requires a Core-issued Host.');
+  return {
+    ...enrolled,
+    credentialSlots,
+    secret: readFileSync(credentialSlots.A.secretPath, 'utf8'),
+  };
 }
 
 /** Rejoins the persisted Native owner after the fixture's previous generation exits. */

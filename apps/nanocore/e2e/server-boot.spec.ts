@@ -99,13 +99,17 @@ describe('nanocore e2e server boot', () => {
         }),
       };
       const enrollment = await fetch(url, request);
-      const body = (await enrollment.json()) as { code?: string };
+      const body = (await enrollment.json()) as { code?: string; identityId: string };
       expect(enrollment.status, body.code).toBe(201);
-      expect(body).toMatchObject({ deploymentId, identityId, targetSlot: 'A' });
+      expect(body).toMatchObject({ deploymentId, targetSlot: 'A' });
+      expect(body.identityId).toMatch(
+        /^host_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/
+      );
+      expect(body.identityId).not.toBe(identityId);
       expect(await lstat(slot('A').secretPath)).toMatchObject({ mode: 0o100600 });
       const companion = await readFile(slot('A').companionPath, 'utf8');
       expect(companion).toContain(`=${deploymentId}\n`);
-      expect(companion).toContain(`=${identityId}\n`);
+      expect(companion).toContain(`=${body.identityId}\n`);
       const duplicate = await fetch(url, request);
       expect(duplicate.status).toBe(409);
       await expect(duplicate.json()).resolves.toMatchObject({ code: 'nanohost_already_enrolled' });

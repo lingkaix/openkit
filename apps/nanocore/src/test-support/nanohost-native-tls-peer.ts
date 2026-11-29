@@ -7,13 +7,10 @@ import { createSecureServer } from 'node:http2';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { serve } from '@hono/node-server';
-import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
 import type { AuthVariables } from '../auth/middleware.js';
 import { registerNanoHostTransportAdmissionRoutes } from '../auth/nanohost-transport-admission.js';
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
-import { createOpenKitAccessTokenSecret } from '../auth/nanohost-transport-token.js';
-import { enrollNanoHostTransportIdentity } from '../auth/nanohost-transport-token-store.js';
 import {
   createNanoHostSessionDispatch,
   registerNanoHostSessionSemanticRoutes,
@@ -22,7 +19,7 @@ import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
-import { openAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { enrollAdmittedTestNanoHost, openAdmittedTestNanoHost } from './admitted-nanohost.js';
 
 const root = process.argv[2];
 assert(root, 'Rust fixture must supply an isolated temporary directory.');
@@ -96,21 +93,12 @@ execFileSync(
 );
 const coreDb = openCoreDb(root);
 applyMigrations(coreDb);
-const identityId = 'nanohost-a';
 const { deploymentId } = readDataRootLayoutMarker(root);
-const nanoHostConfig = { identityId, deploymentId };
-const now = new Date();
 const nativeStorage = await openAdmittedTestNanoHost(coreDb);
+const token = await enrollAdmittedTestNanoHost(coreDb, nativeStorage);
+const identityId = token.identityId;
+const nanoHostConfig = { identityId, deploymentId };
 const { readTarget } = createNanoHostCoreReads(nativeStorage.value.owner);
-const token = await enrollNanoHostTransportIdentity(nativeStorage.value, {
-  deploymentId,
-  expiresAt: new Date(now.getTime() + 60_000).toISOString(),
-  now,
-  ownerNanoHostIdentityId: identityId,
-  responsibleServerAdminActorId: 'fixture-admin',
-  secret: createOpenKitAccessTokenSecret(),
-  tokenId: allocateEntityId('nhtok'),
-});
 const authority = createNanoHostTransportSessionAuthority();
 const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
 const app = new Hono<{ Variables: AuthVariables }>();
@@ -166,7 +154,7 @@ const address = server.address();
 assert(address && typeof address !== 'string');
 // Only the captured child pipe carries the attempt-local credential.
 process.stdout.write(
-  `${JSON.stringify({ port: address.port, deploymentId, secret: token.secret })}\n`
+  `${JSON.stringify({ port: address.port, deploymentId, identityId, tokenId: token.record.tokenId, secret: token.secret })}\n`
 );
 // An explicit post-attempt query observes absence without a guessed wait or retained secrets.
 createInterface({ input: process.stdin }).on('line', (line) => {

@@ -54,7 +54,7 @@ import {
  * covered only by the native HTTP/2 server lifecycle test.
  */
 
-const IDENTITY = 'integration_nanohost_primary';
+const IDENTITY = testEntityId('host', 'transport-lifecycle');
 const DEPLOYMENT = testEntityId('dep', 'transport-lifecycle');
 const TARGET = 'target_primary';
 const PHYSICAL_EPOCH = 'a'.repeat(64);
@@ -178,6 +178,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     const sink = slots.A;
     let rechecks = 0;
     let submissions = 0;
+    let issuedIdentityId: string | undefined;
     // The fixture composes the real Core check and Native mutation. Production orders them in A2's Worker.
     const commitEnroll: NanoHostAdministratorEnroll = async ({ actor, ...command }) => {
       expect(rechecks).toBe(1);
@@ -188,6 +189,8 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
         hashOpenKitAccessTokenSecret(readFileSync(sink.secretPath, 'utf8'))
       );
       submissions += 1;
+      issuedIdentityId = command.record.ownerNanoHostIdentityId;
+      expect(issuedIdentityId === IDENTITY).toBe(false);
       if (acknowledgement === 'not-committed')
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       const result = await storage.owner.transport(command);
@@ -262,7 +265,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
       expect(existsSync(sink.companionPath)).toBe(retained);
       expect(
         storage.owner.read((sqlite) =>
-          isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, DEPLOYMENT)
+          isNanoHostTransportIdentityActive({ sqlite }, issuedIdentityId!, DEPLOYMENT)
         )
       ).toEqual({ state: 'ready', value: retained });
       expect(auditCount()).toBe(0);
@@ -271,8 +274,9 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     const response = await pending;
     expect(submissions).toBe(1);
     expect(response.slotResult).toEqual({ slot: 'A', status: 'written', issuanceGeneration: 1 });
+    expect(response.identityId === issuedIdentityId).toBe(true);
+    expect(response.record.ownerNanoHostIdentityId === response.identityId).toBe(true);
     expect(response.record).toMatchObject({
-      ownerNanoHostIdentityId: IDENTITY,
       deploymentId: DEPLOYMENT,
       status: 'active',
       predecessorTokenId: null,
@@ -286,7 +290,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     expect(existsSync(slots.B.companionPath)).toBe(false);
     expect(
       storage.owner.read((sqlite) => ({
-        identity: isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, DEPLOYMENT),
+        identity: isNanoHostTransportIdentityActive({ sqlite }, response.identityId, DEPLOYMENT),
         record: getNanoHostTransportTokenRecord({ sqlite }, response.record.tokenId),
       }))
     ).toEqual({ state: 'ready', value: { identity: true, record: response.record } });
