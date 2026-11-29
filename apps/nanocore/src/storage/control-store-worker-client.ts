@@ -3832,18 +3832,6 @@ class ControlStoreWorkerClient {
           const nativeIdentity = opening.identity;
           const corePath = coreDbPath(root);
           const coreKey = `core:${corePath}`;
-          if (!this.openings.has(coreKey)) {
-            const scope = nativeProductScope(root, { kind: 'server' });
-            await this.open({
-              database: coreKey,
-              path: corePath,
-              dataRoot: root,
-              create: false,
-              initialize: 'core',
-              productOwner: { kind: 'server' },
-              contentMount: scope.contentMount,
-            });
-          }
           const core = this.openings.get(coreKey);
           const coreOpeningRequestId = core?.openingRequestId;
           if (
@@ -4160,54 +4148,72 @@ class ControlStoreWorkerClient {
       };
 
       const abandonTerminalScopes: NanoHostOwnerBinding['abandonTerminalScopes'] = (input) =>
-        withNativeReadForCore((core, openingRequestId, nanoHostIdentity) =>
-          withWorkspaceForAttempt(input.attemptId, async (workspaceIdentity) => {
-            const reader = openCoreReadDb(root);
-            try {
-              const attempt = requireSchedulerExecutionAttempt(reader, input.attemptId);
-              const execution = {
-                owner: { kind: 'server' as const },
-                executionId: attempt.attemptId,
-              };
-              const journal = readExecutionJournalRoot(reader, execution);
-              const byScope = new Map(input.scopes.map((scope) => [scope.scopeRef, scope]));
-              if (byScope.size !== input.scopes.length)
-                throw new OperationError('invalid_request', 'Invalid operation input.', 400);
-              const canonicalScopes = [
-                ...journal.exclusionRefs.filter((scopeRef) => byScope.has(scopeRef)),
-                ...input.scopes
-                  .map(({ scopeRef }) => scopeRef)
-                  .filter((scopeRef) => !journal.exclusionRefs.includes(scopeRef))
-                  .sort(),
-              ].map((scopeRef) => {
-                const scope = byScope.get(scopeRef)!;
-                return {
-                  scopeRef,
-                  missingHandoffRefs: [...scope.missingHandoffRefs].sort(),
+        afterWorkerControlAcknowledgement(async () => {
+          // Admit an existing Core opening on demand only for this administrator command.
+          // Worker observations still refuse when their acknowledged Core owner is absent.
+          assertCurrent();
+          readCurrent(() => undefined);
+          const scope = nativeProductScope(root, { kind: 'server' });
+          const coreKey = `core:${scope.path}`;
+          if (!this.openings.has(coreKey))
+            await this.open({
+              database: coreKey,
+              path: scope.path,
+              dataRoot: root,
+              create: false,
+              initialize: 'core',
+              productOwner: scope.owner,
+              contentMount: scope.contentMount,
+            });
+          return withNativeReadForCore((core, openingRequestId, nanoHostIdentity) =>
+            withWorkspaceForAttempt(input.attemptId, async (workspaceIdentity) => {
+              const reader = openCoreReadDb(root);
+              try {
+                const attempt = requireSchedulerExecutionAttempt(reader, input.attemptId);
+                const execution = {
+                  owner: { kind: 'server' as const },
+                  executionId: attempt.attemptId,
                 };
-              });
-              const command = ControlNanoHostAttemptAbandonmentInputSchema.parse({
-                ...input,
-                scopes: canonicalScopes,
-              });
-              const coreKey = core.command.database;
-              if (this.backupHold || this.databaseHolds.has(coreKey))
-                throw new ControlStoreWorkerError('busy', 'not-committed');
-              const reply = await this.request({
-                operation: 'nanohost-terminal-release',
-                database: coreKey,
-                openingRequestId,
-                input: command,
-                peers: { nanoHostIdentity, workspaceIdentity },
-              });
-              if (reply.operation !== 'nanohost-terminal-release')
-                throw new ControlStoreWorkerError('integrity', 'unknown');
-              return reply.result;
-            } finally {
-              reader.sqlite.close();
-            }
-          })
-        );
+                const journal = readExecutionJournalRoot(reader, execution);
+                const byScope = new Map(input.scopes.map((scope) => [scope.scopeRef, scope]));
+                if (byScope.size !== input.scopes.length)
+                  throw new OperationError('invalid_request', 'Invalid operation input.', 400);
+                const canonicalScopes = [
+                  ...journal.exclusionRefs.filter((scopeRef) => byScope.has(scopeRef)),
+                  ...input.scopes
+                    .map(({ scopeRef }) => scopeRef)
+                    .filter((scopeRef) => !journal.exclusionRefs.includes(scopeRef))
+                    .sort(),
+                ].map((scopeRef) => {
+                  const scope = byScope.get(scopeRef)!;
+                  return {
+                    scopeRef,
+                    missingHandoffRefs: [...scope.missingHandoffRefs].sort(),
+                  };
+                });
+                const command = ControlNanoHostAttemptAbandonmentInputSchema.parse({
+                  ...input,
+                  scopes: canonicalScopes,
+                });
+                const coreKey = core.command.database;
+                if (this.backupHold || this.databaseHolds.has(coreKey))
+                  throw new ControlStoreWorkerError('busy', 'not-committed');
+                const reply = await this.request({
+                  operation: 'nanohost-terminal-release',
+                  database: coreKey,
+                  openingRequestId,
+                  input: command,
+                  peers: { nanoHostIdentity, workspaceIdentity },
+                });
+                if (reply.operation !== 'nanohost-terminal-release')
+                  throw new ControlStoreWorkerError('integrity', 'unknown');
+                return reply.result;
+              } finally {
+                reader.sqlite.close();
+              }
+            })
+          );
+        });
 
       const firstSubmission: NanoHostOwnerBinding['firstSubmission'] = (original) =>
         withNativeReadForCore(async (core, coreOpeningRequestId, nativeIdentity) => {

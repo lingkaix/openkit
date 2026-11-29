@@ -1706,8 +1706,11 @@ describe('persisted execution journal contracts', () => {
         expect(() => claim()).toThrow('Execution placement has an unresolved writer.');
         return;
       }
+      // Durable Scheduler Design, Governed Attempt Abandonment, owns this typed release outcome.
+      // The shared Core writer owner names a stale original revision as a revision conflict.
       expect(decide({ ...input, expectedRevision: root.revision + 1 })).toEqual({
         state: 'conflict',
+        refusal: 'revision_conflict',
       });
       expect(
         decide({ ...input, proof: { ...input.proof, cleanupDigest: 'f'.repeat(64) } })

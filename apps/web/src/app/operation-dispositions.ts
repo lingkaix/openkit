@@ -11,6 +11,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
     key: 'GET /api/workspaces/:workspaceId/threads/:threadId/events',
     disposition: { kind: 'workflow', surface: 'thread' },
   },
+  { key: 'administration.attempt-abandon', disposition: { kind: 'roadmap', issue: 954 } },
   {
     key: 'administration.configuration-apply',
     disposition: { kind: 'live', surface: 'administration' },
