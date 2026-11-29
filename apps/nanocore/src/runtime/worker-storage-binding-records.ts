@@ -9,7 +9,19 @@ import {
 } from '@openkit/protocol';
 
 import type Database from 'better-sqlite3';
+import { presentControlFacts } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
+import {
+  type ControlWorkerStorageInput,
+  type WorkerStoragePlacementRecord,
+  WorkerStoragePlacementRecordSchema,
+} from '../storage/worker-storage-binding-codecs.js';
+import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
+
+export type {
+  WorkerStoragePlacementInput,
+  WorkerStoragePlacementRecord,
+} from '../storage/worker-storage-binding-codecs.js';
 
 type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
 
@@ -220,6 +232,213 @@ export function createWorkerStorageBinding(
       writeRetainedV1({}).schemaVersion
     );
   return requireWorkerStorageBinding(owner, storageRef);
+}
+
+/** Caches the adapter-owned v1 address for exclusion; the adapter must independently check this mapping before contact. */
+export function workerStorageProviderAddress(sandboxRuntimeId: string): string {
+  if (!isEntityId('sbxi', sandboxRuntimeId))
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage incarnation identity is invalid.'
+    );
+  const bytes = createHash('sha256')
+    .update('openkit/openshell-sandbox-name/v1\0', 'ascii')
+    .update(sandboxRuntimeId, 'ascii')
+    .digest()
+    .subarray(0, 10);
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+  let address = 'nh-';
+  let buffer = 0;
+  let bits = 0;
+  for (const byte of bytes) {
+    buffer = (buffer << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      address += alphabet[(buffer >>> bits) & 31];
+    }
+    buffer &= (1 << bits) - 1;
+  }
+  return address;
+}
+
+const placementColumns = `schema_version AS schemaVersion, sandbox_runtime_id AS sandboxRuntimeId,
+  runtime_target_id AS runtimeTargetId, origin_host_epoch_id AS originHostEpochId,
+  storage_ref AS storageRef, writer_generation AS writerGeneration,
+  provider_gateway_ref AS providerGatewayRef, provider_workspace AS providerWorkspace,
+  provider_address AS providerAddress, provider_mapping_version AS providerMappingVersion,
+  create_attempt_id AS createAttemptId, create_operation_id AS createOperationId,
+  create_payload_digest AS createPayloadDigest, create_principal_ref AS createPrincipalRef,
+  create_deadline AS createDeadline, provider_request_uuid AS providerRequestUuid,
+  provider_native_id AS providerNativeId, release_proof_ref AS releaseProofRef`;
+
+/** Decodes only the v1 closed core before an original claim can enter recovery or provider inspection. */
+function placementFromRow(row: unknown): WorkerStoragePlacementRecord {
+  const parsed = WorkerStoragePlacementRecordSchema.safeParse(row);
+  if (
+    !parsed.success ||
+    parsed.data.providerAddress !== workerStorageProviderAddress(parsed.data.sandboxRuntimeId)
+  )
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage placement record is invalid.'
+    );
+  return parsed.data;
+}
+
+/** Reads the original claim by its originating attempt or retained incarnation, never by current readiness or defaults. */
+export function getWorkerStoragePlacement(
+  owner: WorkerStorageBindingDb,
+  key: { readonly createAttemptId: string } | { readonly sandboxRuntimeId: string }
+): WorkerStoragePlacementRecord | null {
+  const byAttempt = 'createAttemptId' in key;
+  const value = requireIdentity(
+    byAttempt ? key.createAttemptId : key.sandboxRuntimeId,
+    'placement key'
+  );
+  const row = owner.sqlite
+    .prepare(`SELECT ${placementColumns} FROM sandbox_runtime_records
+    WHERE ${byAttempt ? 'create_attempt_id' : 'sandbox_runtime_id'} = ?`)
+    .get(value);
+  return row ? placementFromRow(row) : null;
+}
+
+/** Returns every held claim in the original routed namespace, across epochs and mapping versions. */
+export function listHeldWorkerStoragePlacements(
+  owner: WorkerStorageBindingDb,
+  scope: { readonly providerGatewayRef: string; readonly providerWorkspace: string }
+): readonly WorkerStoragePlacementRecord[] {
+  return owner.sqlite
+    .prepare(`SELECT ${placementColumns} FROM sandbox_runtime_records
+    WHERE provider_gateway_ref = ? AND provider_workspace = ? AND release_proof_ref IS NULL
+    ORDER BY sandbox_runtime_id`)
+    .all(
+      requireIdentity(scope.providerGatewayRef, 'provider Gateway'),
+      requireIdentity(scope.providerWorkspace, 'provider Workspace')
+    )
+    .map(placementFromRow);
+}
+
+/** Reserves claim, Volume CAS and contributor in the caller's single admitted FULL transaction. */
+export function reserveWorkerStoragePlacement(
+  owner: WorkerStorageBindingDb,
+  input: Extract<ControlWorkerStorageInput, { kind: 'create-and-reserve' | 'reserve-existing' }>
+): WorkerStorageBinding {
+  const intent = input.placement;
+  // Recover the original ID before issuing another incarnation, including after an unknown commit reply.
+  const original = getWorkerStoragePlacement(owner, { createAttemptId: intent.createAttemptId });
+  if (original) {
+    if (
+      original.runtimeTargetId !== input.runtimeTargetId ||
+      original.originHostEpochId !== intent.target.originHostEpochId ||
+      original.providerGatewayRef !== intent.providerGatewayRef ||
+      original.providerWorkspace !== intent.providerWorkspace ||
+      original.providerMappingVersion !== intent.providerMappingVersion ||
+      original.createOperationId !== intent.createOperationId ||
+      original.createPayloadDigest !== intent.createPayloadDigest ||
+      original.createPrincipalRef !== intent.createPrincipalRef ||
+      original.createDeadline !== intent.createDeadline ||
+      original.providerRequestUuid !== intent.providerRequestUuid ||
+      (input.kind === 'reserve-existing' && original.storageRef !== input.storageRef)
+    )
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage original create intent does not match.'
+      );
+    const binding = requireWorkerStorageBinding(owner, original.storageRef);
+    if (binding.workspaceId !== input.workspaceId)
+      throw new WorkerStorageBindingError(
+        'cross_workspace_forbidden',
+        'Worker storage belongs to another Workspace.'
+      );
+    return binding;
+  }
+  const target = getNanoHostRuntimeTarget(owner, input.runtimeTargetId);
+  if (
+    !target?.ready ||
+    !target.freshEmpty ||
+    !target.predecessorFenced ||
+    target.identityId !== intent.target.identityId ||
+    target.deploymentId !== intent.target.deploymentId ||
+    target.connectionGeneration !== intent.target.connectionGeneration ||
+    target.physicalEpoch !== intent.target.originHostEpochId ||
+    (input.kind === 'create-and-reserve' && input.deploymentId !== target.deploymentId) ||
+    Date.parse(intent.createDeadline) <= Date.parse(input.now ?? new Date().toISOString())
+  )
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage original placement authority is not current.'
+    );
+  const authorizeContributor = (contributor: { contributorRef: string }) =>
+    input.authorizedContributorRefs.includes(contributor.contributorRef);
+  if (input.kind === 'create-and-reserve')
+    createWorkerStorageBinding(owner, presentControlFacts(input));
+  const binding = reserveWorkerStorageAttachment(
+    owner,
+    presentControlFacts({ ...input, authorizeContributor })
+  );
+  if (binding.deploymentId !== target.deploymentId)
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage deployment does not match.'
+    );
+  const incarnation = allocateEntityId('sbxi');
+  const projection = intent.projection;
+  if (projection.sandboxBindingRef === projection.sandboxIntegrationBindingRef)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage carriage bindings must be distinct.'
+    );
+  try {
+    owner.sqlite
+      .prepare(`INSERT INTO sandbox_runtime_records (
+      sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
+      schema_version, provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version,
+      create_attempt_id, create_operation_id, create_payload_digest, create_principal_ref, create_deadline,
+      provider_request_uuid, provider_native_id, release_proof_ref,
+      sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+      environment_class, max_open_sessions, max_harnesses, max_active_turns,
+      lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL, NULL,
+      ?, ?, ?, ?, ?, ?, ?, ?, 'open', 'unknown', 'draining', 'unknown', ?, ?)`)
+      .run(
+        incarnation,
+        input.runtimeTargetId,
+        intent.target.originHostEpochId,
+        binding.storageRef,
+        binding.attachmentGeneration,
+        intent.providerGatewayRef,
+        intent.providerWorkspace,
+        workerStorageProviderAddress(incarnation),
+        intent.createAttemptId,
+        intent.createOperationId,
+        intent.createPayloadDigest,
+        intent.createPrincipalRef,
+        intent.createDeadline,
+        intent.providerRequestUuid,
+        projection.sandboxBindingRef,
+        projection.sandboxIntegrationBindingRef,
+        projection.sandboxCompatibilityKey,
+        projection.imageDigest,
+        projection.environmentClass,
+        projection.maxOpenSessions,
+        projection.maxHarnesses,
+        projection.maxActiveTurns,
+        binding.updatedAt,
+        binding.updatedAt
+      );
+  } catch (error) {
+    if (
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      error.code === 'SQLITE_CONSTRAINT_UNIQUE'
+    )
+      throw new WorkerStorageBindingError('occupied', 'Worker storage placement is already held.');
+    throw error;
+  }
+  // A reservation is not health evidence. A6 owns the later acknowledged serving projection.
+  return binding;
 }
 
 /** Reads one exact private association without performing audience admission. */
@@ -536,6 +755,17 @@ export function releaseWorkerStorageAttachment(
   if (!input.cleanupProved) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage cleanup is not proved.');
   }
+  if (
+    owner.sqlite
+      .prepare(`SELECT ${placementColumns} FROM sandbox_runtime_records WHERE storage_ref = ?`)
+      .all(input.storageRef)
+      .map(placementFromRow)
+      .some((claim) => claim.releaseProofRef === null)
+  )
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage original placement requires qualified release proof.'
+    );
   const binding = requireWorkerStorageBinding(owner, input.storageRef);
   if (binding.state !== 'reserved' && binding.state !== 'attached' && binding.state !== 'unknown') {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage is not releasable.');

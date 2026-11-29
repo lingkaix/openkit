@@ -11,26 +11,70 @@ import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   createWorkerStorageBinding,
   getWorkerStorageBinding,
+  getWorkerStoragePlacement,
+  listHeldWorkerStoragePlacements,
   markWorkerStorageAttachmentUnknown,
   prepareWorkerStorageContributor,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   selectWorkerStorageBinding,
+  workerStorageProviderAddress,
 } from '../runtime/worker-storage-binding-records.js';
+import {
+  type AdmittedWorkerStorageAttachment,
+  createAndReserveWorkerStorageAttachment,
+} from '../runtime/worker-storage-bindings.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import type { WorkerStoragePlacementInput } from './worker-storage-binding-codecs.js';
+import { nativeProductScope } from './workspace-file-records.js';
 
-/** Runs the first A4.1 identity predicate on the admitted Native writer and retained bytes. */
-it('A4.1 retains a Core-issued Sandbox identity on a new association after FULL commit and reopen', async () => {
+/** Original non-secret scope and request premises for the real Native reservation fixture. */
+function placementFor(createAttemptId: string): WorkerStoragePlacementInput {
+  return {
+    target: {
+      identityId: testEntityId('host', 'a4-host'),
+      deploymentId: 'fixture-a4-deployment',
+      connectionGeneration: 1,
+      originHostEpochId: testEntityId('hepoch', 'a4-origin'),
+    },
+    createAttemptId,
+    createOperationId: 'fixture-original-sandbox-create',
+    createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+    createPrincipalRef: 'fixture-original-principal',
+    createDeadline: '2026-11-20T01:00:00.000Z',
+    providerGatewayRef: 'fixture-original-gateway',
+    providerWorkspace: 'original-workspace',
+    providerMappingVersion: 1,
+    providerRequestUuid: '00000000-0000-4000-8000-000000000001',
+    projection: {
+      sandboxBindingRef: 'fixture-original-sandbox-binding',
+      sandboxIntegrationBindingRef: 'fixture-original-integration-binding',
+      sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+      imageDigest: `sha256:${'c'.repeat(64)}`,
+      environmentClass: 'shared-worker',
+      maxOpenSessions: 64,
+      maxHarnesses: 8,
+      maxActiveTurns: 1,
+    },
+  };
+}
+
+/** Provisions real Core, Workspace and NanoHost acknowledgements and a pending original attempt. */
+async function admittedPlacementFixture() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-a4-placement-'));
   const coreDb = openCoreDb(root);
   onTestFinished(async () => {
@@ -105,15 +149,19 @@ it('A4.1 retains a Core-issued Sandbox identity on a new association after FULL 
     now,
     1
   );
-  const reserved = await admitted.value.owner.writeStorageAttachment(
-    {
-      ...facts,
-      authorizedContributorRefs: [contributor.contributorRef],
-    },
-    {
-      attemptId: attempt.attemptId,
+  const command = {
+    ...facts,
+    authorizedContributorRefs: [contributor.contributorRef],
+    placement: placementFor(attempt.attemptId),
+  };
+  const write = (
+    input: Parameters<typeof admitted.value.owner.writeStorageAttachment>[0] = command,
+    authorityAttemptId = attempt.attemptId
+  ) =>
+    admitted.value.owner.writeStorageAttachment(input, {
+      attemptId: authorityAttemptId,
       verifyBeforePost: (handle) =>
-        requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open' &&
+        requireSchedulerExecutionAttempt(coreDb, authorityAttemptId).phase === 'open' &&
         Boolean(
           handle
             .prepare(
@@ -121,8 +169,57 @@ it('A4.1 retains a Core-issued Sandbox identity on a new association after FULL 
             )
             .get(targetId, testEntityId('hepoch', 'a4-origin'))
         ),
-    }
-  );
+    });
+  const targetReader = new Database(path, { fileMustExist: true, readonly: true });
+  let target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>;
+  try {
+    target = getNanoHostRuntimeTarget({ sqlite: targetReader }, targetId)!;
+  } finally {
+    targetReader.close();
+  }
+  const { target: _target, createAttemptId: _attempt, ...placement } = command.placement;
+  const runtimeOwner: AdmittedWorkerStorageAttachment = {
+    attemptId: attempt.attemptId,
+    target,
+    read: admitted.value.owner.read,
+    write: admitted.value.owner.writeStorageAttachment,
+    placement,
+    authorizeContributor: () => true,
+    isCurrentAttempt: () =>
+      requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+  };
+  const reopen = async () => {
+    const reopened = await openAdmittedTestNanoHost(coreDb);
+    const scope = nativeProductScope(root, { kind: 'workspace', workspaceId: facts.workspaceId });
+    await getControlStoreWorkerClient().open({
+      database: `workspace:${scope.path}`,
+      path: scope.path,
+      dataRoot: root,
+      create: false,
+      initialize: 'workspace',
+      productOwner: scope.owner,
+      contentMount: scope.contentMount,
+    });
+    return reopened;
+  };
+  return {
+    root,
+    coreDb,
+    admitted,
+    path,
+    storageRef,
+    command,
+    attempt,
+    write,
+    runtimeOwner,
+    reopen,
+  };
+}
+
+/** Runs the first A4.1 identity predicate on the admitted Native writer and retained bytes. */
+it('A4.1 retains a Core-issued Sandbox identity on a new association after FULL commit and reopen', async () => {
+  const { path, storageRef, command, attempt, write } = await admittedPlacementFixture();
+  const reserved = await write();
   // The independent connection observes actual committed bytes, not a writer-return-only fixture.
   const reader = new Database(path, { fileMustExist: true, readonly: true });
   let row: Record<string, unknown>;
@@ -157,8 +254,151 @@ it('A4.1 retains a Core-issued Sandbox identity on a new association after FULL 
       )
     );
     expect(reserved).toMatchObject({ sandboxId: row.sandbox_id });
+    const claim = getWorkerStoragePlacement(
+      { sqlite: reopened },
+      { createAttemptId: attempt.attemptId }
+    );
+    expect(claim).toMatchObject({
+      schemaVersion: 1,
+      runtimeTargetId: command.runtimeTargetId,
+      storageRef,
+      writerGeneration: reserved.attachmentGeneration,
+      originHostEpochId: command.placement.target.originHostEpochId,
+      providerGatewayRef: command.placement.providerGatewayRef,
+      providerWorkspace: command.placement.providerWorkspace,
+      providerMappingVersion: 1,
+      createAttemptId: attempt.attemptId,
+      createOperationId: command.placement.createOperationId,
+      createPayloadDigest: command.placement.createPayloadDigest,
+      createPrincipalRef: command.placement.createPrincipalRef,
+      createDeadline: command.placement.createDeadline,
+      providerRequestUuid: command.placement.providerRequestUuid,
+      providerNativeId: null,
+      releaseProofRef: null,
+    });
+    expect(claim?.sandboxRuntimeId).toMatch(/^sbxi_/);
+    expect(claim?.providerAddress).toBe(workerStorageProviderAddress(claim!.sandboxRuntimeId));
+    expect(listHeldWorkerStoragePlacements({ sqlite: reopened }, claim!)).toEqual([claim]);
+    expect(workerStorageProviderAddress('sbxi_019af584-1234-7abc-8123-456789abcdef')).toBe(
+      'nh-keplbp5c6sa3ohuf'
+    );
   } finally {
     reopened.close();
+  }
+});
+
+/** Faults the real SQLite writes after the existing Core acknowledgement, then checks independent reopened bytes. */
+it('A4.2 commits claim, CAS and contributor together and rolls back either claim or contributor write faults', async () => {
+  for (const faultTable of ['sandbox_runtime_records', 'worker_storage_contributors']) {
+    const fixture = await admittedPlacementFixture();
+    await expect(
+      fixture.write(fixture.command, testEntityId('attempt', 'uncommitted-a4-attempt'))
+    ).rejects.toBeDefined();
+    const injector = new Database(fixture.path, { fileMustExist: true });
+    try {
+      injector.exec(`CREATE TRIGGER a4_write_fault BEFORE INSERT ON ${faultTable}
+        BEGIN SELECT RAISE(ABORT, 'A4 fixture write fault'); END`);
+    } finally {
+      injector.close();
+    }
+    await expect(fixture.write()).rejects.toBeDefined();
+    await shutdownControlStoreWorkerClient();
+    const independent = new Database(fixture.path, { fileMustExist: true });
+    try {
+      for (const table of [
+        'worker_storage_bindings',
+        'worker_storage_contributors',
+        'sandbox_runtime_records',
+      ])
+        expect(independent.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({
+          count: 0,
+        });
+      expect(
+        requireSchedulerExecutionAttempt(fixture.coreDb, fixture.attempt.attemptId).phase
+      ).toBe('open');
+      independent.exec('DROP TRIGGER a4_write_fault');
+    } finally {
+      independent.close();
+    }
+    const reopened = await fixture.reopen();
+    const reserved = await reopened.value.owner.writeStorageAttachment(fixture.command, {
+      attemptId: fixture.attempt.attemptId,
+      verifyBeforePost: () =>
+        requireSchedulerExecutionAttempt(fixture.coreDb, fixture.attempt.attemptId).phase ===
+        'open',
+    });
+    const reader = new Database(fixture.path, { fileMustExist: true, readonly: true });
+    try {
+      expect(
+        getWorkerStorageBinding({ sqlite: reader }, { storageRef: fixture.storageRef })
+      ).toEqual(reserved);
+      expect(
+        getWorkerStoragePlacement(
+          { sqlite: reader },
+          { createAttemptId: fixture.attempt.attemptId }
+        )
+      ).toMatchObject({
+        storageRef: fixture.storageRef,
+        writerGeneration: 1,
+        releaseProofRef: null,
+      });
+      expect(
+        reader.prepare('SELECT count(*) AS count FROM worker_storage_contributors').get()
+      ).toEqual({ count: 1 });
+    } finally {
+      reader.close();
+    }
+    await shutdownControlStoreWorkerClient();
+  }
+});
+
+/** Uses the production preparation entry with its real Core/Workspace holds and exact resolved create handoff. */
+it('A4.2 requires the original handoff and carries its Gateway and request through the production attachment entry', async () => {
+  const fixture = await admittedPlacementFixture();
+  const facts = fixture.command;
+  const input = {
+    agentSessionId: facts.agentSessionId,
+    deploymentId: facts.deploymentId,
+    layout: facts.layout,
+    now: facts.now,
+    purpose: facts.purpose,
+    responsibleUserId: facts.responsibleUserId,
+    runtimeTargetId: facts.runtimeTargetId,
+    threadId: facts.threadId,
+    workspaceId: facts.workspaceId,
+    authorizeContributor: () => true,
+  };
+  const { placement: _missing, ...withoutHandoff } = fixture.runtimeOwner;
+  await expect(
+    createAndReserveWorkerStorageAttachment(fixture.coreDb, input, withoutHandoff)
+  ).rejects.toMatchObject({ code: 'authorization_denied' });
+  const reserved = await createAndReserveWorkerStorageAttachment(
+    fixture.coreDb,
+    input,
+    fixture.runtimeOwner
+  );
+  const reader = new Database(fixture.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(
+      getWorkerStoragePlacement({ sqlite: reader }, { createAttemptId: fixture.attempt.attemptId })
+    ).toMatchObject({
+      storageRef: reserved.storageRef,
+      writerGeneration: reserved.attachmentGeneration,
+      originHostEpochId: facts.placement.target.originHostEpochId,
+      providerGatewayRef: facts.placement.providerGatewayRef,
+      providerWorkspace: facts.placement.providerWorkspace,
+      providerMappingVersion: 1,
+      createOperationId: facts.placement.createOperationId,
+      createPayloadDigest: facts.placement.createPayloadDigest,
+      createPrincipalRef: facts.placement.createPrincipalRef,
+      createDeadline: facts.placement.createDeadline,
+      providerRequestUuid: facts.placement.providerRequestUuid,
+    });
+    expect(reader.prepare('SELECT count(*) AS count FROM worker_storage_bindings').get()).toEqual({
+      count: 1,
+    });
+  } finally {
+    reader.close();
   }
 });
 

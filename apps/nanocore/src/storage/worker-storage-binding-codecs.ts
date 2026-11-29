@@ -57,6 +57,70 @@ export const ControlWorkerStorageResultSchema = z
     workspaceId: identity,
   })
   .strict();
+const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const requestUuid = z
+  .string()
+  .uuid()
+  .refine((value) => value !== '00000000-0000-0000-0000-000000000000');
+/** Exact authorized create handoff; connection authority is checked again inside the Native transaction. */
+export const WorkerStoragePlacementInputSchema = z
+  .object({
+    target: z
+      .object({
+        identityId: identity,
+        deploymentId: identity,
+        connectionGeneration: revision.positive(),
+        originHostEpochId: z.string().regex(entityIdPattern('hepoch')),
+      })
+      .strict(),
+    createAttemptId: z.string().regex(entityIdPattern('attempt')),
+    createOperationId: identity,
+    createPayloadDigest: digest,
+    createPrincipalRef: identity,
+    createDeadline: z.string().datetime({ offset: true }),
+    providerGatewayRef: identity,
+    providerWorkspace: identity,
+    providerMappingVersion: z.literal(1),
+    providerRequestUuid: requestUuid.nullable(),
+    projection: z
+      .object({
+        sandboxBindingRef: identity,
+        sandboxIntegrationBindingRef: identity,
+        sandboxCompatibilityKey: digest,
+        imageDigest: digest,
+        environmentClass: identity,
+        maxOpenSessions: revision.min(2),
+        maxHarnesses: revision.min(2),
+        maxActiveTurns: revision.positive(),
+      })
+      .strict(),
+  })
+  .strict();
+/** Original persisted claim. Unknown additive columns have no authority and are ignored on read. */
+export const WorkerStoragePlacementRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  sandboxRuntimeId: z.string().regex(entityIdPattern('sbxi')),
+  runtimeTargetId: identity,
+  originHostEpochId: z.string().regex(entityIdPattern('hepoch')),
+  storageRef: z.string().regex(entityIdPattern('wst')),
+  writerGeneration: revision.positive(),
+  providerGatewayRef: identity,
+  providerWorkspace: identity,
+  providerAddress: z.string().regex(/^nh-[a-z2-7]{16}$/),
+  providerMappingVersion: z.literal(1),
+  createAttemptId: z.string().regex(entityIdPattern('attempt')),
+  createOperationId: identity,
+  createPayloadDigest: digest,
+  createPrincipalRef: identity,
+  createDeadline: z.string().datetime({ offset: true }),
+  providerRequestUuid: requestUuid.nullable(),
+  providerNativeId: identity.nullable(),
+  releaseProofRef: identity.nullable(),
+});
+/** Private Core-to-Native original create facts, not a provider receipt or retry grant. */
+export type WorkerStoragePlacementInput = z.infer<typeof WorkerStoragePlacementInputSchema>;
+/** Original-scope projection consumed by inspection, recovery and the NanoHost adapter. */
+export type WorkerStoragePlacementRecord = z.infer<typeof WorkerStoragePlacementRecordSchema>;
 const clock = { now: z.string().optional() };
 const selected = {
   ...clock,
@@ -90,10 +154,18 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...selected,
       ...reservation,
       kind: z.literal('create-and-reserve'),
+      placement: WorkerStoragePlacementInputSchema,
       deploymentId: identity,
     })
     .strict(),
-  z.object({ ...selected, ...reservation, kind: z.literal('reserve-existing') }).strict(),
+  z
+    .object({
+      ...selected,
+      ...reservation,
+      kind: z.literal('reserve-existing'),
+      placement: WorkerStoragePlacementInputSchema,
+    })
+    .strict(),
   z
     .object({
       ...selected,

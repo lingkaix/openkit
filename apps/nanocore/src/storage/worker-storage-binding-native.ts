@@ -3,12 +3,11 @@ import type Database from 'better-sqlite3';
 import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
-  createWorkerStorageBinding,
   getWorkerStorageBinding,
   markWorkerStorageAttachmentUnknown,
   markWorkerStoragePurgePending,
   releaseWorkerStorageAttachment,
-  reserveWorkerStorageAttachment,
+  reserveWorkerStoragePlacement,
   settleWorkerStoragePurge,
   WorkerStorageBindingError,
   workerStorageSchedulerRows,
@@ -28,20 +27,14 @@ function applyLocalWorkerStorageBinding(
   switch (input.kind) {
     case 'create-and-reserve':
     case 'reserve-existing':
+      return reserveWorkerStoragePlacement(owner, input);
     case 'admit-contributor': {
       const authorizeContributor = (contributor: { contributorRef: string }) =>
         input.authorizedContributorRefs.includes(contributor.contributorRef);
-      if (input.kind === 'create-and-reserve')
-        createWorkerStorageBinding(owner, presentControlFacts(input));
-      return input.kind === 'admit-contributor'
-        ? admitWorkerStorageContributor(
-            owner,
-            presentControlFacts({ ...input, authorizeContributor })
-          )
-        : reserveWorkerStorageAttachment(
-            owner,
-            presentControlFacts({ ...input, authorizeContributor })
-          );
+      return admitWorkerStorageContributor(
+        owner,
+        presentControlFacts({ ...input, authorizeContributor })
+      );
     }
     case 'activate':
       return activateWorkerStorageAttachment(owner, presentControlFacts(input));

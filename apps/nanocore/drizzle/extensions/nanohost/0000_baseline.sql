@@ -110,7 +110,22 @@ CREATE TABLE `nanohost_transport_tokens` (
 CREATE TABLE `sandbox_runtime_records` (
 	`sandbox_runtime_id` text PRIMARY KEY NOT NULL,
 	`runtime_target_id` text NOT NULL REFERENCES `nanohost_runtime_targets`(`target_id`) ON DELETE RESTRICT,
-	`origin_physical_epoch` text NOT NULL,
+	`origin_host_epoch_id` text NOT NULL,
+	`storage_ref` text NOT NULL REFERENCES `worker_storage_bindings`(`storage_ref`) ON DELETE RESTRICT,
+	`writer_generation` integer NOT NULL CHECK (`writer_generation` >= 1),
+	`schema_version` integer NOT NULL,
+	`provider_gateway_ref` text NOT NULL,
+	`provider_workspace` text NOT NULL,
+	`provider_address` text NOT NULL,
+	`provider_mapping_version` integer NOT NULL,
+	`create_attempt_id` text NOT NULL,
+	`create_operation_id` text NOT NULL,
+	`create_payload_digest` text NOT NULL,
+	`create_principal_ref` text NOT NULL,
+	`create_deadline` text NOT NULL,
+	`provider_request_uuid` text,
+	`provider_native_id` text,
+	`release_proof_ref` text,
 	`sandbox_binding_ref` text NOT NULL,
 	`sandbox_integration_binding_ref` text NOT NULL,
 	`sandbox_compatibility_key` text NOT NULL,
@@ -299,6 +314,14 @@ CREATE UNIQUE INDEX `nanohost_integration_identities_deployment_idx` ON `nanohos
 CREATE UNIQUE INDEX `nanohost_transport_tokens_hash_idx` ON `nanohost_transport_tokens` (`token_hash`);
 --> statement-breakpoint
 CREATE INDEX `nanohost_transport_tokens_owner_idx` ON `nanohost_transport_tokens` (`owner_nanohost_identity_id`,`deployment_id`,`status`);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `sandbox_runtime_records_attempt_idx` ON `sandbox_runtime_records` (`create_attempt_id`);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `sandbox_runtime_records_held_volume_idx` ON `sandbox_runtime_records` (`storage_ref`) WHERE `release_proof_ref` IS NULL;
+--> statement-breakpoint
+CREATE UNIQUE INDEX `sandbox_runtime_records_held_target_idx` ON `sandbox_runtime_records` (`runtime_target_id`) WHERE `release_proof_ref` IS NULL;
+--> statement-breakpoint
+CREATE UNIQUE INDEX `sandbox_runtime_records_held_address_idx` ON `sandbox_runtime_records` (`provider_gateway_ref`,`provider_workspace`,`provider_address`) WHERE `release_proof_ref` IS NULL;
 --> statement-breakpoint
 CREATE UNIQUE INDEX `sandbox_runtime_records_binding_idx` ON `sandbox_runtime_records` (`sandbox_binding_ref`);
 --> statement-breakpoint

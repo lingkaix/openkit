@@ -17,6 +17,7 @@ import {
   type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageContributor,
+  type WorkerStoragePlacementInput,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
   workerStorageSchedulerRows,
@@ -43,6 +44,8 @@ export interface AdmittedWorkerStorageAttachment {
   readonly read: AdmittedNanoHostTransportStorage['owner']['read'];
   readonly write: WriteNanoHostStorageAttachment;
   readonly authorizeContributor: AuthorizeWorkerStorageContributor;
+  /** Original resolved create facts supplied by the placement owner; absence refuses v1 reservation. */
+  readonly placement?: Omit<WorkerStoragePlacementInput, 'createAttemptId' | 'target'>;
   isCurrentAttempt(): boolean;
 }
 
@@ -51,6 +54,8 @@ export {
   authorizeAttachedWorkerStorageReplacement,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  getWorkerStoragePlacement,
+  listHeldWorkerStoragePlacements,
   listWorkerStorageBindings,
   resolveWorkerStorageWorkSlotRef,
   selectWorkerStorageBinding,
@@ -58,10 +63,13 @@ export {
   WorkerStorageBindingError,
   type WorkerStorageContributor,
   type WorkerStorageLayout,
+  type WorkerStoragePlacementInput,
+  type WorkerStoragePlacementRecord,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
   workerStorageDefaultWorkSlotRef,
   workerStorageLayoutDigest,
+  workerStorageProviderAddress,
   workerStorageScopeDigest,
 } from './worker-storage-binding-records.js';
 
@@ -163,7 +171,7 @@ async function prepareAttachmentPublisher(
               )
                 return false;
               authorityRefused =
-                (input.kind !== 'activate' &&
+                ('authorizedContributorRefs' in input &&
                   input.authorizedContributorRefs.length !== contributors.length) ||
                 !contributors.every(authorize);
               return !authorityRefused;
@@ -209,6 +217,27 @@ function readAttachmentBinding(
   return binding;
 }
 
+/** Adds the exact original Core attempt and admitted target to the caller's resolved create facts. */
+function originalPlacement(
+  owner: AdmittedWorkerStorageAttachment | undefined
+): WorkerStoragePlacementInput {
+  if (!owner?.placement || !owner.target.physicalEpoch)
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage original create handoff is required.'
+    );
+  return {
+    ...structuredClone(owner.placement),
+    createAttemptId: owner.attemptId,
+    target: {
+      identityId: owner.target.identityId,
+      deploymentId: owner.target.deploymentId,
+      connectionGeneration: owner.target.connectionGeneration,
+      originHostEpochId: owner.target.physicalEpoch,
+    },
+  };
+}
+
 /** Creates and reserves the first attachment as one atomic native tuple; no idle partial association is published. */
 export async function createAndReserveWorkerStorageAttachment(
   coreDb: CoreDb,
@@ -235,6 +264,7 @@ export async function createAndReserveWorkerStorageAttachment(
       storageRef,
       expectedRevision: 1,
       kind: 'create-and-reserve',
+      placement: originalPlacement(owner),
     },
     null,
     admitted.contributors
@@ -258,7 +288,11 @@ export async function reserveWorkerStorageAttachment(
   const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration + 1);
-  return publish({ ...admitted.input, kind: 'reserve-existing' }, binding, admitted.contributors);
+  return publish(
+    { ...admitted.input, kind: 'reserve-existing', placement: originalPlacement(owner) },
+    binding,
+    admitted.contributors
+  );
 }
 
 /** Publishes the existing exact admitWorkerStorageContributor transition after its covering FULL acknowledgement. */
