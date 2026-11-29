@@ -2827,17 +2827,17 @@ mod tests {
 
     /// Drives production admission, reconnect, readiness, and member supervision over loopback.
     #[tokio::test]
-    async fn post_admission_core_outage_over_300s_preserves_nanohost_epoch() {
+    async fn a2_2_post_admission_core_outage_over_300s_preserves_nanohost_epoch() {
         use crate::credential_slots::{
             CredentialSlot, SlotPairPaths, SlotWriteMaterial, write_credential_slot,
         };
-        use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
+        use crate::epoch_coordinator::EpochFault;
         use crate::nanocore_session::{
             OuterSessionDisposition, TlsTrustMaterial, prepare_verified_session_transport,
         };
         use tokio::net::{TcpListener, TcpStream};
 
-        // Only synthetic fixture files and loopback sockets are used; no deployed backend starts.
+        // Start the real isolated runtime; only the Core peer uses loopback fault injection.
         struct FixtureRoot(std::path::PathBuf);
         impl Drop for FixtureRoot {
             fn drop(&mut self) {
@@ -2887,11 +2887,105 @@ mod tests {
             slot_paths,
             selection_context,
         };
-        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        let before = crate::epoch_coordinator::runtime_start_counts();
+        let runtime_root = root.0.clone();
+        let coordinator = tokio::task::spawn_blocking(move || {
+            crate::epoch_rebuild_tests::start_runtime(&runtime_root)
+        })
+        .await
+        .unwrap();
         let physical_epoch = coordinator.physical_epoch().to_string();
-        let reports = coordinator.fixture_invalidation_reports(&root.0);
+        let reports = root.0.join("reports");
         let members = coordinator.fixture_invalidation_requester();
         let (observations, mut observed) = tokio::sync::mpsc::unbounded_channel();
+
+        /// Acts as Core authority: each physical connection gets one admission and readiness.
+        async fn core_peer(
+            socket: TcpStream,
+            generation: u64,
+            mut delayed_ack: Option<tokio::sync::oneshot::Receiver<()>>,
+            observations: tokio::sync::mpsc::UnboundedSender<(u64, String)>,
+        ) {
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let mut epoch = None;
+            let mut admitted = false;
+            let mut ready_reported = false;
+            while let Some(request) = connection.accept().await {
+                let (request, mut respond) = request.unwrap();
+                let path = request.uri().path().to_string();
+                let mut body = request.into_body();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                    bytes.extend_from_slice(&chunk);
+                }
+                if path == "/api/nanohost/transport/session/admit" {
+                    assert!(!admitted, "exactly one admission per physical connection");
+                    admitted = true;
+                    assert_eq!(bytes, b"{}");
+                    let body = serde_json::json!({
+                        "connectionGeneration": generation, "deploymentId": "deployment-main",
+                        "identityId": "host_00000000-0000-7001-8000-000000000001", "mayCarryWork": true, "role": "authoritative"
+                    });
+                    let mut response = respond
+                        .send_response(
+                            http::Response::builder()
+                                .status(200)
+                                .header(
+                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                                )
+                                .body(())
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    response
+                        .send_data(bytes::Bytes::from(serde_json::to_vec(&body).unwrap()), true)
+                        .unwrap();
+                } else {
+                    assert!(admitted);
+                    if path == "/api/nanohost/transport/session/readiness" {
+                        assert!(epoch.is_none(), "exactly one readiness per generation");
+                        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(body.as_object().unwrap().len(), 1);
+                        epoch = Some(body["physicalEpoch"].as_str().unwrap().to_string());
+                        if let Some(release) = delayed_ack.take() {
+                            observations
+                                .send((generation, epoch.clone().unwrap()))
+                                .unwrap();
+                            // Hold the old response callback across physical disconnect and successor readiness.
+                            release.await.unwrap();
+                            let _ = respond.send_response(
+                                http::Response::builder().status(204).body(()).unwrap(),
+                                true,
+                            );
+                            return;
+                        }
+                    } else {
+                        // No command or result is supplied: reconnect must not create a Sandbox or launch a worker.
+                        assert!(
+                            path.starts_with("/api/nanohost/transport/effects/")
+                                && !path.ends_with("/result"),
+                            "unexpected effect: {path}"
+                        );
+                        if !ready_reported {
+                            observations
+                                .send((generation, epoch.clone().expect("readiness before work")))
+                                .unwrap();
+                            ready_reported = true;
+                        }
+                    }
+                    respond
+                        .send_response(
+                            http::Response::builder().status(204).body(()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }
+            }
+        }
 
         let host = super::run_sessions(
             inputs,
@@ -2904,12 +2998,32 @@ mod tests {
             result = &mut host => panic!("Host ended before admission: {}", result.unwrap_err()),
             accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
         };
-        let peer = tokio::spawn(admitted_loopback_core_peer(socket, 1, observations.clone()));
+        let socket = socket.into_std().unwrap();
+        let disconnect = socket.try_clone().unwrap();
+        let socket = TcpStream::from_std(socket).unwrap();
+        let (release_old_ack, old_ack) = tokio::sync::oneshot::channel();
+        let old_peer = tokio::spawn(core_peer(socket, 1, Some(old_ack), observations.clone()));
         let first = tokio::select! {
             result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
             observation = tokio::time::timeout(Duration::from_secs(5), observed.recv()) => observation.unwrap().unwrap(),
         };
         assert_eq!(first, (1, physical_epoch.clone()));
+        disconnect.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(disconnect);
+        let (socket, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before lost-ACK reconnect: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let peer = tokio::spawn(core_peer(socket, 2, None, observations.clone()));
+        let reconnected = tokio::select! {
+            result = &mut host => panic!("Host ended before acknowledged successor readiness: {}", result.unwrap_err()),
+            observation = tokio::time::timeout(Duration::from_secs(5), observed.recv()) => observation.unwrap().unwrap(),
+        };
+        assert_eq!(
+            reconnected,
+            (2, physical_epoch.clone()),
+            "reconnect must reuse the runtime epoch"
+        );
         drop(listener);
         peer.abort();
         assert!(peer.await.unwrap_err().is_cancelled());
@@ -2946,12 +3060,21 @@ mod tests {
             result = &mut host => panic!("Host ended before successor: {}", result.unwrap_err()),
             accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
         };
-        let peer = tokio::spawn(admitted_loopback_core_peer(socket, 2, observations));
+        let peer = tokio::spawn(core_peer(socket, 3, None, observations));
         let successor = tokio::select! {
             result = &mut host => panic!("Host ended before successor readiness: {}", result.unwrap_err()),
             observation = tokio::time::timeout(Duration::from_secs(5), observed.recv()) => observation.unwrap().unwrap(),
         };
-        assert_eq!(successor, (2, physical_epoch));
+        assert_eq!(successor, (3, physical_epoch));
+        release_old_ack.send(()).unwrap();
+        old_peer.await.unwrap();
+        let after = crate::epoch_coordinator::runtime_start_counts();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+        eprintln!(
+            "A2.2 actual runtime starts={} epoch issuances={} connection generations=1->2->3",
+            after.0 - before.0,
+            after.1 - before.1
+        );
         assert!(
             observed.try_recv().is_err(),
             "only one successor becomes ready"
