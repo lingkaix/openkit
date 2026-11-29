@@ -20,6 +20,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
+  enrollAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
 } from '../test-support/admitted-nanohost.js';
@@ -196,7 +197,12 @@ describe('Harness delivery localization through real Core and shim owners', () =
         return prepared.command;
       };
       const authority = createNanoHostTransportSessionAuthority();
-      const target = { deploymentId: 'diag', identityId: 'diag', targetId: 'diag' };
+      const issued = await enrollAdmittedTestNanoHost(coreDb, storage);
+      const target = {
+        deploymentId: issued.deploymentId,
+        identityId: issued.identityId,
+        targetId: 'diag',
+      };
       await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
         ...target,
         observedAt: new Date().toISOString(),
@@ -308,7 +314,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
         nativeStorage: storage,
         nativeHarnessLifecycle: harnessLifecycle,
         dispatch,
-        nanoHostConfig: target,
+        nanoHostConfig: { ...target, identityId: target.targetId },
         harnessCommandDispatched: (command) => {
           const prepared = preparedOperations.get(command.operationId);
           if (!prepared || prepared.command.sequence !== command.sequence)
@@ -506,7 +512,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
           sandboxCompatibilityKey: 'a'.repeat(64),
           sandboxIntegrationBindingRef: 'diag-integration',
           sandboxRuntimeId: 'diag-sandbox',
-          runtimeTargetId: target.identityId,
+          runtimeTargetId: target.targetId,
           timestamp: now,
         });
         await owner.harnessLifecycle({
