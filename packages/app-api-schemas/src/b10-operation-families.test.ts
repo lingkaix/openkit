@@ -10,8 +10,17 @@ import {
 } from './operation-definitions.js';
 
 describe('B10 family declarations', () => {
-  it('composes seven Worker environment, three administration and four App-update operations', () => {
-    expect(Object.keys(WORKER_ENVIRONMENT_OPERATION_DEFINITIONS)).toHaveLength(7);
+  it('composes eight Worker environment, three administration and four App-update operations', () => {
+    expect(Object.keys(WORKER_ENVIRONMENT_OPERATION_DEFINITIONS).sort()).toEqual([
+      'worker-environment.activate',
+      'worker-environment.idle-stop',
+      'worker-environment.list',
+      'worker-environment.prepare',
+      'worker-environment.purge',
+      'worker-environment.recover',
+      'worker-environment.select',
+      'worker-environment.status',
+    ]);
     expect(Object.keys(ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS)).toHaveLength(3);
     expect(Object.keys(ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS).sort()).toEqual([
       'administration.configuration-apply',

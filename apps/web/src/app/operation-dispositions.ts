@@ -251,6 +251,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'vault.secret-revoke', disposition: { kind: 'live', surface: 'vault' } },
   { key: 'vault.secret-rotate', disposition: { kind: 'live', surface: 'vault' } },
   { key: 'vault.use-list', disposition: { kind: 'live', surface: 'vault' } },
+  { key: 'worker-environment.idle-stop', disposition: { kind: 'roadmap', issue: 1023 } },
   { key: 'worker-environment.list', disposition: { kind: 'live', surface: 'administration' } },
   { key: 'worker-environment.purge', disposition: { kind: 'live', surface: 'administration' } },
   { key: 'worker-environment.select', disposition: { kind: 'live', surface: 'thread' } },
