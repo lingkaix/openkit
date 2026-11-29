@@ -189,7 +189,7 @@ const draftSchema = z
   .object({
     id: z.string().min(1).max(512),
     type: z.string().regex(/^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$/),
-    ts: z.string().datetime(),
+    ts: z.string().datetime({ precision: 3 }),
     obs: z.enum(['nanocore', 'llm-gateway', 'worker-shim', 'nanohost']),
     parent: z.string().min(1).optional(),
     corr: z.string().min(1).optional(),
@@ -278,7 +278,7 @@ const payloadSchemas = {
             corr: z.string().min(1),
             type: z.string().min(1),
             name: z.string().min(1).nullable(),
-            ts: z.string().datetime(),
+            ts: z.string().datetime({ precision: 3 }),
           })
           .strip()
       ),

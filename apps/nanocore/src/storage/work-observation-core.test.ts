@@ -74,4 +74,19 @@ describe('Core recovery observation boundary', () => {
       })
     ).toEqual(reap);
   });
+
+  it('rejects observation and unresolved-call timestamps without millisecond precision', () => {
+    expect(() =>
+      parseWorkObservationRecord({ ...environment, ts: '2026-09-29T00:00:00Z' })
+    ).toThrow();
+    expect(() =>
+      parseWorkObservationRecord({
+        ...reap,
+        payload: {
+          ...reap.payload,
+          unresolvedCalls: [{ ...reap.payload.unresolvedCalls[0], ts: '2026-09-29T00:00:00Z' }],
+        },
+      })
+    ).toThrow();
+  });
 });

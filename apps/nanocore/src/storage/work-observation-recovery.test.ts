@@ -1042,27 +1042,19 @@ describe('native terminal recovery observations', () => {
     expect(observationBytes(cold)).toEqual(original);
   });
 
-  it('reserves the reap envelope for a non-call observation timestamp', async () => {
+  it('refuses a truncation projection without its required feature', async () => {
     const f = await fixture();
-    const initial = await observe(f, tool(randomUUID(), 'tool-call', 'started', 'read'));
-    const timestamp = `2026-09-29T00:00:02.${'0'.repeat(4096)}Z`;
-    await expect(
-      observe(f, model(randomUUID(), randomUUID(), 'text_delta', timestamp))
-    ).rejects.toMatchObject({ disposition: 'truncated' });
-    const terminal = await recover(f);
-    expect(terminal).toMatchObject({ status: 'interrupted' });
-    expect(terminal).not.toHaveProperty('observationCutoff');
-    expect(terminal).not.toHaveProperty('observationCounter');
-    const reap = readWorkObservations(f.db, f.owner).at(-1)!;
-    expect(reap.payload).toMatchObject({
-      lastObservedTs: initial.ts,
-      truncation: {
-        reason: 'unresolved-call-bytes',
-        omittedCount: 1,
-        firstOmittedSequence: 2,
-        lastOmittedSequence: 2,
-        tail: 'unknown',
-      },
+    await observe(f, model(randomUUID(), 'x'.repeat(60_000)));
+    await expect(observe(f, model(randomUUID(), 'y'.repeat(2_000)))).rejects.toMatchObject({
+      disposition: 'truncated',
+    });
+    await recover(f);
+    expect(readWorkObservations(f.db, f.owner).at(-1)?.payload.truncation).toMatchObject({
+      reason: 'unresolved-call-bytes',
+      omittedCount: 1,
+      firstOmittedSequence: 2,
+      lastOmittedSequence: 2,
+      tail: 'unknown',
     });
 
     await shutdownControlStoreWorkerClient();
