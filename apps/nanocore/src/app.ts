@@ -1451,16 +1451,27 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   const nanohostTransportSessionAuthority =
     options.nanohostTransportSessionAuthority ?? createNanoHostTransportSessionAuthority();
   const nanoHostRestartRequired = runtimeConfigManager.bindNanoHostTransportFence(async () => {
-    const identityId = startupOpenKitConfig.nanohost?.identityId;
-    if (!identityId) return;
-    if (nanoHostStorage.state === 'ready')
-      await fenceNanoHostTransportAuthority(
-        nanoHostStorage.value,
-        nanohostTransportSessionAuthority,
-        identityId,
-        new Date().toISOString()
-      );
-    else nanohostTransportSessionAuthority.fenceAuthoritative(identityId);
+    // Fence the listener before any fallible read; a configured name cannot select authority.
+    nanohostTransportSessionAuthority.fenceAuthoritative();
+    const deploymentId = startupOpenKitConfig.nanohost?.deploymentId;
+    if (!deploymentId || nanoHostStorage.state !== 'ready') return;
+    const registration = nanoHostStorage.value.owner.read(
+      (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ?'
+          )
+          .get(deploymentId) as { identity_id: string } | undefined
+    );
+    if (registration.state !== 'ready')
+      throw new Error('NanoHost transport storage is unavailable.');
+    if (!registration.value) return;
+    await fenceNanoHostTransportAuthority(
+      nanoHostStorage.value,
+      nanohostTransportSessionAuthority,
+      registration.value.identity_id,
+      new Date().toISOString()
+    );
   });
   const admitNanoHostSession = nanohostTransportSessionAuthority.admit.bind(
     nanohostTransportSessionAuthority

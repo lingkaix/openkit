@@ -35,6 +35,7 @@ impl Drop for FixtureRoot {
 async fn ready_peer(
     socket: tokio::net::TcpStream,
     ready: tokio::sync::oneshot::Sender<serde_json::Value>,
+    binding: crate::credential_slots::CredentialSelectionContext,
 ) {
     let mut connection = h2::server::handshake(socket).await.unwrap();
     let mut readiness = None;
@@ -71,8 +72,8 @@ async fn ready_peer(
                 .send_data(
                     bytes::Bytes::from(
                         serde_json::to_vec(&serde_json::json!({
-                            "connectionGeneration": 1, "deploymentId": "deployment-main",
-                            "identityId": "integration_nanohost_main", "mayCarryWork": true,
+                            "connectionGeneration": 1, "deploymentId": binding.deployment_id,
+                            "identityId": binding.identity_id, "mayCarryWork": true,
                             "role": "authoritative"
                         }))
                         .unwrap(),
@@ -202,6 +203,7 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
     let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
     coordinator.fixture_invalidation_reports(&root.0);
     let physical_epoch = coordinator.physical_epoch().to_owned();
+    let binding = inputs.selection_context.clone();
     let host = crate::run_sessions(inputs, coordinator, fence_started, deadline);
     tokio::pin!(host);
     let (socket, _) = tokio::select! {
@@ -209,7 +211,7 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
         socket = listener.accept() => socket.unwrap(),
     };
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let peer = tokio::spawn(ready_peer(socket, ready_tx));
+    let peer = tokio::spawn(ready_peer(socket, ready_tx, binding));
     let ready = tokio::select! {
         result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
         ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
@@ -280,6 +282,7 @@ async fn startup_core_outage_across_three_processes_recovers_after_400_seconds()
             EpochCoordinator::collection_fixture(&root.0.join(format!("process-{attempt}")));
         coordinator.fixture_invalidation_reports(&root.0);
         let physical_epoch = coordinator.physical_epoch().to_owned();
+        let binding = inputs.selection_context.clone();
         let host = crate::run_sessions(inputs, coordinator, fence, deadline);
         tokio::pin!(host);
         if attempt < 2 {
@@ -314,7 +317,7 @@ async fn startup_core_outage_across_three_processes_recovers_after_400_seconds()
             socket = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => socket.unwrap().unwrap(),
         };
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let peer = tokio::spawn(ready_peer(socket, ready_tx));
+        let peer = tokio::spawn(ready_peer(socket, ready_tx, binding));
         let ready = tokio::select! {
             result = &mut host => panic!("Host ended before fresh readiness: {}", result.unwrap_err()),
             ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
