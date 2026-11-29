@@ -11,7 +11,10 @@ import {
 } from '../runtime/nanohost-capture-anchors.js';
 import type { NanoHostIdleSandboxAuthority } from '../runtime/nanohost-harness.js';
 import * as records from '../runtime/nanohost-harness-records.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  getNanoHostRuntimeTarget,
+  isNanoHostPhysicalEpoch,
+} from '../runtime/nanohost-runtime-target-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import { presentControlFacts } from './control-store-input.js';
 import {
@@ -313,7 +316,7 @@ function claimIdleSandboxDrain(
     target.ready !== 1 ||
     target.fresh !== 1 ||
     !target.epoch ||
-    !/^[0-9a-f]{64}$/.test(target.epoch) ||
+    !isNanoHostPhysicalEpoch(target.epoch) ||
     (target.epoch !== sandbox.epoch) !== input.physicalAbsent
   )
     refuse();

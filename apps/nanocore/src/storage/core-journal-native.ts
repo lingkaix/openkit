@@ -91,7 +91,10 @@ import {
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  getNanoHostRuntimeTarget,
+  isNanoHostPhysicalEpoch,
+} from '../runtime/nanohost-runtime-target-records.js';
 import {
   listWorkspaceRuntimeEvidence,
   workerBackendTeardownEvidenceId,
@@ -4064,7 +4067,7 @@ export function reserveCoreIdleCleanupInDb(
     !target.freshEmpty ||
     target.deploymentId !== anchor.deploymentId ||
     target.physicalEpoch !== input.originPhysicalEpoch ||
-    !/^[0-9a-f]{64}$/.test(input.originPhysicalEpoch)
+    !isNanoHostPhysicalEpoch(input.originPhysicalEpoch)
   )
     throw new CoreJournalRefusal(
       'Core idle cleanup has no exact closed resident provenance or current Epoch.'
@@ -4432,7 +4435,7 @@ function requireReleaseRefusalHandoff(
     !target.predecessorFenced ||
     target.deploymentId !== anchor.deploymentId ||
     !target.physicalEpoch ||
-    !/^[0-9a-f]{64}$/.test(target.physicalEpoch)
+    !isNanoHostPhysicalEpoch(target.physicalEpoch)
   )
     throw new CoreJournalRefusal('Sandbox handoff has no exact retirement authority.');
   if (target.physicalEpoch === anchor.originPhysicalEpoch) {
@@ -4879,7 +4882,7 @@ export function applyUndeliveredRefusalSuccessorInDb(
     !target.predecessorFenced ||
     target.deploymentId !== session.deploymentId ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+    !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
     target.physicalEpoch === session.originPhysicalEpoch
   )
     throw new ControlProductPreconditionError();
