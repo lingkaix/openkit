@@ -13560,7 +13560,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
           owned.fixture.coreDb.sqlite.close();
         }
       }
-    }, 60_000);
+      // Real completed-work retrieval plus schema preview and apply. Gate
+      // 46212129612 killed the case at 61.4s, so the budget is three times that.
+    }, 185_000);
   });
 
   it('fails closed when a direct Task checkpoint lacks its governed Knowledge selection', async () => {

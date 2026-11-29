@@ -7547,6 +7547,11 @@ describe('createConfiguredTurnExecutor', () => {
   }, 60_000);
   it.each(['turn-end', 'release', 'successor'] as const)(
     'waits for %s collection before allowing its lifecycle transition',
+    {
+      // Resident admission, then the collection fence. Local release was
+      // 10501ms and successor 12708ms; 45000/3 is 15000.
+      timeout: 45_000,
+    },
     async (boundary) => {
       let finish!: (result: Record<string, unknown>) => void;
       let arrived!: () => void;
@@ -25854,13 +25859,16 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     }
   }
 
+  // Real closed Worker Turn and idle-bridge consumption. Local intent was
+  // 14992ms; 55000/3 is 18333.
   it('durably consumes the idle bridge result before HTTP ACK and retains it across the pre-delete cold cut', async () => {
     await assertIdleResultConsumption('intent');
-  });
+  }, 55_000);
 
+  // Same owner, unknown original. Local 14652ms, under the same 55000 budget.
   it('retains a real unknown idle original while later bridge consumption rolls back and survives cold reopen', async () => {
     await assertIdleResultConsumption('unknown');
-  });
+  }, 55_000);
 
   it('recovers an unacknowledged native proof after consumed idle deletion without repeating physical effects', async () => {
     // This cleanup-owner fixture acknowledges accepted native output through a caller-owned
@@ -28167,6 +28175,11 @@ describe('inert initial private Login exchange through the concrete backend sess
     'replacement-skipped-preference-audit',
   ] as const)(
     'joins authenticated acquire and complete without completing startup (%s)',
+    {
+      // Replacement endings finished locally at 12560-20328ms. This it.each
+      // shares one budget; 70000/3 is 23333.
+      timeout: 70_000,
+    },
     async (ending) => {
       const coreDb = await createFactoryCoreDb();
       const ownerUserId = ensureLocalUser(coreDb);

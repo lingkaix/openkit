@@ -5525,7 +5525,9 @@ describe('worker MCP routes', () => {
   ] as const)(
     're-evaluates current authority before granting a captured MCP call: %s',
     {
-      timeout: 60_000,
+      // Contract is 16 pending calls plus snapshot retention. Three times the
+      // slower of hosted completion (22.5s) and the loaded local run (30.9s).
+      timeout: 95_000,
     },
     async (change) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-pending-mcp-'));
