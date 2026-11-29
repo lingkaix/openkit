@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -16,6 +17,7 @@ import {
   ADMINISTRATION_OPERATION_DEFINITIONS,
   operationMcpEligible,
 } from '@openkit/app-api-schemas';
+import { isEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createCoreClient } from '../../../../packages/core-client/src/index.js';
@@ -36,6 +38,7 @@ import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -45,6 +48,7 @@ import { createAppWithLocalIdentity as createApp } from '../test-support/app.js'
 import { operationRequest } from '../test-support/operation-request.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
 import { createOpenKitAccessTokenRecord } from './access-token-store.js';
+import { ensureLocalUser as ensureOwnedLocalUser } from './identity.js';
 import type { BetterAuthServer } from './middleware.js';
 import * as nanoHostOperations from './nanohost-operations.js';
 import transportRevision from './nanohost-transport-revision.json' with { type: 'json' };
@@ -68,15 +72,15 @@ import {
 
 const OWNER_SESSION_HEADER = 'x-openkit-test-owner-session';
 
-/** Creates a narrow Better Auth test double that recognizes only the explicit owner header. */
-function ownerSessionAuth(): BetterAuthServer {
+/** Recognizes only the explicit owner header for the selected recorded User. */
+function ownerSessionAuth(userId = 'usr_00000000-0000-7011-88df-c2b1e8466b6f'): BetterAuthServer {
   return {
     api: {
       getSession: async ({ headers }) =>
         headers.get(OWNER_SESSION_HEADER) === '1'
           ? {
               session: { id: 'session_owner' },
-              user: { id: 'usr_00000000-0000-7011-88df-c2b1e8466b6f' },
+              user: { id: userId },
             }
           : null,
     },
@@ -254,17 +258,22 @@ describe('NanoHost transport App API safe-sink routes', () => {
 
     try {
       applyMigrations(coreDb);
+      const administratorId = await ensureOwnedLocalUser(coreDb);
+      const auth = ownerSessionAuth(administratorId);
+      // The separate SQLite connection is only for the later deployment corruption probe.
       const nanoHostStorage = await admitTransportFixture(coreDb);
-      insertTokenOwnerUser(coreDb);
-      const config = configuredNanoHost(slotRoot);
+      const config = {
+        ...configuredNanoHost(slotRoot),
+        deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+      };
       const admin = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
-        ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+        ownerUserId: administratorId,
         scope: 'server-admin',
         workspaceIds: [],
       });
       const configuredApp = createApp({
-        auth: ownerSessionAuth(),
+        auth,
         coreDb,
         dataRoot,
         mode: 'server',
@@ -286,7 +295,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         {
           name: 'missing-storage',
           response: await createApp({
-            auth: ownerSessionAuth(),
+            auth,
             mode: 'server',
             openKitConfig: { nanohost: config },
             turnExecutor: new SimulatedTurnExecutor({ coreDb }),
@@ -303,7 +312,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         },
         {
           name: 'missing-config',
-          response: await createApp({ auth: ownerSessionAuth(), coreDb, mode: 'server' }).request(
+          response: await createApp({ auth, coreDb, mode: 'server' }).request(
             ...operationRequest('nanohost.runtime-target', {}, { headers: adminHeaders })
           ),
           status: 503,
@@ -338,12 +347,27 @@ describe('NanoHost transport App API safe-sink routes', () => {
         expect(boundary.response.status, boundary.name).toBe(boundary.status);
       }
 
-      const allocated = await allocateFixtureTarget(coreDb, {
+      const enrolled = await configuredApp.request(
+        ...operationRequest(
+          'nanohost.enroll',
+          { expiresAt: '2999-01-01T00:00:00.000Z', targetSlot: 'A' },
+          { headers: adminHeaders }
+        )
+      );
+      if (enrolled.status !== 201) throw new Error('Core Host enrollment was not acknowledged.');
+      const { identityId: issuedHost } = (await enrolled.json()) as { identityId: string };
+      if (!isEntityId('host', issuedHost) || issuedHost === config.identityId)
+        throw new Error('Fixture requires a Core-issued Host distinct from its configured key.');
+      const allocation = await transitionAdmittedNanoHostRuntimeTarget(nanoHostStorage.value, {
+        kind: 'allocate',
         targetId: config.identityId,
-        identityId: config.identityId,
+        identityId: issuedHost,
         deploymentId: config.deploymentId,
         observedAt: '2026-08-15T01:02:02.000Z',
       });
+      if (allocation.state !== 'ready' || !allocation.value)
+        throw new Error('Admitted RuntimeTarget allocation was not acknowledged.');
+      const allocated = allocation.value;
       const unreadyResponse = await configuredApp.request(
         ...operationRequest(
           'nanohost.runtime-target',
@@ -355,7 +379,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       );
       expect(unreadyResponse.status).toBe(200);
       await expect(unreadyResponse.json()).resolves.toEqual({
-        identityId: config.identityId,
+        identityId: issuedHost,
         deploymentId: config.deploymentId,
         connectionGeneration: allocated.connectionGeneration,
         predecessorFenced: false,
@@ -364,9 +388,10 @@ describe('NanoHost transport App API safe-sink routes', () => {
         physicalEpoch: null,
         observedAt: '2026-08-15T01:02:02.000Z',
       });
-      await readyFixtureTarget(coreDb, {
+      const publication = await transitionAdmittedNanoHostRuntimeTarget(nanoHostStorage.value, {
+        kind: 'ready',
         targetId: config.identityId,
-        identityId: config.identityId,
+        identityId: issuedHost,
         deploymentId: config.deploymentId,
         connectionGeneration: allocated.connectionGeneration,
         predecessorFenced: true,
@@ -375,6 +400,8 @@ describe('NanoHost transport App API safe-sink routes', () => {
         physicalEpoch: 'a'.repeat(64),
         observedAt: '2026-08-15T01:02:03.000Z',
       });
+      if (publication.state !== 'ready' || !publication.value)
+        throw new Error('Admitted RuntimeTarget readiness was not acknowledged.');
 
       const response = await configuredApp.request(
         ...operationRequest(
@@ -399,7 +426,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       expect(response.status).toBe(200);
       expect(sessionResponse.status).toBe(200);
       expect(body).toEqual({
-        identityId: config.identityId,
+        identityId: issuedHost,
         deploymentId: config.deploymentId,
         connectionGeneration: allocated.connectionGeneration,
         predecessorFenced: true,
@@ -409,12 +436,9 @@ describe('NanoHost transport App API safe-sink routes', () => {
         observedAt: '2026-08-15T01:02:03.000Z',
       });
 
+      // Production allocation retains the verified enrollment Host (engineer ruling 11-29).
+      // The retired SQL-only identity mismatch is not a reachable production input.
       for (const mismatch of [
-        {
-          column: 'identity_id',
-          name: 'identity-mismatch',
-          value: 'integration_nanohost_stale',
-        },
         {
           column: 'deployment_id',
           name: 'deployment-mismatch',
@@ -452,11 +476,47 @@ describe('NanoHost transport App API safe-sink routes', () => {
         nativeFixtures
           .get(coreDb)!
           .sqlite.prepare(`UPDATE nanohost_runtime_targets SET ${mismatch.column} = ?`)
-          .run(mismatch.column === 'identity_id' ? config.identityId : config.deploymentId);
+          .run(config.deploymentId);
+      }
+
+      // Misdeliver the original owner-read row, not a fabricated second target.
+      const readTarget = nanoHostStorage.value.owner.readRuntimeTarget.bind(
+        nanoHostStorage.value.owner
+      );
+      const misdirectedRead = vi
+        .spyOn(nanoHostStorage.value.owner, 'readRuntimeTarget')
+        .mockImplementation(() => readTarget(config.identityId));
+      try {
+        const wrongTargetApp = createApp({
+          auth,
+          coreDb,
+          dataRoot,
+          mode: 'server',
+          nanoHostStorage,
+          openKitConfig: {
+            nanohost: { ...config, identityId: 'host_00000000-0000-7001-8000-000000000002' },
+          },
+        });
+        const wrongTargetResponse = await wrongTargetApp.request(
+          ...operationRequest('nanohost.runtime-target', {}, { headers: adminHeaders })
+        );
+        const wrongTargetBody = (await wrongTargetResponse.json()) as Record<string, unknown>;
+        expect({
+          code: wrongTargetBody.code,
+          leakedTarget: JSON.stringify(wrongTargetBody).includes(config.identityId),
+          status: wrongTargetResponse.status,
+        }).toEqual({
+          code: 'nanohost_runtime_target_not_found',
+          leakedTarget: false,
+          status: 404,
+        });
+      } finally {
+        misdirectedRead.mockRestore();
       }
     } finally {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
+      rmSync(slotRoot, { recursive: true, force: true });
     }
   });
 
