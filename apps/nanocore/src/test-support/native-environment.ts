@@ -221,7 +221,7 @@ export async function recordTestNativeRuntimeTarget(
     targetId,
     freshEmpty: true,
     observedAt: options.readyAt ?? new Date().toISOString(),
-    physicalEpoch: options.physicalEpoch ?? 'a'.repeat(64),
+    physicalEpoch: options.physicalEpoch ?? 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     predecessorFenced: true,
     ready: true,
   });
