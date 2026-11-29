@@ -3,12 +3,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   createOpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
 } from './auth/access-token-store.js';
 import { createRuntimeConfigManager } from './config/runtime-config.js';
+import { KnowledgeNotebook } from './knowledge/notebook.js';
 import { readSourcePointers } from './knowledge/source-pointers.js';
 import { FsStore } from './lib/store.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
@@ -314,6 +315,9 @@ describe('native Workspace Notebook history and restore', () => {
 
     it('restores exact bytes as new evidence', async () => {
       const f = await fixture(snapshotRoot);
+      // Pass-through observation only: restore may use publication's fresh preparation, but
+      // must not reuse the metadata-only request cache created for read-only history.
+      const writePreparations = vi.spyOn(KnowledgeNotebook.prototype, 'withPreparedReadsAsync');
       const missing = await call(f, 'knowledge.notebook.restore', {
         requestId: randomUUID(),
         baseRevision,
@@ -335,6 +339,11 @@ describe('native Workspace Notebook history and restore', () => {
         })
       ).toBe(restored);
       expect(restore.body.receiptRef.operation).toBe('knowledge.notebook.restore');
+      expect(
+        writePreparations.mock.calls.some(
+          ([, input]) => input?.paths?.length === 0 && input.sources === false
+        )
+      ).toBe(false);
     });
 
     describe('published restore receipt', () => {
