@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
@@ -46,6 +46,83 @@ import type {
   WorkerStoragePlacementRecord,
 } from './worker-storage-binding-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
+
+/** One mapping-only collision fault shared across the real worker's close/reopen boundary. */
+const mappingCollision = vi.hoisted(() => ({
+  enabled: false,
+  // First 80 digest bits, then the two actual 41-byte Core incarnation IDs.
+  probe: new SharedArrayBuffer(10 + 41 + 41),
+}));
+
+// Keep the admitted host, handlers, SQLite and replies real. Only the v1 name projection collides.
+vi.mock('node:worker_threads', async (load) => {
+  const actual = await load<typeof import('node:worker_threads')>();
+  const { pathToFileURL } = await import('node:url');
+  return {
+    ...actual,
+    /** Wraps the existing module entry; no second SQL service or production fault option is added. */
+    Worker: class extends actual.Worker {
+      constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        if (!mappingCollision.enabled) {
+          super(filename, options);
+          return;
+        }
+        if (options?.eval) throw new Error('Mapping collision requires the real module entry.');
+        super(
+          `
+          const {workerData} = require('node:worker_threads');
+          const crypto = require('node:crypto');
+          const createHash = crypto.createHash;
+          // Select the specified preimage bytes, independent of Hash.update chunk boundaries.
+          const domain = Buffer.from('openkit/openshell-sandbox-name/v1\\0', 'ascii');
+          crypto.createHash = function(algorithm, ...options) {
+            const hash = createHash.call(this, algorithm, ...options);
+            if (algorithm !== 'sha256') return hash;
+            const update = hash.update;
+            const digest = hash.digest;
+            let bytes = Buffer.alloc(0);
+            hash.update = function(data, encoding) {
+              if (bytes !== null) {
+                const part = typeof data === 'string' ? Buffer.from(data, encoding) : Buffer.from(data);
+                bytes = bytes.length + part.length <= domain.length + 41
+                  ? Buffer.concat([bytes, part]) : null;
+              }
+              return update.call(this, data, encoding);
+            };
+            hash.digest = function(encoding) {
+              const result = digest.call(this);
+              if (bytes?.length === domain.length + 41 && bytes.subarray(0, domain.length).equals(domain)) {
+                const id = bytes.subarray(domain.length);
+                const first = Buffer.from(workerData.probe, 10, 41);
+                const prefix = Buffer.from(workerData.probe, 0, 10);
+                if (first[0] === 0) {
+                  id.copy(first);
+                  result.copy(prefix, 0, 0, 10);
+                } else if (!first.equals(id)) {
+                  id.copy(Buffer.from(workerData.probe, 51, 41));
+                }
+                prefix.copy(result, 0);
+              }
+              return encoding ? result.toString(encoding) : result;
+            };
+            return hash;
+          };
+          require('node:module').syncBuiltinESMExports();
+          import(workerData.entry);
+        `,
+          {
+            ...options,
+            eval: true,
+            workerData: {
+              entry: typeof filename === 'string' ? pathToFileURL(filename).href : filename.href,
+              probe: mappingCollision.probe,
+            },
+          }
+        );
+      }
+    },
+  };
+});
 
 /** Original non-secret scope and request premises for the real Native reservation fixture. */
 function placementFor(createAttemptId: string): WorkerStoragePlacementInput {
@@ -521,6 +598,192 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
     );
   } finally {
     corrupt.close();
+  }
+});
+
+/** A5.2's persistent half: only the actual routed-address index can reject this second legal writer. */
+it('A4.8 excludes a reopened unknown Create across epochs at the persistent address decision', async () => {
+  mappingCollision.enabled = true;
+  new Uint8Array(mappingCollision.probe).fill(0);
+  onTestFinished(() => {
+    mappingCollision.enabled = false;
+  });
+  const f = await admittedPlacementFixture();
+  const reserved = await f.write();
+  await f.write({
+    kind: 'mark-unknown',
+    storageRef: f.storageRef,
+    expectedRevision: reserved.revision,
+    attachmentGeneration: reserved.attachmentGeneration,
+    now: f.command.now,
+  });
+  await shutdownControlStoreWorkerClient();
+  const secondTargetId = 'fixture-a4-collision-target';
+  const secondEpoch = testEntityId('hepoch', 'a4-collision-successor');
+  const secondDeployment = 'fixture-a4-collision-deployment';
+  const setup = new Database(f.path, { fileMustExist: true });
+  let first: WorkerStoragePlacementRecord;
+  let firstBinding: ReturnType<typeof getWorkerStorageBinding>;
+  let target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>;
+  try {
+    first = getWorkerStoragePlacement({ sqlite: setup }, { createAttemptId: f.attempt.attemptId })!;
+    firstBinding = getWorkerStorageBinding({ sqlite: setup }, { storageRef: f.storageRef });
+    expect(first).toMatchObject({
+      providerNativeId: null,
+      releaseProofRef: null,
+      writerGeneration: 1,
+    });
+    expect(firstBinding).toMatchObject({ state: 'unknown', attachmentGeneration: 1 });
+    // Authenticated target facts are fixture premises, not an A3 issuance or qualified release claim.
+    setup.transaction(() => {
+      setup
+        .prepare('UPDATE nanohost_runtime_targets SET ready = 0 WHERE target_id = ?')
+        .run(first.runtimeTargetId);
+      setup
+        .prepare(`INSERT INTO nanohost_runtime_targets (
+        target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+        ready, fresh_empty, physical_epoch, observed_at, slot_count
+      ) VALUES (?, ?, ?, 2, 1, 1, 1, ?, ?, 1)`)
+        .run(
+          secondTargetId,
+          testEntityId('host', 'a4-collision-host'),
+          secondDeployment,
+          secondEpoch,
+          f.command.now
+        );
+    })();
+    target = getNanoHostRuntimeTarget({ sqlite: setup }, secondTargetId)!;
+    expect(target).toMatchObject({
+      ready: true,
+      freshEmpty: true,
+      predecessorFenced: true,
+      physicalEpoch: secondEpoch,
+    });
+    expect(secondEpoch).not.toBe(first.originHostEpochId);
+    expect(
+      setup
+        .prepare(
+          'SELECT count(*) AS count FROM sandbox_runtime_records WHERE runtime_target_id = ?'
+        )
+        .get(secondTargetId)
+    ).toEqual({ count: 0 });
+  } finally {
+    setup.close();
+  }
+  const reopened = await f.reopen();
+  const threadId = testEntityId('th', 'a4-collision-thread');
+  const entry = await createTestQueueEntry(f.coreDb, {
+    workspaceId: f.command.workspaceId,
+    threadId,
+    backendId: 'nanohost',
+    queueEntryId: 'queue-a4-collision',
+    requestedAgentId: 'agent_worker',
+    text: 'Reserve the distinct collision contender.',
+    triggerActor: { kind: 'user', id: ensureLocalUser(f.coreDb) },
+    turnId: testEntityId('tu', 'a4-collision-turn'),
+  });
+  const attempt = createSchedulerExecutionAttempt(f.coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  expect(attempt.attemptId).not.toBe(first.createAttemptId);
+  let secondStorageRef: string | undefined;
+  let posts = 0;
+  const owner: AdmittedWorkerStorageAttachment = {
+    attemptId: attempt.attemptId,
+    target,
+    read: reopened.value.owner.read,
+    write: (input, authority) => {
+      if (input.kind !== 'create-and-reserve')
+        throw new Error('Unexpected collision fixture command.');
+      secondStorageRef = input.storageRef;
+      posts += 1;
+      return reopened.value.owner.writeStorageAttachment(input, authority);
+    },
+    placement: {
+      ...f.runtimeOwner.placement!,
+      createOperationId: 'fixture-collision-sandbox-create',
+      createPayloadDigest: `sha256:${'d'.repeat(64)}`,
+      providerRequestUuid: '00000000-0000-4000-8000-000000000002',
+      projection: {
+        ...f.command.placement.projection,
+        sandboxBindingRef: 'fixture-collision-sandbox-binding',
+        sandboxIntegrationBindingRef: 'fixture-collision-integration-binding',
+      },
+    },
+    authorizeContributor: () => true,
+    isCurrentAttempt: () =>
+      requireSchedulerExecutionAttempt(f.coreDb, attempt.attemptId).phase === 'open',
+  };
+  let refusal: unknown;
+  try {
+    await createAndReserveWorkerStorageAttachment(
+      f.coreDb,
+      {
+        agentSessionId: testEntityId('as', 'a4-collision-session'),
+        runtimeTargetId: secondTargetId,
+        deploymentId: secondDeployment,
+        workspaceId: f.command.workspaceId,
+        responsibleUserId: f.command.responsibleUserId,
+        purpose: f.command.purpose,
+        threadId,
+        layout: f.command.layout,
+        now: f.command.now,
+        authorizeContributor: () => true,
+      },
+      owner
+    );
+  } catch (error) {
+    refusal = error;
+  }
+  await shutdownControlStoreWorkerClient();
+  const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    const held = independent
+      .prepare(`SELECT r.sandbox_runtime_id, r.runtime_target_id, r.storage_ref,
+      r.origin_host_epoch_id, r.provider_gateway_ref, r.provider_workspace, r.provider_address,
+      r.provider_native_id, r.release_proof_ref, r.writer_generation,
+      b.state AS writer_state, b.attachment_generation AS held_generation
+      FROM sandbox_runtime_records r LEFT JOIN worker_storage_bindings b ON b.storage_ref = r.storage_ref
+      WHERE r.release_proof_ref IS NULL ORDER BY r.sandbox_runtime_id`)
+      .all();
+    // This assertion precedes response assertions: the take-out must expose a second FULL reservation.
+    expect(held, `Actual committed held claims: ${JSON.stringify(held)}`).toHaveLength(1);
+    expect(
+      getWorkerStoragePlacement({ sqlite: independent }, { createAttemptId: first.createAttemptId })
+    ).toEqual(first);
+    expect(getWorkerStorageBinding({ sqlite: independent }, { storageRef: f.storageRef })).toEqual(
+      firstBinding
+    );
+    expect(secondStorageRef).toEqual(expect.stringMatching(/^wst_/));
+    expect(secondStorageRef).not.toBe(first.storageRef);
+    expect(
+      getWorkerStorageBinding({ sqlite: independent }, { storageRef: secondStorageRef! })
+    ).toBeNull();
+    expect(
+      independent
+        .prepare('SELECT count(*) AS count FROM worker_storage_contributors WHERE storage_ref = ?')
+        .get(secondStorageRef)
+    ).toEqual({ count: 0 });
+    expect(
+      independent
+        .prepare(
+          'SELECT count(*) AS count FROM sandbox_runtime_records WHERE create_attempt_id = ?'
+        )
+        .get(attempt.attemptId)
+    ).toEqual({ count: 0 });
+    expect(refusal).toMatchObject({ code: 'occupied' });
+    expect(posts).toBe(1);
+    expect(Buffer.from(mappingCollision.probe, 10, 41).toString('ascii')).toBe(
+      first.sandboxRuntimeId
+    );
+    const contender = Buffer.from(mappingCollision.probe, 51, 41).toString('ascii');
+    expect(contender).toMatch(
+      /^sbxi_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+    expect(contender).not.toBe(first.sandboxRuntimeId);
+  } finally {
+    independent.close();
   }
 });
 
