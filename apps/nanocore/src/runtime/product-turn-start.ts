@@ -134,6 +134,29 @@ interface StartProductTurnInput
   ) => void | Promise<void>;
 }
 
+/** Resolves the exact explicit or inherited Agent selection used by product Turn admission. */
+export function resolveAgentForProductTurn(input: {
+  readonly snapshot: RuntimeConfigSnapshot;
+  readonly workspaceId: string;
+  readonly responsibleUserId?: string | undefined;
+  readonly requestedAgentId?: string | null;
+}): AgentManifest {
+  const defaultAgentId = resolveDefaultAgentId(
+    input.snapshot,
+    input.workspaceId,
+    input.responsibleUserId
+  );
+  const selectedAgent = selectAgent(
+    { defaultAgentId },
+    input.requestedAgentId ? { agentId: input.requestedAgentId } : {},
+    input.snapshot.agentManifests
+  );
+  if (!('id' in selectedAgent)) {
+    throw new TurnStartValidationError(selectedAgent.error.code, selectedAgent.error.message, 409);
+  }
+  return selectedAgent;
+}
+
 /** Checks the selected Agent before a caller publishes a fresh Worker Turn or its origin. */
 export function checkAgentReadinessForAdmission(manifest: AgentManifest): AgentReadiness {
   const readiness = computeReadiness(manifest);
@@ -207,21 +230,12 @@ export async function startProductTurn(input: StartProductTurnInput) {
     canonicalTriggerActor.kind === 'user'
       ? canonicalTriggerActor.id
       : canonicalTriggerActor.responsibleUserId;
-  const defaultAgentId = resolveDefaultAgentId(
-    input.snapshot,
-    input.input.workspaceId,
-    responsibleUserId ?? undefined
-  );
-  const requestedAgentOverride = input.requestedAgentId ?? input.input.agentId;
-  const selectedAgent = selectAgent(
-    { defaultAgentId },
-    requestedAgentOverride ? { agentId: requestedAgentOverride } : {},
-    input.snapshot.agentManifests
-  );
-
-  if (!('id' in selectedAgent)) {
-    throw new TurnStartValidationError(selectedAgent.error.code, selectedAgent.error.message, 409);
-  }
+  const selectedAgent = resolveAgentForProductTurn({
+    snapshot: input.snapshot,
+    workspaceId: input.input.workspaceId,
+    responsibleUserId: responsibleUserId ?? undefined,
+    requestedAgentId: input.requestedAgentId ?? input.input.agentId ?? null,
+  });
   const readiness = input.agentReadinessCheckedBeforePublication
     ? computeReadiness(selectedAgent)
     : checkAgentReadinessForAdmission(selectedAgent);

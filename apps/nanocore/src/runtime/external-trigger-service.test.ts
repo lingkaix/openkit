@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { AdmitExternalTriggerResponseSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { createBetterAuth } from '../auth/better-auth.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
+import { parseJsoncObject } from '../config/jsonc.js';
 import { createInMemoryRuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { AutomationStore } from '../lib/automation-store.js';
 import { FsStore } from '../lib/store.js';
@@ -546,6 +548,59 @@ describe('bounded scheduled poll event admission', () => {
       workspaceDb.sqlite.close();
     }
   });
+
+  it.each(['explicit', 'inherited'] as const)(
+    'refuses the shipped disabled Agent through %s selection before event effects',
+    async (selection) => {
+      const f = await fixture();
+      const manifestPath = new URL(
+        '../../data-templates/config/agents/deepseek.agent.jsonc',
+        import.meta.url
+      );
+      const disabled = AuthoredAgentConfigSchema.parse(
+        parseJsoncObject(readFileSync(manifestPath, 'utf8'), manifestPath.pathname)
+      );
+      const ready = f.dependencies.snapshot.agentManifests[0]!;
+      const snapshot: typeof f.dependencies.snapshot = {
+        ...f.dependencies.snapshot,
+        agentManifests: [ready, disabled],
+        openKitConfig: {
+          ...f.dependencies.snapshot.openKitConfig,
+          defaults: {
+            ...f.dependencies.snapshot.openKitConfig.defaults,
+            defaultAgentId: disabled.id,
+          },
+        },
+      };
+      const paused = await f.schedules.updateAutomation(f.userId, f.schedule.id, {
+        expectedRevision: f.schedule.revision,
+        status: 'paused',
+      });
+      const edited = await f.schedules.updateAutomation(f.userId, f.schedule.id, {
+        expectedRevision: paused.revision,
+        agentId: selection === 'explicit' ? disabled.id : null,
+      });
+      await f.schedules.updateAutomation(f.userId, f.schedule.id, {
+        expectedRevision: edited.revision,
+        status: 'active',
+        scheduledAt: '2026-10-18T00:00:05.000Z',
+      });
+      const threadsBefore = f.store.listThreads(f.schedule.workspaceId).map((thread) => thread.id);
+      const createThread = vi.spyOn(f.store, 'createThread');
+
+      await expect(f.admit({ snapshot })).rejects.toMatchObject({
+        code: 'agent_not_ready',
+        message: 'Agent agent_deepseek readiness is disabled.',
+        status: 409,
+      });
+      expect(createThread).not.toHaveBeenCalled();
+      expect(f.store.listThreads(f.schedule.workspaceId).map((thread) => thread.id)).toEqual(
+        threadsBefore
+      );
+      expect(findExternalTriggerAdmission(f.db, f.schedule.id, f.dependencies.eventKey)).toBeNull();
+      expect(queueCount(f.db)).toBe(1);
+    }
+  );
 
   it('rolls back the losing native queue after two callers pass the absent event preflight', async () => {
     const f = await fixture();
