@@ -100,7 +100,11 @@ export function storageReceipt<
 /** An identical replay returns the original receipt under current read authority. */
 export type StorageDecision<Receipt> =
   | { readonly state: 'settled'; readonly receipt: Receipt }
-  | { readonly state: 'conflict' | 'unknown' };
+  | {
+      readonly state: 'conflict';
+      readonly refusal?: 'idempotency_key_conflict' | 'revision_conflict';
+    }
+  | { readonly state: 'unknown' };
 
 /** Only a verified complete current history can report absence. */
 export type StorageReceiptLookup<Receipt> = StorageDecision<Receipt> | { readonly state: 'absent' };

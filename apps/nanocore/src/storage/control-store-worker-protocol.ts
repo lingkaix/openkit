@@ -1312,7 +1312,11 @@ const nanoHostTerminalReleaseResult = z.union([
       stepId: z.string().min(1).max(128),
     }),
   }),
-  z.strictObject({ state: z.enum(['conflict', 'unknown']) }),
+  z.strictObject({
+    state: z.literal('conflict'),
+    refusal: z.enum(['idempotency_key_conflict', 'revision_conflict']).optional(),
+  }),
+  z.strictObject({ state: z.literal('unknown') }),
 ]);
 
 const nanoHostCoreReadPeer = z.strictObject({

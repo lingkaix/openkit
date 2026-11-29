@@ -1,5 +1,4 @@
 import { Buffer } from 'node:buffer';
-import { isDeepStrictEqual } from 'node:util';
 import {
   ADMINISTRATOR_CLEANUP_MAX_BYTES,
   ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
@@ -39,7 +38,6 @@ import {
 import type { ExecutionStepRef } from './runtime/execution-step-journal.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import type { CoreDb } from './storage/db.js';
-import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';
 import {
   visitWorkspaceDeletionRequests,
   type WorkspaceDeletionRequestRecord,
@@ -113,30 +111,18 @@ export function createAdministratorCleanupOperationImplementations(
           remainingScopeRefs: readAbandonmentRemainingScopes(coreDb, result.receipt),
         };
       }
-      {
-        const replayed = readExactAbandonmentReplay(coreDb, input, actor, context.publicRequestId);
-        if (replayed) {
-          return {
-            receipt: replayed,
-            remainingScopeRefs: readAbandonmentRemainingScopes(coreDb, replayed),
-          };
-        }
-        if (hasAbandonmentAuditForRequest(coreDb, input.attemptId, context.publicRequestId))
-          throw new OperationError(
-            'idempotency_key_conflict',
-            'Request identity conflicts with a different command.',
-            409
-          );
-        if (result.state === 'conflict') {
-          const currentRevision = readAttemptExecutionRevision(coreDb, input.attemptId);
-          if (currentRevision !== input.expectedRevision)
-            throw new OperationError(
-              'revision_conflict',
-              'Execution attempt revision conflicts with the current record.',
-              409
-            );
-        }
-      }
+      if (result.state === 'conflict' && result.refusal === 'idempotency_key_conflict')
+        throw new OperationError(
+          'idempotency_key_conflict',
+          'Request identity conflicts with a different command.',
+          409
+        );
+      if (result.state === 'conflict' && result.refusal === 'revision_conflict')
+        throw new OperationError(
+          'revision_conflict',
+          'Execution attempt revision conflicts with the current record.',
+          409
+        );
       throw new OperationError(
         'recovery_required',
         'Execution attempt abandonment requires recovery inspection.',
@@ -363,112 +349,6 @@ function operationStorageUnavailable(cause?: unknown): OperationError {
     503,
     { cause }
   );
-}
-
-/** Reads the current revision of the original grant without trusting caller lineage. */
-function readAttemptExecutionRevision(coreDb: CoreDb, attemptId: string): number | null {
-  const retained = readRetainedNanoHostSubmission(coreDb, attemptId);
-  if (!retained) return null;
-  return readExecutionJournalRoot(coreDb, retained.lease.grant.execution).revision;
-}
-
-/** Checks whether this public key already owns a durable abandonment decision. */
-function hasAbandonmentAuditForRequest(
-  coreDb: CoreDb,
-  attemptId: string,
-  requestId: string
-): boolean {
-  return listServerAuditEvents(coreDb).some((event) => {
-    if (event.action !== 'scheduler.scoped-abandonment' || event.requestId !== requestId)
-      return false;
-    try {
-      const summary = JSON.parse(event.summary) as { attemptId?: unknown };
-      return summary.attemptId === attemptId;
-    } catch {
-      return false;
-    }
-  });
-}
-
-/** Finds the release receipt only when the complete normalized public input exactly matches its Audit. */
-function readExactAbandonmentReplay(
-  coreDb: CoreDb,
-  input: {
-    readonly attemptId: string;
-    readonly expectedRevision: number;
-    readonly scopes: readonly {
-      readonly scopeRef: string;
-      readonly missingHandoffRefs: readonly string[];
-    }[];
-  },
-  actor: Actor,
-  requestId: string
-): {
-  readonly execution: {
-    readonly owner: { readonly kind: 'server' };
-    readonly executionId: string;
-  };
-  readonly stepId: string;
-} | null {
-  const audit = listServerAuditEvents(coreDb).find((event) => {
-    if (
-      event.action !== 'scheduler.scoped-abandonment' ||
-      event.requestId !== requestId ||
-      !isDeepStrictEqual(event.actor, { kind: 'user', id: actor.userId })
-    )
-      return false;
-    try {
-      const summary = JSON.parse(event.summary) as {
-        attemptId?: unknown;
-        released?: unknown;
-        missing?: unknown;
-      };
-      const selected = [...input.scopes.map(({ scopeRef }) => scopeRef)].sort();
-      const requestedWaiverScopes = input.scopes
-        .flatMap(({ scopeRef, missingHandoffRefs }) => missingHandoffRefs.map(() => scopeRef))
-        .sort();
-      const auditWaiverScopes = Array.isArray(summary.missing)
-        ? summary.missing
-            .map((gap) =>
-              gap && typeof gap === 'object' && 'scopeRef' in gap ? gap.scopeRef : undefined
-            )
-            .sort()
-        : [];
-      return (
-        summary.attemptId === input.attemptId &&
-        event.resourceRevision === input.expectedRevision &&
-        isDeepStrictEqual(
-          Array.isArray(summary.released) ? [...summary.released].sort() : [],
-          selected
-        ) &&
-        isDeepStrictEqual(auditWaiverScopes, requestedWaiverScopes)
-      );
-    } catch {
-      return false;
-    }
-  });
-  if (!audit) return null;
-  const rows = coreDb.sqlite
-    .prepare(`SELECT execution_id AS executionId, step_id AS stepId, control_json AS controlJson
-      FROM control_execution_steps WHERE execution_id=?`)
-    .all(audit.resource) as { executionId: string; stepId: string; controlJson: string }[];
-  const receiptDigest = commandInputHash(audit);
-  for (const row of rows) {
-    const control = JSON.parse(row.controlJson) as { outputRefs?: unknown };
-    if (
-      Array.isArray(control.outputRefs) &&
-      control.outputRefs.includes(audit.id) &&
-      control.outputRefs.includes(receiptDigest)
-    )
-      return {
-        execution: {
-          owner: { kind: 'server' },
-          executionId: row.executionId,
-        },
-        stepId: row.stepId,
-      };
-  }
-  return null;
 }
 
 /** Replays the remaining refs recorded with the original decision, not a later mutable projection. */
