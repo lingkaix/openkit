@@ -645,7 +645,9 @@ async function terminateProcessWithSignals(
         `NanoCore harness could not deliver ${signal} to its positive child PID ${process.pid}.`
       );
     }
-    if (await waitForProcessExit(process, 2_000)) return;
+    // Core owns a 5-second shutdown deadline; allow signal delivery and scheduling
+    // before escalation so the fixture does not truncate orderly Audit/storage close.
+    if (await waitForProcessExit(process, signal === 'SIGTERM' ? 10_000 : 2_000)) return;
   }
   throw new Error(
     `NanoCore harness child PID ${process.pid} remained alive after the ${signals.join(' and ')} cleanup deadlines.`

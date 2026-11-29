@@ -7,6 +7,7 @@ import {
   randomUUID,
   verify as verifySignature,
 } from 'node:crypto';
+import { once } from 'node:events';
 import {
   chmodSync,
   existsSync,
@@ -23,6 +24,7 @@ import { createServer as createNativePeerServer } from 'node:http';
 import {
   type ServerHttp2Session as CredentialHttp2Session,
   type ServerHttp2Stream as CredentialHttp2Stream,
+  connect as connectCleanupHttp2,
   createServer as createCredentialHttp2Server,
 } from 'node:http2';
 import { createServer as createNativeTlsPeerServer } from 'node:https';
@@ -109,7 +111,10 @@ import {
   revokeOpenKitAccessTokenRecord,
 } from '../auth/access-token-store.js';
 import { createBetterAuth } from '../auth/better-auth.js';
-import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
 import * as operationAuthorizer from '../auth/operation-authorizer.js';
 import { isThreadVisible } from '../auth/thread-visibility.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
@@ -14178,11 +14183,20 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const effects: NanoHostSessionEffectRequest[] = [];
       const provesNeverEnqueued =
         description === 'the producer proves the first delete was never enqueued';
+      const producerAuthority = createNanoHostTransportSessionAuthority();
       const heldProducer = provesNeverEnqueued
-        ? createProductionNanoHostSessionDispatch({
-            sessionAuthority: createNanoHostTransportSessionAuthority(),
+        ? createProductionNanoHostSessionDispatch({ coreDb, sessionAuthority: producerAuthority })
+        : undefined;
+      const physicalConnection = Promise.withResolvers<object>();
+      const producerServer = provesNeverEnqueued
+        ? createCredentialHttp2Server((request, response) => {
+            const connection = readNanoHostPhysicalConnectionContext(request);
+            if (connection) physicalConnection.resolve(connection);
+            response.writeHead(204).end();
           })
         : undefined;
+      let producerClient: ReturnType<typeof connectCleanupHttp2> | undefined;
+      let producerConnection: object | undefined;
       const producerRefusals: string[] = [];
       let externalSandbox: string | null = null;
       const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -14230,21 +14244,103 @@ describe('WorkerGovernanceTurnExecutor', () => {
               case 'bridge.close':
               case 'sandbox.delete':
                 expect(request.input.sandboxId).toBe(externalSandbox);
-                if (request.kind === 'sandbox.delete' && heldProducer) {
-                  // The original fixed request first crosses the producer's real pre-enqueue hold.
-                  const { kind, input, requestId, cleanupCarriage } = request;
-                  const admit = vi.fn(cleanupCarriage!.admit);
-                  const first = heldProducer.effect({
-                    kind,
-                    input,
-                    requestId,
-                    cleanupCarriage: { ...cleanupCarriage!, admit },
+                if (heldProducer) {
+                  if (!producerConnection)
+                    throw new Error('Cleanup producer readiness is required.');
+                  const admit = vi.fn(request.cleanupCarriage!.admit);
+                  const originalRequest = {
+                    ...request,
+                    cleanupCarriage: { ...request.cleanupCarriage!, admit },
+                  };
+                  if (request.kind === 'sandbox.delete') {
+                    // A different accepted delete holds the slot until its own result consumer acknowledges it.
+                    const holderId = createHash('sha256')
+                      .update(`${request.requestId}:slot-holder`)
+                      .digest('hex');
+                    const holderConsumed = vi.fn(async () => {});
+                    const holder = heldProducer.effect({
+                      kind: 'sandbox.delete',
+                      requestId: holderId,
+                      input: { sandboxId: 'other-slot-holder' },
+                      beforeDelivery: () => () => {},
+                      consumeResult: holderConsumed,
+                    });
+                    const holderCommand = await heldProducer.poll(
+                      producerConnection,
+                      'sandbox.delete'
+                    );
+                    expect(holderCommand).toMatchObject({
+                      requestId: holderId,
+                      sandboxId: 'other-slot-holder',
+                    });
+                    const first = heldProducer.effect(originalRequest);
+                    await expect(first).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+                    await expect(first).rejects.toMatchObject({
+                      operation: request.kind,
+                      requestId: request.requestId,
+                    });
+                    expect(admit).not.toHaveBeenCalled();
+                    producerRefusals.push(request.requestId!);
+                    expect(releaseReceipts()).toEqual([]);
+                    // An unknown holder reply cannot expose any new delete, including a repeated tested submission.
+                    const blocked = heldProducer.effect(originalRequest);
+                    await expect(blocked).rejects.toMatchObject({
+                      operation: request.kind,
+                      requestId: request.requestId,
+                    });
+                    expect(admit).not.toHaveBeenCalled();
+                    expect(
+                      await heldProducer.poll(producerConnection, 'sandbox.delete')
+                    ).toBeNull();
+                    expect(holderConsumed).not.toHaveBeenCalled();
+                    expect(externalSandbox).toBe(request.input.sandboxId);
+                    expect(releaseReceipts()).toEqual([]);
+                    try {
+                      await heldProducer.result(producerConnection, 'sandbox.delete', {
+                        requestId: holderId,
+                        sandboxId: 'other-slot-holder',
+                        state: 'deleted',
+                      });
+                    } catch (error) {
+                      // A failed original receipt ACK must leave the slot occupied, not admit a successor.
+                      await expect(heldProducer.effect(originalRequest)).rejects.toMatchObject({
+                        operation: request.kind,
+                        requestId: request.requestId,
+                      });
+                      expect(admit).not.toHaveBeenCalled();
+                      expect(
+                        await heldProducer.poll(producerConnection, 'sandbox.delete')
+                      ).toBeNull();
+                      expect(externalSandbox).toBe(request.input.sandboxId);
+                      expect(releaseReceipts()).toEqual([]);
+                      throw error;
+                    }
+                    await expect(holder).resolves.toMatchObject({
+                      sandboxId: 'other-slot-holder',
+                      state: 'deleted',
+                    });
+                    expect(holderConsumed).toHaveBeenCalledOnce();
+                  }
+                  // Keep the original signal, deadline, pre-delivery proof and result consumer on both operations.
+                  const completion = heldProducer.effect(originalRequest);
+                  expect(admit).toHaveBeenCalledTimes(1);
+                  const command = await heldProducer.poll(producerConnection, request.kind);
+                  expect(command).toMatchObject({
+                    requestId: request.requestId,
+                    sandboxId: request.input.sandboxId,
                   });
-                  await expect(first).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
-                  await expect(first).rejects.toMatchObject({ operation: kind, requestId });
-                  expect(admit).not.toHaveBeenCalled();
-                  producerRefusals.push(requestId!);
-                  expect(releaseReceipts()).toEqual([]);
+                  const result =
+                    request.kind === 'bridge.close'
+                      ? { state: 'closed' }
+                      : { sandboxId: request.input.sandboxId, state: 'deleted' };
+                  await heldProducer.result(producerConnection, request.kind, {
+                    ...result,
+                    requestId: request.requestId,
+                  });
+                  const settled = await completion;
+                  expect(admit).toHaveBeenCalledTimes(1);
+                  if (request.kind === 'sandbox.delete') externalSandbox = null;
+                  return settled;
                 }
                 request.cleanupCarriage!.admit({
                   kind: request.kind,
@@ -14279,6 +14375,30 @@ describe('WorkerGovernanceTurnExecutor', () => {
           BEGIN SELECT RAISE(ABORT, 'live release interrupted after handoff publication'); END`);
       }
       try {
+        if (heldProducer) {
+          // Join the actual fixture placement before cleanup snapshots it; never renew its Epoch or generation.
+          const observed = native.value.owner.readRuntimeTarget('runtime-target-test');
+          if (observed.state !== 'ready' || !observed.value)
+            throw new Error('Missing original Native target.');
+          const target = observed.value;
+          producerServer!.listen(0, '127.0.0.1');
+          await once(producerServer!, 'listening');
+          const address = producerServer!.address();
+          if (!address || typeof address === 'string') throw new Error('Missing cleanup listener.');
+          producerClient = connectCleanupHttp2(`http://127.0.0.1:${address.port}`);
+          producerClient.request({ ':method': 'POST', ':path': '/' }).end().resume();
+          producerConnection = await physicalConnection.promise;
+          producerAuthority.admit({
+            connectionGeneration: target.connectionGeneration,
+            identityId: target.identityId,
+            physicalConnection: producerConnection,
+          });
+          await heldProducer.readiness!(
+            producerConnection,
+            Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+            { coreDb, nativeStorage: native.value, ...target }
+          );
+        }
         const start = runtime.turnExecutor.startTurn(store, turn.id, workerRequest, {
           attemptId,
           agentSessionId,
@@ -14522,6 +14642,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
           }
         }
       } finally {
+        producerClient?.destroy();
+        producerServer?.close();
         coreDb.sqlite.close();
       }
     }

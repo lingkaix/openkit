@@ -89,6 +89,7 @@ interface EffectCommand {
   imageReference: string;
   imageDigest: string;
   sandboxId: string;
+  sandboxBindingRef: string;
   sandboxIntegrationBindingRef: string;
   mode: 'baseline' | 'capture';
   relativePath: string;
@@ -553,6 +554,7 @@ async function runPublicWorkerMcpTurn(input: {
     bridge.command.sandboxIntegrationBindingRef,
     'Sandbox Integration binding'
   );
+  const sandboxBindingRef = requireString(bridge.command.sandboxBindingRef, 'Sandbox binding');
   await settleJsonEffect(h2, 'bridge.open', {
     accepted: true,
     integrationReady: true,
@@ -617,7 +619,7 @@ async function runPublicWorkerMcpTurn(input: {
       continue;
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
-    const nextHarness = await pollHarness(h2, integrationBindingRef);
+    const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
     if (nextHarness.status === 200) {
       const command = parseJson(nextHarness, 'Harness startup command');
       if (command.operation === 'session.open') {
@@ -868,6 +870,7 @@ async function runPublicWorkerMcpTurn(input: {
   const inspected = await waitForHarnessOperation(
     h2,
     integrationBindingRef,
+    sandboxBindingRef,
     'session.inspect',
     () => taskFailure
   );
@@ -912,7 +915,7 @@ async function runPublicWorkerMcpTurn(input: {
       continue;
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
-    const nextHarness = await pollHarness(h2, integrationBindingRef);
+    const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
     if (nextHarness.status === 200) {
       const command = parseJson(nextHarness, 'session.close command');
       assert.equal(command.operation, 'session.close');
@@ -1691,13 +1694,14 @@ function pollEffect(client: ClientHttp2Session, operation: string) {
 async function waitForHarnessOperation(
   client: ClientHttp2Session,
   binding: string,
+  sandboxBindingRef: string,
   operation: string,
   failure: () => unknown
 ) {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     throwIfFailed(failure());
-    const response = await pollHarness(client, binding);
+    const response = await pollHarness(client, binding, sandboxBindingRef);
     if (response.status === 200) {
       const command = parseJson(response, `${operation} command`);
       assert.equal(command.operation, operation);
@@ -1730,14 +1734,18 @@ async function settleEmptyWorkspaceCollection(client: ClientHttp2Session, respon
   return command.mode;
 }
 
-/** Polls the private Harness without presenting a bearer token. */
-function pollHarness(client: ClientHttp2Session, binding: string) {
+/** Projects both original bridge bindings onto the private Harness poll, as NanoHost does. */
+function pollHarness(client: ClientHttp2Session, binding: string, sandboxBindingRef: string) {
   return requestHttp2(
     client,
     'POST',
     '/worker-control/harness/poll',
     JSON.stringify({ releaseIdentity: workerReleaseIdentity, schemaVersion: 2 }),
-    { 'content-type': 'application/json', [integrationHeader]: binding }
+    {
+      'content-type': 'application/json',
+      [integrationHeader]: binding,
+      'x-openkit-sandbox-binding': sandboxBindingRef,
+    }
   );
 }
 

@@ -205,7 +205,7 @@ Chosen numeric inputs below are calibratable defaults ([Capability Stream Ceilin
 
 ## Implementation Gaps
 
-- Fixed-effect first carriage - The v0.2.0 production dispatcher holds new command and build-input carriage until release qualification. Bounded queues retain their original timeout owners. Result settlement and fencing remain reachable - #951
+- Fixed-effect first-carriage qualification - The production dispatcher enables guarded command and one-shot build-input carriage. L3 Worker lifecycle and same-SHA amd64/arm64 real-artifact golden qualification remain open - #951
 - Transport owner outage and restore skew - The v0.2.0 independent verifier store, refusal and recovery using current kernel authority await qualification - #156
 
 - Operations requiring an authenticated transport deadline header verify that it matches or narrows the stored operation allowance and refuse missing or extended values - Authenticated native parent-deadline header carriage is not implemented on the NanoHost transport wire - #793

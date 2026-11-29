@@ -274,7 +274,7 @@ pnpm -w verify:full
 
 The real-provider, real-subscription, real-task-mode, and worker Responses relay L3 gates are explicit opt-ins and return a clean skip when their required environment is absent.
 
-The harness cleanup and process observation regressions run with `pnpm --filter @openkit/nanocore exec vitest run --config vitest.e2e.config.ts e2e/harness-process-cleanup.spec.ts e2e/process-observation.spec.ts`. Harness-created roots retain their device and inode identity across restarts; cleanup preserves replacement directories and symlinks. Process observation follows children from every fixture thread without reading sibling process arguments.
+The harness cleanup and process observation regressions run with `pnpm --filter @openkit/nanocore exec vitest run --config vitest.e2e.config.ts e2e/harness-process-cleanup.spec.ts e2e/process-observation.spec.ts`. Harness-created roots retain their device and inode identity across restarts; cleanup preserves replacement directories and symlinks. Process observation follows children from every fixture thread without reading sibling process arguments. The harness permits the Core shutdown allowance plus signal-delivery margin before escalation; the evidence fixture injects delayed TERM delivery and still requires an exact clean exit.
 
 ## Local Integration
 

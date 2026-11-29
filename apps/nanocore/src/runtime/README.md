@@ -1,5 +1,7 @@
 # Runtime
 
+Boot and standalone App composition use the same production NanoHost dispatcher with guarded first carriage enabled. `nanohost-effect-first-carriage.test.ts` exercises all fixed poll routes and one-shot build input through that constructor. Exact image non-enqueue proof becomes the existing environment `unavailable` refusal; known image settlement is read first, and prior intent or uncertain delivery remains result-only or fenced. Transport qualification remains tracked by [#951](https://github.com/lingkaix/openkit/issues/951).
+
 The native Goal Knowledge ask/tell fixture uses the seeded `index` page identity as its one-term title query. Fresh Workspace and Server notebooks have no Goal facts. The fixture keeps both real page reads, scope-qualified citations, separate Knowledge Manager usage, and shared Goal lineage assertions.
 
 Scheduler recovery consumes the four-operation `ExecutionBackendPort` in `execution-backend.ts`. The existing Worker governance backend supplies this port and keeps its optional Login and credential operations. `execution-backend-contract.test.ts` exercises original-key read-back and scoped release with independently controlled backend evidence.

@@ -126,7 +126,9 @@ test('writes harness output evidence when the owning test fails', async () => {
   try {
     writeFileSync(
       preloadPath,
-      `delete process.env.NODE_OPTIONS;\nprocess.stdout.write('stdout diagnostic Authorization: Bearer ${stdoutMarker}\\n');\nprocess.stderr.write('stderr diagnostic token=${stderrMarker}\\n');\nprocess.stdout.write('stdout json {"password":"${stdoutJsonMarker}"}\\n');\nprocess.stderr.write('stderr json {"token":"${stderrJsonMarker}"}\\n');\nprocess.stdout.write('exact credential ' + process.env.SYNTHETIC_EVIDENCE_API_KEY + '\\n');\n`
+      // Delay TERM delivery to Core's real handler beyond the former harness budget.
+      // This models a scheduled process delay without consuming Core's own shutdown allowance.
+      `process.on('SIGTERM', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3_000));\ndelete process.env.NODE_OPTIONS;\nprocess.stdout.write('stdout diagnostic Authorization: Bearer ${stdoutMarker}\\n');\nprocess.stderr.write('stderr diagnostic token=${stderrMarker}\\n');\nprocess.stdout.write('stdout json {"password":"${stdoutJsonMarker}"}\\n');\nprocess.stderr.write('stderr json {"token":"${stderrJsonMarker}"}\\n');\nprocess.stdout.write('exact credential ' + process.env.SYNTHETIC_EVIDENCE_API_KEY + '\\n');\n`
     );
     writeFileSync(
       specPath,

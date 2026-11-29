@@ -18,7 +18,7 @@ import {
 } from '@openkit/config-schema';
 import { Hono } from 'hono';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { createApp, settlePreparedNanoHostImage } from '../app.js';
+import { settlePreparedNanoHostImage } from '../app.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import {
   createNanoHostTransportSessionAuthority,
@@ -39,16 +39,17 @@ import {
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import * as workerCredentialAuthority from './agent-environment.js';
 import * as executionJournal from './execution-journal.js';
+import { commandInputHash } from './idempotent-command.js';
 import {
   createNanoHostSessionDispatch,
   createProductionNanoHostSessionDispatch,
   NANO_HOST_EFFECT_OPERATIONS,
-  NanoHostEffectNotEnqueuedError,
   type NanoHostSessionEffectRequest,
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
 import { prepareRuntimeFileCarriage } from './turn-executor-factory.js';
+import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 
 const EFFECT_PATH = '/api/nanohost/transport/effects/';
 const READINESS_PATH = '/api/nanohost/transport/session/readiness';
@@ -84,12 +85,9 @@ interface NativeWrite {
   requestId?: string;
 }
 
-async function nativeEffects(
-  input: { unwind?: () => void; held?: boolean; exposure?: () => boolean } = {}
-) {
+async function nativeEffects(input: { unwind?: () => void; exposure?: () => boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-effect-carriage-'));
   const coreDb = createTestCoreDb(root);
-  if (input.held) ensureLocalUser(coreDb);
   const storage = await openAdmittedTestNanoHost(coreDb);
   const target = {
     coreDb,
@@ -99,43 +97,30 @@ async function nativeEffects(
     nativeStorage: storage.value,
   };
   const authority = createNanoHostTransportSessionAuthority();
-  const dispatch = (
-    input.held ? createProductionNanoHostSessionDispatch : createNanoHostSessionDispatch
-  )({
+  const dispatch = createProductionNanoHostSessionDispatch({
     coreDb,
     fileAdmission: new FileStorageAdmission(root, () => 0n),
     sessionAuthority: authority,
     settlePreparedImage: (request) => settlePreparedNanoHostImage(coreDb, storage, request),
   });
-  const app = input.held
-    ? createApp({
-        coreDb,
-        mode: 'local',
-        nanoHostStorage: storage,
-        nanoHostSessionDispatch: dispatch,
-        nanohostTransportSessionAuthority: authority,
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      })
-    : new Hono<{ Variables: AuthVariables }>();
-  if (!input.held) {
-    app.use('*', async (context, next) => {
-      await next();
-      if (context.req.path.startsWith(EFFECT_PATH)) input.unwind?.();
-    });
-    registerNanoHostSessionSemanticRoutes({
-      app,
-      coreDb,
-      dispatch,
-      nanoHostConfig: target,
-      nativeStorage: storage,
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-    });
-    registerNanoHostSessionEffectRoutes({
-      app,
-      dispatch,
-      ...(input.exposure ? { exposureAvailable: input.exposure } : {}),
-    });
-  }
+  const app = new Hono<{ Variables: AuthVariables }>();
+  app.use('*', async (context, next) => {
+    await next();
+    if (context.req.path.startsWith(EFFECT_PATH)) input.unwind?.();
+  });
+  registerNanoHostSessionSemanticRoutes({
+    app,
+    coreDb,
+    dispatch,
+    nanoHostConfig: target,
+    nativeStorage: storage,
+    releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+  });
+  registerNanoHostSessionEffectRoutes({
+    app,
+    dispatch,
+    ...(input.exposure ? { exposureAvailable: input.exposure } : {}),
+  });
   const listener = getRequestListener(createListenerFetches(app.fetch).nanoHostFetch);
   let physicalReady = Promise.withResolvers<object>();
   const writes: NativeWrite[] = [];
@@ -252,18 +237,10 @@ async function nativeEffects(
       identityId: target.identityId,
       connectionGeneration,
     });
-    if (input.held) {
-      await dispatch.readiness!(
-        physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: EPOCH })),
-        target
-      );
-    } else {
-      const stream = request(READINESS_PATH);
-      const received = receive(stream);
-      stream.end(JSON.stringify({ physicalEpoch: EPOCH }));
-      expect((await received).status).toBe(204);
-    }
+    const stream = request(READINESS_PATH);
+    const received = receive(stream);
+    stream.end(JSON.stringify({ physicalEpoch: EPOCH }));
+    expect((await received).status).toBe(204);
   }
   await openConnection();
 
@@ -302,6 +279,7 @@ async function nativeEffects(
     authority,
     coreDb,
     dispatch,
+    storage,
     target,
     request,
     receive,
@@ -309,9 +287,9 @@ async function nativeEffects(
     writes,
     peerInvocations,
     physical: () => physical,
-    async reconnect() {
+    async reconnect(keepPredecessor = false) {
       await authority.closePhysicalConnection(physical);
-      client.destroy();
+      if (!keepPredecessor) client.destroy();
       await openConnection();
     },
   };
@@ -531,7 +509,7 @@ it('lets one overlapping poll win and prevents the stale waiter from consuming i
   expect(fixture.peerInvocations.map(({ requestId }) => requestId)).toEqual([REQUEST_ID, NEXT_ID]);
 });
 
-it.each(['admission', 'fencing'] as const)(
+it.each(['admission', 'fencing', 'successor'] as const)(
   'rechecks %s after the deciding owner wait',
   async (revocation) => {
     let exposed = true;
@@ -541,7 +519,9 @@ it.each(['admission', 'fencing'] as const)(
     const originallyAdmitted = fixture.post('sandbox.delete');
     await owner.entered;
     if (revocation === 'admission') exposed = false;
-    else fixture.authority.fenceAuthoritative(fixture.target.identityId);
+    else if (revocation === 'fencing')
+      fixture.authority.fenceAuthoritative(fixture.target.identityId);
+    else await fixture.reconnect(true);
     owner.resume();
     expect((await originallyAdmitted).status).toBe(revocation === 'admission' ? 403 : 409);
     expect(fixture.writes).toEqual([]);
@@ -865,6 +845,38 @@ it('serves one exact Dockerfile and refuses a duplicate input on the accepted co
   expect(fixture.peerInvocations).toEqual([{ kind: 'image.build', requestId: original.requestId }]);
 });
 
+it('withholds build input from a replaced connection after the owner barrier', async () => {
+  const fixture = await nativeEffects();
+  const owner = heldOwner();
+  const original = pinnedCommands.find(({ kind }) => kind === 'image.build')!;
+  let reads = 0;
+  const outcome = fixture.dispatch
+    .effect({
+      ...original,
+      beforeDelivery: () => (++reads === 1 ? assertFixtureOwner() : owner.beforeDelivery()),
+    })
+    .catch((error: unknown) => error);
+  expect((await fixture.post('image.build')).status).toBe(200);
+  const headers = { 'x-openkit-request-id': original.requestId! };
+  const stale = fixture.post('image.build/input', {}, headers);
+  await owner.entered;
+  await fixture.reconnect(true);
+  owner.resume();
+  expect((await stale).status).toBe(409);
+  expect((await fixture.post('image.build/input', {}, headers)).status).toBe(409);
+  expect(fixture.writes.filter(({ kind }) => kind === 'image.build/input')).toEqual([]);
+  expect(fixture.peerInvocations).toEqual([]);
+  expect(
+    (
+      await fixture.post('image.build/result', {
+        requestId: original.requestId,
+        failureCode: 'effect_failed',
+      })
+    ).status
+  ).toBe(204);
+  await outcome;
+});
+
 it('keeps a committed command result-only after loss and never replays it on the successor', async () => {
   const fixture = await nativeEffects();
   const outcome = fixture.dispatch.effect(sandboxDelete());
@@ -919,8 +931,8 @@ it('refuses the native first write when the original command has no owner proof'
   }
 });
 
-it('holds production first sends and build input while retaining bounded ownership and result inspection', async () => {
-  const fixture = await nativeEffects({ held: true });
+it('delivers production first sends while retaining bounded ownership and result inspection', async () => {
+  const fixture = await nativeEffects();
   const original = new AbortController();
   const bounded = AbortSignal.any([original.signal, AbortSignal.timeout(30_000)]);
   const queued = fixture.dispatch
@@ -930,17 +942,7 @@ it('holds production first sends and build input while retaining bounded ownersh
       deliveryDeadlineUnixMs: Date.now() + 30_000,
     })
     .catch((error: unknown) => error);
-  expect((await fixture.post('sandbox.delete')).status).toBe(204);
-  expect(
-    (await fixture.post('image.build/input', {}, { 'x-openkit-request-id': REQUEST_ID })).status
-  ).toBe(503);
-  await expect(
-    fixture.dispatch.effect({
-      kind: 'image.inspect',
-      input: { imageDigest: `sha256:${'d'.repeat(64)}` },
-      requestId: NEXT_ID,
-    })
-  ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  expect((await fixture.post('sandbox.delete')).status).toBe(200);
   const retained = fixture.dispatch.expectResultOnly!([
     { kind: 'bridge.close', requestId: NEXT_ID, originPhysicalEpoch: EPOCH },
   ]);
@@ -948,10 +950,126 @@ it('holds production first sends and build input while retaining bounded ownersh
     (await fixture.post('bridge.close/result', { requestId: NEXT_ID, state: 'deleted' })).status
   ).toBe(204);
   await expect(retained).resolves.toEqual({ kind: 'bridge.close', result: { state: 'deleted' } });
-  expect(fixture.writes).toEqual([]);
-  expect(fixture.peerInvocations).toEqual([]);
+  expect(fixture.writes.filter(({ stage }) => stage === 'head')).toHaveLength(1);
+  expect(fixture.peerInvocations).toEqual([{ kind: 'sandbox.delete', requestId: REQUEST_ID }]);
   original.abort();
   await expect(queued).resolves.toMatchObject({
     message: expect.stringContaining('allowance ended'),
   });
+});
+
+it('delivers preparation image.acquire through the production constructor', async () => {
+  const fixture = await nativeEffects();
+  const actor = { kind: 'user' as const, id: ensureLocalUser(fixture.coreDb) };
+  const store = await createTestServerWorkStore(fixture.coreDb);
+  const thread = await createTestServerThread(
+    store,
+    fixture.coreDb,
+    'Prepare image',
+    'conversation'
+  );
+  const turn = await store.createServerTurn(thread.id, 'Prepare the authored image.', actor);
+  const effects = createWorkerEnvironmentRuntimeEffects(
+    fixture.dispatch,
+    TEST_WORKER_RELEASE_IDENTITY
+  );
+  const prepared = effects.prepareImage({
+    actor,
+    workId: turn.id,
+    authorize: () => true,
+    candidate: {
+      artifactId: testEntityId('ar', 'production_prepare'),
+      artifactVersion: 1,
+      contentDigest: `sha256:${'a'.repeat(64)}`,
+    },
+    image: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit:test' },
+  });
+  void prepared.catch(() => {});
+  let command!: { requestId: string };
+  await vi.waitFor(async () => {
+    const reply = await fixture.post('image.acquire');
+    expect(reply.status).toBe(200);
+    command = JSON.parse(reply.body.toString());
+  });
+  const imageDigest = `sha256:${'d'.repeat(64)}`;
+  expect(
+    (
+      await fixture.post('image.acquire/result', {
+        requestId: command.requestId,
+        digest: imageDigest,
+      })
+    ).status
+  ).toBe(204);
+  const inspection = await fixture.post('image.inspect');
+  expect(inspection.status).toBe(200);
+  const inspectCommand = JSON.parse(inspection.body.toString());
+  expect(
+    (
+      await fixture.post('image.inspect/result', {
+        requestId: inspectCommand.requestId,
+        digest: imageDigest,
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        platform: { architecture: 'arm64', os: 'linux' },
+        storageLayout: {
+          family: 'openkit-worker',
+          gid: 1000,
+          uid: 1000,
+          version: '1',
+          targets: [{ target: '/sandbox' }, { target: '/workspace' }],
+          workingDirectory: '/workspace',
+        },
+      })
+    ).status
+  ).toBe(204);
+  await expect(prepared).resolves.toMatchObject({ imageDigest });
+  const held = createNanoHostSessionDispatch(
+    {
+      coreDb: fixture.coreDb,
+      sessionAuthority: fixture.authority,
+      settlePreparedImage: (request) =>
+        settlePreparedNanoHostImage(fixture.coreDb, fixture.storage, request),
+    },
+    true
+  );
+  await held.readiness!(
+    fixture.physical(),
+    Buffer.from(JSON.stringify({ physicalEpoch: EPOCH })),
+    fixture.target
+  );
+  const original = {
+    kind: 'image.acquire' as const,
+    requestId: command.requestId,
+    input: { imageReference: 'openkit:test' },
+    imageSettlement: {
+      authoredArtifactId: testEntityId('ar', 'production_prepare'),
+      authoredArtifactVersion: 1 as const,
+      authoredContentDigest: `sha256:${'a'.repeat(64)}`,
+      inputDigest: commandInputHash({
+        kind: 'reference',
+        pullPolicy: 'if-not-present',
+        ref: 'openkit:test',
+      }),
+    },
+  };
+  // The known original result wins over the hold; no new intent or queue is created.
+  await expect(held.effect(original)).resolves.toEqual({ digest: imageDigest });
+  const heldEffects = createWorkerEnvironmentRuntimeEffects(held, TEST_WORKER_RELEASE_IDENTITY);
+  await expect(
+    heldEffects.prepareImage({
+      actor,
+      workId: turn.id,
+      authorize: () => true,
+      candidate: {
+        artifactId: testEntityId('ar', 'held_prepare'),
+        artifactVersion: 1,
+        contentDigest: `sha256:${'e'.repeat(64)}`,
+      },
+      image: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit:test' },
+    })
+  ).rejects.toMatchObject({
+    code: 'unavailable',
+    cause: { operation: 'image.acquire', requestId: expect.stringMatching(/^[0-9a-f]{64}$/) },
+  });
+  expect((await fixture.post('image.acquire')).status).toBe(204);
+  expect(fixture.peerInvocations.filter(({ kind }) => kind === 'image.acquire')).toHaveLength(1);
 });

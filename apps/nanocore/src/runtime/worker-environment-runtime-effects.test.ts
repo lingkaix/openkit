@@ -409,6 +409,39 @@ describe('Worker environment runtime effects', () => {
     }
   });
 
+  it.each(['not-enqueued', 'wrong-request', 'wrong-operation', 'delivery-unknown'] as const)(
+    'classifies preparation refusal only with exact non-enqueue proof (%s)',
+    async (failure) => {
+      const requestId = workerEnvironmentEffectRequestId(
+        workerEnvironmentPreparationIdentity(CANDIDATE, IMAGE),
+        'image.acquire'
+      );
+      const original =
+        failure === 'delivery-unknown'
+          ? new Error('Delivery is unknown; retain the original fence.')
+          : new NanoHostEffectNotEnqueuedError(
+              failure === 'wrong-operation' ? 'image.build' : 'image.acquire',
+              failure === 'wrong-request' ? '0'.repeat(64) : requestId
+            );
+      const effects = createWorkerEnvironmentRuntimeEffects(
+        createDispatch(async () => {
+          throw original;
+        }),
+        TEST_WORKER_RELEASE_IDENTITY
+      );
+      const prepared = effects.prepareImage({
+        actor: { kind: 'user', id: 'fixture' },
+        workId: 'fixture',
+        authorize: () => true,
+        candidate: CANDIDATE,
+        image: IMAGE,
+      });
+      if (failure === 'not-enqueued')
+        await expect(prepared).rejects.toMatchObject({ code: 'unavailable', cause: original });
+      else await expect(prepared).rejects.toBe(original);
+    }
+  );
+
   it('propagates a refusal for a different operation with the same purge request ID', async () => {
     const binding = {
       state: 'purge-pending',

@@ -14,6 +14,7 @@ import {
   canonicalNativeEnvironment,
   NativeEnvironmentValuesSchema,
 } from '@openkit/worker-protocol';
+import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
   NanoHostEffectNotEnqueuedError,
@@ -117,72 +118,89 @@ export function createWorkerEnvironmentRuntimeEffects(
       requireMatchingWorkerReleaseIdentity(releaseIdentity, releaseIdentity);
       const image = input.image;
       const preparationId = workerEnvironmentPreparationIdentity(input.candidate, image);
-      const localImageDigest =
-        image.kind === 'reference' &&
-        image.pullPolicy === 'never' &&
-        /^sha256:[0-9a-f]{64}$/.test(image.ref)
-          ? image.ref
-          : null;
-      let imageDigest: string;
-      if (image.kind === 'reference') {
-        imageDigest = requireDigest(
-          await dispatch.effect({
-            input: { imageReference: image.ref },
-            kind: 'image.acquire',
-            imageExecution: {
-              actor: input.actor,
-              workId: input.workId,
-              authorize: input.authorize,
-            },
-            imageSettlement: imageSettlementIdentity(input.candidate, image),
-            requestId: effectRequestId(preparationId, 'image.acquire'),
-          })
-        );
-        if (localImageDigest !== null && imageDigest !== localImageDigest) {
-          throw new Error('NanoHost local image acquisition returned a different digest.');
+      try {
+        const localImageDigest =
+          image.kind === 'reference' &&
+          image.pullPolicy === 'never' &&
+          /^sha256:[0-9a-f]{64}$/.test(image.ref)
+            ? image.ref
+            : null;
+        let imageDigest: string;
+        if (image.kind === 'reference') {
+          imageDigest = requireDigest(
+            await dispatch.effect({
+              input: { imageReference: image.ref },
+              kind: 'image.acquire',
+              imageExecution: {
+                actor: input.actor,
+                workId: input.workId,
+                authorize: input.authorize,
+              },
+              imageSettlement: imageSettlementIdentity(input.candidate, image),
+              requestId: effectRequestId(preparationId, 'image.acquire'),
+            })
+          );
+          if (localImageDigest !== null && imageDigest !== localImageDigest) {
+            throw new Error('NanoHost local image acquisition returned a different digest.');
+          }
+        } else {
+          if (
+            image.contextRef !== EMPTY_BUILD_CONTEXT_REF ||
+            image.contextDigest !== EMPTY_BUILD_CONTEXT_DIGEST
+          ) {
+            throw new Error('NanoHost image build requires the exact V1 empty build-context pair.');
+          }
+          imageDigest = requireDigest(
+            await dispatch.effect({
+              beforeDelivery: deliveryAuthority(input.authorize),
+              input: {
+                arguments: image.arguments,
+                argumentsDigest: image.argumentsDigest,
+                contextDigest: image.contextDigest,
+                contextRef: image.contextRef,
+                dockerfile: image.input.content,
+                dockerfileDigest: image.input.digest,
+                egress: image.egress,
+                layerLimit: image.layerLimit,
+                outputLimitBytes: image.outputLimitBytes,
+                timeLimitSeconds: image.timeLimitSeconds,
+              },
+              kind: 'image.build',
+              imageSettlement: imageSettlementIdentity(input.candidate, image),
+              requestId: effectRequestId(preparationId, 'image.build'),
+            })
+          );
         }
-      } else {
-        if (
-          image.contextRef !== EMPTY_BUILD_CONTEXT_REF ||
-          image.contextDigest !== EMPTY_BUILD_CONTEXT_DIGEST
-        ) {
-          throw new Error('NanoHost image build requires the exact V1 empty build-context pair.');
-        }
-        imageDigest = requireDigest(
+        requireAuthorized(input.authorize);
+        const inspection = parseNanoHostImageInspection(
           await dispatch.effect({
             beforeDelivery: deliveryAuthority(input.authorize),
-            input: {
-              arguments: image.arguments,
-              argumentsDigest: image.argumentsDigest,
-              contextDigest: image.contextDigest,
-              contextRef: image.contextRef,
-              dockerfile: image.input.content,
-              dockerfileDigest: image.input.digest,
-              egress: image.egress,
-              layerLimit: image.layerLimit,
-              outputLimitBytes: image.outputLimitBytes,
-              timeLimitSeconds: image.timeLimitSeconds,
-            },
-            kind: 'image.build',
-            imageSettlement: imageSettlementIdentity(input.candidate, image),
-            requestId: effectRequestId(preparationId, 'image.build'),
+            input: { imageDigest },
+            kind: 'image.inspect',
+            requestId: effectRequestId(preparationId, 'image.inspect'),
           })
         );
+        if (inspection.imageDigest !== imageDigest) {
+          throw new Error('NanoHost image inspection returned a different digest.');
+        }
+        requireMatchingWorkerReleaseIdentity(releaseIdentity, inspection.releaseIdentity);
+        return inspection;
+      } catch (error) {
+        if (
+          error instanceof NanoHostEffectNotEnqueuedError &&
+          ['image.acquire', 'image.build', 'image.inspect'].includes(error.operation) &&
+          error.requestId === effectRequestId(preparationId, error.operation)
+        ) {
+          // Only exact non-enqueue proof permits a prompt refusal, never uncertain delivery.
+          const refusal = new WorkerEnvironmentOperationError(
+            'unavailable',
+            'Worker image preparation is unavailable before transport admission.'
+          );
+          refusal.cause = error;
+          throw refusal;
+        }
+        throw error;
       }
-      requireAuthorized(input.authorize);
-      const inspection = parseNanoHostImageInspection(
-        await dispatch.effect({
-          beforeDelivery: deliveryAuthority(input.authorize),
-          input: { imageDigest },
-          kind: 'image.inspect',
-          requestId: effectRequestId(preparationId, 'image.inspect'),
-        })
-      );
-      if (inspection.imageDigest !== imageDigest) {
-        throw new Error('NanoHost image inspection returned a different digest.');
-      }
-      requireMatchingWorkerReleaseIdentity(releaseIdentity, inspection.releaseIdentity);
-      return inspection;
     },
 
     async inspectImage(input) {

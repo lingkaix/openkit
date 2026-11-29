@@ -732,13 +732,13 @@ function imageExecutionSpan(
 }
 
 /**
- * Binds the EFFECT-POLL release hold for both boot and standalone App composition.
+ * Enables guarded first carriage for both boot and standalone App composition.
  * Recovery continues through the dispatcher's existing accepted and result-only slots.
  */
 export function createProductionNanoHostSessionDispatch(
   input: CreateNanoHostSessionDispatchInput
 ): NanoHostSessionDispatch {
-  return createNanoHostSessionDispatch(input, true);
+  return createNanoHostSessionDispatch(input);
 }
 
 /**
@@ -895,7 +895,7 @@ export function createNanoHostSessionDispatch(
         if (
           holdFirstCarriage &&
           !(request.signal && Number.isFinite(request.deliveryDeadlineUnixMs)) &&
-          !(operation === 'image.acquire' && request.imageSettlement) &&
+          !request.imageSettlement &&
           operation !== 'workspace.collect' &&
           !liveFileExport
         ) {
@@ -955,6 +955,12 @@ export function createNanoHostSessionDispatch(
             );
           throw new NanoHostEffectNotEnqueuedError(operation, requestId);
         }
+        if (holdFirstCarriage && request.imageSettlement && operation === 'image.build')
+          throw new NanoHostEffectNotEnqueuedError(
+            operation,
+            requestId,
+            'NanoHost effect first carriage is held.'
+          );
         const readiness = currentReadiness;
         if (!readiness) {
           throw new Error('NanoHost effect dispatch has no current physical Epoch authority.');
@@ -989,6 +995,13 @@ export function createNanoHostSessionDispatch(
               'Image intent already exists; only result reconciliation is permitted.'
             );
           }
+          // Existing intents above remain result-only, even when new carriage is held.
+          if (holdFirstCarriage)
+            throw new NanoHostEffectNotEnqueuedError(
+              operation,
+              requestId,
+              'NanoHost effect first carriage is held.'
+            );
           const executionId = randomUUID();
           const stepId = randomUUID();
           const invocationId = randomUUID();

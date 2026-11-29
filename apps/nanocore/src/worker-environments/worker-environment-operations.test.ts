@@ -1037,6 +1037,14 @@ describe('Worker environment operations', () => {
       const effect = vi.spyOn(dispatch, 'effect');
       const runtimeEffects = createWorkerEnvironmentRuntimeEffects(dispatch);
       const fixture = await createFixture({ purgeStorage: runtimeEffects.purgeStorage });
+      if (mode === 'held')
+        // Model the producer's exact pre-enqueue refusal, not missing physical readiness.
+        // Its active pending-operation guard is witnessed with the real dispatcher in Worker governance.
+        effect.mockImplementationOnce(async (request) => {
+          if (!('requestId' in request) || typeof request.requestId !== 'string')
+            throw new Error('Purge fixture requires the original fixed-effect request.');
+          throw new NanoHostEffectNotEnqueuedError('storage.purge', request.requestId);
+        });
       if (mode === 'lost') effect.mockRejectedValueOnce(new Error('Original outcome unavailable.'));
       if (mode === 'partial')
         effect.mockResolvedValueOnce({ state: 'unknown', storageRef: fixture.binding.storageRef });
