@@ -100,6 +100,8 @@ The local simulator fixture seeds only the current native RuntimeTarget readines
 
 Local Web specs that require an Assistant reply pass `withAssistant: true` to `startIsolatedWebStack`. The fixture confirms the context Policy as the local owner and serves a deterministic reply through a loopback Provider.
 
+The Material handoff self-check retains the digest from its bounded `turn.read` delivery-proof wait for the immutable package checks. A later unguarded read is not a stable completion signal: the strict live projection can return null while a proof owner is busy.
+
 Run alongside NanoCore for the product loop:
 
 ```bash
