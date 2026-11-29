@@ -10,7 +10,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import {
-  createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
   prepareNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
@@ -201,33 +200,39 @@ describe('Agent public native environment administration', () => {
       { visibility: 'private', privateOwnerUserId: 'usr_00000000-0000-7000-8000-000000000002' }
     );
     const now = '2026-10-01T00:00:00.000Z';
-    f.native.setup((sqlite) =>
-      sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count) VALUES ('target-native', 'identity-native', 'deployment-native', 1, 1, 1, 1, ?, ?, 1)`
-        )
-        .run('a'.repeat(64), now)
-    );
-    f.native.setup((sqlite) =>
-      createNanoHostHarnessRuntime(
-        { sqlite },
-        {
-          adapterId: 'pi',
-          adapterVersion: 'test',
-          harnessInstanceId: 'harness-native',
-          harnessBindingRef: 'harness-binding-native',
-          harnessCompatibilityKey: 'a'.repeat(64),
-          sandboxRuntimeId: 'sandbox-native',
-          sandboxBindingRef: 'sandbox-binding-native',
-          sandboxIntegrationBindingRef: 'integration-native',
-          sandboxCompatibilityKey: 'b'.repeat(64),
-          originPhysicalEpoch: 'a'.repeat(64),
-          imageDigest,
-          runtimeTargetId: 'target-native',
-          timestamp: now,
-        }
-      )
-    );
+    const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
+    const target = {
+      targetId: 'target-native',
+      identityId: 'identity-native',
+      deploymentId: 'deployment-native',
+      observedAt: now,
+    };
+    await f.native.transition({ kind: 'allocate', ...target });
+    await f.native.transition({
+      kind: 'ready',
+      ...target,
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch,
+    });
+    await f.native.storage.owner.harnessLifecycle({
+      kind: 'runtime.create',
+      adapterId: 'pi',
+      adapterVersion: 'test',
+      harnessInstanceId: 'harness-native',
+      harnessBindingRef: 'harness-binding-native',
+      harnessCompatibilityKey: 'a'.repeat(64),
+      sandboxRuntimeId: 'sandbox-native',
+      sandboxBindingRef: 'sandbox-binding-native',
+      sandboxIntegrationBindingRef: 'integration-native',
+      sandboxCompatibilityKey: 'b'.repeat(64),
+      originPhysicalEpoch: physicalEpoch,
+      imageDigest,
+      runtimeTargetId: 'target-native',
+      timestamp: now,
+    });
     const environment = f.service.view(actor, f.fileId).desired;
     expect(() =>
       f.native.setup((sqlite) =>
@@ -327,6 +332,8 @@ describe('Agent public native environment administration', () => {
     f.native.setup((sqlite) =>
       sqlite.prepare("UPDATE sandbox_runtime_records SET lifecycle_state = 'open'").run()
     );
+    // These owner-local corruption probes leave the admitted lifecycle intact; a real close
+    // would retire its bindings and test a different lifecycle instead of stale projection reads.
     f.native.setup((sqlite) =>
       sqlite.prepare('UPDATE nanohost_runtime_targets SET ready = 0').run()
     );
@@ -338,7 +345,7 @@ describe('Agent public native environment administration', () => {
     f.native.setup((sqlite) =>
       sqlite
         .prepare('UPDATE nanohost_runtime_targets SET ready = 1, physical_epoch = ?')
-        .run('b'.repeat(64))
+        .run('hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb')
     );
     expect(f.service.view(actor, f.fileId).applied[0]).toMatchObject({
       state: 'unknown',
@@ -346,7 +353,7 @@ describe('Agent public native environment administration', () => {
       matchesDesired: false,
     });
     f.native.setup((sqlite) =>
-      sqlite.prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?').run('a'.repeat(64))
+      sqlite.prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?').run(physicalEpoch)
     );
     f.native.setup((sqlite) =>
       sqlite.prepare("UPDATE agent_session_runtime_bindings SET cleanup_state = 'unknown'").run()
