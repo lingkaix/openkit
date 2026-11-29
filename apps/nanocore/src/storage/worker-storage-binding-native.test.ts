@@ -22,6 +22,7 @@ import {
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   selectWorkerStorageBinding,
+  WorkerStorageBindingError,
   workerStorageProviderAddress,
 } from '../runtime/worker-storage-binding-records.js';
 import {
@@ -520,6 +521,241 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
     );
   } finally {
     corrupt.close();
+  }
+});
+
+/** Q5 field inventory, checked against real baseline records rather than a substitute schema. */
+const claimFieldNames = [
+  'schema_version',
+  'sandbox_runtime_id',
+  'origin_host_epoch_id',
+  'storage_ref',
+  'writer_generation',
+  'provider_gateway_ref',
+  'provider_workspace',
+  'provider_address',
+  'provider_mapping_version',
+  'create_attempt_id',
+  'create_operation_id',
+  'create_payload_digest',
+  'create_principal_ref',
+  'create_deadline',
+  'provider_request_uuid',
+  'provider_native_id',
+  'release_proof_ref',
+] as const;
+/** These three NULL values are legal before correlated SDK or release evidence exists. */
+const nullableClaimFields = new Set([
+  'provider_request_uuid',
+  'provider_native_id',
+  'release_proof_ref',
+]);
+
+/** One retained-byte fault; identifiers come only from the fixed Q5 fixture inventory. */
+type CorruptField = {
+  table: 'sandbox_runtime_records' | 'worker_storage_bindings';
+  column: string;
+  value: string | number | Buffer;
+};
+
+/** Corrupts retained bytes only after the real admitted writer and its workers are quiescent. */
+it('A4.6 rejects unsupported fields and broken Volume lineage after an admitted FULL commit', async () => {
+  const f = await admittedPlacementFixture();
+  await f.write();
+  const before = f.admitted.value.owner.read((sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: f.attempt.attemptId })
+  );
+  if (before.state !== 'ready' || !before.value)
+    throw new Error('Original claim fixture is unavailable.');
+  await bindWorkerStoragePlacementNativeId(
+    f.coreDb,
+    { original: before.value, providerNativeId: 'fixture-native-object' },
+    f.runtimeOwner
+  );
+  await shutdownControlStoreWorkerClient();
+  const sqlite = new Database(f.path, { fileMustExist: true });
+  let history: WorkerStoragePlacementRecord;
+  try {
+    // These are deliberate corruption injections, not admissible SQL producer inputs.
+    sqlite.pragma('foreign_keys = OFF');
+    sqlite.pragma('ignore_check_constraints = ON');
+    const key = { sandboxRuntimeId: before.value.sandboxRuntimeId };
+    const original = getWorkerStoragePlacement({ sqlite }, key)!;
+    const rawClaim = sqlite
+      .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+      .get(key.sandboxRuntimeId) as Record<string, string | number | Buffer | null>;
+    const rawBinding = sqlite
+      .prepare('SELECT * FROM worker_storage_bindings WHERE storage_ref = ?')
+      .get(f.storageRef) as Record<string, string | number | Buffer | null>;
+    const cases: CorruptField[] = [
+      { table: 'worker_storage_bindings', column: 'sandbox_id', value: Buffer.from([255]) },
+      ...claimFieldNames.map((column) => ({
+        table: 'sandbox_runtime_records' as const,
+        column,
+        value: Buffer.from([255]),
+      })),
+    ];
+    const integers = new Set(['schema_version', 'writer_generation', 'provider_mapping_version']);
+    for (const column of claimFieldNames.filter(
+      (name) => !integers.has(name) && !nullableClaimFields.has(name)
+    ))
+      cases.push({ table: 'sandbox_runtime_records', column, value: '' });
+    const claimFaults: readonly (readonly [string, string | number])[] = [
+      ['schema_version', 0],
+      ['schema_version', 2],
+      ['provider_mapping_version', 0],
+      ['provider_mapping_version', 2],
+      ['sandbox_runtime_id', testEntityId('host', 'wrong-incarnation-kind')],
+      ['sandbox_runtime_id', original.sandboxRuntimeId.replace(/-7([0-9a-f]{3})-/, '-4$1-')],
+      ['sandbox_runtime_id', original.sandboxRuntimeId.toUpperCase()],
+      ['origin_host_epoch_id', 'a'.repeat(64)],
+      ['origin_host_epoch_id', testEntityId('host', 'wrong-epoch-kind')],
+      ['storage_ref', testEntityId('as', 'wrong-volume-kind')],
+      ['storage_ref', testEntityId('wst', 'missing-volume')],
+      ['create_attempt_id', testEntityId('as', 'wrong-attempt-kind')],
+      ['writer_generation', 0],
+      ['writer_generation', -1],
+      ['writer_generation', 1.5],
+      ['writer_generation', Number.MAX_SAFE_INTEGER + 1],
+      ['writer_generation', 2],
+      ['create_payload_digest', 'not-a-digest'],
+      ['create_deadline', 'not-a-deadline'],
+      ['provider_address', 'legacy-sandbox-name'],
+      [
+        'provider_address',
+        original.providerAddress.slice(0, -1) +
+          (original.providerAddress.endsWith('a') ? 'b' : 'a'),
+      ],
+      ['provider_request_uuid', '00000000-0000-0000-0000-000000000000'],
+      ['provider_request_uuid', 'not-a-uuid'],
+      ['provider_native_id', ''],
+      ['release_proof_ref', ''],
+    ];
+    cases.push(
+      ...claimFaults.map(([column, value]) => ({
+        table: 'sandbox_runtime_records' as const,
+        column,
+        value,
+      })),
+      {
+        table: 'worker_storage_bindings',
+        column: 'sandbox_id',
+        value: testEntityId('host', 'wrong-sandbox-kind'),
+      },
+      { table: 'worker_storage_bindings', column: 'sandbox_id', value: '' },
+      { table: 'worker_storage_bindings', column: 'attachment_generation', value: 'not-a-counter' },
+      { table: 'worker_storage_bindings', column: 'attachment_generation', value: 2 },
+      { table: 'worker_storage_bindings', column: 'state', value: 'idle' }
+    );
+    for (const fault of cases) {
+      const where =
+        fault.table === 'worker_storage_bindings'
+          ? 'storage_ref'
+          : fault.column === 'sandbox_runtime_id'
+            ? 'create_attempt_id'
+            : 'sandbox_runtime_id';
+      const selector =
+        where === 'storage_ref'
+          ? f.storageRef
+          : where === 'create_attempt_id'
+            ? f.attempt.attemptId
+            : key.sandboxRuntimeId;
+      const update = sqlite.prepare(
+        `UPDATE ${fault.table} SET ${fault.column} = ? WHERE ${where} = ?`
+      );
+      const saved = (fault.table === 'worker_storage_bindings' ? rawBinding : rawClaim)[
+        fault.column
+      ];
+      if (saved === undefined) throw new Error('Required fixture column is missing.');
+      update.run(fault.value, selector);
+      try {
+        const lookup =
+          fault.column === 'sandbox_runtime_id' ? { createAttemptId: f.attempt.attemptId } : key;
+        expect(
+          () => getWorkerStoragePlacement({ sqlite }, lookup),
+          `${fault.table}.${fault.column}: ${String(fault.value)}`
+        ).toThrow(WorkerStorageBindingError);
+      } finally {
+        update.run(saved, selector);
+      }
+      expect(getWorkerStoragePlacement({ sqlite }, key)).toEqual(original);
+    }
+    // Legal retained-history format premise, not proof that the release producer has run.
+    sqlite.pragma('ignore_check_constraints = OFF');
+    sqlite.pragma('foreign_keys = ON');
+    history = { ...original, releaseProofRef: 'fixture-qualified-original-writer-reference' };
+    sqlite.transaction(() => {
+      sqlite
+        .prepare(
+          'UPDATE sandbox_runtime_records SET release_proof_ref = ? WHERE sandbox_runtime_id = ?'
+        )
+        .run(history.releaseProofRef, original.sandboxRuntimeId);
+      sqlite
+        .prepare(`UPDATE worker_storage_bindings SET state = 'idle', revision = revision + 1,
+        current_agent_session_id = NULL, current_thread_id = NULL, current_work_slot_ref = NULL,
+        current_sandbox_binding_ref = NULL WHERE storage_ref = ?`)
+        .run(f.storageRef);
+      sqlite
+        .prepare(
+          'UPDATE nanohost_runtime_targets SET physical_epoch = ?, connection_generation = 2 WHERE target_id = ?'
+        )
+        .run(testEntityId('hepoch', 'a4-historical-successor'), original.runtimeTargetId);
+    })();
+  } finally {
+    sqlite.close();
+  }
+  const reopened = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(
+      getWorkerStoragePlacement(
+        { sqlite: reopened },
+        { sandboxRuntimeId: history.sandboxRuntimeId }
+      )
+    ).toEqual(history);
+    expect(listHeldWorkerStoragePlacements({ sqlite: reopened }, history)).toEqual([]);
+  } finally {
+    reopened.close();
+  }
+});
+
+/** SQL NOT NULL is the deciding admission boundary for values that cannot be stored as legal SQLite rows. */
+it('A4.6 fresh baseline permits exactly the three nullable claim fields', async () => {
+  const f = await admittedPlacementFixture();
+  await f.write({ ...f.command, placement: { ...f.command.placement, providerRequestUuid: null } });
+  await shutdownControlStoreWorkerClient();
+  const sqlite = new Database(f.path, { fileMustExist: true });
+  try {
+    const key = { createAttemptId: f.attempt.attemptId };
+    const original = getWorkerStoragePlacement({ sqlite }, key)!;
+    expect(original).toMatchObject({
+      providerRequestUuid: null,
+      providerNativeId: null,
+      releaseProofRef: null,
+    });
+    const required = [
+      { table: 'worker_storage_bindings', column: 'sandbox_id' },
+      ...claimFieldNames
+        .filter((column) => !nullableClaimFields.has(column))
+        .map((column) => ({ table: 'sandbox_runtime_records', column })),
+    ];
+    for (const field of required) {
+      const where = field.table === 'worker_storage_bindings' ? 'storage_ref' : 'create_attempt_id';
+      const selector = where === 'storage_ref' ? f.storageRef : f.attempt.attemptId;
+      let refusal: unknown;
+      try {
+        sqlite
+          .prepare(`UPDATE ${field.table} SET ${field.column} = NULL WHERE ${where} = ?`)
+          .run(selector);
+      } catch (error) {
+        refusal = error;
+      }
+      expect(refusal, `${field.table}.${field.column}`).toMatchObject({
+        code: 'SQLITE_CONSTRAINT_NOTNULL',
+      });
+      expect(getWorkerStoragePlacement({ sqlite }, key)).toEqual(original);
+    }
+  } finally {
+    sqlite.close();
   }
 });
 

@@ -273,8 +273,11 @@ const placementColumns = `schema_version AS schemaVersion, sandbox_runtime_id AS
   create_deadline AS createDeadline, provider_request_uuid AS providerRequestUuid,
   provider_native_id AS providerNativeId, release_proof_ref AS releaseProofRef`;
 
-/** Decodes only the v1 closed core before an original claim can enter recovery or provider inspection. */
-function placementFromRow(row: unknown): WorkerStoragePlacementRecord {
+/** Decodes the v1 claim and its retained Volume authority before recovery or provider inspection. */
+function placementFromRow(
+  owner: WorkerStorageBindingDb,
+  row: unknown
+): WorkerStoragePlacementRecord {
   const parsed = WorkerStoragePlacementRecordSchema.safeParse(row);
   if (
     !parsed.success ||
@@ -283,6 +286,20 @@ function placementFromRow(row: unknown): WorkerStoragePlacementRecord {
     throw new WorkerStorageBindingError(
       'storage_fenced',
       'Worker storage placement record is invalid.'
+    );
+  const binding = getWorkerStorageBinding(owner, { storageRef: parsed.data.storageRef });
+  // Released history keeps its old generation; a held claim must still name the current writer.
+  if (
+    !binding ||
+    !Number.isSafeInteger(binding.attachmentGeneration) ||
+    binding.attachmentGeneration < parsed.data.writerGeneration ||
+    (parsed.data.releaseProofRef === null &&
+      (binding.attachmentGeneration !== parsed.data.writerGeneration ||
+        !['reserved', 'attached', 'unknown'].includes(binding.state)))
+  )
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage placement lineage is invalid.'
     );
   return parsed.data;
 }
@@ -301,7 +318,7 @@ export function getWorkerStoragePlacement(
     .prepare(`SELECT ${placementColumns} FROM sandbox_runtime_records
     WHERE ${byAttempt ? 'create_attempt_id' : 'sandbox_runtime_id'} = ?`)
     .get(value);
-  return row ? placementFromRow(row) : null;
+  return row ? placementFromRow(owner, row) : null;
 }
 
 /** Returns every held claim in the original routed namespace, across epochs and mapping versions. */
@@ -319,7 +336,7 @@ export function listHeldWorkerStoragePlacements(
         requireIdentity(scope.providerWorkspace, 'provider Workspace')
       )
       // Decode before filtering: a malformed release marker cannot make an unknown original claim disappear.
-      .map(placementFromRow)
+      .map((row) => placementFromRow(owner, row))
       .filter((claim) => claim.releaseProofRef === null)
   );
 }
@@ -806,7 +823,7 @@ export function releaseWorkerStorageAttachment(
     owner.sqlite
       .prepare(`SELECT ${placementColumns} FROM sandbox_runtime_records WHERE storage_ref = ?`)
       .all(input.storageRef)
-      .map(placementFromRow)
+      .map((row) => placementFromRow(owner, row))
       .some((claim) => claim.releaseProofRef === null)
   )
     throw new WorkerStorageBindingError(
