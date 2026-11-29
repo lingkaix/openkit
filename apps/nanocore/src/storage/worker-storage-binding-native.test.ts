@@ -42,6 +42,7 @@ import {
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import type {
+  ControlWorkerStorageInput,
   WorkerStoragePlacementInput,
   WorkerStoragePlacementRecord,
 } from './worker-storage-binding-codecs.js';
@@ -598,6 +599,245 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
     );
   } finally {
     corrupt.close();
+  }
+});
+
+/** Implements the approved Volume arm: B must lose to V's target before A can change the revision. */
+it('A4.3 preserves an idle Volume owner when another target arrives before the held owner request', async () => {
+  const f = await admittedPlacementFixture();
+  await shutdownControlStoreWorkerClient();
+  const targetB = {
+    targetId: 'fixture-a4-volume-target-b',
+    identityId: testEntityId('host', 'a4-volume-host-b'),
+    deploymentId: f.command.deploymentId,
+    connectionGeneration: 2,
+    originHostEpochId: testEntityId('hepoch', 'a4-volume-epoch-b'),
+  };
+  const setup = new Database(f.path, { fileMustExist: true });
+  try {
+    // Use the existing association owner before any materialization, not a SQL idle-state seed or release.
+    setup.transaction(() => createWorkerStorageBinding({ sqlite: setup }, f.command)).immediate();
+    setup
+      .prepare(`INSERT INTO nanohost_runtime_targets (
+      target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+      ready, fresh_empty, physical_epoch, observed_at, slot_count
+    ) VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, 1)`)
+      .run(
+        targetB.targetId,
+        targetB.identityId,
+        targetB.deploymentId,
+        targetB.connectionGeneration,
+        targetB.originHostEpochId,
+        f.command.now
+      );
+  } finally {
+    setup.close();
+  }
+  const admitted = await f.reopen();
+  const threadB = testEntityId('th', 'a4-volume-thread-b');
+  const entryB = await createTestQueueEntry(f.coreDb, {
+    workspaceId: f.command.workspaceId,
+    threadId: threadB,
+    backendId: 'nanohost',
+    queueEntryId: 'queue-a4-volume-b',
+    requestedAgentId: 'agent_worker',
+    text: 'Reserve the explicitly selected Volume for target B.',
+    triggerActor: { kind: 'user', id: ensureLocalUser(f.coreDb) },
+    turnId: testEntityId('tu', 'a4-volume-turn-b'),
+  });
+  const attemptB = createSchedulerExecutionAttempt(f.coreDb, {
+    entry: entryB,
+    preparationInput: { admission: entryB },
+  });
+  expect(attemptB.attemptId).not.toBe(f.attempt.attemptId);
+  const { kind: _kind, deploymentId: _deployment, ...selected } = f.command;
+  const commandA = { ...selected, kind: 'reserve-existing' as const };
+  const commandB = {
+    ...commandA,
+    agentSessionId: testEntityId('as', 'a4-volume-session-b'),
+    threadId: threadB,
+    runtimeTargetId: targetB.targetId,
+    placement: {
+      ...placementFor(attemptB.attemptId),
+      target: {
+        identityId: targetB.identityId,
+        deploymentId: targetB.deploymentId,
+        connectionGeneration: targetB.connectionGeneration,
+        originHostEpochId: targetB.originHostEpochId,
+      },
+      providerWorkspace: 'volume-b-address-namespace',
+      createOperationId: 'fixture-volume-b-create',
+      createPayloadDigest: `sha256:${'d'.repeat(64)}`,
+      providerRequestUuid: '00000000-0000-4000-8000-000000000003',
+      projection: {
+        ...f.command.placement.projection,
+        sandboxBindingRef: 'fixture-volume-b-sandbox',
+        sandboxIntegrationBindingRef: 'fixture-volume-b-integration',
+      },
+    },
+  };
+  const contributorB = prepareWorkerStorageContributor(
+    { storageRef: f.storageRef, workspaceId: f.command.workspaceId, contributors: [] },
+    { ...commandB, authorizeContributor: () => true },
+    f.command.now,
+    1
+  );
+  commandB.authorizedContributorRefs = [contributorB.contributorRef];
+  /** Read independent committed bytes while A is outside the admitted writer. */
+  const snapshot = () => {
+    const sqlite = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      return {
+        binding: getWorkerStorageBinding({ sqlite }, { storageRef: f.storageRef }),
+        claims: sqlite
+          .prepare('SELECT * FROM sandbox_runtime_records ORDER BY sandbox_runtime_id')
+          .all(),
+        contributors: sqlite
+          .prepare('SELECT * FROM worker_storage_contributors ORDER BY contributor_ref')
+          .all(),
+      };
+    } finally {
+      sqlite.close();
+    }
+  };
+  const before = snapshot();
+  expect(before.binding).toMatchObject({
+    runtimeTargetId: commandA.runtimeTargetId,
+    state: 'idle',
+    revision: 1,
+    attachmentGeneration: 0,
+    currentWorkSlotRef: null,
+    currentThreadId: null,
+    contributors: [],
+  });
+  expect(before.claims).toEqual([]);
+  expect(before.contributors).toEqual([]);
+  let postsA = 0;
+  /** Verify the real attempt and each supplied target tuple; the Native owner must decide V's target. */
+  const post = (input: Extract<ControlWorkerStorageInput, { kind: 'reserve-existing' }>) => {
+    if (input.placement.createAttemptId === f.attempt.attemptId) postsA += 1;
+    return admitted.value.owner.writeStorageAttachment(input, {
+      attemptId: input.placement.createAttemptId,
+      verifyBeforePost: (sqlite) => {
+        const current = getNanoHostRuntimeTarget({ sqlite }, input.runtimeTargetId);
+        return (
+          requireSchedulerExecutionAttempt(f.coreDb, input.placement.createAttemptId).phase ===
+            'open' &&
+          Boolean(
+            current?.ready &&
+              current.freshEmpty &&
+              current.predecessorFenced &&
+              current.identityId === input.placement.target.identityId &&
+              current.deploymentId === input.placement.target.deploymentId &&
+              current.connectionGeneration === input.placement.target.connectionGeneration &&
+              current.physicalEpoch === input.placement.target.originHostEpochId
+          )
+        );
+      },
+    });
+  };
+  let releaseA!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseA = resolve;
+  });
+  // A has its real Core attempt and exact request, but cannot acquire the writer before B is observed.
+  const pendingA = (async () => {
+    await gate;
+    return post(commandA);
+  })().then(
+    (binding) => ({ binding, error: undefined }),
+    (error: unknown) => ({ binding: undefined, error })
+  );
+  try {
+    let refusal: unknown;
+    try {
+      await post(commandB);
+    } catch (error) {
+      refusal = error;
+    }
+    const afterB = snapshot();
+    // This is the deciding assertion, before releasing A or checking the final winner.
+    expect(refusal, `B outcome before A: ${JSON.stringify(afterB)}`).toMatchObject({
+      code: 'layout_conflict',
+    });
+    expect(postsA).toBe(0);
+    expect(afterB).toEqual(before);
+    releaseA();
+    const result = await pendingA;
+    expect(result.error).toBeUndefined();
+    await shutdownControlStoreWorkerClient();
+    const afterA = snapshot();
+    expect(afterA.binding).toMatchObject({
+      sandboxId: before.binding!.sandboxId,
+      runtimeTargetId: commandA.runtimeTargetId,
+      state: 'reserved',
+      revision: before.binding!.revision + 1,
+      attachmentGeneration: before.binding!.attachmentGeneration + 1,
+      currentAgentSessionId: commandA.agentSessionId,
+      currentThreadId: commandA.threadId,
+    });
+    expect(afterA.binding!.currentWorkSlotRef).toEqual(expect.any(String));
+    expect(afterA.claims).toHaveLength(1);
+    expect(afterA.claims[0]).toMatchObject({
+      create_attempt_id: f.attempt.attemptId,
+      runtime_target_id: commandA.runtimeTargetId,
+      storage_ref: f.storageRef,
+      origin_host_epoch_id: commandA.placement.target.originHostEpochId,
+      writer_generation: 1,
+      release_proof_ref: null,
+    });
+    expect(afterA.contributors).toHaveLength(1);
+    expect(afterA.contributors[0]).toMatchObject({
+      thread_id: commandA.threadId,
+      work_slot_ref: afterA.binding!.currentWorkSlotRef,
+      attachment_generation: 1,
+    });
+    expect(result.binding).toEqual(afterA.binding);
+    expect(postsA).toBe(1);
+  } finally {
+    releaseA();
+    await pendingA;
+  }
+});
+
+/** This structural proof is separate from the admitted conflict outcome, as the ruling requires. */
+it('A4.3 fresh baseline keeps a single-column held Volume exclusion key', async () => {
+  const f = await admittedPlacementFixture();
+  await shutdownControlStoreWorkerClient();
+  const sqlite = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    const indexes = sqlite.pragma('index_list(sandbox_runtime_records)') as {
+      name: string;
+      unique: number;
+      partial: number;
+    }[];
+    const keys = indexes
+      .filter((index) => index.unique === 1 && index.partial === 1)
+      .map((index) => {
+        const columns = sqlite.pragma(`index_info(${JSON.stringify(index.name)})`) as {
+          seqno: number;
+          name: string;
+        }[];
+        const definition = sqlite
+          .prepare('SELECT sql FROM sqlite_master WHERE type = ? AND name = ?')
+          .get('index', index.name) as { sql: string };
+        return {
+          columns: columns.sort((a, b) => a.seqno - b.seqno).map((column) => column.name),
+          predicate: definition.sql
+            .split(/\bWHERE\b/i)[1]!
+            .replace(/[`"()]/g, '')
+            .trim()
+            .replace(/\s+/g, ' ')
+            .replace(/\bisnull\b/gi, 'IS NULL')
+            .toLowerCase(),
+        };
+      });
+    expect(keys).toContainEqual({
+      columns: ['storage_ref'],
+      predicate: 'release_proof_ref is null',
+    });
+  } finally {
+    sqlite.close();
   }
 });
 
