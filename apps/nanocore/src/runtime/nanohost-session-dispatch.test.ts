@@ -184,7 +184,9 @@ it.each([
       });
       await dispatch.readiness!(
         connection,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
       const ready = getNanoHostRuntimeTarget(nanoHost, target.targetId)!;
@@ -347,7 +349,7 @@ describe('authoritative NanoHost session dispatch', () => {
     const result = await app.request('/api/nanohost/transport/session/readiness', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ physicalEpoch: 'a'.repeat(64) }),
+      body: JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' }),
     });
     expect(result.status).toBe(503);
     expect(readiness).not.toHaveBeenCalled();
@@ -496,7 +498,7 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(
           (
             await post('/api/nanohost/transport/session/readiness', {
-              physicalEpoch: 'a'.repeat(64),
+              physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
             })
           ).headers[':status']
         ).toBe(204);
@@ -679,7 +681,9 @@ describe('authoritative NanoHost session dispatch', () => {
         return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
       };
       expect(
-        await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) })
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+        })
       ).toEqual({ status: 204, body: '' });
       let serial = 0;
       const queue = async (kind: 'sandbox.delete' | 'bridge.close' = 'sandbox.delete') => {
@@ -884,7 +888,9 @@ describe('authoritative NanoHost session dispatch', () => {
         for await (const chunk of stream) chunks.push(Buffer.from(chunk));
         return { headers, body: Buffer.concat(chunks) };
       };
-      await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) });
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+      });
       const path = '/api/nanohost/transport/effects/reference.import';
       const common = {
         sandboxId: 'sandbox-skill-import',
@@ -1134,7 +1140,12 @@ describe('authoritative NanoHost session dispatch', () => {
         });
         await current.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64), note: 'ignored' })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+              note: 'ignored',
+            })
+          ),
           { ...target, coreDb, nativeStorage: nanoHost.storage }
         );
         if (kind !== 'workspace.collect') {
@@ -1302,7 +1313,9 @@ describe('authoritative NanoHost session dispatch', () => {
       });
       await live.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         {
           ...target,
           coreDb,
@@ -1484,7 +1497,7 @@ describe('authoritative NanoHost session dispatch', () => {
         return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
       };
       const readinessPath = '/api/nanohost/transport/session/readiness';
-      const epoch = 'a'.repeat(64);
+      const epoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
       expect((await post(readinessPath, { physicalEpoch: epoch })).status).toBe(204);
       expect(
         await post('/api/nanohost/transport/effects/sandbox.create', { note: 'ignored' })
@@ -1582,7 +1595,7 @@ describe('authoritative NanoHost session dispatch', () => {
           connectionGeneration: 1,
           physicalConnection: physical,
         });
-        const epoch = 'a'.repeat(64);
+        const epoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
         await dispatch.readiness!(physical, Buffer.from(JSON.stringify({ physicalEpoch: epoch })), {
           ...target,
           coreDb,
@@ -1623,7 +1636,7 @@ describe('authoritative NanoHost session dispatch', () => {
         );
         for (const mismatch of [
           { ...expectation, requestId: 'c'.repeat(64) },
-          { ...expectation, originPhysicalEpoch: 'd'.repeat(64) },
+          { ...expectation, originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-dddddddddddd' },
         ])
           expect(() => dispatch.expectResultOnly!([mismatch])).toThrow(/conflict|pending|origin/i);
 
@@ -1772,8 +1785,11 @@ describe('authoritative NanoHost session dispatch', () => {
         return { status: responseHeaders[':status'], body: Buffer.concat(chunks).toString() };
       };
       expect(
-        (await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'e'.repeat(64) }))
-          .status
+        (
+          await post('/api/nanohost/transport/session/readiness', {
+            physicalEpoch: 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee',
+          })
+        ).status
       ).toBe(204);
       for (const operation of NANO_HOST_EFFECT_OPERATIONS) {
         const path = `/api/nanohost/transport/effects/${operation}`;
@@ -2190,13 +2206,17 @@ describe('authoritative NanoHost session dispatch', () => {
       );
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
       await expect(
         dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'b'.repeat(64) })),
+          Buffer.from(
+            JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb' })
+          ),
           target
         )
       ).rejects.toThrow(/physical Epoch changed/i);
@@ -2288,7 +2308,9 @@ describe('authoritative NanoHost session dispatch', () => {
     await expect(
       readiness.readiness(
         retiredHandle,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) }))
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        )
       )
     ).rejects.toThrow(/native|connection|authoritative|fenc/i);
 
@@ -2340,7 +2362,7 @@ describe('authoritative NanoHost session dispatch', () => {
       identityId: 'continuation',
       targetId: 'continuation',
     };
-    const epoch = 'a'.repeat(64);
+    const epoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
     let acceptConnection: ((connection: object) => void) | undefined;
     const server = createHttp2Server((request, response) => {
       const connection = readNanoHostPhysicalConnectionContext(request);
@@ -2621,7 +2643,9 @@ describe('authoritative NanoHost session dispatch', () => {
       ).toBe('authoritative');
       await dispatch.readiness?.(
         firstPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
 
@@ -2672,7 +2696,9 @@ describe('authoritative NanoHost session dispatch', () => {
       authority.fencePredecessor(target.identityId, 1);
       await dispatch.readiness?.(
         successorPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
       await expect(
@@ -2844,7 +2870,9 @@ describe('authoritative NanoHost session dispatch', () => {
       authority.fencePredecessor(target.identityId, 2);
       await dispatch.readiness?.(
         thirdPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
 
@@ -2943,7 +2971,7 @@ describe('authoritative NanoHost session dispatch', () => {
           },
           {
             kind: 'sandbox.delete',
-            originPhysicalEpoch: 'a'.repeat(64),
+            originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
             requestId: '6'.repeat(64),
           },
         ])
@@ -2971,7 +2999,7 @@ describe('authoritative NanoHost session dispatch', () => {
       const unknownOutcome = dispatch.expectResultOnly!([
         {
           kind: 'sandbox.delete',
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
           requestId: unknownRequestId,
         },
       ]).then(
@@ -2999,7 +3027,9 @@ describe('authoritative NanoHost session dispatch', () => {
       authority.fencePredecessor(target.identityId, 3);
       await dispatch.readiness?.(
         fourthPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
 
@@ -3073,7 +3103,9 @@ describe('authoritative NanoHost session dispatch', () => {
       ).toBe('authoritative');
       await dispatch.readiness?.(
         firstPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
 
@@ -3106,12 +3138,12 @@ describe('authoritative NanoHost session dispatch', () => {
       const cleanupOutcome = dispatch.expectResultOnly!([
         {
           kind: 'bridge.close',
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
           requestId: '7'.repeat(64),
         },
         {
           kind: 'sandbox.delete',
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
           requestId: '8'.repeat(64),
         },
       ]).catch((error: unknown) => error);
@@ -3142,7 +3174,9 @@ describe('authoritative NanoHost session dispatch', () => {
       authority.fencePredecessor(target.identityId, 1);
       await dispatch.readiness?.(
         successorPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
 
@@ -3178,7 +3212,9 @@ describe('authoritative NanoHost session dispatch', () => {
       ).toBe('authoritative');
       await dispatch.readiness?.(
         freshPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
 
@@ -3331,7 +3367,9 @@ describe('authoritative NanoHost session dispatch', () => {
       const firstPhysical = await connect(1);
       await dispatch.readiness?.(
         firstPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         target
       );
       const staleRequestId = '1'.repeat(64);
@@ -3352,7 +3390,9 @@ describe('authoritative NanoHost session dispatch', () => {
       const secondPhysical = await connect(2);
       await dispatch.readiness?.(
         secondPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'b'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb' })
+        ),
         target
       );
       await expect(dispatch.poll(secondPhysical, 'image.inspect')).resolves.toBeNull();
@@ -3371,7 +3411,9 @@ describe('authoritative NanoHost session dispatch', () => {
       const thirdPhysical = await connect(3);
       await dispatch.readiness?.(
         thirdPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'b'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb' })
+        ),
         target
       );
       await expect(dispatch.poll(thirdPhysical, 'image.inspect')).resolves.toMatchObject({
@@ -3422,7 +3464,7 @@ describe('authoritative NanoHost session dispatch', () => {
       identityId: enrolled.identityId,
       targetId: 'native-session-fixture',
     };
-    const physicalEpoch = 'a'.repeat(64);
+    const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
     const writeReceipt = (write: (sqlite: Database.Database) => void) => {
       const sqlite = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
         fileMustExist: true,
@@ -3888,7 +3930,7 @@ async function privateLoginDispatchFixture(
     identityId: nanoHost.identityId,
     targetId: 'private-login',
   };
-  const epoch = 'a'.repeat(64);
+  const epoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
   const app = new Hono<{ Variables: AuthVariables }>();
   let forwarded = 0;
   app.post('/api/worker-control/harness/login', (c) => {
@@ -4061,7 +4103,7 @@ it.each(['sandbox.create', 'sandbox.delete'] as const)(
         consumeResult: consume,
       };
       const stale = restarted.expectResultOnly!([
-        { ...newExpectation, originPhysicalEpoch: 'b'.repeat(64) },
+        { ...newExpectation, originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb' },
       ]);
       await expect(
         restarted.result(f.physical(), kind, { ...result, requestId: reference.requestId })
@@ -4364,7 +4406,9 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
         return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
       };
       expect(
-        await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) })
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+        })
       ).toEqual({ status: 204, body: '' });
       const requestId = '1'.padStart(64, '0');
       const sandboxId = 'sandbox-wait-case';
