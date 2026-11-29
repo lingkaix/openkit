@@ -11,6 +11,10 @@ import {
   RuntimeTargetRefusal,
 } from '../storage/runtime-target-codecs.js';
 
+/** Canonical Host runtime identity; connection generations and old digests are not epochs. */
+const hostEpochPattern =
+  /^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
 /** Expected cleanup exclusion while the matching target lacks fresh replacement Epoch proof. */
 export class NanoHostCleanupFencePendingError extends Error {
   /** Preserves the existing refusal; this diagnostic marker supplies no cleanup or release proof. */
@@ -505,7 +509,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
     );
   }
   if (
-    (row.ready === 1 && (!row.physical_epoch || !/^[0-9a-f]{64}$/.test(row.physical_epoch))) ||
+    (row.ready === 1 && (!row.physical_epoch || !hostEpochPattern.test(row.physical_epoch))) ||
     (row.ready === 0 && row.physical_epoch !== null)
   ) {
     throw new RuntimeTargetRefusal(
@@ -528,7 +532,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
 
 /** Validates one live physical Epoch witness and rejects the reserved cutover marker. */
 export function requireNanoHostPhysicalEpoch(value: string): string {
-  if (!/^[0-9a-f]{64}$/.test(value)) {
+  if (!hostEpochPattern.test(value)) {
     throw new RuntimeTargetRefusal('NanoHost physical Epoch witness is invalid.');
   }
   return value;

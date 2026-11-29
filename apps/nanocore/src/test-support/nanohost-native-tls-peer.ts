@@ -130,7 +130,7 @@ app.use('/api/nanohost/transport/session/readiness', async (context, next) => {
   assert(target);
   assert.equal(context.res.status, 204);
   assert.equal(target?.ready, true);
-  assert.equal(target?.physicalEpoch, 'a'.repeat(64));
+  assert.equal(target?.physicalEpoch, 'hepoch_019af584-8888-7abc-8123-456789abcdef');
   assert.equal(negotiatedProtocol, 'h2');
   assert(target.connectionGeneration > 0);
   process.stdout.write(

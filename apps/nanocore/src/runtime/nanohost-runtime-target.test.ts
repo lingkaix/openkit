@@ -42,8 +42,8 @@ import {
 } from './nanohost-runtime-target.js';
 
 const targetId = 'runtime-target-test';
-const physicalEpochA = 'a'.repeat(64);
-const physicalEpochB = 'b'.repeat(64);
+const physicalEpochA = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
+const physicalEpochB = 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb';
 
 type TargetOwner = ReturnType<typeof openNanoHostTestOwner>;
 
@@ -221,6 +221,57 @@ describe('durable NanoHost RuntimeTarget authority', () => {
       ready: false,
       physicalEpoch: null,
     });
+  });
+
+  it('rejects old digests and wrong Host epoch kinds without changing readiness', async () => {
+    const owner = openNanoHostTestOwner();
+    const allocated = await allocateTarget(owner, {
+      deploymentId: 'deployment-test',
+      identityId: 'nanohost-test',
+      observedAt: '2026-08-10T00:00:00.000Z',
+      targetId,
+    });
+    expect(allocated.physicalEpoch).toBeNull();
+    const invalid = [
+      'a'.repeat(64),
+      `hepoch_${'a'.repeat(64)}`,
+      'sbxi_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+      'hepoch_019af584-8888-4abc-8123-aaaaaaaaaaaa',
+      'hepoch_019af584-8888-7abc-c123-aaaaaaaaaaaa',
+      'hepoch_019AF584-8888-7ABC-8123-AAAAAAAAAAAA',
+      'hepoch_019af58488887abc8123aaaaaaaaaaaa',
+    ];
+    for (const physicalEpoch of invalid) {
+      await expect(
+        markTargetReady(owner, {
+          ...allocated,
+          freshEmpty: true,
+          observedAt: '2026-08-10T00:00:01.000Z',
+          physicalEpoch,
+          predecessorFenced: true,
+          ready: true,
+        })
+      ).rejects.toThrow(/Epoch witness is invalid/);
+      expect(getNanoHostRuntimeTarget(owner, targetId)).toEqual(allocated);
+    }
+    const ready = await markTargetReady(owner, {
+      ...allocated,
+      freshEmpty: true,
+      observedAt: '2026-08-10T00:00:01.000Z',
+      physicalEpoch: physicalEpochA,
+      predecessorFenced: true,
+      ready: true,
+    });
+    for (const physicalEpoch of invalid) {
+      await expect(
+        markTargetReady(owner, {
+          ...ready,
+          observedAt: '2026-08-10T00:00:02.000Z',
+          physicalEpoch,
+        })
+      ).rejects.toThrow(/Epoch witness is invalid/);
+      expect(getNanoHostRuntimeTarget(owner, targetId)).toEqual(ready);
+    }
   });
 
   it('preserves one physical Epoch across reconnect readiness and rejects a changed witness in one ready generation', async () => {
@@ -699,7 +750,7 @@ async function retainBootTarget(fixture: ReturnType<typeof createTargetBootFixtu
         ready: true,
         freshEmpty: true,
         predecessorFenced: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
       })
     ).resolves.toMatchObject({ state: 'ready', value: { ready: true } });
   await shutdownControlStoreWorkerClient();

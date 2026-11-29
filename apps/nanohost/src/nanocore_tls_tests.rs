@@ -191,7 +191,12 @@ async fn assert_native_tls_ready(fragment: bool) {
             &context,
             &presentation,
             None,
-            (&"a".repeat(64), startup_deadline, None, || Ok(None)),
+            (
+                "hepoch_019af584-8888-7abc-8123-456789abcdef",
+                startup_deadline,
+                None,
+                || Ok(None),
+            ),
             |generation, _| async move {
                 assert!(generation > 0, "dispatch requires authenticated readiness");
                 Ok(())
@@ -302,7 +307,12 @@ async fn assert_silent_startup<IO: AsyncRead + AsyncWrite + Unpin + Send + 'stat
             &context,
             &presentation,
             reconnect_after,
-            (&"a".repeat(64), startup_deadline, None, || Ok(None)),
+            (
+                "hepoch_019af584-8888-7abc-8123-456789abcdef",
+                startup_deadline,
+                None,
+                || Ok(None),
+            ),
             |_, _| async { panic!("silent peer cannot reach readiness") },
         ),
     )
@@ -373,7 +383,12 @@ async fn ready_session_outlives_startup_deadline() {
         &context,
         &presentation,
         None,
-        (&"a".repeat(64), startup_deadline, None, || Ok(None)),
+        (
+            "hepoch_019af584-8888-7abc-8123-456789abcdef",
+            startup_deadline,
+            None,
+            || Ok(None),
+        ),
         |_, _| async {
             tokio::time::sleep(Duration::from_secs(121)).await;
             Ok(())

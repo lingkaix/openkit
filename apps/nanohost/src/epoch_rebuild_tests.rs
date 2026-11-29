@@ -31,10 +31,143 @@ impl Drop for FixtureRoot {
     }
 }
 
+/// Starts the real four-member runtime with all writable state under the fixture root.
+pub(crate) fn start_runtime(root: &std::path::Path) -> EpochCoordinator {
+    let plan = EpochPlan::fresh(
+        &root.join("state"),
+        &root.join("run"),
+        std::path::Path::new("/usr/lib/openkit/openshell-gateway"),
+        &["1.1.1.1".parse().unwrap()],
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("state")).unwrap();
+    fs::create_dir_all(root.join("run")).unwrap();
+    let mut images = Some(
+        crate::image_store::ImageStore::open(root.join("images"), plan.epoch_root(), &[]).unwrap(),
+    );
+    let mut docker = Some(crate::epoch_coordinator::DockerImageBackend::new(
+        plan.docker_socket().to_path_buf(),
+    ));
+    let mut volumes = Some(crate::persistent_volume::tests::test_store(
+        &root.join("volumes"),
+    ));
+    EpochCoordinator::start(
+        &plan,
+        crate::openshell_client::NanoHostOpenShellClient::new(
+            plan.gateway_endpoint(),
+            plan.gateway_auth_path().to_path_buf(),
+        ),
+        EpochEvidenceWriter::new(root.join("reports")).unwrap(),
+        &mut images,
+        &mut docker,
+        &mut volumes,
+        tokio::time::Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap_or_else(|fault| {
+        let readiness: Vec<_> = fs::read_dir(root.join("reports"))
+            .unwrap()
+            .map(|entry| {
+                let report: serde_json::Value =
+                    serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap();
+                report["fields"]["readiness"].clone()
+            })
+            .collect();
+        panic!("real runtime start failed: {fault:?}; readiness stages={readiness:?}")
+    })
+}
+
+/// Samples two real readiness exchanges, then drops the session owner to stop its runtime.
+async fn sample_runtime_readiness(root: &std::path::Path, coordinator: EpochCoordinator) -> String {
+    let epoch = coordinator.physical_epoch().to_owned();
+    let uuid =
+        uuid::Uuid::parse_str(epoch.strip_prefix("hepoch_").expect("typed Host epoch")).unwrap();
+    assert_eq!(uuid.get_version_num(), 7);
+    assert_eq!(uuid.get_variant(), uuid::Variant::RFC4122);
+    for _ in 0..3 {
+        assert_eq!(coordinator.physical_epoch(), epoch);
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inputs =
+        loopback_session_inputs(root, &format!("http://{}", listener.local_addr().unwrap()));
+    let host = crate::run_sessions(
+        inputs,
+        coordinator,
+        None,
+        tokio::time::Instant::now() + Duration::from_secs(60),
+    );
+    tokio::pin!(host);
+    for generation in 1..=2 {
+        let (socket, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before admission: {}", result.unwrap_err()),
+            socket = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => socket.unwrap().unwrap(),
+        };
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(ready_peer(socket, ready_tx, generation));
+        let ready = tokio::select! {
+            result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
+            ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
+        };
+        assert_eq!(ready, serde_json::json!({"physicalEpoch": epoch}));
+        peer.abort();
+        assert!(peer.await.unwrap_err().is_cancelled());
+    }
+    epoch
+}
+
+/// A2.1 samples identity repeatedly from a real start, not the collection fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a2_1_real_runtime_issues_one_typed_epoch() {
+    let root = FixtureRoot::new();
+    let before = crate::epoch_coordinator::runtime_start_counts();
+    let coordinator = start_runtime(&root.0);
+    sample_runtime_readiness(&root.0, coordinator).await;
+    let after = crate::epoch_coordinator::runtime_start_counts();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+    eprintln!(
+        "A2.1 actual runtime starts={} epoch issuances={}",
+        after.0 - before.0,
+        after.1 - before.1
+    );
+}
+
+/// A2.3 actual stop and restart with the same configuration creates a new runtime identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a2_3_real_restart_issues_distinct_epoch() {
+    let root = FixtureRoot::new();
+    let before = crate::epoch_coordinator::runtime_start_counts();
+    let first = start_runtime(&root.0);
+    let first_epoch = first.physical_epoch().to_owned();
+    assert_eq!(sample_runtime_readiness(&root.0, first).await, first_epoch);
+    let second = start_runtime(&root.0);
+    let second_epoch = second.physical_epoch().to_owned();
+    assert_eq!(
+        sample_runtime_readiness(&root.0, second).await,
+        second_epoch
+    );
+    assert_ne!(
+        first_epoch, second_epoch,
+        "new runtime must have a different epoch"
+    );
+    for epoch in [&first_epoch, &second_epoch] {
+        let id =
+            uuid::Uuid::parse_str(epoch.strip_prefix("hepoch_").expect("typed epoch")).unwrap();
+        assert_eq!(id.get_version_num(), 7);
+        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+    }
+    let after = crate::epoch_coordinator::runtime_start_counts();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 2));
+    eprintln!(
+        "A2.3 actual runtime starts={} epoch issuances={}",
+        after.0 - before.0,
+        after.1 - before.1
+    );
+}
+
 /// Uses the real admission/readiness wire and reports only the first post-readiness poll.
 async fn ready_peer(
     socket: tokio::net::TcpStream,
     ready: tokio::sync::oneshot::Sender<serde_json::Value>,
+    generation: u64,
 ) {
     let mut connection = h2::server::handshake(socket).await.unwrap();
     let mut readiness = None;
@@ -71,7 +204,7 @@ async fn ready_peer(
                 .send_data(
                     bytes::Bytes::from(
                         serde_json::to_vec(&serde_json::json!({
-                            "connectionGeneration": 1, "deploymentId": "deployment-main",
+                            "connectionGeneration": generation, "deploymentId": "deployment-main",
                             "identityId": "integration_nanohost_main", "mayCarryWork": true,
                             "role": "authoritative"
                         }))
@@ -209,7 +342,7 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
         socket = listener.accept() => socket.unwrap(),
     };
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let peer = tokio::spawn(ready_peer(socket, ready_tx));
+    let peer = tokio::spawn(ready_peer(socket, ready_tx, 1));
     let ready = tokio::select! {
         result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
         ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
@@ -314,7 +447,7 @@ async fn startup_core_outage_across_three_processes_recovers_after_400_seconds()
             socket = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => socket.unwrap().unwrap(),
         };
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let peer = tokio::spawn(ready_peer(socket, ready_tx));
+        let peer = tokio::spawn(ready_peer(socket, ready_tx, 1));
         let ready = tokio::select! {
             result = &mut host => panic!("Host ended before fresh readiness: {}", result.unwrap_err()),
             ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),

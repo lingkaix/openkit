@@ -1442,11 +1442,14 @@ impl std::fmt::Display for OuterSessionFailure {
 }
 
 /// Returns whether one physical Epoch witness has the exact closed wire grammar.
-fn is_physical_epoch(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+pub(crate) fn is_physical_epoch(value: &str) -> bool {
+    value.strip_prefix("hepoch_").is_some_and(|suffix| {
+        uuid::Uuid::parse_str(suffix).is_ok_and(|id| {
+            id.get_version_num() == 7
+                && id.get_variant() == uuid::Variant::RFC4122
+                && id.hyphenated().to_string() == suffix
+        })
+    })
 }
 
 /// Classifies a TLS processing failure before H2 erases its typed I/O source.
@@ -5827,8 +5830,7 @@ mod tests {
         NotRequested,
     }
 
-    const TEST_PHYSICAL_EPOCH: &str =
-        "1111111111111111111111111111111111111111111111111111111111111111";
+    const TEST_PHYSICAL_EPOCH: &str = "hepoch_019af584-8888-7abc-8123-456789abcdef";
 
     fn scripted_outer_server(
         generation: u64,
@@ -6430,6 +6432,13 @@ mod tests {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sbxi_019af584-8888-7abc-8123-456789abcdef",
+            "hepoch_019af584-8888-4abc-8123-456789abcdef",
+            "hepoch_019af584-8888-7abc-c123-456789abcdef",
+            "hepoch_019AF584-8888-7ABC-8123-456789ABCDEF",
+            "hepoch_019af58488887abc8123456789abcdef",
+            "hepoch_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ] {
             let (client_io, _server_io) = tokio::io::duplex(4096);
             let (context, presentation) = test_outer_credentials();
