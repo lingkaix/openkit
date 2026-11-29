@@ -30,7 +30,10 @@ import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  enrollAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import {
@@ -294,6 +297,88 @@ describe('durable NanoHost RuntimeTarget authority', () => {
 });
 
 describe('configured NanoHost RuntimeTarget redacted status', () => {
+  it('keeps a real issued Host separate from its configured target key and refuses other target or deployment observations', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-issued-target-status-'));
+    const coreDb = openCoreDb(dataRoot);
+    targetBootFixtures.push({ coreDb, dataRoot });
+    applyMigrations(coreDb);
+    const storage = await openAdmittedTestNanoHost(coreDb);
+    const issued = await enrollAdmittedTestNanoHost(coreDb, storage);
+    const config = { identityId: 'configured-runtime-target', deploymentId: issued.deploymentId };
+    expect(issued.identityId === config.identityId).toBe(false);
+    const allocation = await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
+      kind: 'allocate',
+      identityId: issued.identityId,
+      deploymentId: issued.deploymentId,
+      targetId: config.identityId,
+      observedAt: '2026-08-10T00:00:00.000Z',
+    });
+    if (allocation.state !== 'ready' || !allocation.value)
+      throw new Error('Fixture allocation unavailable.');
+    const readNanoHostTarget = createNanoHostCoreReads(storage.value.owner).readTarget;
+    const input = {
+      coreDb: undefined,
+      readNanoHostTarget,
+      mode: 'server' as const,
+      nanoHostConfig: config,
+    };
+    const unready = readConfiguredNanoHostRuntimeTargetStatus(input);
+    expect(unready.ok).toBe(true);
+    if (!unready.ok) throw new Error('Configured issued Host observation unavailable.');
+    expect(unready.status.identityId === issued.identityId).toBe(true);
+    expect(unready.status.deploymentId === issued.deploymentId).toBe(true);
+    expect(unready.status.connectionGeneration).toBe(1);
+    expect(unready.status.ready).toBe(false);
+    expect(unready.status.physicalEpoch).toBeNull();
+    const publication = await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
+      kind: 'ready',
+      targetId: config.identityId,
+      identityId: issued.identityId,
+      deploymentId: issued.deploymentId,
+      connectionGeneration: allocation.value.connectionGeneration,
+      freshEmpty: true,
+      predecessorFenced: true,
+      ready: true,
+      physicalEpoch: physicalEpochA,
+      observedAt: '2026-08-10T00:00:01.000Z',
+    });
+    if (publication.state !== 'ready') throw new Error('Fixture readiness was not acknowledged.');
+    const ready = readConfiguredNanoHostRuntimeTargetStatus(input);
+    expect(ready.ok).toBe(true);
+    if (!ready.ok) throw new Error('Ready issued Host observation unavailable.');
+    expect(ready.status.identityId === issued.identityId).toBe(true);
+    expect(ready.status.connectionGeneration).toBe(1);
+    expect(ready.status.ready).toBe(true);
+    expect(ready.status.physicalEpoch).toBe(physicalEpochA);
+    const row = readNanoHostTarget(config.identityId);
+    if (row.state !== 'ready' || !row.value) throw new Error('Allocated fixture row unavailable.');
+    expect(
+      readConfiguredNanoHostRuntimeTargetStatus({
+        ...input,
+        readNanoHostTarget: () => ({
+          state: 'ready',
+          value: { ...row.value!, targetId: 'other-target' },
+        }),
+      })
+    ).toMatchObject({ ok: false, code: 'nanohost_runtime_target_not_found', httpStatus: 404 });
+    expect(
+      readConfiguredNanoHostRuntimeTargetStatus({
+        ...input,
+        nanoHostConfig: { ...config, deploymentId: testEntityId('dep', 'different-observation') },
+      })
+    ).toMatchObject({ ok: false, code: 'nanohost_runtime_target_not_found', httpStatus: 404 });
+    await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
+      kind: 'restart',
+      observedAt: '2026-08-10T00:00:02.000Z',
+    });
+    const restarted = readConfiguredNanoHostRuntimeTargetStatus(input);
+    expect(restarted.ok).toBe(true);
+    if (!restarted.ok) throw new Error('Restarted issued Host observation unavailable.');
+    expect(restarted.status.identityId === issued.identityId).toBe(true);
+    expect(restarted.status.ready).toBe(false);
+    expect(restarted.status.physicalEpoch).toBeNull();
+  });
+
   it('returns ready, unready, and missing results with the stored physicalEpoch', async () => {
     expect(
       readConfiguredNanoHostRuntimeTargetStatus({ coreDb: undefined, mode: 'local' })

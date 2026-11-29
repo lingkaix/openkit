@@ -342,6 +342,8 @@ export function createNanoHostOperationImplementations({
           )
           .get(config.deploymentId) as { identity_id: string } | undefined
     );
+    if (registration && !isEntityId('host', registration.identity_id))
+      return failure('NanoHost registration binding conflicts.', 'nanohost_binding_conflict', 409);
     return registration ? { ...config, identityId: registration.identity_id } : config;
   }
 

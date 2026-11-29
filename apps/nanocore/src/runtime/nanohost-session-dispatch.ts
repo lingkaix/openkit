@@ -13,7 +13,7 @@ import {
   DOCKERFILE_INPUT_MAX_BYTES,
   WorkerCredentialBindingsSchema,
 } from '@openkit/config-schema';
-import { type ActorRef, ActorRefSchema } from '@openkit/protocol';
+import { type ActorRef, ActorRefSchema, isEntityId } from '@openkit/protocol';
 import {
   createPrivateTree,
   ensureCanonicalDirectoryAsync,
@@ -1638,6 +1638,10 @@ export function createNanoHostSessionDispatch(
       if (!runtimeTarget) {
         throw new Error('NanoHost RuntimeTarget readiness composition is unavailable.');
       }
+      if (
+        input.sessionAuthority.connectionIdentityId(physicalConnection) !== runtimeTarget.identityId
+      )
+        throw effectTransportError(503, 'NanoHost readiness physical Host binding is unavailable.');
       const connectionGeneration = input.sessionAuthority.connectionGeneration(physicalConnection);
       if (connectionGeneration === null) {
         throw new Error('NanoHost readiness connection generation is unavailable.');
@@ -2638,17 +2642,40 @@ export function registerNanoHostSessionSemanticRoutes(
         throw new Error('NanoHost readiness dispatcher is unavailable.');
       }
       const body = new Uint8Array(await context.req.arrayBuffer());
-      if (!input.coreDb || !input.nanoHostConfig) {
+      if (!input.coreDb || !input.nanoHostConfig || input.nativeStorage?.state !== 'ready') {
         throw new Error('NanoHost RuntimeTarget readiness composition is unavailable.');
       }
+      const config = input.nanoHostConfig;
+      const binding = input.nativeStorage.value.owner.read((sqlite) => ({
+        registration: sqlite
+          .prepare(
+            'SELECT identity_id, deployment_id, status FROM nanohost_integration_identities WHERE deployment_id = ?'
+          )
+          .get(config.deploymentId) as
+          | { identity_id: string; deployment_id: string; status: string }
+          | undefined,
+        target: getNanoHostRuntimeTarget({ sqlite }, config.identityId),
+      }));
+      if (binding.state !== 'ready')
+        throw new Error('NanoHost RuntimeTarget readiness binding is unavailable.');
+      const { registration, target } = binding.value;
+      // The configured key locates the allocation; only its active registration proves the Host.
+      if (
+        !registration ||
+        registration.status !== 'active' ||
+        !isEntityId('host', registration.identity_id) ||
+        !target ||
+        target.identityId !== registration.identity_id ||
+        target.deploymentId !== registration.deployment_id ||
+        target.deploymentId !== config.deploymentId
+      )
+        throw new Error('NanoHost RuntimeTarget readiness binding conflicts.');
       await input.dispatch.readiness(physicalConnection, body, {
         coreDb: input.coreDb,
-        deploymentId: input.nanoHostConfig.deploymentId,
-        identityId: input.nanoHostConfig.identityId,
-        targetId: input.nanoHostConfig.identityId,
-        ...(input.nativeStorage?.state === 'ready'
-          ? { nativeStorage: input.nativeStorage.value }
-          : {}),
+        deploymentId: registration.deployment_id,
+        identityId: registration.identity_id,
+        targetId: target.targetId,
+        nativeStorage: input.nativeStorage.value,
       });
       return context.body(null, 204);
     } catch (error) {

@@ -12,7 +12,7 @@ import { getRequestListener } from '@hono/node-server';
 import { InMemorySpanExporter } from '@opentelemetry/sdk-trace';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createOpenKitAccessTokenSecret } from '../auth/access-token.js';
 import { getLocalUserId } from '../auth/identity.js';
 import type { AuthVariables } from '../auth/middleware.js';
@@ -26,7 +26,7 @@ import {
   prepareNanoHostTransportWriter,
 } from '../auth/nanohost-transport-token-store.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { openCoreDb, serverStoragePath } from '../storage/db.js';
+import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
@@ -34,7 +34,10 @@ import {
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
 import { createHttpTelemetryMiddleware, shutdownTelemetry, startTelemetry } from '../telemetry.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  enrollAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
@@ -69,7 +72,7 @@ import {
 } from './worker-image-settlements-records.js';
 
 function allocateDispatchTarget(
-  fixture: ReturnType<typeof openNanoHostTestOwner>,
+  fixture: { readonly storage: AdmittedNanoHostTransportStorage },
   {
     targetId,
     identityId,
@@ -77,7 +80,36 @@ function allocateDispatchTarget(
     observedAt,
   }: AllocateNanoHostRuntimeTargetConnectionGenerationInput
 ) {
-  return fixture.transition({ kind: 'allocate', targetId, identityId, deploymentId, observedAt });
+  return transitionAdmittedNanoHostRuntimeTarget(fixture.storage, {
+    kind: 'allocate',
+    targetId,
+    identityId,
+    deploymentId,
+    observedAt,
+  }).then((result) => {
+    if (result.state !== 'ready')
+      throw new Error('Fixture target allocation was not acknowledged.');
+    return result.value;
+  });
+}
+
+/** Keeps real Core enrollment separate from the configured scheduler key in private route fixtures. */
+async function enrollDispatchFixture(coreDb: CoreDb) {
+  const storage = await openAdmittedTestNanoHost(coreDb);
+  const enrolled = await enrollAdmittedTestNanoHost(coreDb, storage);
+  const sqlite = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+    fileMustExist: true,
+    readonly: true,
+  });
+  onTestFinished(() => {
+    sqlite.close();
+  });
+  return {
+    storage: storage.value,
+    sqlite,
+    identityId: enrolled.identityId,
+    deploymentId: enrolled.deploymentId,
+  };
 }
 
 /** Models an initiating owner for the test-only commands on the real routes. */
@@ -360,13 +392,17 @@ describe('authoritative NanoHost session dispatch', () => {
     'carries initiating context over native H2 independently of poll and export: %s',
     async (mode) => {
       const root = mkdtempSync(join(tmpdir(), 'openkit-effect-trace-'));
-      const nanoHost = openNanoHostTestOwner();
       const coreDb = openCoreDb(root);
       applyMigrations(coreDb);
+      const nanoHost = await enrollDispatchFixture(coreDb);
       const authority = createNanoHostTransportSessionAuthority();
       const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
       const exporter = new InMemorySpanExporter();
-      const target = { deploymentId: 'trace', identityId: 'trace', targetId: 'trace' };
+      const target = {
+        deploymentId: nanoHost.deploymentId,
+        identityId: nanoHost.identityId,
+        targetId: 'trace',
+      };
       await allocateDispatchTarget(nanoHost, {
         ...target,
         observedAt: new Date().toISOString(),
@@ -405,7 +441,7 @@ describe('authoritative NanoHost session dispatch', () => {
         app,
         coreDb,
         dispatch,
-        nanoHostConfig: target,
+        nanoHostConfig: { ...target, identityId: target.targetId },
         nativeStorage: { state: 'ready', value: nanoHost.storage },
       });
       registerNanoHostSessionEffectRoutes({ app, dispatch });
@@ -584,12 +620,16 @@ describe('authoritative NanoHost session dispatch', () => {
 
   it('carries bounded delete resource summaries without changing cleanup or receipt identity', async () => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-delete-resources-'));
-    const nanoHost = openNanoHostTestOwner();
     const coreDb = openCoreDb(root);
     applyMigrations(coreDb);
+    const nanoHost = await enrollDispatchFixture(coreDb);
     const authority = createNanoHostTransportSessionAuthority();
     const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
-    const target = { deploymentId: 'resources', identityId: 'resources', targetId: 'resources' };
+    const target = {
+      deploymentId: nanoHost.deploymentId,
+      identityId: nanoHost.identityId,
+      targetId: 'resources',
+    };
     await allocateDispatchTarget(nanoHost, {
       ...target,
       observedAt: new Date().toISOString(),
@@ -600,7 +640,7 @@ describe('authoritative NanoHost session dispatch', () => {
       app,
       coreDb,
       dispatch,
-      nanoHostConfig: target,
+      nanoHostConfig: { ...target, identityId: target.targetId },
       nativeStorage: { state: 'ready', value: nanoHost.storage },
     });
     registerNanoHostSessionEffectRoutes({ app, dispatch });
@@ -787,14 +827,14 @@ describe('authoritative NanoHost session dispatch', () => {
 
   it('carries strict directory and executable Skill imports over native H2', async () => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-skill-import-h2-'));
-    const nanoHost = openNanoHostTestOwner();
     const coreDb = openCoreDb(root);
     applyMigrations(coreDb);
+    const nanoHost = await enrollDispatchFixture(coreDb);
     const authority = createNanoHostTransportSessionAuthority();
     const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
     const target = {
-      deploymentId: 'skill-import',
-      identityId: 'skill-import',
+      deploymentId: nanoHost.deploymentId,
+      identityId: nanoHost.identityId,
       targetId: 'skill-import',
     };
     await allocateDispatchTarget(nanoHost, {
@@ -807,7 +847,7 @@ describe('authoritative NanoHost session dispatch', () => {
       app,
       coreDb,
       dispatch,
-      nanoHostConfig: target,
+      nanoHostConfig: { ...target, identityId: target.targetId },
       nativeStorage: { state: 'ready', value: nanoHost.storage },
     });
     registerNanoHostSessionEffectRoutes({ app, dispatch });
@@ -1380,19 +1420,23 @@ describe('authoritative NanoHost session dispatch', () => {
   });
 
   it('keeps current-epoch result-only cleanup pending after a live connection completed a poll', async () => {
-    const nanoHost = openNanoHostTestOwner();
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-live-cleanup-poll-')));
     applyMigrations(coreDb);
+    const nanoHost = await enrollDispatchFixture(coreDb);
     const authority = createNanoHostTransportSessionAuthority();
     const dispatch = createFixtureDispatch({
       coreDb,
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       sessionAuthority: authority,
     });
-    const target = { deploymentId: 'live-cleanup', identityId: 'live-cleanup' };
+    const target = {
+      deploymentId: nanoHost.deploymentId,
+      identityId: nanoHost.identityId,
+      targetId: 'live-cleanup',
+    };
     await allocateDispatchTarget(nanoHost, {
       ...target,
-      targetId: target.identityId,
+      targetId: target.targetId,
       observedAt: new Date().toISOString(),
     });
     const app = new Hono<{ Variables: AuthVariables }>();
@@ -1401,7 +1445,7 @@ describe('authoritative NanoHost session dispatch', () => {
       app,
       coreDb,
       dispatch,
-      nanoHostConfig: target,
+      nanoHostConfig: { ...target, identityId: target.targetId },
       nativeStorage: { state: 'ready', value: nanoHost.storage },
     });
     registerNanoHostSessionEffectRoutes({ app, dispatch });
@@ -1657,19 +1701,23 @@ describe('authoritative NanoHost session dispatch', () => {
   );
 
   it('polls every declared effect route while idle and admits additive baseline results', async () => {
-    const nanoHost = openNanoHostTestOwner();
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-collection-')));
     applyMigrations(coreDb);
+    const nanoHost = await enrollDispatchFixture(coreDb);
     const authority = createNanoHostTransportSessionAuthority();
     const dispatch = createFixtureDispatch({
       coreDb,
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       sessionAuthority: authority,
     });
-    const target = { deploymentId: 'collection', identityId: 'collection' };
+    const target = {
+      deploymentId: nanoHost.deploymentId,
+      identityId: nanoHost.identityId,
+      targetId: 'collection',
+    };
     await allocateDispatchTarget(nanoHost, {
       ...target,
-      targetId: target.identityId,
+      targetId: target.targetId,
       observedAt: new Date().toISOString(),
     });
     const app = new Hono<{ Variables: AuthVariables }>();
@@ -1678,7 +1726,7 @@ describe('authoritative NanoHost session dispatch', () => {
       app,
       coreDb,
       dispatch,
-      nanoHostConfig: target,
+      nanoHostConfig: { ...target, identityId: target.targetId },
       nativeStorage: { state: 'ready', value: nanoHost.storage },
     });
     registerNanoHostSessionEffectRoutes({ app, dispatch });
@@ -3153,6 +3201,78 @@ describe('authoritative NanoHost session dispatch', () => {
     }
   });
 
+  it('refuses a foreign Host readiness at the same generation without changing the allocated target', async () => {
+    const nanoHost = openNanoHostTestOwner();
+    const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-readiness-physical-host-')));
+    applyMigrations(coreDb);
+    const authority = createNanoHostTransportSessionAuthority();
+    const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
+    const target = {
+      coreDb,
+      nativeStorage: nanoHost.storage,
+      deploymentId: 'deployment-readiness-physical-host',
+      identityId: testEntityId('host', 'readiness-primary-host'),
+      targetId: 'configured-readiness-target',
+    };
+    await allocateDispatchTarget(nanoHost, {
+      ...target,
+      observedAt: '2026-09-11T00:00:00.000Z',
+    });
+    const before = getNanoHostRuntimeTarget(nanoHost, target.targetId);
+    const clients: ReturnType<typeof connectHttp2>[] = [];
+    let accept!: (physical: object) => void;
+    const server = createHttp2Server((request, response) => {
+      accept(readNanoHostPhysicalConnectionContext(request)!);
+      response.writeHead(204).end();
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing test listener.');
+      const physical = async (identityId: string) => {
+        const captured = new Promise<object>((resolve) => {
+          accept = resolve;
+        });
+        const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+        clients.push(client);
+        await once(client, 'connect');
+        const request = client.request({ ':path': '/' });
+        request.resume();
+        request.end();
+        const connection = await captured;
+        expect(
+          authority.admit({ identityId, connectionGeneration: 1, physicalConnection: connection })
+            .role
+        ).toBe('authoritative');
+        return connection;
+      };
+      const own = await physical(target.identityId);
+      const foreign = await physical(testEntityId('host', 'readiness-foreign-host'));
+      expect(authority.connectionGeneration(own)).toBe(1);
+      expect(authority.connectionGeneration(foreign)).toBe(1);
+      expect(authority.mayCarryWork(foreign)).toBe(true);
+      const body = new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) }));
+      await expect(dispatch.readiness!(foreign, body, target)).rejects.toThrow(
+        /physical Host binding/i
+      );
+      expect(getNanoHostRuntimeTarget(nanoHost, target.targetId)).toEqual(before);
+      await expect(dispatch.readiness!(own, body, target)).resolves.toBeUndefined();
+      expect(getNanoHostRuntimeTarget(nanoHost, target.targetId)).toMatchObject({
+        identityId: target.identityId,
+        targetId: target.targetId,
+        ready: true,
+        connectionGeneration: 1,
+      });
+    } finally {
+      for (const client of clients) client.destroy();
+      await authority.closeAllPhysicalConnections();
+      server.close();
+      await once(server, 'close');
+      coreDb.sqlite.close();
+    }
+  });
+
   it('never delivers a queued effect to a different physical Epoch', async () => {
     const nanoHost = openNanoHostTestOwner();
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-effect-epoch-origin-')));
@@ -3286,7 +3406,9 @@ describe('authoritative NanoHost session dispatch', () => {
     applyMigrations(coreDb);
     const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(coreDb) };
     const store = await createTestServerWorkStore(coreDb);
-    const { value: nanoHost } = await openAdmittedTestNanoHost(coreDb);
+    const nativeStorage = await openAdmittedTestNanoHost(coreDb);
+    const { value: nanoHost } = nativeStorage;
+    const enrolled = await enrollAdmittedTestNanoHost(coreDb, nativeStorage);
     const thread = await createTestServerThread(
       store,
       coreDb,
@@ -3297,8 +3419,8 @@ describe('authoritative NanoHost session dispatch', () => {
     const authority = createNanoHostTransportSessionAuthority();
     const target = {
       deploymentId: readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
-      identityId: 'host-image-retry',
-      targetId: 'host-image-retry',
+      identityId: enrolled.identityId,
+      targetId: 'native-session-fixture',
     };
     const physicalEpoch = 'a'.repeat(64);
     const writeReceipt = (write: (sqlite: Database.Database) => void) => {
@@ -3370,7 +3492,7 @@ describe('authoritative NanoHost session dispatch', () => {
       app,
       coreDb,
       dispatch,
-      nanoHostConfig: target,
+      nanoHostConfig: { ...target, identityId: target.targetId },
       nativeStorage: { state: 'ready', value: nanoHost },
     });
     registerNanoHostSessionEffectRoutes({ app, dispatch });
@@ -3518,54 +3640,35 @@ describe('authoritative NanoHost session dispatch', () => {
             expect((firstPhysical as { destroyed: boolean }).destroyed).toBe(true);
           } else {
             // The admitted decommission operation, through its production entry, owns the fence.
-            const slotRoot = mkdtempSync(join(tmpdir(), 'openkit-decommission-slots-'));
-            const material = createOpenKitAccessTokenSecret();
-            await enrollNanoHostTransportIdentity(nanoHost, {
-              deploymentId: target.deploymentId,
-              expiresAt: '2099-01-01T00:00:00.000Z',
-              now: new Date(),
-              ownerNanoHostIdentityId: target.identityId,
-              responsibleServerAdminActorId: actor.id,
-              secret: material,
-              tokenId: testEntityId('nhtok', 'decommission_operation'),
+            const operations = createNanoHostOperationImplementations({
+              coreDb,
+              mode: 'server',
+              sessionAuthority: authority,
+              nanoHostConfig: {
+                identityId: target.identityId,
+                deploymentId: target.deploymentId,
+                credentialSlots: enrolled.credentialSlots,
+              },
+              administratorTransport: {
+                storage: { state: 'ready', value: nanoHost },
+                // Same routing as the App: audits via Core, administrator stages via the Native owner.
+                submit: async (input) =>
+                  input.kind === 'lifecycle-audit' || input.kind === 'decommission-audit'
+                    ? (await prepareNanoHostTransportWriter(coreDb)).submit(input)
+                    : 'actor' in input && input.actor
+                      ? nanoHost.owner.administerTransport(input)
+                      : nanoHost.owner.transport(input),
+              },
             });
-            try {
-              const slot = (name: string) => ({
-                companionPath: join(slotRoot, `${name}.meta`),
-                secretPath: join(slotRoot, `${name}.token`),
-              });
-              const operations = createNanoHostOperationImplementations({
-                coreDb,
-                mode: 'server',
-                sessionAuthority: authority,
-                nanoHostConfig: {
-                  identityId: target.identityId,
-                  deploymentId: target.deploymentId,
-                  credentialSlots: { A: slot('A'), B: slot('B') },
-                },
-                administratorTransport: {
-                  storage: { state: 'ready', value: nanoHost },
-                  // Same routing as the App: audits via Core, administrator stages via the Native owner.
-                  submit: async (input) =>
-                    input.kind === 'lifecycle-audit' || input.kind === 'decommission-audit'
-                      ? (await prepareNanoHostTransportWriter(coreDb)).submit(input)
-                      : 'actor' in input && input.actor
-                        ? nanoHost.owner.administerTransport(input)
-                        : nanoHost.owner.transport(input),
-                },
-              });
-              await operations['nanohost.decommission'](
-                {},
-                {
-                  kind: 'public',
-                  actor: { kind: 'local', userId: actor.id },
-                  actorRef: { kind: 'user', id: actor.id },
-                  scope: { kind: 'server' },
-                }
-              );
-            } finally {
-              rmSync(slotRoot, { recursive: true, force: true });
-            }
+            await operations['nanohost.decommission'](
+              {},
+              {
+                kind: 'public',
+                actor: { kind: 'local', userId: actor.id },
+                actorRef: { kind: 'user', id: actor.id },
+                scope: { kind: 'server' },
+              }
+            );
           }
           // The exact generation no longer carries work, and decommission/restart name no successor.
           expect(authority.mayCarryWork(firstPhysical!)).toBe(false);
@@ -3774,14 +3877,15 @@ async function privateLoginDispatchFixture(
   } = {}
 ) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-private-login-dispatch-'));
-  const nanoHost = openNanoHostTestOwner();
   const coreDb = openCoreDb(root);
+  applyMigrations(coreDb);
+  const nanoHost = await enrollDispatchFixture(coreDb);
   const nativeStorage = options.withNativeStorage?.(nanoHost.storage) ?? nanoHost.storage;
   const authority = createNanoHostTransportSessionAuthority();
   const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
   const target = {
-    deploymentId: 'private-login',
-    identityId: 'private-login',
+    deploymentId: nanoHost.deploymentId,
+    identityId: nanoHost.identityId,
     targetId: 'private-login',
   };
   const epoch = 'a'.repeat(64);
@@ -3795,7 +3899,7 @@ async function privateLoginDispatchFixture(
     app,
     coreDb,
     dispatch,
-    nanoHostConfig: target,
+    nanoHostConfig: { ...target, identityId: target.targetId },
     nativeStorage: {
       state: 'ready',
       value: nativeStorage,
@@ -3832,7 +3936,6 @@ async function privateLoginDispatchFixture(
     return closing;
   };
   try {
-    applyMigrations(coreDb);
     await allocateDispatchTarget(nanoHost, {
       ...target,
       observedAt: new Date().toISOString(),
@@ -4184,12 +4287,15 @@ it('holds Harness close result and replay before the mixed deciding owner is att
 describe('private NanoHost Effect result route outside the owner acknowledgement wait', () => {
   it('accepts one sandbox.delete result at once while the owner acknowledgement is held', async () => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-result-wait-'));
-    const fixture = openNanoHostTestOwner();
     const coreDb = openCoreDb(root);
     applyMigrations(coreDb);
-    const target = { deploymentId: 'waitcase', identityId: 'waitcase', targetId: 'waitcase' };
-    await fixture.transition({
-      kind: 'allocate',
+    const fixture = await enrollDispatchFixture(coreDb);
+    const target = {
+      deploymentId: fixture.deploymentId,
+      identityId: fixture.identityId,
+      targetId: 'waitcase',
+    };
+    await allocateDispatchTarget(fixture, {
       ...target,
       observedAt: new Date().toISOString(),
     });
@@ -4220,7 +4326,7 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
       app,
       coreDb,
       dispatch,
-      nanoHostConfig: target,
+      nanoHostConfig: { ...target, identityId: target.targetId },
       nativeStorage: { state: 'ready', value: storage },
     });
     registerNanoHostSessionEffectRoutes({ app, dispatch });
