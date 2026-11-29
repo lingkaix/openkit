@@ -102,6 +102,7 @@ import {
   prepareVaultAdminAudit,
   recordVaultAdminAuditEvent,
   recordVaultAuditEvent,
+  vaultBindingRevocationResource,
 } from './vault-admin-audit-events.js';
 import {
   createVaultGrantRequestImplementations,
@@ -501,7 +502,10 @@ export function createVaultOperationImplementations(
           ...(input.requestId ? { requestId: input.requestId } : {}),
           actor: auditActor,
           action: operation,
-          resource: `workspace:${input.workspaceId}`,
+          resource:
+            operation === 'vault.binding-revoke' && typeof references.receiptId === 'string'
+              ? vaultBindingRevocationResource(references.receiptId)
+              : `workspace:${input.workspaceId}`,
           outcome: 'succeeded',
           summary: preferenceSkip
             ? `Governed Vault operation completed. Preferred Login grant ${preferenceSkip.preferredGrantId} for requirement ${preferenceSkip.requirementId} was skipped: ${preferenceSkip.reason}; selected grant ${preferenceSkip.selectedGrantId}.`

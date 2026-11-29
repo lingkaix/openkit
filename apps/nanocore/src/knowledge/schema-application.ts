@@ -30,6 +30,7 @@ import {
   readAuthorizedWorkspaceNotebookPagesSteps,
 } from '../retrieval-knowledge-adapter.js';
 import { readAgentEnvironmentPackageSnapshotInventory } from '../runtime/aep-snapshot-ledger.js';
+import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
 import {
   getCommandRequestRecordFromDb,
@@ -194,6 +195,15 @@ interface SchemaApplicationObservations {
   readonly revalidateSql: () => void;
   readonly revalidate: () => void;
   readonly close: () => void;
+  readonly readNativeBackendHandoff: (
+    attemptId: string
+  ) => ReturnType<typeof getWorkerBackendSession>;
+}
+
+interface SchemaHandoffReader {
+  readonly sqlite: WorkspaceDb['sqlite'];
+  readonly assertCurrent: () => void;
+  readonly close: () => void;
 }
 
 /**
@@ -208,7 +218,8 @@ interface SchemaApplicationObservations {
 function* observeSchemaApplicationInputs(
   workspaceDb: WorkspaceDb,
   coreReader: ReturnType<typeof openControlStoreProductReadHandle>,
-  scopeRefusals: ControlSchemaApplicationInput['facts']['scopeRefusals']
+  scopeRefusals: ControlSchemaApplicationInput['facts']['scopeRefusals'],
+  openNativeHandoff: (() => SchemaHandoffReader) | undefined
 ): Generator<void, SchemaApplicationObservations, void> {
   const { dataRoot, workspaceId } = workspaceDb;
   const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
@@ -224,6 +235,8 @@ function* observeSchemaApplicationInputs(
     readonly sqlite: WorkspaceDb['sqlite'];
   }> = [];
   const owned: Array<ReturnType<typeof openControlStoreProductReadHandle>> = [];
+  let native: { reader: SchemaHandoffReader; version: readonly number[] } | undefined;
+  let nativeUnavailable = false;
   let transferred = false;
   const identity = (path: string): string => {
     const entry = lstatSync(path, { bigint: true });
@@ -250,7 +263,47 @@ function* observeSchemaApplicationInputs(
       );
   };
   const close = () => {
+    if (native?.reader.sqlite.open) native.reader.close();
     for (const reader of owned) if (reader.sqlite.open) reader.close();
+  };
+  const readNativeBackendHandoff = (attemptId: string) => {
+    try {
+      const started = performance.now();
+      if (!native) {
+        const reader = openNativeHandoff?.();
+        if (!reader) throw new NotebookError('recovery_required');
+        try {
+          native = { reader, version: version(reader.sqlite) };
+        } catch (error) {
+          reader.close();
+          throw error;
+        }
+      }
+      const { reader } = native;
+      reader.assertCurrent();
+      const result = reader.sqlite
+        .transaction(() => getWorkerBackendSession(reader, attemptId))
+        .deferred();
+      reader.assertCurrent();
+      assertBudget(started);
+      return result;
+    } catch {
+      // Strict trace verification reports a missing handoff. Preserve a lost opening
+      // as its storage hold when the schema owner revalidates the read set.
+      nativeUnavailable = true;
+      return null;
+    }
+  };
+  const revalidateNative = () => {
+    if (nativeUnavailable) throw new NotebookError('recovery_required');
+    if (!native) return;
+    try {
+      native.reader.assertCurrent();
+    } catch {
+      throw new NotebookError('recovery_required');
+    }
+    if (!isDeepStrictEqual(version(native.reader.sqlite), native.version))
+      throw new NativeSchemaReadsetConflict();
   };
   try {
     const corePath = coreDbPath(dataRoot);
@@ -352,6 +405,7 @@ function* observeSchemaApplicationInputs(
     };
     const revalidateSql = () => {
       const started = performance.now();
+      revalidateNative();
       for (const observation of observers) {
         if (!isDeepStrictEqual(version(observation.sqlite), observation.version))
           throw new NativeSchemaReadsetConflict();
@@ -360,6 +414,7 @@ function* observeSchemaApplicationInputs(
     };
     const revalidate = () => {
       const started = performance.now();
+      revalidateNative();
       for (const observation of observers) {
         if (
           identity(observation.path) !== observation.identity ||
@@ -373,7 +428,7 @@ function* observeSchemaApplicationInputs(
       assertBudget(started);
     };
     transferred = true;
-    return { revalidateSql, revalidate, close };
+    return { revalidateSql, revalidate, close, readNativeBackendHandoff };
   } finally {
     if (!transferred) close();
   }
@@ -382,9 +437,10 @@ function* observeSchemaApplicationInputs(
 /** Decides the complete current Schema impact on the admitted Workspace connection, before the one capacity exchange. */
 export async function prepareNativeSchemaApplication(
   workspaceDb: WorkspaceDb,
-  input: ControlSchemaApplicationInput
+  input: ControlSchemaApplicationInput,
+  openNativeHandoff?: () => SchemaHandoffReader
 ): Promise<PreparedNativeSchemaApplication> {
-  const steps = nativeSchemaApplicationSteps(workspaceDb, input);
+  const steps = nativeSchemaApplicationSteps(workspaceDb, input, openNativeHandoff);
   try {
     for (;;) {
       const step = steps.next();
@@ -400,7 +456,8 @@ export async function prepareNativeSchemaApplication(
 /** Captures and computes through the existing owners, retaining values rather than a SQL cut. */
 function* nativeSchemaApplicationSteps(
   workspaceDb: WorkspaceDb,
-  input: ControlSchemaApplicationInput
+  input: ControlSchemaApplicationInput,
+  openNativeHandoff: (() => SchemaHandoffReader) | undefined
 ): Generator<void, PreparedNativeSchemaApplication, void> {
   const { request, requestActor, producer, receipt, candidateHead, facts } = input;
   const workspaceId = workspaceDb.workspaceId;
@@ -437,7 +494,8 @@ function* nativeSchemaApplicationSteps(
       observations = yield* observeSchemaApplicationInputs(
         workspaceDb,
         coreReader,
-        facts.scopeRefusals
+        facts.scopeRefusals,
+        openNativeHandoff
       );
     yield;
     const store = new FsStore({
@@ -477,6 +535,7 @@ function* nativeSchemaApplicationSteps(
         requestActor,
         actor: producer,
         reviewRequiredPageIds: facts.reviewRequiredPageIds,
+        readNativeBackendHandoff: observations!.readNativeBackendHandoff,
         request: {
           workspaceId,
           requestId: sourceRequestId,
@@ -597,17 +656,25 @@ function* nativeSchemaApplicationSteps(
       notebook: selected.notebook,
       scopeSchemaText: selected.scopeSchemaText,
       candidateSchemaText: request.schemaText,
+      readNativeBackendHandoff: observations!.readNativeBackendHandoff,
       pageScopeId: admission.pageScopeId!,
       registeredSources: admission.registeredSources,
       revalidate: function* () {
         revalidate();
-        yield* readAuthorizedWorkspaceNotebookPagesSteps({
-          workspaceId,
-          access,
-          dataRoot,
-          notebookRevision: selected.head.notebookCommit,
-          pageIds,
-        });
+        try {
+          yield* readAuthorizedWorkspaceNotebookPagesSteps({
+            workspaceId,
+            access,
+            dataRoot,
+            notebookRevision: selected.head.notebookCommit,
+            pageIds,
+            readNativeBackendHandoff: observations!.readNativeBackendHandoff,
+          });
+        } catch (error) {
+          // An invalidated Native observation is a storage hold, not a page denial.
+          observations!.revalidateSql();
+          throw error;
+        }
         for (const sourceId of sources)
           if (!(yield* knowledgeSourceAudienceReadableSteps({ workspaceId, access }, sourceId)))
             throw new OperationError(

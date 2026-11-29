@@ -9,7 +9,10 @@ import {
   TurnSchema,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { readVerifiedThreadWorkerContextTraceSteps } from '../context/worker-context-projection.js';
+import {
+  readVerifiedThreadWorkerContextTraceSteps,
+  type WorkerContextProjectionInput,
+} from '../context/worker-context-projection.js';
 import { resolveWorkspaceKnowledgeReferenceProofsSteps } from '../knowledge-source-authority.js';
 import type { FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
@@ -50,6 +53,7 @@ interface WorkspaceSchemaPreviewInput extends Omit<ParametersShape, 'revalidate'
   readonly store: FsStore;
   readonly workspaceDb: WorkspaceDb;
   readonly access: KnowledgeRetrievalAccess;
+  readonly readNativeBackendHandoff?: WorkerContextProjectionInput['readNativeBackendHandoff'];
   /** Admit both complete retained Proposal trees through the existing Notebook publication owner. */
   readonly admitProposal: (proposal: Proposal) => void | Generator<void, void, void>;
 }
@@ -129,6 +133,7 @@ export function* previewWorkspaceSchemaSteps(
           workspaceId: input.workspaceId,
           access: input.access,
           retrievalTraceRef: reference,
+          readNativeBackendHandoff: input.readNativeBackendHandoff,
         });
         return true;
       } catch (error) {
@@ -325,6 +330,7 @@ export function* previewWorkspaceSchemaSteps(
                 workspaceId: input.workspaceId,
                 notebookRevision: trace.notebookRevision,
                 pageIds: [...new Set(entries.map((entry) => entry.reference.objectId))],
+                readNativeBackendHandoff: input.readNativeBackendHandoff,
               });
               for (const entry of entries) {
                 const proof = proofs.get(entry.reference.objectId);
@@ -358,6 +364,7 @@ export function* previewWorkspaceSchemaSteps(
               store: input.store,
               workspaceDb: input.workspaceDb,
               threadId: thread.id,
+              readNativeBackendHandoff: input.readNativeBackendHandoff,
             });
             for (const { trace } of verified) {
               yield;

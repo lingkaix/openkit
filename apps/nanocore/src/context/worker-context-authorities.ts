@@ -20,6 +20,7 @@ import {
   readSchedulerAdmissionPagesForWorkspace,
 } from '../scheduler-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import { verifyTurnFileInput } from '../storage/workspace-file-records.js';
 import {
   listWorkspaceInputSnapshots,
@@ -43,6 +44,10 @@ export interface WorkerContextPackageAuthorityReaderInput {
   readonly store: FsStore;
   /** Workspace database that owns package, Goal, Material, and handoff authority. */
   readonly workspaceDb: WorkspaceDb;
+  /** Schema apply observes this one admitted Native peer through its own read set. */
+  readonly readNativeBackendHandoff?:
+    | ((attemptId: string) => ReturnType<typeof getWorkerBackendSession>)
+    | undefined;
 }
 
 /**
@@ -159,7 +164,13 @@ export function createWorkerContextPackageAuthorityStepReader(
   input: WorkerContextPackageAuthorityReaderInput
 ): WorkerContextPackageAuthorityStepReader {
   const { coreDb, store, workspaceDb } = input;
-  return workerContextAuthoritySteps(coreDb, store, workspaceDb, false);
+  return workerContextAuthoritySteps(
+    coreDb,
+    store,
+    workspaceDb,
+    false,
+    input.readNativeBackendHandoff
+  );
 }
 
 /** Shares the original scope check and callback bodies without capturing any collection at creation. */
@@ -167,7 +178,8 @@ function workerContextAuthoritySteps(
   coreDb: CoreDb,
   store: FsStore,
   workspaceDb: WorkspaceDb,
-  synchronousLeafReads: boolean
+  synchronousLeafReads: boolean,
+  readNativeBackendHandoff?: WorkerContextPackageAuthorityReaderInput['readNativeBackendHandoff']
 ): WorkerContextPackageAuthorityStepReader {
   const workspace = readOrNull(() => store.getWorkspace(workspaceDb.workspaceId));
   if (
@@ -281,7 +293,14 @@ function workerContextAuthoritySteps(
         if (leases.length !== 1) {
           return null;
         }
-        const session = getWorkerBackendSession(coreDb, leases[0]!.attemptId);
+        const attemptId = leases[0]!.attemptId;
+        const observed = readNativeBackendHandoff
+          ? { state: 'ready' as const, value: readNativeBackendHandoff(attemptId) }
+          : readNanoHostObservation(coreDb.dataRoot, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, attemptId)
+            );
+        if (observed.state !== 'ready') return null;
+        const session = observed.value;
         if (
           !session ||
           session.workspaceId !== workspaceId ||

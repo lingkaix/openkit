@@ -11,6 +11,7 @@ import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import { listProducts, readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import { type NativeThreadLogin, NativeThreadLoginSchema } from '../storage/native-thread-login.js';
 import {
   getVaultGrant,
@@ -476,7 +477,8 @@ export function readHarnessLoginPredecessor(
   db: WorkspaceDb,
   pkg: AgentEnvironmentPackage,
   nativeResume: WorkerGovernanceNativeResume,
-  previousReceiptId?: string
+  previousReceiptId?: string,
+  native?: Parameters<typeof getWorkerBackendSession>[0]
 ): HarnessLoginReplacementRead | undefined {
   const sessions = readHarnessLoginThreadSessions(db, pkg.scope.threadId);
   const source = selectThreadNativeResumeSource(
@@ -608,7 +610,13 @@ export function readHarnessLoginPredecessor(
       attempt.phase !== 'closed'
     )
       throw unavailable();
-    const backend = getWorkerBackendSession(coreDb, attempt.attemptId);
+    const observed = native
+      ? { state: 'ready' as const, value: getWorkerBackendSession(native, attempt.attemptId) }
+      : readNanoHostObservation(coreDb.dataRoot, (sqlite) =>
+          getWorkerBackendSession({ sqlite }, attempt.attemptId)
+        );
+    if (observed.state !== 'ready') throw unavailable();
+    const backend = observed.value;
     if (!backend) {
       if (attempt.disposition !== 'not_accepted') throw unavailable();
       continue;
@@ -663,14 +671,16 @@ export function assertHarnessLoginReplacement(
   coreDb: CoreDb,
   db: WorkspaceDb,
   pkg: AgentEnvironmentPackage,
-  replacement: HarnessLoginReplacement
+  replacement: HarnessLoginReplacement,
+  native?: Parameters<typeof getWorkerBackendSession>[0]
 ): HarnessLoginReplacementRead {
   const result = readHarnessLoginPredecessor(
     coreDb,
     db,
     pkg,
     replacement.nativeResume,
-    replacement.previousReceiptId
+    replacement.previousReceiptId,
+    native
   );
   if (!result) throw unavailable();
   assertPreparedHarnessLoginReplacement(coreDb, db, pkg, replacement, result);

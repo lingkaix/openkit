@@ -1180,13 +1180,17 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
   const { createNativeTaskAdmissionFixture } = await import(
     '../test-support/native-task-admission.js'
   );
-  const { admitTestNativeEnvironment } = await import('../test-support/native-environment.js');
+  const { admitTestNativeEnvironmentForRoot } = await import(
+    '../test-support/native-environment.js'
+  );
   const { isCanonicalUserActive } = await import('../auth/user-lifecycle.js');
   const { TurnStartValidationError } = await import('../operation-error.js');
+  const { acceptedWorkerFinalCloseoutHold } = await import('../runtime/worker-turn-failure.js');
   const { listArtifactReviews } = await import('../artifact-reviews.js');
   const { getWorkerControlAcceptedFinalStatus } = await import(
     '../runtime/worker-control-records.js'
   );
+  const { readAdmittedTestNanoHostSettled } = await import('../test-support/admitted-nanohost.js');
   const { listWorkspaceCapabilityCalls, listWorkspaceUsageRecords } = await import(
     '../capability/usage-ledger.js'
   );
@@ -1221,29 +1225,34 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
             expect(beforeImport).toBeDefined();
             if (!('error' in completion))
               throw new Error('Revoked native publication unexpectedly completed.');
-            // This one boundary requires its exact exported closed class and safe projection.
-            // All other errors, including AggregateError, are rethrown, not filtered by code.
-            if (!(completion.error instanceof TurnStartValidationError)) throw completion.error;
-            expect(completion.error.constructor).toBe(TurnStartValidationError);
-            expect(completion.error).toMatchObject({
+            // The accepted final retains the original typed refusal as its hold's cause.
+            if (
+              !(completion.error instanceof Error) ||
+              acceptedWorkerFinalCloseoutHold(completion.error) !== completion.error ||
+              !(completion.error.cause instanceof TurnStartValidationError)
+            )
+              throw completion.error;
+            const originalRefusal = completion.error.cause;
+            expect(originalRefusal.constructor).toBe(TurnStartValidationError);
+            expect(originalRefusal).toMatchObject({
               code: 'workspace_access_denied',
               status: 403,
               message: 'Workspace access denied.',
             });
             expect(isCanonicalUserActive(coreDb, userId)).toBe(false);
             expect(revokedPublication.inventory()).toBe(beforeImport);
-            const final = getWorkerControlAcceptedFinalStatus(
-              coreDb,
-              native.executor.nativeLineage!
+            const lineage = native.executor.nativeLineage!;
+            const final = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+              getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
             );
             expect(final).toMatchObject({ status: 'completed', stopReason: 'completed' });
             expect(store.getTurnById(revokedPublication.turnId).status).not.toBe('completed');
             console.info(
               'G1_REVOKED_PUBLICATION',
               JSON.stringify({
-                errorClass: completion.error.name,
-                code: completion.error.code,
-                status: completion.error.status,
+                errorClass: originalRefusal.name,
+                code: originalRefusal.code,
+                status: originalRefusal.status,
                 canonicalActive: false,
                 scopedOutputAndReceiptsUnchanged: true,
                 acceptedNativeFinalPreserved: true,
@@ -1333,8 +1342,9 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
   native = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => snapshot,
   });
-  admitTestNativeEnvironment(coreDb, setup.manifest);
+  const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
   const app = createAppWithLocalIdentity({
+    nanoHostStorage,
     coreDb,
     dataRoot: root,
     store,

@@ -1210,7 +1210,13 @@ function currentKnowledgePageScope(
     : `page/workspace/${input.workspaceId}/${knowledgeBaseId}`;
 }
 
-interface KnowledgeTraceReadInput {
+/** Private schema apply supplies its acknowledged read-set observer for completed-work sources. */
+type KnowledgeTraceNativeRead = Pick<
+  Parameters<typeof knowledgePageReadableSteps>[0],
+  'readNativeBackendHandoff'
+>;
+
+interface KnowledgeTraceReadInput extends KnowledgeTraceNativeRead {
   notebookRead?: WorkspaceNotebookRead | undefined;
   dataRoot: string;
   workspaceId: string;
@@ -1326,7 +1332,7 @@ function* currentKnowledgeReferenceContentSteps(
     access: KnowledgeRetrievalAccess;
     notebookRevision?: string | undefined;
     notebookRead?: WorkspaceNotebookRead | undefined;
-  },
+  } & KnowledgeTraceNativeRead,
   reference: PageReference,
   serverId: string
 ): Generator<void, string | null, void> {

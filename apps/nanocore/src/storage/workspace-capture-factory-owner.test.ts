@@ -15,6 +15,7 @@ import { getWorkerBackendSession } from '../runtime/worker-backend-sessions.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { getWorkerStorageBinding } from '../runtime/worker-storage-bindings.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-records.js';
+import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -22,8 +23,11 @@ import {
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
-import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
+import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
+import {
+  createNativeCommandTurn,
+  createNativeTaskAdmissionFixture,
+} from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
@@ -49,14 +53,20 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
       imageRef: `sha256:${'a'.repeat(64)}`,
       requiredCapabilities: ['trusted-worker-inference-relay'],
     }).manifest;
+    const successorManifest = createTestAgentSetup({
+      agentId: 'agent_capture_successor',
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    await admitTestNativeEnvironmentForRoot(coreDb, successorManifest);
     // Shared metadata-only image preparation; this case decides actual capture and admission owners.
-    admitTestNativeEnvironment(coreDb, manifest);
+    await admitTestNativeEnvironmentForRoot(coreDb, manifest);
     const store = await createDemoStore({ dataRoot: root, knowledge: [] });
     await shutdownControlStoreWorkerClient();
     recordWorkspaceOwnerMembership({ coreDb, workspaceId: DEMO_WORKSPACE_ID, ownerUserId: userId });
     const configuration = createInMemoryRuntimeConfigSnapshot({
       ...loadRuntimeConfig(root),
-      agentManifests: [manifest],
+      agentManifests: [manifest, successorManifest],
       gatewayConfig: createTestGatewayConfig(),
       providerRegistry: new ProviderRegistry([
         {
@@ -67,10 +77,6 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
         },
       ]),
     });
-    native = await createNativeTaskAdmissionFixture(coreDb, store, {
-      readRuntimeConfig: () => configuration,
-    });
-    await shutdownControlStoreWorkerClient();
     const attemptId = testEntityId('attempt', 'factory-idle-atomic-rollback');
     const agentSessionId = testEntityId('as', 'factory-idle-atomic-rollback');
     const turnInput = 'Complete original work before an idle capture.';
@@ -114,6 +120,9 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
         },
       }
     );
+    native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => configuration,
+    });
     admitted = await native.admitTurn(entry, {
       attemptId,
       agentSessionId,
@@ -124,20 +133,54 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
     expect(endedTurn.status).toBe('completed');
     const endedAttempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
     expect(endedAttempt.phase).toBe('closed');
-    const anchor = getWorkerBackendSession(coreDb, attemptId)!;
+    const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getWorkerBackendSession({ sqlite }, attemptId)
+    )!;
     expect(anchor.packageSnapshotId).toBe(admitted.pkg.snapshotId);
     const session = store.getAgentSession(agentSessionId);
     expect(session.retainedStorage?.attachmentGeneration).toBeGreaterThan(0);
-    const binding = getWorkerStorageBinding(coreDb, session.retainedStorage!)!;
+    const binding = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getWorkerStorageBinding({ sqlite }, session.retainedStorage!)
+    )!;
     expect(binding.currentSandboxBindingRef).toBeTruthy();
     expect(
-      inspectNanoHostAgentSessionContinuity(coreDb, {
-        agentSessionId,
-        threadId: entry.threadId,
-        workspaceId: entry.workspaceId,
-      })
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        inspectNanoHostAgentSessionContinuity(
+          coreDb,
+          {
+            agentSessionId,
+            threadId: entry.threadId,
+            workspaceId: entry.workspaceId,
+          },
+          { sqlite }
+        )
+      )
     ).not.toBeNull();
 
+    // Publish a separate, incompatible successor through the ordinary Scheduler entry.
+    const nextInput = 'Switch Agent while retaining the original capture.';
+    const nextRequestId = testEntityId('tu', 'factory-idle-capture-successor').slice(3);
+    const { turn: nextTurn } = await createNativeCommandTurn(
+      store,
+      { requestId: nextRequestId, agentId: successorManifest.id },
+      entry.workspaceId,
+      entry.threadId,
+      nextInput,
+      entry.triggerActor,
+      undefined,
+      { status: 'pending', executorKind: 'worker' }
+    );
+    const nextEntry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      requestId: nextRequestId,
+      queueEntryId: 'factory-idle-capture-successor',
+      requestedAgentId: successorManifest.id,
+      workspaceId: entry.workspaceId,
+      threadId: entry.threadId,
+      turnId: nextTurn.id,
+      text: nextInput,
+      triggerActor: entry.triggerActor,
+    });
     // Close only the target physical owner; the real peer still polls Core.
     const nativeScope = nativeProductScope(root, {
       kind: 'workspace',
@@ -177,16 +220,33 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
     const before = native.effects.length;
     const backend = native.executor.executionBackend as WorkerGovernanceBackend;
     if (!backend.prepareAgentSessionContinuity) throw new Error('Continuity owner is unavailable.');
-    // Landed RED may occur at the actual Main idle claim before this late native fault is reachable.
-    await expect(
-      backend.prepareAgentSessionContinuity({
-        agentSessionId,
-        threadId: entry.threadId,
-        workspaceId: entry.workspaceId,
-        environmentPackage: admitted.pkg,
-        reuseAllowed: false,
-      })
-    ).rejects.toMatchObject({ code: 'constraint', commit: 'not-committed' });
+    const retire = backend.prepareAgentSessionContinuity.bind(backend);
+    const errors: unknown[] = [];
+    const observe = vi
+      .spyOn(backend, 'prepareAgentSessionContinuity')
+      .mockImplementation(async (input) => {
+        try {
+          return await retire(input);
+        } catch (error) {
+          if (!input.reuseAllowed) errors.push(error);
+          throw error;
+        }
+      });
+    try {
+      const nextAgentSessionId = testEntityId('as', 'factory-idle-capture-successor');
+      await expect(
+        native.admitTurn(nextEntry, {
+          attemptId: testEntityId('attempt', 'factory-idle-capture-successor'),
+          agentSessionId: nextAgentSessionId,
+          candidateAgentSessionId: nextAgentSessionId,
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required' });
+    } finally {
+      observe.mockRestore();
+    }
+    expect(errors).toEqual([
+      expect.objectContaining({ code: 'constraint', commit: 'not-committed' }),
+    ]);
     expect(
       native.effects.slice(before).filter((effect) => effect.kind === 'workspace.collect')
     ).toHaveLength(1);
@@ -219,9 +279,11 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
       },
     });
     expect(
-      coreDb.sqlite
-        .prepare('SELECT drain_state FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?')
-        .get(binding.currentSandboxBindingRef)
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite
+          .prepare('SELECT drain_state FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?')
+          .get(binding.currentSandboxBindingRef)
+      )
     ).toEqual({ drain_state: 'draining' });
     expect(store.getTurnById(entry.turnId)).toEqual(endedTurn);
     expect(requireSchedulerExecutionAttempt(coreDb, attemptId)).toEqual(endedAttempt);

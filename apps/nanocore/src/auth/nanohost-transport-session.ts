@@ -186,6 +186,11 @@ export function isNanoHostPhysicalConnectionContext(physicalConnection: object):
   return nativePhysicalConnections.has(physicalConnection);
 }
 
+/** Checks that the real connection has already entered its single allocation producer. */
+export function hasConsumedNanoHostPhysicalAdmission(connection: object): boolean {
+  return nativePhysicalConnections.get(connection) === false;
+}
+
 /** Consumes existing native eligibility before the allocation await; an unknown outcome requires a fresh connection. */
 export function consumeNanoHostPhysicalConnectionAdmission(connection: object): boolean {
   if (nativePhysicalConnections.get(connection) !== true) return false;
