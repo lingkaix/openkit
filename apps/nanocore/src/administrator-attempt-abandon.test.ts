@@ -233,13 +233,13 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     expect(session?.user.id === body.user.id).toBe(true);
     return { userId: body.user.id as string, email: `${label}@example.test`, cookie };
   }
-  const administrator = await signUp('abandon-administrator');
-  const adminUserId = administrator.userId;
   const gate =
     options.workerBarrier === true
       ? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 4)
       : undefined;
   if (gate) workerMessageGate.gate = gate;
+  const administrator = await signUp('abandon-administrator');
+  const adminUserId = administrator.userId;
   const store = createTestStore({ dataRoot });
   const workspaceRecord = await store.createWorkspace('Administrator attempt abandonment');
   const workspaceId = workspaceRecord.id;
