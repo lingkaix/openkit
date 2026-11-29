@@ -2210,6 +2210,128 @@ type CorruptField = {
   value: string | number | Buffer;
 };
 
+/** Original-key recovery must fail closed inside the real Native writer, not only in an independent reader. */
+it('A4.6 refuses malformed retained authority at the admitted Native recovery entry', async () => {
+  const f = await admittedPlacementFixture();
+  const reserved = await f.write();
+  const unknown = await f.write({
+    kind: 'mark-unknown',
+    storageRef: f.storageRef,
+    expectedRevision: reserved.revision,
+    attachmentGeneration: reserved.attachmentGeneration,
+    now: f.command.now,
+  });
+  await shutdownControlStoreWorkerClient();
+  /** Raw snapshots permit comparison even when the production decoder must refuse the corrupted group. */
+  const snapshot = () => {
+    const sqlite = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      return {
+        bindings: sqlite
+          .prepare('SELECT * FROM worker_storage_bindings ORDER BY storage_ref')
+          .all(),
+        claims: sqlite
+          .prepare('SELECT * FROM sandbox_runtime_records ORDER BY sandbox_runtime_id')
+          .all(),
+        contributors: sqlite
+          .prepare('SELECT * FROM worker_storage_contributors ORDER BY contributor_ref')
+          .all(),
+      };
+    } finally {
+      sqlite.close();
+    }
+  };
+  const healthy = snapshot();
+  const faults = [
+    {
+      name: 'predecessor-hex-epoch',
+      table: 'sandbox_runtime_records',
+      column: 'origin_host_epoch_id',
+      value: 'a'.repeat(64),
+    },
+    {
+      name: 'unsupported-schema',
+      table: 'sandbox_runtime_records',
+      column: 'schema_version',
+      value: 2,
+    },
+    {
+      name: 'unsupported-mapping',
+      table: 'sandbox_runtime_records',
+      column: 'provider_mapping_version',
+      value: 2,
+    },
+    {
+      name: 'zero-sdk-uuid',
+      table: 'sandbox_runtime_records',
+      column: 'provider_request_uuid',
+      value: '00000000-0000-0000-0000-000000000000',
+    },
+    {
+      name: 'held-old-generation',
+      table: 'worker_storage_bindings',
+      column: 'attachment_generation',
+      value: unknown.attachmentGeneration + 1,
+    },
+  ];
+  for (const fault of faults) {
+    const editor = new Database(f.path, { fileMustExist: true });
+    let originalValue: string | number | null;
+    try {
+      originalValue = (
+        editor
+          .prepare(`SELECT ${fault.column} AS value FROM ${fault.table} WHERE storage_ref = ?`)
+          .get(f.storageRef) as { value: string | number | null }
+      ).value;
+      expect(
+        editor
+          .prepare(`UPDATE ${fault.table} SET ${fault.column} = ? WHERE storage_ref = ?`)
+          .run(fault.value, f.storageRef).changes
+      ).toBe(1);
+    } finally {
+      editor.close();
+    }
+    const corrupt = snapshot();
+    const admitted = await f.reopen();
+    let recovered: unknown;
+    let refusal: unknown;
+    try {
+      recovered = await admitted.value.owner.writeStorageAttachment(f.command, {
+        attemptId: f.attempt.attemptId,
+        verifyBeforePost: () =>
+          requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+      });
+    } catch (error) {
+      refusal = error;
+    }
+    expect(snapshot(), fault.name).toEqual(corrupt);
+    expect(
+      recovered,
+      `Malformed ${fault.name} authority must not resolve an admitted recovery.`
+    ).toBeUndefined();
+    expect(refusal, fault.name).toMatchObject({ code: 'storage_fenced' });
+    await shutdownControlStoreWorkerClient();
+    const restoration = new Database(f.path, { fileMustExist: true });
+    try {
+      restoration
+        .prepare(`UPDATE ${fault.table} SET ${fault.column} = ? WHERE storage_ref = ?`)
+        .run(originalValue, f.storageRef);
+    } finally {
+      restoration.close();
+    }
+    expect(snapshot()).toEqual(healthy);
+  }
+  const admitted = await f.reopen();
+  const recovered = await admitted.value.owner.writeStorageAttachment(f.command, {
+    attemptId: f.attempt.attemptId,
+    verifyBeforePost: () =>
+      requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+  });
+  expect(recovered).toEqual(unknown);
+  await shutdownControlStoreWorkerClient();
+  expect(snapshot()).toEqual(healthy);
+});
+
 /** Corrupts retained bytes only after the real admitted writer and its workers are quiescent. */
 it('A4.6 rejects unsupported fields and broken Volume lineage after an admitted FULL commit', async () => {
   const f = await admittedPlacementFixture();
