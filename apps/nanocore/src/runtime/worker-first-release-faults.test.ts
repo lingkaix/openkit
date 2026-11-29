@@ -47,6 +47,7 @@ import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
+  enrollAdmittedTestNanoHost,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -286,14 +287,12 @@ async function faultFixture({
   heartbeatClock,
   schedulerFault,
   orderReleaseRefusalRecycle = false,
-  useLayoutDeploymentId = false,
   beforeEffect,
 }: {
   alignFixtureWall?: boolean;
   heartbeatClock?: () => string;
   schedulerFault?: Promise<never>;
   orderReleaseRefusalRecycle?: boolean;
-  useLayoutDeploymentId?: boolean;
   beforeEffect?: Parameters<typeof operationDouble>[3];
 } = {}) {
   if (orderReleaseRefusalRecycle) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -361,15 +360,15 @@ async function faultFixture({
     nanoHostSessionDispatch: operationDouble(effects, transcript, dataRoot, beforeEffect),
     nanoHostRecovery: testNanoHostRecoveryJoins(nanoHostStorage),
   });
+  const issued = await enrollAdmittedTestNanoHost(coreDb, nanoHostStorage);
   const target = {
-    deploymentId: useLayoutDeploymentId
-      ? readDataRootLayoutMarker(dataRoot).deploymentId
-      : 'fault-deployment',
-    identityId: 'fault-host',
+    deploymentId: issued.deploymentId,
+    identityId: issued.identityId,
+    targetId: 'fault-host',
   };
   await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
     ...target,
-    targetId: target.identityId,
+    targetId: target.targetId,
     observedAt: NOW,
   });
   const authority = createNanoHostTransportSessionAuthority();
@@ -383,7 +382,7 @@ async function faultFixture({
     coreDb,
     nativeStorage: nanoHostStorage,
     nativeHarnessLifecycle: nanoHostStorage.value.owner.harnessTurnLifecycle,
-    nanoHostConfig: target,
+    nanoHostConfig: { ...target, identityId: target.targetId },
     dispatch: createNanoHostSessionDispatch({
       coreDb,
       nativeStorage: nanoHostStorage,
@@ -807,6 +806,7 @@ async function faultFixture({
     coreDb,
     store,
     requestId,
+    hostIdentityId: issued.identityId,
     schedulerClaim: () => originalClaim!,
     nativeOwner: nanoHostStorage.value.owner,
     integration: () => {
@@ -843,14 +843,14 @@ async function faultFixture({
         throw new Error('Original Worker connection generation changed.');
       const observedAt = new Date().toISOString();
       await transitionTestNativeRuntimeTargetFields('close', coreDb, {
-        targetId: target.identityId,
+        targetId: target.targetId,
         closedGeneration,
         authoritativeGeneration,
         observedAt,
       });
       const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
         ...target,
-        targetId: target.identityId,
+        targetId: target.targetId,
         observedAt,
       });
       generation = allocated.connectionGeneration;
@@ -2157,7 +2157,7 @@ describe('first-release worker faults (real Core crossings)', () => {
     async (finished) => {
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
       vi.setSystemTime(vi.getRealSystemTime());
-      const f = await faultFixture({ alignFixtureWall: true, useLayoutDeploymentId: true });
+      const f = await faultFixture({ alignFixtureWall: true });
       try {
         const opened = await f.dispatch('session.open');
         await f.result(opened, {
@@ -4307,7 +4307,6 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
   let withholdCreate = false;
   const f = await faultFixture({
     orderReleaseRefusalRecycle: true,
-    useLayoutDeploymentId: true,
     beforeEffect: (kind, request) => {
       if (kind !== 'sandbox.create' || !withholdCreate) return;
       createAccepted.resolve(request);
@@ -4444,7 +4443,7 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
 
     const target = {
       deploymentId: session.deploymentId,
-      identityId: session.runtimeTargetId,
+      identityId: f.hostIdentityId,
       targetId: session.runtimeTargetId,
     };
     const app = new Hono<{ Variables: AuthVariables }>();
@@ -4453,7 +4452,7 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
       app,
       coreDb: db,
       dispatch,
-      nanoHostConfig: target,
+      nanoHostConfig: { ...target, identityId: target.targetId },
       nativeStorage: nanoHostStorage,
       sessionAuthority: authority,
     });
