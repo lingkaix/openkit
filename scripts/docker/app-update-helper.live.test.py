@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in host-mechanism fixture for the App-update helper.
 
-Not a production helper install and not an A2 product update. One live test proves systemd job lifetime after the caller exits, live lock concurrency, and failed-candidate Docker/Web restore. Fixture images are built before the job; only candidate acquisition is doubled with an exact local image handoff. This fixture does not prove registry publication, release attribution, or pull capacity. Missing/expired IDs and real release acquisition decisions stay in app-update-helper.test.py.
+Not a production helper install and not an A2 product update. One live test proves systemd job lifetime after the caller exits, live lock concurrency, and failed-candidate Docker/Web restore. Fixture images are built before the job and embed a v0.0.0 release identity. Prepare resolves that prebuilt local image id, and the 0.1.x to 0.2.x series hold still runs. Candidate acquisition is doubled with the same local image handoff. This fixture does not prove registry publication, release attribution, or pull capacity. Missing/expired IDs and real release acquisition decisions stay in app-update-helper.test.py.
 
 Enable with OPENKIT_APP_UPDATE_HELPER_LIVE=1 on Linux with docker, systemd-run, and systemctl.
 """
@@ -178,6 +178,7 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
 DOCKERFILE = """FROM python:3.12-alpine
 COPY openkit-app-entrypoint /usr/local/bin/openkit-app-entrypoint
 COPY fixture.json /etc/openkit-fixture.json
+COPY release-identity.json /usr/local/lib/openkit/release-identity.json
 COPY drizzle/ /app/nanocore/drizzle/
 COPY web/ /srv/web/
 RUN chmod +x /usr/local/bin/openkit-app-entrypoint
@@ -289,7 +290,14 @@ def fixture_boot_projection(*, boot_id: str, product_ready: bool) -> Dict[str, A
     }
 
 
-def write_source_tree(root: Path, *, accepting: bool, boot_id: str, web_body: str) -> None:
+def write_source_tree(
+    root: Path,
+    *,
+    accepting: bool,
+    boot_id: str,
+    web_body: str,
+    source_commit: str = "a" * 40,
+) -> None:
     web = root / "web"
     web.mkdir(parents=True, exist_ok=True)
     (web / "index.html").write_text(web_body, encoding="utf-8")
@@ -297,6 +305,10 @@ def write_source_tree(root: Path, *, accepting: bool, boot_id: str, web_body: st
         journal = root / "drizzle" / scope / "meta" / "_journal.json"
         journal.parent.mkdir(parents=True)
         journal.write_text('{"entries":[{"idx":0,"tag":"0000_setup","when":1}]}\n', encoding="utf-8")
+    (root / "release-identity.json").write_text(
+        json.dumps({"releaseTag": "v0.0.0", "sourceCommit": source_commit}) + "\n",
+        encoding="utf-8",
+    )
     (root / "openkit-app-entrypoint").write_text(ENTRYPOINT_PY, encoding="utf-8")
     (root / "Dockerfile").write_text(DOCKERFILE, encoding="utf-8")
     (root / "fixture.json").write_text(
@@ -331,10 +343,23 @@ def start_generated_fixture_app(tree: Path, port: int) -> subprocess.Popen:
 
 
 def load_fixture_helper():
-    """Double acquisition only; real receipts, systemd, Docker replacement and restoration remain owned by the helper."""
+    """Double the local image handoff; real receipts, systemd, Docker replacement and restoration remain owned by the helper."""
     module = load_helper()
     class FixtureHelper(module.AppUpdateHelper):
         """A host mechanism fixture with prebuilt local images, never a published-release proof."""
+        def _image_identity(self, reference):
+            try:
+                return super()._image_identity(reference)
+            except module.HelperError:
+                digest = reference.rsplit("@", 1)[-1] if "@" in reference else ""
+                if module.DIGEST_RE.match(digest) is None:
+                    raise
+                identity = super()._image_identity(digest)
+                if identity["id"] == digest and digest not in identity["repo_digest_ids"]:
+                    identity = dict(identity)
+                    identity["repo_digest_ids"] = [*identity["repo_digest_ids"], digest]
+                return identity
+
         def _local_candidate_image_id(self, source):
             return self._image_identity(source["appDigest"])["id"]
 
@@ -825,7 +850,13 @@ class AppUpdateHelperLiveTests(unittest.TestCase):
         source = {"current": "a" * 40, "candidate": "b" * 40}
         current_tag = fixture_current_image_ref(self.run_id)
         current_ctx = self.run_root / "current-src"
-        write_source_tree(current_ctx, accepting=True, boot_id=CURRENT_BOOT, web_body="fixture-current-web\n")
+        write_source_tree(
+            current_ctx,
+            accepting=True,
+            boot_id=CURRENT_BOOT,
+            web_body="fixture-current-web\n",
+            source_commit=source["current"],
+        )
         stdout(["docker", "build", "-t", current_tag, str(current_ctx)])
         current_image, image_state = inspect_object("image", current_tag)
         self.assertEqual(image_state, "present", "current fixture image inspect is %s" % image_state)
@@ -834,7 +865,13 @@ class AppUpdateHelperLiveTests(unittest.TestCase):
         self._note_image(current_image, current_tag)
         candidate_tag = fixture_candidate_image_ref(self.run_id)
         candidate_ctx = self.run_root / "candidate-src"
-        write_source_tree(candidate_ctx, accepting=False, boot_id=CANDIDATE_BOOT, web_body="fixture-candidate-web\n")
+        write_source_tree(
+            candidate_ctx,
+            accepting=False,
+            boot_id=CANDIDATE_BOOT,
+            web_body="fixture-candidate-web\n",
+            source_commit=source["candidate"],
+        )
         stdout(["docker", "build", "-t", candidate_tag, str(candidate_ctx)])
         candidate_image, candidate_state = inspect_object("image", candidate_tag)
         self.assertEqual(candidate_state, "present")
