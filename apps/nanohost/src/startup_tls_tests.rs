@@ -135,14 +135,14 @@ fn startup_fixture(
         slot_b_companion: root.join("token-b-metadata"),
     };
     let selection_context = CredentialSelectionContext {
-        identity_id: "nanohost-a".into(),
+        identity_id: input["identityId"].as_str().unwrap().to_owned(),
         deployment_id: input["deploymentId"].as_str().unwrap().to_owned(),
     };
     write_credential_slot(
         &slot_paths,
         CredentialSlot::A,
         &SlotWriteMaterial {
-            token_id: "startup-tls-fixture".into(),
+            token_id: input["tokenId"].as_str().unwrap().to_owned(),
             issuance_generation: 1,
             identity_id: selection_context.identity_id.clone(),
             deployment_id: selection_context.deployment_id.clone(),

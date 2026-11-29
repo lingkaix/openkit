@@ -20,11 +20,7 @@ import type { Actor } from '../auth/identity.js';
 import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
 import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
-import { createOpenKitAccessTokenSecret } from '../auth/nanohost-transport-token.js';
-import {
-  enrollNanoHostTransportIdentity,
-  listNanoHostTransportTokenRecords,
-} from '../auth/nanohost-transport-token-store.js';
+import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-token-store.js';
 import { evaluateProductAuthorization } from '../auth/operation-authorizer.js';
 import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import { createAdministrationConfiguration } from '../config/administration-configuration.js';
@@ -39,7 +35,10 @@ import { closeWorkspaceProductReadHandles } from '../storage/control-store-produ
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  enrollAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import {
@@ -419,15 +418,11 @@ async function nanoHostFixture() {
         }
       )
     );
-  const seedToken = () =>
-    enrollNanoHostTransportIdentity(storage.value, {
-      deploymentId: config.deploymentId,
-      ownerNanoHostIdentityId: config.identityId,
-      responsibleServerAdminActorId: f.first.userId,
-      expiresAt: EXPIRY,
-      tokenId: allocateEntityId('nhtok'),
-      secret: createOpenKitAccessTokenSecret(),
-    });
+  // Provision before the held App request through the real Core issuer, not the configured name.
+  const seedToken = async () => {
+    const issued = await enrollAdmittedTestNanoHost(f.graph().coreDb, storage);
+    return { ...issued, tokenId: issued.record.tokenId };
+  };
   const tokens = () =>
     storage.value.owner.read((sqlite) => listNanoHostTransportTokenRecords({ sqlite }));
   return { f, config, authority, dispatch, storage, slots, enroll, seedToken, tokens };
@@ -571,13 +566,14 @@ it('closes native NanoHost effect delivery after real Token verification and phy
   ).toBe(401);
   const admitted = await post('/api/nanohost/transport/session/admit', {}, nativeHeaders);
   expect(admitted.status).toBe(200);
+  expect(token.identityId === config.identityId).toBe(false);
   expect(JSON.parse(admitted.body)).toMatchObject({
-    identityId: config.identityId,
+    identityId: token.identityId,
     deploymentId: config.deploymentId,
     connectionGeneration: 1,
     mayCarryWork: true,
   });
-  expect(authority.authoritativeGeneration(config.identityId)).toBe(1);
+  expect(authority.authoritativeGeneration(token.identityId)).toBe(1);
   const physicalEpoch = randomBytes(32).toString('hex');
   expect((await post('/api/nanohost/transport/session/readiness', { physicalEpoch })).status).toBe(
     204

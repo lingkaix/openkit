@@ -19,6 +19,8 @@ use tokio::process::{Child, ChildStdout, Command};
 
 const BINDING: &str = "app-replacement-idle-sandbox";
 const DEADLINE: Duration = Duration::from_secs(15);
+// Public enrollment and Native owner setup are outside the session-behavior observation budget.
+const PEER_SETUP_DEADLINE: Duration = Duration::from_secs(20);
 
 /// Bound loopback ports reported by the shim fixture before its entry marker.
 #[derive(Deserialize)]
@@ -64,8 +66,8 @@ impl AppPeer {
         Self { process, lines }
     }
 
-    async fn observation(&mut self, stage: &str) -> Value {
-        let line = tokio::time::timeout(DEADLINE, self.lines.next_line())
+    async fn observation(&mut self, stage: &str, bound: Duration) -> Value {
+        let line = tokio::time::timeout(bound, self.lines.next_line())
             .await
             .unwrap_or_else(|_| panic!("App observation timed out at {stage}"))
             .unwrap()
@@ -87,7 +89,9 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
     std::fs::create_dir(&host_root).unwrap();
     let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
     let mut old_app = AppPeer::start(&core, &root.0, None);
-    let address = old_app.observation("old listener").await;
+    let address = old_app
+        .observation("old listener", PEER_SETUP_DEADLINE)
+        .await;
     let port = address["port"].as_u64().unwrap() as u16;
     let url = format!("http://127.0.0.1:{port}");
     let slot_paths = SlotPairPaths {
@@ -97,14 +101,14 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
         slot_b_companion: host_root.join("token-b-meta"),
     };
     let selection_context = CredentialSelectionContext {
-        identity_id: "nanohost-a".into(),
+        identity_id: address["identityId"].as_str().unwrap().to_owned(),
         deployment_id: address["deploymentId"].as_str().unwrap().to_owned(),
     };
     write_credential_slot(
         &slot_paths,
         CredentialSlot::A,
         &SlotWriteMaterial {
-            token_id: "app-replacement-fixture".into(),
+            token_id: address["tokenId"].as_str().unwrap().to_owned(),
             issuance_generation: 1,
             identity_id: selection_context.identity_id.clone(),
             deployment_id: selection_context.deployment_id.clone(),
@@ -208,12 +212,12 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
         tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
     );
     let replacement = async {
-        let first = old_app.observation("idle Harness poll").await;
+        let first = old_app.observation("idle Harness poll", DEADLINE).await;
         assert_eq!(first["epoch"], physical_epoch);
         assert_eq!(first["generation"], 1);
         let host_pid = std::process::id();
         assert_eq!(
-            old_app.observation("poll in flight").await["poll"],
+            old_app.observation("poll in flight", DEADLINE).await["poll"],
             "in-flight"
         );
         let old_pid = old_app.process.id().unwrap();
@@ -222,7 +226,7 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
             unsafe { libc::kill(old_pid as libc::pid_t, libc::SIGTERM) },
             0
         );
-        let shutdown = old_app.observation("poll during shutdown").await;
+        let shutdown = old_app.observation("poll during shutdown", DEADLINE).await;
         assert_eq!(shutdown["poll"], "during-shutdown");
         // Keep the writer alive long enough for a delivered terminal response to reach the
         // supervised member. On transport loss the same loop survives the actual listener outage.
@@ -235,7 +239,9 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
             .write_all(b"publish-close\n")
             .await
             .unwrap();
-        let stopped = old_app.observation("durable predecessor close").await;
+        let stopped = old_app
+            .observation("durable predecessor close", DEADLINE)
+            .await;
         assert_eq!(stopped["stopped"], true);
         assert_eq!(stopped["ready"], false);
         assert_eq!(stopped["generation"], first["generation"]);
@@ -250,11 +256,15 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
 
         let mut new_app = AppPeer::start(&core, &root.0, Some(port));
         assert_eq!(
-            new_app.observation("replacement listener").await["port"],
+            new_app
+                .observation("replacement listener", PEER_SETUP_DEADLINE)
+                .await["port"],
             port
         );
         assert_ne!(new_app.process.id().unwrap(), old_pid);
-        let successor = new_app.observation("successor idle Harness poll").await;
+        let successor = new_app
+            .observation("successor idle Harness poll", DEADLINE)
+            .await;
         assert_eq!(successor["epoch"], physical_epoch);
         assert_eq!(
             successor["generation"],

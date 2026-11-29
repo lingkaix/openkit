@@ -4,13 +4,10 @@ import { once } from 'node:events';
 import { createServer, type Http2ServerRequest } from 'node:http2';
 import { createInterface } from 'node:readline';
 import { serve } from '@hono/node-server';
-import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
 import type { AuthVariables } from '../auth/middleware.js';
 import { registerNanoHostTransportAdmissionRoutes } from '../auth/nanohost-transport-admission.js';
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
-import { createOpenKitAccessTokenSecret } from '../auth/nanohost-transport-token.js';
-import { enrollNanoHostTransportIdentity } from '../auth/nanohost-transport-token-store.js';
 import { createNanoHostHarnessRuntime } from '../runtime/nanohost-harness.js';
 import { dispatchNanoHostHarnessOperation } from '../runtime/nanohost-harness-records.js';
 import {
@@ -28,14 +25,17 @@ import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
-import { openAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import {
+  enrollAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+  reopenAdmittedTestNanoHost,
+} from './admitted-nanohost.js';
 
 const [root, successorPort] = process.argv.slice(2);
 assert(root);
 const coreDb = successorPort === undefined ? openCoreDb(root) : openCoreReadDb(root);
-const identityId = 'nanohost-a';
+let identityId: string;
 const { deploymentId } = readDataRootLayoutMarker(root);
-const nanoHostConfig = { identityId, deploymentId };
 const now = new Date();
 const releaseIdentity = { sourceCommit: 'a'.repeat(40), releaseTag: 'v0.1.0' };
 if (successorPort === undefined) {
@@ -63,18 +63,22 @@ const observeTarget = () => {
   return observed.value;
 };
 let secret: string | undefined;
+let tokenId: string | undefined;
 if (successorPort === undefined) {
-  const token = await enrollNanoHostTransportIdentity(nativeStorage.value, {
-    deploymentId,
-    expiresAt: new Date(now.getTime() + 60_000).toISOString(),
-    now,
-    ownerNanoHostIdentityId: identityId,
-    responsibleServerAdminActorId: 'fixture-admin',
-    secret: createOpenKitAccessTokenSecret(),
-    tokenId: allocateEntityId('nhtok'),
-  });
+  const token = await enrollAdmittedTestNanoHost(coreDb, nativeStorage);
+  identityId = token.identityId;
+  tokenId = token.record.tokenId;
   secret = token.secret;
 } else {
+  const registration = nativeStorage.value.owner.read(
+    (sqlite) =>
+      sqlite
+        .prepare('SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ?')
+        .get(deploymentId) as { identity_id: string } | undefined
+  );
+  assert.equal(registration.state, 'ready');
+  assert(registration.state === 'ready' && registration.value);
+  identityId = registration.value.identity_id;
   const restart = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
     kind: 'restart',
     observedAt: now.toISOString(),
@@ -82,6 +86,7 @@ if (successorPort === undefined) {
   assert.equal(restart.state, 'ready');
 }
 
+const nanoHostConfig = { identityId, deploymentId };
 const emit = (observation: object) => process.stdout.write(`${JSON.stringify(observation)}\n`);
 const authority = createNanoHostTransportSessionAuthority();
 const pollCanDispatch = Promise.withResolvers<void>();
@@ -210,4 +215,4 @@ process.once('SIGTERM', async () => {
   process.stdin.destroy();
 });
 // The attempt-local credential is available only to the Rust caller's private pipe.
-emit({ port: address.port, deploymentId, secret });
+emit({ port: address.port, deploymentId, identityId, tokenId, secret });
