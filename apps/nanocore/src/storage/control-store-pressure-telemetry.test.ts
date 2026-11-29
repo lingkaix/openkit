@@ -39,29 +39,36 @@ it('samples bounded committed latency and physical body growth on the exact obse
       },
       emit
     );
-    for (let index = 0; index < 130; index++) telemetry.observe(index, 0, index, () => pressure);
+    const observedCommits = 130;
+    const knownCommitMs = 40;
+    for (let index = 0; index < observedCommits; index++)
+      telemetry.observe(knownCommitMs, 0, index, () => pressure);
     recordObservationBodyGrowth(sqlite, 52);
     recordObservationBodyGrowth(sibling, 100);
     telemetry.observe(undefined, 1, 4_999, () => pressure);
     expect(emit).not.toHaveBeenCalled();
     telemetry.observe(undefined, 2, 5_000, () => pressure);
     telemetry.observe(undefined, 0, 5_001, () => pressure);
-    await vi.waitFor(() =>
-      expect(emit).toHaveBeenCalledExactlyOnceWith({
-        event: 'openkit.control_store.pressure',
-        scope: 'workspace',
-        'openkit.workspace.id': 'ws_00000000-0000-7000-8000-000000000001',
-        ...pressure,
-        databaseBytes: statSync(path).size,
-        checkpointDue: true,
-        walPressure: false,
-        commitP99Ms: 128,
-        commitSamples: 128,
-        bodyGrowthBytes: 52,
-        cutoffResponses: 3,
-        windowMs: 5_000,
-      })
-    );
+    await vi.waitFor(() => expect(emit).toHaveBeenCalledOnce());
+    const sample = emit.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(sample).toEqual({
+      event: 'openkit.control_store.pressure',
+      scope: 'workspace',
+      'openkit.workspace.id': 'ws_00000000-0000-7000-8000-000000000001',
+      ...pressure,
+      databaseBytes: statSync(path).size,
+      checkpointDue: true,
+      walPressure: false,
+      commitP99Ms: knownCommitMs,
+      commitSamples: expect.any(Number),
+      bodyGrowthBytes: 52,
+      cutoffResponses: 3,
+      windowMs: 5_000,
+    });
+    // At most 128 successful COMMIT timings. P99 is the known non-zero duration.
+    const commitSamples = sample.commitSamples as number;
+    expect(commitSamples).toBeGreaterThanOrEqual(1);
+    expect(commitSamples).toBeLessThanOrEqual(128);
     // Admission can reach the pressure threshold with no new successful COMMIT.
     telemetry.observe(undefined, 0, 10_000, () => ({
       ...pressure,

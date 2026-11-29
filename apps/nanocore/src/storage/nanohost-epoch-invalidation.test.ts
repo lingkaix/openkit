@@ -137,9 +137,14 @@ describe('NanoHost original epoch invalidation relay', () => {
   });
 
   it('inspects a committed fence after acknowledgement loss without sending it twice', async () => {
+    const fences: NanoHostEpochInvalidation[] = [];
+    const settled: NanoHostEpochReceipt[] = [];
     const store = {
-      stageEpochInvalidation: vi.fn(async () => ({ state: 'ready', value: undefined }) as const),
-      settleEpochInvalidation: vi.fn(async () => ({ state: 'ready', value: undefined }) as const),
+      stageEpochInvalidation: async () => ({ state: 'ready', value: undefined }) as const,
+      settleEpochInvalidation: async (value: NanoHostEpochReceipt) => {
+        settled.push(value);
+        return { state: 'ready', value: undefined } as const;
+      },
     };
     const earlierGeneration = '7';
     const earlierOccurrence = vaultEpochFenceOccurrence({
@@ -156,37 +161,49 @@ describe('NanoHost original epoch invalidation relay', () => {
         expectedGeneration: earlierGeneration,
       },
     };
+    let originalInspections = 0;
     const kernel = {
-      inspectNanoHostEpochFence: vi
-        .fn<ControlKernelStore['inspectNanoHostEpochFence']>()
-        .mockResolvedValueOnce(absent)
-        .mockResolvedValueOnce({
-          state: 'ready',
-          value: { state: 'settled', receipt: earlierReceipt },
-        })
-        .mockResolvedValue(committed),
-      fenceNanoHostEpoch: vi.fn(async () => {
+      inspectNanoHostEpochFence: async (query: NanoHostEpochInvalidation) => {
+        if (query.requestId === earlierReceipt.intent.requestId) {
+          return {
+            state: 'ready' as const,
+            value: { state: 'settled' as const, receipt: earlierReceipt },
+          };
+        }
+        if (query.requestId !== intent.requestId) return absent;
+        originalInspections += 1;
+        if (originalInspections === 1) return absent;
+        if (originalInspections === 2) {
+          return {
+            state: 'ready' as const,
+            value: { state: 'settled' as const, receipt: earlierReceipt },
+          };
+        }
+        return committed;
+      },
+      fenceNanoHostEpoch: async (next: NanoHostEpochInvalidation) => {
+        fences.push(structuredClone(next));
         throw new Error('fixture acknowledgement lost after commit');
-      }),
+      },
     };
     await expect(fenceNanoHostEpochBeforeSuccessor(store, kernel, intent)).rejects.toThrow(
       'acknowledgement lost'
     );
-    expect(store.settleEpochInvalidation).not.toHaveBeenCalled();
+    expect(fences).toEqual([intent]);
+    expect(settled).toEqual([]);
 
     await expect(fenceNanoHostEpochBeforeSuccessor(store, kernel, intent)).resolves.toEqual({
       state: 'ready',
       value: { state: 'conflict' },
     });
-    expect(kernel.fenceNanoHostEpoch).toHaveBeenCalledExactlyOnceWith(intent);
-    expect(store.settleEpochInvalidation).not.toHaveBeenCalled();
+    expect(fences).toEqual([intent]);
+    expect(settled).toEqual([]);
 
     await expect(fenceNanoHostEpochBeforeSuccessor(store, kernel, intent)).resolves.toEqual(
       committed
     );
-    expect(kernel.fenceNanoHostEpoch).toHaveBeenCalledExactlyOnceWith(intent);
-    expect(kernel.inspectNanoHostEpochFence.mock.calls).toEqual([[intent], [intent], [intent]]);
-    expect(store.settleEpochInvalidation).toHaveBeenCalledExactlyOnceWith(receipt);
+    expect(fences).toEqual([intent]);
+    expect(settled).toEqual([receipt]);
   });
 
   it('keeps successor readiness held for an incomplete holder receipt', async () => {

@@ -507,23 +507,36 @@ describe('ensureLayout', () => {
     expect(readFileSync(markerPath)).toEqual(bytes);
   });
 
-  it('preserves the missing layout marker read error', async () => {
+  it('reports a missing layout marker as absence, not as an unsupported layout', async () => {
     const root = await mkdtemp(join(tmpdir(), 'openkit-layout-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const markerPath = join(root, 'server', 'layout.json');
+    // The read interface keeps the readable absence error. Access denial is a different fault.
     expect(() => readDataRootLayoutMarker(root)).toThrow(
       expect.objectContaining({ code: 'ENOENT' })
     );
+    expect(existsSync(markerPath)).toBe(false);
+    expect(existsSync(join(root, 'workspaces'))).toBe(false);
   });
 
   it.runIf(process.platform === 'linux')(
-    'preserves the layout marker directory read error',
+    'refuses a directory occupying the layout marker without replacing it',
     async () => {
       const root = await mkdtemp(join(tmpdir(), 'openkit-layout-'));
       onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-      mkdirSync(join(root, 'server', 'layout.json'), { recursive: true });
-      expect(() => readDataRootLayoutMarker(root)).toThrow(
-        expect.objectContaining({ code: 'EISDIR' })
+      const markerPath = join(root, 'server', 'layout.json');
+      mkdirSync(markerPath, { recursive: true });
+      const retainedPath = join(markerPath, 'retained-marker.json');
+      const retained = Buffer.from(
+        '{"schemaVersion":1,"layoutVersion":1,"kept":"original-directory-marker"}\n'
       );
+      writeFileSync(retainedPath, retained);
+
+      expect(() => ensureLayout(root)).toThrow(expect.objectContaining({ code: 'EISDIR' }));
+      expect(readFileSync(retainedPath)).toEqual(retained);
+      expect(statSync(markerPath).isDirectory()).toBe(true);
+      expect(existsSync(join(root, 'workspaces'))).toBe(false);
+      expect(readdirSync(root).filter((name) => name !== 'server')).toEqual([]);
     }
   );
 
