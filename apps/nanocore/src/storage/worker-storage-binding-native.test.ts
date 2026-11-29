@@ -673,6 +673,80 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
   }
 });
 
+/** Identical configuration does not merge independent metadata associations or reserve another physical slot. */
+it('A4.1 keeps same-configuration associations distinct without reserving another target slot', async () => {
+  const f = await admittedPlacementFixture();
+  const first = await f.write();
+  await shutdownControlStoreWorkerClient();
+  const sqlite = new Database(f.path, { fileMustExist: true });
+  let second: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
+  try {
+    // The original owner creates metadata while the writer is quiescent; no state reset or detach is assumed.
+    expect(() => {
+      second = sqlite
+        .transaction(() =>
+          createWorkerStorageBinding(
+            { sqlite },
+            {
+              runtimeTargetId: f.command.runtimeTargetId,
+              deploymentId: f.command.deploymentId,
+              workspaceId: f.command.workspaceId,
+              layout: f.command.layout,
+              now: f.command.now,
+            }
+          )
+        )
+        .immediate();
+    }).not.toThrow();
+    expect(second!).toMatchObject({
+      runtimeTargetId: first.runtimeTargetId,
+      deploymentId: first.deploymentId,
+      workspaceId: first.workspaceId,
+      state: 'idle',
+      attachmentGeneration: 0,
+      contributors: [],
+      currentWorkSlotRef: null,
+    });
+    expect(second!.storageRef).not.toBe(first.storageRef);
+    expect(second!.sandboxId).not.toBe(first.sandboxId);
+    expect(second!.sandboxId).toMatch(
+      /^sbx_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+    expect(second!.layout).toEqual(first.layout);
+    expect(second!.layoutDigest).toBe(first.layoutDigest);
+    expect(getWorkerStorageBinding({ sqlite }, { storageRef: first.storageRef })).toEqual(first);
+    expect(sqlite.prepare('SELECT count(*) AS count FROM sandbox_runtime_records').get()).toEqual({
+      count: 1,
+    });
+  } finally {
+    sqlite.close();
+  }
+  const admitted = await f.reopen();
+  const observed = admitted.value.owner.read((db) => [
+    getWorkerStorageBinding({ sqlite: db }, { storageRef: first.storageRef }),
+    getWorkerStorageBinding({ sqlite: db }, { storageRef: second!.storageRef }),
+  ]);
+  expect(observed).toMatchObject({ state: 'ready', value: [first, second!] });
+  await shutdownControlStoreWorkerClient();
+  const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(
+      getWorkerStorageBinding({ sqlite: independent }, { storageRef: second!.storageRef })
+    ).toEqual(second!);
+    expect(
+      getWorkerStorageBinding({ sqlite: independent }, { storageRef: first.storageRef })
+    ).toEqual(first);
+    expect(
+      independent.prepare('SELECT count(*) AS count FROM worker_storage_bindings').get()
+    ).toEqual({ count: 2 });
+    expect(
+      independent.prepare('SELECT count(*) AS count FROM sandbox_runtime_records').get()
+    ).toEqual({ count: 1 });
+  } finally {
+    independent.close();
+  }
+});
+
 /** Fresh successor readiness cannot free the original target slot while its unknown claim remains held. */
 it('A4.7 denies a successor Volume on a renewed target without qualified original release', async () => {
   const f = await admittedPlacementFixture();
