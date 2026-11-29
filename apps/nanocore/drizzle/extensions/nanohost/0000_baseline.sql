@@ -228,6 +228,7 @@ CREATE TABLE `worker_image_settlements` (
 --> statement-breakpoint
 CREATE TABLE `worker_storage_bindings` (
 	`storage_ref` text PRIMARY KEY NOT NULL,
+	`sandbox_id` text NOT NULL,
 	`runtime_target_id` text NOT NULL REFERENCES `nanohost_runtime_targets`(`target_id`) ON DELETE RESTRICT,
 	`deployment_id` text NOT NULL,
 	`workspace_id` text NOT NULL,
@@ -324,6 +325,8 @@ CREATE INDEX `worker_control_records_scope_idx` ON `worker_control_records` (`wo
 CREATE INDEX `worker_control_rejected_evidence_scope_idx` ON `worker_control_rejected_evidence` (`workspace_id`,`thread_id`,`turn_id`,`agent_session_id`,`package_snapshot_id`,`operation`,`error_code`);
 --> statement-breakpoint
 CREATE INDEX `worker_control_sequence_fingerprints_scope_idx` ON `worker_control_sequence_fingerprints` (`workspace_id`,`thread_id`,`turn_id`,`agent_session_id`,`package_snapshot_id`,`operation`,`sequence`);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `worker_storage_bindings_sandbox_id_idx` ON `worker_storage_bindings` (`sandbox_id`);
 --> statement-breakpoint
 CREATE UNIQUE INDEX `worker_storage_bindings_current_sandbox_idx` ON `worker_storage_bindings` (`current_sandbox_binding_ref`);
 --> statement-breakpoint

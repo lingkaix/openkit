@@ -1,3 +1,4 @@
+import { entityIdPattern } from '@openkit/protocol';
 import { z } from 'zod';
 
 const identity = z.string().min(1);
@@ -47,6 +48,7 @@ export const ControlWorkerStorageResultSchema = z
     purgedAt: z.string().nullable(),
     revision,
     runtimeTargetId: identity,
+    sandboxId: z.string().regex(entityIdPattern('sbx')),
     scopeDigest: identity,
     state: z.enum(['idle', 'reserved', 'attached', 'unknown', 'purge-pending', 'purged']),
     storageRef: identity,

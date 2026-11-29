@@ -3,6 +3,7 @@ import { posix } from 'node:path';
 import {
   allocateEntityId,
   compareCodeUnits,
+  isEntityId,
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -65,6 +66,8 @@ export interface WorkerStorageBinding {
   readonly purgedAt: string | null;
   readonly revision: number;
   readonly runtimeTargetId: string;
+  /** Immutable Sandbox identity, allocated once with the retained association, not on wake. */
+  readonly sandboxId: string;
   readonly scopeDigest: string;
   readonly state: 'idle' | 'reserved' | 'attached' | 'unknown' | 'purge-pending' | 'purged';
   readonly storageRef: string;
@@ -130,6 +133,7 @@ interface WorkerStorageBindingRow {
   purged_at: string | null;
   revision: number;
   runtime_target_id: string;
+  sandbox_id: string;
   scope_digest: string;
   state: WorkerStorageBinding['state'];
   storage_ref: string;
@@ -189,14 +193,15 @@ export function createWorkerStorageBinding(
   owner.sqlite
     .prepare(
       `INSERT INTO worker_storage_bindings (
-         storage_ref, runtime_target_id, deployment_id, workspace_id, scope_digest,
+         storage_ref, sandbox_id, runtime_target_id, deployment_id, workspace_id, scope_digest,
          layout_digest, layout_family, layout_version, platform_os, platform_architecture,
          owner_uid, owner_gid, working_directory, targets_json, revision,
          attachment_generation, state, created_at, updated_at, schema_version
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'idle', ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'idle', ?, ?, ?)`
     )
     .run(
       storageRef,
+      allocateEntityId('sbx'),
       runtimeTargetId,
       deploymentId,
       workspaceId,
@@ -823,6 +828,12 @@ function bindingFromRow(
   const targets = readRetainedV1(row, () =>
     normalizeStoredTargets(JSON.parse(row.targets_json) as unknown)
   );
+  if (!isEntityId('sbx', row.sandbox_id)) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage Sandbox identity is invalid.'
+    );
+  }
   const layout: WorkerStorageLayout = normalizeWorkerStorageLayout({
     family: row.layout_family,
     version: row.layout_version,
@@ -863,6 +874,7 @@ function bindingFromRow(
     purgedAt: row.purged_at,
     revision: row.revision,
     runtimeTargetId: row.runtime_target_id,
+    sandboxId: row.sandbox_id,
     scopeDigest: row.scope_digest,
     state: row.state,
     storageRef: row.storage_ref,
