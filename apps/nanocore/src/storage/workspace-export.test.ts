@@ -513,27 +513,39 @@ describe('workspace export verifier', () => {
     'records/knowledge-proposals.jsonl',
     'records/knowledge-proposal-reviews.jsonl',
     'records/workspace.json',
+    'workspace.json',
+    'workspace-files/workspace.json',
   ])('rejects the unsupported legacy workspace export record path %s', (recordPath) => {
     expect(() =>
       verifyWorkspaceExportTree({ exportRoot: writeExportTree(recordPath, '') })
     ).toThrow(`Unsupported workspace export record path: ${recordPath}`);
   });
 
-  it.each(['name', 'defaults'] as const)('rejects record-owned moved Workspace %s', (field) => {
-    const record = {
-      id: 'ws_00000000-0000-7000-8000-000000000001',
-      kind: 'code',
-      status: 'active',
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      [field]: field === 'name' ? 'Moved workspace' : {},
-    };
-    expect(() =>
-      verifyWorkspaceExportTree({
-        exportRoot: writeExportTree('records/workspace-record.json', JSON.stringify(record)),
-      })
-    ).toThrow('Workspace export system record must not contain moved name or defaults fields.');
-  });
+  it.each(['name', 'defaultAgentId', 'defaults'] as const)(
+    'rejects record-owned moved Workspace %s',
+    (field) => {
+      const value = {
+        name: 'Moved workspace',
+        defaultAgentId: 'agent_moved',
+        defaults: {},
+      }[field];
+      const record = {
+        id: 'ws_00000000-0000-7000-8000-000000000001',
+        kind: 'code',
+        status: 'active',
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        [field]: value,
+      };
+      expect(() =>
+        verifyWorkspaceExportTree({
+          exportRoot: writeExportTree('records/workspace-record.json', JSON.stringify(record)),
+        })
+      ).toThrow(
+        'Workspace export system record must not contain moved name, defaultAgentId, or defaults fields.'
+      );
+    }
+  );
 
   it('rejects a portable Workspace config without its required name', () => {
     const configText = `${JSON.stringify(writeRetainedV1({ workspace: {} }))}\n`;

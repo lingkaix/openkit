@@ -111,6 +111,8 @@ export const UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS = [
   'records/knowledge-proposals.jsonl',
   'records/knowledge-proposal-reviews.jsonl',
   'records/workspace.json',
+  'workspace.json',
+  'workspace-files/workspace.json',
   'workspace-files/imports/recurrence-history.json',
 ] as const;
 
@@ -1162,9 +1164,13 @@ export function verifyWorkspaceExportTree(
     if (!isRecord(workspaceRecord)) {
       throw new Error('Workspace export system record must be an object.');
     }
-    if ('name' in workspaceRecord || 'defaults' in workspaceRecord) {
+    if (
+      'name' in workspaceRecord ||
+      'defaultAgentId' in workspaceRecord ||
+      'defaults' in workspaceRecord
+    ) {
       throw new Error(
-        'Workspace export system record must not contain moved name or defaults fields.'
+        'Workspace export system record must not contain moved name, defaultAgentId, or defaults fields.'
       );
     }
   }
