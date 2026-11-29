@@ -158,7 +158,7 @@ import {
 } from '../config/runtime-config.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { unresolvedNotebookSubjects } from '../knowledge/conflicts.js';
-import { KnowledgeNotebook, validateNotebookFiles } from '../knowledge/notebook.js';
+import { type KnowledgeNotebook, validateNotebookFiles } from '../knowledge/notebook.js';
 import { NotebookError } from '../knowledge/notebook-error.js';
 import {
   initializeWorkspaceNotebook,
@@ -417,9 +417,8 @@ interface PreparedKnowledgeProposalFacts {
   readonly knowledgeIds?: ReadonlySet<string>;
 }
 
-/** Exact previously inspected candidate material for the same creation projection. */
-interface PreparedKnowledgeProposalProjection {
-  readonly notebook: KnowledgeNotebook;
+/** Exact candidate bytes and Workspace selection; current authority is checked again at projection. */
+interface PreparedKnowledgeProposalProjection extends WorkspaceNotebookSelection {
   readonly candidate: Awaited<ReturnType<KnowledgeNotebook['retainedCandidateAsync']>>;
 }
 
@@ -2435,7 +2434,12 @@ export class FsStore {
       if (actual !== expected) {
         throw knowledgeProposalAuthorityError('recovery_required');
       }
-      const notebook = this.proposalNotebook(proposal.workspaceId);
+      // Reuse a matching selection, but read current authority again after Review advances the head.
+      const currentNotebook = readWorkspaceNotebookSelection({
+        ...this.workspaceKnowledgeSelectionInput(proposal.workspaceId),
+        ...(prepared ? { preparedSelection: prepared } : {}),
+      }).notebook;
+      const notebook = prepared?.notebook ?? currentNotebook;
       const candidate = prepared?.candidate ?? notebook.retainedCandidate(proposal.id);
       const content = proposal.canonicalPageBytes;
       const baseFiles = notebook.readContent(proposal.baseRevision);
@@ -9291,14 +9295,13 @@ export class FsStore {
       });
       const prepared = new Map<string, PreparedKnowledgeProposalProjection>();
       if (!records.length) return prepared;
-      const notebook = await new KnowledgeNotebook({
-        repositoryPath: join(this.workspaceRootPath(workspaceId), 'knowledge', 'notebook.git'),
-      }).withPreparedReadsAsync([
+      const selection = await this.prepareWorkspaceKnowledgeProposalReads(workspaceId, [
         ...new Set(records.flatMap((record) => [record.baseRevision, record.candidateRevision])),
       ]);
+      const notebook = selection.notebook;
       for (const record of records) {
         prepared.set(record.proposalId, {
-          notebook,
+          ...selection,
           candidate: await notebook.retainedCandidateAsync(record.proposalId),
         });
       }

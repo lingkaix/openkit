@@ -149,3 +149,32 @@ it('selects the SQL Knowledge authority across stale projections and cold replay
   });
   expect(db.sqlite.serialize()).toEqual(beforeRefusal);
 }, 30_000);
+
+it('rejects a lost native head after immutable Proposal projection preparation', async () => {
+  const f = await createFixture('proposal-projection-lost-head');
+  const db = openWorkspaceDb(f.dataRoot, f.workspaceId);
+  onTestFinished(() => db.sqlite.close());
+  const retained = db.sqlite
+    .prepare('SELECT * FROM knowledge_notebook_proposals WHERE proposal_id = ?')
+    .get(f.proposal.id);
+  expect(retained).toBeDefined();
+  const original = f.store.prepareKnowledgeProposalProjectionReads.bind(f.store);
+  const preparation = vi
+    .spyOn(f.store, 'prepareKnowledgeProposalProjectionReads')
+    .mockImplementation(async (workspaceId) => {
+      const prepared = await original(workspaceId);
+      db.sqlite.prepare('DELETE FROM knowledge_notebook_heads').run();
+      return prepared;
+    });
+  onTestFinished(() => preparation.mockRestore());
+
+  await expect(
+    f.store.projectKnowledgeProposalDraftAsync(f.workspaceId, f.proposal.id)
+  ).rejects.toMatchObject({ code: 'recovery_required' });
+  expect(db.sqlite.prepare('SELECT COUNT(*) FROM knowledge_notebook_heads').pluck().get()).toBe(0);
+  expect(
+    db.sqlite
+      .prepare('SELECT * FROM knowledge_notebook_proposals WHERE proposal_id = ?')
+      .get(f.proposal.id)
+  ).toEqual(retained);
+});
