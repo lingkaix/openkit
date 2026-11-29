@@ -9,6 +9,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
+  closeSchedulerExecutionAttemptWithoutEffects,
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
@@ -666,6 +667,68 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
     );
   } finally {
     corrupt.close();
+  }
+});
+
+/** A real original-attempt closure between preparation and posting invalidates the captured handoff. */
+it('A4.2 rechecks original Core authority at posting and leaves no extension group after closure', async () => {
+  const f = await admittedPlacementFixture();
+  let intercepted = 0;
+  const owner: AdmittedWorkerStorageAttachment = {
+    ...f.runtimeOwner,
+    write: (input, authority) => {
+      intercepted += 1;
+      // No Native request or provider effect exists yet; use the original Core closure owner.
+      const closed = closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {
+        attemptId: f.attempt.attemptId,
+        noOutstandingEffects: true,
+        cause: 'fixture-authority-revoked-before-post',
+        now: () => f.command.now,
+      });
+      expect(closed.phase).toBe('closed');
+      return f.admitted.value.owner.writeStorageAttachment(input, authority);
+    },
+  };
+  let refusal: unknown;
+  try {
+    await createAndReserveWorkerStorageAttachment(
+      f.coreDb,
+      {
+        agentSessionId: f.command.agentSessionId,
+        runtimeTargetId: f.command.runtimeTargetId,
+        deploymentId: f.command.deploymentId,
+        workspaceId: f.command.workspaceId,
+        responsibleUserId: f.command.responsibleUserId,
+        purpose: f.command.purpose,
+        threadId: f.command.threadId,
+        layout: f.command.layout,
+        now: f.command.now,
+        authorizeContributor: () => true,
+      },
+      owner
+    );
+  } catch (error) {
+    refusal = error;
+  }
+  await shutdownControlStoreWorkerClient();
+  const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    // Inspect committed effects first: a take-out cannot hide an unauthorized group behind an error.
+    const counts = Object.fromEntries(
+      ['worker_storage_bindings', 'worker_storage_contributors', 'sandbox_runtime_records'].map(
+        (table) => [table, independent.prepare(`SELECT count(*) AS count FROM ${table}`).get()]
+      )
+    );
+    expect(counts).toEqual({
+      worker_storage_bindings: { count: 0 },
+      worker_storage_contributors: { count: 0 },
+      sandbox_runtime_records: { count: 0 },
+    });
+    expect(refusal).toBeDefined();
+    expect(intercepted).toBe(1);
+    expect(requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase).toBe('closed');
+  } finally {
+    independent.close();
   }
 });
 
