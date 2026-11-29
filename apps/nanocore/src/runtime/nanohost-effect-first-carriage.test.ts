@@ -28,7 +28,10 @@ import { createListenerFetches } from '../nanohost-listener.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  enrollAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
@@ -89,10 +92,11 @@ async function nativeEffects(input: { unwind?: () => void; exposure?: () => bool
   const root = mkdtempSync(join(tmpdir(), 'openkit-effect-carriage-'));
   const coreDb = createTestCoreDb(root);
   const storage = await openAdmittedTestNanoHost(coreDb);
+  const issued = await enrollAdmittedTestNanoHost(coreDb, storage);
   const target = {
     coreDb,
     deploymentId: readDataRootLayoutMarker(root).deploymentId,
-    identityId: 'fixture',
+    identityId: issued.identityId,
     targetId: 'fixture',
     nativeStorage: storage.value,
   };
@@ -112,7 +116,7 @@ async function nativeEffects(input: { unwind?: () => void; exposure?: () => bool
     app,
     coreDb,
     dispatch,
-    nanoHostConfig: target,
+    nanoHostConfig: { ...target, identityId: target.targetId },
     nativeStorage: storage,
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   });

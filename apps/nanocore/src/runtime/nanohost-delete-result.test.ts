@@ -19,6 +19,7 @@ import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
+  enrollAdmittedTestNanoHost,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -76,9 +77,10 @@ async function createFixture() {
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
   });
+  const issued = await enrollAdmittedTestNanoHost(coreDb, nativeStorage);
   const target = {
     deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
-    identityId: 'nanohost-test',
+    identityId: issued.identityId,
     targetId: 'nanohost-test',
   };
   let authority = createNanoHostTransportSessionAuthority();
@@ -162,7 +164,7 @@ async function createFixture() {
       app,
       coreDb,
       dispatch,
-      nanoHostConfig: target,
+      nanoHostConfig: { ...target, identityId: target.targetId },
       nativeStorage,
     });
     registerNanoHostSessionEffectRoutes({ app, dispatch });
