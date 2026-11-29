@@ -221,6 +221,7 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 ## Audit Records
 
 - `docs/audits/20261116-doc_final_closeout.md` — DOC-FINAL Closeout
+- `docs/audits/20261129-resource_release_inventory.md` — NanoCore Resource Release Inventory
 
 ## Platform References
 
