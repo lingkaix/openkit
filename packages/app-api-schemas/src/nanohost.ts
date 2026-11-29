@@ -28,14 +28,25 @@ export const NanoHostRuntimeTargetStatusResponseSchema = z
     connectionGeneration: z.number().int().positive(),
     physicalEpoch: z
       .string()
-      .regex(/^[a-f0-9]{64}$/)
+      .regex(/^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u)
       .nullable(),
     predecessorFenced: z.boolean(),
     ready: z.boolean(),
     freshEmpty: z.boolean(),
     observedAt: z.string().datetime(),
   })
-  .strict();
+  .strict()
+  .refine((target) => target.ready === (target.physicalEpoch !== null), {
+    message: 'RuntimeTarget readiness and runtime epoch must agree.',
+  })
+  .meta({
+    // Zod refinements are opaque to JSON Schema; keep the wire predicate explicit.
+    // Cross-validator tests bind these declarations to the runtime refinement.
+    anyOf: [
+      { type: 'object', properties: { ready: { const: true }, physicalEpoch: { type: 'string' } } },
+      { type: 'object', properties: { ready: { const: false }, physicalEpoch: { type: 'null' } } },
+    ],
+  });
 
 /**
  * Redacted proof that one named slot received secret and companion writes.

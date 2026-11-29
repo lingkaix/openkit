@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { prepareNanoHostOwner } from '../app.js';
+import { createApp, prepareNanoHostOwner } from '../app.js';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { createNanoHostOperationImplementations } from '../auth/nanohost-operations.js';
 import { createOperationEngine } from '../operation-invocation.js';
@@ -95,10 +95,37 @@ export async function enrollAdmittedTestNanoHost(
   );
   if (!isEntityId('host', enrolled.identityId))
     throw new Error('Native fixture requires a Core-issued Host.');
+  let publicApp: ReturnType<typeof createApp> | undefined;
   return {
     ...enrolled,
     credentialSlots,
     secret: readFileSync(credentialSlots.A.secretPath, 'utf8'),
+    /** Reads the original App API route with this real enrolled administrator's bearer. */
+    readRuntimeTarget: async () => {
+      publicApp ??= createApp({
+        coreDb,
+        mode: 'server',
+        nanoHostStorage: storage,
+        openKitConfig: {
+          nanohost: {
+            identityId: enrolled.identityId,
+            deploymentId,
+            credentialRef: 'nanohost-transport:fixture',
+            credentialSlots,
+            bind: { host: '127.0.0.1', port: 4318 },
+            rendezvousUrl: 'http://127.0.0.1',
+          },
+        },
+      });
+      const response = await publicApp.request('/api/app/operations/nanohost.runtime-target', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${admin.secret}`, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (response.status !== 200)
+        throw Error('Authenticated public runtime observation unavailable');
+      return response.json();
+    },
   };
 }
 

@@ -32,7 +32,15 @@ before(async () => {
     path.join(producerRoot, 'apps/nanohost/Cargo.toml'),
     'utf8'
   );
-  const dependencies = ['libc', 'ring', 'serde', 'serde_json', 'tokio']
+  // Compile the exact production predicate required by the standalone inspection owner.
+  // Do not replace it with a fixture validator: readiness and inspection share this grammar.
+  const sessionSource = await fs.readFile(
+    path.join(producerRoot, 'apps/nanohost/src/nanocore_session.rs'),
+    'utf8'
+  );
+  const epochValidator = sessionSource.match(/pub\(crate\) fn is_physical_epoch[\s\S]*?\n\}/)?.[0];
+  assert.ok(epochValidator, 'production Host epoch validator required');
+  const dependencies = ['libc', 'ring', 'serde', 'serde_json', 'tokio', 'uuid']
     .map((name) => {
       const line = ownerManifest.split('\n').find((line) => line.startsWith(`${name} = `));
       assert.ok(line, `P02 dependency ${name} unavailable`);
@@ -49,7 +57,7 @@ before(async () => {
   );
   await fs.writeFile(
     path.join(buildRoot, 'producer.rs'),
-    `#![allow(dead_code)]\n#[path = ${JSON.stringify(source)}]\nmod live_inspection;\ninclude!(${JSON.stringify(fileURLToPath(new URL('./native-inspection-fixture.rs', import.meta.url)))});\n`
+    `#![allow(dead_code)]\nmod nanocore_session { ${epochValidator} }\n#[path = ${JSON.stringify(source)}]\nmod live_inspection;\ninclude!(${JSON.stringify(fileURLToPath(new URL('./native-inspection-fixture.rs', import.meta.url)))});\n`
   );
   // Cargo metadata and artifacts are private. No producer source/manifest/lock is written.
   const built = spawnSync(
@@ -221,7 +229,7 @@ async function fixture(t, mode) {
     identityId: 'host-fixture',
     deploymentId: 'dep_0190f4c8-0000-7000-8000-000000000003',
     connectionGeneration: 8,
-    physicalEpoch: '2'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-222222222222',
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,

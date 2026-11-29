@@ -2,11 +2,14 @@
 /** Declared semantic promises and permanent operation identities; not implementation proof. */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
+import { parseReleaseNotesInput } from './release-notes.mjs';
 
 const snapshotPath = 'scripts/operation-stability.json';
+const breakingNotesPath = 'release-notes/v0.2.0.md';
 const classes = ['settled', 'release-coupled', 'experimental'];
 const states = ['active', 'deprecated', 'retired'];
 
@@ -70,22 +73,78 @@ export function validateSnapshot(snapshot) {
   }
 }
 
-/** Historical identities remain present; settled definitions only deprecate or retire. */
-export function validateEvolution(previous, current) {
+/** Reads the single BREAKING-020 list without changing the release notes grammar or bytes. */
+export function parseBreakingOperationChanges(text) {
+  if (text === null) return [];
+  const notes = parseReleaseNotesInput(text);
+  const rows = [];
+  let changes = false;
+  let breaking = false;
+  let seen = false;
+  for (const line of notes.split('\n')) {
+    if (line.startsWith('## ')) {
+      changes = line === '## Changes since the previous candidate';
+      breaking = false;
+    } else if (line.startsWith('### ')) {
+      breaking = line === '### Breaking operation changes';
+      if (breaking) {
+        if (!changes || seen)
+          throw Error('Breaking operation changes must be one Changes subsection');
+        seen = true;
+      }
+    } else if (breaking && line.trim()) {
+      const match =
+        /^- `([a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+)` `(sha256:[a-f0-9]{64})` → `(sha256:[a-f0-9]{64})` — (\S(?:.*\S)?)$/.exec(
+          line
+        );
+      if (!match) throw Error('Invalid breaking operation change row');
+      rows.push({ id: match[1], before: match[2], after: match[3], reason: match[4], line });
+    }
+  }
+  return rows;
+}
+
+/** Preserves identities; only an exact, newly listed BREAKING-020 digest pair may change meaning. */
+export function validateEvolution(previous, current, addedRows = []) {
   validateSnapshot(previous);
   validateSnapshot(current);
+  if (!Array.isArray(addedRows)) throw Error('Invalid breaking operation changes');
+  for (const row of addedRows) {
+    if (
+      !row ||
+      !/^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/.test(row.id) ||
+      !/^sha256:[a-f0-9]{64}$/.test(row.before) ||
+      !/^sha256:[a-f0-9]{64}$/.test(row.after) ||
+      typeof row.reason !== 'string' ||
+      !row.reason.trim()
+    )
+      throw Error('Invalid breaking operation change row');
+  }
+  const used = new Set();
   for (const [id, before] of Object.entries(previous.operations)) {
     const after = current.operations[id];
     if (!after) throw Error(`Operation identity removed instead of retired: ${id}`);
     if (before.state === 'retired' && after.state !== 'retired')
       throw Error(`Retired operation id reused: ${id}`);
     if (before.stability === 'settled') {
-      if (after.stability !== 'settled' || after.digest !== before.digest)
-        throw Error(`Settled semantic contract changed: ${id}`);
+      if (after.stability !== 'settled') throw Error(`Settled semantic contract changed: ${id}`);
+      if (after.digest !== before.digest) {
+        const row = addedRows.find(
+          (candidate) =>
+            candidate.id === id &&
+            candidate.before === before.digest &&
+            candidate.after === after.digest
+        );
+        if (!row || before.state === 'retired' || before.state !== after.state)
+          throw Error(`Settled semantic contract changed: ${id}`);
+        used.add(row);
+      }
       if (before.state === 'deprecated' && after.state === 'active')
         throw Error(`Settled deprecation reversed: ${id}`);
     }
   }
+  if (used.size !== addedRows.length)
+    throw Error('Unused or duplicate breaking operation change row');
 }
 
 /** Retirement removes discovery/dispatch definitions, not the permanent identity receipt. */
@@ -108,11 +167,43 @@ export function validateRegistry(snapshot, registry) {
   }
 }
 
-/** Compare every committed snapshot transition, including a rewritten digest/tombstone. */
+/** Replays snapshot and notes trees in first-parent order; requires complete history and release tags. */
 export function validateHistory(root, current) {
-  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  const git = (...args) =>
+    execFileSync('git', ['-C', root, ...args], {
+      encoding: 'utf8',
+      timeout: 15000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
   if (git('rev-parse', '--is-shallow-repository') !== 'false')
     throw Error('Operation stability history requires a complete checkout (fetch-depth: 0)');
+  const tag = git('tag', '--list', 'v0.2.0')
+    ? git('rev-parse', '--verify', 'refs/tags/v0.2.0^{commit}')
+    : null;
+  if (!tag) {
+    // An absent local ref is not evidence that the release has not happened.
+    // Query the gate's origin without fetching or exposing its URL/diagnostics.
+    let inventory;
+    try {
+      if (!git('remote').split('\n').includes('origin')) throw Error('Missing origin');
+      inventory = git('ls-remote', '--tags', 'origin', 'refs/tags/v0.2.0', 'refs/tags/v0.2.0^{}');
+    } catch {
+      throw Error('Release tag inventory was not obtained; the breaking window is unknown');
+    }
+    if (inventory)
+      throw Error('Release tag inventory is incomplete; fetch the published v0.2.0 tag');
+  }
+  const landed = (commit) => {
+    try {
+      git('merge-base', '--is-ancestor', commit, tag);
+      return true;
+    } catch (error) {
+      if (error.status === 1) return false;
+      throw error;
+    }
+  };
+  const treeText = (commit, path) =>
+    git('ls-tree', '--name-only', commit, '--', path) ? git('show', `${commit}:${path}`) : null;
   const commits = git(
     'log',
     '--first-parent',
@@ -120,18 +211,38 @@ export function validateHistory(root, current) {
     '--format=%H',
     'HEAD',
     '--',
-    snapshotPath
+    snapshotPath,
+    breakingNotesPath
   )
     .split('\n')
     .filter(Boolean);
-  let previous;
-  for (const commit of commits) {
-    const next = JSON.parse(git('show', `${commit}:${snapshotPath}`));
-    validateSnapshot(next);
-    if (previous) validateEvolution(previous, next);
+  let previous = { schemaVersion: 1, operations: {} };
+  let previousRows = [];
+  const transition = (next, rows, mayAdd) => {
+    // Historical rows are immutable and ordered, including their published reasons.
+    if (previousRows.some((row, index) => row.line !== rows[index]?.line))
+      throw Error('Breaking operation history must be preserved unchanged');
+    const addedRows = rows.slice(previousRows.length);
+    if (addedRows.length && !mayAdd) throw Error('Breaking operation changes are closed by v0.2.0');
+    validateEvolution(previous, next, addedRows);
     previous = next;
+    previousRows = rows;
+  };
+  for (const commit of commits) {
+    const text = treeText(commit, snapshotPath);
+    const next = text === null ? { schemaVersion: 1, operations: {} } : JSON.parse(text);
+    transition(
+      next,
+      parseBreakingOperationChanges(treeText(commit, breakingNotesPath)),
+      !tag || landed(commit)
+    );
   }
-  if (previous) validateEvolution(previous, current);
+  const notes = join(root, breakingNotesPath);
+  transition(
+    current,
+    parseBreakingOperationChanges(existsSync(notes) ? readFileSync(notes, 'utf8') : null),
+    !tag
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
