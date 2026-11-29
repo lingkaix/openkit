@@ -1,14 +1,28 @@
 import { once } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { openCoreDb } from '../storage/db.js';
+import { applyMigrations } from '../storage/migrate.js';
+import {
+  openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+  reopenAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
+import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { operationRequest } from '../test-support/operation-request.js';
 import { createOpenKitAccessTokenSecret, hashOpenKitAccessTokenSecret } from './access-token.js';
+import { createOpenKitAccessTokenRecord } from './access-token-store.js';
 import type { AuthVariables } from './middleware.js';
+import * as nanoHostOperations from './nanohost-operations.js';
 import {
   admitNativeNanoHostTransportConnection,
   registerNanoHostTransportAdmissionRoutes,
@@ -63,6 +77,206 @@ async function issueTransportToken(
 }
 
 describe('NanoHost transport production admission', () => {
+  it('keeps one Core-issued registration through racing enrollment, lost reply, reopen and login', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-core-host-enroll-'));
+    const coreDb = openCoreDb(dataRoot);
+    const authority = createNanoHostTransportSessionAuthority();
+    const originalOperations = nanoHostOperations.createNanoHostOperationImplementations;
+    const competing = Promise.withResolvers<void>();
+    let arrived = 0;
+    let committed = 0;
+    const operations = vi
+      .spyOn(nanoHostOperations, 'createNanoHostOperationImplementations')
+      .mockImplementation((dependencies) => {
+        const enrollment = dependencies.nanoHostEnrollment;
+        return originalOperations({
+          ...dependencies,
+          ...(enrollment
+            ? {
+                nanoHostEnrollment: {
+                  ...enrollment,
+                  async commitEnroll(command) {
+                    if (++arrived === 2) competing.resolve();
+                    await competing.promise;
+                    await enrollment.commitEnroll(command);
+                    committed++;
+                    // Lose only the first committed reply, not its original delivered slot.
+                    throw new ControlStoreWorkerError('busy', 'unknown');
+                  },
+                },
+              }
+            : {}),
+        });
+      });
+    let client: ReturnType<typeof connect> | undefined;
+    let server: ReturnType<typeof createServer> | undefined;
+    try {
+      applyMigrations(coreDb);
+      let storage = await openAdmittedTestNanoHost(coreDb);
+      const now = Date.now();
+      const userId = allocateEntityId('usr');
+      coreDb.sqlite
+        .prepare(
+          `INSERT INTO users (id, display_name, email, email_verified, image,
+            created_at, updated_at, kind, last_seen_at)
+           VALUES (?, 'Owner', 'owner@example.com', false, NULL, ?, ?, 'human', NULL)`
+        )
+        .run(userId, now, now);
+      const admin = createOpenKitAccessTokenRecord(coreDb, {
+        expiresAt: '2999-01-01T00:00:00.000Z',
+        ownerUserId: userId,
+        scope: 'server-admin',
+        workspaceIds: [],
+      });
+      const headers = { authorization: `Bearer ${admin.secret}` };
+      const deploymentId = allocateEntityId('dep');
+      const configs = Array.from({ length: 3 }, () => {
+        const root = mkdtempSync(join(tmpdir(), 'openkit-core-host-slots-'));
+        return {
+          identityId: 'same-configured-name',
+          deploymentId,
+          bind: { host: '127.0.0.1', port: 4318 },
+          rendezvousUrl: 'https://nanocore.example:8443',
+          credentialRef: 'nanohost-transport:primary',
+          credentialSlots: {
+            A: { secretPath: join(root, 'A.token'), companionPath: join(root, 'A.meta') },
+            B: { secretPath: join(root, 'B.token'), companionPath: join(root, 'B.meta') },
+          },
+        };
+      });
+      const enroll = (config: (typeof configs)[number]) =>
+        createApp({
+          coreDb,
+          dataRoot,
+          mode: 'server',
+          nanoHostStorage: storage,
+          enableNanoHostEnrollment: true,
+          openKitConfig: { nanohost: config },
+        }).request(
+          ...operationRequest(
+            'nanohost.enroll',
+            {},
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ targetSlot: 'A', expiresAt: '2999-01-01T00:00:00.000Z' }),
+            }
+          )
+        );
+      const responses = await Promise.all([enroll(configs[0]!), enroll(configs[1]!)]);
+      expect(arrived).toBe(2);
+      expect(committed).toBe(1);
+      expect(responses.every((response) => response.status >= 400)).toBe(true);
+      const delivered = configs.filter((config) => existsSync(config.credentialSlots.A.secretPath));
+      expect(delivered.length).toBe(1);
+      const counts = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+          registrations: (
+            sqlite
+              .prepare('SELECT COUNT(*) AS count FROM nanohost_integration_identities')
+              .get() as {
+              count: number;
+            }
+          ).count,
+          authorizations: (
+            sqlite.prepare('SELECT COUNT(*) AS count FROM nanohost_transport_tokens').get() as {
+              count: number;
+            }
+          ).count,
+        }));
+      const registration = () =>
+        readAdmittedTestNanoHost(
+          coreDb,
+          (sqlite) =>
+            sqlite.prepare('SELECT identity_id FROM nanohost_integration_identities').get() as {
+              identity_id: string;
+            }
+        ).identity_id;
+      const identityId = registration();
+      expect(
+        /^host_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+          identityId
+        )
+      ).toBe(true);
+      expect(identityId === configs[0]!.identityId).toBe(false);
+      expect(counts()).toEqual({ registrations: 1, authorizations: 1 });
+
+      operations.mockRestore();
+      await shutdownControlStoreWorkerClient();
+      storage = await reopenAdmittedTestNanoHost(coreDb);
+      expect((await enroll(configs[2]!)).status).toBe(409);
+      expect(existsSync(configs[2]!.credentialSlots.A.secretPath)).toBe(false);
+      expect(registration() === identityId).toBe(true);
+      expect(counts()).toEqual({ registrations: 1, authorizations: 1 });
+      expect(
+        (await enroll({ ...configs[2]!, identityId, deploymentId: allocateEntityId('dep') })).status
+      ).toBe(409);
+      expect(existsSync(configs[2]!.credentialSlots.A.secretPath)).toBe(false);
+      expect(counts()).toEqual({ registrations: 1, authorizations: 1 });
+      // The same name under another deployment is not authority to issue from this registration.
+      const foreign = createApp({
+        coreDb,
+        dataRoot,
+        mode: 'server',
+        nanoHostStorage: storage,
+        enableNanoHostEnrollment: true,
+        openKitConfig: { nanohost: { ...configs[2]!, deploymentId: allocateEntityId('dep') } },
+      });
+      const claimed = await foreign.request(
+        ...operationRequest(
+          'nanohost.token-issue',
+          {},
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ targetSlot: 'A', expiresAt: '2999-01-01T00:00:00.000Z' }),
+          }
+        )
+      );
+      expect(claimed.status >= 400).toBe(true);
+      expect(existsSync(configs[2]!.credentialSlots.A.secretPath)).toBe(false);
+      expect(counts()).toEqual({ registrations: 1, authorizations: 1 });
+      expect(registration() === identityId).toBe(true);
+
+      const admitted =
+        Promise.withResolvers<Awaited<ReturnType<typeof admitNativeNanoHostTransportConnection>>>();
+      server = createServer((request, response) => {
+        void admitNativeNanoHostTransportConnection(storage.value, authority, {
+          physicalConnection: readNanoHostPhysicalConnectionContext(request),
+          secret: readFileSync(delivered[0]!.credentialSlots.A.secretPath, 'utf8').trim(),
+          transportRevision: String(transportRevision),
+        }).then((result) => {
+          admitted.resolve(result);
+          response.end();
+        }, admitted.reject);
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing test address.');
+      client = connect(`http://127.0.0.1:${address.port}`);
+      client.request({ ':path': '/' }).resume();
+      const login = await admitted.promise;
+      expect(login.ok).toBe(true);
+      expect(
+        login.ok && login.identityId === identityId && login.deploymentId === deploymentId
+      ).toBe(true);
+      expect(counts()).toEqual({ registrations: 1, authorizations: 1 });
+      expect(registration() === identityId).toBe(true);
+    } finally {
+      competing.resolve();
+      operations.mockRestore();
+      await authority.closeAllPhysicalConnections();
+      client?.destroy();
+      if (server?.listening) {
+        server.close();
+        await once(server, 'close');
+      }
+      await shutdownControlStoreWorkerClient();
+      coreDb.sqlite.close();
+    }
+  });
+
   it('reports an unavailable admitted owner without verifying a token or allocating a generation', async () => {
     const unavailable = {
       state: 'unavailable',

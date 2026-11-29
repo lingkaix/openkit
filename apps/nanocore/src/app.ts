@@ -2721,10 +2721,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
           storage: nanoHostStorage,
           commitEnroll: (input) => {
             const config = startupOpenKitConfig.nanohost;
-            if (
-              input.record.deploymentId !== config?.deploymentId ||
-              input.record.ownerNanoHostIdentityId !== config.identityId
-            )
+            // Enrollment issues the Host identity; configuration binds only its deployment.
+            if (input.record.deploymentId !== config?.deploymentId)
               throw new ControlStoreWorkerError('precondition', 'not-committed');
             return enrollmentWriter(input);
           },
