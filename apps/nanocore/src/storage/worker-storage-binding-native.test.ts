@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,7 +56,16 @@ const mappingCollision = vi.hoisted(() => ({
   probe: new SharedArrayBuffer(10 + 41 + 41),
 }));
 
-// Keep the admitted host, handlers, SQLite and replies real. Only the v1 name projection collides.
+/** Exact-attempt FULL transaction barriers; all fields are test-local and non-persistent. */
+const placementCommit = vi.hoisted(() => ({
+  enabled: false,
+  attempt: new SharedArrayBuffer(128),
+  // Armed, phase, permit COMMIT, permit reply, actual receives, observed synchronous mode.
+  gate: new SharedArrayBuffer(6 * Int32Array.BYTES_PER_ELEMENT),
+  worker: undefined as import('node:worker_threads').Worker | undefined,
+}));
+
+// Keep the admitted host, handlers, SQLite and replies real; faults select only the named boundary.
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
   const { pathToFileURL } = await import('node:url');
@@ -63,15 +73,66 @@ vi.mock('node:worker_threads', async (load) => {
     ...actual,
     /** Wraps the existing module entry; no second SQL service or production fault option is added. */
     Worker: class extends actual.Worker {
+      /** Captures the actual selected Native host so a committed reply can be lost by terminating it. */
+      override postMessage(
+        value: unknown,
+        transferList?: readonly import('node:worker_threads').Transferable[]
+      ): void {
+        const request = value as {
+          operation?: string;
+          mutation?: { kind?: string; input?: { placement?: { createAttemptId?: string } } };
+        };
+        if (
+          placementCommit.enabled &&
+          request?.operation === 'nanohost-owner' &&
+          request.mutation?.kind === 'worker-storage-binding' &&
+          request.mutation.input?.placement?.createAttemptId ===
+            Buffer.from(placementCommit.attempt).toString('ascii').replace(/\0+$/, '')
+        )
+          placementCommit.worker = this;
+        super.postMessage(value, transferList);
+      }
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
-        if (!mappingCollision.enabled) {
+        if (!mappingCollision.enabled && !placementCommit.enabled) {
           super(filename, options);
           return;
         }
-        if (options?.eval) throw new Error('Mapping collision requires the real module entry.');
+        if (options?.eval) throw new Error('Native fixture requires the real module entry.');
         super(
           `
-          const {workerData} = require('node:worker_threads');
+          const {workerData, parentPort} = require('node:worker_threads');
+          if (workerData.commitEnabled) {
+            const Database = require(workerData.databaseModule);
+            const exec = Database.prototype.exec;
+            const gate = new Int32Array(workerData.commitGate);
+            const attempt = () => Buffer.from(workerData.commitAttempt).toString('ascii').replace(/\\0+$/, '');
+            const on = parentPort.on;
+            parentPort.on = function(event, listener) {
+              if (event !== 'message') return on.call(this, event, listener);
+              return on.call(this, event, function(value, ...args) {
+                if (value?.operation === 'nanohost-owner' && value.mutation?.kind === 'worker-storage-binding' &&
+                    value.mutation.input?.placement?.createAttemptId === attempt()) Atomics.add(gate, 4, 1);
+                return listener.call(this, value, ...args);
+              });
+            };
+            Database.prototype.exec = function(sql) {
+              const selected = Atomics.load(gate, 0) === 1 && /^COMMIT$/i.test(sql) &&
+                this.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sandbox_runtime_records'").get() &&
+                this.prepare('SELECT 1 FROM sandbox_runtime_records WHERE create_attempt_id = ?').get(attempt());
+              if (selected) {
+                Atomics.store(gate, 5, this.pragma('synchronous', {simple: true}));
+                Atomics.store(gate, 1, 1);
+                Atomics.wait(gate, 2, 0);
+              }
+              const result = exec.call(this, sql);
+              if (selected) {
+                Atomics.store(gate, 1, 2);
+                Atomics.wait(gate, 3, 0);
+              }
+              return result;
+            };
+          }
+          if (workerData.mappingEnabled) {
           const crypto = require('node:crypto');
           const createHash = crypto.createHash;
           // Select the specified preimage bytes, independent of Hash.update chunk boundaries.
@@ -109,6 +170,7 @@ vi.mock('node:worker_threads', async (load) => {
             return hash;
           };
           require('node:module').syncBuiltinESMExports();
+          }
           import(workerData.entry);
         `,
           {
@@ -117,6 +179,11 @@ vi.mock('node:worker_threads', async (load) => {
             workerData: {
               entry: typeof filename === 'string' ? pathToFileURL(filename).href : filename.href,
               probe: mappingCollision.probe,
+              mappingEnabled: mappingCollision.enabled,
+              commitEnabled: placementCommit.enabled,
+              commitGate: placementCommit.gate,
+              commitAttempt: placementCommit.attempt,
+              databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
             },
           }
         );
@@ -599,6 +666,206 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
     );
   } finally {
     corrupt.close();
+  }
+});
+
+/** Observes a real active miss, FULL commit and lost reply without replacing a writer result. */
+it('A4.4 reopens the same original reservation after an active-writer miss and lost FULL reply', async () => {
+  placementCommit.enabled = true;
+  placementCommit.worker = undefined;
+  const gate = new Int32Array(placementCommit.gate);
+  gate.fill(0);
+  new Uint8Array(placementCommit.attempt).fill(0);
+  const f = await admittedPlacementFixture();
+  Buffer.from(f.attempt.attemptId, 'ascii').copy(Buffer.from(placementCommit.attempt));
+  Atomics.store(gate, 0, 1);
+  let settled = false;
+  let duplicate: Promise<unknown> | undefined;
+  const pending = f
+    .write()
+    .then(
+      (binding) => ({ binding, error: undefined }),
+      (error: unknown) => ({ binding: undefined, error })
+    )
+    .finally(() => {
+      settled = true;
+    });
+  try {
+    await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), { timeout: 5000 });
+    expect(Atomics.load(gate, 5)).toBe(2);
+    expect(settled).toBe(false);
+    const missing = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      expect(
+        getWorkerStoragePlacement({ sqlite: missing }, { createAttemptId: f.attempt.attemptId })
+      ).toBeNull();
+      for (const table of [
+        'worker_storage_bindings',
+        'worker_storage_contributors',
+        'sandbox_runtime_records',
+      ])
+        expect(missing.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({
+          count: 0,
+        });
+    } finally {
+      missing.close();
+    }
+    // The independent miss is not an admissible recovery read while this owner can still commit.
+    expect(
+      f.admitted.value.owner.read((sqlite) =>
+        getWorkerStoragePlacement({ sqlite }, { createAttemptId: f.attempt.attemptId })
+      ).state
+    ).not.toBe('ready');
+    expect(Atomics.load(gate, 4)).toBe(1);
+    // A concurrent same-attempt call must join/refuse, not rebuild from this independent miss.
+    duplicate = f.write().then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error })
+    );
+    Atomics.store(gate, 2, 1);
+    Atomics.notify(gate, 2);
+    await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(2), { timeout: 5000 });
+    expect(settled).toBe(false);
+    const committed = new Database(f.path, { fileMustExist: true, readonly: true });
+    let original: WorkerStoragePlacementRecord;
+    let binding: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
+    try {
+      original = getWorkerStoragePlacement(
+        { sqlite: committed },
+        { createAttemptId: f.attempt.attemptId }
+      )!;
+      binding = getWorkerStorageBinding({ sqlite: committed }, { storageRef: f.storageRef })!;
+      expect(original).toMatchObject({
+        writerGeneration: 1,
+        storageRef: f.storageRef,
+        releaseProofRef: null,
+      });
+      expect(binding).toMatchObject({ attachmentGeneration: 1, revision: 2, state: 'reserved' });
+      expect(binding.contributors).toHaveLength(1);
+    } finally {
+      committed.close();
+    }
+    // Terminate the actual selected host after COMMIT and before its reply, not a fabricated timeout.
+    expect(placementCommit.worker).toBeDefined();
+    await placementCommit.worker!.terminate();
+    const unknown = await pending;
+    expect(unknown.error).toMatchObject({ commit: 'unknown' });
+    await duplicate;
+    expect(Atomics.load(gate, 4)).toBe(1);
+    Atomics.store(gate, 0, 0);
+    placementCommit.enabled = false;
+    await shutdownControlStoreWorkerClient();
+    const reopened = await f.reopen();
+    const replay = reopened.value.owner.writeStorageAttachment(f.command, {
+      attemptId: f.attempt.attemptId,
+      verifyBeforePost: () =>
+        requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+    });
+    await expect(replay).resolves.toEqual(binding);
+    await shutdownControlStoreWorkerClient();
+    const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      expect(
+        getWorkerStoragePlacement({ sqlite: independent }, { createAttemptId: f.attempt.attemptId })
+      ).toEqual(original);
+      expect(
+        getWorkerStorageBinding({ sqlite: independent }, { storageRef: f.storageRef })
+      ).toEqual(binding);
+      expect(
+        independent.prepare('SELECT count(*) AS count FROM sandbox_runtime_records').get()
+      ).toEqual({ count: 1 });
+    } finally {
+      independent.close();
+    }
+  } finally {
+    placementCommit.enabled = false;
+    Atomics.store(gate, 0, 0);
+    for (const permit of [2, 3]) {
+      Atomics.store(gate, permit, 1);
+      Atomics.notify(gate, permit);
+    }
+    await pending;
+    await duplicate;
+  }
+});
+
+/** Concurrent logical requests serialize through the real owner, then every changed original binding is refused. */
+it('A4.4 replays one attempt without changing its claim and refuses changed original tuples', async () => {
+  const f = await admittedPlacementFixture();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const first = (async () => {
+    await gate;
+    return f.write();
+  })().then(
+    (binding) => ({ binding, error: undefined }),
+    (error: unknown) => ({ binding: undefined, error })
+  );
+  try {
+    const winner = await f.write();
+    const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+    let original: WorkerStoragePlacementRecord;
+    try {
+      original = getWorkerStoragePlacement(
+        { sqlite: reader },
+        { createAttemptId: f.attempt.attemptId }
+      )!;
+    } finally {
+      reader.close();
+    }
+    release();
+    const replay = await first;
+    expect(replay.error).toBeUndefined();
+    expect(replay.binding).toEqual(winner);
+    const changes: Partial<WorkerStoragePlacementInput>[] = [
+      { createOperationId: 'changed-original-operation' },
+      { createPayloadDigest: `sha256:${'d'.repeat(64)}` },
+      { createPrincipalRef: 'changed-original-principal' },
+      { createDeadline: '2026-11-20T02:00:00.000Z' },
+      { providerGatewayRef: 'changed-original-gateway' },
+      { providerWorkspace: 'changed-original-workspace' },
+      { providerRequestUuid: '00000000-0000-4000-8000-000000000002' },
+      { providerRequestUuid: null },
+      {
+        target: {
+          ...f.command.placement.target,
+          originHostEpochId: testEntityId('hepoch', 'changed-replay-origin'),
+        },
+      },
+    ];
+    for (const change of changes) {
+      let refusal: unknown;
+      try {
+        await f.write({ ...f.command, placement: { ...f.command.placement, ...change } });
+      } catch (error) {
+        refusal = error;
+      }
+      const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+      try {
+        expect(refusal, `Changed original fields: ${Object.keys(change).join(',')}`).toMatchObject({
+          code: 'storage_fenced',
+        });
+        expect(
+          getWorkerStoragePlacement(
+            { sqlite: independent },
+            { createAttemptId: f.attempt.attemptId }
+          )
+        ).toEqual(original);
+        expect(
+          getWorkerStorageBinding({ sqlite: independent }, { storageRef: f.storageRef })
+        ).toEqual(winner);
+        expect(
+          independent.prepare('SELECT count(*) AS count FROM sandbox_runtime_records').get()
+        ).toEqual({ count: 1 });
+      } finally {
+        independent.close();
+      }
+    }
+  } finally {
+    release();
+    await first;
   }
 });
 
