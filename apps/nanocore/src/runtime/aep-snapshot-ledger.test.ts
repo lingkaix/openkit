@@ -22,6 +22,7 @@ import {
 } from '@openkit/config-schema';
 import { describe, expect, it, vi } from 'vitest';
 import { publishedErrorMessage } from '../api-errors.js';
+import { workerInputWithKnowledgeOverview } from '../context/worker-overview-input.js';
 import { OperationError } from '../operation-error.js';
 import { openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
@@ -84,9 +85,10 @@ function createWorkspaceDb() {
 /**
  * Creates the safe redacted AEP fixture shared by ledger tests.
  *
+ * @param turnInput Native per-Turn input embedded in the package extension.
  * @returns Parsed AEP without secret or host-path material.
  */
-async function createEnvironmentPackage(): Promise<AgentEnvironmentPackage> {
+async function createEnvironmentPackage(turnInput = 'Run tests'): Promise<AgentEnvironmentPackage> {
   return AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
@@ -139,7 +141,7 @@ async function createEnvironmentPackage(): Promise<AgentEnvironmentPackage> {
         durationMs: null,
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       },
-      turnInput: 'Run tests',
+      turnInput,
       workspaceCwd: '/workspace',
       workspaceRoots: [],
     })
@@ -205,6 +207,36 @@ describe('AEP snapshot ledger', () => {
       rmSync(db.dataRoot, { recursive: true, force: true });
     }
   });
+
+  it('pins the v0.2.0 retained Knowledge overview pointer digest through the AEP snapshot', async () => {
+    const input = 'Run tests';
+    const agentSessionId = 'as_00000000-0000-7b98-8803-ea4242ad797b';
+    const turnInput = workerInputWithKnowledgeOverview(input, agentSessionId);
+    const db = createWorkspaceDb();
+    const environmentPackage = await createEnvironmentPackage(turnInput);
+    try {
+      expect(environmentPackage.scope.agentSessionId).toBe(agentSessionId);
+      const record = await recordAgentEnvironmentPackageSnapshot(db, {
+        environmentPackage,
+        createdAt: '2026-07-06T00:00:01.000Z',
+      });
+      const retained = requireAgentEnvironmentPackageSnapshot(
+        db,
+        db.workspaceId,
+        record.snapshotId
+      );
+      expect(retained.snapshot.extensions.openkit.turnInput).toBe(turnInput);
+      const digest = `sha256:${createHash('sha256').update(turnInput).digest('hex')}`;
+      // Never re-record this v0.2.0 retained-format digest to clear a red test.
+      expect(digest).toBe(
+        'sha256:18d4e05f7a4c8923b76f8e1c15c5114588bd681c074a0432bde0a2848e3afc34'
+      );
+    } finally {
+      db.sqlite.close();
+      rmSync(db.dataRoot, { recursive: true, force: true });
+    }
+  });
+
   it('reads only the exact snapshot across many sessions and leaves export validation intact', async () => {
     const db = createWorkspaceDb();
     const named = await createEnvironmentPackage();
