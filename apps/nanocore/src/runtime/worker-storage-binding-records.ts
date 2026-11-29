@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   allocateEntityId,
   compareCodeUnits,
@@ -308,15 +309,57 @@ export function listHeldWorkerStoragePlacements(
   owner: WorkerStorageBindingDb,
   scope: { readonly providerGatewayRef: string; readonly providerWorkspace: string }
 ): readonly WorkerStoragePlacementRecord[] {
-  return owner.sqlite
-    .prepare(`SELECT ${placementColumns} FROM sandbox_runtime_records
-    WHERE provider_gateway_ref = ? AND provider_workspace = ? AND release_proof_ref IS NULL
+  return (
+    owner.sqlite
+      .prepare(`SELECT ${placementColumns} FROM sandbox_runtime_records
+    WHERE provider_gateway_ref = ? AND provider_workspace = ?
     ORDER BY sandbox_runtime_id`)
-    .all(
-      requireIdentity(scope.providerGatewayRef, 'provider Gateway'),
-      requireIdentity(scope.providerWorkspace, 'provider Workspace')
-    )
-    .map(placementFromRow);
+      .all(
+        requireIdentity(scope.providerGatewayRef, 'provider Gateway'),
+        requireIdentity(scope.providerWorkspace, 'provider Workspace')
+      )
+      // Decode before filtering: a malformed release marker cannot make an unknown original claim disappear.
+      .map(placementFromRow)
+      .filter((claim) => claim.releaseProofRef === null)
+  );
+}
+
+/** Compares immutable create authority without treating later native-ID or release evidence as a new request. */
+function samePlacementBinding(
+  a: WorkerStoragePlacementRecord,
+  b: WorkerStoragePlacementRecord
+): boolean {
+  const { providerNativeId: _nativeA, releaseProofRef: _proofA, ...originalA } = a;
+  const { providerNativeId: _nativeB, releaseProofRef: _proofB, ...originalB } = b;
+  return isDeepStrictEqual(originalA, originalB);
+}
+
+/** Applies matched original-object evidence once; this does not authorize another create, delete or writer release. */
+export function bindWorkerStoragePlacementNativeId(
+  owner: WorkerStorageBindingDb,
+  input: { readonly original: WorkerStoragePlacementRecord; readonly providerNativeId: string }
+): WorkerStoragePlacementRecord {
+  const original = getWorkerStoragePlacement(owner, {
+    sandboxRuntimeId: input.original.sandboxRuntimeId,
+  });
+  const nativeId = requireIdentity(input.providerNativeId, 'provider native object');
+  if (
+    !original ||
+    !samePlacementBinding(original, input.original) ||
+    (original.providerNativeId !== null && original.providerNativeId !== nativeId)
+  )
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage original provider binding does not match.'
+    );
+  if (original.providerNativeId === null) {
+    const changed = owner.sqlite
+      .prepare(`UPDATE sandbox_runtime_records SET provider_native_id = ?
+      WHERE sandbox_runtime_id = ? AND provider_native_id IS NULL`)
+      .run(nativeId, original.sandboxRuntimeId);
+    if (changed.changes !== 1) throw revisionConflict();
+  }
+  return getWorkerStoragePlacement(owner, { sandboxRuntimeId: original.sandboxRuntimeId })!;
 }
 
 /** Reserves claim, Volume CAS and contributor in the caller's single admitted FULL transaction. */
@@ -354,6 +397,7 @@ export function reserveWorkerStoragePlacement(
     return binding;
   }
   const target = getNanoHostRuntimeTarget(owner, input.runtimeTargetId);
+  const now = Date.parse(input.now ?? new Date().toISOString());
   if (
     !target?.ready ||
     !target.freshEmpty ||
@@ -363,12 +407,15 @@ export function reserveWorkerStoragePlacement(
     target.connectionGeneration !== intent.target.connectionGeneration ||
     target.physicalEpoch !== intent.target.originHostEpochId ||
     (input.kind === 'create-and-reserve' && input.deploymentId !== target.deploymentId) ||
-    Date.parse(intent.createDeadline) <= Date.parse(input.now ?? new Date().toISOString())
+    !Number.isFinite(now) ||
+    Date.parse(intent.createDeadline) <= now
   )
     throw new WorkerStorageBindingError(
       'authorization_denied',
       'Worker storage original placement authority is not current.'
     );
+  // Invalid release evidence cannot retire an exclusion, even for a new attempt in the same namespace.
+  listHeldWorkerStoragePlacements(owner, intent);
   const authorizeContributor = (contributor: { contributorRef: string }) =>
     input.authorizedContributorRefs.includes(contributor.contributorRef);
   if (input.kind === 'create-and-reserve')

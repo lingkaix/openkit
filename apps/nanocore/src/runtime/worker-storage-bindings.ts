@@ -13,11 +13,13 @@ import {
 import {
   type AuthorizeWorkerStorageContributor,
   getWorkerStorageBinding,
+  getWorkerStoragePlacement,
   prepareWorkerStorageContributor,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageContributor,
   type WorkerStoragePlacementInput,
+  type WorkerStoragePlacementRecord,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
   workerStorageSchedulerRows,
@@ -25,7 +27,14 @@ import {
 
 type WorkerStorageAttachmentCommand = Extract<
   Parameters<ReturnType<typeof getControlStoreWorkerClient>['workerStorageBinding']>[1],
-  { kind: 'create-and-reserve' | 'reserve-existing' | 'admit-contributor' | 'activate' }
+  {
+    kind:
+      | 'create-and-reserve'
+      | 'reserve-existing'
+      | 'admit-contributor'
+      | 'activate'
+      | 'bind-placement-native-id';
+  }
 >;
 
 /** The owner evaluates the local guard just before posting the closed Native CAS command. */
@@ -140,7 +149,7 @@ async function prepareAttachmentPublisher(
   const { target, attemptId } = admitted;
   const authorize = authorizeContributor ?? admitted.authorizeContributor;
   return async (
-    input: WorkerStorageAttachmentCommand,
+    input: Exclude<WorkerStorageAttachmentCommand, { kind: 'bind-placement-native-id' }>,
     prior?: WorkerStorageBinding | null,
     contributors: readonly WorkerStorageContributor[] = []
   ) => {
@@ -236,6 +245,50 @@ function originalPlacement(
       originHostEpochId: owner.target.physicalEpoch,
     },
   };
+}
+
+/** Binds inspected original-object evidence after FULL acknowledgement; read-back grants no provider effect. */
+export async function bindWorkerStoragePlacementNativeId(
+  coreDb: CoreDb,
+  input: { readonly original: WorkerStoragePlacementRecord; readonly providerNativeId: string },
+  owner: AdmittedWorkerStorageAttachment
+): Promise<WorkerStoragePlacementRecord> {
+  const snapshot = structuredClone(input);
+  if (owner.attemptId !== snapshot.original.createAttemptId)
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage original attempt does not match.'
+    );
+  await owner.write(
+    { kind: 'bind-placement-native-id', ...snapshot },
+    {
+      attemptId: snapshot.original.createAttemptId,
+      verifyBeforePost: (sqlite) =>
+        getWorkerStoragePlacement(
+          { sqlite },
+          {
+            sandboxRuntimeId: snapshot.original.sandboxRuntimeId,
+          }
+        ) !== null,
+    }
+  );
+  const record = requireNanoHostObservation(
+    coreDb,
+    (sqlite) =>
+      getWorkerStoragePlacement(
+        { sqlite },
+        {
+          sandboxRuntimeId: snapshot.original.sandboxRuntimeId,
+        }
+      ),
+    owner.read
+  );
+  if (!record)
+    throw new WorkerStorageBindingError(
+      'not_found',
+      'Worker storage original placement was not found.'
+    );
+  return record;
 }
 
 /** Creates and reserves the first attachment as one atomic native tuple; no idle partial association is published. */

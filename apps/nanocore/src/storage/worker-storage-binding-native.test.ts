@@ -26,6 +26,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
+  bindWorkerStoragePlacementNativeId,
   createAndReserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-bindings.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
@@ -39,7 +40,10 @@ import {
 } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
-import type { WorkerStoragePlacementInput } from './worker-storage-binding-codecs.js';
+import type {
+  WorkerStoragePlacementInput,
+  WorkerStoragePlacementRecord,
+} from './worker-storage-binding-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 /** Original non-secret scope and request premises for the real Native reservation fixture. */
@@ -162,13 +166,14 @@ async function admittedPlacementFixture() {
       attemptId: authorityAttemptId,
       verifyBeforePost: (handle) =>
         requireSchedulerExecutionAttempt(coreDb, authorityAttemptId).phase === 'open' &&
-        Boolean(
-          handle
-            .prepare(
-              'SELECT 1 FROM nanohost_runtime_targets WHERE target_id = ? AND ready = 1 AND physical_epoch = ?'
-            )
-            .get(targetId, testEntityId('hepoch', 'a4-origin'))
-        ),
+        (input.kind === 'bind-placement-native-id' ||
+          Boolean(
+            handle
+              .prepare(
+                'SELECT 1 FROM nanohost_runtime_targets WHERE target_id = ? AND ready = 1 AND physical_epoch = ?'
+              )
+              .get(targetId, testEntityId('hepoch', 'a4-origin'))
+          )),
     });
   const targetReader = new Database(path, { fileMustExist: true, readonly: true });
   let target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>;
@@ -372,6 +377,13 @@ it('A4.2 requires the original handoff and carries its Gateway and request throu
   await expect(
     createAndReserveWorkerStorageAttachment(fixture.coreDb, input, withoutHandoff)
   ).rejects.toMatchObject({ code: 'authorization_denied' });
+  await expect(
+    createAndReserveWorkerStorageAttachment(
+      fixture.coreDb,
+      { ...input, now: 'not-a-clock' },
+      fixture.runtimeOwner
+    )
+  ).rejects.toMatchObject({ code: 'authorization_denied' });
   const reserved = await createAndReserveWorkerStorageAttachment(
     fixture.coreDb,
     input,
@@ -399,6 +411,115 @@ it('A4.2 requires the original handoff and carries its Gateway and request throu
     });
   } finally {
     reader.close();
+  }
+});
+
+/** Exercises the original-scope reader and bind-once evidence path, without substituting a provider receipt. */
+it('A4.5 reopens the original scope and binds only matching native evidence once after current readiness changes', async () => {
+  const fixture = await admittedPlacementFixture();
+  const reserved = await fixture.write();
+  await shutdownControlStoreWorkerClient();
+  const reader = new Database(fixture.path, { fileMustExist: true });
+  let original: WorkerStoragePlacementRecord;
+  try {
+    original = getWorkerStoragePlacement(
+      { sqlite: reader },
+      { createAttemptId: fixture.attempt.attemptId }
+    )!;
+    reader
+      .prepare(
+        `UPDATE nanohost_runtime_targets SET connection_generation = 2, physical_epoch = ? WHERE target_id = ?`
+      )
+      .run(testEntityId('hepoch', 'a4-successor-origin'), fixture.command.runtimeTargetId);
+  } finally {
+    reader.close();
+  }
+  const reopened = await fixture.reopen();
+  const owner = {
+    ...fixture.runtimeOwner,
+    read: reopened.value.owner.read,
+    write: reopened.value.owner.writeStorageAttachment,
+  };
+  await expect(
+    bindWorkerStoragePlacementNativeId(
+      fixture.coreDb,
+      {
+        original: { ...original, providerWorkspace: 'new-default-workspace' },
+        providerNativeId: 'foreign-native-object',
+      },
+      owner
+    )
+  ).rejects.toMatchObject({ code: 'storage_fenced' });
+  await expect(
+    bindWorkerStoragePlacementNativeId(
+      fixture.coreDb,
+      {
+        original: { ...original, originHostEpochId: testEntityId('hepoch', 'a4-successor-origin') },
+        providerNativeId: 'foreign-native-object',
+      },
+      owner
+    )
+  ).rejects.toMatchObject({ code: 'storage_fenced' });
+  const bound = await bindWorkerStoragePlacementNativeId(
+    fixture.coreDb,
+    { original, providerNativeId: 'original-native-object' },
+    owner
+  );
+  expect(bound).toEqual({ ...original, providerNativeId: 'original-native-object' });
+  expect(
+    await bindWorkerStoragePlacementNativeId(
+      fixture.coreDb,
+      { original, providerNativeId: 'original-native-object' },
+      owner
+    )
+  ).toEqual(bound);
+  await expect(
+    bindWorkerStoragePlacementNativeId(
+      fixture.coreDb,
+      { original, providerNativeId: 'replacement-native-object' },
+      owner
+    )
+  ).rejects.toMatchObject({ code: 'storage_fenced' });
+  await shutdownControlStoreWorkerClient();
+  const independent = new Database(fixture.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(
+      getWorkerStoragePlacement(
+        { sqlite: independent },
+        { sandboxRuntimeId: original.sandboxRuntimeId }
+      )
+    ).toEqual(bound);
+    expect(
+      getWorkerStorageBinding({ sqlite: independent }, { storageRef: fixture.storageRef })
+    ).toEqual(reserved);
+    expect(listHeldWorkerStoragePlacements({ sqlite: independent }, original)).toEqual([bound]);
+    expect(
+      listHeldWorkerStoragePlacements(
+        { sqlite: independent },
+        {
+          providerGatewayRef: original.providerGatewayRef,
+          providerWorkspace: 'new-default-workspace',
+        }
+      )
+    ).toEqual([]);
+    expect(
+      independent.prepare('SELECT count(*) AS count FROM sandbox_runtime_records').get()
+    ).toEqual({ count: 1 });
+  } finally {
+    independent.close();
+  }
+  const corrupt = new Database(fixture.path, { fileMustExist: true });
+  try {
+    corrupt
+      .prepare(
+        'UPDATE sandbox_runtime_records SET release_proof_ref = ? WHERE sandbox_runtime_id = ?'
+      )
+      .run('', original.sandboxRuntimeId);
+    expect(() => listHeldWorkerStoragePlacements({ sqlite: corrupt }, original)).toThrow(
+      'Worker storage placement record is invalid.'
+    );
+  } finally {
+    corrupt.close();
   }
 });
 

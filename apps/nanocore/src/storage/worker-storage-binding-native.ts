@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
+  bindWorkerStoragePlacementNativeId,
   getWorkerStorageBinding,
   markWorkerStorageAttachmentUnknown,
   markWorkerStoragePurgePending,
@@ -28,6 +29,10 @@ function applyLocalWorkerStorageBinding(
     case 'create-and-reserve':
     case 'reserve-existing':
       return reserveWorkerStoragePlacement(owner, input);
+    case 'bind-placement-native-id': {
+      const placement = bindWorkerStoragePlacementNativeId(owner, input);
+      return getWorkerStorageBinding(owner, { storageRef: placement.storageRef })!;
+    }
     case 'admit-contributor': {
       const authorizeContributor = (contributor: { contributorRef: string }) =>
         input.authorizedContributorRefs.includes(contributor.contributorRef);

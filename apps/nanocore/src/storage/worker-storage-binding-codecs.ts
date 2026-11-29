@@ -168,6 +168,13 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('bind-placement-native-id'),
+      original: WorkerStoragePlacementRecordSchema.strict(),
+      providerNativeId: identity,
+    })
+    .strict(),
+  z
+    .object({
       ...selected,
       reuseWorkSlotRef: identity.optional(),
       kind: z.literal('admit-contributor'),
