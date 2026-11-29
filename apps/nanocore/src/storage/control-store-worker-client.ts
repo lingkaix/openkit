@@ -968,7 +968,7 @@ interface Opening {
   readonly promise: Promise<void>;
   readonly policyReads: Set<PolicyReadResource>;
   /** A second NanoHost tuple cannot rely on a write whose FULL ACK is outstanding. */
-  nanoHostWritePending?: true | 'core-owner-read' | 'target-stable-write';
+  nanoHostWritePending?: true | 'core-owner-read' | 'recovery-close' | 'target-stable-write';
   nanoHostWriteAcknowledgement?: Promise<void>;
   communicationRelayWake?: () => void;
   communicationBindingPending?: boolean;
@@ -3446,7 +3446,8 @@ class ControlStoreWorkerClient {
             throw new ControlStoreWorkerError('busy', 'not-committed');
           if (
             opening.nanoHostWritePending === 'target-stable-write' ||
-            opening.nanoHostWritePending === 'core-owner-read'
+            opening.nanoHostWritePending === 'core-owner-read' ||
+            opening.nanoHostWritePending === 'recovery-close'
           ) {
             readCurrent(() => undefined, true);
             return { state: 'pending' };
@@ -4849,7 +4850,8 @@ class ControlStoreWorkerClient {
               const workspaceId = lease.attempt.workspaceId;
               const release = this.enterScope(scope, workspaceId, 'capture');
               if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
-              opening.nanoHostWritePending = true;
+              // Keep the completion waiter attached to the original Core close through its ACK.
+              opening.nanoHostWritePending = 'recovery-close';
               nativeHeld = true;
               try {
                 return await this.runOperation(

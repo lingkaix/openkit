@@ -3961,9 +3961,26 @@ describe('WorkerGovernanceTurnExecutor', () => {
         vi.setSystemTime(timeoutAt);
         expect(f.executor.isTurnExecutionActive(f.turn.id)).toBe(true);
         const admittedNanoHostRecovery = testBootNanoHostRecovery(f.coreDb);
-        if (!admittedNanoHostRecovery) throw new Error('Fixture has no admitted Boot recovery.');
+        const nanoHostOwner = currentAdmittedTestNanoHostOwner(f.coreDb);
+        if (admittedNanoHostRecovery?.state !== 'ready' || !nanoHostOwner)
+          throw new Error('Fixture has no admitted Boot recovery.');
+        const completionQuery = vi.fn(() => true);
+        const readDuringClose = vi.fn(() => ({
+          completion: nanoHostOwner.readWorkerCompletion(completionQuery),
+          ordinary: nanoHostOwner.read(() => true),
+        }));
         await runNanoHostAttemptRecoveryMaintenance(f.coreDb, {
-          admittedNanoHostRecovery,
+          admittedNanoHostRecovery: {
+            state: 'ready',
+            value: {
+              ...admittedNanoHostRecovery.value,
+              close(input) {
+                const closing = admittedNanoHostRecovery.value.close(input);
+                readDuringClose();
+                return closing;
+              },
+            },
+          },
           executionBackend: f.backend,
           store: f.store,
           isTurnExecutionActive: (turnId) => f.executor.isTurnExecutionActive(turnId),
@@ -3982,6 +3999,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
           phase: 'closing',
           terminalCause: 'native-liveness-expired',
         });
+        expect(readDuringClose).toHaveBeenCalledOnce();
+        expect(readDuringClose).toHaveReturnedWith({
+          completion: { state: 'pending' },
+          ordinary: { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' },
+        });
+        expect(completionQuery).not.toHaveBeenCalled();
         await Promise.race([f.execution, delay(2000)]);
         expect(f.settled()).toBe(true);
         expect(f.executor.isTurnExecutionActive(f.turn.id)).toBe(false);
