@@ -377,7 +377,7 @@ function nanoHostRuntimeTargetStatus() {
     identityId: 'integration_nanohost_primary',
     deploymentId: 'dep_01890f3e-0000-7000-8000-000000000071',
     connectionGeneration: 3,
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     predecessorFenced: true,
     ready: true,
     freshEmpty: true,

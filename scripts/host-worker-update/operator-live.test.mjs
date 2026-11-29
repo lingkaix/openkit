@@ -219,7 +219,11 @@ async function fixture(t) {
     identityId: 'configured-host',
     deploymentId: 'dep_0190f4c8-0000-7000-8000-000000000001',
     connectionGeneration: started && controls.pending-- <= 0 ? 8 : 7,
-    physicalEpoch: started && controls.pending < 0 ? 'b'.repeat(64) : 'a'.repeat(64),
+    physicalEpoch: !started
+      ? 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa'
+      : controls.pending < 0
+        ? 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb'
+        : null,
     ready: !started || controls.pending < 0,
     freshEmpty: true,
     predecessorFenced: true,

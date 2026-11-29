@@ -40,21 +40,31 @@ impl Drop for FixtureRoot {
 }
 
 /// Owns one native Core process and reads its bounded observations.
-struct AppPeer {
+pub(crate) struct AppPeer {
     process: Child,
     lines: Lines<BufReader<ChildStdout>>,
 }
 
 impl AppPeer {
     fn start(core: &Path, root: &Path, port: Option<u16>) -> Self {
+        Self::start_argument(core, root, port.map(|port| port.to_string()))
+    }
+
+    /// Uses the same Native listener without creating an unrelated resident Harness.
+    pub(crate) fn start_pair(core: &Path, root: &Path) -> Self {
+        Self::start_argument(core, root, Some("runtime-pair".to_owned()))
+    }
+
+    /// Starts the existing Core peer with either successor or read-only pairing semantics.
+    fn start_argument(core: &Path, root: &Path, argument: Option<String>) -> Self {
         let mut command = Command::new("node");
         command
             .arg("--import")
             .arg(core.join("node_modules/tsx/dist/loader.mjs"))
             .arg(core.join("src/test-support/nanohost-app-replacement-peer.ts"))
             .arg(root);
-        if let Some(port) = port {
-            command.arg(port.to_string());
+        if let Some(argument) = argument {
+            command.arg(argument);
         }
         let mut process = command
             .kill_on_drop(true)
@@ -66,7 +76,32 @@ impl AppPeer {
         Self { process, lines }
     }
 
-    async fn observation(&mut self, stage: &str, bound: Duration) -> Value {
+    /// Sends only fixture control over the existing private pipe.
+    pub(crate) async fn command(&mut self, command: &str) {
+        let stdin = self.process.stdin.as_mut().unwrap();
+        stdin.write_all(command.as_bytes()).await.unwrap();
+        stdin.write_all(b"\n").await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    /// Joins the existing Core fixture's graceful shutdown without a service operation.
+    pub(crate) async fn stop(&mut self) {
+        // SAFETY: signal the child process owned by this fixture only.
+        assert_eq!(
+            unsafe { libc::kill(self.process.id().unwrap() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        assert!(
+            tokio::time::timeout(PEER_SETUP_DEADLINE, self.process.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+
+    /// Reads one bounded observation without logging the credential pipe.
+    pub(crate) async fn observation(&mut self, stage: &str, bound: Duration) -> Value {
         let line = tokio::time::timeout(bound, self.lines.next_line())
             .await
             .unwrap_or_else(|_| panic!("App observation timed out at {stage}"))

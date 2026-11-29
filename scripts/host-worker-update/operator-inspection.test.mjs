@@ -12,7 +12,7 @@ function observed() {
     nonce,
     outcome: 'observed',
     machineIdentityDigest: '1'.repeat(64),
-    physicalEpoch: '2'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-222222222222',
     identityId: 'configured-nanohost',
     deploymentId: 'configured-deployment',
     connectionGeneration: 8,
