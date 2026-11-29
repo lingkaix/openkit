@@ -205,7 +205,6 @@ Production restore and MOVE snapshot the configured server file reserve after ac
 
 - Cross-release backup restore through normal upgrade - Operational restore requires exact release version, buildId, and database-marker equality and refuses backups from earlier releases - #764
 - Explicit configured file admission for direct component callers - Production restore and MOVE use the configured reserve, while direct component callers can still select the shared named default when no admission owner is supplied - #849
-- Export verifier rejection of removed Workspace and Proposal/Review shapes - `verifyWorkspaceExportTree` does not reject the removed `workspace.json` path, record-owned `name` or defaults, a config missing its required name, or legacy Knowledge Proposal and Review JSONL paths - #723
 - Online operator MOVE operation joins and end-to-end L3 operator recovery fixture - Live App API composition omits MOVE-out, streaming MOVE-in, and source reactivation handlers, and the complete process-level L3 operator MOVE/recovery acceptance fixture is not assembled - #418
 - Busy nondestructive Workspace backup capture - Capture applies the idle-only scoped freeze and blocker refusal because the all-writer physical SQL and mutable-file fence and active-capture pinning are not complete - #417
 - Optional published Notebook history in analytical Workspace export - Workspace transfer schema and exporter materialize only the current published Notebook revision and expose no published-history selector - #764

@@ -282,7 +282,6 @@ function writeExportTree(
   recordText: string = '{"id":"ws_00000000-0000-7000-8000-000000000001"}'
 ): string {
   const root = mkdtempSync(join(tmpdir(), 'openkit-workspace-export-'));
-  const recordsDir = join(root, 'records');
   const contentInventory = [
     {
       path: recordPath,
@@ -291,7 +290,7 @@ function writeExportTree(
     },
   ];
 
-  mkdirSync(recordsDir);
+  mkdirSync(dirname(join(root, recordPath)), { recursive: true });
   writeFileSync(join(root, recordPath), recordText);
   writeFileSync(
     join(root, WORKSPACE_EXPORT_MANIFEST_FILE),
@@ -511,10 +510,38 @@ describe('workspace export verifier', () => {
     'records/injection-plans.jsonl',
     'records/injection-receipts.jsonl',
     'records/knowledge-retrieval-traces.jsonl',
+    'records/knowledge-proposals.jsonl',
+    'records/knowledge-proposal-reviews.jsonl',
+    'records/workspace.json',
   ])('rejects the unsupported legacy workspace export record path %s', (recordPath) => {
     expect(() =>
       verifyWorkspaceExportTree({ exportRoot: writeExportTree(recordPath, '') })
     ).toThrow(`Unsupported workspace export record path: ${recordPath}`);
+  });
+
+  it.each(['name', 'defaults'] as const)('rejects record-owned moved Workspace %s', (field) => {
+    const record = {
+      id: 'ws_00000000-0000-7000-8000-000000000001',
+      kind: 'code',
+      status: 'active',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      [field]: field === 'name' ? 'Moved workspace' : {},
+    };
+    expect(() =>
+      verifyWorkspaceExportTree({
+        exportRoot: writeExportTree('records/workspace-record.json', JSON.stringify(record)),
+      })
+    ).toThrow('Workspace export system record must not contain moved name or defaults fields.');
+  });
+
+  it('rejects a portable Workspace config without its required name', () => {
+    const configText = `${JSON.stringify(writeRetainedV1({ workspace: {} }))}\n`;
+    expect(() =>
+      verifyWorkspaceExportTree({
+        exportRoot: writeExportTree('workspace-files/config/workspace.jsonc', configText),
+      })
+    ).toThrow('Workspace export config must contain the required workspace name.');
   });
 
   it('writes a verifiable workspace export tree', () => {
