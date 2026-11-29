@@ -115,13 +115,145 @@ async fn sample_runtime_readiness(root: &std::path::Path, coordinator: EpochCoor
     epoch
 }
 
+/// Joins two admitted Core generations to the original operator's same-run pairing check.
+async fn sample_public_pairing(
+    root: &std::path::Path,
+    coordinator: EpochCoordinator,
+    unit: &std::path::Path,
+    properties: &str,
+) {
+    use crate::credential_slots::{
+        CredentialSelectionContext, CredentialSlot, SlotPairPaths, SlotWriteMaterial,
+        write_credential_slot,
+    };
+    use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
+    let epoch = coordinator.physical_epoch().to_owned();
+    let id = uuid::Uuid::parse_str(epoch.strip_prefix("hepoch_").expect("typed Host epoch"))
+        .expect("canonical Host UUIDv7");
+    assert_eq!(id.get_version_num(), 7);
+    assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+    for _ in 0..3 {
+        assert!(coordinator.physical_epoch() == epoch);
+    }
+    let cli = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("nanohost");
+    assert!(
+        cli.is_file(),
+        "build the same-SHA nanohost CLI before the real runtime witness"
+    );
+    let expected = crate::live_inspection::test_support::pairing_reference(
+        &coordinator
+            .inspection_state()
+            .expect("real start owns inspection state"),
+        unit,
+        properties,
+        &cli,
+    );
+    let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
+    let core_root = root.join("pair-core");
+    fs::create_dir(&core_root).unwrap();
+    let mut peer = crate::app_replacement_tests::AppPeer::start_pair(&core, &core_root);
+    let address = peer
+        .observation("pairing Core setup", Duration::from_secs(30))
+        .await;
+    let url = format!("http://127.0.0.1:{}", address["port"].as_u64().unwrap());
+    let slots = SlotPairPaths {
+        slot_a_secret: root.join("pair-A"),
+        slot_a_companion: root.join("pair-A-meta"),
+        slot_b_secret: root.join("pair-B"),
+        slot_b_companion: root.join("pair-B-meta"),
+    };
+    let binding = CredentialSelectionContext {
+        identity_id: address["identityId"].as_str().unwrap().to_owned(),
+        deployment_id: address["deploymentId"].as_str().unwrap().to_owned(),
+    };
+    write_credential_slot(
+        &slots,
+        CredentialSlot::A,
+        &SlotWriteMaterial {
+            token_id: address["tokenId"].as_str().unwrap().to_owned(),
+            issuance_generation: 1,
+            identity_id: binding.identity_id.clone(),
+            deployment_id: binding.deployment_id.clone(),
+            secret: address["secret"].as_str().unwrap().to_owned(),
+        },
+    )
+    .unwrap();
+    let inputs = crate::NanoHostSessionInputs {
+        rebuild_marker: root.join("fence-started"),
+        transport: prepare_verified_session_transport(&url, &TlsTrustMaterial::Platform).unwrap(),
+        rendezvous_url: url,
+        slot_paths: slots,
+        selection_context: binding,
+    };
+    {
+        let host = crate::run_sessions(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(60),
+        );
+        tokio::pin!(host);
+        for generation in 1..=2 {
+            let ready = tokio::select! {
+                result = &mut host => panic!("runtime ended before paired readiness: {}", result.unwrap_err()),
+                ready = peer.observation("actual post-readiness poll", Duration::from_secs(20)) => ready,
+            };
+            assert_eq!(ready["runtimePairReady"], true);
+            assert_eq!(ready["generation"], generation);
+            assert!(
+                ready["epoch"].as_str() == Some(epoch.as_str()),
+                "Core stored epoch must equal this start's epoch"
+            );
+            if generation == 1 {
+                peer.command(&format!(
+                    "pair {}",
+                    serde_json::json!({"cli":cli,"expected":expected})
+                ))
+                .await;
+                let paired = tokio::select! {
+                    result = &mut host => panic!("runtime ended during public/inspection pairing: {}", result.unwrap_err()),
+                    paired = peer.observation("same-run original operator check", Duration::from_secs(20)) => paired,
+                };
+                assert_eq!(
+                    paired,
+                    serde_json::json!({"runtimePair":true,"inspectionEpochOnlyRefused":true,"restored":true})
+                );
+                eprintln!(
+                    "A2.1 same-run public/inspect/public pairing PASS; inspection-epoch-only counterproof REFUSED; original sample RESTORED"
+                );
+                peer.command("reconnect").await;
+            }
+        }
+    }
+    peer.stop().await;
+}
+
 /// A2.1 samples identity repeatedly from a real start, not the collection fixture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a2_1_real_runtime_issues_one_typed_epoch() {
     let root = FixtureRoot::new();
     let before = crate::epoch_coordinator::runtime_start_counts();
+    let unit = root.0.join("pairing-unit");
+    fs::write(
+        &unit,
+        b"[Service]\nType=simple\n# A2 actual coordinator test unit\n",
+    )
+    .unwrap();
+    let properties = crate::live_inspection_tests::unit_properties(std::process::id());
+    let observed = properties.clone();
+    let sources = crate::live_inspection::test_support::bind_coordinator_unit(
+        unit.clone(),
+        std::sync::Arc::new(move || Ok(observed.clone())),
+    );
     let coordinator = start_runtime(&root.0);
-    sample_runtime_readiness(&root.0, coordinator).await;
+    drop(sources);
+    sample_public_pairing(&root.0, coordinator, &unit, &properties).await;
     let after = crate::epoch_coordinator::runtime_start_counts();
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
     eprintln!(

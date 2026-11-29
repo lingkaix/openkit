@@ -321,7 +321,11 @@ impl InspectionServer {
         if unsafe { libc::geteuid() } != 0 {
             return Err(Failure::AccessDenied);
         }
-        Self::bind(state, ENTRY, 0, Sources::fixed())
+        #[cfg(test)]
+        let sources = test_support::take_start_sources().unwrap_or_else(Sources::fixed);
+        #[cfg(not(test))]
+        let sources = Sources::fixed();
+        Self::bind(state, ENTRY, 0, sources)
     }
 
     /// Starts independently scheduled exchanges without a disk discovery record.
@@ -1244,6 +1248,72 @@ pub(crate) fn cli() -> Result<(), Failure> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static START_SOURCES: RefCell<Option<Sources>> = const { RefCell::new(None) };
+    }
+
+    /// Restores only this thread's one-start unit source after the real coordinator starts.
+    pub(crate) struct StartSources(Option<Sources>);
+    impl Drop for StartSources {
+        fn drop(&mut self) {
+            START_SOURCES.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    /// Supplies the approved test unit, never a replacement inspection state or endpoint.
+    pub(crate) fn bind_coordinator_unit(
+        unit: PathBuf,
+        observer: Arc<dyn Fn() -> Result<String, Failure> + Send + Sync>,
+    ) -> StartSources {
+        StartSources(START_SOURCES.with(|slot| {
+            slot.borrow_mut().replace(Sources {
+                machine: PathBuf::from("/etc/machine-id"),
+                unit,
+                observer: Some(observer),
+                after_pin: None,
+            })
+        }))
+    }
+
+    /// Consumes this thread's single-start override without changing production sources.
+    pub(super) fn take_start_sources() -> Option<Sources> {
+        START_SOURCES.with(|slot| slot.borrow_mut().take())
+    }
+
+    /// Measures independent reference bytes for the original operator join on this real state.
+    pub(crate) fn pairing_reference(
+        state: &InspectionState,
+        unit: &Path,
+        properties: &str,
+        cli: &Path,
+    ) -> Value {
+        assert_eq!(state.coordinator.pid, std::process::id());
+        let file_hash =
+            |path: &Path| sha256(&std::fs::read(path).expect("pairing reference measurement"));
+        let commit = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        let commit = String::from_utf8(commit.stdout).unwrap().trim().to_owned();
+        // Attribution identity is test-only, not proof of a published release archive.
+        // Payload references still measure the actual coordinator, Gateway and unit bytes.
+        json!({
+            "binding": {"machineIdentityDigest": file_hash(Path::new("/etc/machine-id"))},
+            "archiveAttribution": {"archiveSha256": file_hash(cli),
+                "tag": concat!("v", env!("CARGO_PKG_VERSION")), "sourceCommit": commit,
+                "platform": if cfg!(target_arch="aarch64") { "linux/arm64" } else { "linux/amd64" },
+                "payloads": {"nanohostSha256": file_hash(&PathBuf::from(format!("/proc/{}/exe", state.coordinator.pid))),
+                    "gatewaySha256": file_hash(&PathBuf::from(format!("/proc/{}/exe", state.gateway.pid))),
+                    "unitFileSha256": file_hash(unit)}},
+            "effectiveStateDigest": unit_observation(properties, state.coordinator.pid).unwrap()
+        })
+    }
     /// Fixture-owned entry, admission and observed files; absent in production.
     pub(crate) struct Fixture {
         pub endpoint: Vec<u8>,
