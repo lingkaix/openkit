@@ -71,7 +71,6 @@ import { recordServerAuditEvent, recordWorkspaceAuditEvent } from './audit-event
 import type { AuthVariables } from './auth/middleware.js';
 import transportRevision from './auth/nanohost-transport-revision.json' with { type: 'json' };
 import { createNanoHostTransportSessionAuthority } from './auth/nanohost-transport-session.js';
-import { createNanoHostTransportTokenRecord } from './auth/nanohost-transport-token-store.js';
 import {
   computeBootReadinessSnapshot,
   createShutdownReadinessSnapshot,
@@ -210,9 +209,9 @@ import { StoredProductRetrievalTraceV1Schema } from './storage/retrieval-trace-r
 import { verifyWorkspaceExportTree } from './storage/workspace-export.js';
 import {
   currentAdmittedTestNanoHostOwner,
+  enrollAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
-  seedAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import {
@@ -11578,22 +11577,9 @@ describe('nanocore server', () => {
     const coreDb = createCoreDb();
     const authority = createNanoHostTransportSessionAuthority();
     const deploymentId = readDataRootLayoutMarker(coreDb.dataRoot).deploymentId;
-    const nanoHostStorage = await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
-      sqlite
-        .prepare(
-          `INSERT INTO nanohost_integration_identities (
-            identity_id, deployment_id, status, created_at
-          ) VALUES ('integration_nanohost_main', ?, 'active', ?)`
-        )
-        .run(deploymentId, '2026-08-10T00:00:00.000Z');
-    });
-    const issued = await createNanoHostTransportTokenRecord(nanoHostStorage.value, {
-      deploymentId,
-      expiresAt: '2999-01-01T00:00:00.000Z',
-      now: new Date('2026-08-10T00:00:00.000Z'),
-      ownerNanoHostIdentityId: 'integration_nanohost_main',
-      responsibleServerAdminActorId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
-    });
+    const nanoHostStorage = await openAdmittedTestNanoHost(coreDb);
+    const issued = await enrollAdmittedTestNanoHost(coreDb, nanoHostStorage);
+    expect(issued.identityId === 'integration_nanohost_main').toBe(false);
     const routeHandler = vi.fn(async () => ({ status: 200 }));
     const effectHandler = vi.fn(async () => ({ status: 'succeeded' }));
     const fileAdmission = new FileStorageAdmission(coreDb.dataRoot, () => 0n);
@@ -11616,16 +11602,7 @@ describe('nanocore server', () => {
         nanohost: {
           bind: { host: '127.0.0.1', port: 3001 },
           credentialRef: 'nanohost-transport:integration_nanohost_main',
-          credentialSlots: {
-            A: {
-              companionPath: '/etc/openkit/nanohost-token-a.json',
-              secretPath: '/etc/openkit/nanohost-token-a',
-            },
-            B: {
-              companionPath: '/etc/openkit/nanohost-token-b.json',
-              secretPath: '/etc/openkit/nanohost-token-b',
-            },
-          },
+          credentialSlots: issued.credentialSlots,
           deploymentId,
           identityId: 'integration_nanohost_main',
           rendezvousUrl: 'http://127.0.0.1:3000',
@@ -11735,7 +11712,7 @@ describe('nanocore server', () => {
       await expect(admit(firstClient)).resolves.toEqual({
         body: expect.objectContaining({
           connectionGeneration: 1,
-          identityId: 'integration_nanohost_main',
+          identityId: issued.identityId,
           mayCarryWork: true,
           role: 'authoritative',
         }),
@@ -11997,7 +11974,7 @@ describe('nanocore server', () => {
       await expect(admit(secondClient)).resolves.toEqual({
         body: expect.objectContaining({
           connectionGeneration: 2,
-          identityId: 'integration_nanohost_main',
+          identityId: issued.identityId,
           mayCarryWork: false,
           role: 'candidate',
         }),
@@ -12074,7 +12051,7 @@ describe('nanocore server', () => {
       await authority.closePhysicalConnection(secondServerSession);
       expect(authority.mayCarryWork(firstServerSession)).toBe(true);
       expect(authority.mayCarryWork(secondServerSession)).toBe(false);
-      expect(authority.authoritativeGeneration('integration_nanohost_main')).toBe(1);
+      expect(authority.authoritativeGeneration(issued.identityId)).toBe(1);
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 2,
         freshEmpty: false,
@@ -12087,7 +12064,7 @@ describe('nanocore server', () => {
       await expect(admit(thirdClient)).resolves.toEqual({
         body: expect.objectContaining({
           connectionGeneration: 3,
-          identityId: 'integration_nanohost_main',
+          identityId: issued.identityId,
           mayCarryWork: false,
           role: 'candidate',
         }),
@@ -12106,7 +12083,7 @@ describe('nanocore server', () => {
       await authority.closePhysicalConnection(firstServerSession);
       expect(authority.mayCarryWork(firstServerSession)).toBe(false);
       expect(authority.mayCarryWork(thirdServerSession)).toBe(true);
-      expect(authority.authoritativeGeneration('integration_nanohost_main')).toBe(3);
+      expect(authority.authoritativeGeneration(issued.identityId)).toBe(3);
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 3,
         predecessorFenced: true,
@@ -12228,7 +12205,7 @@ describe('nanocore server', () => {
       await expect(admit(fourthClient)).resolves.toEqual({
         body: expect.objectContaining({
           connectionGeneration: 4,
-          identityId: 'integration_nanohost_main',
+          identityId: issued.identityId,
           mayCarryWork: false,
           role: 'candidate',
         }),
@@ -12263,7 +12240,7 @@ describe('nanocore server', () => {
       await expect(
         Promise.resolve().then(() => authority.closePhysicalConnection(secondServerSession))
       ).resolves.not.toBeInstanceOf(Error);
-      expect(authority.authoritativeGeneration('integration_nanohost_main')).toBe(4);
+      expect(authority.authoritativeGeneration(issued.identityId)).toBe(4);
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 4,
         physicalEpoch: 'c'.repeat(64),
@@ -12275,7 +12252,7 @@ describe('nanocore server', () => {
       fourthClient.destroy();
       await observedSoleClose;
       await authority.closePhysicalConnection(fourthServerSession);
-      expect(authority.authoritativeGeneration('integration_nanohost_main')).toBeNull();
+      expect(authority.authoritativeGeneration(issued.identityId)).toBeNull();
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 4,
         predecessorFenced: true,
