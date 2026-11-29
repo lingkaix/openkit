@@ -652,6 +652,11 @@ it.each([
           reopened.sqlite.close();
         }
         expect(startWorker).toHaveBeenCalledOnce();
+        expect(
+          store
+            .listThreadItems(ws.id, goal.threadId)
+            .filter((item) => item.type === 'agent-handoff')
+        ).toEqual([]);
         expect(linked.goal!.disposition).toBeNull();
         return;
       }
@@ -660,6 +665,19 @@ it.each([
       expect(startWorker.mock.calls[0]![0].triggerSource).toEqual({
         kind: 'handoff',
         summary: 'Task Worker handoff.',
+      });
+      const handoffItems = store
+        .listThreadItems(ws.id, goal.threadId)
+        .filter((item) => item.type === 'agent-handoff');
+      expect(handoffItems).toHaveLength(1);
+      expect(handoffItems[0]).toMatchObject({
+        owner: { kind: 'workspace', workspaceId: ws.id },
+        threadId: goal.threadId,
+        turnId: coordinator.id,
+        status: 'completed',
+        fromAgentId: 'goal-coordinator',
+        toAgentId: selectedAgentId,
+        reason: `Work directed to Thread ${linked.tasks[0]!.threadId}.`,
       });
       expect(linked.tasks).toMatchObject([
         { cardId: card.cardId, cardRevision: 0, planVersionId: plan.planVersionId, missing: false },

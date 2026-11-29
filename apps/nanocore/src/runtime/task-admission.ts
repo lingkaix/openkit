@@ -267,6 +267,20 @@ export function createCoordinatorTaskTool(options: {
                   reservedTurnId: turnId,
                   onTurnCreated: async (created, agentSessionId) => {
                     await onAdmitted(created, agentSessionId);
+                    const at = created.startedAt ?? new Date().toISOString();
+                    await options.store.createItem({
+                      id: deriveEntityId('it', ['goal-task-handoff', created.id]),
+                      owner: coordinator.owner,
+                      threadId: coordinator.threadId,
+                      turnId: coordinator.id,
+                      type: 'agent-handoff',
+                      status: 'completed',
+                      fromAgentId: 'goal-coordinator',
+                      toAgentId: input.agentId,
+                      reason: `Work directed to Thread ${created.threadId}.`,
+                      createdAt: at,
+                      completedAt: at,
+                    });
                     resolveAccepted(created);
                   },
                 });
