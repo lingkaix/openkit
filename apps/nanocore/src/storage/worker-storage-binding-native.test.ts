@@ -669,6 +669,107 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
   }
 });
 
+/** Legacy cleanup facts cannot release an unknown original claim without the qualified Q4 handoff. */
+it('A4.7 keeps the exact unknown writer through cleanup claims, expiry, restart and successor readiness', async () => {
+  const f = await admittedPlacementFixture();
+  const reserved = await f.write();
+  const unknown = await f.write({
+    kind: 'mark-unknown',
+    storageRef: f.storageRef,
+    attachmentGeneration: reserved.attachmentGeneration,
+    expectedRevision: reserved.revision,
+    now: f.command.now,
+  });
+  /** Read raw committed bytes as well as valid original metadata, so a partial release cannot hide behind a decoder error. */
+  const snapshot = () => {
+    const sqlite = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      return {
+        binding: sqlite
+          .prepare('SELECT * FROM worker_storage_bindings WHERE storage_ref = ?')
+          .get(f.storageRef),
+        contributors: sqlite
+          .prepare(
+            'SELECT * FROM worker_storage_contributors WHERE storage_ref = ? ORDER BY contributor_ref'
+          )
+          .all(f.storageRef),
+        claim: sqlite
+          .prepare('SELECT * FROM sandbox_runtime_records WHERE create_attempt_id = ?')
+          .get(f.attempt.attemptId),
+      };
+    } finally {
+      sqlite.close();
+    }
+  };
+  const before = snapshot();
+  expect(before.binding).toMatchObject({ state: 'unknown', attachment_generation: 1 });
+  expect(before.claim).toMatchObject({ release_proof_ref: null, provider_native_id: null });
+  let admitted = f.admitted;
+  const cases = [
+    'cleanup-claim',
+    'original-deadline-expired',
+    'native-core-reopened',
+    'successor-ready-detach-unproved',
+  ] as const;
+  for (const condition of cases) {
+    if (condition === 'native-core-reopened' || condition === 'successor-ready-detach-unproved') {
+      await shutdownControlStoreWorkerClient();
+      if (condition === 'successor-ready-detach-unproved') {
+        const sqlite = new Database(f.path, { fileMustExist: true });
+        try {
+          // Admitted successor target facts are premises, not a proof that the original writer detached.
+          sqlite
+            .prepare(`UPDATE nanohost_runtime_targets SET physical_epoch = ?, connection_generation = 2,
+            ready = 1, fresh_empty = 1, predecessor_fenced = 1 WHERE target_id = ?`)
+            .run(testEntityId('hepoch', 'a4-retention-successor'), f.command.runtimeTargetId);
+        } finally {
+          sqlite.close();
+        }
+      }
+      admitted = await f.reopen();
+    }
+    let refusal: unknown;
+    try {
+      await admitted.value.owner.writeStorageAttachment(
+        {
+          kind: 'release',
+          storageRef: f.storageRef,
+          attachmentGeneration: unknown.attachmentGeneration,
+          expectedRevision: unknown.revision,
+          cleanupProved: true,
+          now:
+            condition === 'original-deadline-expired' ? '2026-11-21T00:00:00.000Z' : f.command.now,
+        },
+        {
+          attemptId: f.attempt.attemptId,
+          verifyBeforePost: () =>
+            requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+        }
+      );
+    } catch (error) {
+      refusal = error;
+    }
+    const after = snapshot();
+    expect(after, `Unqualified release condition: ${condition}`).toEqual(before);
+    expect(refusal, condition).toMatchObject({ code: 'storage_fenced' });
+    const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      expect(
+        getWorkerStoragePlacement({ sqlite: independent }, { createAttemptId: f.attempt.attemptId })
+      ).toMatchObject({
+        releaseProofRef: null,
+        writerGeneration: 1,
+        originHostEpochId: f.command.placement.target.originHostEpochId,
+      });
+      expect(
+        getWorkerStorageBinding({ sqlite: independent }, { storageRef: f.storageRef })
+      ).toEqual(unknown);
+    } finally {
+      independent.close();
+    }
+  }
+});
+
 /** Observes a real active miss, FULL commit and lost reply without replacing a writer result. */
 it('A4.4 reopens the same original reservation after an active-writer miss and lost FULL reply', async () => {
   placementCommit.enabled = true;
