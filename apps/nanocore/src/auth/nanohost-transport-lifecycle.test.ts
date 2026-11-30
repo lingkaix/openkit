@@ -30,6 +30,7 @@ import {
   abortNanoHostTransportRotation,
   fenceNanoHostTransportAuthority,
   fenceNanoHostTransportOnTokenUnusable,
+  readAuthoritativeNanoHostResidentTurnLimit,
 } from './nanohost-transport-lifecycle.js';
 import transportRevision from './nanohost-transport-revision.json' with { type: 'json' };
 import { createNanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
@@ -675,6 +676,57 @@ describe('NanoHost transport lifecycle (WP-2b R3)', () => {
       expect(usableSlotCount(slots)).toBe(0);
     }
   );
+
+  it('reads resident capacity from the enrolled Host, not its independent scheduling key', async () => {
+    const native = openNanoHostTestOwner();
+    let generation: number | null = 1;
+    const input = {
+      storage: { state: 'ready', value: native.storage } as const,
+      configured: { identityId: TARGET, deploymentId: DEPLOYMENT },
+      authority: {
+        authoritativeGeneration: (identityId: string) =>
+          identityId === IDENTITY ? generation : null,
+      },
+      readResidentTurnLimit: () => 6,
+    };
+    expect(readAuthoritativeNanoHostResidentTurnLimit(input)).toBeNull();
+    await enrollFixtureOwner(native);
+    expect(IDENTITY === TARGET).toBe(false);
+    expect(readAuthoritativeNanoHostResidentTurnLimit(input)).toBe(6);
+    generation = null;
+    expect(readAuthoritativeNanoHostResidentTurnLimit(input)).toBeNull();
+    generation = 2;
+    await submitNanoHostTransportDecommission(
+      await prepareNanoHostTransportWriter(native.storage),
+      {
+        identityId: IDENTITY,
+        deploymentId: DEPLOYMENT,
+      }
+    );
+    expect(readAuthoritativeNanoHostResidentTurnLimit(input)).toBeNull();
+  });
+
+  it('does not read resident capacity from a scheduling key bound to a foreign deployment', async () => {
+    const native = openNanoHostTestOwner();
+    await enrollNanoHostTransportIdentity(native.storage, {
+      deploymentId: testEntityId('dep', 'foreign-resident-capacity'),
+      ownerNanoHostIdentityId: IDENTITY,
+      responsibleServerAdminActorId: testEntityId('usr', 'resident-capacity-owner'),
+      expiresAt: '2030-08-08T01:00:00.000Z',
+      tokenId: testEntityId('nhtok', 'foreign-resident-capacity'),
+      secret: createOpenKitAccessTokenSecret(),
+    });
+    expect(
+      readAuthoritativeNanoHostResidentTurnLimit({
+        storage: { state: 'ready', value: native.storage },
+        configured: { identityId: IDENTITY, deploymentId: DEPLOYMENT },
+        authority: {
+          authoritativeGeneration: (identityId) => (identityId === IDENTITY ? 1 : null),
+        },
+        readResidentTurnLimit: () => 6,
+      })
+    ).toBeNull();
+  });
 
   it('fences decommission on an unknown Native ACK without clearing the slot or auditing success', async () => {
     const coreDb = openMigratedCoreDb();
