@@ -436,6 +436,21 @@ struct IncarnationCreateAdmission {
     native_id: Option<String>,
 }
 
+impl IncarnationCreateAdmission {
+    /// Refuses empty evidence or a replacement for this dispatch's first matched native ID.
+    fn check_native_id(&self, native_id: &str) -> Result<(), AddressError> {
+        if native_id.is_empty()
+            || self
+                .native_id
+                .as_deref()
+                .is_some_and(|first| first != native_id)
+        {
+            return Err(AddressError::Conflict);
+        }
+        Ok(())
+    }
+}
+
 /// Shares only the original stopped lineage's local result, never physical release authority.
 struct IncarnationDeleteAdmission {
     incarnation: String,
@@ -2086,14 +2101,7 @@ impl NanoHostOpenShellClient {
             // Read-only recovery without a local Create has only the original Native view.
             return Ok(());
         };
-        if native_id.is_empty()
-            || original
-                .native_id
-                .as_deref()
-                .is_some_and(|first| first != native_id)
-        {
-            return Err(AddressError::Conflict);
-        }
+        original.check_native_id(native_id)?;
         original
             .native_id
             .get_or_insert_with(|| native_id.to_owned());
@@ -2118,14 +2126,27 @@ impl NanoHostOpenShellClient {
             .map_err(|_| AddressError::Unknown)?;
         let mut names = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
+        let mut admitted = self
+            .incarnation_creates
+            .lock()
+            .map_err(|_| AddressError::Unknown)?;
+        // Validate the whole batch and all first-ID constraints under one lock before latching evidence.
         for sandbox in &observed {
             BoundAddress::observe_inventory(scope, rows, sandbox)?;
-            self.remember_incarnation_native_id(
-                &(scope.workspace.to_owned(), sandbox.name.clone()),
-                &sandbox.id,
-            )?;
             if !names.insert(&sandbox.name) || !ids.insert(&sandbox.id) {
                 return Err(AddressError::Conflict);
+            }
+            if let Some(original) =
+                admitted.get(&(scope.workspace.to_owned(), sandbox.name.clone()))
+            {
+                original.check_native_id(&sandbox.id)?;
+            }
+        }
+        for sandbox in &observed {
+            if let Some(original) =
+                admitted.get_mut(&(scope.workspace.to_owned(), sandbox.name.clone()))
+            {
+                original.native_id.get_or_insert_with(|| sandbox.id.clone());
             }
         }
         Ok(ProviderInventory {
@@ -2639,6 +2660,7 @@ pub(crate) mod tests {
                                 bytes.extend_from_slice(&chunk);
                             }
                             let incarnation = case.starts_with("incarnation-");
+                            let rejected_inventory = case.starts_with("incarnation-rejected-inventory-");
                             let name = original.as_ref().and_then(|claim| claim["providerAddress"].as_str()).unwrap_or("nh-keplbp5c6sa3ohuf");
                             let workspace = original.as_ref().and_then(|claim| claim["providerWorkspace"].as_str()).unwrap_or("original-workspace");
                             let incarnation_id = original.as_ref().and_then(|claim| claim["sandboxRuntimeId"].as_str()).unwrap_or("sbxi_019af584-1234-7abc-8123-456789abcdef");
@@ -2718,14 +2740,14 @@ pub(crate) mod tests {
                                 readback.1.notified().await;
                             }
                             let materialization = observation.load(std::sync::atomic::Ordering::SeqCst);
-                            let response_case = if matches!(case, "incarnation-create-held" | "incarnation-delete-held") {
+                            let response_case = if matches!(case, "incarnation-create-held" | "incarnation-delete-held") || rejected_inventory {
                                 match materialization {
                                     2 => "incarnation-foreign-epoch",
                                     3 => "incarnation-foreign-native",
                                     _ => case,
                                 }
                             } else { case };
-                            if (method == "CreateSandbox" && case == "incarnation-create-held")
+                            if (method == "CreateSandbox" && (case == "incarnation-create-held" || rejected_inventory))
                                 || (method == "ExecSandbox" && case == "incarnation-shim-start-held")
                                 || (method == "DeleteSandbox" && case == "delete-stalled")
                                 || (method == "GetSandbox" && absent && case == "absence-stalled")
@@ -2745,6 +2767,12 @@ pub(crate) mod tests {
                                 "DeleteSandbox" if case == "same-name-recreate" => {
                                     deleted.store(true, std::sync::atomic::Ordering::SeqCst);
                                     ("0", [vec![0x10, 1], fixture_proto_field(0x1a, current_physical_id.as_bytes())].concat())
+                                },
+                                "ListSandboxes" if rejected_inventory && materialization == GatewayObservation::Missing as u8 => {
+                                    let foreign = next_page != case.ends_with("foreign-first");
+                                    let mut payload = incarnation_response(if foreign { "incarnation-foreign-native" } else { "incarnation-owned" }, original.as_ref());
+                                    if !next_page { payload.extend(fixture_proto_field(0x12, b"next-page")); }
+                                    ("0", payload)
                                 },
                                 "ListSandboxes" if case == "incarnation-create-held" && materialization == 0 => ("0", Vec::new()),
                                 "ListSandboxes" if incarnation && !next_page => ("0", fixture_proto_field(0x12, b"next-page")),
@@ -2913,6 +2941,56 @@ pub(crate) mod tests {
                     receiver.peer.abort();
                     let _ = receiver.peer.await;
                 });
+        });
+    }
+
+    /// A rejected complete inventory cannot latch a page's native ID and change the next exact read.
+    #[test]
+    fn incarnation_rejected_inventory_keeps_native_evidence_order_independent() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                for case in ["incarnation-rejected-inventory-original-first", "incarnation-rejected-inventory-foreign-first"] {
+                    let (sdk, receiver) = create_gateway_fixture(case).await;
+                    let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.bind_provider_gateway("original-gateway").unwrap();
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(false);
+                    let scope = rows[0].scope;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                    let spec = || openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() };
+                    {
+                        let bound = crate::openshell_address::BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                        let mut first = Box::pin(client.create_incarnation(&bound, "original-create", spec(), SandboxPolicy::default(), &[], deadline));
+                        timeout(Duration::from_secs(5), async {
+                            loop {
+                                tokio::select! { _ = &mut first => panic!("Create reply must remain held"), () = tokio::task::yield_now() => {} }
+                                if !receiver.calls.lock().unwrap().is_empty() { break; }
+                            }
+                        }).await.unwrap();
+                    }
+                    assert_eq!(client.inventory_incarnations(scope, &rows, 1).await.map(|inventory| inventory.observed.len()), Err(crate::openshell_address::AddressError::Conflict));
+                    assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["CreateSandbox", "ListSandboxes", "ListSandboxes"], "both rejected pages must reach the real SDK before validation");
+                    {
+                        let bound = crate::openshell_address::BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                        let observed = client.inspect_incarnation(&bound).await;
+                        assert_eq!(observed.map(|item| item.map(|sandbox| sandbox.id)), Ok(Some("native-id".into())), "{case}: rejected page order must not poison the subsequent original exact Get");
+                        assert_eq!(client.create_incarnation(&bound, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.unwrap().id, "native-id");
+                    }
+                    receiver.observe(GatewayObservation::Original);
+                    let valid = client.inventory_incarnations(scope, &rows, 1).await.unwrap();
+                    assert_eq!(valid.observed.len(), 1, "complete valid inventory must still work on the same SDK route");
+                    assert!(matches!(valid.absence, crate::environment_provider::AbsenceProof::EpochRenewalOnly));
+                    assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "ListSandboxes").count(), 4);
+                    receiver.observe(GatewayObservation::ForeignNative);
+                    assert_eq!(client.inventory_incarnations(scope, &rows, 1).await.map(|inventory| inventory.observed.len()), Err(crate::openshell_address::AddressError::Conflict), "complete inventory must still reject a replacement for already matched first-ID evidence on an unbound row");
+                    receiver.observe(GatewayObservation::Original);
+                    let bound = crate::openshell_address::BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                    assert_eq!(client.inspect_incarnation(&bound).await.unwrap().unwrap().id, "native-id");
+                    assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "CreateSandbox").count(), 1);
+                    assert!(!receiver.calls.lock().unwrap().iter().any(|(method, _)| method == "DeleteSandbox"));
+                    receiver.peer.abort(); let _ = receiver.peer.await;
+                }
+            });
         });
     }
 
