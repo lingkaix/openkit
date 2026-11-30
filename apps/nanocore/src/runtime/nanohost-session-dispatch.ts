@@ -113,6 +113,7 @@ import {
 } from './worker-release-identity.js';
 import {
   getWorkerStoragePlacement,
+  listHeldWorkerStoragePlacements,
   type WorkerStorageReservationAcknowledgement,
   workerStorageProviderAddress,
 } from './worker-storage-binding-records.js';
@@ -870,11 +871,23 @@ export function createNanoHostSessionDispatch(
     const placement = parsed.data;
     if (placement.providerAddress !== workerStorageProviderAddress(placement.sandboxRuntimeId))
       throw effectTransportError(409, 'NanoHost original address does not match its incarnation.');
-    const original = readRuntimeTargetOwner(readiness.runtimeTarget, (owner) =>
-      getWorkerStoragePlacement(owner, { createAttemptId: placement.createAttemptId })
+    const { original, held } = readRuntimeTargetOwner(readiness.runtimeTarget, (owner) =>
+      owner.sqlite
+        .transaction(() => ({
+          original: getWorkerStoragePlacement(owner, {
+            createAttemptId: placement.createAttemptId,
+          }),
+          held: listHeldWorkerStoragePlacements(owner, {
+            providerGatewayRef: placement.providerGatewayRef,
+            providerWorkspace: placement.providerWorkspace,
+          }).filter((claim) => claim.providerAddress === placement.providerAddress),
+        }))
+        .deferred()
     );
     if (
       !original ||
+      held.length !== 1 ||
+      held[0]?.sandboxRuntimeId !== placement.sandboxRuntimeId ||
       stableNanoHostEffectJson(original) !== stableNanoHostEffectJson(placement) ||
       placement.releaseProofRef !== null ||
       placement.runtimeTargetId !== readiness.runtimeTarget.targetId ||

@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
@@ -29,6 +29,7 @@ import {
   stableNanoHostEffectJson,
 } from './nanohost-effect-identity.js';
 import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
+import * as storageRecords from './worker-storage-binding-records.js';
 import {
   getWorkerStoragePlacement,
   prepareWorkerStorageContributor,
@@ -45,6 +46,7 @@ it.each([
   'missing placement',
   'wrong address',
   'wrong namespace',
+  'ambiguous census',
 ] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
   const coreDb = openCoreDb(root);
@@ -78,6 +80,7 @@ it.each([
     response.end();
   });
   let client: ReturnType<typeof connect> | undefined;
+  let restoreCensus: (() => void) | undefined;
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -220,6 +223,18 @@ it.each([
     }
     if (change === 'stale')
       await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation);
+    if (change === 'ambiguous census') {
+      const readActual = storageRecords.listHeldWorkerStoragePlacements;
+      // Duplicate only the real committed row at the read boundary; no provider fact or grant is fabricated.
+      const observation = vi
+        .spyOn(storageRecords, 'listHeldWorkerStoragePlacements')
+        .mockImplementation((owner, scope) => {
+          const actual = readActual(owner, scope);
+          expect(actual).toHaveLength(1);
+          return [...actual, ...actual];
+        });
+      restoreCensus = () => observation.mockRestore();
+    }
     const carried = placement ? { ...placement } : null;
     if (carried && change === 'wrong address') carried.providerAddress = 'nh-aaaaaaaaaaaaaaaa';
     if (carried && change === 'wrong namespace')
@@ -290,6 +305,7 @@ it.each([
       expect(received).toHaveLength(0);
     }
   } finally {
+    restoreCensus?.();
     client?.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await shutdownTestStoreWorker(coreDb);
