@@ -13,8 +13,13 @@ import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
+import {
+  createNanoHostHarnessRuntime,
+  drainNanoHostSandboxAdmission,
+} from '../runtime/nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
+  activateWorkerStorageAttachment as activateWorkerStorageAttachmentInDb,
   admitWorkerStorageContributor as admitWorkerStorageContributorInDb,
   createWorkerStorageBinding,
   getHeldWorkerStorageParticipant,
@@ -32,6 +37,7 @@ import {
   reserveWorkerStorageAttachment,
   selectWorkerStorageBinding,
   settleWorkerStoragePurge,
+  type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageReservationAcknowledgement,
   workerStorageProviderAddress,
@@ -95,13 +101,20 @@ vi.mock('node:worker_threads', async (load) => {
       ): void {
         const request = value as {
           operation?: string;
-          mutation?: { kind?: string; input?: { placement?: { createAttemptId?: string } } };
+          mutation?: {
+            kind?: string;
+            input?: {
+              placement?: { createAttemptId?: string };
+              createSuccess?: { original: { createAttemptId: string } };
+            };
+          };
         };
         if (
           placementCommit.enabled &&
           request?.operation === 'nanohost-owner' &&
           request.mutation?.kind === 'worker-storage-binding' &&
-          request.mutation.input?.placement?.createAttemptId ===
+          (request.mutation.input?.placement?.createAttemptId ??
+            request.mutation.input?.createSuccess?.original.createAttemptId) ===
             Buffer.from(placementCommit.attempt).toString('ascii').replace(/\0+$/, '')
         )
           placementCommit.worker = this;
@@ -442,6 +455,447 @@ async function admitCapacityContender(
     },
   };
 }
+
+/** Supplies the exact A2 payload at the authenticated consumer boundary, not a Host or mount simulator. */
+function originalCreateSuccess(
+  f: Awaited<ReturnType<typeof admittedPlacementFixture>>,
+  binding: WorkerStorageBinding
+) {
+  const placement = f.admitted.value.owner.read((sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: f.attempt.attemptId })
+  );
+  if (placement.state !== 'ready' || !placement.value)
+    throw new Error('Original placement missing');
+  const original = placement.value;
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((target) => ({ ...target, initialized: true }));
+  const activate = {
+    kind: 'activate' as const,
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef: f.command.placement.projection.sandboxBindingRef,
+    targets,
+    now: f.command.now,
+  };
+  const createSuccess = {
+    original,
+    connectionGeneration: f.runtimeOwner.target.connectionGeneration,
+    result: {
+      sandboxId: original.providerAddress,
+      state: original.providerAddress,
+      providerNativeId: `native:${original.sandboxRuntimeId}`,
+      storage: {
+        storageRef: binding.storageRef,
+        attachmentGeneration: binding.attachmentGeneration,
+        layoutDigest: binding.layoutDigest,
+        scopeDigest: binding.scopeDigest,
+        targets: targets.map(({ target, volumeRef, initialized }) => ({
+          target,
+          volumeRef,
+          initialized,
+        })),
+      },
+    },
+  };
+  const { sandboxBindingRef, sandboxCompatibilityKey, sandboxIntegrationBindingRef, imageDigest } =
+    f.command.placement.projection;
+  const harness = {
+    sandboxBindingRef,
+    sandboxCompatibilityKey,
+    sandboxIntegrationBindingRef,
+    imageDigest,
+    sandboxRuntimeId: original.sandboxRuntimeId,
+    runtimeTargetId: original.runtimeTargetId,
+    originPhysicalEpoch: original.originHostEpochId,
+    adapterId: 'codex',
+    adapterVersion: '1',
+    harnessBindingRef: `binding:${original.sandboxRuntimeId}`,
+    harnessInstanceId: `harness:${original.sandboxRuntimeId}`,
+    harnessCompatibilityKey: '1'.repeat(64),
+    timestamp: f.command.now,
+  };
+  return { activate, createSuccess, input: { ...activate, createSuccess }, harness };
+}
+
+/** Independent SQLite read of both authority rows and the actual Harness count. */
+function readPromotion(path: string, original: WorkerStoragePlacementRecord) {
+  const sqlite = new Database(path, { fileMustExist: true, readonly: true });
+  try {
+    const claim = getWorkerStoragePlacement(
+      { sqlite },
+      { sandboxRuntimeId: original.sandboxRuntimeId }
+    );
+    return {
+      claim,
+      held: listHeldWorkerStoragePlacements({ sqlite }, original).some(
+        (candidate) => candidate.sandboxRuntimeId === original.sandboxRuntimeId
+      ),
+      binding: getWorkerStorageBinding({ sqlite }, { storageRef: original.storageRef }),
+      sandbox: sqlite
+        .prepare(`SELECT lifecycle_state, health_state, drain_state, cleanup_state
+        FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+        .get(original.sandboxRuntimeId),
+      harness: sqlite
+        .prepare(
+          'SELECT harness_binding_ref FROM harness_instance_records WHERE sandbox_runtime_id = ?'
+        )
+        .all(original.sandboxRuntimeId),
+    };
+  } finally {
+    sqlite.close();
+  }
+}
+
+/** Real Native activation and real first Harness publication use the same original claim after reopen. */
+it('SERVING 1 publishes the first Harness only after the complete original Create result commits', async () => {
+  const f = await admittedPlacementFixture();
+  const proof = originalCreateSuccess(f, await f.write());
+  const original = proof.createSuccess.original;
+  await expect(createNanoHostHarnessRuntime(f.admitted.value.owner, proof.harness)).rejects.toThrow(
+    'NanoHost retained Sandbox is not admitting a new Harness.'
+  );
+  expect(readPromotion(f.path, original).harness).toEqual([]);
+  const attached = await f.write(proof.input);
+  expect(attached).toMatchObject({
+    revision: proof.activate.expectedRevision + 1,
+    state: 'attached',
+  });
+  await shutdownControlStoreWorkerClient();
+  const reopened = await f.reopen();
+  await createNanoHostHarnessRuntime(reopened.value.owner, proof.harness);
+  const after = readPromotion(f.path, original);
+  expect(after.claim?.providerNativeId).toBe(proof.createSuccess.result.providerNativeId);
+  expect(after.binding).toEqual(attached);
+  expect(after.harness).toEqual([{ harness_binding_ref: proof.harness.harnessBindingRef }]);
+  expect(after.held).toBe(true);
+  // An ordinary drain on a serving Sandbox must not use the unpromoted failure fence.
+  await drainNanoHostSandboxAdmission(reopened.value.owner, {
+    sandboxBindingRef: proof.harness.sandboxBindingRef,
+    originPhysicalEpoch: original.originHostEpochId,
+  });
+  expect(readPromotion(f.path, original).sandbox).toEqual({
+    lifecycle_state: 'open',
+    health_state: 'ready',
+    drain_state: 'draining',
+    cleanup_state: 'clean',
+  });
+});
+
+/** A mount failure has no complete success payload; original location inspection can still bind the ID. */
+it('SERVING 2 does not promote a bound ID when post-Create mount verification yields no success', async () => {
+  const f = await admittedPlacementFixture();
+  const proof = originalCreateSuccess(f, await f.write());
+  const original = proof.createSuccess.original;
+  await f.write({
+    kind: 'bind-placement-native-id',
+    original,
+    providerNativeId: proof.createSuccess.result.providerNativeId,
+  });
+  const bound = readPromotion(f.path, original);
+  expect(bound.claim?.providerNativeId).toBe(proof.createSuccess.result.providerNativeId);
+  expect(bound.binding?.state).toBe('reserved');
+  const incomplete = {
+    ...proof.input,
+    createSuccess: {
+      ...proof.createSuccess,
+      result: { ...proof.createSuccess.result, storage: undefined, failureCode: 'effect_failed' },
+    },
+  };
+  await expect(f.write(incomplete as unknown as ControlWorkerStorageInput)).rejects.toThrow();
+  expect(readPromotion(f.path, original)).toEqual(bound);
+  // Legacy activation is not Create success, even with matching initialized targets and an already bound ID.
+  await f.write(proof.activate);
+  await expect(createNanoHostHarnessRuntime(f.admitted.value.owner, proof.harness)).rejects.toThrow(
+    'NanoHost retained Sandbox is not admitting a new Harness.'
+  );
+  const after = readPromotion(f.path, original);
+  expect(after.sandbox).toEqual({
+    lifecycle_state: 'open',
+    health_state: 'unknown',
+    drain_state: 'draining',
+    cleanup_state: 'unknown',
+  });
+  expect(after.harness).toEqual([]);
+  expect(after.held).toBe(true);
+});
+
+/** Each intervening target decision or drain commits after result capture but before activation. */
+it.each(['epoch', 'connection', 'readiness', 'freshness', 'predecessor', 'drain'] as const)(
+  'SERVING 3 refuses late success after %s commits first',
+  async (change) => {
+    const f = await admittedPlacementFixture();
+    const proof = originalCreateSuccess(f, await f.write());
+    const original = proof.createSuccess.original;
+    if (change === 'drain') {
+      const reserved = readPromotion(f.path, original);
+      await drainNanoHostSandboxAdmission(f.admitted.value.owner, {
+        sandboxBindingRef: proof.harness.sandboxBindingRef,
+        originPhysicalEpoch: testEntityId('hepoch', 'not-the-drained-original'),
+      });
+      expect(readPromotion(f.path, original)).toEqual(reserved);
+      await drainNanoHostSandboxAdmission(f.admitted.value.owner, {
+        sandboxBindingRef: proof.harness.sandboxBindingRef,
+        originPhysicalEpoch: original.originHostEpochId,
+      });
+    } else {
+      const sqlite = new Database(f.path, { fileMustExist: true });
+      try {
+        const changed = {
+          epoch: `physical_epoch = '${testEntityId('hepoch', 'late-create')}'`,
+          connection: 'connection_generation = connection_generation + 1',
+          readiness: 'ready = 0, physical_epoch = NULL',
+          freshness: 'fresh_empty = 0',
+          predecessor: 'predecessor_fenced = 0',
+        }[change];
+        expect(
+          sqlite
+            .prepare(`UPDATE nanohost_runtime_targets SET ${changed} WHERE target_id = ?`)
+            .run(original.runtimeTargetId).changes
+        ).toBe(1);
+      } finally {
+        sqlite.close();
+      }
+    }
+    const before = readPromotion(f.path, original);
+    await expect(
+      f.admitted.value.owner.writeStorageAttachment(proof.input, {
+        attemptId: f.attempt.attemptId,
+        // Leave physical authority to the deciding transaction, not the fixture's Main preflight.
+        verifyBeforePost: () =>
+          requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+    expect(readPromotion(f.path, original)).toEqual(before);
+    expect(before.sandbox).toEqual({
+      lifecycle_state: change === 'drain' ? 'failed' : 'open',
+      health_state: 'unknown',
+      drain_state: 'draining',
+      cleanup_state: 'unknown',
+    });
+    expect(before.claim?.providerNativeId).toBeNull();
+    expect(before.harness).toEqual([]);
+    expect(before.held).toBe(true);
+  }
+);
+
+/** A last-CAS fault and then an actual lost FULL reply distinguish rollback from committed replay. */
+it('SERVING 4 rolls back the three writes together and makes lost-reply replay read-only', async () => {
+  placementCommit.enabled = true;
+  placementCommit.worker = undefined;
+  const gate = new Int32Array(placementCommit.gate);
+  gate.fill(0);
+  new Uint8Array(placementCommit.attempt).fill(0);
+  onTestFinished(() => {
+    placementCommit.enabled = false;
+  });
+  const f = await admittedPlacementFixture();
+  const proof = originalCreateSuccess(f, await f.write());
+  const original = proof.createSuccess.original;
+  const before = readPromotion(f.path, original);
+  expect(before.claim?.providerNativeId).toBeNull();
+  const sql = new Database(f.path, { fileMustExist: true });
+  try {
+    sql.exec(`CREATE TRIGGER refuse_final_promotion BEFORE UPDATE OF health_state ON sandbox_runtime_records
+      WHEN NEW.health_state = 'ready' BEGIN SELECT RAISE(IGNORE); END`);
+    await expect(f.write(proof.input)).rejects.toMatchObject({ code: 'storage_fenced' });
+    expect(readPromotion(f.path, original)).toEqual(before);
+    // Direct records call has no enclosing transaction to mask a missing savepoint.
+    expect(() => activateWorkerStorageAttachmentInDb({ sqlite: sql }, proof.input)).toThrow(
+      expect.objectContaining({ code: 'storage_fenced' })
+    );
+  } finally {
+    sql.exec('DROP TRIGGER refuse_final_promotion');
+    sql.close();
+  }
+  expect(readPromotion(f.path, original)).toEqual(before);
+  Buffer.from(f.attempt.attemptId, 'ascii').copy(Buffer.from(placementCommit.attempt));
+  Atomics.store(gate, 0, 1);
+  const pending = f.write(proof.input).then(
+    (value) => ({ value, error: undefined }),
+    (error: unknown) => ({ value: undefined, error })
+  );
+  try {
+    await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), { timeout: 5000 });
+    expect(Atomics.load(gate, 5)).toBe(2);
+    expect(readPromotion(f.path, original)).toEqual(before);
+    Atomics.store(gate, 2, 1);
+    Atomics.notify(gate, 2);
+    await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(2), { timeout: 5000 });
+    await placementCommit.worker!.terminate();
+    expect((await pending).error).toMatchObject({ commit: 'unknown' });
+    placementCommit.enabled = false;
+    Atomics.store(gate, 0, 0);
+    await shutdownControlStoreWorkerClient();
+    const reopened = await f.reopen();
+    const committed = readPromotion(f.path, original);
+    expect(committed.binding).toMatchObject({
+      state: 'attached',
+      revision: proof.activate.expectedRevision + 1,
+    });
+    expect(committed.sandbox).toEqual({
+      lifecycle_state: 'open',
+      health_state: 'ready',
+      drain_state: 'accepting',
+      cleanup_state: 'clean',
+    });
+    const replay = (input: typeof proof.input) =>
+      reopened.value.owner.writeStorageAttachment(input, {
+        attemptId: f.attempt.attemptId,
+        verifyBeforePost: () => true,
+      });
+    expect(await replay(proof.input)).toEqual(committed.binding);
+    for (const createSuccess of [
+      {
+        ...proof.createSuccess,
+        result: { ...proof.createSuccess.result, providerNativeId: 'different-id' },
+      },
+      {
+        ...proof.createSuccess,
+        original: { ...original, writerGeneration: original.writerGeneration + 1 },
+      },
+    ])
+      await expect(replay({ ...proof.input, createSuccess })).rejects.toMatchObject({
+        code: 'storage_fenced',
+      });
+    expect(readPromotion(f.path, original)).toEqual(committed);
+    expect(committed.harness).toEqual([]);
+    await drainNanoHostSandboxAdmission(reopened.value.owner, {
+      sandboxBindingRef: proof.harness.sandboxBindingRef,
+      originPhysicalEpoch: original.originHostEpochId,
+    });
+    const drained = readPromotion(f.path, original);
+    await expect(replay(proof.input)).rejects.toMatchObject({ code: 'storage_fenced' });
+    expect(readPromotion(f.path, original)).toEqual(drained);
+  } finally {
+    placementCommit.enabled = false;
+    Atomics.store(gate, 0, 0);
+    for (const permit of [2, 3]) {
+      Atomics.store(gate, permit, 1);
+      Atomics.notify(gate, permit);
+    }
+    await pending;
+  }
+});
+
+/** At V1 capacity, promotion counts its original held slot but creates no new occupant. */
+it('SERVING 5 promotes using the sole held slot', async () => {
+  const f = await admittedPlacementFixture();
+  const proof = originalCreateSuccess(f, await f.write());
+  const original = proof.createSuccess.original;
+  const sibling = await admitCapacityContender(f, 'serving-slot');
+  await expect(f.write(sibling.command, sibling.attempt.attemptId)).rejects.toMatchObject({
+    code: 'occupied',
+  });
+  await expect(f.write(proof.input)).resolves.toMatchObject({ state: 'attached' });
+  const promoted = readPromotion(f.path, original);
+  expect(promoted.sandbox).toEqual({
+    lifecycle_state: 'open',
+    health_state: 'ready',
+    drain_state: 'accepting',
+    cleanup_state: 'clean',
+  });
+  const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(listHeldWorkerStoragePlacements({ sqlite: reader }, original)).toEqual([promoted.claim]);
+  } finally {
+    reader.close();
+  }
+});
+
+/** Conflicting evidence does not change the one held original or its writer attachment. */
+it('SERVING 5 refuses evidence for a different original before writing', async () => {
+  const f = await admittedPlacementFixture();
+  const proof = originalCreateSuccess(f, await f.write());
+  const { original, result } = proof.createSuccess;
+  const sibling = await admitCapacityContender(f, 'serving');
+  await f.write({
+    kind: 'bind-placement-native-id',
+    original,
+    providerNativeId: result.providerNativeId,
+  });
+  const before = readPromotion(f.path, original);
+  await expect(f.write(proof.input, sibling.attempt.attemptId)).rejects.toMatchObject({
+    code: 'authorization_denied',
+  });
+  expect(readPromotion(f.path, original)).toEqual(before);
+  const differentAttempt = {
+    ...proof.createSuccess,
+    original: { ...original, createAttemptId: sibling.attempt.attemptId },
+  };
+  await expect(
+    f.write({ ...proof.input, createSuccess: differentAttempt }, sibling.attempt.attemptId)
+  ).rejects.toMatchObject({ code: 'storage_fenced' });
+  expect(readPromotion(f.path, original)).toEqual(before);
+  for (const [label, createSuccess] of [
+    [
+      'native ID',
+      { ...proof.createSuccess, result: { ...result, providerNativeId: 'different-id' } },
+    ],
+    [
+      'writer generation',
+      {
+        ...proof.createSuccess,
+        original: { ...original, writerGeneration: original.writerGeneration + 1 },
+      },
+    ],
+    [
+      'operation',
+      {
+        ...proof.createSuccess,
+        original: { ...original, createOperationId: sibling.command.placement.createOperationId },
+      },
+    ],
+    [
+      'payload digest',
+      {
+        ...proof.createSuccess,
+        original: { ...original, createPayloadDigest: `sha256:${'2'.repeat(64)}` },
+      },
+    ],
+    [
+      'provider route',
+      { ...proof.createSuccess, original: { ...original, providerWorkspace: 'other-workspace' } },
+    ],
+    [
+      'incarnation',
+      {
+        ...proof.createSuccess,
+        original: { ...original, sandboxRuntimeId: testEntityId('sbxi', 'different-original') },
+      },
+    ],
+    [
+      'layout digest',
+      {
+        ...proof.createSuccess,
+        result: {
+          ...result,
+          storage: { ...result.storage, layoutDigest: `sha256:${'3'.repeat(64)}` },
+        },
+      },
+    ],
+    [
+      'target initialization',
+      {
+        ...proof.createSuccess,
+        result: {
+          ...result,
+          storage: {
+            ...result.storage,
+            targets: result.storage.targets.map((target) => ({ ...target, initialized: false })),
+          },
+        },
+      },
+    ],
+  ] as const) {
+    await expect(f.write({ ...proof.input, createSuccess }), label).rejects.toMatchObject({
+      code: 'storage_fenced',
+    });
+    expect(readPromotion(f.path, original), label).toEqual(before);
+  }
+  await expect(f.write(proof.input)).resolves.toMatchObject({ state: 'attached' });
+});
 
 /** The actual reservation publishes one exact original participant with the claim and contributor. */
 it('B2 retains the original participant when the Native reservation commits', async () => {

@@ -4328,6 +4328,15 @@ class ControlStoreWorkerClient {
             'authorization_denied',
             'Worker storage participant admission does not match its attempt.'
           );
+        if (
+          original.kind === 'activate' &&
+          original.createSuccess &&
+          original.createSuccess.original.createAttemptId !== attemptId
+        )
+          throw new WorkerStorageBindingError(
+            'authorization_denied',
+            'Worker storage Create result does not match its admitted attempt.'
+          );
         return withCoreHold(() =>
           withWorkspaceForAttempt(attemptId, async () => {
             try {
