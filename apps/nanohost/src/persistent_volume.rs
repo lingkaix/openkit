@@ -332,6 +332,7 @@ struct AttachFixture {
     seed_archive: Option<Vec<u8>>,
     lookup_error: Option<(AttachLookup, i32)>,
     root_swap: Option<(AttachSwapPoint, PathBuf, PathBuf)>,
+    leaf_swap: Option<(AttachSwapPoint, PathBuf, PathBuf, PathBuf)>,
     swapped: std::sync::atomic::AtomicBool,
     initialization_error: bool,
     seed_spawn_error: bool,
@@ -344,6 +345,8 @@ pub struct PersistentVolumeStore {
     owner_uid: u32,
     /// The original store for this owner; a later pathname replacement cannot redefine it.
     verified_root: Arc<File>,
+    /// Live leaf identities, keyed by the canonical ref hash, retained until purge or owner drop.
+    verified_associations: BTreeMap<String, Arc<File>>,
     #[cfg(test)]
     attach_fixture: AttachFixture,
 }
@@ -377,6 +380,7 @@ impl PersistentVolumeStore {
             docker_socket,
             owner_uid,
             verified_root,
+            verified_associations: BTreeMap::new(),
             #[cfg(test)]
             attach_fixture: AttachFixture::default(),
         })
@@ -554,13 +558,17 @@ impl PersistentVolumeStore {
         self.ensure_attachment_store(&root)?;
         let root_path = Self::attachment_root_path(&root);
         let association = root_path.join(component_key(&request.storage_ref));
-        let (mut metadata, existing_association) = if association_exists {
-            (
-                self.read_metadata(&association).map_err(|_| {
+        let key = component_key(&request.storage_ref);
+        let (mut metadata, existing_association, approved) = if association_exists {
+            let approved = self.remember_association(&key, &association).map_err(|_| {
+                StorageAttachError::Refused(StorageAttachRefusal::ExistingIdentityUnavailable)
+            })?;
+            let metadata = self
+                .read_metadata(&Self::attachment_root_path(&approved).join("."))
+                .map_err(|_| {
                     StorageAttachError::Refused(StorageAttachRefusal::ExistingIdentityUnavailable)
-                })?,
-                true,
-            )
+                })?;
+            (metadata, true, approved)
         } else {
             if admission != StorageAttachAdmission::AuthorizedFirstCreate
                 || request.attachment_generation != 1
@@ -569,8 +577,14 @@ impl PersistentVolumeStore {
                     StorageAttachRefusal::OriginalAssociationMissing,
                 ));
             }
-            (self.create_association(&root, request, layout)?, false)
+            let metadata = self.create_association(&root, request, layout)?;
+            let approved = self
+                .remember_association(&key, &association)
+                .map_err(|_| "persistent storage association identity unavailable")?;
+            (metadata, false, approved)
         };
+        // The trailing dot makes private-directory checks inspect the held directory, not the procfs link.
+        let association = Self::attachment_root_path(&approved).join(".");
         self.ensure_attachment_store(&root)?;
         if metadata.storage_ref != request.storage_ref
             || metadata.scope_digest != request.scope_digest
@@ -844,7 +858,15 @@ impl PersistentVolumeStore {
                 continue;
             }
             let path = entry.path();
-            let Ok(metadata) = self.read_metadata(&path) else {
+            let approved = match self.remember_association(&name, &path) {
+                Ok(approved) => approved,
+                Err(_) if self.verified_associations.contains_key(&name) => {
+                    return Err("persistent storage association identity unavailable");
+                }
+                Err(_) => continue,
+            };
+            let Ok(metadata) = self.read_metadata(&Self::attachment_root_path(&approved).join("."))
+            else {
                 continue;
             };
             if metadata
@@ -852,7 +874,7 @@ impl PersistentVolumeStore {
                 .as_ref()
                 .is_some_and(|writer| proof.covers(&writer.sandbox_id))
             {
-                matches.push((path, metadata));
+                matches.push((path, approved, metadata));
             }
         }
         if !proof.is_renewal() && matches.len() > 1 {
@@ -860,10 +882,15 @@ impl PersistentVolumeStore {
         }
         #[cfg(test)]
         self.swap_attachment_root(AttachSwapPoint::ReleaseBeforeWrite)?;
-        for (path, mut metadata) in matches {
+        #[cfg(test)]
+        self.swap_attachment_leaf(AttachSwapPoint::ReleaseBeforeWrite)?;
+        for (path, approved, mut metadata) in matches {
+            let directory = self
+                .check_association(&path, &approved)
+                .map_err(|_| "persistent storage association identity unavailable")?;
             metadata.attachment = None;
             metadata.state = "available".to_string();
-            self.write_metadata(&path, &metadata)?;
+            self.write_metadata(&Self::attachment_root_path(&directory).join("."), &metadata)?;
         }
         Ok(())
     }
@@ -940,11 +967,18 @@ impl PersistentVolumeStore {
                 Ok(present) => present,
                 Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
             };
+        let key = component_key(storage_ref);
+        let approved;
         if purging {
-            let metadata = match self.read_metadata(&tomb) {
-                Ok(metadata) => metadata,
+            approved = match self.remember_association(&key, &tomb) {
+                Ok(approved) => approved,
                 Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
             };
+            let metadata =
+                match self.read_metadata(&Self::attachment_root_path(&approved).join(".")) {
+                    Ok(metadata) => metadata,
+                    Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
+                };
             if metadata.storage_ref != storage_ref
                 || metadata.attachment_generation != expected_generation
                 || metadata.attachment.is_some()
@@ -957,10 +991,15 @@ impl PersistentVolumeStore {
                 Ok(false) => return json!({"storageRef": storage_ref, "state": "purged"}),
                 Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
             }
-            let metadata = match self.read_metadata(&association) {
-                Ok(metadata) => metadata,
+            approved = match self.remember_association(&key, &association) {
+                Ok(approved) => approved,
                 Err(_) => return json!({"storageRef": storage_ref, "state": "retained"}),
             };
+            let metadata =
+                match self.read_metadata(&Self::attachment_root_path(&approved).join(".")) {
+                    Ok(metadata) => metadata,
+                    Err(_) => return json!({"storageRef": storage_ref, "state": "retained"}),
+                };
             if metadata.storage_ref != storage_ref
                 || metadata.attachment_generation != expected_generation
                 || metadata.attachment.is_some()
@@ -970,10 +1009,15 @@ impl PersistentVolumeStore {
             #[cfg(test)]
             if self
                 .swap_attachment_root(AttachSwapPoint::PurgeBeforeRename)
+                .and_then(|()| self.swap_attachment_leaf(AttachSwapPoint::PurgeBeforeRename))
                 .is_err()
             {
                 return json!({"storageRef": storage_ref, "state": "unknown"});
             }
+            let _directory = match self.check_association(&association, &approved) {
+                Ok(directory) => directory,
+                Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
+            };
             if fs::rename(&association, &tomb).is_err() {
                 return json!({"storageRef": storage_ref, "state": "retained"});
             }
@@ -984,11 +1028,14 @@ impl PersistentVolumeStore {
         #[cfg(test)]
         if self
             .swap_attachment_root(AttachSwapPoint::PurgeBeforeRemove)
+            .and_then(|()| self.swap_attachment_leaf(AttachSwapPoint::PurgeBeforeRemove))
             .is_err()
         {
             return json!({"storageRef": storage_ref, "state": "unknown"});
         }
-        let state = if fs::remove_dir_all(&tomb).is_ok() && root.sync_all().is_ok() {
+        let state = if self.remove_association(&tomb, &approved).is_ok() && root.sync_all().is_ok()
+        {
+            self.verified_associations.remove(&key);
             "purged"
         } else {
             "unknown"
@@ -1008,6 +1055,22 @@ impl PersistentVolumeStore {
         {
             fs::rename(&self.root, preserved).map_err(|_| "fixture store preservation failed")?;
             fs::rename(replacement, &self.root).map_err(|_| "fixture store replacement failed")?;
+        }
+        Ok(())
+    }
+
+    /// Replaces one leaf synchronously at an existing decision barrier, without replacing its root.
+    #[cfg(test)]
+    fn swap_attachment_leaf(&self, point: AttachSwapPoint) -> Result<(), &'static str> {
+        if let Some((expected, source, replacement, preserved)) = &self.attach_fixture.leaf_swap
+            && *expected == point
+            && !self
+                .attach_fixture
+                .swapped
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            fs::rename(source, preserved).map_err(|_| "fixture leaf preservation failed")?;
+            fs::rename(replacement, source).map_err(|_| "fixture leaf replacement failed")?;
         }
         Ok(())
     }
@@ -1034,6 +1097,46 @@ impl PersistentVolumeStore {
             return Err(io::Error::other("retained store identity mismatch"));
         }
         Ok(root)
+    }
+
+    /// Records a first observation (including restart recovery) and never substitutes a later leaf.
+    fn remember_association(&mut self, key: &str, path: &Path) -> io::Result<Arc<File>> {
+        if let Some(approved) = self.verified_associations.get(key) {
+            self.check_association(path, approved)?;
+            return Ok(Arc::clone(approved));
+        }
+        let approved = Arc::new(Self::open_root_path(path, self.owner_uid)?);
+        self.verified_associations
+            .insert(key.into(), Arc::clone(&approved));
+        Ok(approved)
+    }
+
+    /// Checks the actual no-follow directory against the live approved object, not only its parent.
+    fn check_association(&self, path: &Path, approved: &File) -> io::Result<File> {
+        let directory = Self::open_root_path(path, self.owner_uid)?;
+        let expected = approved.metadata()?;
+        let actual = directory.metadata()?;
+        if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+            return Err(io::Error::other(
+                "persistent storage association identity unavailable",
+            ));
+        }
+        Ok(directory)
+    }
+
+    /// Removes contents through the checked leaf descriptor; a changed parent entry is retained.
+    fn remove_association(&self, path: &Path, approved: &File) -> io::Result<()> {
+        let directory = self.check_association(path, approved)?;
+        for entry in fs::read_dir(Self::attachment_root_path(&directory).join("."))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        let _entry = self.check_association(path, &directory)?;
+        fs::remove_dir(path)
     }
 
     /// Only ENOENT for a leaf under this verified descriptor is absence; never follow a leaf symlink.
@@ -3908,6 +4011,161 @@ pub(crate) mod tests {
         fs::remove_dir_all(preserved).unwrap();
     }
 
+    /// Attaches A through the owner, then stages a distinct private leaf B under the same root.
+    fn leaf_identity_fixture(
+        point: AttachSwapPoint,
+        before_open: bool,
+    ) -> (PersistentVolumeStore, PathBuf, Vec<u8>, PathBuf) {
+        let (mut store, layout, request) = attach_guard_fixture();
+        let (original, _) = stored_association(&store, "storage-guard", "sandbox-first", 1);
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
+        if point != AttachSwapPoint::ReleaseBeforeWrite {
+            store
+                .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                    Some("sandbox-first"),
+                ))
+                .unwrap();
+        }
+        let (replacement, volume) = stored_association(&store, "storage-other", "sandbox-other", 1);
+        fs::write(volume.join("keep.txt"), b"other association original bytes").unwrap();
+        let witness = volume.strip_prefix(&replacement).unwrap().join("keep.txt");
+        if before_open {
+            // Identical retained fields cannot replace the live directory identity recorded by attach.
+            fs::copy(
+                original.join(METADATA_NAME),
+                replacement.join(METADATA_NAME),
+            )
+            .unwrap();
+        }
+        let expected = fs::read(replacement.join(METADATA_NAME)).unwrap();
+        let source = if point == AttachSwapPoint::PurgeBeforeRemove {
+            let tomb = store.purging_path("storage-guard");
+            fs::rename(&original, &tomb).unwrap();
+            tomb
+        } else {
+            original
+        };
+        let preserved = store.root.join(".leaf-original");
+        store.attach_fixture.leaf_swap = Some((point, source.clone(), replacement, preserved));
+        if before_open {
+            store.swap_attachment_leaf(point).unwrap();
+        }
+        (store, source, expected, witness)
+    }
+
+    /// Restores the exact original object and isolates the unchanged other object for readback.
+    fn restore_leaf_identity_fixture(store: &PersistentVolumeStore, source: &Path) -> PathBuf {
+        let (_, _, _, preserved) = store.attach_fixture.leaf_swap.as_ref().unwrap();
+        let other = store.root.join(".leaf-other");
+        fs::rename(source, &other).unwrap();
+        fs::rename(preserved, source).unwrap();
+        other
+    }
+
+    /// An old writer's proof must not release a same-name replacement leaf, even with copied fields.
+    #[test]
+    fn leaf_identity_release_preserves_replacement_writer_and_bytes() {
+        for before_open in [false, true] {
+            let (mut store, source, expected, witness) =
+                leaf_identity_fixture(AttachSwapPoint::ReleaseBeforeWrite, before_open);
+            let outcome = store.release_writer(
+                &crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-first")),
+            );
+            assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+            assert!(
+                fs::read(source.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected),
+                "release changed the replacement's writer or metadata bytes"
+            );
+            assert_eq!(
+                fs::read(source.join(&witness)).unwrap(),
+                b"other association original bytes"
+            );
+            assert!(
+                outcome.is_err(),
+                "replacement identity must retain the old release hold"
+            );
+            let other = restore_leaf_identity_fixture(&store, &source);
+            store
+                .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                    Some("sandbox-first"),
+                ))
+                .unwrap();
+            assert_eq!(store.inspect("storage-guard", 1)["state"], "available");
+            assert!(fs::read(other.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected));
+            assert_eq!(
+                fs::read(other.join(witness)).unwrap(),
+                b"other association original bytes"
+            );
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
+    /// Checked association A must not authorize renaming replacement B into the purge tomb.
+    #[test]
+    fn leaf_identity_purge_rename_preserves_replacement_writer_and_bytes() {
+        for before_open in [false, true] {
+            let (mut store, source, expected, witness) =
+                leaf_identity_fixture(AttachSwapPoint::PurgeBeforeRename, before_open);
+            let outcome = store.purge("storage-guard", 1);
+            assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+            assert!(
+                fs::read(source.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected),
+                "purge renamed or modified the replacement association"
+            );
+            assert_eq!(
+                fs::read(source.join(&witness)).unwrap(),
+                b"other association original bytes"
+            );
+            assert!(matches!(
+                outcome["state"].as_str(),
+                Some("retained" | "unknown")
+            ));
+            let other = restore_leaf_identity_fixture(&store, &source);
+            assert_eq!(store.purge("storage-guard", 1)["state"], "purged");
+            assert!(fs::read(other.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected));
+            assert_eq!(
+                fs::read(other.join(witness)).unwrap(),
+                b"other association original bytes"
+            );
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
+    /// An interrupted tomb's pathname cannot authorize cleanup of its replacement object.
+    #[test]
+    fn leaf_identity_purge_cleanup_preserves_replacement_writer_and_bytes() {
+        for before_open in [false, true] {
+            let (mut store, source, expected, witness) =
+                leaf_identity_fixture(AttachSwapPoint::PurgeBeforeRemove, before_open);
+            let outcome = store.purge("storage-guard", 1);
+            assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+            assert!(
+                fs::read(source.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected),
+                "purge removed or modified the replacement tomb"
+            );
+            assert_eq!(
+                fs::read(source.join(&witness)).unwrap(),
+                b"other association original bytes"
+            );
+            assert_eq!(outcome["state"], "unknown");
+            let other = restore_leaf_identity_fixture(&store, &source);
+            assert_eq!(store.purge("storage-guard", 1)["state"], "purged");
+            assert!(fs::read(other.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected));
+            assert_eq!(
+                fs::read(other.join(witness)).unwrap(),
+                b"other association original bytes"
+            );
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
     /// Exercises the same owner calls used by prepare_storage then prepare_credentials.
     #[test]
     fn post_attach_credential_targets_refuse_store_and_target_substitution() {
@@ -4867,6 +5125,7 @@ pub(crate) mod tests {
             docker_socket: PathBuf::from("/missing"),
             owner_uid: foreign_uid,
             verified_root: Arc::new(File::open(&root).unwrap()),
+            verified_associations: BTreeMap::new(),
             attach_fixture: AttachFixture::default(),
         };
         let layout = ImageStorageLayout {
