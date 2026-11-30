@@ -77,11 +77,7 @@ impl Fixture {
     }
 
     fn mounts(&self) -> Vec<StorageMount> {
-        vec![StorageMount {
-            source: self.volume.clone(),
-            target: "/sandbox".into(),
-            credential: None,
-        }]
+        vec![self.store.fixture_retained_mount(&self.volume, "/sandbox")]
     }
 
     fn prepare(&self, binding: CredentialBinding) -> Result<Vec<File>, &'static str> {

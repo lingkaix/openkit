@@ -451,6 +451,7 @@ impl Fixture for StockFixture {
                 source,
                 target: "/workspace".to_owned(),
                 credential: None,
+                verified_volume: None,
             }],
         }
     }

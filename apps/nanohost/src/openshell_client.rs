@@ -3779,6 +3779,7 @@ pub(crate) mod tests {
             source: PathBuf::from("/var/lib/openkit/nanohost-work/association/volumes/volume"),
             target: "/workspace".into(),
             credential: None,
+            verified_volume: None,
         }])
         .unwrap()
         .unwrap();

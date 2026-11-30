@@ -327,6 +327,7 @@ impl CredentialCarrier {
                 source: mount.source.clone(),
                 target: mount.target.clone(),
                 credential: Some(mount.clone()),
+                verified_volume: None,
             })
             .collect()
     }
