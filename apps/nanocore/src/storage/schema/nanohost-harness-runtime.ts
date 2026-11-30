@@ -83,9 +83,6 @@ export const sandboxRuntimeRecords = sqliteTable(
     uniqueIndex('sandbox_runtime_records_held_volume_idx')
       .on(table.storageRef)
       .where(sql`${table.releaseProofRef} IS NULL`),
-    uniqueIndex('sandbox_runtime_records_held_target_idx')
-      .on(table.runtimeTargetId)
-      .where(sql`${table.releaseProofRef} IS NULL`),
     uniqueIndex('sandbox_runtime_records_held_address_idx')
       .on(table.providerGatewayRef, table.providerWorkspace, table.providerAddress)
       .where(sql`${table.releaseProofRef} IS NULL`),

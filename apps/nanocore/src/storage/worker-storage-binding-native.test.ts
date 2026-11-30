@@ -68,8 +68,8 @@ const mappingCollision = vi.hoisted(() => ({
 const placementCommit = vi.hoisted(() => ({
   enabled: false,
   attempt: new SharedArrayBuffer(128),
-  // Armed, phase, permit COMMIT, permit reply, actual receives, observed synchronous mode.
-  gate: new SharedArrayBuffer(6 * Int32Array.BYTES_PER_ELEMENT),
+  // Armed, phase, permit COMMIT, permit reply, selected receives, FULL mode, all posts, all receives.
+  gate: new SharedArrayBuffer(8 * Int32Array.BYTES_PER_ELEMENT),
   worker: undefined as import('node:worker_threads').Worker | undefined,
 }));
 
@@ -99,6 +99,13 @@ vi.mock('node:worker_threads', async (load) => {
         )
           placementCommit.worker = this;
         super.postMessage(value, transferList);
+        if (
+          placementCommit.enabled &&
+          request?.operation === 'nanohost-owner' &&
+          request.mutation?.kind === 'worker-storage-binding' &&
+          request.mutation.input?.placement?.createAttemptId
+        )
+          Atomics.add(new Int32Array(placementCommit.gate), 6, 1);
       }
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
         if (!mappingCollision.enabled && !placementCommit.enabled) {
@@ -119,7 +126,10 @@ vi.mock('node:worker_threads', async (load) => {
               if (event !== 'message') return on.call(this, event, listener);
               return on.call(this, event, function(value, ...args) {
                 if (value?.operation === 'nanohost-owner' && value.mutation?.kind === 'worker-storage-binding' &&
-                    value.mutation.input?.placement?.createAttemptId === attempt()) Atomics.add(gate, 4, 1);
+                    value.mutation.input?.placement?.createAttemptId) {
+                  Atomics.add(gate, 7, 1);
+                  if (value.mutation.input.placement.createAttemptId === attempt()) Atomics.add(gate, 4, 1);
+                }
                 return listener.call(this, value, ...args);
               });
             };
@@ -374,6 +384,223 @@ async function admittedPlacementFixture() {
     reopen,
   };
 }
+
+/** Admits a disjoint original Core attempt to the same target, without a provisional placement. */
+async function admitCapacityContender(
+  f: Awaited<ReturnType<typeof admittedPlacementFixture>>,
+  label: string
+) {
+  const facts = {
+    ...f.command,
+    agentSessionId: testEntityId('as', `nslot-${label}`),
+    storageRef: testEntityId('wst', `nslot-${label}`),
+    threadId: testEntityId('th', `nslot-${label}`),
+  };
+  const entry = await createTestQueueEntry(f.coreDb, {
+    workspaceId: facts.workspaceId,
+    threadId: facts.threadId,
+    backendId: 'nanohost',
+    queueEntryId: `queue-nslot-${label}`,
+    requestedAgentId: 'agent_worker',
+    text: 'Admit a distinct original placement to the occupied target.',
+    triggerActor: { kind: 'user', id: ensureLocalUser(f.coreDb) },
+    turnId: testEntityId('tu', `nslot-${label}`),
+  });
+  const attempt = createSchedulerExecutionAttempt(f.coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  const contributor = prepareWorkerStorageContributor(
+    { storageRef: facts.storageRef, workspaceId: facts.workspaceId, contributors: [] },
+    { ...facts, authorizeContributor: () => true },
+    facts.now,
+    1
+  );
+  return {
+    attempt,
+    command: {
+      ...facts,
+      authorizedContributorRefs: [contributor.contributorRef],
+      placement: {
+        ...placementFor(attempt.attemptId),
+        createOperationId: `nslot-create-${label}`,
+        providerRequestUuid: null,
+        projection: {
+          ...facts.placement.projection,
+          sandboxBindingRef: `nslot-sandbox-${label}`,
+          sandboxIntegrationBindingRef: `nslot-integration-${label}`,
+        },
+      },
+    },
+  };
+}
+
+/** Observes actual queued writes across the FULL commit, with either independent intent winning. */
+it.each(['A', 'B'] as const)(
+  'N-SLOT serializes target capacity with %s as the winning writer',
+  async (winning) => {
+    placementCommit.enabled = true;
+    placementCommit.worker = undefined;
+    const gate = new Int32Array(placementCommit.gate);
+    gate.fill(0);
+    new Uint8Array(placementCommit.attempt).fill(0);
+    const f = await admittedPlacementFixture();
+    const b = await admitCapacityContender(f, `race-${winning}`);
+    const a = { command: f.command, attempt: f.attempt };
+    const [winner, loser] = winning === 'A' ? [a, b] : [b, a];
+    expect(winner.attempt.attemptId).not.toBe(loser.attempt.attemptId);
+    expect(winner.command.storageRef).not.toBe(loser.command.storageRef);
+    expect(winner.command.placement.projection.sandboxBindingRef).not.toBe(
+      loser.command.placement.projection.sandboxBindingRef
+    );
+    Buffer.from(winner.attempt.attemptId, 'ascii').copy(Buffer.from(placementCommit.attempt));
+    Atomics.store(gate, 0, 1);
+    const first = f.write(winner.command, winner.attempt.attemptId).then(
+      (binding) => ({ binding, error: undefined }),
+      (error: unknown) => ({ binding: undefined, error })
+    );
+    let second: typeof first | undefined;
+    let secondSettled = false;
+    try {
+      await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), { timeout: 5000 });
+      expect(Atomics.load(gate, 5)).toBe(2);
+      second = f
+        .write(loser.command, loser.attempt.attemptId)
+        .then(
+          (binding) => ({ binding, error: undefined }),
+          (error: unknown) => ({ binding: undefined, error })
+        )
+        .finally(() => {
+          secondSettled = true;
+        });
+      // The real admitted owner's ACK queue holds the contender before Native delivery.
+      expect(f.admitted.value.owner.read(() => undefined).state).not.toBe('ready');
+      expect(Atomics.load(gate, 6)).toBe(1);
+      expect(Atomics.load(gate, 7)).toBe(1);
+      expect(secondSettled).toBe(false);
+      const before = new Database(f.path, { fileMustExist: true, readonly: true });
+      try {
+        expect(
+          before
+            .prepare('SELECT name FROM sqlite_master WHERE name = ?')
+            .get('sandbox_runtime_records_held_target_idx')
+        ).toBeUndefined();
+        expect(
+          before
+            .prepare('SELECT slot_count AS slots FROM nanohost_runtime_targets WHERE target_id = ?')
+            .get(f.command.runtimeTargetId)
+        ).toEqual({ slots: 1 });
+        expect(
+          before
+            .prepare(
+              'SELECT count(*) AS held FROM sandbox_runtime_records WHERE runtime_target_id = ? AND release_proof_ref IS NULL'
+            )
+            .get(f.command.runtimeTargetId)
+        ).toEqual({ held: 0 });
+      } finally {
+        before.close();
+      }
+      Atomics.store(gate, 2, 1);
+      Atomics.notify(gate, 2);
+      await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(2), { timeout: 5000 });
+      expect(Atomics.load(gate, 7)).toBe(1);
+      expect(Atomics.load(gate, 6)).toBe(1);
+      expect(secondSettled).toBe(false);
+      Atomics.store(gate, 3, 1);
+      Atomics.notify(gate, 3);
+      const accepted = await first;
+      const refused = await second;
+      expect(accepted.error).toBeUndefined();
+      expect(accepted.binding).toMatchObject({
+        storageRef: winner.command.storageRef,
+        attachmentGeneration: 1,
+        state: 'reserved',
+      });
+      expect(Atomics.load(gate, 6)).toBe(2);
+      expect(Atomics.load(gate, 7)).toBe(2);
+      await shutdownControlStoreWorkerClient();
+      const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+      try {
+        // This combined writer-result/original-key oracle must fail when only the capacity guard is removed.
+        expect({
+          errorCode: refused.error instanceof WorkerStorageBindingError ? refused.error.code : null,
+          original: getWorkerStoragePlacement(
+            { sqlite: reader },
+            { createAttemptId: loser.attempt.attemptId }
+          ),
+        }).toEqual({ errorCode: 'occupied', original: null });
+        expect(refused.error).toBeInstanceOf(WorkerStorageBindingError);
+        expect(
+          getWorkerStorageBinding({ sqlite: reader }, { storageRef: loser.command.storageRef })
+        ).toBeNull();
+        for (const table of [
+          'worker_storage_bindings',
+          'worker_storage_contributors',
+          'sandbox_runtime_records',
+        ])
+          expect(reader.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({
+            count: 1,
+          });
+        expect(
+          getWorkerStoragePlacement(
+            { sqlite: reader },
+            { createAttemptId: winner.attempt.attemptId }
+          )
+        ).toMatchObject({
+          storageRef: winner.command.storageRef,
+          writerGeneration: 1,
+          releaseProofRef: null,
+        });
+      } finally {
+        reader.close();
+      }
+    } finally {
+      placementCommit.enabled = false;
+      Atomics.store(gate, 0, 0);
+      for (const permit of [2, 3]) {
+        Atomics.store(gate, permit, 1);
+        Atomics.notify(gate, permit);
+      }
+      await first;
+      await second;
+    }
+  }
+);
+
+/** A busy transaction cannot cache room or turn a later competing commit into available capacity. */
+it('N-SLOT restarts the whole admission after SQLite lock contention', async () => {
+  const f = await admittedPlacementFixture();
+  const b = await admitCapacityContender(f, 'busy');
+  const lock = new Database(f.path, { fileMustExist: true });
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    await expect(f.write()).rejects.toMatchObject({ code: 'busy', commit: 'not-committed' });
+  } finally {
+    if (lock.inTransaction) lock.exec('ROLLBACK');
+    lock.close();
+  }
+  await f.write(b.command, b.attempt.attemptId);
+  await expect(f.write()).rejects.toMatchObject({ code: 'occupied' });
+  await shutdownControlStoreWorkerClient();
+  const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(
+      getWorkerStoragePlacement({ sqlite: reader }, { createAttemptId: f.attempt.attemptId })
+    ).toBeNull();
+    expect(getWorkerStorageBinding({ sqlite: reader }, { storageRef: f.storageRef })).toBeNull();
+    expect(
+      getWorkerStoragePlacement({ sqlite: reader }, { createAttemptId: b.attempt.attemptId })
+    ).toMatchObject({ storageRef: b.command.storageRef, writerGeneration: 1 });
+    for (const table of [
+      'worker_storage_bindings',
+      'worker_storage_contributors',
+      'sandbox_runtime_records',
+    ])
+      expect(reader.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({ count: 1 });
+  } finally {
+    reader.close();
+  }
+});
 
 /** Checks advisory projection against actual FULL reservation and original-attempt read-back. */
 it('ASTRA-C1 uses the same plan for fresh and selected Native reservations and reopened results', async () => {
