@@ -69,7 +69,7 @@ function writeSource(root, relativePath, text) {
   writeFileSync(absolute, text);
 }
 
-test('signed partition names the 56 live tables and 2 retired tables', () => {
+test('signed partition names the 57 live tables and 2 retired tables', () => {
   const live = [
     ...KERNEL_TABLES,
     ...SERVER_WORK_TABLES,
@@ -81,9 +81,9 @@ test('signed partition names the 56 live tables and 2 retired tables', () => {
   assert.equal(SERVER_WORK_TABLES.length, 7);
   assert.equal(COMMUNICATION_TABLES.length, 5);
   assert.equal(SECURITY_TRIGGER_TABLES.length, 6);
-  assert.equal(NANOHOST_TABLES.length, 14);
+  assert.equal(NANOHOST_TABLES.length, 15);
   assert.equal(RETIRED_TABLES.length, 2);
-  assert.equal(new Set([...live, ...RETIRED_TABLES]).size, 58);
+  assert.equal(new Set([...live, ...RETIRED_TABLES]).size, 59);
 });
 
 test('partition oracle assigns the approved original-start relation to NanoHost, not Kernel', () => {
