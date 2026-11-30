@@ -76,6 +76,7 @@ describe('NanoHost extension baseline', () => {
           'agent_session_runtime_bindings → harness_instance_records CASCADE',
           'harness_instance_records → sandbox_runtime_records CASCADE',
           'sandbox_runtime_records → nanohost_runtime_targets RESTRICT',
+          'sandbox_runtime_records → worker_storage_bindings RESTRICT',
           'worker_start_bindings → sandbox_runtime_records RESTRICT',
           'worker_storage_bindings → nanohost_runtime_targets RESTRICT',
           'worker_storage_contributors → worker_storage_bindings CASCADE',
@@ -92,7 +93,7 @@ describe('NanoHost extension baseline', () => {
         const indexes = reader
           .prepare("SELECT name, sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
           .all() as Array<{ name: string; sql: string }>;
-        expect(indexes).toHaveLength(28);
+        expect(indexes).toHaveLength(32);
         expect(
           indexes.some(({ sql }) => /gateway_(?:name|endpoint)|cell_target_id/.test(sql))
         ).toBe(false);
