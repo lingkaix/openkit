@@ -2234,9 +2234,14 @@ async function observeOriginalCreateReservation(
     | 'post-stale'
     | 'name-mismatch'
     | 'unverified-ack'
-    | 'harness-allocation',
+    | 'harness-allocation'
+    | 'bad-key-correlation'
+    | 'result-address-mismatch',
   original = mode as string
 ) {
+  const badKeyCorrelation = mode === 'bad-key-correlation';
+  const fullMismatch = mode === 'ack-mismatch' || badKeyCorrelation;
+  const resultMismatch = mode === 'result-address-mismatch';
   const coreDb = await createFactoryCoreDb();
   const ownerUserId = ensureLocalUser(coreDb);
   const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -2314,7 +2319,7 @@ async function observeOriginalCreateReservation(
         ...original,
         placement: {
           ...original.placement,
-          providerAddress: `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(0, 16)}`,
+          providerAddress: `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(7, 23)}`,
         },
       };
     });
@@ -2364,7 +2369,7 @@ async function observeOriginalCreateReservation(
         },
         reservationOwner
       );
-      return mode === 'ack-mismatch' ? { ...result, scopeDigest: 'corrupted-full-ack' } : result;
+      return fullMismatch ? { ...result, scopeDigest: 'corrupted-full-ack' } : result;
     });
   const effect = fixture.sessionDispatch.effect.bind(fixture.sessionDispatch);
   let proposedCreate: NanoHostSessionEffectRequest | undefined;
@@ -2385,16 +2390,19 @@ async function observeOriginalCreateReservation(
         outgoingNames.push({
           matchesCorrelation:
             original.providerAddress ===
-            `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(0, 16)}`,
+            `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(7, 23)}`,
           matchesOriginal:
             original.providerAddress === workerStorageProviderAddress(original.sandboxRuntimeId),
         });
         expect(Object.hasOwn(request.input!, 'sandboxId')).toBe(false);
-        if (mode === 'harness-allocation') {
-          // A controlled dependency result exercises Core allocation, not physical SDK initialization.
+        if (mode === 'harness-allocation' || resultMismatch) {
+          // This controlled result varies only the reply's address; it is not physical SDK evidence.
           const storage = request.input!.storage as { targets: object[] };
+          const address = original.providerAddress;
           return {
-            sandboxId: original.providerAddress,
+            sandboxId: resultMismatch
+              ? `nh-${address[3] === 'a' ? 'b' : 'a'}${address.slice(4)}`
+              : address,
             storage: {
               ...storage,
               targets: storage.targets.map((target) => ({ ...target, initialized: true })),
@@ -2443,7 +2451,8 @@ async function observeOriginalCreateReservation(
     mode === 'post-stale' ||
     mode === 'name-mismatch' ||
     mode === 'unverified-ack' ||
-    mode === 'ack-mismatch'
+    fullMismatch ||
+    resultMismatch
       ? await admission.then(
           () => null,
           (error: unknown) => error
@@ -2457,7 +2466,27 @@ async function observeOriginalCreateReservation(
       'Sandbox Create requires only its original incarnation-bound placement address.'
     );
   }
-  if (mode === 'unverified-ack' || mode === 'ack-mismatch') {
+  if (resultMismatch) {
+    expect(activationPort).not.toHaveBeenCalled();
+    expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
+    expect(String(postRefusal)).toContain(
+      'NanoHost Create result does not match its original placement address.'
+    );
+    const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, DEMO_WORKSPACE_ID);
+    try {
+      expect(
+        workspace.sqlite
+          .prepare(`SELECT state, json_extract(control_json, '$.outputRefs') AS outputs
+        FROM control_execution_steps
+        WHERE json_extract(invocation_json, '$.carriage.operation') = 'sandbox.create'
+          AND json_extract(invocation_json, '$.carriage.requestId') = ?`)
+          .all(proposedCreate!.requestId)
+      ).toEqual([{ state: 'unknown', outputs: '[]' }]);
+    } finally {
+      workspace.sqlite.close();
+    }
+  }
+  if (mode === 'unverified-ack' || fullMismatch) {
     expect(proposedCreate).toBeUndefined();
     expect(postRefusal).toBeInstanceOf(AggregateError);
     expect((postRefusal as AggregateError).errors).toEqual([
@@ -2527,7 +2556,7 @@ async function observeOriginalCreateReservation(
           .get(original!.placement.sandboxRuntimeId)
       ).toEqual(preparations[0]!.projection);
       expect(original!.binding.contributors).toHaveLength(1);
-      if (mode === 'unverified-ack' || mode === 'ack-mismatch') {
+      if (mode === 'unverified-ack' || fullMismatch) {
         const anchor = getWorkerBackendSession({ sqlite: reader }, attemptId)!;
         expect(anchor.state).not.toBe('cleaned');
         expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closing');
@@ -2538,21 +2567,56 @@ async function observeOriginalCreateReservation(
             'readNanoHostWorkspaceCaptureAnchors'
           )
           .mockReturnValue([]);
+        const alternateBindingRef = 'nonmatching-correlation-test-anchor';
+        const key = preparations[0]!.projection.sandboxCompatibilityKey;
+        const setCleanupFixture = (bindingRef: string, compatibilityKey: string) => {
+          mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+            sqlite
+              .prepare(
+                'UPDATE worker_backend_sessions SET sandbox_binding_ref = ? WHERE attempt_id = ?'
+              )
+              .run(bindingRef, attemptId);
+            sqlite
+              .prepare(
+                'UPDATE sandbox_runtime_records SET sandbox_compatibility_key = ? WHERE sandbox_runtime_id = ?'
+              )
+              .run(compatibilityKey, original!.placement.sandboxRuntimeId);
+          });
+        };
         try {
+          if (badKeyCorrelation) {
+            // With the exact join suppressed in this test copy, canonical correlation still selects the original.
+            setCleanupFixture(alternateBindingRef, key);
+            captures.mockImplementationOnce(() => {
+              throw new Error('Stop after the read-only correlation observation.');
+            });
+            await expect(
+              fixture.runtime.cleanupBackendSession({ ...anchor, backendKind: 'openshell' })
+            ).rejects.toMatchObject({ code: 'operation_storage_unavailable' });
+            expect(captures.mock.calls.map(([, ref]) => ref)).toEqual([anchor.sandboxBindingRef]);
+            captures.mockClear();
+            // A bare digest with the same extracted substring must not select it.
+            setCleanupFixture(alternateBindingRef, `0000000${key.slice(7, 64)}`);
+          }
           await expect(
             fixture.runtime.cleanupBackendSession({ ...anchor, backendKind: 'openshell' })
           ).rejects.toMatchObject({
             code: 'storage_fenced',
             message: 'Original Create reservation requires inspection before cleanup.',
           });
+          if (badKeyCorrelation)
+            expect(captures.mock.calls.map(([, bindingRef]) => bindingRef)).toEqual([
+              alternateBindingRef,
+            ]);
         } finally {
           captures.mockRestore();
+          if (badKeyCorrelation) setCleanupFixture(anchor.sandboxBindingRef, key);
         }
         expect(readOriginal({ sqlite: reader }, attemptId)).toEqual(original);
       }
       if (mode !== 'harness-allocation')
         expect(original!.binding.state).toBe(
-          mode === 'matching' || mode === 'name-mismatch' ? 'unknown' : 'reserved'
+          mode === 'matching' || mode === 'name-mismatch' || resultMismatch ? 'unknown' : 'reserved'
         );
       if (mode === 'matching' || mode === 'name-mismatch') {
         const harnessRecords = await import('./nanohost-harness-records.js');
@@ -2594,7 +2658,7 @@ async function observeOriginalCreateReservation(
           count: 0,
         });
       }
-      if (mode === 'matching' || mode === 'harness-allocation') {
+      if (mode === 'matching' || mode === 'harness-allocation' || resultMismatch) {
         expect(proposedCreate).toBeDefined();
         expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
         const { placement, ...ordinary } = proposedCreate!.input!;
@@ -2655,7 +2719,15 @@ async function observeOriginalCreateReservation(
   }
 }
 
-it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch', 'unverified-ack'] as const)(
+it.each([
+  'matching',
+  'ack-mismatch',
+  'post-stale',
+  'name-mismatch',
+  'unverified-ack',
+  'bad-key-correlation',
+  'result-address-mismatch',
+] as const)(
   'prepares original Create before real Native reservation and holds on %s',
   async (mode) => {
     await observeOriginalCreateReservation(mode);
