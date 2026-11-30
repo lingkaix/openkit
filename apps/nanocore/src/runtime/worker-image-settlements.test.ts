@@ -325,16 +325,17 @@ async function preparationFixture() {
     identityId: target.identityId,
     physicalConnection: physical,
   });
-  await dispatch.readiness!(
-    physical,
-    Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
-    { coreDb: db, ...target, nativeStorage: storage.value }
-  );
+  const physicalEpoch = 'hepoch_00000000-0000-7000-8000-000000000001';
+  await dispatch.readiness!(physical, Buffer.from(JSON.stringify({ physicalEpoch })), {
+    coreDb: db,
+    ...target,
+    nativeStorage: storage.value,
+  });
   return {
     root,
     physical,
     settlePreparedImage,
-    target: { ...target, connectionGeneration: 1, physicalEpoch: 'a'.repeat(64) },
+    target: { ...target, connectionGeneration: 1, physicalEpoch },
     get db() {
       return db;
     },
@@ -355,11 +356,11 @@ async function preparationFixture() {
       db = openCoreDb(root);
       storage = await openAdmittedTestNanoHost(db);
       dispatch = composeDispatch();
-      await dispatch.readiness!(
-        physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
-        { coreDb: db, ...target, nativeStorage: storage.value }
-      );
+      await dispatch.readiness!(physical, Buffer.from(JSON.stringify({ physicalEpoch })), {
+        coreDb: db,
+        ...target,
+        nativeStorage: storage.value,
+      });
     },
   };
 }
@@ -668,7 +669,12 @@ it('refuses image intent after its queued current Core Epoch loses authority', a
   expect(f.db.sqlite.prepare('SELECT * FROM control_execution_steps').all()).toEqual([]);
 });
 
-it('abandons a cold accepted image natively and preserves unknown bytes through late-result rollback and reopen', async () => {
+it.each(['success', 'failure'] as const)(
+  'reconciles a cold accepted image after a late %s without rewriting the unknown invocation',
+  reconcileColdAcceptedImage
+);
+
+async function reconcileColdAcceptedImage(outcome: 'success' | 'failure') {
   const f = await preparationFixture();
   const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
   const store = await createTestServerWorkStore(f.db);
@@ -679,6 +685,10 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
   const lateSettlement = {
     ...settlement,
     inputDigest: commandInputHash({ kind: 'reference', pullPolicy: 'never', ref: imageDigest }),
+    outcome:
+      outcome === 'success'
+        ? settlement.outcome
+        : ({ kind: 'failure', failureCode: 'effect_failed' } as const),
   };
   const request = {
     kind: 'image.acquire' as const,
@@ -760,15 +770,28 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
   f.db.sqlite.exec('DROP TRIGGER reject_late_image_consumption');
   f.db.sqlite.pragma('query_only = ON');
   const originalResult = { settlement: lateSettlement, target: f.target, originalExecution: ref };
+  await expect(
+    f.settlePreparedImage({
+      ...originalResult,
+      settlement: { ...lateSettlement, requestId: '6'.repeat(64) },
+    })
+  ).rejects.toThrow();
+  expect(readSettlement(f.db, '6'.repeat(64))).toBeNull();
+  expect(roots()).toStrictEqual(originalRoots);
+  expect(steps()).toStrictEqual(originalSteps);
   const heldLateReceipt = f.holdNextNativeReceipt();
   const lateResult = f.settlePreparedImage(originalResult);
   void lateResult.catch(() => undefined);
   const lateAck = await heldLateReceipt;
   expect(readSettlement(f.db, settlement.requestId)).toStrictEqual(lateSettlement);
   expect(steps()[0]).toStrictEqual(originalSteps[0]);
-  expect(roots()[0]).toMatchObject({ phase: 'closing', exclusion_refs_json: exclusion });
+  expect(roots()[0]).toMatchObject(
+    outcome === 'success'
+      ? { phase: 'closed', exclusion_refs_json: '[]' }
+      : { phase: 'closing', exclusion_refs_json: exclusion }
+  );
   expect(steps()).toHaveLength(2);
-  expect(steps()[1]).toMatchObject({ state: 'completed' });
+  expect(steps()[1]).toMatchObject({ state: outcome === 'success' ? 'completed' : 'failed' });
   expect(lateAck.completed()).toBe(false);
   releaseCommit();
   await lateResult;
@@ -780,7 +803,7 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
   expect(roots()).toStrictEqual(lateRoots);
   expect(steps()).toStrictEqual(lateSteps);
   await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
-});
+}
 
 it('fences undelivered image cancellation before its native FULL reply and reopens exact cancelled bytes', async () => {
   const f = await preparationFixture();
