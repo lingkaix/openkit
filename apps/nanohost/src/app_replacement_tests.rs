@@ -20,7 +20,9 @@ use tokio::process::{Child, ChildStdout, Command};
 /// Unknown shim Start must enter the existing Epoch fence without name-delete compensation.
 #[test]
 fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
-    use crate::openshell_client::tests::{create_gateway_fixture, on_create_fixture_stack};
+    use crate::environment_provider::LifecycleEffectError;
+    use crate::openshell_address::OriginalPlacement;
+    use crate::openshell_client::tests::{ProviderTlsFixture, on_create_fixture_stack};
     use crate::openshell_client::{
         LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest,
     };
@@ -37,34 +39,80 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
             )));
                 std::fs::create_dir(&root.0).unwrap();
-                let (sdk, receiver) = create_gateway_fixture("start-unavailable").await;
-                let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root.0);
-                coordinator.fixture_gateway(sdk);
+                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+                // Fixed spec-57 vector, independent of the recipient's address mapper.
+                let address = "nh-keplbp5c6sa3ohuf";
+                let storage_ref = "wst_019af584-1111-7abc-8123-456789abcdef";
+                let create_attempt = "attempt_019af584-2222-7abc-8123-456789abcdef";
+                let native_id = "native-id";
+                let store = crate::persistent_volume::tests::test_store(&root.0.join("volumes"));
+                let (_, volume) = crate::persistent_volume::tests::stored_association(&store, storage_ref, address, 1);
+                let worktree = volume.join("worktrees/slotA");
+                std::fs::create_dir_all(&worktree).unwrap();
+                let retained = worktree.join("retained");
+                std::fs::write(&retained, b"original bytes").unwrap();
+                let held = coordinator.inspect_storage(storage_ref, 1);
+                assert_eq!(held["state"], "attached");
+                assert_eq!(held["attachment"]["sandboxId"], address);
+                assert_eq!(held["attachment"]["generation"], 1);
                 coordinator.fixture_invalidation_reports(&root.0);
-                std::fs::write(worktree.join("retained"), b"original bytes").unwrap();
+                let tls = ProviderTlsFixture::new();
+                let budget = Duration::from_secs(20);
+                let deadline = tokio::time::Instant::now() + budget;
+                let deadline_text = prost_types::Timestamp::from(SystemTime::now() + budget).to_string();
+                let mut record = serde_json::json!({
+                    "schemaVersion": 1,
+                    "sandboxRuntimeId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    "runtimeTargetId": "fixture-original-target",
+                    "originHostEpochId": coordinator.physical_epoch(),
+                    "storageRef": storage_ref,
+                    "writerGeneration": 1,
+                    "providerGatewayRef": tls.gateway_ref,
+                    "providerWorkspace": "original-workspace",
+                    "providerAddress": address,
+                    "providerMappingVersion": 1,
+                    "createAttemptId": create_attempt,
+                    "createOperationId": "original-create",
+                    "createPayloadDigest": format!("sha256:{}", "a".repeat(64)),
+                    "createPrincipalRef": tls.principal_ref,
+                    "createDeadline": deadline_text,
+                    "providerRequestUuid": null,
+                    "providerNativeId": null,
+                    "releaseProofRef": null,
+                });
+                let receiver = tls.receiver("incarnation-carry-start-unavailable", Some(record.clone())).await;
+                let mut client = tls.provider("different-current-workspace");
+                tls.connect(&mut client, &receiver).await.unwrap();
+                client.provider_readiness().await.unwrap();
+                coordinator.fixture_bound_gateway(client);
                 let create = LifecycleEffectRequest::new(
                     "original-create",
-                    "fixture-lease",
-                    "sandbox-one",
+                    create_attempt,
+                    address,
                     LifecycleEffectKind::CreateSandbox,
                 );
-                coordinator
+                let created = coordinator
                     .execute_lifecycle_effect(
                         &create,
                         Some(openshell_sdk::SandboxSpec {
-                            name: Some("sandbox-one".into()),
+                            name: Some(address.into()),
                             image: Some("fixture-image".into()),
                             ..Default::default()
                         }),
                         Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
                         Vec::new(),
                         None,
+                        (&OriginalPlacement::from_record(&record).unwrap(), Some(deadline)),
                     )
                     .unwrap();
+                assert_eq!(created.state, address);
+                // Model the committed binding after exact SDK Create/Get evidence. This fixture does not grant a Core effect or write A4.
+                record["providerNativeId"] = native_id.into();
+                let bound = OriginalPlacement::from_record(&record).unwrap();
                 let open = LifecycleEffectRequest::new(
                     "original-open",
                     "fixture-integration-binding",
-                    "sandbox-one",
+                    address,
                     LifecycleEffectKind::OpenBridge,
                 );
                 let result = coordinator.execute_lifecycle_effect(
@@ -73,17 +121,15 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
                     None,
                     Vec::new(),
                     Some(WorkerBootstrapRequest {
-                        sandbox_id: "sandbox-one".into(),
+                        sandbox_id: native_id.into(),
                         request_id: "original-open".into(),
                         sandbox_integration_binding_ref: "fixture-integration-binding".into(),
                         sandbox_binding_ref: "fixture-sandbox-binding".into(),
                     }),
+                    (&bound, None),
                 );
-                assert!(result.is_err());
-                assert_eq!(
-                    coordinator.inspect_storage("storage-one", 1)["state"],
-                    "attached"
-                );
+                assert!(matches!(result, Err(LifecycleEffectError::Epoch(EpochFault::MemberExited(None)))));
+                assert_eq!(coordinator.inspect_storage(storage_ref, 1), held);
                 assert!(root.0.join("fence-started").exists());
                 let methods: Vec<_> = receiver
                     .calls
@@ -94,16 +140,13 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
                     .collect();
                 assert_eq!(
                     methods,
-                    ["CreateSandbox", "GetSandbox", "ExecSandbox"],
-                    "unknown Start must not authorize a compensating Delete"
+                    ["Health", "CreateSandbox", "GetSandbox", "GetSandbox", "ExecSandbox"],
+                    "unknown Start must follow exact Carry inspection and must not authorize a compensating Delete"
                 );
-                assert_eq!(
-                    std::fs::read(worktree.join("retained")).unwrap(),
-                    b"original bytes"
-                );
+                assert_eq!(std::fs::read(&retained).unwrap(), b"original bytes");
                 drop(coordinator);
                 let reopened = crate::persistent_volume::tests::test_store(&root.0.join("volumes"));
-                assert_eq!(reopened.inspect("storage-one", 1)["state"], "attached");
+                assert_eq!(reopened.inspect(storage_ref, 1), held);
                 receiver.peer.abort();
                 let _ = receiver.peer.await;
             });

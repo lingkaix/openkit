@@ -3505,7 +3505,8 @@ pub(crate) mod tests {
                             }
                             observed.lock().unwrap().push((method.clone(), bytes));
                             if case == "incarnation-carry-start-held" && method == "ExecSandbox" { std::future::pending::<()>().await; }
-                            if (case == "same-name-recreate" || case.starts_with("incarnation-carry")) && method == "ExecSandbox" {
+                            if (case == "same-name-recreate" || case.starts_with("incarnation-carry")) && method == "ExecSandbox"
+                                && case != "incarnation-carry-start-unavailable" {
                                 assert!(!deleted.load(std::sync::atomic::Ordering::SeqCst), "Start must target a present physical object");
                                 let mut stream = respond.send_response(http::Response::builder().status(200)
                                     .header("content-type", "application/grpc").body(()).unwrap(), false).unwrap();
@@ -3578,7 +3579,8 @@ pub(crate) mod tests {
                                 "GetSandbox" if (case == "incarnation-create-held" && materialization == 0) || (case == "incarnation-delete-held" && materialization == GatewayObservation::Missing as u8) || (incarnation && absent) => ("5", Vec::new()),
                                 "GetSandbox" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
                                 "CreateSandbox" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
-                                "ExecSandbox" if case == "start-unavailable" => ("14", Vec::new()),
+                                // Fail only the scoped Start stream so subsequent compensation, if any, remains observable.
+                                "ExecSandbox" if matches!(case, "start-unavailable" | "incarnation-carry-start-unavailable") => ("14", Vec::new()),
                                 "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
                                 "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
                                 "CreateSandbox" => match case {
