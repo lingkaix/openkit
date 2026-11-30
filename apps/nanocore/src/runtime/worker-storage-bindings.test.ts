@@ -764,28 +764,29 @@ describe('Worker storage bindings', () => {
         targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
       });
 
+      const acting = { ...selection(attached), agentSessionId: 'session_1' };
       expect(
         authorizeAttachedWorkerStorageReplacement(bindingDb(coreDb), {
-          ...selection(attached),
+          ...acting,
           sandboxBindingRef: 'sandbox_1',
         })
       ).toMatchObject({ revision: attached.revision, state: 'attached' });
       expect(() =>
         authorizeAttachedWorkerStorageReplacement(bindingDb(coreDb), {
-          ...selection(attached),
+          ...acting,
           expectedRevision: attached.revision - 1,
           sandboxBindingRef: 'sandbox_1',
         })
       ).toThrow('revision changed');
       expect(() =>
         authorizeAttachedWorkerStorageReplacement(bindingDb(coreDb), {
-          ...selection(attached),
+          ...acting,
           sandboxBindingRef: 'sandbox_other',
         })
       ).toThrow('not attached to the Sandbox being replaced');
       expect(() =>
         authorizeAttachedWorkerStorageReplacement(bindingDb(coreDb), {
-          ...selection(attached),
+          ...acting,
           reuseWorkSlotRef: 'wsl_unrelated',
           sandboxBindingRef: 'sandbox_1',
         })

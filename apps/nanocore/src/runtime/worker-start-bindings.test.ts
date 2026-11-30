@@ -25,7 +25,8 @@ import {
 import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
-  getWorkerStorageBinding,
+  authorizeAttachedWorkerStorageReplacement,
+  getWorkerStorageParticipant,
   getWorkerStoragePlacement,
   prepareWorkerStorageContributor,
   reserveWorkerStoragePlacement,
@@ -34,7 +35,7 @@ import {
 const now = '2026-11-30T00:00:00.000Z';
 
 /** Uses the real A4 reservation owner; only this records owner's Harness projection is seeded locally. */
-function fixture() {
+function fixture(opening: 'original' | 'successor' = 'original') {
   const root = mkdtempSync(join(tmpdir(), 'openkit-worker-start-binding-'));
   const core = openCoreDb(root);
   applyMigrations(core);
@@ -138,10 +139,11 @@ function fixture() {
     VALUES ('harness', ?, 'harness-binding', ?, 'pi', 'pi', '1', 1, '{}',
       2, 1, 0, 0, 'open', 'accepting', 0, 'idle', ?, ?)`)
     .run(placement.sandboxRuntimeId, 'd'.repeat(64), now, now);
+  const openingSessionId = opening === 'original' ? agentSessionId : allocateEntityId('as');
   openNanoHostAgentSessionBinding(owner, {
     harnessInstanceId: 'harness',
     agentSessionRuntimeBindingId: 'binding',
-    agentSessionId,
+    agentSessionId: openingSessionId,
     workspaceId,
     threadId,
     agentSessionCompatibilityKey: 'e'.repeat(64),
@@ -150,7 +152,7 @@ function fixture() {
   });
   const body = {
     agentSessionRuntimeBindingId: 'binding',
-    agentSessionId,
+    agentSessionId: openingSessionId,
     agentSessionCompatibilityKey: 'e'.repeat(64),
     effectiveSetupGeneration: 1,
     adapterId: 'pi',
@@ -162,7 +164,7 @@ function fixture() {
     harnessInstanceId: 'harness',
     operation: 'session.open' as const,
     body,
-    workSlotRef: storage.currentWorkSlotRef!,
+    workSlotRef: contributor.workSlotRef,
     timestamp: now,
   };
   const prepared = prepareNanoHostHarnessOperation(core, input, owner);
@@ -170,6 +172,109 @@ function fixture() {
 }
 
 describe('original Worker start bindings', () => {
+  it('refuses a successor at the pre-effect selector but admits the same held session again', () => {
+    const { owner, input, storage, placement } = fixture();
+    const attached = activateWorkerStorageAttachment(owner, {
+      storageRef: storage.storageRef,
+      expectedRevision: storage.revision,
+      attachmentGeneration: placement.writerGeneration,
+      sandboxBindingRef: 'sandbox-binding',
+      targets: storage.targets
+        .filter(({ active }) => active)
+        .map((target) => ({ ...target, initialized: true })),
+      now,
+    });
+    const selection = {
+      storageRef: storage.storageRef,
+      workspaceId: storage.workspaceId,
+      expectedRevision: attached.revision,
+      sandboxBindingRef: 'sandbox-binding',
+      threadId: input.body.threadId,
+      reuseWorkSlotRef: input.prepared.workSlotRef,
+      responsibleUserId: attached.contributors[0]!.responsibleUserId,
+      purpose: 'work' as const,
+      authorizeContributor: () => true,
+    };
+    // Simulate only transfer to the next caller; no Native effect is issued by this record test.
+    let continuations = 0;
+    const select = (agentSessionId: string) => {
+      const binding = authorizeAttachedWorkerStorageReplacement(owner, {
+        ...selection,
+        agentSessionId,
+      });
+      continuations++;
+      return binding;
+    };
+    expect(() => select(allocateEntityId('as'))).toThrow(
+      expect.objectContaining({ code: 'occupied' })
+    );
+    expect(() => select('')).toThrow(expect.objectContaining({ code: 'authorization_denied' }));
+    expect(continuations).toBe(0);
+    expect(select(input.body.agentSessionId)).toEqual(attached);
+    expect(continuations).toBe(1);
+    expect(
+      owner.sqlite.prepare('SELECT count(*) FROM worker_storage_participants').pluck().get()
+    ).toBe(1);
+    // A negative retained flag is not a real stop or permission to release the writer.
+    owner.sqlite
+      .prepare(
+        'UPDATE worker_storage_participants SET release_proof_ref=? WHERE admission_attempt_id=?'
+      )
+      .run('negative-control-only', placement.createAttemptId);
+    expect(() => select(input.body.agentSessionId)).toThrow(
+      expect.objectContaining({ code: 'storage_fenced' })
+    );
+    expect(continuations).toBe(1);
+  });
+
+  it.each(['missing', 'retired'] as const)(
+    'does not queue session.open from contributor history with a %s participant',
+    (condition) => {
+      const { core, owner, path, input, placement } = fixture(
+        condition === 'missing' ? 'successor' : 'original'
+      );
+      if (condition === 'retired') {
+        // Negative control only: the retained flag cannot grant a Writer release.
+        owner.sqlite
+          .prepare(
+            'UPDATE worker_storage_participants SET release_proof_ref=? WHERE admission_attempt_id=?'
+          )
+          .run('negative-control-only', placement.createAttemptId);
+      }
+      const original = getWorkerStorageParticipant(owner, {
+        admissionAttemptId: placement.createAttemptId,
+      })!;
+      expect(original).toMatchObject({
+        threadId: input.body.threadId,
+        workSlotRef: input.prepared.workSlotRef,
+        releaseProofRef: condition === 'missing' ? null : 'negative-control-only',
+      });
+      expect(input.body.agentSessionId === original.agentSessionId).toBe(condition === 'retired');
+      const observer = { sqlite: new Database(path, { readonly: true }) };
+      try {
+        expect(() => queueNanoHostHarnessOperation(core, input, owner)).toThrow(
+          /admitted work slot/
+        );
+        expect(
+          readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)
+        ).toBeNull();
+        expect(
+          observer.sqlite
+            .prepare('SELECT operation_state, next_sequence FROM harness_instance_records')
+            .get()
+        ).toEqual({ operation_state: 'idle', next_sequence: 0 });
+        expect(
+          observer.sqlite.prepare('SELECT count(*) FROM worker_start_bindings').pluck().get()
+        ).toBe(0);
+        expect(
+          getWorkerStorageParticipant(observer, { admissionAttemptId: placement.createAttemptId })
+        ).toEqual(original);
+      } finally {
+        observer.sqlite.close();
+      }
+    }
+  );
+
   it('binds the selected second admitted slot on one placement, not the Volume current holder', () => {
     const { core, owner, input, storage, placement } = fixture();
     const attached = activateWorkerStorageAttachment(owner, {
@@ -192,13 +297,20 @@ describe('original Worker start bindings', () => {
       responsibleUserId: attached.contributors[0]!.responsibleUserId,
       purpose: 'work',
       threadId,
+      agentSessionId,
+      admissionAttemptId: allocateEntityId('attempt'),
       authorizeContributor: () => true,
       now,
     });
     const selected = shared.contributors.find((contributor) => contributor.threadId === threadId)!;
-    expect(shared.currentAgentSessionId).toBe(input.body.agentSessionId);
-    expect(shared.currentWorkSlotRef).toBe(storage.currentWorkSlotRef);
-    expect(selected.workSlotRef).not.toBe(shared.currentWorkSlotRef);
+    const original = getWorkerStorageParticipant(owner, {
+      admissionAttemptId: placement.createAttemptId,
+    });
+    expect(original).toMatchObject({
+      agentSessionId: input.body.agentSessionId,
+      workSlotRef: input.prepared.workSlotRef,
+    });
+    expect(selected.workSlotRef).not.toBe(original?.workSlotRef);
     expect(selected.attachmentGeneration).toBe(placement.writerGeneration);
     openNanoHostAgentSessionBinding(owner, {
       harnessInstanceId: input.harnessInstanceId,
@@ -240,7 +352,7 @@ describe('original Worker start bindings', () => {
         core,
         {
           ...queued,
-          prepared: { ...prepared, workSlotRef: shared.currentWorkSlotRef! },
+          prepared: { ...prepared, workSlotRef: original!.workSlotRef },
         },
         owner
       )
@@ -253,16 +365,15 @@ describe('original Worker start bindings', () => {
       sandboxRuntimeId: placement.sandboxRuntimeId,
       placement,
     });
-    expect(getWorkerStorageBinding(owner, { storageRef: storage.storageRef })).toMatchObject({
-      currentAgentSessionId: input.body.agentSessionId,
-      currentWorkSlotRef: storage.currentWorkSlotRef,
-    });
+    expect(
+      getWorkerStorageParticipant(owner, { admissionAttemptId: placement.createAttemptId })
+    ).toEqual(original);
     expect(() =>
       queueNanoHostHarnessOperation(
         core,
         {
           ...queued,
-          prepared: { ...prepared, workSlotRef: storage.currentWorkSlotRef! },
+          prepared: { ...prepared, workSlotRef: original!.workSlotRef },
         },
         owner
       )
@@ -323,7 +434,7 @@ describe('original Worker start bindings', () => {
   });
 
   it('reads one original Worker after reply loss, reopen and loss of current projections without republishing', () => {
-    const { core, owner, path, input, storage, placement } = fixture();
+    const { core, owner, path, input, placement } = fixture();
     queueNanoHostHarnessOperation(core, input, owner);
     const original = readNanoHostWorkerStartBinding(
       core,
@@ -334,7 +445,7 @@ describe('original Worker start bindings', () => {
       startOperationId: input.prepared.command.operationId,
       agentSessionId: input.body.agentSessionId,
       sandboxRuntimeId: placement.sandboxRuntimeId,
-      workSlotRef: storage.currentWorkSlotRef,
+      workSlotRef: input.prepared.workSlotRef,
       placement,
     });
     expect(isEntityId('wkr', original.workerId)).toBe(true);
