@@ -15,11 +15,14 @@ import {
   getWorkerStorageBinding,
   getWorkerStoragePlacement,
   prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+  projectWorkerStorageResult,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageContributor,
   type WorkerStoragePlacementInput,
   type WorkerStoragePlacementRecord,
+  type WorkerStorageReservationProjection,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
   workerStorageSchedulerRows,
@@ -261,6 +264,22 @@ function originalPlacement(
   };
 }
 
+/** Reads one original attempt and its exact held binding in the caller's admitted Native snapshot; metadata grants no first delivery or retry. */
+export function readOriginalWorkerStorageAttachment(
+  owner: Parameters<typeof getWorkerStoragePlacement>[0],
+  createAttemptId: string
+) {
+  const placement = getWorkerStoragePlacement(owner, { createAttemptId });
+  if (!placement) return null;
+  const binding = getWorkerStorageBinding(owner, { storageRef: placement.storageRef });
+  if (!binding || placement.releaseProofRef !== null)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage original claim is missing or released.'
+    );
+  return { placement, binding, storage: projectWorkerStorageResult(binding) };
+}
+
 /** Binds inspected original-object evidence after FULL acknowledgement; read-back grants no provider effect. */
 export async function bindWorkerStoragePlacementNativeId(
   coreDb: CoreDb,
@@ -305,7 +324,7 @@ export async function bindWorkerStoragePlacementNativeId(
   return record;
 }
 
-/** Creates and reserves the first attachment as one atomic native tuple; no idle partial association is published. */
+/** Prepares the original Create from A4's pure storage projection before the atomic FULL post; original-attempt readback never grants delivery. */
 export async function createAndReserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: Omit<
@@ -314,10 +333,29 @@ export async function createAndReserveWorkerStorageAttachment(
   > & { readonly deploymentId: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributor, ...facts } = input;
+  const { authorizeContributor, prepareCreate, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
+  const original = owner
+    ? requireNanoHostObservation(
+        coreDb,
+        (sqlite) => readOriginalWorkerStorageAttachment({ sqlite }, owner.attemptId),
+        owner.read
+      )
+    : null;
+  if (original && prepareCreate)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Original Create reservation requires inspection before any new preparation.'
+    );
   const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
-  const storageRef = allocateEntityId('wst');
+  // Already frozen callers recover through A4's original-intent comparator, without another identity or preview.
+  const storageRef = original?.placement.storageRef ?? allocateEntityId('wst');
+  prepareCreate?.(
+    projectWorkerStorageReservation(
+      { storageRef, workspaceId: snapshot.workspaceId, attachmentGeneration: 0, targets: [] },
+      snapshot.layout
+    ).storage
+  );
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = admittedSelection(
     { storageRef, workspaceId: snapshot.workspaceId, contributors: [], attachmentGeneration: 0 },
@@ -338,7 +376,7 @@ export async function createAndReserveWorkerStorageAttachment(
   );
 }
 
-/** Publishes the existing exact reserveWorkerStorageAttachment transition after its covering FULL acknowledgement. */
+/** Prepares from the selected binding before the existing revision CAS/FULL boundary; an original attempt holds before any new preparation. */
 export async function reserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: WorkerStorageSelectionInput & {
@@ -346,13 +384,28 @@ export async function reserveWorkerStorageAttachment(
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
     readonly runtimeTargetId: string;
+    /** Synchronous Core preparation only; resolved placement facts remain mandatory at the Native boundary. */
+    readonly prepareCreate?: (storage: WorkerStorageReservationProjection) => void;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributor, ...facts } = input;
+  const { authorizeContributor, prepareCreate, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
+  const original = owner
+    ? requireNanoHostObservation(
+        coreDb,
+        (sqlite) => readOriginalWorkerStorageAttachment({ sqlite }, owner.attemptId),
+        owner.read
+      )
+    : null;
+  if (original && prepareCreate)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Original Create reservation requires inspection before any new preparation.'
+    );
   const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
   const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+  prepareCreate?.(projectWorkerStorageReservation(binding, snapshot.layout).storage);
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration + 1);
   return publish(
