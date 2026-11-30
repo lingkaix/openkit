@@ -407,14 +407,14 @@ export function createNanoHostOperationImplementations({
   }
 
   /**
-   * Counts durable tokens for one identity+deployment to derive issuance generation.
+   * Counts retained Tokens for one registered Host and deployment, including revoked history.
    *
    * @param storage Admitted NanoHost database that owns the Tokens.
-   * @param ownerNanoHostIdentityId Configured NanoHost identity.
+   * @param ownerNanoHostIdentityId Core-issued NanoHost identity.
    * @param deploymentId Declared deployment binding.
-   * @returns Positive issuance generation for the newest token row.
+   * @returns Committed issuance count; a pending enrollment adds one before delivery.
    */
-  function nextIssuanceGeneration(
+  function readHostIssuanceCount(
     storage: AdmittedNanoHostTransportStorage,
     ownerNanoHostIdentityId: string,
     deploymentId: string
@@ -430,7 +430,7 @@ export function createNanoHostOperationImplementations({
           )
           .get(ownerNanoHostIdentityId, deploymentId) as { count: number }
     );
-    return Math.max(1, Number(row.count));
+    return Number(row.count);
   }
 
   /**
@@ -456,7 +456,7 @@ export function createNanoHostOperationImplementations({
       await context.recheckAdmission?.();
       requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
       requireCurrentDelivery(storage, issued.record);
-      const issuanceGeneration = nextIssuanceGeneration(
+      const issuanceGeneration = readHostIssuanceCount(
         storage,
         options.identityId,
         options.deploymentId
@@ -534,7 +534,8 @@ export function createNanoHostOperationImplementations({
         const slotResult = deliverNanoHostTransportTokenToNamedSlot({
           deploymentId: config.deploymentId,
           identityId,
-          issuanceGeneration: 1,
+          issuanceGeneration:
+            readHostIssuanceCount(storage.value, identityId, config.deploymentId) + 1,
           secret,
           sink,
           slot: input.targetSlot,
@@ -736,7 +737,7 @@ export function createNanoHostOperationImplementations({
           slotResult = deliverNanoHostTransportTokenToNamedSlot({
             deploymentId: config.deploymentId,
             identityId: config.identityId,
-            issuanceGeneration: nextIssuanceGeneration(
+            issuanceGeneration: readHostIssuanceCount(
               storage,
               config.identityId,
               config.deploymentId

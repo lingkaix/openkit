@@ -24,6 +24,7 @@ import { createBetterAuth, resolveBetterAuthSecret } from './auth/better-auth.js
 import { ensureServerBootstrapTokenForStartup } from './auth/bootstrap-ensure.js';
 import { writeServerBootstrapTokenEmission } from './auth/bootstrap-token.js';
 import { ensureLocalUser, getLocalUserId } from './auth/identity.js';
+import { readAuthoritativeNanoHostResidentTurnLimit } from './auth/nanohost-transport-lifecycle.js';
 import {
   bindRequiresServerAuthenticatedTls,
   createNanoHostTransportSessionAuthority,
@@ -848,17 +849,19 @@ const providerCredentialConfigured = createProviderCredentialConfigured({
   coreDb,
   fallback: resolveEnvSecretRef,
 });
-const bootNanoHostIdentity = runtimeConfigSnapshot.openKitConfig.nanohost?.identityId;
+const bootNanoHostConfig = runtimeConfigSnapshot.openKitConfig.nanohost;
 const runtimeConfigManager = createRuntimeConfigManager({
   captureCoverage: requireBootValue(sharedStore, 'Shared Workspace store was not initialized.'),
   checkListenerTlsChange,
   dataRoot,
   initialSnapshot: runtimeConfigSnapshot,
   readNanoHostResidentTurnLimit: () =>
-    bootNanoHostIdentity &&
-    nanohostTransportSessionAuthority.authoritativeGeneration(bootNanoHostIdentity) !== null
-      ? (workerLifecycleRuntime?.readNanoHostResidentTurnLimit() ?? null)
-      : null,
+    readAuthoritativeNanoHostResidentTurnLimit({
+      storage: nanoHostStorage,
+      configured: bootNanoHostConfig,
+      authority: nanohostTransportSessionAuthority,
+      readResidentTurnLimit: () => workerLifecycleRuntime?.readNanoHostResidentTurnLimit() ?? null,
+    }),
   subscriptionAccounts: providerSubscriptionAccountManager,
   providerCredentialConfigured,
 });

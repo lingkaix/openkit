@@ -18,6 +18,8 @@ This directory owns NanoCore authentication middleware, Better Auth browser sess
 
 Registration preflight inspects every row matching the configured deployment or scheduler key. Enrollment sinks and lifecycle fencing require one canonical Host binding. A missing registration never turns the scheduler key into process authority.
 
+Credential companion generations follow retained Token history for the enrolled Host and deployment. Pending enrollment uses the prior count plus one; ordinary issue and rotation read the count after the Token commits. An interrupted decommission cannot make a retained revoked slot outrank a fresh enrollment. The resident-capacity reader uses the same binding preflight and then checks that Host's process authority.
+
 - Presented bearer verification remains on Main. Its exact identity/hash proof enters the existing native Core owner, which rereads the current Token and active User, checks expiry, rotation grace and revocation, and publishes last-use before returning the existing redacted identity. No bearer, precomputed authority grant or secret returns through that internal command; other credential writers retain their existing ownership.
 
 - Browser and product requests use Better Auth session cookies; remote requests from the `openkit-ops` administrator CLI, remote MCP, other non-browser clients, and administration clients use explicit `okt_` bearer credentials.

@@ -1,5 +1,7 @@
 # Test Support
 
+The native TLS and App-replacement peers keep the configured scheduler key distinct from the enrolled Host. They read RuntimeTargets by the scheduler key and assert that each row retains the admitted physical Host; fixture credential replies still return that Host.
+
 This directory owns explicit reusable NanoCore test fixtures and no production behavior.
 
 ## Boundaries

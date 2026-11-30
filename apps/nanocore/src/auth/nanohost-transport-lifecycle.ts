@@ -1,4 +1,5 @@
 /** Composes original native credential tuples with separately owned file/process/readiness effects. */
+import { OperationError } from '../operation-error.js';
 import { recordNanoHostRuntimeTargetConnectionClose } from '../runtime/nanohost-runtime-target.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
@@ -6,6 +7,7 @@ import {
   type AdmittedNanoHostTransportStorage,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
+import type { StorageResult } from '../storage/storage-owner.js';
 import type { Actor } from './identity.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import {
@@ -20,6 +22,7 @@ import {
   nanoHostTransportCommitState,
   type PreparedNanoHostTransportWriter,
   prepareNanoHostTransportWriter,
+  readNanoHostTransportRegistrationBinding,
   recordNanoHostTransportAudit,
   submitNanoHostTransportRotationAbort,
 } from './nanohost-transport-token-store.js';
@@ -77,6 +80,38 @@ function readFencingStorage<Value>(
   const result = storage.owner.read((sqlite) => read({ sqlite }));
   if (result.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
   return result.value;
+}
+
+/** Reads resident capacity only while the configured deployment's enrolled Host has authority.
+ *
+ * @param input Admitted storage, boot configuration, process authority, and the resident observation.
+ * @returns The resident observation, or null when the binding or its authority is unavailable.
+ */
+export function readAuthoritativeNanoHostResidentTurnLimit(input: {
+  readonly storage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage> | undefined;
+  readonly configured: { readonly identityId: string; readonly deploymentId: string } | undefined;
+  readonly authority: Pick<NanoHostTransportSessionAuthority, 'authoritativeGeneration'>;
+  readonly readResidentTurnLimit: () => number | null;
+}): number | null {
+  if (input.storage?.state !== 'ready' || !input.configured) return null;
+  const configured = input.configured;
+  try {
+    const observation = input.storage.value.owner.read((sqlite) =>
+      readNanoHostTransportRegistrationBinding({ sqlite }, configured)
+    );
+    if (observation.state !== 'ready') return null;
+    const registration = observation.value;
+    if (
+      !registration ||
+      registration.status !== 'active' ||
+      input.authority.authoritativeGeneration(registration.identity_id) === null
+    )
+      return null;
+    return input.readResidentTurnLimit();
+  } catch (error) {
+    if (error instanceof OperationError && error.code === 'nanohost_binding_conflict') return null;
+    throw error;
+  }
 }
 
 /** Fences process authority before attempting the exact durable readiness close. */

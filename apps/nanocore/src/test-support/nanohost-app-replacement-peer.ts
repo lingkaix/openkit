@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer, type Http2ServerRequest } from 'node:http2';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
@@ -35,6 +36,7 @@ const [root, successorPort] = process.argv.slice(2);
 assert(root);
 const coreDb = successorPort === undefined ? openCoreDb(root) : openCoreReadDb(root);
 let identityId: string;
+const targetId = 'native-session-fixture';
 const { deploymentId } = readDataRootLayoutMarker(root);
 const now = new Date();
 const releaseIdentity = { sourceCommit: 'a'.repeat(40), releaseTag: 'v0.1.0' };
@@ -58,8 +60,12 @@ const nativeStorage =
     : await reopenAdmittedTestNanoHost(coreDb);
 const { readTarget } = createNanoHostCoreReads(nativeStorage.value.owner);
 const observeTarget = () => {
-  const observed = readTarget(identityId);
+  const observed = readTarget(targetId);
   assert.equal(observed.state, 'ready');
+  if (observed.value) {
+    assert.equal(observed.value.targetId, targetId);
+    assert.equal(observed.value.identityId, identityId);
+  }
   return observed.value;
 };
 let secret: string | undefined;
@@ -86,7 +92,24 @@ if (successorPort === undefined) {
   assert.equal(restart.state, 'ready');
 }
 
-const nanoHostConfig = { identityId, deploymentId };
+const nanoHostConfig = {
+  identityId: targetId,
+  deploymentId,
+  bind: { host: '127.0.0.1', port: 4318 },
+  credentialRef: 'nanohost-transport:fixture',
+  rendezvousUrl: 'http://127.0.0.1',
+  credentialSlots: {
+    A: {
+      secretPath: join(root, 'enrollment-A.token'),
+      companionPath: join(root, 'enrollment-A.meta'),
+    },
+    B: {
+      secretPath: join(root, 'enrollment-B.token'),
+      companionPath: join(root, 'enrollment-B.meta'),
+    },
+  },
+};
+assert.notEqual(targetId, identityId);
 const emit = (observation: object) => process.stdout.write(`${JSON.stringify(observation)}\n`);
 const authority = createNanoHostTransportSessionAuthority();
 const pollCanDispatch = Promise.withResolvers<void>();
@@ -125,7 +148,7 @@ if (successorPort === undefined) {
       sandboxCompatibilityKey: 'a'.repeat(64),
       sandboxIntegrationBindingRef: 'app-replacement-idle-sandbox',
       sandboxRuntimeId: 'app-replacement-sandbox',
-      runtimeTargetId: identityId,
+      runtimeTargetId: targetId,
       timestamp: new Date().toISOString(),
     });
   });
@@ -158,6 +181,7 @@ registerNanoHostTransportAdmissionRoutes({
   app,
   coreDb,
   nativeStorage,
+  nanoHostConfig,
   sessionAuthority: authority,
 });
 const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });

@@ -56,6 +56,7 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from './nanohost-transport-session.js';
+import * as nanoHostSink from './nanohost-transport-sink.js';
 import {
   createNanoHostTransportTokenRecord,
   revokeNanoHostTransportTokenRecord,
@@ -2103,6 +2104,142 @@ describe('NanoHost transport App API safe-sink routes', () => {
       coreDb.sqlite.close();
     }
   });
+
+  it.each(['A', 'B'] as const)(
+    'orders re-enrollment after retained Host/deployment history with interrupted stale B (%s)',
+    async (initialSlot) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-reissue-history-'));
+      const slotRoot = mkdtempSync(join(tmpdir(), 'openkit-reissue-history-slots-'));
+      const coreDb = openCoreDb(dataRoot);
+      try {
+        applyMigrations(coreDb);
+        const nanoHostStorage = await admitTransportFixture(coreDb);
+        insertTokenOwnerUser(coreDb);
+        const config = configuredNanoHost(slotRoot);
+        const admin = createOpenKitAccessTokenRecord(coreDb, {
+          expiresAt: '2999-01-01T00:00:00.000Z',
+          ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+          scope: 'server-admin',
+          workspaceIds: [],
+        });
+        const app = createApp({
+          auth: ownerSessionAuth(),
+          coreDb,
+          dataRoot,
+          mode: 'server',
+          nanoHostStorage,
+          enableNanoHostEnrollment: true,
+          nanohostTransportSessionAuthority: createNanoHostTransportSessionAuthority(),
+          openKitConfig: { nanohost: config },
+        });
+        const headers = {
+          authorization: `Bearer ${admin.secret}`,
+          'content-type': 'application/json',
+        };
+        const enroll = (targetSlot: 'A' | 'B') =>
+          app.request(
+            ...operationRequest(
+              'nanohost.enroll',
+              {},
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ targetSlot, expiresAt: '2030-09-08T00:00:00.000Z' }),
+              }
+            )
+          );
+        const firstResponse = await enroll(initialSlot);
+        expect(firstResponse.status).toBe(201);
+        const first = (await firstResponse.json()) as { identityId: string };
+        if (initialSlot === 'A') {
+          const issue = await app.request(
+            ...operationRequest(
+              'nanohost.token-issue',
+              {},
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ targetSlot: 'B', expiresAt: '2030-09-08T00:00:00.000Z' }),
+              }
+            )
+          );
+          expect(issue.status).toBe(201);
+        }
+        const sqlite = nativeFixtures.get(coreDb)!.sqlite;
+        const history = sqlite
+          .prepare(
+            'SELECT COUNT(*) FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+          )
+          .pluck()
+          .get(first.identityId, config.deploymentId) as number;
+        const created = sqlite
+          .prepare('SELECT created_at FROM nanohost_integration_identities WHERE identity_id = ?')
+          .pluck()
+          .get(first.identityId);
+        const stale = readFileSync(config.credentialSlots.B.companionPath);
+        const oldGeneration = Number(
+          stale.toString('utf8').match(/^issuance_generation=(\d+)$/m)?.[1]
+        );
+        expect(oldGeneration).toBeGreaterThan(0);
+        const original = nanoHostSink.clearNanoHostCredentialSlot;
+        const clear = vi
+          .spyOn(nanoHostSink, 'clearNanoHostCredentialSlot')
+          .mockImplementation((sink) => {
+            if (sink.companionPath === config.credentialSlots.B.companionPath)
+              throw new Error('synthetic B cleanup interruption');
+            original(sink);
+          });
+        try {
+          const response = await app.request(
+            ...operationRequest('nanohost.decommission', {}, { method: 'POST', headers })
+          );
+          expect(response.status).toBe(500);
+        } finally {
+          clear.mockRestore();
+        }
+        expect(existsSync(config.credentialSlots.A.secretPath)).toBe(false);
+        expect(readFileSync(config.credentialSlots.B.companionPath).equals(stale)).toBe(true);
+        expect(
+          sqlite
+            .prepare('SELECT status FROM nanohost_integration_identities WHERE identity_id = ?')
+            .pluck()
+            .get(first.identityId)
+        ).toBe('decommissioned');
+        const replacementResponse = await enroll('A');
+        expect(replacementResponse.status).toBe(201);
+        const replacement = (await replacementResponse.json()) as {
+          identityId: string;
+          slotResult: { issuanceGeneration: number };
+        };
+        expect(replacement.identityId === first.identityId).toBe(true);
+        expect(replacement.slotResult.issuanceGeneration).toBe(history + 1);
+        expect(replacement.slotResult.issuanceGeneration > oldGeneration).toBe(true);
+        expect(readFileSync(config.credentialSlots.B.companionPath).equals(stale)).toBe(true);
+        expect(
+          sqlite
+            .prepare('SELECT created_at FROM nanohost_integration_identities WHERE identity_id = ?')
+            .pluck()
+            .get(first.identityId) === created
+        ).toBe(true);
+        const rows = sqlite
+          .prepare(
+            'SELECT status FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+          )
+          .all(first.identityId, config.deploymentId) as { status: string }[];
+        expect(rows.filter((row) => row.status === 'revoked')).toHaveLength(history);
+        expect(rows.filter((row) => row.status === 'active')).toHaveLength(1);
+        const usable = await verifyNanoHostTransportTokenRecord(
+          nativeFixtures.get(coreDb)!.storage.value,
+          readFileSync(config.credentialSlots.A.secretPath, 'utf8')
+        );
+        expect(usable?.ownerNanoHostIdentityId === first.identityId).toBe(true);
+      } finally {
+        await shutdownControlStoreWorkerClient();
+        coreDb.sqlite.close();
+        rmSync(slotRoot, { recursive: true, force: true });
+      }
+    }
+  );
 
   it('re-enrolls the exact retained identity and preserves created_at with a fresh Token', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-reenroll-'));

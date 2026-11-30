@@ -97,7 +97,16 @@ const { deploymentId } = readDataRootLayoutMarker(root);
 const nativeStorage = await openAdmittedTestNanoHost(coreDb);
 const token = await enrollAdmittedTestNanoHost(coreDb, nativeStorage);
 const identityId = token.identityId;
-const nanoHostConfig = { identityId, deploymentId };
+const targetId = 'native-session-fixture';
+const nanoHostConfig = {
+  identityId: targetId,
+  deploymentId,
+  bind: { host: '127.0.0.1', port: 4318 },
+  credentialRef: 'nanohost-transport:fixture',
+  rendezvousUrl: 'http://127.0.0.1',
+  credentialSlots: token.credentialSlots,
+};
+assert.notEqual(targetId, identityId);
 const { readTarget } = createNanoHostCoreReads(nativeStorage.value.owner);
 const authority = createNanoHostTransportSessionAuthority();
 const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
@@ -112,10 +121,12 @@ app.use('*', async (context, next) => {
 });
 app.use('/api/nanohost/transport/session/readiness', async (context, next) => {
   await next();
-  const observed = readTarget(identityId);
+  const observed = readTarget(targetId);
   assert.equal(observed.state, 'ready');
   const target = observed.value;
   assert(target);
+  assert.equal(target.targetId, targetId);
+  assert.equal(target.identityId, identityId);
   assert.equal(context.res.status, 204);
   assert.equal(target?.ready, true);
   assert.equal(target?.physicalEpoch, 'a'.repeat(64));
@@ -129,6 +140,7 @@ registerNanoHostTransportAdmissionRoutes({
   app,
   coreDb,
   nativeStorage,
+  nanoHostConfig,
   sessionAuthority: authority,
 });
 registerNanoHostSessionSemanticRoutes({
@@ -159,7 +171,7 @@ process.stdout.write(
 // An explicit post-attempt query observes absence without a guessed wait or retained secrets.
 createInterface({ input: process.stdin }).on('line', (line) => {
   assert.equal(line, 'observe');
-  const observed = readTarget(identityId);
+  const observed = readTarget(targetId);
   assert.equal(observed.state, 'ready');
   process.stdout.write(
     `${JSON.stringify({ requestCount, tokenPresentationCount, targetExists: observed.value !== null })}\n`
