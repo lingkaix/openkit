@@ -71,13 +71,13 @@ import { listVaultInjectionPlans } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { resolveAgentEnvironmentPackage as resolvePackageWithoutFixture } from './agent-environment.js';
+import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import { markSchedulerExecutionAttemptClosing } from './execution-attempt-records.js';
 import { resolveNanoHostAttemptTokenBinding } from './nanohost-attempt-records.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import type { PublicNetworkConfiguration } from './public-network-grants.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import type { PrepareAgentSessionForTurnInput } from './types.js';
-import { DeterministicAgentPreparationError } from './types.js';
 
 const USER_TRIGGER_ACTOR = {
   kind: 'user',
@@ -543,6 +543,46 @@ describe('agent environment package resolver', () => {
       expect(resolveAgentSessionCompatibilityKey(input)).toMatch(/^sha256:[0-9a-f]{64}$/);
     }
   );
+
+  it('refuses an unresolved selected profile instruction reference before runtime effects', async () => {
+    const setup = createTestSetup();
+    const baseProfile = setup.manifest.profiles?.[0];
+    if (!baseProfile) throw new Error('Expected the fixture to declare a profile.');
+    setup.manifest.profiles = [
+      { ...baseProfile, id: 'default', instructionsRef: 'unused-instructions' },
+      { ...baseProfile, id: 'review', instructionsRef: 'review-instructions' },
+    ];
+    setup.profileId = 'review';
+    const input = {
+      agentSetup: setup,
+      agentSessionId: 'as_00000000-0000-7168-a7ac-cf385a3594a5',
+      backend: { kind: 'openshell' as const },
+      turn: await createTurnFixture('Resolve an owned profile instruction reference'),
+      triggerActor: USER_TRIGGER_ACTOR,
+      workspaceRoots: [],
+    };
+    for (const resolve of [
+      resolveAgentEnvironmentPackageMetadata,
+      resolveAgentSessionCompatibilityKey,
+    ]) {
+      expect(() => resolve(input)).toThrow(DeterministicAgentPreparationError);
+      expect(() => resolve(input)).toThrow(
+        'Agent profile review declares an instructionsRef that cannot be traced to the selected Worker runtime supply.'
+      );
+    }
+    await expect(
+      async () =>
+        await resolveAgentEnvironmentPackage({
+          ...input,
+          captureCoverage: { scope: 'server', value: 'off' },
+        })
+    ).rejects.toThrow(DeterministicAgentPreparationError);
+
+    setup.manifest.profiles[1]!.instructionsRef = setup.manifest.runtime.adapter;
+    const preview = resolveAgentEnvironmentPackageMetadata(input);
+    expect(preview.control.adapter.targetRuntime).toBe(setup.manifest.runtime.adapter);
+    expect(preview.agent.instructions).toEqual([]);
+  });
 
   it('resolves the shipped DeepSeek template with its authored dsh binary', async () => {
     const loaded = loadAgentManifests(

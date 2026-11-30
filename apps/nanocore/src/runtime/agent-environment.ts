@@ -2086,9 +2086,21 @@ function projectAgentEnvironmentIdentity(setup: ResolvedAgentSetup): {
   readonly profileId: string | null;
 } {
   const manifest = setup.manifest;
-  const selectedProfile = manifest.defaultProfileId
-    ? (manifest.profiles?.find((profile) => profile.id === manifest.defaultProfileId) ?? null)
-    : (manifest.profiles?.[0] ?? null);
+  const selectedProfileId =
+    setup.profileId ?? manifest.defaultProfileId ?? manifest.profiles?.[0]?.id ?? null;
+  const selectedProfile = selectedProfileId
+    ? (manifest.profiles?.find((profile) => profile.id === selectedProfileId) ?? null)
+    : null;
+  // The adapter id is the only reference traceable to current supply: control.adapter.targetRuntime
+  // already selects that native loader. No instruction catalog or materialization owner exists for another reference.
+  if (
+    selectedProfile?.instructionsRef !== undefined &&
+    selectedProfile.instructionsRef !== manifest.runtime.adapter
+  ) {
+    throw new DeterministicAgentPreparationError(
+      `Agent profile ${selectedProfile.id} declares an instructionsRef that cannot be traced to the selected Worker runtime supply.`
+    );
+  }
 
   return {
     agentId: manifest.id,
