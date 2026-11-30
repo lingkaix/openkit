@@ -91,6 +91,12 @@ export interface WorkerStorageBinding {
   readonly workspaceId: string;
 }
 
+/** Call-local Native acknowledgement; only this invocation's new original claim can attest first commit. */
+export interface WorkerStorageReservationAcknowledgement {
+  readonly binding: WorkerStorageBinding;
+  readonly firstCommit: boolean;
+}
+
 /** Pure next-state plan: only `storage` belongs in the frozen Create command. */
 export interface WorkerStorageReservationPlan {
   readonly storage: WorkerStorageReservationProjection;
@@ -392,7 +398,7 @@ export function bindWorkerStoragePlacementNativeId(
 export function reserveWorkerStoragePlacement(
   owner: WorkerStorageBindingDb,
   input: Extract<ControlWorkerStorageInput, { kind: 'create-and-reserve' | 'reserve-existing' }>
-): WorkerStorageBinding {
+): WorkerStorageReservationAcknowledgement {
   const intent = input.placement;
   // Recover the original ID before issuing another incarnation, including after an unknown commit reply.
   const original = getWorkerStoragePlacement(owner, { createAttemptId: intent.createAttemptId });
@@ -442,7 +448,7 @@ export function reserveWorkerStoragePlacement(
         'cross_workspace_forbidden',
         'Worker storage belongs to another Workspace.'
       );
-    return binding;
+    return { binding, firstCommit: false };
   }
   const target = getNanoHostRuntimeTarget(owner, input.runtimeTargetId);
   const now = Date.parse(input.now ?? new Date().toISOString());
@@ -532,8 +538,9 @@ export function reserveWorkerStoragePlacement(
       throw new WorkerStorageBindingError('occupied', 'Worker storage placement is already held.');
     throw error;
   }
-  // A reservation is not health evidence. A6 owns the later acknowledged serving projection.
-  return binding;
+  // The covering FULL ACK must succeed before this invocation's provenance can be observed.
+  // This fact is not retained and does not by itself grant delivery or replay authority.
+  return { binding, firstCommit: true };
 }
 
 /** Reads one exact private association without performing audience admission. */

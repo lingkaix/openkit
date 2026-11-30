@@ -33,7 +33,7 @@ const contributor = z
   })
   .strict();
 /** Complete existing private binding result; unknown authority-bearing fields never cross the peer. */
-export const ControlWorkerStorageResultSchema = z
+const workerStorageBindingSchema = z
   .object({
     attachmentGeneration: revision,
     contributors: z.array(contributor),
@@ -56,6 +56,10 @@ export const ControlWorkerStorageResultSchema = z
     updatedAt: identity,
     workspaceId: identity,
   })
+  .strict();
+/** Closed ephemeral Native ACK; missing or unknown provenance never becomes affirmative. */
+export const ControlWorkerStorageResultSchema = z
+  .object({ binding: workerStorageBindingSchema, firstCommit: z.boolean() })
   .strict();
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const requestUuid = z
