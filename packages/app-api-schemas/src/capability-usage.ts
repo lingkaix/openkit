@@ -38,6 +38,27 @@ export const CapabilityUsageRouteLineageSchema = z.object({
     ])
   ),
 });
+const inheritedCapabilityCallMetadata = CapabilityCallSchema.meta() ?? {};
+const inheritedCapabilityCallAllOf = Array.isArray(inheritedCapabilityCallMetadata.allOf)
+  ? inheritedCapabilityCallMetadata.allOf
+  : [];
+
+const capabilityUsageCallProjection = {
+  ...inheritedCapabilityCallMetadata,
+  allOf: [
+    ...inheritedCapabilityCallAllOf,
+    {
+      anyOf: [
+        { not: { required: ['systemPromptDigest'] } },
+        {
+          properties: { family: { const: 'llm' } },
+          required: ['family'],
+        },
+      ],
+    },
+  ],
+};
+
 export const CapabilityUsageCallSchema = CapabilityCallSchema.safeExtend({
   extensions: z.never().optional(),
   routeLineage: CapabilityUsageRouteLineageSchema.optional(),
@@ -60,7 +81,7 @@ export const CapabilityUsageCallSchema = CapabilityCallSchema.safeExtend({
       });
     }
   })
-  .meta({ ...CapabilityCallSchema.meta() });
+  .meta(capabilityUsageCallProjection);
 
 /** Read-only capability usage evidence for one workspace. */
 export const CapabilityUsageResponseSchema = z

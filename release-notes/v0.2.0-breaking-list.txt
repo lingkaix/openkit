@@ -2,3 +2,5 @@
 # N-slot Material — The fresh Workspace baseline accepts distinct Material bindings on one Thread. The current bind operation still returns 409 with no mutation when another Material is bound.
 # N-slot NanoHost identity — The fresh NanoHost baseline accepts distinct identity rows for one deployment. Current enrollment and authority checks still refuse conflicting registrations; reconfiguration does not add a fleet member.
 # N-slot Harness — The fresh NanoHost baseline accepts distinct Harness identities for the same Sandbox incarnation and Harness compatibility key. The current Factory still derives one Harness identity per Sandbox incarnation and key and refuses ambiguous reuse.
+# #838 — SUP-838-PROJECTION: projection-only export conditional; no runtime or retained change.
+- `usage.read` `sha256:570d3e3c7ac433352cdbc8a7f0625dde2bf70ca629e95a8f91e6d598a0a9cb70` → `sha256:bb0b6c10c5efba0588b4d7f168f4da73bd03117730beb558e8bc24ea751b95cb` — Exported operation schemas now enforce the existing system-prompt digest capability and family restriction.

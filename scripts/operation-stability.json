@@ -1235,7 +1235,7 @@
     "usage.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:570d3e3c7ac433352cdbc8a7f0625dde2bf70ca629e95a8f91e6d598a0a9cb70"
+      "digest": "sha256:bb0b6c10c5efba0588b4d7f168f4da73bd03117730beb558e8bc24ea751b95cb"
     },
     "user.disable": {
       "stability": "release-coupled",

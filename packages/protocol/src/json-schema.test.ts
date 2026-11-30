@@ -286,4 +286,50 @@ describe('generated JSON Schema event parity', () => {
       description: expect.stringContaining('JSON Schema cannot compare sibling date-time values'),
     });
   });
+
+  it('preserves system-prompt digest capability constraints', () => {
+    const validate = createValidator(capabilityCallSchemaUrl);
+    const terminal = CapabilityCallSchema.parse({
+      agentSessionId: null,
+      capabilityId: 'llm.responses',
+      completedAt: '2026-07-05T00:00:02.000Z',
+      errorCode: null,
+      id: 'cap_00000000-0000-7b43-b8ca-b360c4c6c4f4',
+      startedAt: '2026-07-05T00:00:01.000Z',
+      status: 'succeeded',
+      summary: null,
+      threadId: null,
+      turnId: null,
+      owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+    });
+    const systemPromptDigest = `sha256:${'a'.repeat(64)}`;
+    const samples: ReadonlyArray<{ input: unknown; name: string; valid: boolean }> = [
+      {
+        input: { ...terminal, systemPromptDigest },
+        name: 'a gateway-entry digest',
+        valid: true,
+      },
+      {
+        input: { ...terminal, capabilityId: 'inference.local.quick_chat' },
+        name: 'a non-gateway call without a digest',
+        valid: true,
+      },
+      {
+        input: {
+          ...terminal,
+          capabilityId: 'inference.local.quick_chat',
+          systemPromptDigest,
+        },
+        name: 'a non-gateway digest',
+        valid: false,
+      },
+    ];
+
+    for (const sample of samples) {
+      expect(CapabilityCallSchema.safeParse(sample.input).success, `${sample.name} live`).toBe(
+        sample.valid
+      );
+      expect(validate(sample.input), `${sample.name} exported`).toBe(sample.valid);
+    }
+  });
 });
