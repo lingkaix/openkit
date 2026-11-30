@@ -1402,6 +1402,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up the pinned NanoHost publication toolchain
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          cache: false
+          working_directory: apps/nanohost
+          install_args: rust
+      - name: Fetch locked NanoHost publication inputs
+        run: |
+          set -euo pipefail
+          # Identity observes compiler inputs offline in this same Cargo home.
+          export CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
+          printf 'CARGO_HOME=%s\n' "${CARGO_HOME}" >> "${GITHUB_ENV}"
+          cargo fetch --locked --manifest-path apps/nanohost/Cargo.toml
       - name: Compute the exact-P intended image identity
         id: image
         env:
@@ -1422,14 +1435,6 @@ jobs:
           cache-from: type=gha,scope=release-candidate-${{ matrix.id }}-${{ matrix.architecture }}
           cache-to: type=gha,mode=max,scope=release-candidate-${{ matrix.id }}-${{ matrix.architecture }}
           outputs: type=image,name=${{ steps.image.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-      - name: Set up the pinned NanoHost seed-check toolchain
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
-        if: matrix.kind == 'worker'
-        with:
-          cache: false
-          working_directory: apps/nanohost
-          install_args: rust
-
       - name: Smoke and record the exact registry platform digest
         env:
           IMAGE_ID: ${{ matrix.id }}
