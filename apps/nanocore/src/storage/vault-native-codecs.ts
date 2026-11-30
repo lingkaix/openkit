@@ -1561,7 +1561,7 @@ export const NanoHostEpochInvalidationSchema = z.strictObject({
   occurrenceKey: z.string().min(1).max(4096),
   requestId: z.uuid(),
   expectedGeneration: VaultEpochPlacementSchema.shape.generation,
-  inputDigest: z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/),
+  inputDigest: z.string().regex(/^[a-f0-9]{64}$/),
   target: z.strictObject({
     runtimeTargetId: VaultEpochPlacementSchema.shape.runtimeTargetId,
     physicalEpoch: VaultEpochPlacementSchema.shape.physicalEpoch,

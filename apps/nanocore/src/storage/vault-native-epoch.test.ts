@@ -7,8 +7,10 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { expect, it, vi } from 'vitest';
 import {
   getCommandRequestRecordFromDb,
+  insertNanoHostEpochFenceReservation,
   inspectNanoHostEpochFenceReceipt,
   readCommandRequestRecordsFromSqlite,
+  readNanoHostEpochFenceRecord,
   vaultEpochFenceOccurrence,
 } from './command-request-records.js';
 import { openCoreDb } from './db.js';
@@ -23,6 +25,7 @@ import {
 } from './vault-native.js';
 import {
   getVaultInjectionReceipt,
+  NanoHostEpochInvalidationSchema,
   requireVaultReference,
   vaultCredentialWriterOf,
 } from './vault-native-codecs.js';
@@ -31,6 +34,93 @@ vi.mock('node:worker_threads', async (load) => ({
   ...(await load<typeof import('node:worker_threads')>()),
   isMainThread: false,
 }));
+
+it('admits only bare digests at the epoch fence input boundary', () => {
+  const placement = {
+    deploymentId: 'test-deployment',
+    runtimeTargetId: 'original-target',
+    physicalEpoch: 'hepoch_00000000-0000-7000-8000-000000000001',
+    generation: '1',
+  };
+  const occurrence = vaultEpochFenceOccurrence(placement);
+  const target = {
+    runtimeTargetId: placement.runtimeTargetId,
+    physicalEpoch: placement.physicalEpoch,
+    holderReceiptIds: [],
+  };
+  const inputDigest = sha256CanonicalJson(target);
+  const intent = {
+    ...occurrence,
+    requestId: storageRequestId(occurrence),
+    expectedGeneration: placement.generation,
+    target,
+    inputDigest,
+  };
+  expect(NanoHostEpochInvalidationSchema.parse(intent)).toEqual(intent);
+  expect(
+    NanoHostEpochInvalidationSchema.safeParse({ ...intent, inputDigest: `sha256:${inputDigest}` })
+      .success
+  ).toBe(false);
+});
+
+it('rejects a prefixed epoch fence before committing a reservation and reopens the bare receipt', () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-vault-epoch-form-'));
+  let db = openCoreDb(root);
+  try {
+    applyMigrations(db);
+    const placement = {
+      deploymentId: readDataRootLayoutMarker(root).deploymentId,
+      runtimeTargetId: 'original-target',
+      physicalEpoch: 'hepoch_00000000-0000-7000-8000-000000000001',
+      generation: '1',
+    };
+    const occurrence = vaultEpochFenceOccurrence(placement);
+    const target = {
+      runtimeTargetId: placement.runtimeTargetId,
+      physicalEpoch: placement.physicalEpoch,
+      holderReceiptIds: [],
+    };
+    const inputDigest = sha256CanonicalJson(target);
+    const intent = {
+      ...occurrence,
+      requestId: storageRequestId(occurrence),
+      expectedGeneration: placement.generation,
+      target,
+      inputDigest,
+    };
+    const prefixed = { ...intent, inputDigest: `sha256:${inputDigest}` };
+    const insert = db.sqlite.transaction((candidate: NanoHostEpochInvalidation) =>
+      insertNanoHostEpochFenceReservation(db, candidate)
+    );
+    expect(() => insert(prefixed)).toThrow('outside its original occurrence');
+    expect(() => insert({ ...intent, inputDigest: '0'.repeat(64) })).toThrow(
+      'outside its original occurrence'
+    );
+    expect(readNanoHostEpochFenceRecord(db, intent.requestId)).toEqual({ state: 'absent' });
+    expect(
+      db.sqlite
+        .prepare('SELECT count(*) FROM idempotency_requests WHERE request_key=?')
+        .pluck()
+        .get(intent.requestId)
+    ).toBe(0);
+
+    const reserved = db.sqlite.transaction(() =>
+      reserveVaultEpochFenceInDb(db, placement, true, () => true)
+    )();
+    expect(reserved).toEqual({ state: 'settled', receipt: intent });
+    const settled = db.sqlite.transaction(() =>
+      fenceNanoHostEpochInDb(db, intent, true, (original) => isDeepStrictEqual(original, intent))
+    )();
+    expect(settled).toMatchObject({ state: 'settled', receipt: { intent } });
+    db.sqlite.close();
+    db = openCoreDb(root);
+    expect(inspectNanoHostEpochFenceReceipt(db, intent, false)).toEqual(settled);
+    expect(inspectNanoHostEpochFenceReceipt(db, prefixed, true)).toEqual({ state: 'conflict' });
+  } finally {
+    db.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it('holds the exact no-Turn epoch census across immutable staging and opens only a disjoint writer', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-vault-epoch-'));
