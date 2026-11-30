@@ -57,6 +57,7 @@ const proof: WorkerProviderProtectionProof = {
   vaultReferenceId: binding.vaultReferenceId,
   materialVersion: 1,
   mappingVersion: 1,
+  openshellRelease: '0.1.10',
   profileDigest: '1'.repeat(64),
   expectedPolicyDigest: '2'.repeat(64),
   observedPolicyDigest: '2'.repeat(64),
@@ -114,11 +115,15 @@ describe('dormant Provider reference and protection port', () => {
   });
 
   it('refuses mismatched, unknown or incomplete protection rather than granting completion', () => {
+    const missingOpenShellRelease = (({ openshellRelease: _openshellRelease, ...candidate }) =>
+      candidate)(proof);
     for (const candidate of [
       undefined,
       { ...proof, observedPolicyDigest: '3'.repeat(64) },
       { ...proof, observedPolicyDigest: undefined },
       { ...proof, mappingVersion: 2 },
+      missingOpenShellRelease,
+      { ...proof, openshellRelease: 'release' },
       { ...proof, materialVersion: 2 },
       { ...proof, receiptId: 'receipt_other' },
       { ...proof, placeholderOnly: false },

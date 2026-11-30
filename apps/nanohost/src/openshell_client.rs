@@ -486,6 +486,23 @@ impl<T> std::future::Future for AbortOnDropJoin<T> {
     }
 }
 
+/// Reads the connected Gateway's health and returns only its observed release identity.
+pub(crate) async fn observed_release_identity(
+    client: &OpenShellClient,
+) -> Result<String, EpochFault> {
+    let health = client
+        .health()
+        .await
+        .map_err(|_| EpochFault::PartialStart)?;
+    if Some(health.version.as_str()) != openshell_release::version().as_deref() {
+        return Err(EpochFault::IdentityMismatch);
+    }
+    if health.status != ServiceStatus::Healthy {
+        return Err(EpochFault::PartialStart);
+    }
+    Ok(health.version)
+}
+
 impl NanoHostOpenShellClient {
     /// Describes the epoch-local Gateway connection before it becomes ready.
     pub fn new(endpoint: String, auth_path: PathBuf) -> Self {
@@ -590,18 +607,9 @@ impl NanoHostOpenShellClient {
     ///
     /// Returns an epoch-invalidating fault for unavailable or mismatched identity.
     pub async fn health(&self) -> Result<(), EpochFault> {
-        let health = self
-            .connected()?
-            .health()
+        observed_release_identity(self.connected()?)
             .await
-            .map_err(|_| EpochFault::PartialStart)?;
-        if Some(health.version.as_str()) != openshell_release::version().as_deref() {
-            return Err(EpochFault::IdentityMismatch);
-        }
-        if health.status != ServiceStatus::Healthy {
-            return Err(EpochFault::PartialStart);
-        }
-        Ok(())
+            .map(|_| ())
     }
 
     /// Realizes one admitted static Provider and verifies policy plus a fresh Worker-process placeholder.
@@ -625,6 +633,9 @@ impl NanoHostOpenShellClient {
         };
         let unproved = ProviderRefusal::NativeUnproved;
         let client = self.connected().map_err(|_| unproved)?;
+        let openshell_release = observed_release_identity(client)
+            .await
+            .map_err(|_| unproved)?;
         let before = client
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
@@ -817,7 +828,7 @@ impl NanoHostOpenShellClient {
         {
             return Err(ProviderRefusal::EvidenceUnproved);
         }
-        static_protection_proof(binding, &digest)
+        static_protection_proof(binding, &digest, &openshell_release)
     }
 
     /// Removes only known private projections after exact Sandbox absence, never while a Worker can use them.

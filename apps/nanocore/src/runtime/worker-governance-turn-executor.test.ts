@@ -16044,6 +16044,7 @@ class FakeWorkerGovernanceBackend implements WorkerGovernanceBackend {
       vaultReferenceId: binding.vaultReferenceId,
       materialVersion,
       mappingVersion: 1,
+      openshellRelease: '0.1.10',
       profileDigest: digest,
       expectedPolicyDigest: digest,
       observedPolicyDigest: digest,
