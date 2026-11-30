@@ -37,7 +37,6 @@ afterEach(async () => {
 async function registerFamilyFixture(input: {
   app: Hono<{ Variables: AuthVariables }>;
   operations: WorkerEnvironmentOperations | null;
-  idleStopOwner?: WorkerEnvironmentIdleStopOwner;
   prepare?: NonNullable<
     Parameters<typeof registerOperationJsonRoutes>[0]['workerEnvironmentServices']
   >['prepare'];
@@ -61,9 +60,6 @@ async function registerFamilyFixture(input: {
     workerEnvironmentServices: {
       operations: input.operations,
       prepare: input.prepare,
-      idleStop: input.idleStopOwner
-        ? createWorkerEnvironmentIdleStopOperation({ coreDb, retirementOwner: input.idleStopOwner })
-        : undefined,
     },
   });
   return { coreDb, store };
@@ -177,11 +173,7 @@ async function idleStopFixture() {
       return result;
     }),
   };
-  app.use('*', async (context, next) => {
-    context.set('actor', actor);
-    await next();
-  });
-  const { coreDb } = await registerFamilyFixture({ app, operations: null, idleStopOwner: owner });
+  const { coreDb } = await registerFamilyFixture({ app, operations: null });
   const now = '2026-09-10T00:00:00.000Z';
   coreDb.sqlite
     .prepare(
@@ -194,8 +186,8 @@ async function idleStopFixture() {
     )
     .run(WORKSPACE_ID, MEMBER_ID, now, now, now);
   actor = createTestSessionActor(coreDb, MEMBER_ID);
+  const operation = createWorkerEnvironmentIdleStopOperation({ coreDb, retirementOwner: owner });
   return {
-    app,
     owner,
     preview,
     binding,
@@ -215,23 +207,15 @@ async function idleStopFixture() {
         .run(now, WORKSPACE_ID, MEMBER_ID);
     },
     call(request = IDLE_STOP_REQUEST) {
-      return app.request(
-        ...operationRequest(
-          'worker-environment.idle-stop',
-          { workspaceId: WORKSPACE_ID },
-          { body: JSON.stringify(request) }
-        )
-      );
+      return operation({ actor, workspaceId: WORKSPACE_ID }, request);
     },
   };
 }
 
-describe('Worker environment idle-stop routes', () => {
+describe('Worker environment idle-stop admission', () => {
   it('delivers the exact non-creator member request and full preview to one fake retirement owner', async () => {
     const fixture = await idleStopFixture();
-    const response = await fixture.call();
-    expect(response.status, await response.clone().text()).toBe(200);
-    await expect(response.json()).resolves.toEqual({
+    await expect(fixture.call()).resolves.toEqual({
       ...IDLE_STOP_REQUEST,
       affectedThreadIds: [AFFECTED_THREAD_ID],
       outcome: 'stopped',
@@ -253,9 +237,7 @@ describe('Worker environment idle-stop routes', () => {
         Object.assign(fixture.binding, { storageRef: testEntityId('wst', 'other') });
       if (kind === 'revision') Object.assign(fixture.binding, { revision: 5 });
       if (kind === 'attachment') fixture.setCurrent(false);
-      const response = await fixture.call();
-      expect(response.status).toBe(409);
-      await expect(response.json()).resolves.toMatchObject({ code: 'revision_conflict' });
+      await expect(fixture.call()).rejects.toMatchObject({ code: 'revision_conflict' });
       expect(fixture.owner.retire).not.toHaveBeenCalled();
     }
   );
@@ -263,9 +245,9 @@ describe('Worker environment idle-stop routes', () => {
   it('withholds private or unadmitted affected-work details and performs no retirement', async () => {
     const fixture = await idleStopFixture();
     fixture.setAuthorized(false);
-    const response = await fixture.call();
-    expect(response.status).toBe(404);
-    expect(await response.text()).not.toContain(AFFECTED_THREAD_ID);
+    const error = await refusal(fixture.call());
+    expect(error).toMatchObject({ code: 'not_found' });
+    expect(error.message).not.toContain(AFFECTED_THREAD_ID);
     expect(fixture.owner.retire).not.toHaveBeenCalled();
   });
 
@@ -276,8 +258,7 @@ describe('Worker environment idle-stop routes', () => {
       fixture.revoke();
       return fixture.preview;
     });
-    const response = await fixture.call();
-    expect(response.status).toBe(403);
+    await expect(fixture.call()).rejects.toMatchObject({ code: 'workspace_access_denied' });
     expect(fixture.owner.retire).not.toHaveBeenCalled();
     expect(fixture.effect).not.toHaveBeenCalled();
   });
@@ -292,27 +273,25 @@ describe('Worker environment idle-stop routes', () => {
         'Workspace access denied.'
       );
     });
-    expect((await fixture.call()).status).toBe(403);
+    await expect(fixture.call()).rejects.toMatchObject({ code: 'workspace_access_denied' });
     expect(fixture.effect).not.toHaveBeenCalled();
   });
 
   it('replays only the original result after a successor and rejects same-key target changes', async () => {
     const fixture = await idleStopFixture();
-    const original = await (await fixture.call()).json();
+    const original = await fixture.call();
     fixture.setCurrent(false);
-    const replay = await fixture.call();
-    expect(replay.status).toBe(200);
-    await expect(replay.json()).resolves.toEqual(original);
-    const changed = await fixture.call({
-      ...IDLE_STOP_REQUEST,
-      storageRef: testEntityId('wst', 'successor'),
-    });
-    expect(changed.status).toBe(409);
-    await expect(changed.json()).resolves.toMatchObject({ code: 'idempotency_key_conflict' });
+    await expect(fixture.call()).resolves.toEqual(original);
+    await expect(
+      fixture.call({
+        ...IDLE_STOP_REQUEST,
+        storageRef: testEntityId('wst', 'successor'),
+      })
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
     expect(fixture.owner.retire).toHaveBeenCalledTimes(1);
     expect(fixture.effect).toHaveBeenCalledTimes(1);
     fixture.setAuthorized(false);
-    expect((await fixture.call()).status).toBe(404);
+    await expect(fixture.call()).rejects.toMatchObject({ code: 'not_found' });
     expect(fixture.owner.retire).toHaveBeenCalledTimes(1);
   });
 
@@ -322,9 +301,9 @@ describe('Worker environment idle-stop routes', () => {
       fixture.setAuthorized(false);
       return { ...IDLE_STOP_REQUEST, affectedThreadIds: [AFFECTED_THREAD_ID], outcome: 'stopped' };
     });
-    const response = await fixture.call();
-    expect(response.status).toBe(404);
-    expect(await response.text()).not.toContain(AFFECTED_THREAD_ID);
+    const error = await refusal(fixture.call());
+    expect(error).toMatchObject({ code: 'not_found' });
+    expect(error.message).not.toContain(AFFECTED_THREAD_ID);
   });
 
   it('does not redispatch a same-key duplicate while its original result is pending', async () => {
@@ -354,16 +333,14 @@ describe('Worker environment idle-stop routes', () => {
           outcome: 'recovery_required',
         },
       });
-      const duplicate = await fixture.call();
-      expect(duplicate.status).toBe(200);
-      await expect(duplicate.json()).resolves.toMatchObject({
+      await expect(fixture.call()).resolves.toMatchObject({
         ...IDLE_STOP_REQUEST,
         outcome: 'recovery_required',
       });
       expect(fixture.owner.retire).toHaveBeenCalledTimes(1);
     } finally {
       release();
-      expect((await original).status).toBe(200);
+      await expect(original).resolves.toMatchObject({ outcome: 'stopped' });
     }
   });
 
@@ -383,15 +360,12 @@ describe('Worker environment idle-stop routes', () => {
         affectedThreadIds,
         outcome: 'stopped',
       });
-      const response = await fixture.call();
       if (count === 1000) {
-        expect(response.status).toBe(200);
-        await expect(response.json()).resolves.toMatchObject({ affectedThreadIds });
+        await expect(fixture.call()).resolves.toMatchObject({ affectedThreadIds });
         expect(fixture.owner.retire).toHaveBeenCalledTimes(1);
         expect(fixture.effect).toHaveBeenCalledTimes(1);
       } else {
-        expect(response.status).toBe(503);
-        await expect(response.json()).resolves.toMatchObject({ code: 'unavailable' });
+        await expect(fixture.call()).rejects.toMatchObject({ code: 'unavailable' });
         expect(fixture.owner.retire).not.toHaveBeenCalled();
         expect(fixture.effect).not.toHaveBeenCalled();
       }
@@ -407,15 +381,13 @@ describe('Worker environment idle-stop routes', () => {
       affectedThreadIds,
     });
     fixture.effect.mockReturnValue({ ...IDLE_STOP_REQUEST, affectedThreadIds, outcome: 'stopped' });
-    const original = await (await fixture.call()).json();
+    const original = await fixture.call();
     fixture.setCurrent(false);
     vi.mocked(fixture.owner.inspect).mockResolvedValueOnce({
       ...fixture.preview,
       affectedThreadIds: [sibling, AFFECTED_THREAD_ID],
     });
-    const replay = await fixture.call();
-    expect(replay.status).toBe(200);
-    await expect(replay.json()).resolves.toEqual(original);
+    await expect(fixture.call()).resolves.toEqual(original);
     for (const changed of [
       [sibling, testEntityId('th', 'idle-stop-replacement')],
       [sibling, sibling],
@@ -424,9 +396,7 @@ describe('Worker environment idle-stop routes', () => {
         ...fixture.preview,
         affectedThreadIds: changed,
       });
-      const refused = await fixture.call();
-      expect(refused.status).toBe(503);
-      await expect(refused.json()).resolves.toMatchObject({ code: 'unavailable' });
+      await expect(fixture.call()).rejects.toMatchObject({ code: 'unavailable' });
     }
     expect(fixture.owner.retire).toHaveBeenCalledTimes(1);
     expect(fixture.effect).toHaveBeenCalledTimes(1);
@@ -440,14 +410,22 @@ describe('Worker environment idle-stop routes', () => {
       affectedThreadIds: [AFFECTED_THREAD_ID],
       outcome: 'stopped',
     });
-    const response = await fixture.call();
-    expect(response.status).toBe(503);
-    await expect(response.json()).resolves.toMatchObject({ code: 'unavailable' });
+    await expect(fixture.call()).rejects.toMatchObject({ code: 'unavailable' });
   });
 });
 
+/** Returns the rejection from one seam call. A resolved call is a failed witness. */
+async function refusal(pending: Promise<unknown>): Promise<Error & { code?: string }> {
+  try {
+    await pending;
+  } catch (error) {
+    if (error instanceof Error) return error as Error & { code?: string };
+  }
+  throw new Error('Idle-stop call resolved.');
+}
+
 describe('Worker environment routes', () => {
-  it('keeps the public surface registered when its backing owner is unavailable', async () => {
+  it('keeps list registered when its backing owner is unavailable', async () => {
     const app = new Hono<{ Variables: AuthVariables }>();
     app.use('*', async (context, next) => {
       context.set('actor', { kind: 'local', userId: 'usr_00000000-0000-7000-8000-000000000001' });
@@ -455,21 +433,13 @@ describe('Worker environment routes', () => {
     });
     await registerFamilyFixture({ app, operations: null });
 
-    for (const operation of ['worker-environment.list', 'worker-environment.idle-stop'] as const) {
-      const response = await app.request(
-        ...operationRequest(
-          operation,
-          { workspaceId: WORKSPACE_ID },
-          operation === 'worker-environment.idle-stop'
-            ? { body: JSON.stringify(IDLE_STOP_REQUEST) }
-            : {}
-        )
-      );
-      expect(response.status, await response.clone().text()).toBe(503);
-      await expect(response.json()).resolves.toMatchObject({
-        code: 'worker_environment_unavailable',
-      });
-    }
+    const response = await app.request(
+      ...operationRequest('worker-environment.list', { workspaceId: WORKSPACE_ID })
+    );
+    expect(response.status, await response.clone().text()).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      code: 'worker_environment_unavailable',
+    });
   });
 
   it('parses bounded list pagination before invoking the shared operation', async () => {

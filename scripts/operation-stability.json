@@ -1417,7 +1417,7 @@
     },
     "worker-environment.idle-stop": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "worker-environment.list": {
       "stability": "settled",

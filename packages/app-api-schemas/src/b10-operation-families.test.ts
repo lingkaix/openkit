@@ -10,10 +10,9 @@ import {
 } from './operation-definitions.js';
 
 describe('B10 family declarations', () => {
-  it('composes eight Worker environment, three administration and four App-update operations', () => {
+  it('composes seven Worker environment, three administration and four App-update operations', () => {
     expect(Object.keys(WORKER_ENVIRONMENT_OPERATION_DEFINITIONS).sort()).toEqual([
       'worker-environment.activate',
-      'worker-environment.idle-stop',
       'worker-environment.list',
       'worker-environment.prepare',
       'worker-environment.purge',

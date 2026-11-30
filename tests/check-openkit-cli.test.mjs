@@ -22,33 +22,6 @@ import { PROTOCOL_VERSION } from '../packages/protocol/dist/index.js';
 const repoRoot = fileURLToPath(new URL('../', import.meta.url));
 const bundlePath = 'skills/openkit-ops/scripts/openkit';
 
-test('committed CLI describes idle-stop offline with its exact App request contract', () => {
-  const result = spawnSync(
-    process.execPath,
-    [join(repoRoot, bundlePath), 'ops', 'describe', 'worker-environment.idle-stop', '--schema'],
-    {
-      cwd: tmpdir(),
-      encoding: 'utf8',
-      env: {},
-      timeout: 10_000,
-    }
-  );
-  assert.equal(result.error, undefined);
-  assert.equal(result.signal, null);
-  assert.equal(result.status, 0, result.stdout);
-  assert.equal(result.stderr, '');
-  const response = JSON.parse(result.stdout);
-  assert.equal(response.ok, true);
-  assert.equal(response.data.id, 'worker-environment.idle-stop');
-  assert.deepEqual(response.data.inputSchema.required.toSorted(), [
-    'expectedRevision',
-    'requestId',
-    'storageRef',
-    'workspaceId',
-  ]);
-  assert.equal(response.data.inputSchema.additionalProperties, false);
-});
-
 test('CLI drift check compares working-tree bytes and preserves the bundle and index', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-cli-drift-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -141,7 +141,7 @@ export interface OperationInvocationDependencies {
   readonly providerSubscriptionOperations?: Parameters<
     typeof createProviderSubscriptionOperationImplementations
   >[0];
-  /** Boot-bound environment owners; idle-stop stays unavailable without a qualified retirement owner. */
+  /** Boot-bound environment owners. Standalone idle-stop is not a v0.2.0 operation. */
   readonly workerEnvironmentServices?: Parameters<
     typeof createWorkerEnvironmentOperationImplementations
   >[0];
