@@ -586,7 +586,7 @@ Assistant admission, including Administration and pending-input continuation, us
 
 The centralized Workspace deletion retry guard accepts a currently usable server-admin bearer only when its canonical user is the original registry owner. The deletion route still validates the exact retained request, revision and confirmation; ordinary content reads remain denied after deletion begins.
 
-For an unexpected deletion failure, find `workspace.delete.recovery_required` in the process error log by Workspace ID and request ID. The event reports a safe error class and message; it does not copy exception text or paths. The public response remains `recovery_required`.
+For an unexpected deletion failure, find `workspace.delete.recovery_required` in the process error log by Workspace ID and request ID. For the deleted-Workspace recovery command, find `workspace.deleted-recover.recovery_required`. These events report a safe error class and message; they do not copy exception text or paths. The public response remains `recovery_required`.
 
 Deployment admins can edit `config/model-catalog.jsonc` in Settings Configuration to register models beyond the vendored inventory. Exact vendor/native-ID extension leaves override snapshot metadata and precede profile `modelMetadata`; catalog changes require restart and Codex subscription effective context remains capped at 256,000 tokens. The operator recipe is in the [DATA_ROOT manual](../../skills/openkit-ops/references/nanocore-data-root-config.en.md#model-not-in-modelsdev).
 

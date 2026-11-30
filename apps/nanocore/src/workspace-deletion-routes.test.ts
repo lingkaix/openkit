@@ -20,6 +20,7 @@ import {
   ApiCallError,
   parseWorkspaceSharingError,
 } from '../../../packages/core-client/src/index.js';
+import { asApiError } from './api-errors.js';
 import {
   createOpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
@@ -514,43 +515,49 @@ it('resumes an exact fenced request after its registry transition without ordina
   }
 });
 
-it.each([
-  {
-    kind: 'filesystem',
-    fail: (root: string, marker: string) => readFileSync(join(root, marker)),
-    diagnostic: {
-      errorClass: 'SystemError',
-      errorCode: 'ENOENT',
-      message: 'no such file or directory',
+it.each(
+  [
+    {
+      kind: 'filesystem',
+      fail: (root: string, marker: string) => readFileSync(join(root, marker)),
+      diagnostic: {
+        errorClass: 'SystemError',
+        errorCode: 'ENOENT',
+        message: 'no such file or directory',
+      },
     },
-  },
-  {
-    kind: 'control writer',
-    fail: (_root: string, marker: string) => {
-      throw Object.assign(new ControlStoreWorkerError('no-space', 'not-committed'), {
-        message: marker,
-      });
+    {
+      kind: 'control writer',
+      fail: (_root: string, marker: string) => {
+        throw Object.assign(new ControlStoreWorkerError('no-space', 'not-committed'), {
+          message: marker,
+        });
+      },
+      diagnostic: {
+        errorClass: 'ControlStoreWorkerError',
+        errorCode: 'no-space',
+        message: 'Control database writer failed.',
+      },
     },
-    diagnostic: {
-      errorClass: 'ControlStoreWorkerError',
-      errorCode: 'no-space',
-      message: 'Control database writer failed.',
+    {
+      kind: 'opaque',
+      fail: (_root: string, marker: string) => {
+        throw Object.assign(new TypeError(marker.repeat(1024)), { name: marker });
+      },
+      diagnostic: { errorClass: 'TypeError', message: 'Exception message withheld.' },
     },
-  },
-  {
-    kind: 'opaque',
-    fail: (_root: string, marker: string) => {
-      throw Object.assign(new TypeError(marker.repeat(1024)), { name: marker });
-    },
-    diagnostic: { errorClass: 'TypeError', message: 'Exception message withheld.' },
-  },
-])(
-  'logs a safe $kind deletion cause without changing the public failure',
-  async ({ fail, diagnostic }) => {
+  ].flatMap((fault) =>
+    ['phase write', 'request listing'].map((boundary) => ({ ...fault, boundary }))
+  )
+)(
+  'logs a safe $kind deletion cause from $boundary without changing the public failure',
+  async ({ fail, diagnostic, boundary }) => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-deletion-cause-'));
     const coreDb = openCoreDb(dataRoot);
     const originalWrite = writeWorkspaceDeletionRequest;
+    const originalList = deletionRequestOwner.listWorkspaceDeletionRequests;
     const phaseWrite = vi.spyOn(deletionRequestOwner, 'writeWorkspaceDeletionRequest');
+    const requestList = vi.spyOn(deletionRequestOwner, 'listWorkspaceDeletionRequests');
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       applyMigrations(coreDb);
@@ -568,10 +575,18 @@ it.each([
       });
       const requestId = randomUUID();
       const privateMarker = 'opaque-fixture-marker';
-      phaseWrite.mockImplementation((root, record) => {
-        if (record.requestId === requestId && record.phase === 'fenced') fail(root, privateMarker);
-        return originalWrite(root, record);
-      });
+      if (boundary === 'request listing') {
+        requestList.mockImplementation((root, workspaceId) => {
+          if (root === dataRoot && workspaceId === workspace.id) fail(root, privateMarker);
+          return originalList(root, workspaceId);
+        });
+      } else {
+        phaseWrite.mockImplementation((root, record) => {
+          if (record.requestId === requestId && record.phase === 'fenced')
+            fail(root, privateMarker);
+          return originalWrite(root, record);
+        });
+      }
       const response = await app.request(
         ...operationRequest(
           'workspace.delete',
@@ -586,12 +601,15 @@ it.each([
         )
       );
       expect(response.status).toBe(409);
-      const body = await response.json();
-      expect(body).toMatchObject({
-        code: 'recovery_required',
-        message: 'Workspace deletion state requires operator recovery.',
-      });
-      expect(JSON.stringify(body)).not.toContain(privateMarker);
+      const body = await response.text();
+      expect(body).toBe(
+        await asApiError(
+          'Workspace deletion state requires operator recovery.',
+          'recovery_required',
+          409
+        ).text()
+      );
+      expect(body).not.toContain(privateMarker);
       const messages = log.mock.calls.filter(
         ([event]) => event === 'workspace.delete.recovery_required'
       );
@@ -608,7 +626,122 @@ it.each([
       expect(JSON.stringify(log.mock.calls)).not.toContain(privateMarker);
     } finally {
       log.mockRestore();
+      requestList.mockRestore();
       phaseWrite.mockRestore();
+      coreDb.sqlite.close();
+      await shutdownControlStoreWorkerClient();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  }
+);
+
+it.each(['before request creation', 'after Core begin'] as const)(
+  'releases a deletion freeze after an unreadable final request listing %s',
+  async (boundary) => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-deletion-freeze-read-fault-'));
+    const coreDb = openCoreDb(dataRoot);
+    const originalWrite = writeWorkspaceDeletionRequest;
+    const originalList = deletionRequestOwner.listWorkspaceDeletionRequests;
+    const phaseWrite = vi.spyOn(deletionRequestOwner, 'writeWorkspaceDeletionRequest');
+    const requestList = vi.spyOn(deletionRequestOwner, 'listWorkspaceDeletionRequests');
+    try {
+      applyMigrations(coreDb);
+      await openAdmittedTestNanoHost(coreDb);
+      const ownerUserId = ensureLocalUser(coreDb);
+      const store = new FsStore({ dataRoot });
+      const workspace = await store.createWorkspace('Deletion freeze read fault');
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: workspace.id });
+      const app = createApp({
+        coreDb,
+        dataRoot,
+        mode: 'local',
+        store,
+        turnExecutor: new SimulatedTurnExecutor({ coreDb }),
+        releaseIdentity: {
+          releaseTag: null,
+          sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        },
+      });
+      const client = getControlStoreWorkerClient();
+      const tryFreeze = client.tryFreezeWorkspace.bind(client);
+      const freezeProbe = vi.spyOn(client, 'tryFreezeWorkspace');
+      let acquired = false;
+      let releases = 0;
+      freezeProbe.mockImplementation((root, workspaceId, inspect) => {
+        const result = tryFreeze(root, workspaceId, inspect);
+        if (workspaceId === workspace.id && result.status === 'frozen') {
+          acquired = true;
+          const release = result.release;
+          vi.spyOn(result, 'release').mockImplementation(() => {
+            releases++;
+            release();
+          });
+        }
+        return result;
+      });
+      const requestId = randomUUID();
+      const remove = (id = requestId) =>
+        app.request(
+          ...operationRequest(
+            'workspace.delete',
+            { workspaceId: workspace.id },
+            {
+              body: JSON.stringify({
+                confirmation: `permanently-delete-workspace:${workspace.id}:1`,
+                expectedRegistryRevision: 1,
+                requestId: id,
+              }),
+            }
+          )
+        );
+      let unreadable = false;
+      phaseWrite.mockImplementation((root, record) => {
+        const result = originalWrite(root, record);
+        if (record.requestId === requestId && record.phase === 'exported') {
+          unreadable = true;
+          throw new Error('Injected advance failure after Core begin.');
+        }
+        return result;
+      });
+      requestList.mockImplementation((root, workspaceId) => {
+        if (
+          root === dataRoot &&
+          workspaceId === workspace.id &&
+          (unreadable || (boundary === 'before request creation' && acquired))
+        ) {
+          throw new Error('Injected retained request listing failure.');
+        }
+        return originalList(root, workspaceId);
+      });
+      try {
+        const failure = await remove();
+        expect(failure.status).toBe(409);
+        expect(await failure.text()).toBe(
+          await asApiError(
+            'Workspace deletion state requires operator recovery.',
+            'recovery_required',
+            409
+          ).text()
+        );
+      } finally {
+        phaseWrite.mockRestore();
+        requestList.mockRestore();
+        freezeProbe.mockRestore();
+      }
+      const retained = originalList(dataRoot, workspace.id);
+      expect(retained.map(({ phase }) => phase)).toEqual(
+        boundary === 'after Core begin' ? ['exported'] : []
+      );
+      expect(client.isWorkspaceMutationClosed(dataRoot, workspace.id, 'capture')).toBe(true);
+      expect((await remove(randomUUID())).status).toBe(409);
+      expect(originalList(dataRoot, workspace.id)).toEqual(retained);
+      const retried = await remove();
+      expect(retried.status).toBe(200);
+      expect(await retried.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
+      expect(releases).toBe(1);
+    } finally {
+      phaseWrite.mockRestore();
+      requestList.mockRestore();
       coreDb.sqlite.close();
       await shutdownControlStoreWorkerClient();
       rmSync(dataRoot, { recursive: true, force: true });
@@ -2303,19 +2436,39 @@ it('preserves private Thread ownership only through the exact current deletion r
       workspaceId: workspace.id,
       backupId: request.recoveryBackupId!,
     });
-    const wrongRequest = await app.request(
-      ...operationRequest(
-        'workspace.deleted-recover',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            deletionRequestId: '00000000-0000-4000-8000-000000000975',
-            requestId: randomUUID(),
-          }),
-        }
-      )
-    );
-    expect(wrongRequest.status).toBe(409);
+    const wrongRecoveryId = randomUUID();
+    const recoveryLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const wrongRequest = await app.request(
+        ...operationRequest(
+          'workspace.deleted-recover',
+          { workspaceId: workspace.id },
+          {
+            body: JSON.stringify({
+              deletionRequestId: '00000000-0000-4000-8000-000000000975',
+              requestId: wrongRecoveryId,
+            }),
+          }
+        )
+      );
+      expect(wrongRequest.status).toBe(409);
+      expect(await wrongRequest.text()).toBe(
+        await asApiError(
+          'Deleted Workspace recovery requires operator inspection.',
+          'recovery_required',
+          409
+        ).text()
+      );
+      expect(recoveryLog).toHaveBeenCalledWith('workspace.deleted-recover.recovery_required', {
+        workspaceId: workspace.id,
+        requestId: wrongRecoveryId,
+        errorClass: 'SystemError',
+        errorCode: 'ENOENT',
+        message: 'no such file or directory',
+      });
+    } finally {
+      recoveryLog.mockRestore();
+    }
     expect(existsSync(join(dataRoot, 'workspaces', workspace.id))).toBe(false);
     expect(readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId)).toEqual(request);
     expect(

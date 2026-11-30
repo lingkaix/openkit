@@ -149,6 +149,11 @@ export function createWorkspaceDeletionOperationImplementations(
           workspaceId: value.workspaceId,
         };
         const existing = selectDeletionRequest(deletionInput, false);
+        const client = getControlStoreWorkerClient();
+        const origin = {
+          deletionRequestId: value.requestId,
+          revision: value.expectedRegistryRevision,
+        };
         let freeze: WorkspaceFrozenAdmission | undefined;
         if (!existing || !['blocked', 'cleaned'].includes(existing.phase)) {
           let storageRefused = false;
@@ -188,27 +193,9 @@ export function createWorkspaceDeletionOperationImplementations(
               ...(existing ? { deletionRequest: existing } : {}),
             });
           };
-          const admitted =
-            existing &&
-            getControlStoreWorkerClient().isWorkspaceMutationClosed(
-              dataRoot,
-              value.workspaceId,
-              'capture'
-            )
-              ? getControlStoreWorkerClient().tryResumeWorkspaceRecovery(
-                  dataRoot,
-                  value.workspaceId,
-                  {
-                    deletionRequestId: existing.requestId,
-                    revision: existing.expectedRegistryRevision,
-                  },
-                  inspect
-                )
-              : getControlStoreWorkerClient().tryFreezeWorkspace(
-                  dataRoot,
-                  value.workspaceId,
-                  inspect
-                );
+          const admitted = client.isWorkspaceMutationClosed(dataRoot, value.workspaceId, 'capture')
+            ? client.tryResumeWorkspaceRecovery(dataRoot, value.workspaceId, origin, inspect)
+            : client.tryFreezeWorkspace(dataRoot, value.workspaceId, inspect);
           if (admitted.status !== 'frozen') {
             if (storageRefused) refuseWorkerStorageDeletion(deletionInput, existing);
             throw new OperationError(
@@ -246,36 +233,40 @@ export function createWorkspaceDeletionOperationImplementations(
           context.observeSuccessStatus?.(result.status);
           return result.body;
         } finally {
-          if (
-            freeze &&
-            getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, value.workspaceId, freeze)
-          ) {
-            const retained = listWorkspaceDeletionRequests(dataRoot, value.workspaceId).find(
-              (r) => r.requestId === value.requestId
-            );
-            if (retained && retained.phase !== 'blocked')
-              getControlStoreWorkerClient().restoreWorkspaceRecoveryClosed(
-                dataRoot,
-                value.workspaceId,
-                {
-                  deletionRequestId: retained.requestId,
-                  revision: retained.expectedRegistryRevision,
+          if (freeze) {
+            try {
+              if (client.ownsWorkspaceFreeze(dataRoot, value.workspaceId, freeze)) {
+                // An unreadable request may already own a durable cut. Keep only the exact retry
+                // exclusion, even if the fault preceded request creation.
+                let recoveryOrigin: typeof origin | undefined = origin;
+                try {
+                  const retained = listWorkspaceDeletionRequests(dataRoot, value.workspaceId).find(
+                    (r) => r.requestId === value.requestId
+                  );
+                  recoveryOrigin =
+                    retained && retained.phase !== 'blocked'
+                      ? {
+                          deletionRequestId: retained.requestId,
+                          revision: retained.expectedRegistryRevision,
+                        }
+                      : undefined;
+                } finally {
+                  if (recoveryOrigin)
+                    client.restoreWorkspaceRecoveryClosed(
+                      dataRoot,
+                      value.workspaceId,
+                      recoveryOrigin
+                    );
                 }
-              );
-            freeze.release();
+              }
+            } finally {
+              freeze.release();
+            }
           }
         }
       } catch (error) {
         if (error instanceof OperationError) throw error;
-        try {
-          console.error('workspace.delete.recovery_required', {
-            workspaceId: value.workspaceId,
-            requestId: value.requestId,
-            ...workspaceDeletionCause(error),
-          });
-        } catch {
-          // Process diagnostics must not change the recovery refusal.
-        }
+        logWorkspaceDeletionCause('workspace.delete', value, error);
         throw recoveryRequired();
       }
     },
@@ -307,6 +298,7 @@ export function createWorkspaceDeletionOperationImplementations(
         });
       } catch (error) {
         if (error instanceof OperationError) throw error;
+        logWorkspaceDeletionCause('workspace.deleted-recover', value, error);
         throw new OperationError(
           'recovery_required',
           'Deleted Workspace recovery requires operator inspection.',
@@ -1004,12 +996,7 @@ function selectDeletionRequest(
   },
   create = true
 ): WorkspaceDeletionRequestRecord | undefined {
-  let records: WorkspaceDeletionRequestRecord[];
-  try {
-    records = listWorkspaceDeletionRequests(input.dataRoot, input.workspaceId);
-  } catch {
-    throw recoveryRequired();
-  }
+  const records = listWorkspaceDeletionRequests(input.dataRoot, input.workspaceId);
   const nonterminal = records.filter((record) => !isTerminalWorkspaceDeletionRequest(record));
   if (nonterminal.length > 1) {
     throw recoveryRequired();
@@ -1397,6 +1384,23 @@ function requireWorkerStorageAbsence(
 ): void {
   if (!workerStorageAbsenceProved(input.coreDb, input.workspaceId))
     refuseWorkerStorageDeletion(input, request);
+}
+
+/** Emits operator diagnostics without changing an operation's existing recovery refusal. */
+function logWorkspaceDeletionCause(
+  operation: 'workspace.delete' | 'workspace.deleted-recover',
+  { workspaceId, requestId }: { workspaceId: string; requestId: string },
+  error: unknown
+): void {
+  try {
+    console.error(`${operation}.recovery_required`, {
+      workspaceId,
+      requestId,
+      ...workspaceDeletionCause(error),
+    });
+  } catch {
+    // Process diagnostics must not change the recovery refusal.
+  }
 }
 
 /** Projects bounded diagnostic text without copying exception names, messages, paths or causes. */

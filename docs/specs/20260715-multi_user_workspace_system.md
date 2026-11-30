@@ -120,6 +120,8 @@ Under [Online Workspace Snapshots And Recovery](../decisions/20261027-online_wor
 6. **Registry tombstone (`deleted`)**: In one Core transaction, compare-and-set `workspace_registry` from `deleting` to `deleted`, increment `revision` once, retain `originalOwnerUserId`'s `active` membership row as non-authorizing historical lineage, mark all other active memberships `removed`, revoke all `pending` invitations, append the terminal deletion `AuditEvent`, and write the terminal command receipt (reserving the original Workspace ID and recovery owner on the `deleted` tombstone), then bind `terminalAuditEventId` and `commandReceiptKey` and record phase `deleted`.
 7. **Staging and affected owner cleanup (`cleaned`)**. Record cleaned only after the original deletion step proves removal of its staged tree, disposition of its fenced Worker refs, purge of duplicated Workspace payloads, and invalidation of live links at affected owners. Keep independently retained Discord history with inert links. An unavailable required owner leaves cleanup incomplete on that step.
 
+If the final request read fails, NanoCore releases the live freeze owner but keeps capture closed for the same request. Once the read works, the caller can retry the exact command under current authority.
+
 If an unexpected exception escapes deletion, NanoCore returns the standard `recovery_required` error. It records the request identity, error class and a bounded, content-free message in process diagnostics. It uses known failure categories and withholds unclassified exception text. A diagnostic failure does not change the response or the retained deletion state.
 
 ## Authority And Ownership
