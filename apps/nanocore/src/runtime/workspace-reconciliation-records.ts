@@ -13,11 +13,12 @@ export { listWorkspaceReconciliationRecords } from './workspace-reconciliation-r
 
 import { createHash } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceReconciliationRecord } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
+import { assertCanonicalDirectory, readCanonicalFile } from '@openkit/storage';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import type { FsStore } from '../lib/store.js';
 import { readProduct } from '../storage/control-store-product-records.js';
@@ -25,15 +26,15 @@ import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { AgentSessionRecordSchema } from '../storage/workspace-file-records.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
-import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
+import { readNanoHostOriginalSandboxBinding } from './nanohost-harness-records.js';
 import {
   getWorkerBackendSession,
   type WorkerBackendSessionRecord,
 } from './worker-backend-session-records.js';
-import { getWorkerStorageBindingForSandbox } from './worker-storage-binding-records.js';
 import { workerStorageScopeDigest } from './worker-storage-bindings.js';
 import { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
 import {
+  RawWorkspaceCaptureV1Schema,
   readRawWorkspaceCapture,
   readWorkspaceCollection,
   type WorkspaceCollectionIdentity,
@@ -79,14 +80,40 @@ function workspaceCapturePath(dataRoot: string, workspaceId: string, collectionI
   );
 }
 
-/** Reads an exact raw source directory. Only a missing directory supplies absence. */
-function readWorkspaceCaptureMetadata(dataRoot: string, workspaceId: string, collectionId: string) {
-  return lstat(workspaceCapturePath(dataRoot, workspaceId, collectionId)).catch(
-    (error: NodeJS.ErrnoException) => {
+/** Reads the retained source binding, not candidate bytes or current attachment authority. */
+async function readWorkspaceCaptureMetadata(
+  dataRoot: string,
+  workspaceId: string,
+  collectionId: string
+) {
+  const root = workspaceCapturePath(dataRoot, workspaceId, collectionId);
+  for (const path of [
+    join(dataRoot, 'workspaces', workspaceId),
+    dirname(dirname(dirname(root))),
+    dirname(dirname(root)),
+    dirname(root),
+    root,
+  ]) {
+    const metadata = await lstat(path).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return null;
       throw error;
-    }
+    });
+    if (!metadata) return null;
+    assertCanonicalDirectory(path);
+  }
+  const path = join(root, 'collection.json');
+  const metadata = await lstat(path);
+  if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 65_536)
+    throw new Error('Workspace capture source metadata is invalid.');
+  const bytes = readCanonicalFile(path);
+  if (bytes.length > 65_536) throw new Error('Workspace capture source metadata is too large.');
+  const source = readRetainedV1(
+    JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes)),
+    (value) => RawWorkspaceCaptureV1Schema.parse(value)
   );
+  if (source.identity.workspaceId !== workspaceId || source.identity.collectionId !== collectionId)
+    throw new Error('Workspace capture source lineage conflicts.');
+  return source.identity;
 }
 
 /** Checks exact raw source presence without acquiring publication authority. */
@@ -116,13 +143,13 @@ export function listExportableWorkspaceReconciliationRecords(
 
 /** Derives original capture lineage from admitted records, never replacement attachment state. */
 function originalCaptureIdentity(
+  coreDb: CoreDb,
   db: WorkspaceDb,
   anchor: WorkerBackendSessionRecord,
   retained: AgentEnvironmentPackage,
+  identity: WorkspaceCollectionIdentity,
   store?: FsStore
-): Omit<WorkspaceCollectionIdentity, 'collectionId' | 'attachmentGeneration'> & {
-  historicalGeneration: number | undefined;
-} {
+): WorkspaceCollectionIdentity {
   // Callers supply the exact snapshot and anchor from their validated owning readers.
   if (
     retained.snapshotId !== anchor.packageSnapshotId ||
@@ -142,7 +169,16 @@ function originalCaptureIdentity(
   const turn = readProduct(db.sqlite, owner, 'turn', anchor.turnId)?.record;
   const slot = (retained.extensions.openkit as { workerStorage?: { workSlotRef?: string } })
     .workerStorage?.workSlotRef;
-  const original = session.retainedStorage;
+  const original = requireNanoHostObservation(coreDb, (sqlite) =>
+    readNanoHostOriginalSandboxBinding(
+      { sqlite },
+      {
+        storageRef: identity.storageRef,
+        workSlotRef: identity.workSlot,
+        attachmentGeneration: identity.attachmentGeneration,
+      }
+    )
+  );
   if (
     !turn ||
     turn.threadId !== anchor.threadId ||
@@ -153,21 +189,27 @@ function originalCaptureIdentity(
     session.threadId !== anchor.threadId ||
     session.agentId !== retained.agent.agentId ||
     !original ||
-    original.workSlotRef !== slot
+    identity.workspaceId !== anchor.workspaceId ||
+    identity.threadId !== anchor.threadId ||
+    identity.turnId !== anchor.turnId ||
+    identity.agentSessionId !== anchor.agentSessionId ||
+    identity.packageSnapshotId !== anchor.packageSnapshotId ||
+    identity.workSlot !== slot ||
+    identity.scopeDigest !== workerStorageScopeDigest(anchor.workspaceId) ||
+    identity.sandboxId !== original.sandboxId ||
+    original.retirementTarget.runtimeTargetId !== anchor.runtimeTargetId ||
+    original.retirementTarget.deploymentId !== anchor.deploymentId ||
+    original.retirementTarget.originHostEpochId !== anchor.originPhysicalEpoch ||
+    !original.contributors.some(
+      (contributor) =>
+        contributor.workspaceId === identity.workspaceId &&
+        contributor.threadId === identity.threadId &&
+        contributor.workSlotRef === identity.workSlot &&
+        contributor.attachmentGeneration === identity.attachmentGeneration
+    )
   )
-    throw new Error('Workspace capture original AgentSession attachment is unavailable.');
-  return {
-    workspaceId: anchor.workspaceId,
-    threadId: anchor.threadId,
-    turnId: anchor.turnId,
-    agentSessionId: anchor.agentSessionId,
-    packageSnapshotId: anchor.packageSnapshotId,
-    storageRef: original.storageRef,
-    workSlot: original.workSlotRef,
-    historicalGeneration: original.attachmentGeneration,
-    scopeDigest: workerStorageScopeDigest(anchor.workspaceId),
-    sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
-  };
+    throw new Error('Workspace capture original placement is unavailable or changed.');
+  return identity;
 }
 
 /**
@@ -211,9 +253,7 @@ export async function hasPendingWorkspaceCapture(
   )
     throw new Error('Workspace capture recovery scope conflicts.');
   const records = listWorkspaceReconciliationRecords(db, db.workspaceId);
-  let original: ReturnType<typeof originalCaptureIdentity> | undefined;
-  let fullOwner: WorkerBackendSessionRecord | undefined =
-    'backendLineage' in anchor ? anchor : undefined;
+  let fullOwner: WorkerBackendSessionRecord | undefined;
   let blocked = false;
   for (const collectionId of workspaceCaptureCollectionIds(anchor.packageSnapshotId)) {
     const prior = records.find((row) => row.id === `wrr_capture_${collectionId}`);
@@ -241,61 +281,39 @@ export async function hasPendingWorkspaceCapture(
       ).some((key) => anchor[key] !== undefined && owner[key] !== anchor[key])
     )
       throw new Error('Workspace capture original backend owner is unavailable or changed.');
-    if (!original) {
-      environmentPackage ??= requireAgentEnvironmentPackageSnapshot(
-        db,
-        anchor.workspaceId,
-        anchor.packageSnapshotId
-      ).snapshot;
-      original = originalCaptureIdentity(db, fullOwner!, environmentPackage, store);
-    }
-    const { historicalGeneration, ...lineage } = original;
-    const expected = { ...lineage, collectionId };
+    environmentPackage ??= requireAgentEnvironmentPackageSnapshot(
+      db,
+      anchor.workspaceId,
+      anchor.packageSnapshotId
+    ).snapshot;
     const retained = db.sqlite
       .prepare(
-        'SELECT schema_version AS schemaVersion, identity_json AS identity FROM workspace_snapshot_collections WHERE workspace_id=? AND storage_ref=? AND work_slot=? AND collection_id=?'
+        'SELECT schema_version AS schemaVersion, identity_json AS identity FROM workspace_snapshot_collections WHERE workspace_id=? AND collection_id=? LIMIT 2'
       )
-      .get(expected.workspaceId, expected.storageRef, expected.workSlot, collectionId) as
-      | { schemaVersion: unknown; identity: string }
-      | undefined;
+      .all(anchor.workspaceId, collectionId) as Array<{ schemaVersion: unknown; identity: string }>;
+    if (retained.length > 1)
+      throw new Error('Workspace capture retained original identity is ambiguous.');
     const recorded = prior
       ? WorkspaceCollectionIdentitySchema.parse(prior.backendHandleSummary.identity)
-      : retained
-        ? readRetainedV1(retained, () =>
-            WorkspaceCollectionIdentitySchema.parse(JSON.parse(retained.identity))
+      : retained[0]
+        ? readRetainedV1(retained[0], () =>
+            WorkspaceCollectionIdentitySchema.parse(JSON.parse(retained[0]!.identity))
           )
-        : undefined;
-    let attachmentGeneration = recorded?.attachmentGeneration;
-    if (recorded) {
-      const { attachmentGeneration: _generation, ...coordinates } = recorded;
-      if (!isDeepStrictEqual(coordinates, expected))
-        throw new Error('Workspace capture retained original identity conflicts.');
-    } else {
-      const hold = requireNanoHostObservation(coreDb, (sqlite) =>
-        getWorkerStorageBindingForSandbox({ sqlite }, owner)
-      );
-      if (hold) {
-        if (
-          hold.storageRef !== expected.storageRef ||
-          hold.scopeDigest !== expected.scopeDigest ||
-          hold.workspaceId !== expected.workspaceId ||
-          hold.runtimeTargetId !== owner.runtimeTargetId ||
-          hold.deploymentId !== owner.deploymentId ||
-          !hold.contributors.some(
-            (contributor) =>
-              contributor.threadId === owner.threadId &&
-              contributor.workSlotRef === expected.workSlot &&
-              contributor.attachmentGeneration === hold.attachmentGeneration
-          )
-        )
-          throw new Error('Workspace capture original writer is unavailable or changed.');
-        attachmentGeneration = hold.attachmentGeneration;
-      } else {
-        // Older raw-only records are still addressable by their original recorded lineage.
-        attachmentGeneration = historicalGeneration;
-      }
-    }
-    const identity = WorkspaceCollectionIdentitySchema.parse({ ...expected, attachmentGeneration });
+        : metadata;
+    if (
+      !recorded ||
+      recorded.collectionId !== collectionId ||
+      (metadata && !isDeepStrictEqual(metadata, recorded))
+    )
+      throw new Error('Workspace capture retained original identity conflicts.');
+    const identity = originalCaptureIdentity(
+      coreDb,
+      db,
+      owner,
+      environmentPackage,
+      recorded,
+      store
+    );
     const source = await readRawWorkspaceCapture(db.dataRoot, identity);
     const receipt = readWorkspaceCollection(db, identity);
     if (

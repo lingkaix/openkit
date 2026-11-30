@@ -5,7 +5,6 @@ import {
   WorkspaceReconciliationRecordSchema,
 } from '@openkit/app-api-schemas';
 import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
-import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import { workerStorageScopeDigest } from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
@@ -125,7 +124,7 @@ export function persistWorkspaceReconciliationRecordV1(
  * Links arrived source to existing restricted evidence and recovery authority, without accepting capture.
  * @param db Admitted owning Workspace connection.
  * @param anchor Exact original durable backend anchor.
- * @param value Original attachment identity, derived by its caller from owned lineage.
+ * @param value Original attachment identity, checked against the A6 placement by the recovery or idle-claim caller; physical names confer no authority.
  * @param source Verified immutable raw source, or null when publication remains incomplete.
  * @returns Existing recovery decision or a requires-human record that retains the backend.
  * @throws For conflicting source, original lineage, materialization, or retained recovery authority.
@@ -146,7 +145,6 @@ export function recordWorkspaceCaptureRecovery(
     identity.agentSessionId !== anchor.agentSessionId ||
     identity.packageSnapshotId !== anchor.packageSnapshotId ||
     identity.scopeDigest !== workerStorageScopeDigest(anchor.workspaceId) ||
-    identity.sandboxId !== nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) ||
     !['turn-end', 'release', 'successor'].some(
       (boundary) => identity.collectionId === `${boundary}-${hash}`
     ) ||

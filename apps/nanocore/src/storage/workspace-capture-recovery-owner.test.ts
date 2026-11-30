@@ -4,10 +4,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import * as storage from '@openkit/storage';
+import Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
 import { publishWorkspaceCapture as acceptWorkspaceCapture } from '../runtime/workspace-capture-publication.js';
@@ -27,7 +28,7 @@ import {
 } from '../runtime/workspace-snapshot-chain.js';
 import {
   currentAdmittedTestNanoHostOwner,
-  reopenAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
@@ -49,10 +50,13 @@ import {
   openCoreDb,
   openWorkspaceDb,
   openWorkspaceReadDb,
+  serverStoragePath,
   type WorkspaceDb,
 } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { WorkspaceCaptureAnchorSchema } from './workspace-capture-codecs.js';
+import { applyWorkspaceCaptureInDb } from './workspace-capture-native.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 // Existing instrument wraps the real Worker and observes its actual SQLite FULL COMMIT.
@@ -134,7 +138,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'capture-recovery-owner'),
     observedAt: timestamp,
   });
   const entry = await createTestQueueEntry(coreDb, {
@@ -198,6 +202,27 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
       authorizeContributor,
       isCurrentAttempt: () =>
         requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+      // Explicit metadata exercises A4's writer, not provider delivery or physical retirement.
+      placement: {
+        createOperationId: 'capture-owner-create',
+        createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+        createPrincipalRef: 'capture-owner-principal',
+        createDeadline: '2099-09-10T01:00:00.000Z',
+        providerGatewayRef: 'capture-owner-gateway',
+        providerWorkspace: 'capture-owner-workspace',
+        providerMappingVersion: 1,
+        providerRequestUuid: null,
+        projection: {
+          sandboxBindingRef: 'capture-owner-sandbox-binding',
+          sandboxIntegrationBindingRef: 'capture-owner-integration-binding',
+          sandboxCompatibilityKey: `sha256:${'1'.repeat(64)}`,
+          imageDigest: `sha256:${'2'.repeat(64)}`,
+          environmentClass: 'fixture',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      },
     }
   );
   const workSlot = (pkg.extensions.openkit as { workerStorage: { workSlotRef: string } })
@@ -243,7 +268,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     scopeDigest: binding.scopeDigest,
     workSlot,
     attachmentGeneration: binding.attachmentGeneration,
-    sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+    sandboxId: binding.sandboxId,
     collectionId: `turn-end-${packageHash}`,
   };
   const baselineIdentity = { ...identity, collectionId: 'baseline' };
@@ -268,7 +293,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
       byteLength: bytes.length,
     },
   });
-  return { root, coreDb, db, store, pkg, anchor, identity, bytes, source };
+  return { root, coreDb, db, store, pkg, anchor, identity, bytes, source, target };
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -423,6 +448,68 @@ it('normalizes original recovery from actual attachment proof and resolves only 
   expect(readWorkspaceCollection(reader, f.identity)).toEqual(receipt);
 });
 
+it('recovers original capture after target closure and Native owner shutdown/reopen', async () => {
+  const f = await fixture();
+  await transitionTestNativeRuntimeTargetFields('close', f.coreDb, {
+    targetId: f.target.targetId,
+    closedGeneration: f.target.connectionGeneration,
+    authoritativeGeneration: null,
+    observedAt: timestamp,
+  });
+  await shutdownControlStoreWorkerClient();
+  await openAdmittedTestNanoHost(f.coreDb);
+  expect(await hasPendingWorkspaceCapture(f.coreDb, f.db, f.anchor)).toBe(true);
+  expect(listWorkspaceReconciliationRecords(f.db, f.db.workspaceId)[0]).toMatchObject({
+    backendHandleSummary: { identity: f.identity, candidateDigest: f.source.result.sha256 },
+  });
+  expect(await readRawWorkspaceCapture(f.root, f.identity)).toEqual(f.source);
+});
+
+it('refuses an unadmitted backend binding before reading capture bytes or publishing recovery', async () => {
+  const f = await fixture();
+  const before = rows(f.db);
+  const read = vi.spyOn(storage, 'readCanonicalFile');
+  try {
+    await expect(
+      hasPendingWorkspaceCapture(f.coreDb, f.db, {
+        ...f.anchor,
+        sandboxBindingRef: 'unadmitted-original-binding',
+      })
+    ).rejects.toThrow();
+    expect(read.mock.calls.filter(([path]) => path.endsWith('/complete'))).toHaveLength(0);
+    expect(rows(f.db)).toEqual(before);
+  } finally {
+    read.mockRestore();
+  }
+});
+
+it('refuses capture recovery for another Sandbox at the native recovery owner', async () => {
+  const f = await fixture();
+  const before = rows(f.db);
+  const native = new Database(serverStoragePath(f.root, 'nanohost'), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  try {
+    expect(() =>
+      applyWorkspaceCaptureInDb(
+        f.db,
+        {
+          action: 'recover',
+          anchor: WorkspaceCaptureAnchorSchema.strip().parse(f.anchor),
+          identity: { ...f.identity, sandboxId: testEntityId('sbx', 'foreign-capture-owner') },
+          source: null,
+        },
+        null,
+        { core: f.coreDb, native }
+      )
+    ).toThrow('Workspace capture original placement is unavailable or changed.');
+    expect(rows(f.db)).toEqual(before);
+  } finally {
+    native.close();
+  }
+});
+
 it('rolls back the complete recovery index on late native refusal while retaining original raw evidence', async () => {
   const f = await fixture();
   await shutdownControlStoreWorkerClient();
@@ -430,7 +517,8 @@ it('rolls back the complete recovery index on late native refusal while retainin
     BEGIN SELECT RAISE(ABORT, 'capture recovery publication fault'); END`);
   const before = rows(f.db);
   const raw = rawBytes(f);
-  await reopenAdmittedTestNanoHost(f.coreDb);
+  // Recovery now joins the original Core proof peer as well as NanoHost after shutdown.
+  await openAdmittedTestNanoHost(f.coreDb);
   await openNative(f);
   // Definite native constraint is redacted; original Main READONLY is the intended pre-move RED.
   await expect(hasPendingWorkspaceCapture(f.coreDb, f.db, f.anchor)).rejects.toMatchObject({
@@ -549,7 +637,7 @@ it('retains the exact large source through native admission BUSY and discovers r
 
   // Workspace Synchronization recovers the preserved original source. It does
   // not recollect bytes, accept the failed publication or advance its cursor.
-  await reopenAdmittedTestNanoHost(f.coreDb);
+  await openAdmittedTestNanoHost(f.coreDb);
   expect(await hasPendingWorkspaceCapture(f.coreDb, reader, f.anchor)).toBe(true);
   const records = listWorkspaceReconciliationRecords(reader, reader.workspaceId);
   expect(records).toHaveLength(1);
