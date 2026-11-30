@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { z } from 'zod';
 import {
+  readBreakingAllowances,
   semanticDigest,
   validateEvolution,
   validateHistory,
@@ -141,6 +142,129 @@ test('the real Git history rejects rewritten settled digests and forgotten tombs
     assert.throws(() => validateHistory(root, snapshot({})), /identity removed/);
     assert.throws(() => validateHistory(root, initial), /reused/);
     validateHistory(root, retired);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const digestOf = (hex) => `sha256:${hex.repeat(64 / hex.length)}`;
+const breakingEntry = (from, to, reason) => `- \`work.read\` \`${from}\` → \`${to}\` — ${reason}`;
+const withNewline = (text) => (text.endsWith('\n') ? text : `${text}\n`);
+
+test('one exact breaking-list line allows that settled digest change and no other settled change', () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-breaking-list-'));
+  const draft = join(root, 'release-notes/v0.2.0-breaking-list.txt');
+  const notes = join(root, 'release-notes/v0.2.0.md');
+  mkdirSync(join(root, 'release-notes'));
+  const next = digestOf('0');
+  const other = digestOf('1');
+  const mid = digestOf('2');
+  const end = digestOf('3');
+  const check = (from, to) =>
+    validateEvolution(
+      snapshot({ 'work.read': from }),
+      snapshot({ 'work.read': to }),
+      readBreakingAllowances(root)
+    );
+  try {
+    writeFileSync(
+      draft,
+      `# Draft of ### Breaking operation changes; copied into release-notes/v0.2.0.md at publishing commit C (R1)\n${breakingEntry(digest, next, 'field type changed')}\n`
+    );
+    check(settled(), { ...settled(), digest: next });
+    for (const text of [
+      breakingEntry(digest, next, ''),
+      breakingEntry(digest, next, '   '),
+      breakingEntry(other, next, 'wrong old digest'),
+      breakingEntry(digest, other, 'wrong new digest'),
+      '# comment only\n',
+    ]) {
+      writeFileSync(draft, withNewline(text));
+      assert.throws(() => check(settled(), { ...settled(), digest: next }), /contract changed/);
+    }
+    writeFileSync(draft, `${breakingEntry(digest, next, 'field type changed')}\n`);
+    assert.throws(
+      () => check(settled(), { stability: 'release-coupled', state: 'active' }),
+      /contract changed/
+    );
+    assert.throws(
+      () =>
+        validateEvolution(
+          snapshot({ 'work.read': settled() }),
+          snapshot({}),
+          readBreakingAllowances(root)
+        ),
+      /identity removed/
+    );
+    assert.throws(() => check(settled('deprecated'), settled()), /reversed/);
+    writeFileSync(draft, `${breakingEntry(digest, mid, 'first change')}\n`);
+    check(settled(), { ...settled(), digest: mid });
+    assert.throws(
+      () => check({ ...settled(), digest: mid }, { ...settled(), digest: end }),
+      /contract changed/
+    );
+    writeFileSync(
+      draft,
+      `${breakingEntry(digest, mid, 'first change')}\n${breakingEntry(mid, end, 'second change')}\n`
+    );
+    check({ ...settled(), digest: mid }, { ...settled(), digest: end });
+    writeFileSync(draft, '# header only\n');
+    writeFileSync(
+      notes,
+      `## Changes since the previous candidate\n\n### Other\n\n${breakingEntry(digest, next, 'wrong section')}\n\n### Breaking operation changes\n\n${breakingEntry(digest, next, 'listed in the notes')}\n\n## Known issues\n\nNone.\n`
+    );
+    check(settled(), { ...settled(), digest: next });
+    writeFileSync(
+      notes,
+      `## Changes since the previous candidate\n\n### Other\n\n${breakingEntry(digest, next, 'wrong section')}\n\n## Known issues\n\nNone.\n`
+    );
+    assert.throws(() => check(settled(), { ...settled(), digest: next }), /contract changed/);
+    writeFileSync(draft, `${breakingEntry(digest, next, 'draft still counts')}\n`);
+    check(settled(), { ...settled(), digest: next });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the v0.2.0 tag closes the breaking list for a later snapshot transition', () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-breaking-window-'));
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { stdio: 'pipe' });
+  const next = digestOf('ab');
+  const later = digestOf('cd');
+  try {
+    git('init', '--initial-branch=main');
+    mkdirSync(join(root, 'scripts'));
+    mkdirSync(join(root, 'release-notes'));
+    const commit = (value, list) => {
+      writeFileSync(join(root, 'scripts/operation-stability.json'), JSON.stringify(value));
+      writeFileSync(join(root, 'release-notes/v0.2.0-breaking-list.txt'), list);
+      git('add', '.');
+      git(
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.test',
+        'commit',
+        '-m',
+        'fixture'
+      );
+    };
+    const initial = snapshot({ 'work.read': settled() });
+    const altered = snapshot({ 'work.read': { ...settled(), digest: next } });
+    const listed = `${breakingEntry(digest, next, 'field type changed')}\n`;
+    commit(
+      initial,
+      '# Draft of ### Breaking operation changes; copied into release-notes/v0.2.0.md at publishing commit C (R1)\n'
+    );
+    commit(altered, listed);
+    validateHistory(root, altered);
+    git('tag', 'v0.2.0', 'HEAD~1');
+    assert.throws(() => validateHistory(root, altered), /contract changed/);
+    git('tag', '-f', 'v0.2.0', 'HEAD');
+    validateHistory(root, altered);
+    const after = snapshot({ 'work.read': { ...settled(), digest: later } });
+    commit(after, `${listed}${breakingEntry(next, later, 'second change')}\n`);
+    assert.throws(() => validateHistory(root, after), /contract changed/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

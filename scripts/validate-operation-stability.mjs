@@ -2,13 +2,21 @@
 /** Declared semantic promises and permanent operation identities; not implementation proof. */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 
 const snapshotPath = 'scripts/operation-stability.json';
+/** Draft breaking list until publishing commit C. Not a release-notes input. */
+const breakingListDraftPath = 'release-notes/v0.2.0-breaking-list.txt';
+const breakingListNotesPath = 'release-notes/v0.2.0.md';
+const breakingListChangesHeading = '## Changes since the previous candidate';
+const breakingListSectionHeading = '### Breaking operation changes';
 const classes = ['settled', 'release-coupled', 'experimental'];
 const states = ['active', 'deprecated', 'retired'];
+const breakingLine =
+  /^- `([a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+)` `(sha256:[a-f0-9]{64})` → `(sha256:[a-f0-9]{64})` — (\S(?:.*\S)?)$/u;
 
 /** Stable JSON preserves array order and sorts object keys without locale collation. */
 export function canonical(value) {
@@ -70,8 +78,61 @@ export function validateSnapshot(snapshot) {
   }
 }
 
-/** Historical identities remain present; settled definitions only deprecate or retire. */
-export function validateEvolution(previous, current) {
+/** Lines that start with `- ` and match the breaking-list form. Other lines are ignored. */
+export function parseBreakingList(text) {
+  const allowed = new Set();
+  for (const raw of String(text).split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    if (!line.startsWith('- ')) continue;
+    const match = breakingLine.exec(line);
+    if (!match) continue;
+    allowed.add(`${match[1]}\0${match[2]}\0${match[3]}`);
+  }
+  return allowed;
+}
+
+/** Body of the breaking section under the changes heading. Missing headings contribute nothing. */
+function breakingSection(text) {
+  let changes = false;
+  let section = false;
+  const body = [];
+  for (const raw of String(text).split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    if (line.startsWith('## ')) {
+      changes = line === breakingListChangesHeading;
+      section = false;
+      continue;
+    }
+    if (!changes) continue;
+    if (line.startsWith('### ')) {
+      section = line === breakingListSectionHeading;
+      continue;
+    }
+    if (section) body.push(line);
+  }
+  return body.join('\n');
+}
+
+/**
+ * Union of the draft list and, when the v0.2.0 notes exist, that file's breaking section.
+ * Read from the checkout root. Publishing commit C can copy the lines without a code change.
+ */
+export function readBreakingAllowances(root) {
+  const allowed = new Set();
+  const draft = join(root, breakingListDraftPath);
+  if (existsSync(draft)) {
+    for (const key of parseBreakingList(readFileSync(draft, 'utf8'))) allowed.add(key);
+  }
+  const notes = join(root, breakingListNotesPath);
+  if (existsSync(notes)) {
+    for (const key of parseBreakingList(breakingSection(readFileSync(notes, 'utf8'))))
+      allowed.add(key);
+  }
+  return allowed;
+}
+
+/** Historical identities remain present. A settled digest may change only by a supplied list entry. */
+export function validateEvolution(previous, current, allowance = new Set()) {
   validateSnapshot(previous);
   validateSnapshot(current);
   for (const [id, before] of Object.entries(previous.operations)) {
@@ -80,7 +141,9 @@ export function validateEvolution(previous, current) {
     if (before.state === 'retired' && after.state !== 'retired')
       throw Error(`Retired operation id reused: ${id}`);
     if (before.stability === 'settled') {
-      if (after.stability !== 'settled' || after.digest !== before.digest)
+      const listed =
+        after.digest === before.digest || allowance.has(`${id}\0${before.digest}\0${after.digest}`);
+      if (after.stability !== 'settled' || !listed)
         throw Error(`Settled semantic contract changed: ${id}`);
       if (before.state === 'deprecated' && after.state === 'active')
         throw Error(`Settled deprecation reversed: ${id}`);
@@ -108,11 +171,34 @@ export function validateRegistry(snapshot, registry) {
   }
 }
 
-/** Compare every committed snapshot transition, including a rewritten digest/tombstone. */
+/** A git exit of 1 is a false answer. Any other failure stays a failure. */
+function gitAccepts(git, args) {
+  try {
+    git(...args);
+    return true;
+  } catch (error) {
+    if (error.status === 1) return false;
+    throw error;
+  }
+}
+
+/**
+ * Compare every committed snapshot transition, including a rewritten digest/tombstone.
+ * The breaking list is the checkout copy. It applies only while `v0.2.0` is absent, or
+ * when the transition commit is an ancestor of that tag, including the tagged commit.
+ */
 export function validateHistory(root, current) {
   const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
   if (git('rev-parse', '--is-shallow-repository') !== 'false')
     throw Error('Operation stability history requires a complete checkout (fetch-depth: 0)');
+  const allowance = readBreakingAllowances(root);
+  const tagged = gitAccepts(git, ['rev-parse', '--verify', '--quiet', 'refs/tags/v0.2.0']);
+  const windowFor = (commit) => {
+    if (!tagged) return allowance;
+    if (commit && gitAccepts(git, ['merge-base', '--is-ancestor', commit, 'v0.2.0']))
+      return allowance;
+    return new Set();
+  };
   const commits = git(
     'log',
     '--first-parent',
@@ -128,10 +214,10 @@ export function validateHistory(root, current) {
   for (const commit of commits) {
     const next = JSON.parse(git('show', `${commit}:${snapshotPath}`));
     validateSnapshot(next);
-    if (previous) validateEvolution(previous, next);
+    if (previous) validateEvolution(previous, next, windowFor(commit));
     previous = next;
   }
-  if (previous) validateEvolution(previous, current);
+  if (previous) validateEvolution(previous, current, windowFor(null));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
