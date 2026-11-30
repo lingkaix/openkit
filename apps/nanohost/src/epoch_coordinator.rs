@@ -2624,12 +2624,15 @@ impl EpochCoordinator {
             .map(|layout| layout.result_json())
     }
 
-    /// Verifies the selected image and prepares one exact retained attachment.
+    /// Verifies the selected image and carries explicit C1 admission to the retained-volume owner.
+    ///
+    /// OPEN-FOR-A2: the caller must wire original-epoch/first-delivery proof and typed failure mapping.
     pub fn prepare_storage(
         &mut self,
         sandbox_id: &str,
         image_digest: &str,
         request: &StorageAttachmentRequest,
+        admission: crate::persistent_volume::StorageAttachAdmission,
     ) -> Result<Vec<StorageMount>, &'static str> {
         #[cfg(test)]
         if let Some(error) = self.fixture_storage_failure {
@@ -2639,7 +2642,8 @@ impl EpochCoordinator {
         if let Some(layout) = &self.fixture_storage_layout {
             let mut mounts = self
                 .persistent_volumes
-                .attach(sandbox_id, request, layout)?;
+                .attach(sandbox_id, request, layout, admission)
+                .map_err(crate::persistent_volume::StorageAttachError::message)?;
             // The fake Gateway has no filesystem. Project only its mount sources
             // beneath the fixed native root; keep actual attachment bytes in TMPDIR.
             for mount in &mut mounts {
@@ -2655,7 +2659,9 @@ impl EpochCoordinator {
             return Ok(mounts);
         }
         let layout = self.persistent_volumes.inspect_image(image_digest)?;
-        self.persistent_volumes.attach(sandbox_id, request, &layout)
+        self.persistent_volumes
+            .attach(sandbox_id, request, &layout, admission)
+            .map_err(crate::persistent_volume::StorageAttachError::message)
     }
 
     /// Prepares transient credential sources only after retained image seeding.

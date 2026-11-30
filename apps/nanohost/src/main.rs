@@ -539,7 +539,13 @@ fn execute_effect_command(
                 {
                     return Err("sandbox storage targets not writable by policy");
                 }
-                coordinator.prepare_storage(sandbox_id, string("imageDigest")?, storage)?
+                // OPEN-FOR-A2 (B4S-ATTACH-GUARD): A2 must replace this admission with C1 first-delivery/origin-epoch proof and request-local failure mapping.
+                coordinator.prepare_storage(
+                    sandbox_id,
+                    string("imageDigest")?,
+                    storage,
+                    crate::persistent_volume::StorageAttachAdmission::ExistingOnly,
+                )?
             } else {
                 Vec::new()
             };
