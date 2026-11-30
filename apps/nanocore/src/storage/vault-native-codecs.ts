@@ -1549,7 +1549,7 @@ export const HarnessLoginObservationsSchema = z
 export const VaultEpochPlacementSchema = z.strictObject({
   deploymentId: z.string().min(1).max(128),
   runtimeTargetId: z.string().min(1).max(512),
-  physicalEpoch: z.string().min(1).max(512),
+  physicalEpoch: z.string().refine(isNanoHostPhysicalEpoch),
   generation: z.string().min(1).max(512),
 });
 
