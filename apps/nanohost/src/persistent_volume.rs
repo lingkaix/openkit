@@ -888,6 +888,16 @@ impl PersistentVolumeStore {
         })?;
         // Check remembered writers first so a missing covered name cannot look released.
         for (name, approved) in &self.verified_associations {
+            // Under the root writer rule, only purge can unlink a published association.
+            // A zero link count is evidence about this exact directory, not its old name.
+            if approved
+                .metadata()
+                .map_err(|_| "persistent storage association identity unavailable")?
+                .nlink()
+                == 0
+            {
+                continue;
+            }
             let metadata = self.read_metadata(&Self::attachment_root_path(approved).join("."))?;
             if metadata
                 .attachment
@@ -4613,6 +4623,88 @@ pub(crate) mod tests {
             0o640
         );
         assert_eq!(fs::read(other).unwrap(), b"other original bytes");
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// A different opener's completed purge cannot block an exact release on this owner.
+    #[test]
+    fn release_after_another_store_purges_unrelated_association() {
+        let (mut store, layout, mut request) = attach_guard_fixture();
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-first"),
+            ))
+            .unwrap();
+        {
+            let mut other = test_store(&store.root);
+            assert_eq!(other.purge(&request.storage_ref, 1)["state"], "purged");
+        }
+        request.storage_ref = "storage-next".into();
+        store
+            .attach(
+                "sandbox-next",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+        let outcome = store.release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+            Some("sandbox-next"),
+        ));
+        assert_eq!(
+            (
+                outcome,
+                store.inspect(&request.storage_ref, 1)["state"].clone()
+            ),
+            (Ok(()), json!("available"))
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// Absence of the covered name does not release a writer in a still-linked directory.
+    #[test]
+    fn release_refuses_missing_covered_association() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-first"));
+        let source = store.association_path(&request.storage_ref);
+        let expected = fs::read(source.join(METADATA_NAME)).unwrap();
+        let preserved = store.root.join(".preserved-covered");
+        fs::rename(&source, &preserved).unwrap();
+        let outcome = store.release_writer(&proof);
+        assert_eq!(fs::read(preserved.join(METADATA_NAME)).unwrap(), expected);
+        assert!(
+            outcome.is_err(),
+            "a missing covered name does not establish writer release"
+        );
+        fs::rename(preserved, &source).unwrap();
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+        let metadata = source.join(METADATA_NAME);
+        let saved_metadata = source.join(".preserved-metadata");
+        fs::rename(&metadata, &saved_metadata).unwrap();
+        assert!(
+            store.release_writer(&proof).is_err(),
+            "a linked association with unreadable metadata must fail closed"
+        );
+        fs::rename(saved_metadata, metadata).unwrap();
+        store.release_writer(&proof).unwrap();
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "available");
         fs::remove_dir_all(&store.root).unwrap();
     }
 
