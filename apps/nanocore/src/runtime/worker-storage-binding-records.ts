@@ -811,6 +811,7 @@ export function selectWorkerStorageBinding(
 export function authorizeAttachedWorkerStorageReplacement(
   owner: WorkerStorageBindingDb,
   input: Omit<WorkerStorageSelectionInput, 'layout'> & {
+    readonly agentSessionId: string;
     readonly reuseWorkSlotRef?: string;
     readonly sandboxBindingRef: string;
   }
@@ -827,7 +828,26 @@ export function authorizeAttachedWorkerStorageReplacement(
       'Worker storage is not attached to the Sandbox being replaced.'
     );
   }
-  resolveWorkerStorageWorkSlotRef(binding, input);
+  const agentSessionId = requireIdentity(input.agentSessionId, 'AgentSession');
+  const participant = getWorkerStorageParticipant(owner, {
+    storageRef: binding.storageRef,
+    attachmentGeneration: binding.attachmentGeneration,
+    agentSessionId,
+  });
+  if (participant?.releaseProofRef != null)
+    throw new WorkerStorageBindingError('storage_fenced', 'Worker storage participant is retired.');
+  const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
+  if (
+    owner.sqlite
+      .prepare(`SELECT 1 FROM worker_storage_participants
+    WHERE storage_ref = ? AND work_slot_ref = ? AND agent_session_id <> ?
+      AND release_proof_ref IS NULL LIMIT 1`)
+      .get(binding.storageRef, workSlotRef, agentSessionId)
+  )
+    throw new WorkerStorageBindingError(
+      'occupied',
+      'Worker storage work slot is held by another AgentSession.'
+    );
   return binding;
 }
 

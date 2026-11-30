@@ -1568,13 +1568,14 @@ export function queueNanoHostHarnessOperation(
         !storage ||
         storage.workspaceId !== body.workspaceId ||
         storage.attachmentGeneration !== placement.writerGeneration ||
-        !storage.contributors.some(
-          (contributor) =>
-            contributor.workSlotRef === workSlotRef &&
-            contributor.attachmentGeneration === placement.writerGeneration &&
-            contributor.workspaceId === body.workspaceId &&
-            contributor.threadId === body.threadId
-        )
+        typeof body.agentSessionId !== 'string' ||
+        typeof body.threadId !== 'string' ||
+        !getHeldWorkerStorageParticipant(owner, storage, {
+          agentSessionId: body.agentSessionId,
+          workspaceId: body.workspaceId,
+          threadId: body.threadId,
+          workSlotRef,
+        })
       )
         throw new Error('NanoHost Worker start conflicts with its admitted work slot.');
       owner.sqlite

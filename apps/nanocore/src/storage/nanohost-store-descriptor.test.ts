@@ -60,7 +60,7 @@ describe('NanoHost extension baseline', () => {
           .pluck()
           .all();
         expect(tables).toEqual(nanoHostStoreDescriptor.requiredTables);
-        expect(tables).toHaveLength(15);
+        expect(tables).toHaveLength(16);
         const references = nanoHostStoreDescriptor.requiredTables
           .flatMap((table) => {
             const foreignKeys = reader.pragma(`foreign_key_list(${table})`) as Array<{
@@ -80,6 +80,8 @@ describe('NanoHost extension baseline', () => {
           'worker_start_bindings → sandbox_runtime_records RESTRICT',
           'worker_storage_bindings → nanohost_runtime_targets RESTRICT',
           'worker_storage_contributors → worker_storage_bindings CASCADE',
+          'worker_storage_participants → worker_storage_bindings RESTRICT',
+          'worker_storage_participants → worker_storage_contributors RESTRICT',
         ]);
         expect(reader.pragma('foreign_key_check')).toEqual([]);
         expect(reader.pragma('integrity_check', { simple: true })).toBe('ok');
@@ -93,7 +95,21 @@ describe('NanoHost extension baseline', () => {
         const indexes = reader
           .prepare("SELECT name, sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
           .all() as Array<{ name: string; sql: string }>;
-        expect(indexes).toHaveLength(32);
+        expect(indexes).toHaveLength(34);
+        expect(indexes).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              name: 'worker_storage_participants_attempt_idx',
+              sql: expect.stringMatching(/CREATE UNIQUE INDEX[\s\S]+\(`admission_attempt_id`\)$/),
+            }),
+            expect.objectContaining({
+              name: 'worker_storage_participants_held_slot_idx',
+              sql: expect.stringMatching(
+                /CREATE UNIQUE INDEX[\s\S]+\(`storage_ref`,`work_slot_ref`\) WHERE `release_proof_ref` IS NULL$/
+              ),
+            }),
+          ])
+        );
         expect(
           indexes.some(({ sql }) => /gateway_(?:name|endpoint)|cell_target_id/.test(sql))
         ).toBe(false);
