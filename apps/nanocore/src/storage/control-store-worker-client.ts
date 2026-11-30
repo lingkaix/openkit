@@ -4345,6 +4345,11 @@ class ControlStoreWorkerClient {
       ): Promise<WorkerStorageReservationAcknowledgement> => {
         const original = structuredClone(input);
         const { attemptId, verifyBeforePost } = authority;
+        if (original.kind === 'admit-contributor' && original.admissionAttemptId !== attemptId)
+          throw new WorkerStorageBindingError(
+            'authorization_denied',
+            'Worker storage participant admission does not match its attempt.'
+          );
         return withCoreHold(() =>
           withWorkspaceForAttempt(attemptId, async () => {
             try {

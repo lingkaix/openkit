@@ -75,6 +75,7 @@ import {
 } from './worker-backend-session-records.js';
 import { hashWorkerRouteToken } from './worker-control-gateway.js';
 import {
+  getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   getWorkerStoragePlacement,
@@ -3281,9 +3282,10 @@ export function readNanoHostReadyBindingCleanup(
     binding.originEpoch !== session.originPhysicalEpoch ||
     storage.state !== 'attached' ||
     storage.currentSandboxBindingRef !== session.sandboxBindingRef ||
-    storage.currentAgentSessionId !== session.agentSessionId ||
-    storage.currentThreadId !== session.threadId ||
-    storage.currentWorkSlotRef !== retained.workSlotRef ||
+    !getHeldWorkerStorageParticipant({ sqlite }, storage, {
+      ...session,
+      workSlotRef: retained.workSlotRef,
+    }) ||
     !readConsumedNanoHostSessionOpen(
       core,
       { sqlite },

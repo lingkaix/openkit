@@ -119,9 +119,11 @@ import {
   matchesAcceptedWorkerControlSequence,
 } from '../runtime/worker-control-sequences.js';
 import {
+  getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   getWorkerStoragePlacement,
+  hasOtherHeldWorkerStorageParticipants,
   releaseWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
@@ -4280,6 +4282,9 @@ export function detachSandboxReleaseRefusalInDb(
   const workSlotRef = (
     snapshot?.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
   )?.workerStorage?.workSlotRef;
+  const participant = workSlotRef
+    ? getHeldWorkerStorageParticipant(owner, storage, { ...anchor, workSlotRef })
+    : null;
   if (
     !expected ||
     !storage ||
@@ -4290,12 +4295,11 @@ export function detachSandboxReleaseRefusalInDb(
     storage.workspaceId !== anchor.workspaceId ||
     storage.runtimeTargetId !== anchor.runtimeTargetId ||
     storage.deploymentId !== anchor.deploymentId ||
-    storage.currentAgentSessionId !== anchor.agentSessionId ||
-    storage.currentThreadId !== anchor.threadId ||
     snapshot?.scope.turnId !== anchor.turnId ||
     snapshot.scope.threadId !== anchor.threadId ||
     !workSlotRef ||
-    storage.currentWorkSlotRef !== workSlotRef ||
+    !participant ||
+    hasOtherHeldWorkerStorageParticipants(owner, participant) ||
     workSlotRef !== expected.workSlotRef ||
     storage.attachmentGeneration !== expected.attachmentGeneration ||
     storage.revision !== expected.revision ||
@@ -4553,9 +4557,7 @@ function requireUndeliveredRefusalSuccessor(
     session.state !== 'cleaned' &&
     (storage.attachmentGeneration !== reservedGeneration ||
       storage.state !== 'reserved' ||
-      storage.currentAgentSessionId !== attempt.agentSessionId ||
-      storage.currentThreadId !== attempt.threadId ||
-      storage.currentWorkSlotRef !== workSlotRef ||
+      !getHeldWorkerStorageParticipant({ sqlite: native }, storage, { ...attempt, workSlotRef }) ||
       storage.currentSandboxBindingRef !== null)
   )
     throw held('reservation');

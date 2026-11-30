@@ -301,6 +301,7 @@ import {
 import { WorkerReleaseIncompatibleError } from './worker-release-identity.js';
 import { importWorkerRuntimeProvenance } from './worker-runtime-provenance.js';
 import {
+  getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   resolveWorkerStorageWorkSlotRef,
@@ -6416,12 +6417,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       original.packageSnapshotId !== packageSnapshotId
     )
       return false;
-    const evidence = read((sqlite) => ({
-      target: getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId),
-      hold: getWorkerStorageBindingForSandbox({ sqlite }, original),
-    }));
+    const evidence = read((sqlite) => {
+      const hold = getWorkerStorageBindingForSandbox({ sqlite }, original);
+      return {
+        target: getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId),
+        hold,
+        participant: getHeldWorkerStorageParticipant({ sqlite }, hold, {
+          agentSessionId: session.id,
+          workspaceId: session.workspaceId,
+          threadId: session.threadId,
+          workSlotRef: storage.workSlotRef,
+        }),
+      };
+    });
     if (evidence.state !== 'ready') return false;
-    const { target, hold } = evidence.value;
+    const { target, hold, participant } = evidence.value;
     return (
       target?.deploymentId === original.deploymentId &&
       target.physicalEpoch === original.originPhysicalEpoch &&
@@ -6432,9 +6442,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       hold.deploymentId === original.deploymentId &&
       hold.runtimeTargetId === original.runtimeTargetId &&
       hold.workspaceId === session.workspaceId &&
-      hold.currentThreadId === session.threadId &&
-      hold.currentAgentSessionId === session.id &&
-      hold.currentWorkSlotRef === storage.workSlotRef &&
+      participant !== null &&
       hold.storageRef === storage.storageRef &&
       hold.attachmentGeneration === storage.attachmentGeneration
     );
