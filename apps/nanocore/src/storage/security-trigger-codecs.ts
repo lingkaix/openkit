@@ -14,6 +14,13 @@ import { SecurityThreadDestinationSchema } from './security-thread-destination-c
 
 const Counter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const PositiveCounter = Counter.positive();
+
+/** Rules that can create a stop/loss alarm; event-only rules cannot create this record. */
+export const SecurityStopAlarmRuleSchema = z.enum(['R1', 'R8']);
+export type SecurityStopAlarmRule = z.infer<typeof SecurityStopAlarmRuleSchema>;
+
+/** The current stop plan allows at most two alarms; SQLite only bounds the counter. */
+export const SecurityExpectedAlarmCountSchema = Counter.max(2);
 const Actor = z
   .object({
     kind: z.enum(['local', 'session', 'token']),
@@ -45,7 +52,7 @@ export const SecurityAlarmRowSchema = z
   .object({
     requestId: z.string().uuid(),
     recipientUserId: UserIdSchema,
-    rule: z.enum(['R1', 'R8', 'E12']),
+    rule: z.union([SecurityStopAlarmRuleSchema, z.literal('E12')]),
     key: z.union([
       z.tuple([z.literal('event'), AuditEventIdSchema]),
       z.tuple([
@@ -139,7 +146,13 @@ export const SecurityAuditAssessmentSchema = z
       .refine((fields) => new Set(fields).size === fields.length),
     recipientCount: Counter,
   })
-  .strict();
+  .strict()
+  .refine(({ status, rule, notify, recipientCount }) => {
+    if (status === 'unsupported') return rule === null && notify === null && recipientCount === 0;
+    if (rule === null || notify === null) return false;
+    if (rule === 'R1d') return recipientCount === 1;
+    return rule === 'E12' || recipientCount > 0;
+  }, 'Security assessment rule and recipient count do not match.');
 export type SecurityAuditAssessment = z.infer<typeof SecurityAuditAssessmentSchema>;
 
 /** Initial event obligations only; no caller allocation or downstream delivery acknowledgement. */

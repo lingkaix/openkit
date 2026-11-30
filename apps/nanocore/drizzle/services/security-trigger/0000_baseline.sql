@@ -2,7 +2,7 @@ CREATE TABLE `security_trigger_alarms` (
   `id` text PRIMARY KEY NOT NULL,
   `schema_version` integer DEFAULT 1 NOT NULL,
   `enable_generation` integer NOT NULL CHECK (`enable_generation` BETWEEN 1 AND 9007199254740991),
-  `rule` text NOT NULL CHECK (`rule` IN ('R1','R8')),
+  `rule` text NOT NULL,
   `recipient_count` integer NOT NULL CHECK (`recipient_count` >= 0),
   `failure` text CHECK (`failure` IS NULL OR `failure` = 'no-current-administrator'),
   `created_at` text NOT NULL,
@@ -32,13 +32,12 @@ CREATE TABLE `security_trigger_audit_assessments` (
   `outcome` text NOT NULL CHECK (`outcome` IN ('succeeded','failed','denied','cancelled','unknown')),
   `responsible_user_id` text NOT NULL,
   `status` text NOT NULL CHECK (`status` IN ('detected','unsupported')),
-  `rule` text CHECK (`rule` IN ('R1','R1d','E12')),
+  `rule` text,
   `notify` text CHECK (`notify` IN ('immediate','daily')),
   `missing_fields_json` text NOT NULL,
   `recipient_count` integer NOT NULL CHECK (`recipient_count` BETWEEN 0 AND 9007199254740991),
   CHECK ((`status` = 'unsupported' AND `rule` IS NULL AND `notify` IS NULL AND `recipient_count` = 0)
-    OR (`status` = 'detected' AND `rule` IS NOT NULL AND `notify` IS NOT NULL AND (`recipient_count` > 0 OR `rule` = 'E12'))),
-  CHECK (`rule` IS NULL OR `rule` <> 'R1d' OR `recipient_count` = 1)
+    OR (`status` = 'detected' AND `rule` IS NOT NULL AND `notify` IS NOT NULL))
 );
 --> statement-breakpoint
 CREATE TABLE `security_trigger_outbox` (
@@ -74,7 +73,7 @@ CREATE TABLE `security_trigger_state` (
   `state` text DEFAULT 'off' NOT NULL CHECK (`state` IN ('off','on','stopping')),
   `enable_generation` integer DEFAULT 0 NOT NULL CHECK (`enable_generation` BETWEEN 0 AND 9007199254740991),
   `enabling_user_id` text,
-  `expected_alarm_count` integer DEFAULT 0 NOT NULL CHECK (`expected_alarm_count` BETWEEN 0 AND 2),
+  `expected_alarm_count` integer DEFAULT 0 NOT NULL CHECK (`expected_alarm_count` BETWEEN 0 AND 9007199254740991),
   CHECK (`state` = 'off' OR (`enabling_user_id` IS NOT NULL AND `enable_generation` > 0)),
   CHECK (`state` != 'on' OR `expected_alarm_count` = 0),
   CHECK (`state` != 'stopping' OR `expected_alarm_count` > 0)
