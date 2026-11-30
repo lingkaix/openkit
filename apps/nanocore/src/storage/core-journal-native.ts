@@ -2296,7 +2296,10 @@ function provesSelectedVolumeRelease(
   );
 }
 
-/** Confirms the original physical Sandbox, including when a new grant reuses its attachment. */
+/**
+ * Confirms the original binding and Core correlation, including reuse by a new grant.
+ * The correlation uses the canonical retained key's payload, not a provider address.
+ */
 function provesCurrentVolumeAttachment(
   sqlite: FinalNativeReader,
   { grant, attempt }: NanoHostRecoveryLease,
@@ -2316,7 +2319,10 @@ function provesCurrentVolumeAttachment(
        FROM sandbox_runtime_records s
        WHERE s.sandbox_binding_ref = @sandboxBindingRef AND s.runtime_target_id = @targetId
          AND s.origin_host_epoch_id = @epoch
-         AND ('nh-' || substr(s.sandbox_compatibility_key, 1, 16)) = @sandboxId
+         AND length(CAST(s.sandbox_compatibility_key AS BLOB)) = 71
+         AND substr(s.sandbox_compatibility_key, 1, 7) = 'sha256:'
+         AND substr(s.sandbox_compatibility_key, 8) NOT GLOB '*[^0-9a-f]*'
+         AND ('nh-' || substr(s.sandbox_compatibility_key, 8, 16)) = @sandboxId
          AND (s.sandbox_binding_ref = @grantBindingRef OR EXISTS (
            SELECT 1 FROM harness_instance_records h
            JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id
