@@ -3521,11 +3521,11 @@ export function createConversationService({
         inputFileOptions = fileOptions,
         agentId = QUICK_CHAT_AGENT_ID
       ) => {
-        // Keep the existing Thread preview when the exact user text has no bytes.
+        // Keep the existing Thread preview unless the submission has non-whitespace text.
         const turn = await store.createTurn(
           workspaceId,
           threadId,
-          chatInput.input || store.getThread(workspaceId, threadId).preview,
+          chatInput.input.trim() ? chatInput.input : store.getThread(workspaceId, threadId).preview,
           triggerActor,
           null,
           {

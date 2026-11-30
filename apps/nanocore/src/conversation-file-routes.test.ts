@@ -16,6 +16,7 @@ import * as assistantCommandOwners from './internal-agents/assistant-command-run
 import * as knowledgeAgent from './knowledge/knowledge-agent.js';
 import * as knowledgeOwners from './knowledge-operations.js';
 import { SimulatedTurnExecutor } from './lib/simulator.js';
+import type { PiAiGatewayClient } from './llm/pi-ai-client.js';
 import { getSchedulerPreparationClaims } from './runtime/scheduler-dispatch-loop.js';
 import { WorkerGovernanceCapacityUnavailableError } from './runtime/worker-governance-backend.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
@@ -105,7 +106,9 @@ async function fixture(availableBytes?: () => bigint) {
     visibility: 'workspace',
   });
   await retainSharedAssistantTurn(store, workspaceId, thread.id, LOCAL_USER_ID);
-  const provider = { createResponses: vi.fn(async () => assistantAnswer()) };
+  const provider = {
+    createResponses: vi.fn<PiAiGatewayClient['createResponses']>(async () => assistantAnswer()),
+  };
   const app = createApp(
     await confirmContextDefaultsForApp({
       coreDb,
@@ -148,6 +151,7 @@ describe('Turn-owned conversation originals', () => {
     'publishes and exactly replays attachment-only $attachment input for $target',
     async ({ target, attachment }) => {
       const state = await fixture();
+      const preview = state.store.getThread(state.workspaceId, state.thread.id).preview;
       const ask = vi.spyOn(knowledgeAgent, 'askKnowledgeAgent').mockResolvedValue({
         threadId: testEntityId('th', 'attachment-only-query'),
         turnId: testEntityId('tu', 'attachment-only-query'),
@@ -218,6 +222,7 @@ describe('Turn-owned conversation originals', () => {
         status: 'completed',
       });
       expect(accepted.turn.status).toBe('completed');
+      expect(state.store.getThread(state.workspaceId, state.thread.id).preview).toBe(preview);
       if (artifact) {
         expect(accepted.turn.items).toContainEqual(
           expect.objectContaining({
@@ -231,6 +236,10 @@ describe('Turn-owned conversation originals', () => {
         expect(accepted.turn.fileInputs).toEqual(input.fileInputs);
       }
       if (target === 'knowledge-manager') {
+        expect(state.store.getThread(state.workspaceId, accepted.receivingThreadId)).toMatchObject({
+          name: 'Knowledge question',
+          preview: 'Knowledge question',
+        });
         expect(
           state.store.listThreadTurns(state.workspaceId, state.thread.id).at(-1)
         ).toMatchObject({
@@ -282,6 +291,110 @@ describe('Turn-owned conversation originals', () => {
       }
       expect(state.provider.createResponses).toHaveBeenCalledTimes(target === 'assistant' ? 1 : 0);
       expect(ask).toHaveBeenCalledTimes(target === 'knowledge-manager' ? 1 : 0);
+    }
+  );
+
+  it.each([
+    { kind: 'empty', input: '' },
+    { kind: 'whitespace', input: '   ' },
+  ])(
+    'preserves the preview of a first Assistant Turn with $kind text and a file',
+    async ({ input }) => {
+      const state = await fixture();
+      const name = 'New private Assistant Timeline';
+      const created = await state.app.request(
+        ...operationRequest(
+          'thread.create',
+          {},
+          {
+            body: JSON.stringify({
+              workspaceId: state.workspaceId,
+              name,
+              visibility: 'private',
+              requestId: randomUUID(),
+            }),
+          }
+        )
+      );
+      expect(created.status, await created.clone().text()).toBe(200);
+      const thread = await created.json();
+      const threadId = thread.id;
+      expect(thread).toMatchObject({ preview: name, visibility: 'private' });
+      expect(state.store.listThreadTurns(state.workspaceId, threadId)).toEqual([]);
+
+      const bytes = Buffer.from('First Turn file');
+      const requestId = randomUUID();
+      const response = await state.app.request('/api/app/operations/conversation.submit', {
+        method: 'POST',
+        headers: {
+          'content-type': CONVERSATION_FILE_MEDIA_TYPE,
+          'x-openkit-request-id': requestId,
+        },
+        body: frame(
+          {
+            workspaceId: state.workspaceId,
+            threadId,
+            requestId,
+            input,
+            targetRef: 'internal-role:assistant',
+            fileInputs: [metadata(bytes)],
+          },
+          [bytes]
+        ),
+      });
+      expect(response.status, await response.clone().text()).toBe(200);
+      const accepted = await response.json();
+      expect(accepted.turn.items).toContainEqual(
+        expect.objectContaining({ type: 'user-message', text: input })
+      );
+      expect(state.store.getThread(state.workspaceId, threadId).preview).toBe(name);
+
+      if (input !== '') return;
+      const nextInput = 'Continue after the attachment-only Turn.';
+      const next = await state.app.request(
+        ...operationRequest(
+          'conversation.submit',
+          { workspaceId: state.workspaceId, threadId },
+          {
+            body: JSON.stringify({
+              input: nextInput,
+              targetRef: 'internal-role:assistant',
+              requestId: randomUUID(),
+            }),
+          }
+        )
+      );
+      expect(next.status, await next.clone().text()).toBe(200);
+      expect(state.provider.createResponses).toHaveBeenCalledTimes(2);
+      const providerInput = state.provider.createResponses.mock.calls[1]?.[1].input;
+      expect(providerInput).not.toContainEqual(
+        expect.objectContaining({
+          content: expect.arrayContaining([
+            expect.objectContaining({ type: 'input_text', text: '' }),
+          ]),
+        })
+      );
+      expect(providerInput).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            role: 'user',
+            content: [
+              {
+                type: 'input_text',
+                text: expect.stringMatching(/^<retained_item>.*"type":"user-message"/),
+              },
+            ],
+          }),
+          expect.objectContaining({
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'A bounded answer.' }],
+          }),
+          expect.objectContaining({
+            role: 'user',
+            content: [{ type: 'input_text', text: nextInput }],
+          }),
+        ])
+      );
     }
   );
 

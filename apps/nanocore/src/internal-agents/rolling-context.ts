@@ -176,10 +176,10 @@ export function internalContextHistoryBody(item: Item): string {
     : redactInternalAgentText(JSON.stringify(item));
 }
 
-/** Projects accepted history as inert observations; Tool records never execute or acquire instruction authority. */
+/** Projects accepted history without Tool authority or empty Provider text blocks for empty user messages. */
 export function internalContextMessage(item: Item): AgentMessage {
   const text =
-    item.type === 'user-message' || item.type === 'assistant-message'
+    item.type === 'assistant-message' || (item.type === 'user-message' && item.text !== '')
       ? redactInternalAgentText(item.text)
       : `<retained_item>${redactInternalAgentText(JSON.stringify(item))}</retained_item>`;
   return item.type === 'assistant-message'
