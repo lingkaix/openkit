@@ -16,12 +16,14 @@ import {
   type ControlWorkerStorageInput,
   type WorkerStoragePlacementRecord,
   WorkerStoragePlacementRecordSchema,
+  type WorkerStorageReservationProjection,
 } from '../storage/worker-storage-binding-codecs.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 
 export type {
   WorkerStoragePlacementInput,
   WorkerStoragePlacementRecord,
+  WorkerStorageReservationProjection,
 } from '../storage/worker-storage-binding-codecs.js';
 
 type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
@@ -87,6 +89,13 @@ export interface WorkerStorageBinding {
   readonly targets: readonly WorkerStorageTarget[];
   readonly updatedAt: string;
   readonly workspaceId: string;
+}
+
+/** Pure next-state plan: only `storage` belongs in the frozen Create command. */
+export interface WorkerStorageReservationPlan {
+  readonly storage: WorkerStorageReservationProjection;
+  readonly layout: WorkerStorageLayout;
+  readonly targets: readonly WorkerStorageTarget[];
 }
 
 /** Current owner check for one historical or proposed contributor. */
@@ -650,6 +659,63 @@ export function authorizeAttachedWorkerStorageReplacement(
   return binding;
 }
 
+/**
+ * Projects the exact current storage command members without advancing generation. Compare this result field for field with frozen `P.storage` after FULL ACK or read-back. An equal projection grants no dispatch, retry or release authority.
+ */
+export function projectWorkerStorageResult(
+  binding: Pick<
+    WorkerStorageBinding,
+    'storageRef' | 'attachmentGeneration' | 'layoutDigest' | 'scopeDigest' | 'targets'
+  >
+): WorkerStorageReservationProjection {
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    layoutDigest: binding.layoutDigest,
+    scopeDigest: binding.scopeDigest,
+    storageRef: binding.storageRef,
+    targets: binding.targets
+      .filter(({ active }) => active)
+      .map(withoutInitialization)
+      .sort((left, right) => compareCodeUnits(left.target, right.target)),
+  };
+}
+
+/**
+ * Plans the next reservation without allocation, writes or authority checks. Freeze only `storage` in the Create command. Native uses this same plan under its existing selection and revision/state CAS; `targets` also retains inactive Volumes.
+ */
+export function projectWorkerStorageReservation(
+  binding: Pick<
+    WorkerStorageBinding,
+    'storageRef' | 'workspaceId' | 'attachmentGeneration' | 'targets'
+  >,
+  requestedLayout: WorkerStorageLayout
+): WorkerStorageReservationPlan {
+  if (
+    !Number.isSafeInteger(binding.attachmentGeneration) ||
+    binding.attachmentGeneration < 0 ||
+    binding.attachmentGeneration >= Number.MAX_SAFE_INTEGER
+  ) {
+    throw new WorkerStorageBindingError(
+      'revision_conflict',
+      'Worker storage attachment generation is exhausted.'
+    );
+  }
+  const storageRef = requireIdentity(binding.storageRef, 'storage');
+  const layout = normalizeWorkerStorageLayout(requestedLayout);
+  const targets = mergeWorkerStorageTargets(storageRef, binding.targets, layout);
+  return {
+    layout,
+    targets,
+    storage: projectWorkerStorageResult({
+      attachmentGeneration: binding.attachmentGeneration + 1,
+      layoutDigest: workerStorageLayoutDigest(layout),
+      scopeDigest: workerStorageScopeDigest(binding.workspaceId),
+      storageRef,
+      targets,
+    }),
+  };
+}
+
 /** Reserves the sole attachment through one revision compare-and-set transaction. */
 export function reserveWorkerStorageAttachment(
   owner: WorkerStorageBindingDb,
@@ -669,16 +735,11 @@ export function reserveWorkerStorageAttachment(
         'Worker storage belongs to a different RuntimeTarget.'
       );
     }
-    if (binding.attachmentGeneration >= Number.MAX_SAFE_INTEGER) {
-      throw new WorkerStorageBindingError(
-        'revision_conflict',
-        'Worker storage attachment generation is exhausted.'
-      );
-    }
-    const generation = binding.attachmentGeneration + 1;
+    const plan = projectWorkerStorageReservation(binding, input.layout);
+    const generation = plan.storage.attachmentGeneration;
     const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
-    const nextLayout = normalizeWorkerStorageLayout(input.layout);
-    const nextTargets = mergeWorkerStorageTargets(binding.storageRef, binding.targets, nextLayout);
+    const nextLayout = plan.layout;
+    const nextTargets = plan.targets;
     const contributor = prepareWorkerStorageContributor(binding, input, now, generation);
     if (!input.authorizeContributor(contributor)) {
       throw new WorkerStorageBindingError(
@@ -690,7 +751,7 @@ export function reserveWorkerStorageAttachment(
       .prepare(
         `UPDATE worker_storage_bindings
          SET revision = revision + 1, attachment_generation = ?, state = 'reserved',
-             layout_digest = ?, layout_family = ?, layout_version = ?, platform_os = ?,
+             scope_digest = ?, layout_digest = ?, layout_family = ?, layout_version = ?, platform_os = ?,
              platform_architecture = ?, owner_uid = ?, owner_gid = ?, working_directory = ?,
              targets_json = ?,
              current_agent_session_id = ?, current_thread_id = ?, current_work_slot_ref = ?,
@@ -699,7 +760,8 @@ export function reserveWorkerStorageAttachment(
       )
       .run(
         generation,
-        workerStorageLayoutDigest(nextLayout),
+        plan.storage.scopeDigest,
+        plan.storage.layoutDigest,
         nextLayout.family,
         nextLayout.version,
         nextLayout.platform.os,
