@@ -1,7 +1,12 @@
 import { type ActorRef, writeRetainedV1 } from '@openkit/protocol';
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 import type { SecurityItemKey } from '../../security/identifiers.js';
-import type { SecurityAuditAction, SecurityAuditMissingField } from '../security-trigger-codecs.js';
+import type {
+  SecurityAuditAction,
+  SecurityAuditAssessment,
+  SecurityAuditMissingField,
+  SecurityStopAlarmRule,
+} from '../security-trigger-codecs.js';
 
 /** One closed Server trigger. v0.2.0 keeps this schema and does not open the service file. */
 export const securityTriggerState = sqliteTable('security_trigger_state', {
@@ -22,7 +27,7 @@ export const securityTriggerAlarms = sqliteTable(
     id: text('id').primaryKey(),
     schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
     enableGeneration: integer('enable_generation').notNull(),
-    rule: text('rule', { enum: ['R1', 'R8'] }).notNull(),
+    rule: text('rule').$type<SecurityStopAlarmRule>().notNull(),
     recipientCount: integer('recipient_count').notNull(),
     failure: text('failure', { enum: ['no-current-administrator'] }),
     createdAt: text('created_at').notNull(),
@@ -57,7 +62,7 @@ export const securityTriggerAuditAssessments = sqliteTable(
     }).notNull(),
     responsibleUserId: text('responsible_user_id').notNull(),
     status: text('status', { enum: ['detected', 'unsupported'] }).notNull(),
-    rule: text('rule', { enum: ['R1', 'R1d'] }),
+    rule: text('rule').$type<NonNullable<SecurityAuditAssessment['rule']>>(),
     notify: text('notify', { enum: ['immediate', 'daily'] }),
     missingFields: text('missing_fields_json', { mode: 'json' })
       .$type<SecurityAuditMissingField[]>()
