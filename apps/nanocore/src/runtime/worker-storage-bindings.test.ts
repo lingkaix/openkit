@@ -31,6 +31,7 @@ import {
 import { stageSchedulerStartInput } from './scheduler-input-staging.js';
 import { workerStorageWorkSlotRef } from './worker-governance-turn-executor.js';
 import {
+  getWorkerStorageParticipant,
   getWorkerStoragePlacement,
   createWorkerStorageBinding as seedStorageBinding,
 } from './worker-storage-binding-records.js';
@@ -490,7 +491,6 @@ describe('Worker storage bindings', () => {
 
       expect(reserved).toMatchObject({
         attachmentGeneration: 1,
-        currentAgentSessionId: 'session_atomic',
         contributors: [
           expect.objectContaining({
             attachmentGeneration: 1,
@@ -500,8 +500,30 @@ describe('Worker storage bindings', () => {
         revision: 2,
         state: 'reserved',
       });
+      const key = { admissionAttemptId: owner.attemptId };
+      const original = getWorkerStorageParticipant(bindingDb(coreDb), key);
+      expect(original).toMatchObject({
+        storageRef: reserved.storageRef,
+        attachmentGeneration: 1,
+        agentSessionId: input.agentSessionId,
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        workSlotRef: reserved.contributors[0]!.workSlotRef,
+        contributorRef: reserved.contributors[0]!.contributorRef,
+        admissionAttemptId: owner.attemptId,
+        releaseProofRef: null,
+      });
       await closeCoreDb(coreDb);
       coreDb = openCoreDb(dataRoot);
+      const reopened = new Database(serverStoragePath(dataRoot, 'nanohost'), {
+        fileMustExist: true,
+        readonly: true,
+      });
+      try {
+        expect(getWorkerStorageParticipant({ sqlite: reopened }, key)).toEqual(original);
+      } finally {
+        reopened.close();
+      }
       expect(
         getWorkerStorageBinding(bindingDb(coreDb), { storageRef: reserved.storageRef })
       ).toEqual(reserved);
@@ -526,12 +548,24 @@ describe('Worker storage bindings', () => {
 
       expect(reserved).toMatchObject({
         attachmentGeneration: binding.attachmentGeneration + 1,
-        currentAgentSessionId: 'session_native_owner',
         revision: binding.revision + 1,
         state: 'reserved',
         storageRef: binding.storageRef,
       });
       expect(reserved.contributors.at(-1)).toMatchObject({ threadId: 'thread_1' });
+      expect(
+        getWorkerStorageParticipant(bindingDb(coreDb), { admissionAttemptId: owner.attemptId })
+      ).toMatchObject({
+        storageRef: binding.storageRef,
+        attachmentGeneration: reserved.attachmentGeneration,
+        agentSessionId: input.agentSessionId,
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        workSlotRef: reserved.contributors[0]!.workSlotRef,
+        contributorRef: reserved.contributors[0]!.contributorRef,
+        admissionAttemptId: owner.attemptId,
+        releaseProofRef: null,
+      });
       expect(
         getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef })
       ).toEqual(reserved);
@@ -540,10 +574,14 @@ describe('Worker storage bindings', () => {
     }
   });
 
-  it('preserves an attached shared work slot when the native owner admits its next contributor', async () => {
+  it('preserves the original held slot and admits a second contributor on a different slot', async () => {
     const coreDb = await createCoreDb();
     try {
-      const { reserved, activate } = await createHeldBinding(
+      const {
+        reserved,
+        activate,
+        owner: originalOwner,
+      } = await createHeldBinding(
         coreDb,
         reservation(undefined, 'shared-owner'),
         'sandbox_shared_owner'
@@ -555,25 +593,61 @@ describe('Worker storage bindings', () => {
         storageRef: reserved.storageRef,
         targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
       });
-      expect(attached.currentWorkSlotRef).toEqual(expect.any(String));
-      const originalWorkSlotRef = attached.currentWorkSlotRef!;
+      const database = bindingDb(coreDb);
+      const originalKey = { admissionAttemptId: originalOwner.attemptId };
+      const original = getWorkerStorageParticipant(database, originalKey)!;
+      expect(original).toMatchObject({ workSlotRef: expect.any(String), releaseProofRef: null });
       const sharedContributor = {
         ...selection(attached),
+        agentSessionId: 'session_shared_contributor',
         responsibleUserId: 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
-        reuseWorkSlotRef: originalWorkSlotRef,
         threadId: 'thread_shared_contributor',
       };
       const { owner } = await admitAttachmentFixture(coreDb, sharedContributor);
+      const sharedKey = { admissionAttemptId: owner.attemptId };
       coreDb.sqlite.exec('PRAGMA query_only = ON');
 
-      const admitted = await admitWorkerStorageContributor(coreDb, sharedContributor, owner);
+      await expect(
+        admitWorkerStorageContributor(
+          coreDb,
+          {
+            ...sharedContributor,
+            reuseWorkSlotRef: original.workSlotRef,
+          },
+          owner
+        )
+      ).rejects.toMatchObject({ code: 'occupied' });
+      expect(getWorkerStorageBinding(database, attached)).toEqual(attached);
+      expect(getWorkerStorageParticipant(database, originalKey)).toEqual(original);
+      expect(getWorkerStorageParticipant(database, sharedKey)).toBeNull();
 
-      expect(admitted.currentWorkSlotRef).toBe(originalWorkSlotRef);
+      const admitted = await admitWorkerStorageContributor(coreDb, sharedContributor, owner);
+      const contributor = admitted.contributors.find(
+        ({ threadId }) => threadId === sharedContributor.threadId
+      )!;
       expect(admitted.contributors).toHaveLength(2);
-      expect(admitted.contributors.at(-1)).toMatchObject({
+      expect(contributor).toMatchObject({
         responsibleUserId: sharedContributor.responsibleUserId,
         threadId: sharedContributor.threadId,
-        workSlotRef: originalWorkSlotRef,
+        workSlotRef: expect.any(String),
+      });
+      expect(contributor.workSlotRef).not.toBe(original.workSlotRef);
+      expect(getWorkerStorageParticipant(database, originalKey)).toEqual(original);
+      expect(getWorkerStorageParticipant(database, sharedKey)).toMatchObject({
+        storageRef: attached.storageRef,
+        attachmentGeneration: attached.attachmentGeneration,
+        agentSessionId: sharedContributor.agentSessionId,
+        workspaceId: sharedContributor.workspaceId,
+        threadId: sharedContributor.threadId,
+        workSlotRef: contributor.workSlotRef,
+        contributorRef: contributor.contributorRef,
+        admissionAttemptId: owner.attemptId,
+        releaseProofRef: null,
+      });
+      expect(admitted).toMatchObject({
+        attachmentGeneration: attached.attachmentGeneration,
+        currentSandboxBindingRef: attached.currentSandboxBindingRef,
+        state: 'attached',
       });
     } finally {
       await closeCoreDb(coreDb);

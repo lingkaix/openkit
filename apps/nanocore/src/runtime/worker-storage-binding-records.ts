@@ -491,6 +491,11 @@ function insertWorkerStorageParticipant(
   input: { readonly agentSessionId: string; readonly admissionAttemptId: string },
   now: string
 ): void {
+  if (!isEntityId('attempt', input.admissionAttemptId))
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage participant admission attempt is invalid.'
+    );
   try {
     owner.sqlite
       .prepare(`INSERT INTO worker_storage_participants (
