@@ -18,7 +18,8 @@ import { stableNanoHostEffectJson } from './nanohost-effect-identity.js';
  * openNanoHostAgentSessionBinding refuses every prior binding until the native
  * close owner deletes it after absence proof; sequential successors can retain
  * the existing Sandbox without admitting co-resident AgentSessions.
- * The opaque digest shape is unchanged; old descriptors mismatch without rewriting.
+ * Returns the canonical `sha256:` Sandbox compatibility value required by the placement owner.
+ * This key is not a provider address; the Host address belongs to the original incarnation.
  */
 export function nanoHostSandboxCompatibilityKey(
   environmentPackage: AgentEnvironmentPackagePreview
@@ -35,7 +36,7 @@ export function nanoHostSandboxCompatibilityKey(
   const { layout, materialization } = planSessionWorkspaceMaterialization({ environmentPackage });
   const mainWorktreePath = layout.slots.find((slot) => slot.id === 'main-worktree')?.path;
   const filesystem = environmentPackage.policy.filesystem;
-  return createHash('sha256')
+  return `sha256:${createHash('sha256')
     .update(
       stableNanoHostEffectJson({
         unprovedCoResidency: { threadId: environmentPackage.scope.threadId },
@@ -159,7 +160,7 @@ export function nanoHostSandboxCompatibilityKey(
         },
       })
     )
-    .digest('hex');
+    .digest('hex')}`;
 }
 
 /** Hashes the process-static adapter and Integration configuration of one Harness. */

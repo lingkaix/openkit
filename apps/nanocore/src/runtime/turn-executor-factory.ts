@@ -5918,8 +5918,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 context.sandboxBindingRef ??
                 `sandbox-binding-${sandboxCompatibilityKey.slice(0, 24)}`,
               sandboxIntegrationBindingRef: `integration-binding-${sandboxIdentity}`,
-              // Canonical v1 stores a typed digest; occupied reuse/cleanup must align legacy raw-key consumers before qualification (#951).
-              sandboxCompatibilityKey: `sha256:${sandboxCompatibilityKey}`,
+              // The producer and retained placement use the same canonical key; this is not a provider address.
+              sandboxCompatibilityKey,
               imageDigest,
               environmentClass: 'shared-worker',
               // Preserve the existing Sandbox bounds, frozen before the Native claim (#951).

@@ -595,7 +595,7 @@ interface HarnessRow {
   readonly updated_at: string;
 }
 
-/** Adds a resident Harness only to the original placement already admitted by the storage owner. */
+/** Adds a resident Harness to its original placement using the canonical Sandbox compatibility key. */
 export function createNanoHostHarnessRuntime(
   owner: NanoHostHarnessDb,
   input: CreateNanoHostHarnessRuntimeInput
@@ -611,7 +611,9 @@ export function createNanoHostHarnessRuntime(
   requireSha256(input.harnessCompatibilityKey, 'Harness compatibility key');
   requireIdentity(input.sandboxIntegrationBindingRef, 'Sandbox Integration binding');
   requireIdentity(input.adapterVersion, 'Adapter version');
-  requireSha256(input.sandboxCompatibilityKey, 'Sandbox compatibility key');
+  if (!/^sha256:[0-9a-f]{64}$/.test(input.sandboxCompatibilityKey)) {
+    throw new Error('NanoHost Sandbox compatibility key is invalid.');
+  }
   if (!/^sha256:[0-9a-f]{64}$/.test(input.imageDigest)) {
     throw new Error('NanoHost image digest is invalid.');
   }
