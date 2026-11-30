@@ -307,24 +307,13 @@ describe('Worker storage bindings', () => {
     let blocker: CoreDb | undefined;
     let admission: ReturnType<typeof admitCoreScheduler> | undefined;
     try {
-      const reserved = seedReservation(coreDb, {
-        agentSessionId: testEntityId('as', 'purge-reference-race'),
-        authorizeContributor: allowContributor,
+      // Purge starts from owner-created idle metadata, not an unproved detach or retained-writer history.
+      const idle = seedStorageBinding(bindingDb(coreDb), {
         deploymentId: 'deployment_1',
         layout: LAYOUT,
         now: NOW,
-        purpose: 'work',
-        responsibleUserId: userId,
         runtimeTargetId: 'target_1',
-        threadId,
         workspaceId,
-      });
-      const idle = seedReleasedStorage(bindingDb(coreDb), {
-        attachmentGeneration: reserved.attachmentGeneration,
-        cleanupProved: true,
-        expectedRevision: reserved.revision,
-        now: NOW,
-        storageRef: reserved.storageRef,
       });
       const requestId = 'request-purge-reference-race';
       const turnId = testEntityId('tu', 'purge-reference-race');
