@@ -2043,6 +2043,9 @@ it.each(['first-commit', 'historical-readback', 'unverified-ack'] as const)(
     let historicalCalls = 0;
     let metadataCalls = 0;
     const nativeAcknowledgements: boolean[] = [];
+    let winningReceipt: storageOwners.WorkerStorageReservationAcknowledgement | undefined;
+    let winnerReturned = false;
+    let historicalRefusal: unknown;
     const reservation = vi
       .spyOn(attachments, 'reserveWorkerStorageAttachment')
       .mockImplementation(async (db, input, owner) => {
@@ -2092,6 +2095,7 @@ it.each(['first-commit', 'historical-readback', 'unverified-ack'] as const)(
             const acknowledged = await writeReservation(...args);
             winningCalls += 1;
             nativeAcknowledgements.push(acknowledged.firstCommit);
+            winningReceipt = acknowledged;
             // Fault at the consumer port after the actual Native FULL, not invented Native authority.
             return side === 'unverified-ack'
               ? ({ binding: acknowledged.binding } as typeof acknowledged)
@@ -2111,7 +2115,10 @@ it.each(['first-commit', 'historical-readback', 'unverified-ack'] as const)(
           delayedOwner
         ).then(
           (binding) => ({ binding, error: undefined }),
-          (error: unknown) => ({ binding: undefined, error })
+          (error: unknown) => {
+            historicalRefusal = error;
+            return { binding: undefined, error };
+          }
         );
         try {
           await atPost;
@@ -2129,6 +2136,7 @@ it.each(['first-commit', 'historical-readback', 'unverified-ack'] as const)(
             },
             winningOwner
           );
+          winnerReturned = true;
           release();
           const historical = await pending;
           if (side === 'first-commit' || side === 'unverified-ack') return winner;
@@ -2194,6 +2202,17 @@ it.each(['first-commit', 'historical-readback', 'unverified-ack'] as const)(
     expect(error).not.toBeNull();
     // This actual sender count, not the equal bindings or one-row counts below, decides eligibility.
     expect(proposals).toHaveLength(side === 'first-commit' ? 1 : 0);
+    if (side === 'first-commit') {
+      expect(winningReceipt?.firstCommit).toBe(true);
+      expect(Reflect.get(proposals[0]!, 'storageReservation')).toBe(winningReceipt);
+      expect(proposals[0]!.input).not.toHaveProperty('storageReservation');
+    }
+    // The publisher refuses before returning, independently of the dispatch boundary's receipt check.
+    expect(winnerReturned).toBe(side !== 'unverified-ack');
+    expect(historicalRefusal).toMatchObject({
+      code: 'storage_fenced',
+      message: 'Original Create reservation is historical or lacks first-commit provenance.',
+    });
     expect(prepared).toHaveLength(2);
     expect(prepared[0]).toEqual(prepared[1]);
     expect(preparedFacts).toHaveLength(2);
@@ -2238,7 +2257,10 @@ async function observeOriginalCreateReservation(
     | 'bad-key-correlation'
     | 'result-address-mismatch'
     | 'context-omitted'
-    | 'context-conflict',
+    | 'context-conflict'
+    | 'reservation-receipt-missing'
+    | 'native-id-missing'
+    | 'native-id-replay',
   original = mode as string
 ) {
   const badKeyCorrelation = mode === 'bad-key-correlation';
@@ -2246,7 +2268,11 @@ async function observeOriginalCreateReservation(
   const resultMismatch = mode === 'result-address-mismatch';
   const omittedContextRef = mode === 'context-omitted';
   const conflictingContextRef = mode === 'context-conflict';
-  const canActivate = mode === 'harness-allocation' || omittedContextRef;
+  const missingReceipt = mode === 'reservation-receipt-missing';
+  const missingNativeId = mode === 'native-id-missing';
+  const replayNativeId = mode === 'native-id-replay';
+  const nativeId = 'original-native-create-object';
+  const canActivate = mode === 'harness-allocation' || omittedContextRef || replayNativeId;
   const coreDb = await createFactoryCoreDb();
   const ownerUserId = ensureLocalUser(coreDb);
   const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -2274,7 +2300,9 @@ async function observeOriginalCreateReservation(
   const foreignRef = `attempt-binding:${testEntityId('attempt', 'foreign-create-binding')}`;
   const backend = (
     fixture.executor as unknown as {
-      backend: Pick<WorkerGovernanceBackend, 'materialize'>;
+      backend: Pick<WorkerGovernanceBackend, 'materialize'> & {
+        effect(...args: [unknown, unknown, string, unknown, ...unknown[]]): Promise<unknown>;
+      };
     }
   ).backend;
   let callerContext: Parameters<WorkerGovernanceBackend['materialize']>[1];
@@ -2289,6 +2317,19 @@ async function observeOriginalCreateReservation(
           return materialize(pkg, callerContext);
         })
       : undefined;
+  const backendEffect = backend.effect.bind(backend);
+  const effectHandoff = missingReceipt
+    ? vi.spyOn(backend, 'effect').mockImplementation((...args) => {
+        if (args[2] === 'sandbox.create') {
+          const { storageReservation: _receipt, ...withoutReceipt } = args[4] as Record<
+            string,
+            unknown
+          >;
+          args[4] = withoutReceipt;
+        }
+        return backendEffect(...args);
+      })
+    : undefined;
   let current = true;
   const stale = Object.assign(new Error('Captured provider became stale before Native post.'), {
     status: 409,
@@ -2314,11 +2355,21 @@ async function observeOriginalCreateReservation(
     createDeadline: string;
     projection: storageOwners.WorkerStoragePlacementInput['projection'];
   }[] = [];
+  const bindNativeId = vi.spyOn(attachmentModule, 'bindWorkerStoragePlacementNativeId');
   const activate = attachmentModule.activateWorkerStorageAttachment;
   const activations: Parameters<typeof activate>[1][] = [];
   const activationPort = vi
     .spyOn(attachmentModule, 'activateWorkerStorageAttachment')
     .mockImplementation(async (...args) => {
+      if (canActivate) {
+        const placement = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          storageOwners.getWorkerStoragePlacement(
+            { sqlite },
+            { createAttemptId: args[2]!.attemptId }
+          )
+        );
+        expect(placement?.providerNativeId).toBe(nativeId);
+      }
       const result = await activate(...args);
       activations.push(structuredClone(args[1]));
       return result;
@@ -2343,12 +2394,13 @@ async function observeOriginalCreateReservation(
       };
     });
   let reservationWrites = 0;
+  let nativeReceipt: storageOwners.WorkerStorageReservationAcknowledgement | undefined;
   // Run the real Native owner. Corrupt only the returned ACK or invalidate the captured read after preparation.
   const reservationPort = vi
     .spyOn(attachmentModule, 'createAndReserveWorkerStorageAttachment')
     .mockImplementation(async (db, input, owner) => {
       let reservationOwner = owner;
-      if (mode === 'unverified-ack' || conflictingContextRef) {
+      if (owner) {
         const writeReservation = owner?.writeReservation;
         if (!writeReservation) throw new Error('Fresh C1 fixture lacks its Native receipt port.');
         reservationOwner = Object.create(owner) as typeof owner;
@@ -2356,7 +2408,8 @@ async function observeOriginalCreateReservation(
           value: async (...args: Parameters<typeof writeReservation>) => {
             reservationWrites++;
             const acknowledged = await writeReservation(...args);
-            if (conflictingContextRef) return acknowledged;
+            nativeReceipt = acknowledged;
+            if (mode !== 'unverified-ack') return acknowledged;
             expect(acknowledged.firstCommit).toBe(true);
             // Remove only the consumer's proof after the actual first FULL commit.
             return { binding: acknowledged.binding } as typeof acknowledged;
@@ -2422,19 +2475,30 @@ async function observeOriginalCreateReservation(
           // Changing the caller copy after FULL must not change the exact ref used for activation.
           Object.assign(callerContext!, { sandboxBindingRef: foreignRef });
         }
-        if (canActivate || resultMismatch) {
-          // This controlled result varies only the reply's address; it is not physical SDK evidence.
+        if (canActivate || resultMismatch || missingNativeId) {
+          // The controlled result exercises Core consumption; it is not physical SDK evidence.
           const storage = request.input!.storage as { targets: object[] };
           const address = original.providerAddress;
-          return {
+          const result = {
             sandboxId: resultMismatch
               ? `nh-${address[3] === 'a' ? 'b' : 'a'}${address.slice(4)}`
               : address,
+            ...(missingNativeId ? {} : { providerNativeId: nativeId }),
             storage: {
               ...storage,
               targets: storage.targets.map((target) => ({ ...target, initialized: true })),
             },
           };
+          if (replayNativeId) {
+            // An authenticated consumer may see the same result while its first write is pending.
+            await Promise.all([request.consumeResult!(result), request.consumeResult!(result)]);
+            await expect(
+              request.consumeResult!({ ...result, providerNativeId: 'different-native-object' })
+            ).rejects.toThrow(
+              'NanoHost fixed-effect result replay conflicts with its original receipt.'
+            );
+          }
+          return result;
         }
         throw new Error('Controlled paired Create receiver boundary.');
       }
@@ -2450,6 +2514,8 @@ async function observeOriginalCreateReservation(
     activationPort.mockRestore();
     harnessPublisher?.mockRestore();
     materializationPort?.mockRestore();
+    effectHandoff?.mockRestore();
+    bindNativeId.mockRestore();
     await fixture.restore();
     await shutdownControlStoreWorkerClient();
     if (coreDb.sqlite.open) coreDb.sqlite.close();
@@ -2480,12 +2546,27 @@ async function observeOriginalCreateReservation(
     mode === 'unverified-ack' ||
     fullMismatch ||
     resultMismatch ||
-    conflictingContextRef
+    conflictingContextRef ||
+    missingReceipt ||
+    missingNativeId
       ? await admission.then(
           () => null,
           (error: unknown) => error
         )
       : null;
+  if (missingReceipt) {
+    expect(nativeReceipt?.firstCommit).toBe(true);
+    expect(proposedCreate).toBeUndefined();
+    expect(String(postRefusal)).toContain(
+      'Original Create requires its Native first-commit acknowledgement.'
+    );
+  }
+  if (missingNativeId) {
+    expect(activationPort).not.toHaveBeenCalled();
+    expect(String(postRefusal)).toContain(
+      'Original Create result requires its provider native ID.'
+    );
+  }
   if (mode === 'name-mismatch') {
     expect(outgoingNames.some((name) => name.matchesCorrelation)).toBe(false);
     expect(outgoingNames).toHaveLength(0);
@@ -2536,6 +2617,7 @@ async function observeOriginalCreateReservation(
         : 'Controlled paired Create receiver boundary.'
     );
   if (materializationPort) expect(materializationPort).toHaveBeenCalledTimes(1);
+  expect(bindNativeId).toHaveBeenCalledTimes(canActivate ? 1 : 0);
   if (conflictingContextRef) {
     expect(reservationWrites).toBe(0);
     expect(proposedCreate).toBeUndefined();
@@ -2584,7 +2666,7 @@ async function observeOriginalCreateReservation(
         providerWorkspace: 'original-bound-workspace',
         createPrincipalRef: `sha256:${'c'.repeat(64)}`,
         providerRequestUuid: null,
-        providerNativeId: null,
+        providerNativeId: canActivate ? nativeId : null,
         releaseProofRef: null,
       });
       expect(
@@ -2669,7 +2751,13 @@ async function observeOriginalCreateReservation(
       }
       if (!canActivate)
         expect(original!.binding.state).toBe(
-          mode === 'matching' || mode === 'name-mismatch' || resultMismatch ? 'unknown' : 'reserved'
+          mode === 'matching' ||
+            mode === 'name-mismatch' ||
+            resultMismatch ||
+            missingReceipt ||
+            missingNativeId
+            ? 'unknown'
+            : 'reserved'
         );
       if (mode === 'matching' || mode === 'name-mismatch') {
         const harnessRecords = await import('./nanohost-harness-records.js');
@@ -2711,8 +2799,10 @@ async function observeOriginalCreateReservation(
           count: 0,
         });
       }
-      if (mode === 'matching' || canActivate || resultMismatch) {
+      if (mode === 'matching' || canActivate || resultMismatch || missingNativeId) {
         expect(proposedCreate).toBeDefined();
+        expect(nativeReceipt?.firstCommit).toBe(true);
+        expect(Reflect.get(proposedCreate!, 'storageReservation')).toBe(nativeReceipt);
         expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
         const { placement, ...ordinary } = proposedCreate!.input!;
         expect(Object.hasOwn(ordinary, 'sandboxId')).toBe(false);
@@ -2733,7 +2823,14 @@ async function observeOriginalCreateReservation(
         const { nanoHostSandboxId } = await import('./nanohost-capture-anchors.js');
         expect(() => nanoHostSandboxId(compatibilityKey.slice(7))).toThrow('compatibility key');
         expect(ordinary.backendSessionId).toBe(backendSessionId);
-        expect(placement).toEqual(original!.placement);
+        expect(ordinary).not.toHaveProperty('storageReservation');
+        expect(placement).toEqual({ ...original!.placement, providerNativeId: null });
+        if (canActivate) {
+          expect(bindNativeId.mock.calls[0]?.[1]).toEqual({
+            original: placement,
+            providerNativeId: nativeId,
+          });
+        }
         expect(ordinary.storage).toEqual(preparations[0]!.storage);
         expect(Object.keys(ordinary.storage as object).sort()).toEqual([
           'attachmentGeneration',
@@ -2780,6 +2877,9 @@ it.each([
   'result-address-mismatch',
   'context-omitted',
   'context-conflict',
+  'reservation-receipt-missing',
+  'native-id-missing',
+  'native-id-replay',
 ] as const)(
   'prepares original Create before real Native reservation and holds on %s',
   async (mode) => {

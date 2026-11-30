@@ -314,6 +314,7 @@ import {
   getWorkerStoragePlacement,
   projectWorkerStorageResult,
   type WorkerStoragePlacementRecord,
+  type WorkerStorageReservationAcknowledgement,
   type WorkerStorageReservationProjection,
   workerStorageProviderAddress,
 } from './worker-storage-binding-records.js';
@@ -322,6 +323,7 @@ import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
   authorizeAttachedWorkerStorageReplacement,
+  bindWorkerStoragePlacementNativeId,
   createAndReserveWorkerStorageAttachment,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
@@ -5859,6 +5861,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const preparedCreate: {
         request?: NanoHostSessionEffectRequest;
         placement?: NonNullable<AdmittedWorkerStorageAttachment['placement']>;
+        storageReservation?: WorkerStorageReservationAcknowledgement;
         assertCurrent?: () => void;
       } = {};
       let storageBinding: WorkerStorageBinding;
@@ -5989,6 +5992,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             originalAttachment.write(input, withCreateAuthority(authority)),
           writeReservation: (input, authority) =>
             writeReservation(input, withCreateAuthority(authority)),
+          acceptFirstReservation: (receipt) => {
+            preparedCreate.storageReservation = receipt;
+          },
         };
         // The captured read is not a lease; recheck here and after the publisher's awaited preparation.
         acceptedProvider.assertCurrent();
@@ -6095,13 +6101,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const request = preparedCreate.request;
       const facts = preparedCreate.placement;
       const assertCurrent = preparedCreate.assertCurrent;
-      if (!request?.input || !facts || !assertCurrent || !createPlacement)
+      if (!request?.input || !facts || !assertCurrent || !createPlacement || !attachment)
         this.unavailableNanoHostRuntime();
       let sandboxResult: Record<string, unknown>;
       try {
         assertCurrent();
         sandboxResult = await this.effect(identity, attemptId, 'sandbox.create', request.input, {
           placement: createPlacement,
+          storageReservation: preparedCreate.storageReservation,
+          owner: attachment,
           assertCurrent,
         });
       } catch (error) {
@@ -9565,6 +9573,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       | string
       | {
           readonly placement: WorkerStoragePlacementRecord;
+          readonly storageReservation: WorkerStorageReservationAcknowledgement | undefined;
+          readonly owner: AdmittedWorkerStorageAttachment;
           readonly assertCurrent: () => void;
         },
     signal?: AbortSignal,
@@ -9583,6 +9593,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     // Only the first-commit-qualified C1 producer installs this Create context; readback equality never does.
     if ((operation === 'sandbox.create') !== (originalCreate !== undefined))
       throw new Error('Sandbox Create requires its original committed placement.');
+    const storageReservation = originalCreate?.storageReservation;
+    if (originalCreate && storageReservation?.firstCommit !== true)
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Original Create requires its Native first-commit acknowledgement.'
+      );
     // Create freezes no physical name in P; the original FULL placement carries the sole provider address (#951, C1 Create amendment).
     if (
       originalCreate &&
@@ -9953,6 +9969,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     };
     let fingerprint: string | undefined;
     let consumption: Promise<void> | undefined;
+    let nativeIdBinding: Promise<WorkerStoragePlacementRecord> | undefined;
     let consumeIntent: ExecutionJournalIntent | undefined;
     const checkDeleteResult = (value: Readonly<Record<string, unknown>>) => {
       if (
@@ -9972,6 +9989,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
         checkDeleteResult(value);
       }
+      const providerNativeId =
+        originalCreate && value.failureCode !== 'effect_failed'
+          ? value.providerNativeId
+          : undefined;
+      if (
+        originalCreate &&
+        value.failureCode !== 'effect_failed' &&
+        (typeof providerNativeId !== 'string' ||
+          providerNativeId.length === 0 ||
+          providerNativeId.length > 512)
+      )
+        throw new WorkerStorageBindingError(
+          'storage_fenced',
+          'Original Create result requires its provider native ID.'
+        );
       const { resourceSummary: _diagnostic, stagingPath: _temporary, ...core } = value;
       const actual = commandInputHash(core);
       // The transport has admitted the candidate bytes and digest before this local outcome ACK.
@@ -9985,6 +10017,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (fingerprint !== undefined && fingerprint !== actual)
         throw new Error('NanoHost fixed-effect result replay conflicts with its original receipt.');
       fingerprint = actual;
+      // The retained result can repeat even if a later journal ACK fails. Bind the original only once.
+      if (originalCreate && typeof providerNativeId === 'string') {
+        nativeIdBinding ??= bindWorkerStoragePlacementNativeId(
+          this.coreDb,
+          { original: originalCreate.placement, providerNativeId },
+          originalCreate.owner
+        );
+        await nativeIdBinding;
+      }
       consumption ??= (async () => {
         const outcome = value.failureCode === 'effect_failed' ? 'failed' : 'completed';
         if (!workspaceScope) {
@@ -10033,16 +10074,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     try {
       const assertBeforeEnqueue = await beforeDelivery();
       assertBeforeEnqueue();
-      result = requireNanoHostResultObject(
-        await this.sessionDispatch.effect({
-          ...request,
-          ...(cleanupCarriage ? { cleanupCarriage } : {}),
-          signal: effectSignal,
-          beforeDelivery,
-          consumeResult,
-          deliveryDeadlineUnixMs: Math.min(deadlineUnixMs, grantDeadlineUnixMs ?? Infinity),
-        })
-      );
+      const carriedRequest = {
+        ...request,
+        ...(storageReservation ? { storageReservation } : {}),
+        ...(cleanupCarriage ? { cleanupCarriage } : {}),
+        signal: effectSignal,
+        beforeDelivery,
+        consumeResult,
+        deliveryDeadlineUnixMs: Math.min(deadlineUnixMs, grantDeadlineUnixMs ?? Infinity),
+      };
+      result = requireNanoHostResultObject(await this.sessionDispatch.effect(carriedRequest));
       // Explicit physical peers can return directly; the production dispatcher awaits this same consumer before ACK.
       await consumeResult(result);
       checkDeleteResult(result);

@@ -25,6 +25,7 @@ import {
   type WorkerStorageContributor,
   type WorkerStoragePlacementInput,
   type WorkerStoragePlacementRecord,
+  type WorkerStorageReservationAcknowledgement,
   type WorkerStorageReservationProjection,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
@@ -60,6 +61,8 @@ export interface AdmittedWorkerStorageAttachment {
   readonly write: WriteNanoHostStorageAttachment;
   /** Native per-call provenance is required for C1; metadata-only recovery does not need this port. */
   readonly writeReservation?: NanoHostOwnerBinding['writeStorageReservation'];
+  /** Gives this preparation the exact Native first-commit acknowledgement, never a read-back. */
+  readonly acceptFirstReservation?: (receipt: WorkerStorageReservationAcknowledgement) => void;
   readonly authorizeContributor: AuthorizeWorkerStorageContributor;
   /** Original resolved create facts supplied by the placement owner; absence refuses v1 reservation. */
   readonly placement?: Omit<WorkerStoragePlacementInput, 'createAttemptId' | 'target'>;
@@ -224,6 +227,7 @@ async function prepareAttachmentPublisher(
             'storage_fenced',
             'Original Create reservation is historical or lacks first-commit provenance.'
           );
+        admitted.acceptFirstReservation?.(acknowledged);
         return acknowledged.binding;
       }
       return await admitted.write(input, authority);
