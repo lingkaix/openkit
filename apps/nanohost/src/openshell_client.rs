@@ -2251,6 +2251,37 @@ pub(crate) mod tests {
         encoded
     }
 
+    /// Reads length-delimited fields from fixture-owned protobuf requests, without SDK mapping code.
+    fn fixture_proto_values(mut input: &[u8], tag: u8) -> Vec<&[u8]> {
+        let mut values = Vec::new();
+        while !input.is_empty() {
+            let actual = input[0];
+            assert_eq!(
+                actual & 7,
+                2,
+                "fixture request must use length-delimited fields"
+            );
+            input = &input[1..];
+            let mut length = 0;
+            let mut shift = 0;
+            loop {
+                let byte = input[0];
+                input = &input[1..];
+                length |= usize::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            let (value, rest) = input.split_at(length);
+            if actual == tag {
+                values.push(value);
+            }
+            input = rest;
+        }
+        values
+    }
+
     /// Supplies authenticated native metadata at the existing external SDK fixture seam.
     fn incarnation_response(case: &str) -> Vec<u8> {
         let epoch = if case == "incarnation-foreign-epoch" {
@@ -2343,6 +2374,20 @@ pub(crate) mod tests {
                                 expected.extend_from_slice(&payload);
                                 assert_eq!(bytes, expected, "native cleanup must address the original name and workspace");
                             }
+                            if incarnation && method == "CreateSandbox" {
+                                let payload = &bytes[5..];
+                                assert_eq!(fixture_proto_values(payload, 0x12), [b"nh-keplbp5c6sa3ohuf".as_slice()]);
+                                assert_eq!(fixture_proto_values(payload, 0x3a), [fixture_proto_field(0x0a, b"original-workspace").as_slice()], "Create must use the original workspace, not the current default");
+                                let labels = fixture_proto_values(payload, 0x1a);
+                                assert_eq!(labels.len(), 2);
+                                let labels: std::collections::HashMap<_, _> = labels.into_iter().map(|label| {
+                                    let key = fixture_proto_values(label, 0x0a)[0];
+                                    let value = fixture_proto_values(label, 0x12)[0];
+                                    (key, value)
+                                }).collect();
+                                assert_eq!(labels.get(b"openkit.dev/sbxi".as_slice()).copied(), Some(b"sbxi_019af584-1234-7abc-8123-456789abcdef".as_slice()));
+                                assert_eq!(labels.get(b"openkit.dev/hepoch".as_slice()).copied(), Some(b"hepoch_019af584-1234-7abc-8123-456789abcdef".as_slice()));
+                            }
                             if incarnation && method == "ListSandboxes" {
                                 let mut payload = vec![0x08, 1];
                                 if bytes.windows(9).any(|window| window == b"next-page") {
@@ -2369,6 +2414,7 @@ pub(crate) mod tests {
                                 "ListSandboxes" if incarnation => ("0", incarnation_response(case)),
                                 "GetSandbox" if case == "incarnation-create-held" || (incarnation && absent) => ("5", Vec::new()),
                                 "GetSandbox" if incarnation => ("0", incarnation_response(case)),
+                                "CreateSandbox" if incarnation => ("0", incarnation_response(case)),
                                 "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
                                 "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
                                 "CreateSandbox" => match case {
@@ -2462,6 +2508,66 @@ pub(crate) mod tests {
             attachment_generation: 7,
             stopped,
         }]
+    }
+
+    /// Create must retain the original physical mapping, full labels, and actual workspace selector.
+    #[test]
+    fn incarnation_create_sends_original_scope_mapping_and_full_labels() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (sdk, receiver) = create_gateway_fixture("incarnation-owned").await;
+                    let mut client = super::NanoHostOpenShellClient::new(
+                        "original-route".into(),
+                        PathBuf::new(),
+                    );
+                    client.bind_provider_gateway("original-gateway").unwrap();
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(false);
+                    let bound = crate::openshell_address::BoundAddress::from_rows(
+                        rows[0].scope,
+                        &mut rows,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    let result = client
+                        .create_incarnation(
+                            &bound,
+                            "original-create",
+                            openshell_sdk::SandboxSpec {
+                                image: Some("fixture-image".into()),
+                                ..Default::default()
+                            },
+                            SandboxPolicy::default(),
+                            &[],
+                            tokio::time::Instant::now() + Duration::from_secs(5),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(result.id, "native-id");
+                    assert_eq!(result.workspace, "original-workspace");
+                    assert_eq!(result.name, "nh-keplbp5c6sa3ohuf");
+                    let calls = receiver.calls.lock().unwrap();
+                    assert_eq!(
+                        calls
+                            .iter()
+                            .map(|(method, _)| method.as_str())
+                            .collect::<Vec<_>>(),
+                        ["CreateSandbox", "GetSandbox"]
+                    );
+                    let create = &calls[0].1[5..];
+                    assert_eq!(
+                        fixture_proto_values(create, 0x3a),
+                        [fixture_proto_field(0x0a, b"original-workspace").as_slice()]
+                    );
+                    drop(calls);
+                    receiver.peer.abort();
+                    let _ = receiver.peer.await;
+                });
+        });
     }
 
     /// A connected default route is not authority to inspect an original Gateway claim.
