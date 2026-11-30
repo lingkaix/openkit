@@ -16,6 +16,7 @@ import {
   HarnessCommandBodySchemas,
   HarnessQueuedCommandBodySchemas,
   HarnessResultEnvelopeReaderSchema,
+  HarnessResumeSchema,
   NativeEnvironmentRecordSchema,
   parseHarnessResultBody,
 } from '@openkit/worker-protocol';
@@ -2171,16 +2172,40 @@ function projectSuccessfulResult(
     return;
   }
   const nativeHandleState = body.nativeHandleState;
-  const nativeHandleDigest = body.nativeHandleDigest;
+  const reportedDigest = body.nativeHandleDigest;
   const bindingState = owner.sqlite
     .prepare(
-      `SELECT lifecycle_state AS lifecycleState FROM agent_session_runtime_bindings
+      `SELECT lifecycle_state AS lifecycleState, native_handle_state AS nativeHandleState,
+              native_handle_digest AS nativeHandleDigest FROM agent_session_runtime_bindings
        WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?`
     )
-    .get(bindingId, harness.harness_instance_id) as { readonly lifecycleState: string } | undefined;
+    .get(bindingId, harness.harness_instance_id) as
+    | {
+        readonly lifecycleState: string;
+        readonly nativeHandleState: string;
+        readonly nativeHandleDigest: string | null;
+      }
+    | undefined;
   if (!bindingState) {
     throw new Error('NanoHost Harness result binding is missing.');
   }
+  if (harness.operation === 'session.open' && command.resume !== null) {
+    const resume = HarnessResumeSchema.parse(command.resume);
+    if (nativeHandleState !== 'ready' || reportedDigest !== resume.digest)
+      throw new Error('NanoHost Harness open conflicts with the original resume digest.');
+  }
+  const acceptedDigest = bindingState.nativeHandleDigest;
+  if (
+    (nativeHandleState === 'pending' &&
+      (bindingState.nativeHandleState !== 'pending' || acceptedDigest !== null)) ||
+    (nativeHandleState === 'absent' &&
+      (bindingState.nativeHandleState === 'ready' || acceptedDigest !== null)) ||
+    (nativeHandleState === 'ready' && acceptedDigest !== null && reportedDigest !== acceptedDigest)
+  )
+    throw new Error('NanoHost Harness native handle transition conflicts with its accepted proof.');
+  // Like the Shim, retain the first accepted digest when a later observation loses visibility.
+  // The result receipt still carries the actual unknown/null observation, not a ready result.
+  const nativeHandleDigest = nativeHandleState === 'unknown' ? acceptedDigest : reportedDigest;
   if (harness.operation === 'turn.start') {
     const started = owner.sqlite
       .prepare(
@@ -2700,10 +2725,15 @@ function requireNanoHostCloseResumeHandoff(
     | { state: string; digest: string | null }
     | undefined;
   if (!binding) throw new Error(failure);
-  // Pending and unknown report current visibility, not whether a prior ready reference existed.
+  // The monotonic result projection makes pending/null proof that no ready handle was established.
+  if (binding.state === 'pending' && binding.digest === null) return;
   if (
-    !(binding.state === 'ready' && binding.digest && /^[a-f0-9]{64}$/.test(binding.digest)) &&
-    !((binding.state === 'pending' || binding.state === 'unknown') && binding.digest === null)
+    !(
+      (binding.state === 'ready' || binding.state === 'unknown') &&
+      binding.digest &&
+      /^[a-f0-9]{64}$/.test(binding.digest)
+    ) &&
+    !(binding.state === 'unknown' && binding.digest === null)
   )
     throw new Error(failure);
 
@@ -2745,9 +2775,9 @@ function requireNanoHostCloseResumeHandoff(
     } finally {
       workspace.sqlite.close();
     }
-  } catch {
-    // Native/Workspace dependency errors do not permit deletion or leak retained values.
-    throw new Error(failure);
+  } catch (error) {
+    // Keep the cause for the owning diagnostics without exposing retained values in the message.
+    throw new Error(failure, { cause: error });
   }
 }
 
