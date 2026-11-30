@@ -349,7 +349,6 @@ describe('Turn-owned conversation originals', () => {
       );
       expect(state.store.getThread(state.workspaceId, threadId).preview).toBe(name);
 
-      if (input !== '') return;
       const nextInput = 'Continue after the attachment-only Turn.';
       const next = await state.app.request(
         ...operationRequest(
@@ -370,7 +369,7 @@ describe('Turn-owned conversation originals', () => {
       expect(providerInput).not.toContainEqual(
         expect.objectContaining({
           content: expect.arrayContaining([
-            expect.objectContaining({ type: 'input_text', text: '' }),
+            expect.objectContaining({ type: 'input_text', text: expect.stringMatching(/^\s*$/) }),
           ]),
         })
       );

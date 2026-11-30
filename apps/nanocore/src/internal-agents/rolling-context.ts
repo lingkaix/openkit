@@ -176,10 +176,10 @@ export function internalContextHistoryBody(item: Item): string {
     : redactInternalAgentText(JSON.stringify(item));
 }
 
-/** Projects accepted history without Tool authority or empty Provider text blocks for empty user messages. */
+/** Projects accepted history without Tool authority or blank Provider text blocks for blank user messages. */
 export function internalContextMessage(item: Item): AgentMessage {
   const text =
-    item.type === 'assistant-message' || (item.type === 'user-message' && item.text !== '')
+    item.type === 'assistant-message' || (item.type === 'user-message' && item.text.trim() !== '')
       ? redactInternalAgentText(item.text)
       : `<retained_item>${redactInternalAgentText(JSON.stringify(item))}</retained_item>`;
   return item.type === 'assistant-message'
