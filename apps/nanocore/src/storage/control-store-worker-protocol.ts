@@ -103,6 +103,7 @@ import {
 } from '../runtime/goal-codecs.js';
 import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
 import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
 import { ControlPendingCommandResultSchema } from '../runtime/pending-request-codecs.js';
 import type { ControlPendingCommandResult } from '../runtime/pending-requests.js';
 import {
@@ -813,9 +814,7 @@ export interface ServerOwnerDescriptor<
 const nanoHostEpochPlacement = z.strictObject({
   deploymentId: z.string().min(1),
   runtimeTargetId: z.string().min(1),
-  physicalEpoch: z
-    .string()
-    .regex(/^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u),
+  physicalEpoch: z.string().refine(isNanoHostPhysicalEpoch),
   generation: z.string().regex(/^[1-9][0-9]*$/u),
 }) satisfies z.ZodType<NanoHostEpochPlacement>;
 
@@ -905,9 +904,7 @@ const nanoHostRecoveryClassification = z.discriminatedUnion('kind', [
         }),
         z.strictObject({
           kind: z.literal('fenced-absence'),
-          originPhysicalEpoch: z
-            .string()
-            .regex(/^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u),
+          originPhysicalEpoch: z.string().refine(isNanoHostPhysicalEpoch),
         }),
         NanoHostWorkspaceCleanupProofSchema,
         NanoHostHarnessCloseProofSchema,
@@ -986,9 +983,7 @@ const cleanupOnlyClassification = z.strictObject({
         }),
         z.strictObject({
           kind: z.literal('fenced-absence'),
-          originPhysicalEpoch: z
-            .string()
-            .regex(/^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u),
+          originPhysicalEpoch: z.string().refine(isNanoHostPhysicalEpoch),
         }),
       ]),
     }),
