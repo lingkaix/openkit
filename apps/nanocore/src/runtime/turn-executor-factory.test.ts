@@ -2163,6 +2163,44 @@ it.each(['matching', 'ack-mismatch', 'post-stale'] as const)(
         expect(original!.binding.state).toBe(mode === 'matching' ? 'unknown' : 'reserved');
         if (mode === 'matching') {
           expect(proposedCreate).toBeDefined();
+          const harnessRecords = await import('./nanohost-harness-records.js');
+          const placementProjection = preparations[0]!.projection;
+          const harnessInput = {
+            runtimeTargetId: original!.placement.runtimeTargetId,
+            originPhysicalEpoch: original!.placement.originHostEpochId,
+            sandboxRuntimeId: original!.placement.sandboxRuntimeId,
+            sandboxBindingRef: placementProjection.sandboxBindingRef,
+            sandboxIntegrationBindingRef: placementProjection.sandboxIntegrationBindingRef,
+            sandboxCompatibilityKey: placementProjection.sandboxCompatibilityKey,
+            imageDigest: placementProjection.imageDigest,
+            harnessInstanceId: 'harness-canonical-pending-placement',
+            harnessBindingRef: 'harness-binding-canonical-pending-placement',
+            harnessCompatibilityKey: 'd'.repeat(64),
+            adapterId: 'agent-openrouter',
+            adapterVersion: '1',
+          };
+          // Canonical recognition preserves this real Native unready hold without fabricating serving or SDK evidence.
+          expect(() =>
+            harnessRecords.createNanoHostHarnessRuntime({ sqlite: reader }, harnessInput)
+          ).toThrow('NanoHost retained Sandbox is not admitting a new Harness.');
+          for (const sandboxCompatibilityKey of [
+            harnessInput.sandboxCompatibilityKey.slice(7),
+            `${harnessInput.sandboxCompatibilityKey}\n`,
+            `sha256:${'A'.repeat(64)}`,
+            `sha256:${harnessInput.sandboxCompatibilityKey}`,
+          ]) {
+            expect(() =>
+              harnessRecords.createNanoHostHarnessRuntime(
+                { sqlite: reader },
+                { ...harnessInput, sandboxCompatibilityKey }
+              )
+            ).toThrow('Sandbox compatibility key');
+          }
+          expect(
+            reader.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
+          ).toEqual({
+            count: 0,
+          });
           const { placement, ...ordinary } = proposedCreate!.input!;
           const { stableNanoHostEffectJson } = await import('./nanohost-effect-identity.js');
           expect(placement).toEqual(original!.placement);
