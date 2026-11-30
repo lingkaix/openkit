@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   seedDemoWorkspaceAuthority,
   seedDemoWorkspaceDataRoot as seedSharedDemoWorkspaceDataRoot,
@@ -100,6 +101,26 @@ async function withFixtureCore<Value>(
   }
 }
 
+/** Retries only the exact fail-closed live-owner open collision; durable refusal still throws. */
+async function withFixtureNanoHostAdmissionRetry<Value>(
+  dataRoot: string,
+  use: (coreDb: CoreDb) => Value | Promise<Value>
+): Promise<Value> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await withFixtureCore(dataRoot, use);
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        !/^NanoHost (?:admission|provision): recovery-required$/.test(error.message) ||
+        attempt >= 19
+      )
+        throw error;
+      await delay(25);
+    }
+  }
+}
+
 /** Reads the existing NanoHost owner and releases its opening before returning. */
 export async function readFixtureNanoHost<Value>(
   dataRoot: string,
@@ -108,7 +129,7 @@ export async function readFixtureNanoHost<Value>(
   const { reopenAdmittedTestNanoHost } = await import(
     '../../../nanocore/dist/test-support/admitted-nanohost.js'
   );
-  return withFixtureCore(dataRoot, async (coreDb) => {
+  return withFixtureNanoHostAdmissionRetry(dataRoot, async (coreDb) => {
     const { value } = await reopenAdmittedTestNanoHost(coreDb);
     return use(value.owner.read);
   });
@@ -128,7 +149,7 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
     import('../../../nanocore/dist/storage/nanohost-transport-owner.js'),
     import('../../../nanocore/dist/test-support/admitted-nanohost.js'),
   ]);
-  await withFixtureCore(dataRoot, async (coreDb) => {
+  await withFixtureNanoHostAdmissionRetry(dataRoot, async (coreDb) => {
     const { value: storage } = await openAdmittedTestNanoHost(coreDb);
     const observedAt = new Date().toISOString();
     const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage, {
