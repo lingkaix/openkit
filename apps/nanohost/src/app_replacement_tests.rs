@@ -179,7 +179,7 @@ const { recordWorkspaceOwnerMembership } = await load('workspace-membership');
 const { createTestQueueEntry } = await load('test-support/scheduler-admissions');
 const { createSchedulerExecutionAttempt, requireSchedulerExecutionAttempt } = await load('runtime/execution-attempt-records');
 const { prepareWorkerStorageContributor, getWorkerStoragePlacement, listHeldWorkerStoragePlacements, getWorkerStorageBinding } = await load('runtime/worker-storage-binding-records');
-const { bindWorkerStoragePlacementNativeId, createAndReserveWorkerStorageAttachment } = await load('runtime/worker-storage-bindings');
+const { bindWorkerStoragePlacementNativeId, createAndReserveWorkerStorageAttachment, releaseWorkerStorageAttachment } = await load('runtime/worker-storage-bindings');
 const { getNanoHostRuntimeTarget } = await load('runtime/nanohost-runtime-target-records');
 const coreDb = openCoreDb(root);
 applyMigrations(coreDb);
@@ -266,6 +266,26 @@ for await (const line of createInterface({ input: process.stdin })) {
   });
   await reopen();
   emit({ stage: 'unknown-reopened', ...observe() });
+ } else if (command.kind === 'release-observed-miss') {
+  const before = observe().binding;
+  let posts = 0, admissionChecks = 0, acknowledged = 0, refusal;
+  try {
+   await releaseWorkerStorageAttachment(coreDb, {
+    storageRef, attachmentGeneration: before.attachmentGeneration, expectedRevision: before.revision,
+    sandboxBindingRef: before.currentSandboxBindingRef, cleanupProved: command.cleanupProved === true, now,
+   }, async (input) => {
+    assert.equal(input.kind, 'release');
+    posts++;
+    const result = await admitted.value.owner.writeStorageAttachment(input, {
+     attemptId: attempt.attemptId,
+     verifyBeforePost: () => { admissionChecks++; return requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open'; },
+    });
+    acknowledged++;
+    return result;
+   });
+  } catch (error) { refusal = error.code === 'storage_fenced' ? 'storage_fenced' : 'unavailable'; }
+  await reopen();
+  emit({ stage: 'release-reopened', posts, admissionChecks, acknowledged, refusal, ...observe() });
  } else if (command.kind === 'collide') {
   assert(collisionMode);
   const first = observe().original;
@@ -500,6 +520,16 @@ fn a5_native_collision_reopen_keeps_second_create_from_the_sdk() {
             assert_eq!(held_after_miss["original"], *original);
             assert_eq!(held_after_miss["binding"]["state"], "unknown");
             assert_eq!(held_after_miss["held"].as_array().unwrap().len(), 1);
+            for cleanup_claimed in [false, true] {
+                let release = native.native_request(serde_json::json!({"kind":"release-observed-miss", "cleanupProved":cleanup_claimed}), "release-reopened").await;
+                assert_eq!(release["refusal"], "storage_fenced", "an SDK miss cannot qualify the original Native claim for release");
+                assert_eq!(release["posts"], if cleanup_claimed { 1 } else { 0 }, "caller-side refusal cannot substitute for the actual admitted Native release entry");
+                if cleanup_claimed { assert!(release["admissionChecks"].as_u64().unwrap() > 0, "the real admitted Native write must reach its pre-post authority check"); }
+                assert_eq!(release["acknowledged"], 0, "no Native release may acknowledge");
+                assert_eq!(release["binding"], held_after_miss["binding"], "an absent acknowledgement alone cannot prove no commit");
+                assert_eq!(release["original"], *original);
+                assert_eq!(release["held"], held_after_miss["held"]);
+            }
             let conflict = native.native_request(serde_json::json!({"kind":"collide"}), "collision-reopened").await;
             assert_eq!(conflict["heldCount"], 1, "only the original reservation may be committed");
             assert_eq!(conflict["secondClaimCount"], 0);
