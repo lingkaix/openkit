@@ -129,7 +129,7 @@ export function submitPreparedTestNanoHostLease(
   if (!agentSessionId || !inputRef || !bindingRef)
     throw new Error('Prepared fixture requires its original coordinates.');
   const deploymentId = 'test-worker-deployment';
-  const epoch = 'a'.repeat(64);
+  const epoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
   const startupDeadline = nanoHostStartupDeadline({ createdAt: observedAt });
   mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     sqlite

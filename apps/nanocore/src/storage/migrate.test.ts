@@ -665,7 +665,7 @@ describe('database setup', () => {
              '2026-08-10T00:00:00.000Z', '2026-08-10T00:00:00.000Z'
            )`
         )
-        .run('a'.repeat(64));
+        .run('hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa');
       expect(
         sqlite
           .prepare(

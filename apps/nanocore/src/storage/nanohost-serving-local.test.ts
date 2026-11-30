@@ -45,7 +45,7 @@ import { ControlWorkerImageInputSchema } from './worker-image-codecs.js';
 it('commits local Harness and image tuples without admitting mixed Core operations', async () => {
   const timestamp = '2026-11-21T00:00:00.000Z';
   const targetId = 'target-native';
-  const physicalEpoch = 'f'.repeat(64);
+  const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-ffffffffffff';
   const imageDigest = `sha256:${'a'.repeat(64)}`;
   const harnessInstanceId = 'harness-native';
   const agentSessionRuntimeBindingId = 'binding-native';
@@ -319,7 +319,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       identityId: 'joined-identity',
       observedAt: '2026-11-21T00:00:00.000Z',
     };
-    const physicalEpoch = 'e'.repeat(64);
+    const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee';
     await expect(
       transitionAdmittedNanoHostRuntimeTarget(nativeStorage, {
         kind: 'allocate',

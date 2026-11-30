@@ -1160,7 +1160,7 @@ async function nativeImageBinding(
         ...target,
         freshEmpty: true,
         observedAt: now(),
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         predecessorFenced: true,
         ready: true,
       });

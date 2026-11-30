@@ -1,6 +1,6 @@
 # Test Support
 
-This directory owns explicit reusable NanoCore test fixtures and no production behavior.
+This directory owns explicit reusable NanoCore test fixtures and no production behavior. Physical-epoch fixtures, including the prepared lease anchor in `tail-port-a.ts`, use canonical lowercase `hepoch_` UUIDv7 values. Preserve current, stale and different-epoch relationships; request IDs, compatibility keys and digests remain hashes.
 
 ## Boundaries
 

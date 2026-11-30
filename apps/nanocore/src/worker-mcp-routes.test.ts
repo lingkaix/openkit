@@ -1396,7 +1396,9 @@ describe('worker MCP routes', () => {
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+          Buffer.from(
+            JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+          ),
           { ...target, coreDb, nativeStorage: nativeStorage.value }
         );
         await client.connect(

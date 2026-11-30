@@ -790,13 +790,13 @@ describe('NanoHost native credential ownership', () => {
       predecessorFenced: true,
       ready: true,
       freshEmpty: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
       observedAt: new Date().toISOString(),
     });
     expect(ready).toMatchObject({
       connectionGeneration: 1,
       ready: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     });
     expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toEqual(ready);
     expect(allocatePosts()).toBe(1);
@@ -871,7 +871,7 @@ describe('NanoHost native credential ownership', () => {
       predecessorFenced: true,
       ready: true,
       freshEmpty: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
       observedAt: new Date().toISOString(),
     });
     arm(f, 5);
@@ -2231,7 +2231,7 @@ it.each(['before close preparation', 'after close preparation'] as const)(
   async (successorAt) => {
     const { writer, f, admission, commands, releaseAllocation, waitForClose } =
       await disconnectedAllocation();
-    const physicalEpoch = 'b'.repeat(64);
+    const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb';
     const successor = {
       connectionGeneration: 2,
       ready: true,

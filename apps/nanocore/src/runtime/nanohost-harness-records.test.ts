@@ -92,7 +92,7 @@ async function expectHarnessPreparationRefusal(
   });
 }
 
-const physicalEpoch = 'e'.repeat(64);
+const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee';
 afterEach(shutdownControlStoreWorkerClient);
 
 describe('Workspace invocation deadline and exclusion controls', () => {
@@ -1914,7 +1914,11 @@ describe('private NanoHost Harness records', () => {
           .prepare(`UPDATE nanohost_runtime_targets
             SET connection_generation = connection_generation + 1, physical_epoch = ?, observed_at = ?
             WHERE target_id = ?`)
-          .run('f'.repeat(64), '2098-08-21T00:00:02.000Z', 'nanohost-a1');
+          .run(
+            'hepoch_019af584-8888-7abc-8123-ffffffffffff',
+            '2098-08-21T00:00:02.000Z',
+            'nanohost-a1'
+          );
       });
       await expect(
         createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {

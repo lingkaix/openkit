@@ -11745,13 +11745,13 @@ describe('nanocore server', () => {
         postEffect(
           firstClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64) })
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 1,
         freshEmpty: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         predecessorFenced: true,
         ready: true,
       });
@@ -11996,7 +11996,7 @@ describe('nanocore server', () => {
       const candidateReadiness = await postEffect(
         secondClient,
         '/api/nanohost/transport/session/readiness',
-        JSON.stringify({ physicalEpoch: 'b'.repeat(64) })
+        JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb' })
       );
       expect(Math.floor(candidateReadiness.status / 100)).not.toBe(2);
       await expect(
@@ -12093,13 +12093,13 @@ describe('nanocore server', () => {
         postEffect(
           thirdClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({ physicalEpoch: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb' })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 3,
         freshEmpty: true,
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
         predecessorFenced: true,
         ready: true,
       });
@@ -12226,7 +12226,7 @@ describe('nanocore server', () => {
         postEffect(
           fourthClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({ physicalEpoch: 'c'.repeat(64) })
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-cccccccccccc' })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       await expect(
@@ -12243,7 +12243,7 @@ describe('nanocore server', () => {
       expect(authority.authoritativeGeneration(issued.identityId)).toBe(4);
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 4,
-        physicalEpoch: 'c'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-cccccccccccc',
         predecessorFenced: true,
         ready: true,
       });

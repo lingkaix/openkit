@@ -122,7 +122,7 @@ async function createFixture() {
     targetId: target.targetId,
     freshEmpty: true,
     observedAt: '2026-07-15T00:00:02.750Z',
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     predecessorFenced: true,
     ready: true,
   });
@@ -238,7 +238,7 @@ async function prepareBackendLaunch(
     harnessCompatibilityKey: 'b'.repeat(64),
     harnessInstanceId,
     imageDigest: `sha256:${'c'.repeat(64)}`,
-    originPhysicalEpoch: 'a'.repeat(64),
+    originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     runtimeTargetId: identity.runtimeTargetId,
     sandboxBindingRef,
     sandboxCompatibilityKey: 'd'.repeat(64),
@@ -392,7 +392,7 @@ describe('worker backend sessions', () => {
         createdAt: '2026-07-15T00:00:03.000Z',
         attemptId: testEntityId('attempt', 'lease_backend_session'),
         packageSnapshotId: 'aepsnap_backend_session',
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         physicalCleanedAt: null,
         runtimeTargetId: 'runtime-target-test',
         sandboxBindingRef: 'lease-binding:lease_backend_session',
@@ -470,7 +470,7 @@ describe('worker backend sessions', () => {
       expect(
         (await recordWorkerBackendSessionMaterializing(coreDb, materializingInput()))
           .originPhysicalEpoch
-      ).toBe('a'.repeat(64));
+      ).toBe('hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa');
       const successor = fixtureTarget(coreDb, {
         kind: 'allocate',
         deploymentId: 'deployment-test',
@@ -489,14 +489,14 @@ describe('worker backend sessions', () => {
         targetId: successor.targetId,
         freshEmpty: true,
         observedAt: '2026-07-15T00:00:05.000Z',
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         predecessorFenced: true,
         ready: true,
       });
       expect(
         (await recordWorkerBackendSessionMaterializing(coreDb, materializingInput()))
           .originPhysicalEpoch
-      ).toBe('a'.repeat(64));
+      ).toBe('hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa');
       const replacement = fixtureTarget(coreDb, {
         kind: 'allocate',
         deploymentId: 'deployment-test',
@@ -512,7 +512,7 @@ describe('worker backend sessions', () => {
         targetId: replacement.targetId,
         freshEmpty: true,
         observedAt: '2026-07-15T00:00:07.000Z',
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
         predecessorFenced: true,
         ready: true,
       });

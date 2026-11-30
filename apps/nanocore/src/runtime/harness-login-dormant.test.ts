@@ -121,7 +121,7 @@ it('keeps the default App Login lifecycle uninstalled, unsupported and unavailab
     if (!physicalConnection || !dispatch.readiness) throw new Error('Missing real readiness seam.');
     await dispatch.readiness(
       physicalConnection,
-      Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+      Buffer.from(JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })),
       { coreDb, ...target, nativeStorage: (await openAdmittedTestNanoHost(coreDb)).value }
     );
     expect(authority.mayCarryWork(physicalConnection)).toBe(true);

@@ -1020,7 +1020,7 @@ async function createResidentFixture(): Promise<ResidentFixture> {
            'worker', 8, 8, 1, 'open', 'ready', 'accepting', 'clean', ?, ?
          )`
       )
-      .run(`sha256:${'f'.repeat(64)}`, 'a'.repeat(64), NOW, NOW);
+      .run(`sha256:${'f'.repeat(64)}`, 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa', NOW, NOW);
     sqlite
       .prepare(
         `INSERT INTO harness_instance_records (

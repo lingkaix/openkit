@@ -168,7 +168,7 @@ async function createCoreDb(): Promise<CoreDb> {
            predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
          ) VALUES ('target_1', 'identity_1', 'deployment_1', 1, 1, 1, 1, ?, ?, 1)`
     )
-    .run('a'.repeat(64), NOW);
+    .run('hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa', NOW);
   return coreDb;
 }
 

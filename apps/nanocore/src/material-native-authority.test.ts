@@ -593,7 +593,7 @@ async function preparedMaterial(
     ...target,
     freshEmpty: true,
     observedAt: timestamp,
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     predecessorFenced: true,
     ready: true,
   });

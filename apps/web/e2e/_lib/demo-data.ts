@@ -142,6 +142,7 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
       throw new Error(`Web e2e RuntimeTarget allocation: ${allocated.owner} ${allocated.reason}.`);
     if (!allocated.value) throw new Error('Web e2e RuntimeTarget allocation returned no target.');
     const { connectionGeneration, deploymentId, identityId, targetId } = allocated.value;
+    const generationHex = connectionGeneration.toString(16).padStart(16, '0');
     const ready = await transitionAdmittedNanoHostRuntimeTarget(storage, {
       kind: 'ready',
       connectionGeneration,
@@ -153,8 +154,8 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
       // A restarted simulator represents a new empty process after the old Epoch is fenced.
       physicalEpoch:
         connectionGeneration === 1
-          ? 'a'.repeat(64)
-          : connectionGeneration.toString(16).padStart(64, '0'),
+          ? 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa'
+          : `hepoch_019af584-${generationHex.slice(0, 4)}-7abc-8123-${generationHex.slice(4)}`,
       predecessorFenced: true,
       ready: true,
     });
