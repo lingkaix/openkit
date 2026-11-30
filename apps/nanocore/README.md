@@ -1,5 +1,7 @@
 # nanocore
 
+The NanoHost extension retains original Worker starts in `worker_start_bindings`, keyed by the authorized `session.open` operation ID. Its queue transaction issues a Worker once and its original-key reader preserves placement history after current projections change. Run `pnpm --filter @openkit/nanocore exec vitest run src/runtime/worker-start-bindings.test.ts src/storage/nanohost-store-descriptor.test.ts --maxWorkers=1` for the owner checks. The private poll peer and full production start/receipt qualification remain separate; these owner tests do not prove adapter-open or consumer effect counts.
+
 Knowledge answer integration fixtures must satisfy the accepted answer-sufficiency rule. `knowledge-manager.test.ts` checks a one-term title match and a two-term body match without changing answer assertions. The native Goal fixture asks about the seeded index rather than claiming that an empty notebook contains Goal facts.
 
 Internal Tool owners enforce source and destination audiences before observations enter the shared loop. The loop's shape checks and text redaction do not classify disclosure authority. The final publication owner rechecks current authority. See [Mediation](../../docs/core/mediation.md#internal-role-tool-identity-and-admission). Run `pnpm --filter @openkit/nanocore exec vitest run src/assistant-history-integration.test.ts --maxWorkers=2` for the real history-owner boundary, including private-history exclusion from a shared answer and publication refusal after source or membership changes.
