@@ -55,6 +55,8 @@ import {
   readNanoHostCleanupOnly,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,
+  readUnenqueuedNanoHostCleanup,
+  verifyNanoHostTerminalDrainAndRevocation,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { StoredEventPayloadV1Schema } from '../storage/retained-work-events-v1.js';
@@ -139,6 +141,7 @@ import * as attempts from './execution-attempt-records.js';
 import { kernelSchedulerScopeIsHeld } from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
+import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
 import {
   adoptNanoHostAttemptReconnect,
   isNanoHostAttemptReconnectEligible,
@@ -3987,6 +3990,82 @@ async function createHeldHandoffFixture(
 }
 
 describe('scheduler restart recovery', () => {
+  it('holds original unenqueued cleanup on a cold Native read without a Sandbox', async () => {
+    const coreDb = await createMigratedCoreDb();
+    const suffix = 'cold_unenqueued_cleanup_reader';
+    dispatchLease(coreDb, suffix, undefined, false);
+    await recordBackendSession(coreDb, suffix, 'materialized');
+    const attemptId = testEntityId('attempt', `lease_${suffix}`);
+    seedTestNanoHostCompletedWorkspaceHandoff(coreDb, attemptId);
+    retainFixtureSubmission(coreDb, attemptId);
+    const attempt = attempts.markSchedulerExecutionAttemptClosing(coreDb, {
+      attemptId,
+      cause: 'restart-native-recovery',
+    });
+    const sqlite = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      const original = readNanoHostCleanupOnly(sqlite, attempt);
+      expect(original).not.toBeNull();
+      if (!original) throw new Error('Original cleanup anchor is missing.');
+      const target = getNanoHostRuntimeTarget({ sqlite }, original.session.runtimeTargetId)!;
+      expect(target.physicalEpoch).toBe(original.session.originPhysicalEpoch);
+      expect(target.physicalEpoch).toMatch(/^hepoch_/u);
+      expect(attempt.disposition).toBe('unknown');
+      expect(sqlite.prepare('SELECT count(*) FROM sandbox_runtime_records').pluck().get()).toBe(0);
+      expect(
+        readUnenqueuedNanoHostCleanup(sqlite, attempt, original, target, {
+          operationId: attempt.operationId!,
+          requestId: null,
+          runtimeBindingId: 'absent-original-binding',
+          harnessInstanceId: 'absent-original-harness',
+          connectionGeneration: target.connectionGeneration,
+          physicalEpoch: original.session.originPhysicalEpoch,
+          refusedAt: nanoHostStartupDeadline(attempt),
+        })
+      ).toBeUndefined();
+      expect(readNanoHostCleanupOnly(sqlite, attempt)).toEqual(original);
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toEqual(attempt);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('reads original terminal drain on a cold Native opening without a resident', async () => {
+    const coreDb = await createMigratedCoreDb();
+    const suffix = 'cold_terminal_drain_reader';
+    dispatchLease(coreDb, suffix, undefined, false);
+    await recordBackendSession(coreDb, suffix, 'cleaned', undefined, true);
+    const attemptId = testEntityId('attempt', `lease_${suffix}`);
+    attempts.markSchedulerExecutionAttemptClosing(coreDb, {
+      attemptId,
+      cause: 'restart-native-recovery',
+    });
+    const original = readRetainedNanoHostSubmission(coreDb, attemptId)!.lease;
+    const sqlite = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      const session = getWorkerBackendSession({ sqlite }, attemptId)!;
+      expect(session).toMatchObject({ state: 'cleaned', workspaceHandoffState: 'complete' });
+      expect(session.originPhysicalEpoch).toMatch(/^hepoch_/u);
+      expect(original.attempt.disposition).toBe('unknown');
+      expect(sqlite.prepare('SELECT count(*) FROM sandbox_runtime_records').pluck().get()).toBe(0);
+      const fenceRef = `worker-backend:${attemptId}:${session.physicalCleanedAt}`;
+      expect(verifyNanoHostTerminalDrainAndRevocation(sqlite, original, fenceRef, true)).toBe(true);
+      expect(
+        verifyNanoHostTerminalDrainAndRevocation(sqlite, original, `${fenceRef}:wrong`, true)
+      ).toBe(false);
+      expect(getWorkerBackendSession({ sqlite }, attemptId)).toEqual(session);
+      expect(readRetainedNanoHostSubmission(coreDb, attemptId)!.lease).toEqual(original);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it.each(['ordinary', 'release-failure'] as const)(
     'FS-CORE T2a settles a lost unpublished handoff after the original Epoch fence: %s',
     async (boundary) => {

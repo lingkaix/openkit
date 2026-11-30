@@ -451,7 +451,7 @@ export function readUnenqueuedNanoHostCleanup(
         AND b.lifecycle_state='open' AND b.cleanup_state='clean'
         AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL
         AND h.active_turn_count=0 AND h.operation_state NOT IN ('queued','dispatched','unknown')
-        AND s.sandbox_binding_ref=? AND s.runtime_target_id=? AND s.origin_physical_epoch=?`)
+        AND s.sandbox_binding_ref=? AND s.runtime_target_id=? AND s.origin_host_epoch_id=?`)
     .get(
       refusal.runtimeBindingId,
       refusal.harnessInstanceId,
@@ -1146,7 +1146,7 @@ export function verifyNanoHostTerminalDrainAndRevocation(
        b.current_turn_id IS NULL AND b.current_attempt_id IS NULL AND
        b.lifecycle_state IN ('open', 'closed') AND b.cleanup_state = 'clean' AND
        h.lifecycle_state = 'open' AND h.drain_state = 'accepting' AND
-       s.runtime_target_id = @targetId AND s.origin_physical_epoch = @physicalEpoch AND
+       s.runtime_target_id = @targetId AND s.origin_host_epoch_id = @physicalEpoch AND
        s.lifecycle_state = 'open' AND s.health_state = 'ready' AND
        s.drain_state = 'accepting' AND s.cleanup_state = 'clean') AS clean
       FROM agent_session_runtime_bindings b
