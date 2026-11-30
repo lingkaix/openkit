@@ -11,6 +11,7 @@ import {
   AdministratorCleanupWorkspaceDeletionItemSchema,
   AdministratorCleanupWorkspaceRegistryItemSchema,
 } from '@openkit/app-api-schemas';
+import { isEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import type { Actor } from './auth/identity.js';
 import {
@@ -353,7 +354,7 @@ function readRefusalJournalFence(
     target.allocationRef !== bindingRef ||
     fence.control.physicalFenceRefs.length !== 1 ||
     !epoch ||
-    !/^[a-f0-9]{64}$/u.test(epoch) ||
+    !isEntityId('hepoch', epoch) ||
     fence.control.authorityRefs.length !== 1 ||
     !sandboxRuntimeId ||
     sandboxRuntimeId.length > 512 ||

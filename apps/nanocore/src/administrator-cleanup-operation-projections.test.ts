@@ -706,6 +706,94 @@ function recordSandboxHold(
   })();
 }
 
+it.each([
+  { label: 'canonical', epoch: testEntityId('hepoch', 'administrator-held-epoch'), accepted: true },
+  { label: 'old digest', epoch: 'a'.repeat(64), accepted: false },
+  {
+    label: 'mismatched canonical',
+    epoch: testEntityId('hepoch', 'administrator-other-epoch'),
+    accepted: false,
+  },
+])(
+  'reads only the exact canonical Host Epoch hold ($label)',
+  async ({ label, epoch, accepted }) => {
+    const f = await fixture();
+    const bindingRef = 'canonical-held-binding';
+    const sandboxRuntimeId = testEntityId('sbxi', 'administrator-held-sandbox');
+    const keyEpoch =
+      label === 'old digest' ? epoch : testEntityId('hepoch', 'administrator-held-epoch');
+    const fingerprint = commandInputHash([
+      CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
+      TARGET,
+      keyEpoch,
+      bindingRef,
+    ]);
+    expect(fingerprint).toMatch(/^sha256:[a-f0-9]{64}$/);
+    const executionId = `sandbox-release-refusal:${fingerprint}`;
+    const intent = localCoreJournalIntent({
+      definitionVersion: CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
+      executionId,
+      stepId: 'fence',
+      workId: bindingRef,
+      fingerprint,
+      kind: 'fence',
+      actorId: 'nanohost-release-refusal',
+      inputRefs: [],
+      authorityRefs: [sandboxRuntimeId],
+      carriage: {
+        operation: 'sandbox.release-refusal-hold',
+        requestId: fingerprint,
+        sequence: null,
+        bindingRef,
+      },
+      timestamp: CREATED,
+    });
+    // A missing predecessor is an explicit blocked inspection, never serving or release authority.
+    f.coreDb.sqlite.transaction(() =>
+      writeExecutionJournalIntent(f.coreDb, {
+        ...intent,
+        control: {
+          ...intent.control,
+          attemptId: testEntityId('attempt', 'administrator-held-missing-predecessor'),
+          target: { backendKind: 'openshell', targetId: TARGET, allocationRef: bindingRef },
+          physicalFenceRefs: [epoch],
+        },
+      })
+    )();
+    const before = rows(f.coreDb.sqlite);
+    const read = f.invoke(
+      'administration.sandbox-hold-read',
+      {},
+      { kind: 'public', actor: f.actor }
+    );
+    if (accepted) {
+      await expect(read).resolves.toEqual({
+        holds: [
+          {
+            sandboxRuntimeId,
+            holdRef: executionId,
+            revision: readExecutionJournalRoot(f.coreDb, intent.execution.ref).revision,
+            reason: 'worker_release_incompatible',
+            repairable: false,
+            repairBlockedReason: 'original-refusal-missing',
+            correctiveAction: 'inspect-original-refusal-order',
+          },
+        ],
+        incomplete: false,
+        nextCursor: null,
+      });
+    } else {
+      await expect(read).rejects.toMatchObject({ code: 'administrator_cleanup_unavailable' });
+    }
+    expect(rows(f.coreDb.sqlite)).toEqual(before);
+    expect(
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        sqlite.prepare('SELECT count(*) FROM sandbox_runtime_records').pluck().get()
+      )
+    ).toBe(0);
+  }
+);
+
 it('returns an empty final Sandbox hold page on fresh K8', async () => {
   const f = await fixture();
   await expect(
