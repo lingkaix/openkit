@@ -92,10 +92,19 @@ export function createAssistantTools(input: {
                 },
                 true
               );
+            let handoffWork = work;
+            if (propose === 'task') {
+              // Keep the accepted handoff spelling independent of the Task request and replay hash.
+              const { logicalModelId, ...taskWork } = work;
+              handoffWork = {
+                ...taskWork,
+                ...(logicalModelId === undefined ? {} : { modelId: logicalModelId }),
+              };
+            }
             handoff = AssistantHandoffSchema.parse({
               kind: propose,
               targetWorkspaceId: targetWorkspaceId ?? input.workspaceId,
-              ...work,
+              ...handoffWork,
             });
             return observe({ code: 'handoff_confirmation_required', handoff });
           }

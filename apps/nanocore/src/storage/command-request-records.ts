@@ -259,11 +259,10 @@ function parseEpochFenceIntent(input: unknown): NanoHostEpochInvalidation | null
     runtimeTargetId: candidate.target.runtimeTargetId,
     physicalEpoch: candidate.target.physicalEpoch,
   });
-  const digest = sha256CanonicalJson(candidate.target);
   if (
     expected.occurrenceKey !== candidate.occurrenceKey ||
     candidate.requestId !== storageRequestId(expected) ||
-    (candidate.inputDigest !== digest && candidate.inputDigest !== `sha256:${digest}`) ||
+    candidate.inputDigest !== sha256CanonicalJson(candidate.target) ||
     canonicalIdentifierName(candidate.target.holderReceiptIds) !==
       canonicalIdentifierName([...new Set(candidate.target.holderReceiptIds)].sort())
   )

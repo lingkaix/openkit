@@ -38,10 +38,7 @@ const workerStorageBindingSchema = z
     attachmentGeneration: revision,
     contributors: z.array(contributor),
     createdAt: identity,
-    currentAgentSessionId: z.string().nullable(),
     currentSandboxBindingRef: z.string().nullable(),
-    currentThreadId: z.string().nullable(),
-    currentWorkSlotRef: z.string().nullable(),
     deploymentId: identity,
     layout,
     layoutDigest: identity,
@@ -191,6 +188,8 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...selected,
       reuseWorkSlotRef: identity.optional(),
       kind: z.literal('admit-contributor'),
+      agentSessionId: identity,
+      admissionAttemptId: z.string().regex(entityIdPattern('attempt')),
     })
     .strict(),
   z

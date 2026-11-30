@@ -85,7 +85,7 @@ export const SECURITY_TRIGGER_TABLES = [
   'security_trigger_state',
 ];
 
-/** NanoHost extension tables. */
+/** NanoHost extension tables, including the retained original-start relation from register 052. */
 export const NANOHOST_TABLES = [
   'agent_session_runtime_binding_image_digests',
   'agent_session_runtime_bindings',
@@ -99,6 +99,7 @@ export const NANOHOST_TABLES = [
   'worker_control_rejected_evidence',
   'worker_control_sequence_fingerprints',
   'worker_image_settlements',
+  'worker_start_bindings',
   'worker_storage_bindings',
   'worker_storage_contributors',
 ];

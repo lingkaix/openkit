@@ -1561,7 +1561,7 @@ export const NanoHostEpochInvalidationSchema = z.strictObject({
   occurrenceKey: z.string().min(1).max(4096),
   requestId: z.uuid(),
   expectedGeneration: VaultEpochPlacementSchema.shape.generation,
-  inputDigest: z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/),
+  inputDigest: z.string().regex(/^[a-f0-9]{64}$/),
   target: z.strictObject({
     runtimeTargetId: VaultEpochPlacementSchema.shape.runtimeTargetId,
     physicalEpoch: VaultEpochPlacementSchema.shape.physicalEpoch,
@@ -2050,7 +2050,7 @@ export const HarnessLoginContextSchema = z
     leaseId: z.string().min(1).max(512),
     turnSequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
     runtimeTargetId: z.string().min(1).max(512),
-    physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/),
+    physicalEpoch: z.string().refine((value): boolean => isEntityId('hepoch', value)),
     connectionGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   })
   .strict();
@@ -2082,7 +2082,7 @@ export const HarnessLoginRemovalSchema = z
     agentSessionRuntimeBindingId: z.string().min(1).max(512),
     harnessInstanceId: z.string().min(1).max(512),
     runtimeTargetId: z.string().min(1).max(512),
-    physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/),
+    physicalEpoch: z.string().refine((value): boolean => isEntityId('hepoch', value)),
     connectionGeneration: z.number().int().positive().safe(),
     deadline: z.iso.datetime({ precision: 3 }),
     operationId: z.string().regex(/^[0-9a-f]{64}$/),

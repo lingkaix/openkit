@@ -16,6 +16,8 @@ This directory owns NanoCore process startup and shutdown checks around the data
 
 ## Verification
 
+The claimed NanoHost cleanup continuation validates its current live Host Epoch with the existing canonical Protocol identity rule, not a 64-hex digest. Its exact target snapshot, original generation, Core submission proof and sole live continuation checks remain independent. The stored-only `pre-witness` marker gives no dispatch authority. A canonical-value repair does not qualify the producer-dependent first-dispatch path; its regression must use a lawful original submission rather than a directly seeded healthy Sandbox or receipt.
+
 Run the focused phase-order, lock, policy, Vault, readiness, shutdown, and audit tests affected by the change, followed by the package gates in the [NanoCore source guide](../README.md).
 
 All three boot lifecycle Audit publishers emit the shared retained SQL v1 marker for their native phase/readiness JSON. There is no product boot-Audit payload reader; inspection tests read raw SQLite rows. No historical reader or replay mechanism is added for this writer-only boundary. General Audit projection remains with its existing owner.

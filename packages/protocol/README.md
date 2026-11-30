@@ -11,6 +11,8 @@ Ordinary product SSE adds `item-preview` with at most 4 KiB of exact UTF-8 body 
 
 The TypeScript and Zod schemas in this package are the machine-readable source of truth for stable shared protocol records. Generated JSON Schema files are same-release projections that preserve representable structural constraints; when standard JSON Schema cannot express a Zod cross-field refinement, the generated artifact documents that boundary and consumers must use the canonical Zod schema for authoritative validation. App-specific read models, transport routes, and runtime-native payloads remain projections outside the package.
 
+An AgentSession has one required, non-null Thread ID for its lifetime. The owning Workspace validates that the Thread exists in that Workspace. A Turn can still have no AgentSession.
+
 ## Scope
 
 - Core protocol records, commands, events, errors, and conformance fixtures.
@@ -61,6 +63,8 @@ CapabilityCall admits optional namespaced extensions. `openkit.gateway/routeLine
 Core identifier schemas include `AutomationIdSchema` because Protocol owns the `auto` entity kind. This adds no Automation lifecycle or App runtime configuration schema to the Core package. Conformance fixtures use current canonical identities; explicit malformed and wrong-kind regressions remain separate from positive fixtures.
 
 A retained Task-to-Goal status Item keeps its immutable `goalId` separately from its opaque Item identity. Ordinary status Items omit this field. The [Task Mode owner](../../docs/specs/20260704-task_mode_worker_delegation.md) owns exact replay admission and derived names.
+
+`UserMessageItemSchema.text` preserves exact user text, including `""` for admitted attachment-only input. Submission admission, not the Item decoder, rejects requests with neither text nor attachments. Artifact references remain same-Turn Items, and original files remain in `Turn.fileInputs`.
 
 `Turn.fileInputs` is the optional ordered inventory of exact original conversation files. Its immutable array position is the input ordinal; names are display metadata and never path segments. Canonical original bytes remain under the receiving Turn outside its JSON record. Retained absence means no file inputs. New request validation and current admission belong to the conversation and storage owners; this inventory grants no access or Worker delivery.
 

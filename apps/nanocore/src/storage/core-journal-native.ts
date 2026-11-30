@@ -119,9 +119,11 @@ import {
   matchesAcceptedWorkerControlSequence,
 } from '../runtime/worker-control-sequences.js';
 import {
+  getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   getWorkerStoragePlacement,
+  hasOtherHeldWorkerStorageParticipants,
   releaseWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
@@ -365,7 +367,7 @@ export function applyControlCoreImageResult(
   const endedAt = now < earliestEnd ? earliestEnd : now;
   let decidingRef: ExecutionStepRef = ref;
   if (late) {
-    // A result after abandonment acknowledges the receiver receipt and leaves the original hold.
+    // Record the result separately so that abandonment and the original Host link stay immutable.
     const consumeSpan = {
       ...span,
       spanId: randomBytes(8).toString('hex'),
@@ -408,16 +410,17 @@ export function applyControlCoreImageResult(
     span = consumeSpan;
     root = readExecutionJournalRoot(db, ref.execution);
   }
-  const closes = success && !late;
+  // The exact Host success follows the synchronous acquire and verified import. A generic
+  // failure can follow an uncertain import and does not prove that writes have stopped.
   settleExecutionJournalStep(db, {
     ref: decidingRef,
     expectedExecutionRevision: root.revision,
     state,
     outputRefs: [digest],
     span: { ...span, endTimeUnixNano: endedAt, status: { code: success ? 'OK' : 'ERROR' } },
-    nextPhase: closes ? 'closed' : 'closing',
+    nextPhase: success ? 'closed' : 'closing',
     terminalCause: root.terminalCause ?? (success ? null : 'Image acquisition failed.'),
-    exclusionRefs: closes ? [] : root.exclusionRefs,
+    exclusionRefs: success ? [] : root.exclusionRefs,
   });
   return digest;
 }
@@ -2296,7 +2299,10 @@ function provesSelectedVolumeRelease(
   );
 }
 
-/** Confirms the original physical Sandbox, including when a new grant reuses its attachment. */
+/**
+ * Confirms the original binding and Core correlation, including reuse by a new grant.
+ * The correlation uses the canonical retained key's payload, not a provider address.
+ */
 function provesCurrentVolumeAttachment(
   sqlite: FinalNativeReader,
   { grant, attempt }: NanoHostRecoveryLease,
@@ -2315,8 +2321,12 @@ function provesCurrentVolumeAttachment(
         `SELECT 1
        FROM sandbox_runtime_records s
        WHERE s.sandbox_binding_ref = @sandboxBindingRef AND s.runtime_target_id = @targetId
-         AND s.origin_physical_epoch = @epoch
-         AND ('nh-' || substr(s.sandbox_compatibility_key, 1, 16)) = @sandboxId
+         AND s.origin_host_epoch_id = @epoch
+         AND length(CAST(s.sandbox_compatibility_key AS BLOB)) = 71
+         AND length(s.sandbox_compatibility_key) = 71
+         AND substr(s.sandbox_compatibility_key, 1, 7) = 'sha256:'
+         AND substr(s.sandbox_compatibility_key, 8) NOT GLOB '*[^0-9a-f]*'
+         AND ('nh-' || substr(s.sandbox_compatibility_key, 8, 16)) = @sandboxId
          AND (s.sandbox_binding_ref = @grantBindingRef OR EXISTS (
            SELECT 1 FROM harness_instance_records h
            JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id
@@ -4035,7 +4045,7 @@ function recordSandboxReleaseRefusal(
         lifecycle_state AS lifecycle, health_state AS health, drain_state AS drain,
         cleanup_state AS cleanup
       FROM sandbox_runtime_records WHERE sandbox_integration_binding_ref = ?
-        AND runtime_target_id = ? AND origin_physical_epoch = ? AND sandbox_binding_ref = ?`)
+        AND runtime_target_id = ? AND origin_host_epoch_id = ? AND sandbox_binding_ref = ?`)
     .get(input.integrationBindingRef, targetId, physicalEpoch, sandboxBindingRef) as
     | {
         id: string;
@@ -4177,7 +4187,7 @@ function requireReleaseRefusalHandoff(
   const resident = native
     .prepare(`SELECT 1 FROM sandbox_runtime_records AS s
       WHERE sandbox_runtime_id=? AND sandbox_binding_ref=? AND runtime_target_id=?
-        AND origin_physical_epoch=? AND drain_state='draining' AND NOT EXISTS (
+        AND origin_host_epoch_id=? AND drain_state='draining' AND NOT EXISTS (
           SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id=s.sandbox_runtime_id
             AND (h.drain_state <> 'draining' OR h.lifecycle_state <> 'failed')
         )`)
@@ -4191,7 +4201,7 @@ function requireReleaseRefusalHandoff(
     !target.predecessorFenced ||
     target.deploymentId !== anchor.deploymentId ||
     !target.physicalEpoch ||
-    !/^[0-9a-f]{64}$/.test(target.physicalEpoch)
+    !isEntityId('hepoch', target.physicalEpoch)
   )
     throw new CoreJournalRefusal('Sandbox handoff has no exact retirement authority.');
   if (target.physicalEpoch === anchor.originPhysicalEpoch) {
@@ -4263,6 +4273,9 @@ export function detachSandboxReleaseRefusalInDb(
   const workSlotRef = (
     snapshot?.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
   )?.workerStorage?.workSlotRef;
+  const participant = workSlotRef
+    ? getHeldWorkerStorageParticipant(owner, storage, { ...anchor, workSlotRef })
+    : null;
   if (
     !expected ||
     !storage ||
@@ -4273,12 +4286,11 @@ export function detachSandboxReleaseRefusalInDb(
     storage.workspaceId !== anchor.workspaceId ||
     storage.runtimeTargetId !== anchor.runtimeTargetId ||
     storage.deploymentId !== anchor.deploymentId ||
-    storage.currentAgentSessionId !== anchor.agentSessionId ||
-    storage.currentThreadId !== anchor.threadId ||
     snapshot?.scope.turnId !== anchor.turnId ||
     snapshot.scope.threadId !== anchor.threadId ||
     !workSlotRef ||
-    storage.currentWorkSlotRef !== workSlotRef ||
+    !participant ||
+    hasOtherHeldWorkerStorageParticipants(owner, participant) ||
     workSlotRef !== expected.workSlotRef ||
     storage.attachmentGeneration !== expected.attachmentGeneration ||
     storage.revision !== expected.revision ||
@@ -4536,9 +4548,7 @@ function requireUndeliveredRefusalSuccessor(
     session.state !== 'cleaned' &&
     (storage.attachmentGeneration !== reservedGeneration ||
       storage.state !== 'reserved' ||
-      storage.currentAgentSessionId !== attempt.agentSessionId ||
-      storage.currentThreadId !== attempt.threadId ||
-      storage.currentWorkSlotRef !== workSlotRef ||
+      !getHeldWorkerStorageParticipant({ sqlite: native }, storage, { ...attempt, workSlotRef }) ||
       storage.currentSandboxBindingRef !== null)
   )
     throw held('reservation');
@@ -4638,7 +4648,7 @@ export function applyUndeliveredRefusalSuccessorInDb(
     !target.predecessorFenced ||
     target.deploymentId !== session.deploymentId ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+    !isEntityId('hepoch', target.physicalEpoch) ||
     target.physicalEpoch === session.originPhysicalEpoch
   )
     throw new ControlProductPreconditionError();

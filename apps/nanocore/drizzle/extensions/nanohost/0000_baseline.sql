@@ -61,7 +61,7 @@ CREATE TABLE `harness_instance_records` (
 	`created_at` text NOT NULL,
 	`updated_at` text NOT NULL, `schema_version` integer DEFAULT 1 NOT NULL,
 	CONSTRAINT `harness_instance_records_protocol_check` CHECK (`protocol_version` = 1),
-	CONSTRAINT `harness_instance_records_open_capacity_check` CHECK (`max_open_sessions` >= 2 AND `open_session_count` >= 0 AND `open_session_count` <= `max_open_sessions`),
+	CONSTRAINT `harness_instance_records_open_capacity_check` CHECK (`max_open_sessions` >= 1 AND `open_session_count` >= 0 AND `open_session_count` <= `max_open_sessions`),
 	CONSTRAINT `harness_instance_records_turn_capacity_check` CHECK (`max_active_turns` >= 1 AND `active_turn_count` >= 0 AND `active_turn_count` <= `max_active_turns`)
 );
 --> statement-breakpoint
@@ -140,8 +140,8 @@ CREATE TABLE `sandbox_runtime_records` (
 	`cleanup_state` text NOT NULL,
 	`created_at` text NOT NULL,
 	`updated_at` text NOT NULL,
-	CONSTRAINT `sandbox_runtime_records_open_capacity_check` CHECK (`max_open_sessions` >= 2),
-	CONSTRAINT `sandbox_runtime_records_harness_capacity_check` CHECK (`max_harnesses` >= 2),
+	CONSTRAINT `sandbox_runtime_records_open_capacity_check` CHECK (`max_open_sessions` >= 1),
+	CONSTRAINT `sandbox_runtime_records_harness_capacity_check` CHECK (`max_harnesses` >= 1),
 	CONSTRAINT `sandbox_runtime_records_turn_capacity_check` CHECK (`max_active_turns` >= 1)
 );
 --> statement-breakpoint
@@ -271,9 +271,6 @@ CREATE TABLE `worker_storage_bindings` (
 	`revision` integer NOT NULL,
 	`attachment_generation` integer NOT NULL,
 	`state` text NOT NULL,
-	`current_agent_session_id` text,
-	`current_thread_id` text,
-	`current_work_slot_ref` text,
 	`current_sandbox_binding_ref` text,
 	`created_at` text NOT NULL,
 	`updated_at` text NOT NULL,
@@ -283,11 +280,7 @@ CREATE TABLE `worker_storage_bindings` (
 	CONSTRAINT `worker_storage_bindings_owner_check` CHECK (`owner_uid` >= 0 AND `owner_gid` >= 0),
 	CONSTRAINT `worker_storage_bindings_state_check` CHECK (`state` IN ('idle', 'reserved', 'attached', 'unknown', 'purge-pending', 'purged')),
 	CONSTRAINT `worker_storage_bindings_attachment_check` CHECK (
-		(`state` = 'idle' AND `current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)
-		OR (`state` = 'reserved' AND `current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL AND `current_sandbox_binding_ref` IS NULL)
-		OR (`state` = 'attached' AND `current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL)
-		OR (`state` = 'unknown' AND ((`current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL) OR (`current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)))
-		OR (`state` IN ('purge-pending', 'purged') AND `current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)
+		`state` IN ('attached', 'unknown') OR `current_sandbox_binding_ref` IS NULL
 	),
 	CONSTRAINT `worker_storage_bindings_purge_check` CHECK ((`state` = 'purged') = (`purged_at` IS NOT NULL))
 );
@@ -307,6 +300,26 @@ CREATE TABLE `worker_storage_contributors` (
 	CONSTRAINT `worker_storage_contributors_generation_check` CHECK (`attachment_generation` >= 1),
 	CONSTRAINT `worker_storage_contributors_purpose_check` CHECK (`purpose` IN ('work', 'independent-review'))
 );
+--> statement-breakpoint
+CREATE TABLE `worker_storage_participants` (
+	`storage_ref` text NOT NULL REFERENCES `worker_storage_bindings`(`storage_ref`) ON DELETE RESTRICT,
+	`attachment_generation` integer NOT NULL,
+	`agent_session_id` text NOT NULL,
+	`workspace_id` text NOT NULL,
+	`thread_id` text NOT NULL,
+	`work_slot_ref` text NOT NULL,
+	`contributor_ref` text NOT NULL REFERENCES `worker_storage_contributors`(`contributor_ref`) ON DELETE RESTRICT,
+	`admission_attempt_id` text NOT NULL,
+	`release_proof_ref` text,
+	`created_at` text NOT NULL,
+	`schema_version` integer DEFAULT 1 NOT NULL,
+	CONSTRAINT `worker_storage_participants_generation_check` CHECK (`attachment_generation` >= 1),
+	PRIMARY KEY (`storage_ref`,`attachment_generation`,`agent_session_id`)
+);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `worker_storage_participants_attempt_idx` ON `worker_storage_participants` (`admission_attempt_id`);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `worker_storage_participants_held_slot_idx` ON `worker_storage_participants` (`storage_ref`,`work_slot_ref`) WHERE `release_proof_ref` IS NULL;
 --> statement-breakpoint
 CREATE UNIQUE INDEX `agent_session_runtime_bindings_current_thread_idx`
 ON `agent_session_runtime_bindings` (`workspace_id`,`thread_id`)
@@ -329,8 +342,6 @@ CREATE INDEX `nanohost_transport_tokens_owner_idx` ON `nanohost_transport_tokens
 CREATE UNIQUE INDEX `sandbox_runtime_records_attempt_idx` ON `sandbox_runtime_records` (`create_attempt_id`);
 --> statement-breakpoint
 CREATE UNIQUE INDEX `sandbox_runtime_records_held_volume_idx` ON `sandbox_runtime_records` (`storage_ref`) WHERE `release_proof_ref` IS NULL;
---> statement-breakpoint
-CREATE UNIQUE INDEX `sandbox_runtime_records_held_target_idx` ON `sandbox_runtime_records` (`runtime_target_id`) WHERE `release_proof_ref` IS NULL;
 --> statement-breakpoint
 CREATE UNIQUE INDEX `sandbox_runtime_records_held_address_idx` ON `sandbox_runtime_records` (`provider_gateway_ref`,`provider_workspace`,`provider_address`) WHERE `release_proof_ref` IS NULL;
 --> statement-breakpoint

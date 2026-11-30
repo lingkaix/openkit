@@ -4,12 +4,14 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   allocateEntityId,
   compareCodeUnits,
+  entityIdPattern,
   isEntityId,
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
 
 import type Database from 'better-sqlite3';
+import { z } from 'zod';
 import { presentControlFacts } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
 import {
@@ -71,10 +73,7 @@ export interface WorkerStorageBinding {
   readonly attachmentGeneration: number;
   readonly contributors: readonly WorkerStorageContributor[];
   readonly createdAt: string;
-  readonly currentAgentSessionId: string | null;
   readonly currentSandboxBindingRef: string | null;
-  readonly currentThreadId: string | null;
-  readonly currentWorkSlotRef: string | null;
   readonly deploymentId: string;
   readonly layout: WorkerStorageLayout;
   readonly layoutDigest: string;
@@ -146,10 +145,7 @@ interface WorkerStorageBindingRow {
   schemaVersion: unknown;
   attachment_generation: number;
   created_at: string;
-  current_agent_session_id: string | null;
   current_sandbox_binding_ref: string | null;
-  current_thread_id: string | null;
-  current_work_slot_ref: string | null;
   deployment_id: string;
   layout_digest: string;
   layout_family: string | null;
@@ -394,7 +390,139 @@ export function bindWorkerStoragePlacementNativeId(
   return getWorkerStoragePlacement(owner, { sandboxRuntimeId: original.sandboxRuntimeId })!;
 }
 
-/** Reserves claim, Volume CAS and contributor in the caller's single admitted FULL transaction. */
+/** Exact retained slot participation; a released row remains readable history. */
+const WorkerStorageParticipantSchema = z.object({
+  schemaVersion: z.literal(1),
+  storageRef: z.string().regex(entityIdPattern('wst')),
+  attachmentGeneration: z.number().int().safe().positive(),
+  agentSessionId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  threadId: z.string().min(1),
+  workSlotRef: z.string().min(1),
+  contributorRef: z.string().min(1),
+  admissionAttemptId: z.string().regex(entityIdPattern('attempt')),
+  releaseProofRef: z.string().min(1).nullable(),
+  createdAt: z.string().min(1),
+});
+/** Retained participant lineage, not a grant or a writer-release proof. */
+export type WorkerStorageParticipant = Readonly<z.output<typeof WorkerStorageParticipantSchema>>;
+
+/** Reads one exact participant, including retained history, never an arbitrary holder. */
+export function getWorkerStorageParticipant(
+  owner: WorkerStorageBindingDb,
+  key:
+    | { readonly admissionAttemptId: string }
+    | Pick<WorkerStorageParticipant, 'storageRef' | 'attachmentGeneration' | 'agentSessionId'>
+): WorkerStorageParticipant | null {
+  const lookup =
+    'admissionAttemptId' in key
+      ? { predicate: 'p.admission_attempt_id = ?', values: [key.admissionAttemptId] }
+      : {
+          predicate: 'p.storage_ref = ? AND p.attachment_generation = ? AND p.agent_session_id = ?',
+          values: [key.storageRef, key.attachmentGeneration, key.agentSessionId],
+        };
+  const row = owner.sqlite
+    .prepare(`SELECT p.schema_version AS schemaVersion,
+    p.storage_ref AS storageRef, p.attachment_generation AS attachmentGeneration,
+    p.agent_session_id AS agentSessionId, p.workspace_id AS workspaceId, p.thread_id AS threadId,
+    p.work_slot_ref AS workSlotRef, p.contributor_ref AS contributorRef,
+    p.admission_attempt_id AS admissionAttemptId, p.release_proof_ref AS releaseProofRef,
+    p.created_at AS createdAt,
+    EXISTS(SELECT 1 FROM worker_storage_contributors c JOIN worker_storage_bindings b
+      ON b.storage_ref = c.storage_ref WHERE c.contributor_ref = p.contributor_ref
+      AND c.storage_ref = p.storage_ref AND c.attachment_generation = p.attachment_generation
+      AND c.workspace_id = p.workspace_id AND c.thread_id = p.thread_id AND c.work_slot_ref = p.work_slot_ref
+      AND b.workspace_id = p.workspace_id AND b.attachment_generation >= p.attachment_generation
+      AND (p.release_proof_ref IS NOT NULL OR b.attachment_generation = p.attachment_generation)) AS validLineage
+    FROM worker_storage_participants p WHERE ${lookup.predicate}`)
+    .get(...lookup.values) as { validLineage: number } | undefined;
+  if (!row) return null;
+  const result = WorkerStorageParticipantSchema.safeParse(row);
+  if (!result.success || row.validLineage !== 1)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage participant lineage is invalid.'
+    );
+  return result.data;
+}
+
+/** Verifies the acting participant's live slot in the caller's existing Native observation. */
+export function getHeldWorkerStorageParticipant(
+  owner: WorkerStorageBindingDb,
+  binding: WorkerStorageBinding | null,
+  actor: {
+    readonly agentSessionId: string | null;
+    readonly threadId: string;
+    readonly workspaceId: string;
+    readonly workSlotRef?: string;
+  }
+): WorkerStorageParticipant | null {
+  if (!binding || !actor.agentSessionId) return null;
+  const participant = getWorkerStorageParticipant(owner, {
+    storageRef: binding.storageRef,
+    attachmentGeneration: binding.attachmentGeneration,
+    agentSessionId: actor.agentSessionId,
+  });
+  return participant &&
+    participant.releaseProofRef === null &&
+    participant.workspaceId === actor.workspaceId &&
+    participant.threadId === actor.threadId &&
+    (actor.workSlotRef === undefined || participant.workSlotRef === actor.workSlotRef)
+    ? participant
+    : null;
+}
+
+/** Checks for a sibling slot charge before actor-specific cleanup can address a Volume. */
+export function hasOtherHeldWorkerStorageParticipants(
+  owner: WorkerStorageBindingDb,
+  participant: WorkerStorageParticipant
+): boolean {
+  return !!owner.sqlite
+    .prepare(`SELECT 1 FROM worker_storage_participants
+    WHERE storage_ref = ? AND attachment_generation = ? AND agent_session_id <> ?
+      AND release_proof_ref IS NULL LIMIT 1`)
+    .get(participant.storageRef, participant.attachmentGeneration, participant.agentSessionId);
+}
+
+/** Inserts one held participant; only the owner transaction can publish it with its contributor. */
+function insertWorkerStorageParticipant(
+  owner: WorkerStorageBindingDb,
+  contributor: WorkerStorageContributor,
+  input: { readonly agentSessionId: string; readonly admissionAttemptId: string },
+  now: string
+): void {
+  try {
+    owner.sqlite
+      .prepare(`INSERT INTO worker_storage_participants (
+      storage_ref, attachment_generation, agent_session_id, workspace_id, thread_id, work_slot_ref,
+      contributor_ref, admission_attempt_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        contributor.storageRef,
+        contributor.attachmentGeneration,
+        requireIdentity(input.agentSessionId, 'AgentSession'),
+        contributor.workspaceId,
+        contributor.threadId,
+        contributor.workSlotRef,
+        contributor.contributorRef,
+        input.admissionAttemptId,
+        now
+      );
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      'code' in error &&
+      (error.code === 'SQLITE_CONSTRAINT_UNIQUE' || error.code === 'SQLITE_CONSTRAINT_PRIMARYKEY')
+    )
+      throw new WorkerStorageBindingError(
+        'occupied',
+        'Worker storage participant or slot is already held.'
+      );
+    throw error;
+  }
+}
+
+/** Reserves claim, Volume CAS, contributor and participant in the caller's single admitted FULL transaction. */
 export function reserveWorkerStoragePlacement(
   owner: WorkerStorageBindingDb,
   input: Extract<ControlWorkerStorageInput, { kind: 'create-and-reserve' | 'reserve-existing' }>
@@ -421,6 +549,14 @@ export function reserveWorkerStoragePlacement(
         'Worker storage original create intent does not match.'
       );
     const binding = requireWorkerStorageBinding(owner, original.storageRef);
+    const participant = getWorkerStorageParticipant(owner, {
+      admissionAttemptId: original.createAttemptId,
+    });
+    if (!participant || participant.releaseProofRef !== null)
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage original participant is not held.'
+      );
     // Only the held arm is handled here; released-predecessor recovery belongs to qualified retirement.
     if (original.releaseProofRef === null) {
       const projection = owner.sqlite
@@ -432,8 +568,10 @@ export function reserveWorkerStoragePlacement(
         FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
         .get(original.sandboxRuntimeId);
       if (
-        binding.currentAgentSessionId !== input.agentSessionId ||
-        binding.currentThreadId !== input.threadId ||
+        participant.storageRef !== original.storageRef ||
+        participant.attachmentGeneration !== original.writerGeneration ||
+        participant.agentSessionId !== input.agentSessionId ||
+        participant.threadId !== input.threadId ||
         binding.layoutDigest !==
           workerStorageLayoutDigest(normalizeWorkerStorageLayout(input.layout)) ||
         !isDeepStrictEqual(projection, intent.projection)
@@ -470,6 +608,13 @@ export function reserveWorkerStoragePlacement(
     );
   // Invalid release evidence cannot retire an exclusion, even for a new attempt in the same namespace.
   listHeldWorkerStoragePlacements(owner, intent);
+  // The caller's serialized write transaction charges all held originals, across epochs and namespaces.
+  const { held } = owner.sqlite
+    .prepare(`SELECT count(*) AS held FROM sandbox_runtime_records
+      WHERE runtime_target_id = ? AND release_proof_ref IS NULL`)
+    .get(input.runtimeTargetId) as { held: number };
+  if (held >= target.slotCount)
+    throw new WorkerStorageBindingError('occupied', 'Worker storage placement is already held.');
   const authorizeContributor = (contributor: { contributorRef: string }) =>
     input.authorizedContributorRefs.includes(contributor.contributorRef);
   if (input.kind === 'create-and-reserve')
@@ -482,6 +627,14 @@ export function reserveWorkerStoragePlacement(
     throw new WorkerStorageBindingError(
       'authorization_denied',
       'Worker storage deployment does not match.'
+    );
+  const contributor = binding.contributors.find(
+    ({ attachmentGeneration }) => attachmentGeneration === binding.attachmentGeneration
+  );
+  if (!contributor)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage reservation lacks its original contributor.'
     );
   const incarnation = allocateEntityId('sbxi');
   const projection = intent.projection;
@@ -538,6 +691,12 @@ export function reserveWorkerStoragePlacement(
       throw new WorkerStorageBindingError('occupied', 'Worker storage placement is already held.');
     throw error;
   }
+  insertWorkerStorageParticipant(
+    owner,
+    contributor,
+    { agentSessionId: input.agentSessionId, admissionAttemptId: intent.createAttemptId },
+    binding.updatedAt
+  );
   // The covering FULL ACK must succeed before this invocation's provenance can be observed.
   // This fact is not retained and does not by itself grant delivery or replay authority.
   return { binding, firstCommit: true };
@@ -612,10 +771,11 @@ export function isWorkspaceWorkerStorageProvedAbsent(
         binding.state !== 'purged' ||
         binding.purgedAt === null ||
         !Number.isFinite(Date.parse(binding.purgedAt)) ||
-        binding.currentAgentSessionId !== null ||
-        binding.currentThreadId !== null ||
-        binding.currentWorkSlotRef !== null ||
-        binding.currentSandboxBindingRef !== null
+        binding.currentSandboxBindingRef !== null ||
+        owner.sqlite
+          .prepare(`SELECT 1 FROM worker_storage_participants
+          WHERE storage_ref = ? AND release_proof_ref IS NULL LIMIT 1`)
+          .get(binding.storageRef)
       )
         return false;
     }
@@ -626,9 +786,14 @@ export function isWorkspaceWorkerStorageProvedAbsent(
          LEFT JOIN worker_storage_bindings AS binding ON binding.storage_ref = contributor.storage_ref
          WHERE contributor.workspace_id = ?
            AND (binding.storage_ref IS NULL OR binding.workspace_id <> ?)
+         UNION ALL
+         SELECT 1 FROM worker_storage_participants AS participant
+         LEFT JOIN worker_storage_bindings AS binding ON binding.storage_ref = participant.storage_ref
+         WHERE participant.workspace_id = ?
+           AND (binding.storage_ref IS NULL OR binding.workspace_id <> ?)
          LIMIT 1`
       )
-      .get(workspaceId, workspaceId);
+      .get(workspaceId, workspaceId, workspaceId, workspaceId);
   })();
 }
 
@@ -646,6 +811,7 @@ export function selectWorkerStorageBinding(
 export function authorizeAttachedWorkerStorageReplacement(
   owner: WorkerStorageBindingDb,
   input: Omit<WorkerStorageSelectionInput, 'layout'> & {
+    readonly agentSessionId: string;
     readonly reuseWorkSlotRef?: string;
     readonly sandboxBindingRef: string;
   }
@@ -662,7 +828,26 @@ export function authorizeAttachedWorkerStorageReplacement(
       'Worker storage is not attached to the Sandbox being replaced.'
     );
   }
-  resolveWorkerStorageWorkSlotRef(binding, input);
+  const agentSessionId = requireIdentity(input.agentSessionId, 'AgentSession');
+  const participant = getWorkerStorageParticipant(owner, {
+    storageRef: binding.storageRef,
+    attachmentGeneration: binding.attachmentGeneration,
+    agentSessionId,
+  });
+  if (participant?.releaseProofRef != null)
+    throw new WorkerStorageBindingError('storage_fenced', 'Worker storage participant is retired.');
+  const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
+  if (
+    owner.sqlite
+      .prepare(`SELECT 1 FROM worker_storage_participants
+    WHERE storage_ref = ? AND work_slot_ref = ? AND agent_session_id <> ?
+      AND release_proof_ref IS NULL LIMIT 1`)
+      .get(binding.storageRef, workSlotRef, agentSessionId)
+  )
+    throw new WorkerStorageBindingError(
+      'occupied',
+      'Worker storage work slot is held by another AgentSession.'
+    );
   return binding;
 }
 
@@ -744,7 +929,6 @@ export function reserveWorkerStorageAttachment(
     }
     const plan = projectWorkerStorageReservation(binding, input.layout);
     const generation = plan.storage.attachmentGeneration;
-    const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
     const nextLayout = plan.layout;
     const nextTargets = plan.targets;
     const contributor = prepareWorkerStorageContributor(binding, input, now, generation);
@@ -761,7 +945,6 @@ export function reserveWorkerStorageAttachment(
              scope_digest = ?, layout_digest = ?, layout_family = ?, layout_version = ?, platform_os = ?,
              platform_architecture = ?, owner_uid = ?, owner_gid = ?, working_directory = ?,
              targets_json = ?,
-             current_agent_session_id = ?, current_thread_id = ?, current_work_slot_ref = ?,
              current_sandbox_binding_ref = NULL, updated_at = ?
          WHERE storage_ref = ? AND revision = ? AND state = 'idle'`
       )
@@ -777,9 +960,6 @@ export function reserveWorkerStorageAttachment(
         nextLayout.gid,
         nextLayout.workingDirectory,
         JSON.stringify(nextTargets),
-        requireIdentity(input.agentSessionId, 'AgentSession'),
-        contributor.threadId,
-        workSlotRef,
         now,
         binding.storageRef,
         binding.revision
@@ -796,10 +976,15 @@ export function reserveWorkerStorageAttachment(
   return requireWorkerStorageBinding(owner, input.storageRef);
 }
 
-/** Adds one authorized contributor to an already attached shared Sandbox generation. */
+/** Admits one exact participant into an already attached generation without taking a second Volume writer. */
 export function admitWorkerStorageContributor(
   owner: WorkerStorageBindingDb,
-  input: WorkerStorageSelectionInput & { readonly now?: string }
+  input: WorkerStorageSelectionInput & {
+    readonly agentSessionId: string;
+    readonly admissionAttemptId: string;
+    readonly now?: string;
+    readonly reuseWorkSlotRef?: string;
+  }
 ): WorkerStorageBinding {
   const now = input.now ?? new Date().toISOString();
   const transaction = owner.sqlite.transaction(() => {
@@ -815,6 +1000,17 @@ export function admitWorkerStorageContributor(
     if (binding.state !== 'attached') {
       throw new WorkerStorageBindingError('occupied', 'Worker storage is not attached.');
     }
+    const claim = owner.sqlite
+      .prepare(`SELECT ${placementColumns} FROM sandbox_runtime_records
+      WHERE storage_ref = ? AND writer_generation = ? AND sandbox_binding_ref = ?
+        AND release_proof_ref IS NULL`)
+      .get(binding.storageRef, binding.attachmentGeneration, binding.currentSandboxBindingRef);
+    if (!claim)
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage generation has no held placement.'
+      );
+    placementFromRow(owner, claim);
     const contributor = prepareWorkerStorageContributor(
       binding,
       input,
@@ -827,10 +1023,36 @@ export function admitWorkerStorageContributor(
         'Worker storage contributor is not currently authorized.'
       );
     }
-    const existing = owner.sqlite
-      .prepare('SELECT contributor_ref FROM worker_storage_contributors WHERE contributor_ref = ?')
-      .get(contributor.contributorRef);
-    if (existing) return;
+    const existing = binding.contributors.find(
+      ({ contributorRef }) => contributorRef === contributor.contributorRef
+    );
+    if (existing && existing.workSlotRef !== contributor.workSlotRef)
+      throw new WorkerStorageBindingError(
+        'layout_conflict',
+        'Worker storage contributor cannot change its retained slot.'
+      );
+    const participant = getWorkerStorageParticipant(owner, {
+      storageRef: binding.storageRef,
+      attachmentGeneration: binding.attachmentGeneration,
+      agentSessionId: input.agentSessionId,
+    });
+    if (participant?.releaseProofRef != null)
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage participant is retired.'
+      );
+    if (
+      participant &&
+      (participant.threadId !== input.threadId ||
+        participant.workSlotRef !== contributor.workSlotRef)
+    )
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage participant does not match its retained Thread and slot.'
+      );
+    if (existing && participant) return;
+    if (!existing) insertContributor(owner, contributor);
+    if (!participant) insertWorkerStorageParticipant(owner, existing ?? contributor, input, now);
     const changed = owner.sqlite
       .prepare(
         `UPDATE worker_storage_bindings SET revision = revision + 1, updated_at = ?
@@ -838,7 +1060,6 @@ export function admitWorkerStorageContributor(
       )
       .run(now, binding.storageRef, binding.revision);
     if (changed.changes !== 1) throw revisionConflict();
-    insertContributor(owner, contributor);
   });
   transaction();
   return requireWorkerStorageBinding(owner, input.storageRef);
@@ -1232,10 +1453,7 @@ function bindingFromRow(
     attachmentGeneration: row.attachment_generation,
     contributors,
     createdAt: row.created_at,
-    currentAgentSessionId: row.current_agent_session_id,
     currentSandboxBindingRef: row.current_sandbox_binding_ref,
-    currentThreadId: row.current_thread_id,
-    currentWorkSlotRef: row.current_work_slot_ref,
     deploymentId: row.deployment_id,
     layout,
     layoutDigest: row.layout_digest,

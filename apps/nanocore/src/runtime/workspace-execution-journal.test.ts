@@ -137,7 +137,7 @@ async function fixture() {
 }
 
 /** Seeds native retained rows to test constraints/readers only; this is not an ordinary producer, live clock witness or settlement-cohort proof. */
-function history(f: Awaited<ReturnType<typeof fixture>>) {
+function history(f: Awaited<ReturnType<typeof fixture>>, versions = { execution: 1, step: 1 }) {
   const rootSpan = span(1);
   const deadline = BigInt(Date.now() + 60_000) * 1_000_000n + 789n;
   const clock = {
@@ -221,9 +221,10 @@ function history(f: Awaited<ReturnType<typeof fixture>>) {
     sql
       .prepare(`INSERT INTO control_executions
       (id,schema_version,owner_json,work_id,definition_version,input_fingerprint,phase,revision,terminal_cause,exclusion_refs_json,span_json)
-      VALUES (?,1,?,?,'workspace-worker-turn/v1',?,'open',4,NULL,?,?)`)
+      VALUES (?,?,?,?,'workspace-worker-turn/v1',?,'open',4,NULL,?,?)`)
       .run(
         f.ref.executionId,
+        versions.execution,
         retained(f.ref.owner),
         f.turn.id,
         'a'.repeat(64),
@@ -234,10 +235,11 @@ function history(f: Awaited<ReturnType<typeof fixture>>) {
       sql
         .prepare(`INSERT INTO control_execution_steps
       (execution_id,step_id,schema_version,ordinal,parent_step_id,state,invocation_id,control_json,invocation_json,span_json,inspected_execution_id,inspected_step_id)
-      VALUES (?,?,1,?,?,?,?,?,?,?,?,?)`)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(
           f.ref.executionId,
           row.ref.stepId,
+          versions.step,
           row.id,
           row.id === 2 ? 'step-1' : null,
           row.state,
@@ -253,6 +255,43 @@ function history(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe('Workspace execution journal native constraints and persisted views', () => {
+  it.each(['control_executions', 'control_execution_steps'] as const)(
+    'stores additive SQL versions but refuses unsupported %s meaning without writes',
+    async (table) => {
+      const f = await fixture();
+      const h = history(f);
+      await expect(
+        table === 'control_executions'
+          ? f.reader.readExecution(f.ref)
+          : f.reader.readInvocation(h.rows[0].ref)
+      ).resolves.toBeDefined();
+      expect(f.db.sqlite.prepare(`SELECT DISTINCT schema_version FROM ${table}`).all()).toEqual([
+        { schema_version: 1 },
+      ]);
+      const versions = (version: number) =>
+        table === 'control_executions'
+          ? { execution: version, step: 1 }
+          : { execution: 1, step: version };
+      // Original journal identities are immutable. Insert a later publisher's version without bypassing UPDATE guards.
+      const invalid = await fixture();
+      expect(() => history(invalid, versions(0))).toThrow(/CHECK constraint failed/);
+      const future = await fixture();
+      const futureHistory = history(future, versions(2));
+      const unsupported = future.db.sqlite.prepare(`SELECT * FROM ${table}`).all();
+      expect(unsupported.length).toBeGreaterThan(0);
+      expect(
+        future.db.sqlite.prepare(`SELECT DISTINCT schema_version FROM ${table}`).all()
+      ).toEqual([{ schema_version: 2 }]);
+      const before = future.db.sqlite.serialize();
+      await expect(
+        table === 'control_executions'
+          ? future.reader.readExecution(future.ref)
+          : future.reader.readInvocation(futureHistory.rows[0].ref)
+      ).rejects.toThrow();
+      expect(future.db.sqlite.serialize().equals(before)).toBe(true);
+    }
+  );
+
   it('T1 rejects invocation reuse and an absent control parent in the real Workspace schema', async () => {
     const f = await fixture();
     f.requireSchema();

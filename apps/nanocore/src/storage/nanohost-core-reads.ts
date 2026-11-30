@@ -38,7 +38,7 @@ export function createNanoHostCoreReads(owner: {
       owner.read((sqlite) => {
         const row = sqlite
           .prepare(
-            `SELECT sandbox_binding_ref AS binding, origin_physical_epoch AS origin,
+            `SELECT sandbox_binding_ref AS binding, origin_host_epoch_id AS origin,
                runtime_target_id AS target, drain_state AS drain,
                lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean'
                AND drain_state='draining' AND NOT EXISTS (

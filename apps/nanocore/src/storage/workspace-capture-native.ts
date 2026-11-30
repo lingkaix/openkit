@@ -1,10 +1,16 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import { nanoHostSandboxId } from '../runtime/nanohost-capture-anchors.js';
+import {
+  type NanoHostOriginalSandboxBinding,
+  readNanoHostOriginalSandboxBinding,
+} from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
-import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-binding-records.js';
+import {
+  getHeldWorkerStorageParticipant,
+  getWorkerStorageBinding,
+} from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import {
   acceptWorkspaceCapture,
@@ -53,7 +59,8 @@ export async function prepareWorkspaceCapture(
 function requireIdleCaptureAttachment(
   db: WorkspaceDb,
   input: Extract<ControlWorkspaceCapture, { action: 'claim' }>,
-  proof: { readonly core: CoreDb; readonly native: CoreDb['sqlite'] } | undefined
+  proof: { readonly core: CoreDb; readonly native: CoreDb['sqlite'] } | undefined,
+  placement: NanoHostOriginalSandboxBinding
 ): void {
   const session = AgentSessionRecordSchema.parse(
     readProduct(
@@ -83,39 +90,9 @@ function requireIdleCaptureAttachment(
     );
   const attempt = requireSchedulerExecutionAttempt(proof.core, anchor.attemptId);
   const target = getNanoHostRuntimeTarget({ sqlite: proof.native }, anchor.runtimeTargetId);
-  // A later attempt on a reused AgentSession keeps its own binding ref.
-  // The live Harness identifies the resident. Its origin was admitted before any reuse.
-  const resident = proof.native
-    .prepare(
-      `SELECT s.sandbox_binding_ref AS bindingRef, s.sandbox_compatibility_key AS compatibilityKey
-       FROM agent_session_runtime_bindings b
-       JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-       JOIN worker_backend_sessions origin ON origin.sandbox_binding_ref=s.sandbox_binding_ref
-         AND origin.runtime_target_id=s.runtime_target_id
-         AND origin.origin_physical_epoch=s.origin_physical_epoch
-       JOIN worker_backend_sessions captured ON captured.attempt_id=?
-       WHERE b.agent_session_id=? AND b.workspace_id=? AND b.thread_id=?
-         AND s.runtime_target_id=? AND s.origin_physical_epoch=?
-         AND origin.rowid<=captured.rowid`
-    )
-    .get(
-      anchor.attemptId,
-      anchor.agentSessionId,
-      anchor.workspaceId,
-      anchor.threadId,
-      anchor.runtimeTargetId,
-      anchor.originPhysicalEpoch
-    ) as { bindingRef: string; compatibilityKey: string } | undefined;
-  if (!resident || nanoHostSandboxId(resident.compatibilityKey) !== input.identity.sandboxId)
-    throw new WorkspaceCaptureRecoveryRequired(
-      'Idle capture lacks its original attachment generation.'
-    );
-  const hold = getWorkerStorageBindingForSandbox(
+  const hold = getWorkerStorageBinding(
     { sqlite: proof.native },
-    {
-      sandboxBindingRef: resident.bindingRef,
-    }
+    { storageRef: placement.placement.storageRef }
   );
   if (
     attempt.phase !== 'closed' ||
@@ -131,9 +108,10 @@ function requireIdleCaptureAttachment(
     hold.workspaceId !== db.workspaceId ||
     hold.runtimeTargetId !== anchor.runtimeTargetId ||
     hold.deploymentId !== anchor.deploymentId ||
-    hold.currentAgentSessionId !== anchor.agentSessionId ||
-    hold.currentThreadId !== anchor.threadId ||
-    hold.currentWorkSlotRef !== input.identity.workSlot ||
+    !getHeldWorkerStorageParticipant({ sqlite: proof.native }, hold, {
+      ...anchor,
+      workSlotRef: input.identity.workSlot,
+    }) ||
     hold.attachmentGeneration !== input.identity.attachmentGeneration ||
     !hold.contributors.some(
       (contributor) =>
@@ -171,8 +149,41 @@ export function applyWorkspaceCaptureInDb(
         !isDeepStrictEqual({ identity: source.identity, result: source.result }, input.source)))
   )
     throw new Error('Workspace capture source changed before publication.');
+  const original =
+    proof &&
+    readNanoHostOriginalSandboxBinding(
+      { sqlite: proof.native },
+      {
+        storageRef: input.identity.storageRef,
+        workSlotRef: input.identity.workSlot,
+        attachmentGeneration: input.identity.attachmentGeneration,
+      }
+    );
+  const anchor = input.action === 'accept' ? input.idleAnchor : input.anchor;
+  const backend =
+    anchor && proof && getWorkerBackendSession({ sqlite: proof.native }, anchor.attemptId);
+  if (
+    !original ||
+    original.sandboxId !== input.identity.sandboxId ||
+    !original.contributors.some(
+      (contributor) =>
+        contributor.workspaceId === input.identity.workspaceId &&
+        contributor.threadId === input.identity.threadId &&
+        contributor.workSlotRef === input.identity.workSlot &&
+        contributor.attachmentGeneration === input.identity.attachmentGeneration
+    ) ||
+    (anchor &&
+      (!backend ||
+        !isDeepStrictEqual(WorkspaceCaptureAnchorSchema.strip().parse(backend), anchor) ||
+        original.retirementTarget.runtimeTargetId !== backend.runtimeTargetId ||
+        original.retirementTarget.deploymentId !== backend.deploymentId ||
+        original.retirementTarget.originHostEpochId !== backend.originPhysicalEpoch))
+  )
+    throw new WorkspaceCaptureRecoveryRequired(
+      'Workspace capture original placement is unavailable or changed.'
+    );
   if (input.action === 'claim') {
-    requireIdleCaptureAttachment(db, input, proof);
+    requireIdleCaptureAttachment(db, input, proof, original);
     return ControlWorkspaceCaptureResultSchema.parse({
       kind: 'recovery',
       record: recordWorkspaceCaptureRecovery(db, input.anchor, input.identity, null),

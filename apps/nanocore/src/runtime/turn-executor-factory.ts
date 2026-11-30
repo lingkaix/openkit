@@ -325,8 +325,10 @@ import {
   authorizeAttachedWorkerStorageReplacement,
   bindWorkerStoragePlacementNativeId,
   createAndReserveWorkerStorageAttachment,
+  getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  hasOtherHeldWorkerStorageParticipants,
   listWorkerStorageBindings,
   markWorkerStorageAttachmentUnknown,
   readOriginalWorkerStorageAttachment,
@@ -4439,9 +4441,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         identity.deploymentId
       );
     else this.markProvedSandboxDeletion(sandboxBindingRef, originPhysicalEpoch);
-    const storage = this.readNanoHost((owner) =>
-      getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef })
-    );
+    const { storage, participant } = this.readNanoHost((owner) => {
+      const storage = getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef });
+      return {
+        storage,
+        participant: refusal ? getHeldWorkerStorageParticipant(owner, storage, anchor) : null,
+      };
+    });
     try {
       let workspaceFence:
         | Awaited<ReturnType<typeof fenceWorkerTurnTerminalPublication>>
@@ -4469,10 +4475,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (!handoff) throw new NanoHostCleanupFencePendingError();
         await handoff.handoff(
           { kind: 'sandbox-release-refusal-handoff', ref: refusal.ref, workspaceFence },
-          storage?.currentWorkSlotRef
+          storage && participant
             ? {
                 storageRef: storage.storageRef,
-                workSlotRef: storage.currentWorkSlotRef,
+                workSlotRef: participant.workSlotRef,
                 attachmentGeneration: storage.attachmentGeneration,
                 revision: storage.revision,
               }
@@ -4687,16 +4693,22 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       listWorkerStorageBindings(owner, {
         authorizeContributor: () => true,
         workspaceId: session.workspaceId,
+      }).filter((binding) => {
+        if (
+          !['reserved', 'attached', 'unknown'].includes(binding.state) ||
+          binding.deploymentId !== session.deploymentId ||
+          binding.runtimeTargetId !== session.runtimeTargetId
+        )
+          return false;
+        const participant = getHeldWorkerStorageParticipant(owner, binding, session);
+        if (!participant) return false;
+        if (hasOtherHeldWorkerStorageParticipants(owner, participant))
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'Actor-specific cleanup cannot release a shared Volume.'
+          );
+        return true;
       })
-    ).filter(
-      (binding) =>
-        (binding.state === 'reserved' ||
-          binding.state === 'attached' ||
-          binding.state === 'unknown') &&
-        binding.currentAgentSessionId === session.agentSessionId &&
-        binding.currentThreadId === session.threadId &&
-        binding.deploymentId === session.deploymentId &&
-        binding.runtimeTargetId === session.runtimeTargetId
     );
     if (bindings.length > 1) {
       throw new Error(
@@ -5838,6 +5850,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.coreDb,
         {
           ...replacementSelection,
+          agentSessionId: identity.agentSessionId,
           layout: sharedSandbox.workerStorageBinding.layout,
         },
         this.storageAttachmentAdmission(

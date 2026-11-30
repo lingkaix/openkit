@@ -1,3 +1,4 @@
+import { ItemSchema } from '@openkit/protocol';
 import { expect, it } from 'vitest';
 import {
   StoredTurnPayloadV1Schema,
@@ -88,6 +89,25 @@ const publicTurnSchemas = [
   { name: 'payload', schema: StoredTurnPayloadV1Schema },
   { name: 'snapshot', schema: StoredTurnSnapshotV1Schema },
 ];
+
+it.each([
+  { name: 'public', schema: ItemSchema },
+  { name: 'retained', schema: StoredItemPayloadV1Schema },
+])('preserves empty user-message text in the $name decoder', ({ schema }) => {
+  const item = {
+    id: 'it_00000000-0000-7000-8000-000000000010',
+    owner: workspaceOwner,
+    threadId,
+    turnId,
+    type: 'user-message',
+    status: 'completed',
+    actor: { kind: 'user', id: userId },
+    text: '',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    completedAt: '2026-01-01T00:00:01.000Z',
+  };
+  expect(schema.parse(item)).toEqual(item);
+});
 
 it('accepts a user approval decision item', () => {
   expect(StoredItemPayloadV1Schema.safeParse(userDecisionItem).success).toBe(true);

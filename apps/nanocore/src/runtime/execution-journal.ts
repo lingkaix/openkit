@@ -1495,9 +1495,30 @@ export function settleExecutionJournalStep(
         );
       });
     });
+  // Only the Core image result writer can admit this linked consumption after checking the
+  // original request, candidate and Host Epoch. It resolves one invocation, not a physical hold.
+  const qualifiedImageResult =
+    db.scope === 'core' &&
+    stored.root.definitionVersion === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION &&
+    stored.row.inspected_execution_id === input.ref.execution.executionId &&
+    inspectedRelease?.row.state === 'unknown' &&
+    inspectedRelease.control.kind === 'resolve-setup' &&
+    inspectedRelease.control.outputRefs.length === 0 &&
+    stored.control.kind === 'consume-receipt' &&
+    stored.control.invocationId === `${inspectedRelease.control.invocationId}:consume` &&
+    stored.invocation.carriage.operation === 'image.acquire' &&
+    isDeepStrictEqual(stored.invocation.carriage, inspectedRelease.invocation.carriage) &&
+    input.nextPhase === 'closed' &&
+    outcome === 'completed' &&
+    isDeepStrictEqual(outputRefs, [stored.control.fingerprint]) &&
+    db.sqlite
+      .prepare('SELECT count(*) FROM control_execution_steps WHERE execution_id = ?')
+      .pluck()
+      .get(input.ref.execution.executionId) === 2;
   if (
     hasUnknown &&
     !qualifiedRelease &&
+    !qualifiedImageResult &&
     releaseAuthority !== verifiedKernelRelease &&
     (input.nextPhase === 'closed' ||
       stored.root.exclusionRefs.some((ref) => !exclusionRefs.includes(ref)))

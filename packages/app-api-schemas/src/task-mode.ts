@@ -10,12 +10,13 @@ import {
 import { z } from 'zod';
 import { WorkerEnvironmentStorageChoiceSchema } from './worker-environment.js';
 
-/** Request body for starting one bounded Task Mode worker delegation. */
-export const StartTaskModeRequestSchema = z.object({
+/** Closed request body for starting one bounded Task Mode worker delegation. */
+export const StartTaskModeRequestSchema = z.strictObject({
   input: z.string().min(1),
   /** Narrows eligible workers to this exact Agent without substitution. */
   agentId: z.string().min(1).optional(),
-  modelId: z.string().min(1).optional(),
+  /** Exact logical model selected by the caller; omission adds no replay input. */
+  logicalModelId: z.string().min(1).optional(),
   requestId: RequestIdSchema,
   workerStorageChoice: WorkerEnvironmentStorageChoiceSchema.optional(),
 });

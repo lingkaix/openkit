@@ -71,6 +71,8 @@ Run `pnpm release:preflight -- --tag <tag>` and `pnpm release:package -- --tag <
 
 For a complete NanoHost release, supply `--nanohost-amd64-binary`, `--nanohost-arm64-binary`, `--openshell-amd64-gateway-archive`, `--openshell-arm64-gateway-archive`, `--openshell-license`, and `--openshell-notices` to the existing packager. Gateway archive and extracted executable identities come from `gateway.targets["linux/<architecture>"]` in the schema-version-2 OpenShell release pin. The shared checksum covers the operations Skill and both NanoHost archives. Tag packaging installs checkout dependencies before invoking the packager and downloads the accepted inputs with the test image's built-in Node fetch. Post-publication asset inspection also installs checkout dependencies inside that image; its Node 26 verifier runs operations discovery from the extracted envelope outside the checkout while Docker and GitHub Release access remain on the host.
 
+The App-update helper and release preflight retain exactly four admission journals: `app`, `core`, `user` and `workspace`. A split service-only journal change does not enter that veto set. The focused `MigrationJournalTests` in `docker/app-update-helper.test.py` and the `service-only SQL changes` case in `../tests/release-preflight.test.mjs` check that distinction. Preflight still checks each admission journal's declared additions and unchanged history prefix; helper still rejects an in-place journal change. These deterministic fixtures do not qualify a running deployment or a release-produced Data Root.
+
 ## Pre-Release Storage Baseline
 
 Before `v0.1.0`, Core and Workspace each use one current SQL baseline. Previous-candidate upgrade instruments and their file/SQL corpora are retired under [Release Management](../docs/specs/20260829-release_management.md#pre-stable-baseline-qualification). Run current fresh-schema, native publication and affected owner tests with their required normal build outputs. Do not add intermediate upgrade fixtures or treat this source retirement as authority to delete preserved runtime or evidence data.
@@ -78,6 +80,8 @@ Before `v0.1.0`, Core and Workspace each use one current SQL baseline. Previous-
 ## Storage Fitness Oracles
 
 `node scripts/storage-table-partition-oracle.mjs` and `node scripts/storage-removed-lookup-oracle.mjs` are report-mode checks for the v0.2.0 owner partition. They print a verdict per check and exit 0. They are not part of `check:repo`.
+
+The partition oracle's NanoHost inventory includes `worker_start_bindings`, the retained original-start relation accepted by register entry 052. This is fifteen owned NanoHost tables, not an additional generic supporting-intent table. The regression checks the actual source baseline and still rejects placing that relation in Kernel.
 
 The partition oracle applies each signed journal to a fresh in-memory SQLite database. The kernel journal is `apps/nanocore/drizzle/core`. Service journals are `apps/nanocore/drizzle/services/{server-work,communication,security-trigger}`. Extension journals are `apps/nanocore/drizzle/extensions/{nanohost,openai-agents,discord}`. It compares application tables with the Appendix A sets. Real SQLite metadata is the `sqlite_` prefix, and Drizzle metadata is excluded by exact name. Each destination journal may add one `<owner>_intents` table, reported as `N moved + 1 supporting`. The kernel count stays exact. A kernel table, column, check, seed, index, or index predicate fails when it names `discord`, `guild`, or a retired product predicate.
 

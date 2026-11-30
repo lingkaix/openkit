@@ -7,7 +7,10 @@ import {
 import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSessionByPackage } from '../runtime/worker-backend-session-records.js';
-import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-binding-records.js';
+import {
+  getHeldWorkerStorageParticipant,
+  getWorkerStorageBindingForSandbox,
+} from '../runtime/worker-storage-binding-records.js';
 import {
   acceptWorkspaceBaseline,
   authorizeWorkspaceBaselineInitialization,
@@ -94,9 +97,10 @@ function continueUnfinishedBaseline(
     hold.scopeDigest !== identity.scopeDigest ||
     hold.runtimeTargetId !== anchor.runtimeTargetId ||
     hold.deploymentId !== anchor.deploymentId ||
-    hold.currentAgentSessionId !== identity.agentSessionId ||
-    hold.currentThreadId !== identity.threadId ||
-    hold.currentWorkSlotRef !== identity.workSlot ||
+    !getHeldWorkerStorageParticipant({ sqlite: native }, hold, {
+      ...identity,
+      workSlotRef: identity.workSlot,
+    }) ||
     hold.attachmentGeneration !== identity.attachmentGeneration
   )
     return;

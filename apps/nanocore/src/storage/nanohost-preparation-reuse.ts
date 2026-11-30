@@ -27,7 +27,10 @@ import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effec
 import { deriveNanoHostAgentSessionCompatibilityKey } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
-import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-binding-records.js';
+import {
+  getHeldWorkerStorageParticipant,
+  getWorkerStorageBindingForSandbox,
+} from '../runtime/worker-storage-binding-records.js';
 import { readProduct } from './control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import {
@@ -370,13 +373,14 @@ export function readUntouchedNanoHostPreparation(
     !retained?.attachmentGeneration ||
     !workSlot ||
     retained.workSlotRef !== workSlot ||
-    storage.currentWorkSlotRef !== workSlot ||
+    !getHeldWorkerStorageParticipant({ sqlite: native }, storage, {
+      ...session,
+      workSlotRef: workSlot,
+    }) ||
     storage.state !== 'attached' ||
     storage.workspaceId !== session.workspaceId ||
     storage.runtimeTargetId !== session.runtimeTargetId ||
     storage.deploymentId !== session.deploymentId ||
-    storage.currentAgentSessionId !== session.agentSessionId ||
-    storage.currentThreadId !== session.threadId ||
     storage.storageRef !== retained.storageRef ||
     storage.attachmentGeneration !== retained.attachmentGeneration ||
     !storage.contributors.some(

@@ -1,5 +1,14 @@
 import { writeRetainedV1 } from '@openkit/protocol';
-import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { sql } from 'drizzle-orm';
+import {
+  check,
+  index,
+  integer,
+  primaryKey,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from 'drizzle-orm/sqlite-core';
 
 /** Closed lifecycle states for one private retained Worker storage association. */
 export type WorkerStorageBindingState =
@@ -52,12 +61,6 @@ export const workerStorageBindings = sqliteTable(
     attachmentGeneration: integer('attachment_generation').notNull(),
     /** Current lifecycle and attachment certainty. */
     state: text('state').$type<WorkerStorageBindingState>().notNull(),
-    /** AgentSession that owns the current reservation or attachment. */
-    currentAgentSessionId: text('current_agent_session_id'),
-    /** Thread that owns the current reservation or attachment. */
-    currentThreadId: text('current_thread_id'),
-    /** Stable private work slot selected for the current attachment. */
-    currentWorkSlotRef: text('current_work_slot_ref'),
     /** Exact Sandbox binding after attachment is proven. */
     currentSandboxBindingRef: text('current_sandbox_binding_ref'),
     /** Creation timestamp. */
@@ -108,10 +111,40 @@ export const workerStorageContributors = sqliteTable(
       table.attachmentGeneration
     ),
     index('worker_storage_contributors_audience_idx').on(
-      table.storageRef,
       table.workspaceId,
-      table.responsibleUserId
+      table.responsibleUserId,
+      table.threadId
     ),
-    index('worker_storage_contributors_thread_idx').on(table.storageRef, table.threadId),
+    index('worker_storage_contributors_slot_idx').on(table.storageRef, table.workSlotRef),
+  ]
+);
+
+/** Exact retained slot participation, independent of the Volume writer and contributor history. */
+export const workerStorageParticipants = sqliteTable(
+  'worker_storage_participants',
+  {
+    storageRef: text('storage_ref')
+      .notNull()
+      .references(() => workerStorageBindings.storageRef, { onDelete: 'restrict' }),
+    attachmentGeneration: integer('attachment_generation').notNull(),
+    agentSessionId: text('agent_session_id').notNull(),
+    workspaceId: text('workspace_id').notNull(),
+    threadId: text('thread_id').notNull(),
+    workSlotRef: text('work_slot_ref').notNull(),
+    contributorRef: text('contributor_ref')
+      .notNull()
+      .references(() => workerStorageContributors.contributorRef, { onDelete: 'restrict' }),
+    admissionAttemptId: text('admission_attempt_id').notNull(),
+    releaseProofRef: text('release_proof_ref'),
+    createdAt: text('created_at').notNull(),
+    schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
+  },
+  (table) => [
+    primaryKey({ columns: [table.storageRef, table.attachmentGeneration, table.agentSessionId] }),
+    uniqueIndex('worker_storage_participants_attempt_idx').on(table.admissionAttemptId),
+    uniqueIndex('worker_storage_participants_held_slot_idx')
+      .on(table.storageRef, table.workSlotRef)
+      .where(sql`${table.releaseProofRef} IS NULL`),
+    check('worker_storage_participants_generation_check', sql`${table.attachmentGeneration} >= 1`),
   ]
 );

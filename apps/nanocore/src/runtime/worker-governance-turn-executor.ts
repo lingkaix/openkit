@@ -301,6 +301,7 @@ import {
 import { WorkerReleaseIncompatibleError } from './worker-release-identity.js';
 import { importWorkerRuntimeProvenance } from './worker-runtime-provenance.js';
 import {
+  getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   resolveWorkerStorageWorkSlotRef,
@@ -3459,7 +3460,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         b.agent_session_id AS agentSessionId, b.current_turn_id AS currentTurnId,
         b.current_attempt_id AS currentAttemptId,
         h.harness_binding_ref AS harnessBindingRef, s.sandbox_binding_ref AS sandboxBindingRef,
-        s.origin_physical_epoch AS originPhysicalEpoch, s.runtime_target_id AS runtimeTargetId,
+        s.origin_host_epoch_id AS originPhysicalEpoch, s.runtime_target_id AS runtimeTargetId,
         b.workspace_id AS workspaceId, b.thread_id AS threadId
         FROM agent_session_runtime_bindings b JOIN harness_instance_records h
           ON h.harness_instance_id=b.harness_instance_id JOIN sandbox_runtime_records s
@@ -3698,7 +3699,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           (sqlite) =>
             sqlite
               .prepare(
-                'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_physical_epoch=?'
+                'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_host_epoch_id=?'
               )
               .get(sandboxBindingRef, anchor.originPhysicalEpoch),
           this.readNanoHostEnvironment
@@ -6416,12 +6417,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       original.packageSnapshotId !== packageSnapshotId
     )
       return false;
-    const evidence = read((sqlite) => ({
-      target: getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId),
-      hold: getWorkerStorageBindingForSandbox({ sqlite }, original),
-    }));
+    const evidence = read((sqlite) => {
+      const hold = getWorkerStorageBindingForSandbox({ sqlite }, original);
+      return {
+        target: getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId),
+        hold,
+        participant: getHeldWorkerStorageParticipant({ sqlite }, hold, {
+          agentSessionId: session.id,
+          workspaceId: session.workspaceId,
+          threadId: session.threadId,
+          workSlotRef: storage.workSlotRef,
+        }),
+      };
+    });
     if (evidence.state !== 'ready') return false;
-    const { target, hold } = evidence.value;
+    const { target, hold, participant } = evidence.value;
     return (
       target?.deploymentId === original.deploymentId &&
       target.physicalEpoch === original.originPhysicalEpoch &&
@@ -6432,9 +6442,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       hold.deploymentId === original.deploymentId &&
       hold.runtimeTargetId === original.runtimeTargetId &&
       hold.workspaceId === session.workspaceId &&
-      hold.currentThreadId === session.threadId &&
-      hold.currentAgentSessionId === session.id &&
-      hold.currentWorkSlotRef === storage.workSlotRef &&
+      participant !== null &&
       hold.storageRef === storage.storageRef &&
       hold.attachmentGeneration === storage.attachmentGeneration
     );

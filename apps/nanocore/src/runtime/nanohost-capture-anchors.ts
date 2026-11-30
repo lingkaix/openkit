@@ -43,9 +43,9 @@ export function readNanoHostWorkspaceCaptureAnchors(
   const residents = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id,
       sandbox_binding_ref AS binding, runtime_target_id AS target,
-      origin_physical_epoch AS epoch, sandbox_compatibility_key AS compatibility
+      origin_host_epoch_id AS epoch, sandbox_compatibility_key AS compatibility
       FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
-        OR (runtime_target_id=? AND origin_physical_epoch=?)`)
+        OR (runtime_target_id=? AND origin_host_epoch_id=?)`)
     .all(
       sandboxBindingRef,
       original?.runtimeTargetId ?? null,

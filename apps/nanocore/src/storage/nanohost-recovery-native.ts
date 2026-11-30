@@ -4,6 +4,7 @@ import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   canonicalJsonText,
   entityIdPattern,
+  isEntityId,
   readRetainedV1,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -41,7 +42,10 @@ import {
   transitionWorkerBackendSessionState,
   type WorkerBackendSessionRecord,
 } from '../runtime/worker-backend-session-records.js';
-import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
+import {
+  getHeldWorkerStorageParticipant,
+  getWorkerStorageBinding,
+} from '../runtime/worker-storage-binding-records.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
 import { commandInputHash } from './control-store-input.js';
 import { assertControlProductWriter } from './control-store-product-records.js';
@@ -266,8 +270,7 @@ export function readNanoHostPreparationOccurrence(
   if (
     !retained &&
     (!['reserved', 'attached', 'unknown'].includes(attachment.state) ||
-      attachment.currentAgentSessionId !== session.agentSessionId ||
-      attachment.currentThreadId !== session.threadId ||
+      !getHeldWorkerStorageParticipant({ sqlite }, attachment, session) ||
       (attachment.currentSandboxBindingRef !== null &&
         attachment.currentSandboxBindingRef !== session.sandboxBindingRef))
   )
@@ -521,7 +524,9 @@ export function applyNanoHostCleanupOnlyMutation(
         .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
         .get(session.sandboxBindingRef) ||
       sqlite
-        .prepare('SELECT 1 FROM worker_storage_bindings WHERE current_agent_session_id=?')
+        .prepare(
+          'SELECT 1 FROM worker_storage_participants WHERE agent_session_id=? AND release_proof_ref IS NULL LIMIT 1'
+        )
         .get(session.agentSessionId)
     )
       throw new Error('Image preparation still has a possible Worker effect.');
@@ -954,7 +959,7 @@ export function verifyNanoHostPreparationCleanupPlacement(
     target.freshEmpty &&
     target.predecessorFenced &&
     target.physicalEpoch !== null &&
-    /^[a-f0-9]{64}$/.test(target.physicalEpoch) &&
+    isEntityId('hepoch', target.physicalEpoch) &&
     includesCleanupPlacement(lease, session, receipt, target)
   );
 }
@@ -978,7 +983,7 @@ export function readNanoHostPhysicalCleanupReceipt(
     !target.freshEmpty ||
     !target.predecessorFenced ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+    !isEntityId('hepoch', target.physicalEpoch) ||
     target.deploymentId !== session.deploymentId ||
     !isDeepStrictEqual(target, expectedTarget)
   )
@@ -1250,7 +1255,7 @@ export function applyNanoHostRecoveryMutation(
       !target.freshEmpty ||
       !target.predecessorFenced ||
       !target.physicalEpoch ||
-      !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+      !isEntityId('hepoch', target.physicalEpoch) ||
       target.deploymentId !== session.deploymentId ||
       attempt.phase === 'open' ||
       !includesOriginalCleanupGeneration(input.lease, session, {

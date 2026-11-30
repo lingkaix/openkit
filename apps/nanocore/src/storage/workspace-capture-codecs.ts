@@ -83,6 +83,7 @@ export const WORKSPACE_CAPTURE_MESSAGES = [
   'Idle capture lacks its original attachment generation.',
   'Idle capture already has its original continuation.',
   'Idle capture disposition changed during collection.',
+  'Workspace capture original placement is unavailable or changed.',
   'Preserved Workspace capture contradicts its publication.',
   'Workspace collection candidate identity disagrees with its bytes.',
   'Workspace collection replay disagrees with its committed bytes.',

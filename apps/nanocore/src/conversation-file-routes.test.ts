@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONVERSATION_FILE_MEDIA_TYPE } from './conversation-file-body.js';
 import * as assistantCommandOwners from './internal-agents/assistant-command-run.js';
+import * as knowledgeAgent from './knowledge/knowledge-agent.js';
 import * as knowledgeOwners from './knowledge-operations.js';
 import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { getSchedulerPreparationClaims } from './runtime/scheduler-dispatch-loop.js';
@@ -138,6 +139,181 @@ function frame(input: unknown, bytes: readonly Uint8Array[]): Blob {
 }
 
 describe('Turn-owned conversation originals', () => {
+  it.each([
+    { target: 'assistant', attachment: 'file' },
+    { target: 'assistant', attachment: 'Artifact' },
+    { target: 'knowledge-manager', attachment: 'file' },
+    { target: 'knowledge-manager', attachment: 'Artifact' },
+  ])(
+    'publishes and exactly replays attachment-only $attachment input for $target',
+    async ({ target, attachment }) => {
+      const state = await fixture();
+      const ask = vi.spyOn(knowledgeAgent, 'askKnowledgeAgent').mockResolvedValue({
+        threadId: testEntityId('th', 'attachment-only-query'),
+        turnId: testEntityId('tu', 'attachment-only-query'),
+        answer: 'No supported evidence was found.',
+        citations: [],
+        uncertainty: 'The notebook has no matching evidence.',
+      });
+      const bytes = Buffer.from('Exact attachment-only input');
+      const requestId = randomUUID();
+      const importRequestId = randomUUID();
+      const at = new Date().toISOString();
+      const artifact =
+        attachment === 'Artifact'
+          ? await state.store.createArtifact({
+              id: testEntityId('ar', 'attachment-only-input'),
+              workspaceId: state.workspaceId,
+              threadId: null,
+              turnId: null,
+              kind: 'file',
+              title: 'Attachment-only context',
+              status: 'ready',
+              summary: null,
+              version: 1,
+              content: { format: 'text', body: bytes.toString() },
+              contentDigest: metadata(bytes).contentDigest,
+              lastMutationRequestId: importRequestId,
+              origin: {
+                kind: 'imported',
+                sourceKind: 'direct-import',
+                sourceId: importRequestId,
+                sourceDigest: metadata(bytes).contentDigest,
+                actor: { kind: 'user', id: LOCAL_USER_ID },
+                requestId: importRequestId,
+                recordedAt: at,
+              },
+              createdAt: at,
+              updatedAt: at,
+            })
+          : null;
+      const input = {
+        workspaceId: state.workspaceId,
+        threadId: state.thread.id,
+        requestId,
+        input: '',
+        targetRef: `internal-role:${target}`,
+        artifactRefs: artifact
+          ? [{ artifactId: artifact.id, artifactVersion: artifact.version }]
+          : [],
+        ...(attachment === 'file' ? { fileInputs: [metadata(bytes)] } : {}),
+      };
+      const response = await state.app.request('/api/app/operations/conversation.submit', {
+        method: 'POST',
+        headers: {
+          'content-type': attachment === 'file' ? CONVERSATION_FILE_MEDIA_TYPE : 'application/json',
+          'x-openkit-request-id': requestId,
+        },
+        body: attachment === 'file' ? frame(input, [bytes]) : JSON.stringify(input),
+      });
+      expect(response.status, await response.clone().text()).toBe(200);
+      const accepted = await response.json();
+      const initiating = accepted.turn.items.filter(
+        (item: { type: string }) => item.type === 'user-message'
+      );
+      expect(initiating).toHaveLength(1);
+      expect(initiating[0]).toMatchObject({
+        text: '',
+        turnId: accepted.turn.id,
+        status: 'completed',
+      });
+      expect(accepted.turn.status).toBe('completed');
+      if (artifact) {
+        expect(accepted.turn.items).toContainEqual(
+          expect.objectContaining({
+            type: 'artifact-reference',
+            turnId: accepted.turn.id,
+            artifactId: artifact.id,
+            artifactVersion: artifact.version,
+          })
+        );
+      } else {
+        expect(accepted.turn.fileInputs).toEqual(input.fileInputs);
+      }
+      if (target === 'knowledge-manager') {
+        expect(
+          state.store.listThreadTurns(state.workspaceId, state.thread.id).at(-1)
+        ).toMatchObject({
+          status: 'completed',
+          items: expect.arrayContaining([
+            expect.objectContaining({ type: 'user-message', text: '' }),
+          ]),
+        });
+      }
+      const replay = await state.app.request(
+        ...operationRequest('conversation.submit', {}, { body: JSON.stringify(input) })
+      );
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      expect(await replay.json()).toEqual(accepted);
+      await shutdownTestStoreWorker();
+      const restarted = await createTestServerWorkStore(state.coreDb);
+      const restartedApp = createApp(
+        await confirmContextDefaultsForApp({
+          coreDb: state.coreDb,
+          dataRoot: state.dataRoot,
+          store: restarted,
+          llmPiAiClient: asPiAiGatewayClientDouble(state.provider as Record<string, unknown>),
+        })
+      );
+      const before = restarted
+        .listThreads(state.workspaceId)
+        .flatMap((thread) => restarted.listThreadTurns(state.workspaceId, thread.id));
+      const restartedReplay = await restartedApp.request(
+        ...operationRequest('conversation.submit', {}, { body: JSON.stringify(input) })
+      );
+      expect(restartedReplay.status, await restartedReplay.clone().text()).toBe(200);
+      expect(await restartedReplay.json()).toEqual(accepted);
+      expect(
+        restarted
+          .listThreads(state.workspaceId)
+          .flatMap((thread) => restarted.listThreadTurns(state.workspaceId, thread.id))
+      ).toEqual(before);
+      if (attachment === 'file') {
+        expect(
+          readFileSync(
+            turnFilePayloadPath(
+              join(state.dataRoot, 'workspaces', state.workspaceId),
+              accepted.receivingThreadId,
+              accepted.turn.id,
+              0
+            )
+          )
+        ).toEqual(bytes);
+      }
+      expect(state.provider.createResponses).toHaveBeenCalledTimes(target === 'assistant' ? 1 : 0);
+      expect(ask).toHaveBeenCalledTimes(target === 'knowledge-manager' ? 1 : 0);
+    }
+  );
+
+  it.each(['', '   '])(
+    'refuses empty text %j without attachments before effects',
+    async (input) => {
+      const state = await fixture();
+      const before = state.store.listThreadTurns(state.workspaceId, state.thread.id);
+      const response = await state.app.request(
+        ...operationRequest(
+          'conversation.submit',
+          {
+            workspaceId: state.workspaceId,
+            threadId: state.thread.id,
+          },
+          {
+            body: JSON.stringify({
+              input,
+              targetRef: 'internal-role:assistant',
+              artifactRefs: [],
+              fileInputs: [],
+              requestId: randomUUID(),
+            }),
+          }
+        )
+      );
+      expect(response.status, await response.clone().text()).toBe(400);
+      expect(state.store.listThreadTurns(state.workspaceId, state.thread.id)).toEqual(before);
+      expect(state.provider.createResponses).not.toHaveBeenCalled();
+    }
+  );
+
   it('requires exact file handoff confirmation before exposing a private brief or bytes to shared Worker work', async () => {
     const state = await fixture();
     const source = await state.store.createThread(

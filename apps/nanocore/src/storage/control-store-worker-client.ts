@@ -4299,7 +4299,7 @@ class ControlStoreWorkerClient {
             const resident = readCurrent(
               (sqlite) =>
                 sqlite
-                  .prepare(`SELECT runtime_target_id AS targetId, origin_physical_epoch AS epoch,
+                  .prepare(`SELECT runtime_target_id AS targetId, origin_host_epoch_id AS epoch,
                 sandbox_binding_ref AS bindingRef FROM sandbox_runtime_records
                 WHERE sandbox_integration_binding_ref=? AND sandbox_binding_ref=?`)
                   .get(integrationBindingRef, sandboxBindingRef) as
@@ -4323,6 +4323,11 @@ class ControlStoreWorkerClient {
       ): Promise<WorkerStorageReservationAcknowledgement> => {
         const original = structuredClone(input);
         const { attemptId, verifyBeforePost } = authority;
+        if (original.kind === 'admit-contributor' && original.admissionAttemptId !== attemptId)
+          throw new WorkerStorageBindingError(
+            'authorization_denied',
+            'Worker storage participant admission does not match its attempt.'
+          );
         return withCoreHold(() =>
           withWorkspaceForAttempt(attemptId, async () => {
             try {
@@ -8880,15 +8885,16 @@ class ControlStoreWorkerClient {
       let reply: Success;
       if (guard) {
         reply = await this.postWithNanoHostProof(database, guard.dataRoot, (pins) =>
-          post({ ...pins, attemptId: guard.attemptId, commitmentHash: guard.commitmentHash })
+          post({ ...pins, attemptId: guard.attemptId, commitmentHash: guard.commitmentHash }, pins)
         );
-      } else if (input.action === 'claim') {
+      } else {
+        // Every capture stage rechecks its retained placement in the existing Native proof scope.
         reply = await this.postWithNanoHostProof(
           database,
           this.openings.get(database)?.command.dataRoot,
           (pins) => post(undefined, pins)
         );
-      } else reply = await post();
+      }
       return (reply as Extract<Success, { operation: 'workspace-capture' }>).result;
     } catch (error) {
       if (
