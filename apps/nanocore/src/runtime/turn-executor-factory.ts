@@ -7563,8 +7563,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       operation: 'submit',
     });
     // Active binding ownership outlives the shared command cell, which siblings may already use.
+    // Stored cold provenance is not a live epoch; validate the parameter that pins both SQL columns.
     const native =
-      attempt.operationId === submissionId && anchor
+      attempt.operationId === submissionId &&
+      anchor &&
+      isNanoHostPhysicalEpoch(anchor.originPhysicalEpoch)
         ? (this.readNanoHost(({ sqlite }) =>
             sqlite
               .prepare(`

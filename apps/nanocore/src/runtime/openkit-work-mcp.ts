@@ -52,6 +52,7 @@ import {
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import { isNanoHostPhysicalEpoch } from './nanohost-runtime-target-records.js';
 import {
   OPENKIT_WORK_TOOL_DEFINITIONS,
   WorkReadPeerArgsSchema,
@@ -287,7 +288,8 @@ export async function dispatchOpenkitWorkTool(
             .prepare(`
       SELECT peer.agent_session_runtime_binding_id AS bindingId,
              peer.agent_session_id AS agentSessionId, peer.workspace_id AS workspaceId,
-             peer.thread_id AS threadId, peer_harness.adapter_id AS runtime
+             peer.thread_id AS threadId, peer_harness.adapter_id AS runtime,
+             target.physical_epoch AS targetEpoch, physical.origin_physical_epoch AS originEpoch
       FROM agent_session_runtime_bindings caller
       JOIN harness_instance_records caller_harness ON caller_harness.harness_instance_id = caller.harness_instance_id
       JOIN sandbox_runtime_records physical ON physical.sandbox_runtime_id = caller_harness.sandbox_runtime_id
@@ -307,7 +309,12 @@ export async function dispatchOpenkitWorkTool(
             workspaceId: string;
             threadId: string;
             runtime: string;
+            targetEpoch: string | null;
+            originEpoch: string;
           }>
+      ).filter(
+        (peer) =>
+          isNanoHostPhysicalEpoch(peer.targetEpoch) && isNanoHostPhysicalEpoch(peer.originEpoch)
       );
     const peers = input.afterWorkerControlAcknowledgement
       ? await input.afterWorkerControlAcknowledgement(readPeers, input.signal)

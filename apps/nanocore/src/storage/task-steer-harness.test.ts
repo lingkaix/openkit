@@ -3,6 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { listServerAuditEvents, listWorkspaceAuditEvents } from '../audit-events.js';
@@ -19,6 +20,7 @@ import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import { schedulerExecutionCorrelation } from '../runtime/execution-attempts.js';
 import * as harnessOwner from '../runtime/nanohost-harness.js';
 import { taskSteerInputItemId } from '../runtime/task-steer.js';
 import { readTaskSteerState } from '../runtime/task-steer-receipt.js';
@@ -46,7 +48,7 @@ import { disposeTestStore } from '../test-support/store.js';
 import { createThreadOperationImplementations } from '../thread-operation-implementations.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb } from './db.js';
+import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { applyMigrations } from './migrate.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -503,6 +505,92 @@ describe('Task steer through the existing native Harness slot', () => {
       expect(timeline.items.find((row) => row.id === item.id)?.steer).toMatchObject({
         state: 'sending',
       });
+      // Corrupt only this disposable owner's stored witnesses, not its admission or command.
+      const sqlite = new Database(serverStoragePath(f.root, 'nanohost'), { fileMustExist: true });
+      try {
+        const targets = sqlite
+          .prepare('SELECT target_id AS id,physical_epoch AS epoch FROM nanohost_runtime_targets')
+          .all() as Array<{ id: string; epoch: string | null }>;
+        const sandboxes = sqlite
+          .prepare(
+            'SELECT sandbox_runtime_id AS id,origin_physical_epoch AS epoch FROM sandbox_runtime_records'
+          )
+          .all() as Array<{ id: string; epoch: string }>;
+        const backend = sqlite
+          .prepare(
+            'SELECT attempt_id AS id,origin_physical_epoch AS epoch FROM worker_backend_sessions WHERE turn_id=?'
+          )
+          .get(f.input.turnId) as { id: string; epoch: string };
+        const correlation = schedulerExecutionCorrelation(
+          requireSchedulerExecutionAttempt(f.coreDb, backend.id)
+        );
+        const inspect = () => f.native.executor.executionBackend!.inspect(correlation);
+        expect(await inspect()).toMatchObject({ execution: 'running' });
+        for (const epoch of ['a'.repeat(64), 'pre-witness']) {
+          try {
+            sqlite.prepare('UPDATE nanohost_runtime_targets SET physical_epoch=?').run(epoch);
+            sqlite.prepare('UPDATE sandbox_runtime_records SET origin_physical_epoch=?').run(epoch);
+            const invalid = await f.invoke(
+              'thread.timeline',
+              {
+                workspaceId: f.input.workspaceId,
+                threadId: f.input.threadId,
+                view: 'items',
+                turnId: f.input.turnId,
+                placement: 'all',
+                limit: 50,
+              },
+              f.context
+            );
+            expect(invalid.items.find((row) => row.id === item.id)?.steer).toMatchObject({
+              state: 'unknown',
+            });
+            if (epoch === 'pre-witness') {
+              // Stored origin permits cold provenance; current execution evidence must not.
+              sqlite
+                .prepare(
+                  'UPDATE worker_backend_sessions SET origin_physical_epoch=? WHERE attempt_id=?'
+                )
+                .run(epoch, backend.id);
+              expect(await inspect()).toMatchObject({ execution: 'unknown' });
+            }
+          } finally {
+            for (const row of targets)
+              sqlite
+                .prepare('UPDATE nanohost_runtime_targets SET physical_epoch=? WHERE target_id=?')
+                .run(row.epoch, row.id);
+            for (const row of sandboxes)
+              sqlite
+                .prepare(
+                  'UPDATE sandbox_runtime_records SET origin_physical_epoch=? WHERE sandbox_runtime_id=?'
+                )
+                .run(row.epoch, row.id);
+            sqlite
+              .prepare(
+                'UPDATE worker_backend_sessions SET origin_physical_epoch=? WHERE attempt_id=?'
+              )
+              .run(backend.epoch, backend.id);
+          }
+        }
+        const restored = await f.invoke(
+          'thread.timeline',
+          {
+            workspaceId: f.input.workspaceId,
+            threadId: f.input.threadId,
+            view: 'items',
+            turnId: f.input.turnId,
+            placement: 'all',
+            limit: 50,
+          },
+          f.context
+        );
+        expect(restored.items.find((row) => row.id === item.id)?.steer).toMatchObject({
+          state: 'sending',
+        });
+        expect(await inspect()).toMatchObject({ execution: 'running' });
+      } finally {
+        sqlite.close();
+      }
       await expect(
         f.invoke('task.steer', { ...f.input, requestId: randomUUID() }, f.context)
       ).rejects.toMatchObject({ code: 'steer_busy' });

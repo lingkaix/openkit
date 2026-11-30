@@ -154,6 +154,7 @@ import {
   createNanoHostSessionDispatch,
   type NanoHostSessionEffectRequest,
 } from './runtime/nanohost-session-dispatch.js';
+import { dispatchOpenkitWorkTool } from './runtime/openkit-work-mcp.js';
 import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
 import {
   raiseRecordedPendingRequest,
@@ -189,7 +190,7 @@ import { lightAppDbPath } from './storage/app-db.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import * as canonicalWrites from './storage/canonical-write-capacity.js';
 import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
-import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from './storage/db.js';
+import { openCoreDb, openWorkspaceDb, serverStoragePath, type WorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import { findAcceptedRecurringOccurrenceForQueue } from './storage/recurring-records.js';
@@ -2599,6 +2600,55 @@ describe('worker MCP routes', () => {
         expect(listed.isError).toBe(false);
         const peers = listed.structuredContent!.peers as Array<Record<string, unknown>>;
         expect(peers).toHaveLength(3);
+        // Exercise the public dispatcher after admission: transport independently rejects corrupt owners first.
+        const readCurrentPeers = () =>
+          dispatchOpenkitWorkTool(
+            { environmentPackage: firstPackage, coreDb, store, workspaceDb },
+            'work_peer_list',
+            {}
+          );
+        expect((await readCurrentPeers()).structuredContent!.peers).toEqual(peers);
+        // The same admitted caller and permissions cannot make equal malformed epochs co-resident.
+        const epochDb = new Database(serverStoragePath(dataRoot, 'nanohost'), {
+          fileMustExist: true,
+        });
+        try {
+          const targets = epochDb
+            .prepare('SELECT target_id AS id,physical_epoch AS epoch FROM nanohost_runtime_targets')
+            .all() as Array<{ id: string; epoch: string | null }>;
+          const sandboxes = epochDb
+            .prepare(
+              'SELECT sandbox_runtime_id AS id,origin_physical_epoch AS epoch FROM sandbox_runtime_records'
+            )
+            .all() as Array<{ id: string; epoch: string }>;
+          for (const epoch of ['a'.repeat(64), 'pre-witness']) {
+            try {
+              epochDb.prepare('UPDATE nanohost_runtime_targets SET physical_epoch=?').run(epoch);
+              epochDb
+                .prepare('UPDATE sandbox_runtime_records SET origin_physical_epoch=?')
+                .run(epoch);
+              const invalid = await readCurrentPeers();
+              expect(invalid.isError).toBe(false);
+              expect(invalid.structuredContent!.peers).toEqual([]);
+            } finally {
+              for (const row of targets)
+                epochDb
+                  .prepare('UPDATE nanohost_runtime_targets SET physical_epoch=? WHERE target_id=?')
+                  .run(row.epoch, row.id);
+              for (const row of sandboxes)
+                epochDb
+                  .prepare(
+                    'UPDATE sandbox_runtime_records SET origin_physical_epoch=? WHERE sandbox_runtime_id=?'
+                  )
+                  .run(row.epoch, row.id);
+            }
+          }
+          const restored = await readCurrentPeers();
+          expect(restored.isError).toBe(false);
+          expect(restored.structuredContent!.peers).toEqual(peers);
+        } finally {
+          epochDb.close();
+        }
         const readable = peers.find((entry) => entry.title === 'peer')!;
         expect(readable).toMatchObject({
           agentId: 'agent_codex_host',

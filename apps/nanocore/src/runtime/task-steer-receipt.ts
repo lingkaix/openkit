@@ -11,6 +11,7 @@ import {
   type TaskSteerDisposition,
 } from '../storage/retained-work-items-v1.js';
 import { requireNanoHostExecutionAttempt } from './nanohost-attempt-records.js';
+import { isNanoHostPhysicalEpoch } from './nanohost-runtime-target-records.js';
 
 /** Retains one definite pre-dispatch failure with its existing public error semantics. */
 export function taskSteerRefusal(
@@ -70,7 +71,8 @@ export function readTaskSteerState(
               .prepare(`SELECT h.schema_version AS version,h.operation,h.operation_state AS state,
           h.command_body_json AS command,h.result_json AS result,
           b.current_attempt_id AS attempt,b.agent_session_runtime_binding_id AS binding,b.agent_session_id AS session,
-          b.next_turn_sequence AS sequence
+          b.next_turn_sequence AS sequence,
+          t.physical_epoch AS targetEpoch,s.origin_physical_epoch AS originEpoch
           FROM agent_session_runtime_bindings b
           JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
           JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
@@ -89,6 +91,8 @@ export function readTaskSteerState(
                   binding: string;
                   session: string;
                   sequence: number;
+                  targetEpoch: string | null;
+                  originEpoch: string;
                 }
               | undefined
         );
@@ -96,6 +100,8 @@ export function readTaskSteerState(
         const row = observed.value;
         if (
           row?.version === 1 &&
+          isNanoHostPhysicalEpoch(row.targetEpoch) &&
+          isNanoHostPhysicalEpoch(row.originEpoch) &&
           row.operation === 'turn.steer' &&
           ['queued', 'dispatched', 'settled'].includes(row.state)
         ) {
