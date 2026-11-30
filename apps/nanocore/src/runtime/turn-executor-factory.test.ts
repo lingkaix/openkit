@@ -1863,6 +1863,114 @@ it('keeps committed C1 placement outside the ordinary Create identity and payloa
   ).toThrow('pre-carriage');
 });
 
+it.each(['read', 'liveness'] as const)(
+  'stops first Create before reservation on the accepted-provider %s refusal',
+  async (phase) => {
+    const coreDb = await createFactoryCoreDb();
+    const ownerUserId = ensureLocalUser(coreDb);
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+    const manifest = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const configuration = createInMemoryRuntimeConfigSnapshot({
+      ...loadRuntimeConfig(coreDb.dataRoot),
+      agentManifests: [manifest],
+      gatewayConfig: createTestGatewayConfig(),
+      providerRegistry: new ProviderRegistry([
+        {
+          id: 'agent-openrouter',
+          displayName: 'Accepted provider consumer fixture',
+          kind: 'local',
+          models: ['openai/gpt-5.2'],
+        },
+      ]),
+    });
+    const fixture = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => configuration,
+    });
+    // This controls the owned read port, not A2's attestation or a reservation ACK.
+    const refusal = Object.assign(new Error(`Accepted provider ${phase} refused.`), {
+      status: phase === 'read' ? 503 : 409,
+    });
+    const assertCurrent = vi.fn(() => {
+      throw refusal;
+    });
+    const readProvider = vi.fn((_target: unknown) => {
+      if (phase === 'read') throw refusal;
+      return {
+        providerGatewayRef: `sha256:${'b'.repeat(64)}`,
+        providerWorkspace: 'bound-sdk-workspace',
+        providerMappingVersion: 1 as const,
+        createPrincipalRef: `sha256:${'c'.repeat(64)}`,
+        assertCurrent,
+      };
+    });
+    Object.assign(fixture.sessionDispatch, { readAcceptedProviderReadiness: readProvider });
+    onTestFinished(async () => {
+      await fixture.restore();
+      await shutdownControlStoreWorkerClient();
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
+    });
+    const attemptId = testEntityId('attempt', `accepted_provider_${phase}`);
+    const agentSessionId = testEntityId('as', `accepted_provider_${phase}`);
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${attemptId}`,
+      requestId: testEntityId('tu', `accepted_provider_${phase}_request`).slice(3),
+      requestedAgentId: manifest.id,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: DEMO_THREAD_ID,
+      turnId: testEntityId('tu', `accepted_provider_${phase}_turn`),
+      text: 'Require accepted provider authority before reserving first Create.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+    });
+    await publishFactoryAdmission(store, entry);
+    await expect(
+      fixture.admitTurn(entry, {
+        attemptId,
+        agentSessionId,
+        candidateAgentSessionId: agentSessionId,
+      })
+    ).rejects.toMatchObject({ message: refusal.message, status: refusal.status });
+    expect(readProvider).toHaveBeenCalledTimes(1);
+    expect(assertCurrent).toHaveBeenCalledTimes(phase === 'liveness' ? 1 : 0);
+    expect(fixture.effects.map((request) => request.kind)).toEqual([
+      'image.acquire',
+      'image.inspect',
+    ]);
+    const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+      fileMustExist: true,
+      readonly: true,
+    });
+    try {
+      const anchor = getWorkerBackendSession({ sqlite: reader }, attemptId);
+      expect(anchor).not.toBeNull();
+      const target = getNanoHostRuntimeTarget({ sqlite: reader }, anchor!.runtimeTargetId);
+      expect(readProvider.mock.calls[0]?.[0]).toEqual({
+        identityId: target!.identityId,
+        deploymentId: target!.deploymentId,
+        targetId: target!.targetId,
+        connectionGeneration: target!.connectionGeneration,
+        physicalEpoch: target!.physicalEpoch,
+      });
+      expect(reader.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()).toEqual(
+        {
+          count: 0,
+        }
+      );
+      expect(reader.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get()).toEqual(
+        {
+          count: 0,
+        }
+      );
+    } finally {
+      reader.close();
+    }
+  }
+);
+
 it('carries the admitted typed Host epoch to image inspection before any Sandbox delivery', async () => {
   const coreDb = await createFactoryCoreDb();
   const ownerUserId = ensureLocalUser(coreDb);
