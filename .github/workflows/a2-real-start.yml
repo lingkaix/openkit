@@ -1,0 +1,238 @@
+name: Temporary A2 runtime epoch evidence
+
+on:
+  push:
+    branches: ['a2-real-start-*']
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-epoch:
+    name: A2.1-A2.3 and take-outs (Linux amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Identify candidate
+        run: |
+          echo "Candidate SHA: $(git rev-parse HEAD^)"
+          echo "Temporary workflow SHA: $(git rev-parse HEAD)"
+
+      - name: Set up pinned Node and pnpm
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          cache: false
+          install_args: node pnpm
+
+      - name: Set up pinned NanoHost compiler
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          cache: false
+          working_directory: apps/nanohost
+          install_args: rust
+
+      - name: Provision missing declared runtime prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          for entry in '/usr/bin/containerd:containerd.io' '/usr/bin/dockerd:docker-ce' '/usr/bin/docker:docker-ce-cli' '/usr/bin/slirp4netns:slirp4netns'; do
+            if [ ! -x "${entry%:*}" ]; then missing+=("${entry##*:}"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update -o Acquire::Retries=5
+            sudo apt-get install -y -o Acquire::Retries=5 "${missing[@]}"
+          fi
+
+      - name: Download and verify the pinned Gateway without service effects
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/a2-gateway"
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { createWriteStream, readFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { Readable } from 'node:stream';
+          import { pipeline } from 'node:stream/promises';
+          import { execFileSync } from 'node:child_process';
+          import assert from 'node:assert/strict';
+          import { parseOpenShellRelease } from './scripts/release-preflight.mjs';
+          const release = parseOpenShellRelease(readFileSync('apps/nanohost/openshell/release.json', 'utf8'));
+          const target = release.gateway.targets['linux/amd64'];
+          const archive = join(process.env.RUNNER_TEMP, 'a2-gateway', target.archive.name);
+          const response = await fetch(`https://github.com/ai-openshell/openshell/releases/download/v${release.version}/${target.archive.name}`);
+          assert(response.ok, `Gateway archive download failed: ${response.status}`);
+          await pipeline(Readable.fromWeb(response.body), createWriteStream(archive));
+          const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+          assert.equal(sha256(archive), target.archive.sha256, 'Gateway archive digest');
+          const members = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n');
+          assert.equal(members.length, 1, 'Gateway archive has exactly one member');
+          assert.equal(members[0].replace(/^\.\//, ''), 'openshell-gateway');
+          execFileSync('tar', ['-xzf', archive, '-C', join(process.env.RUNNER_TEMP, 'a2-gateway'), '--', members[0]]);
+          assert.equal(sha256(join(process.env.RUNNER_TEMP, 'a2-gateway', 'openshell-gateway')), target.executable.sha256, 'Gateway executable digest');
+          NODE
+          sudo install -D -m 0755 "${RUNNER_TEMP}/a2-gateway/openshell-gateway" /usr/lib/openkit/openshell-gateway
+
+      - name: Expose the npm-bundled node-gyp for native add-on builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          shim_dir="${RUNNER_TEMP}/node-gyp-bin"
+          mkdir -p "${shim_dir}"
+          gyp_js="$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js"
+          test -f "${gyp_js}"
+          printf '#!/bin/sh\nexec node "%s" "$@"\n' "${gyp_js}" > "${shim_dir}/node-gyp"
+          chmod +x "${shim_dir}/node-gyp"
+          echo "${shim_dir}" >> "${GITHUB_PATH}"
+
+      - name: Install locked Node dependencies without privilege
+        shell: bash
+        run: nice -n 19 pnpm install --frozen-lockfile
+
+      - name: Build NanoCore workspace package closure without privilege
+        shell: bash
+        run: nice -n 19 pnpm --filter @openkit/nanocore... --workspace-concurrency=1 build
+
+      - name: Verify peer loader and operator imports without privilege
+        shell: bash
+        run: |
+          set -euo pipefail
+          nice -n 19 node --import ./apps/nanocore/node_modules/tsx/dist/loader.mjs --input-type=module -e ''
+          nice -n 19 node --input-type=module -e "await import('./scripts/host-worker-update/host-observation.mjs')"
+
+      - name: Build same-source inspection client without privilege
+        working-directory: apps/nanohost
+        shell: bash
+        run: nice -n 19 cargo build --locked --bin nanohost
+
+      - name: Compile and verify exact matrix collection without privilege
+        working-directory: apps/nanohost
+        shell: bash
+        run: |
+          set -euo pipefail
+          nice -n 19 cargo test --locked --bin nanohost a2_ -- --list | tee "${RUNNER_TEMP}/a2-list.log"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          expected = {
+              'epoch_rebuild_tests::a2_1_real_runtime_issues_one_typed_epoch: test',
+              'tests::a2_2_post_admission_core_outage_over_300s_preserves_nanohost_epoch: test',
+              'epoch_rebuild_tests::a2_3_real_restart_issues_distinct_epoch: test',
+          }
+          actual = {line for line in (Path(os.environ['RUNNER_TEMP']) / 'a2-list.log').read_text().splitlines() if line.endswith(': test')}
+          assert actual == expected, 'The exact three A2 matrix tests must be collected'
+          PY
+          echo "CARGO_HOME=${CARGO_HOME:-${HOME}/.cargo}" >> "${GITHUB_ENV}"
+          echo "RUSTUP_HOME=${RUSTUP_HOME:-${HOME}/.rustup}" >> "${GITHUB_ENV}"
+          echo "A2_CARGO=$(command -v cargo)" >> "${GITHUB_ENV}"
+
+      - name: Execute all three real-start witnesses
+        working-directory: apps/nanohost
+        shell: bash
+        run: |
+          set -euo pipefail
+          nice -n 19 sudo --preserve-env=PATH,CARGO_HOME,RUSTUP_HOME,RUSTUP_TOOLCHAIN "${A2_CARGO}" test --locked --bin nanohost a2_ -- --ignored --test-threads=1 --nocapture |& tee "${RUNNER_TEMP}/a2-baseline.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/a2-baseline.log"
+          grep -F 'A2.1 same-run public/inspect/public pairing PASS; inspection-epoch-only counterproof REFUSED; original sample RESTORED' "${RUNNER_TEMP}/a2-baseline.log"
+
+      - name: Require each witness to fail under its take-out
+        working-directory: apps/nanohost
+        shell: bash
+        run: |
+          set -euo pipefail
+          original="${RUNNER_TEMP}/a2-original"
+          mkdir -p "${original}"
+          cp src/epoch_coordinator.rs src/main.rs "${original}/"
+          cp ../../scripts/host-worker-update/host-observation.mjs "${original}/"
+          restore() {
+            cp "${original}/epoch_coordinator.rs" src/epoch_coordinator.rs
+            cp "${original}/main.rs" src/main.rs
+            cp "${original}/host-observation.mjs" ../../scripts/host-worker-update/host-observation.mjs
+          }
+          trap restore EXIT
+          for mutation in plan-hash reconnect-reissue config-reuse inspection-epoch-join; do
+            restore
+            python3 - "${mutation}" <<'PY'
+          import sys
+          from pathlib import Path
+          mutation = sys.argv[1]
+          coordinator = Path('src/epoch_coordinator.rs')
+          main = Path('src/main.rs')
+          issuance = 'let physical_epoch = format!("hepoch_{}", uuid::Uuid::now_v7());'
+          if mutation == 'inspection-epoch-join':
+              path = Path('../../scripts/host-worker-update/host-observation.mjs')
+              source = path.read_text()
+              for old, new in [
+                  ('host.physicalEpoch === live.physicalEpoch &&', ''),
+                  ('canonical(tuple(live)) === canonical(tuple(host.runtimeTarget))',
+                   'canonical(tuple(live).slice(0, 3)) === canonical(tuple(host.runtimeTarget).slice(0, 3))'),
+              ]:
+                  assert source.count(old) == 1, 'Take-out must identify exactly one epoch join expression'
+                  source = source.replace(old, new)
+              path.write_text(source)
+              sys.exit(0)
+          if mutation == 'plan-hash':
+              path, old = coordinator, issuance
+              new = 'let physical_epoch = format!("{:x}", Sha256::digest(plan.epoch_root().file_name().expect("epoch directory").as_encoded_bytes()));'
+          elif mutation == 'reconnect-reissue':
+              path = main
+              old = 'let readiness_fence = fence_started;\n            let physical_epoch = coordinator.physical_epoch().to_string();'
+              new = 'let readiness_fence = fence_started;\n            let physical_epoch = if reconnect_after.is_some() { format!("hepoch_{}", uuid::Uuid::now_v7()) } else { coordinator.physical_epoch().to_string() };'
+          else:
+              path = coordinator
+              old = issuance + '\n        #[cfg(test)]\n        EPOCH_ISSUANCES.fetch_add(1, Ordering::SeqCst);'
+              new = '''static CACHED_EPOCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                  let physical_epoch = CACHED_EPOCH.get_or_init(|| {
+                      #[cfg(test)]
+                      EPOCH_ISSUANCES.fetch_add(1, Ordering::SeqCst);
+                      format!("hepoch_{}", uuid::Uuid::now_v7())
+                  }).clone();'''
+          source = path.read_text()
+          assert source.count(old) == 1, 'Take-out must identify exactly one production region'
+          path.write_text(source.replace(old, new))
+          PY
+            case "${mutation}" in
+              plan-hash)
+                test_name='epoch_rebuild_tests::a2_1_real_runtime_issues_one_typed_epoch'
+                oracle='typed Host epoch'
+                ;;
+              reconnect-reissue)
+                test_name='tests::a2_2_post_admission_core_outage_over_300s_preserves_nanohost_epoch'
+                oracle='reconnect must reuse the runtime epoch'
+                ;;
+              config-reuse)
+                test_name='epoch_rebuild_tests::a2_3_real_restart_issues_distinct_epoch'
+                oracle='new runtime must have a different epoch'
+                ;;
+              inspection-epoch-join)
+                test_name='epoch_rebuild_tests::a2_1_real_runtime_issues_one_typed_epoch'
+                oracle='Missing expected exception'
+                ;;
+            esac
+            set +e
+            nice -n 19 sudo --preserve-env=PATH,CARGO_HOME,RUSTUP_HOME,RUSTUP_TOOLCHAIN "${A2_CARGO}" test --locked --bin nanohost "${test_name}" -- --ignored --exact --test-threads=1 --nocapture |& tee "${RUNNER_TEMP}/a2-${mutation}.log"
+            status=${PIPESTATUS[0]}
+            set -e
+            test "${status}" -ne 0
+            grep -F 'test result: FAILED. 0 passed; 1 failed; 0 ignored;' "${RUNNER_TEMP}/a2-${mutation}.log"
+            grep -F "${oracle}" "${RUNNER_TEMP}/a2-${mutation}.log"
+          done
+          restore
+          trap - EXIT
+          git diff --exit-code -- src/epoch_coordinator.rs src/main.rs ../../scripts/host-worker-update/host-observation.mjs
+
+      - name: Recheck all three witnesses after source restoration
+        working-directory: apps/nanohost
+        shell: bash
+        run: |
+          set -euo pipefail
+          nice -n 19 sudo --preserve-env=PATH,CARGO_HOME,RUSTUP_HOME,RUSTUP_TOOLCHAIN "${A2_CARGO}" test --locked --bin nanohost a2_ -- --ignored --test-threads=1 --nocapture |& tee "${RUNNER_TEMP}/a2-restored.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/a2-restored.log"
+          grep -F 'A2.1 same-run public/inspect/public pairing PASS; inspection-epoch-only counterproof REFUSED; original sample RESTORED' "${RUNNER_TEMP}/a2-restored.log"
