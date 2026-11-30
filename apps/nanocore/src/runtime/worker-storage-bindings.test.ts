@@ -288,6 +288,17 @@ function createIdleBinding(coreDb: CoreDb, workspaceId?: string, seed?: string) 
   return seedStorageBinding(bindingDb(coreDb), reservation(workspaceId, seed));
 }
 
+/** Commits a first reservation and its original claim through the real admitted Native owner. */
+async function createHeldBinding(
+  coreDb: CoreDb,
+  input: ReturnType<typeof reservation>,
+  sandboxBindingRef = 'sandbox_1'
+) {
+  const attachment = await admitAttachmentFixture(coreDb, input, sandboxBindingRef);
+  const reserved = await createAndReserveWorkerStorageAttachment(coreDb, input, attachment.owner);
+  return { ...attachment, reserved };
+}
+
 function createBinding(coreDb: CoreDb, workspaceId?: string, seed?: string) {
   const reserved = seedReservation(coreDb, reservation(workspaceId, seed));
   return seedReleasedStorage(bindingDb(coreDb), {
@@ -539,7 +550,11 @@ describe('Worker storage bindings', () => {
   it('preserves an attached shared work slot when the native owner admits its next contributor', async () => {
     const coreDb = await createCoreDb();
     try {
-      const reserved = seedReservation(coreDb, reservation(undefined, 'shared-owner'));
+      const { reserved } = await createHeldBinding(
+        coreDb,
+        reservation(undefined, 'shared-owner'),
+        'sandbox_shared_owner'
+      );
       const attached = seedAttachedStorage(bindingDb(coreDb), {
         attachmentGeneration: reserved.attachmentGeneration,
         expectedRevision: reserved.revision,
@@ -742,12 +757,12 @@ describe('Worker storage bindings', () => {
   it('authorizes only the exact selected revision attached to a replaced Sandbox', async () => {
     const coreDb = await createCoreDb();
     try {
-      const binding = createBinding(coreDb);
-      const reserved = seedReservedStorage(bindingDb(coreDb), {
-        ...selection(binding),
+      const { reserved } = await createHeldBinding(coreDb, {
+        ...reservation(),
         agentSessionId: 'session_1',
-        runtimeTargetId: 'target_1',
+        threadId: 'thread_1',
       });
+      const binding = reserved;
       const attached = seedAttachedStorage(bindingDb(coreDb), {
         attachmentGeneration: reserved.attachmentGeneration,
         expectedRevision: reserved.revision,
