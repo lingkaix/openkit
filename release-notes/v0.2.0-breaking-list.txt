@@ -1,1 +1,2 @@
 # Draft of ### Breaking operation changes; copied into release-notes/v0.2.0.md at publishing commit C (R1)
+# #526 — New internal-role file creates/updates reject deadlineMs below 120000; existing shorter deadlines remain readable and are not rewritten.

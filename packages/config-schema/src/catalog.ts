@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 import { AuthoredAgentConfigSchema } from './agent.js';
 import { GatewayConfigSchema } from './gateway.js';
-import { InternalRoleProfilesConfigSchema } from './internal-role.js';
+import { InternalRoleProfilesConfigWriteSchema } from './internal-role.js';
 import { WorkspaceMcpServerCatalogSchema } from './mcp-catalog.js';
 import { ModelCatalogSchema } from './model-catalog.js';
 import type { ConfigCatalogKind } from './policy.js';
@@ -54,7 +54,7 @@ export function getConfigSchemaCatalog(): ConfigSchemaCatalogEntry[] {
     {
       kind: 'internal-role',
       title: 'OpenKit internal-role profiles',
-      schema: z.toJSONSchema(InternalRoleProfilesConfigSchema) as Record<string, unknown>,
+      schema: z.toJSONSchema(InternalRoleProfilesConfigWriteSchema) as Record<string, unknown>,
     },
     {
       kind: 'agent',

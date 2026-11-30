@@ -3,8 +3,10 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { getConfigSchemaCatalog } from './catalog.js';
 import {
+  INTERNAL_ROLE_PROFILE_WRITE_MINIMUM_DEADLINE_MS,
   InternalRoleExecutionProfileSchema,
   InternalRoleProfilesConfigSchema,
+  InternalRoleProfilesConfigWriteSchema,
 } from './internal-role.js';
 
 const roles = ['knowledge-manager', 'assistant', 'goal-orchestrator', 'custom-role'];
@@ -70,6 +72,53 @@ describe('Knowledge Manager default run deadline', () => {
       profiles: [{ id: 'km-explicit', roleId: 'knowledge-manager', limits }],
     });
     expect(config.profiles[0]!.limits).toEqual(limits);
+  });
+});
+
+describe('internal-role write deadline admission', () => {
+  it.each(['knowledge-manager', 'assistant', 'workflow-coordinator'])(
+    'rejects a new %s deadline below four times the settled-answer objective',
+    (roleId) => {
+      const config = (deadlineMs: number) => ({
+        schemaVersion: 1,
+        profiles: [
+          {
+            id: `${roleId}-write`,
+            roleId,
+            limits: { maxModelTurns: 1, maxToolCalls: 1, deadlineMs },
+          },
+        ],
+      });
+      const rejected = InternalRoleProfilesConfigWriteSchema.safeParse(
+        config(INTERNAL_ROLE_PROFILE_WRITE_MINIMUM_DEADLINE_MS - 1)
+      );
+      expect(rejected.success).toBe(false);
+      if (!rejected.success) {
+        expect(rejected.error.issues).toContainEqual(
+          expect.objectContaining({ path: ['profiles', 0, 'limits', 'deadlineMs'] })
+        );
+      }
+      expect(
+        InternalRoleProfilesConfigWriteSchema.parse(
+          config(INTERNAL_ROLE_PROFILE_WRITE_MINIMUM_DEADLINE_MS)
+        ).profiles[0]?.limits.deadlineMs
+      ).toBe(INTERNAL_ROLE_PROFILE_WRITE_MINIMUM_DEADLINE_MS);
+    }
+  );
+
+  it('keeps the retained reader tolerant of an already authored shorter deadline', () => {
+    expect(
+      InternalRoleProfilesConfigSchema.parse({
+        schemaVersion: 1,
+        profiles: [
+          {
+            id: 'retained-short',
+            roleId: 'assistant',
+            limits: { maxModelTurns: 1, maxToolCalls: 1, deadlineMs: 4_000 },
+          },
+        ],
+      }).profiles[0]?.limits.deadlineMs
+    ).toBe(4_000);
   });
 });
 

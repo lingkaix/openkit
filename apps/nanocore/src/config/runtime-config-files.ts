@@ -29,7 +29,7 @@ import {
   AuthoredProviderProfileSchema,
   GatewayConfigSchema,
   getConfigSchemaCatalog,
-  InternalRoleProfilesConfigSchema,
+  InternalRoleProfilesConfigWriteSchema,
   ModelCatalogSchema,
   OpenKitConfigSchema,
   ProviderKindSchema,
@@ -1876,7 +1876,7 @@ function schemaForKind(kind: RuntimeConfigFileKind): z.ZodType {
   }
 
   if (kind === 'internal-role') {
-    return InternalRoleProfilesConfigSchema;
+    return InternalRoleProfilesConfigWriteSchema;
   }
 
   if (kind === 'user') {

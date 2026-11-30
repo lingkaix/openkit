@@ -88,5 +88,26 @@ export const InternalRoleProfilesConfigSchema = z
     }
   });
 
+/**
+ * Admission floor for a new authored deadline: four times the current 30-second settled-answer objective.
+ * Retained readers do not use this floor because an already authored shorter limit must not be rewritten or invalidated silently.
+ */
+export const INTERNAL_ROLE_PROFILE_WRITE_MINIMUM_DEADLINE_MS = 120_000;
+
+/** Server-scoped internal-role write schema for newly admitted configuration. */
+export const InternalRoleProfilesConfigWriteSchema = InternalRoleProfilesConfigSchema.superRefine(
+  (value, ctx) => {
+    for (const [index, profile] of value.profiles.entries()) {
+      if (profile.limits.deadlineMs < INTERNAL_ROLE_PROFILE_WRITE_MINIMUM_DEADLINE_MS) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Internal-role deadlineMs must be at least ${INTERNAL_ROLE_PROFILE_WRITE_MINIMUM_DEADLINE_MS} ms, four times the settled-answer objective.`,
+          path: ['profiles', index, 'limits', 'deadlineMs'],
+        });
+      }
+    }
+  }
+);
+
 /** Authored internal-role profile configuration. */
 export type InternalRoleProfilesConfig = z.infer<typeof InternalRoleProfilesConfigSchema>;
