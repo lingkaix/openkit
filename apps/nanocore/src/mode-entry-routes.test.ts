@@ -2515,6 +2515,32 @@ describe('exact Task Agent selection', () => {
     }
   );
 
+  it.each([
+    { name: 'the retired model selector alone', validSelector: {} },
+    {
+      name: 'the retired model selector alongside the current selector',
+      validSelector: { logicalModelId: 'openai/gpt-5.2' },
+    },
+  ])('refuses $name before Task admission', async ({ validSelector }) => {
+    const f = await fixture();
+    try {
+      const before = f.effects();
+      const input = {
+        agentId: f.selected.id,
+        modelId: 'unavailable-retired-model',
+        ...validSelector,
+      };
+      const response = await f.post(f.app, input);
+      expect(response.status, await response.clone().text()).toBe(400);
+      expect(await response.json()).toMatchObject({ code: 'invalid_request' });
+      expect(f.effects()).toEqual(before);
+      expect(f.prepare).not.toHaveBeenCalled();
+      expect(f.executor.launches).toBe(0);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
   it('preserves the typed model refusal for an exactly selected Agent', async () => {
     const f = await fixture();
     try {

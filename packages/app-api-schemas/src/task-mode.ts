@@ -10,8 +10,8 @@ import {
 import { z } from 'zod';
 import { WorkerEnvironmentStorageChoiceSchema } from './worker-environment.js';
 
-/** Request body for starting one bounded Task Mode worker delegation. */
-export const StartTaskModeRequestSchema = z.object({
+/** Closed request body for starting one bounded Task Mode worker delegation. */
+export const StartTaskModeRequestSchema = z.strictObject({
   input: z.string().min(1),
   /** Narrows eligible workers to this exact Agent without substitution. */
   agentId: z.string().min(1).optional(),

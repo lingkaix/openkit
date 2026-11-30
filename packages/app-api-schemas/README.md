@@ -186,7 +186,7 @@ The Knowledge family and the Notebook family are the definition tables in `knowl
 
 Conversation, Task, Attention and Pending Request operations are composed from their family definition tables; they reuse the existing structured schemas and preserve Task HTTP 202 and owner-selected conversation HTTP 200/202. `conversation.navigation` accepts optional positive-integer `limit` and opaque `cursor`, returning nullable sibling `nextCursor`.
 
-Direct `task.start` accepts optional exact `agentId` and `logicalModelId`. The Agent selector narrows existing eligible Worker candidates without substitution; it does not change discovery or grant authority. The logical model selector identifies the requested Gateway model. Omitted selectors do not add keys to the replay input. The shared definition carries these fields through the client, CLI, remote MCP and OpenAPI projections.
+Direct `task.start` accepts optional exact `agentId` and `logicalModelId`. The Agent selector narrows existing eligible Worker candidates without substitution; it does not change discovery or grant authority. The logical model selector identifies the requested Gateway model. Omitted selectors do not add keys to the replay input. The request rejects unknown fields, including the retired `modelId`, before admission. The shared definition carries these rules through the client, CLI, remote MCP and OpenAPI projections.
 
 `workspace-archive-history.ts` validates pre-retirement Git push and repository metadata only for archive verification. It defines no public operations, live resource, or execution authority.
 
