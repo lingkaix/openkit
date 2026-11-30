@@ -2435,7 +2435,10 @@ async function observeOriginalCreateReservation(
     candidateAgentSessionId: agentSessionId,
   });
   const postRefusal =
-    mode === 'post-stale' || mode === 'name-mismatch' || mode === 'unverified-ack'
+    mode === 'post-stale' ||
+    mode === 'name-mismatch' ||
+    mode === 'unverified-ack' ||
+    mode === 'ack-mismatch'
       ? await admission.then(
           () => null,
           (error: unknown) => error
@@ -2449,19 +2452,26 @@ async function observeOriginalCreateReservation(
       'Sandbox Create requires only its original incarnation-bound placement address.'
     );
   }
-  if (mode === 'unverified-ack') {
+  if (mode === 'unverified-ack' || mode === 'ack-mismatch') {
     expect(proposedCreate).toBeUndefined();
-    expect(postRefusal instanceof AggregateError ? postRefusal.errors : [postRefusal]).toEqual(
-      expect.arrayContaining([expect.objectContaining({ code: 'storage_fenced' })])
-    );
+    expect(postRefusal).toBeInstanceOf(AggregateError);
+    expect((postRefusal as AggregateError).errors).toEqual([
+      expect.objectContaining({
+        code: 'storage_fenced',
+        message:
+          mode === 'unverified-ack'
+            ? 'Original Create reservation is historical or lacks first-commit provenance.'
+            : 'FULL storage result differs from the frozen Create command.',
+      }),
+      // This fixture's integrated closeout still refuses the preceding Core product transition.
+      expect.objectContaining({ message: 'Control product transition precondition failed.' }),
+    ]);
   }
-  if (mode !== 'post-stale' && mode !== 'name-mismatch' && mode !== 'unverified-ack')
+  if (mode === 'matching' || mode === 'harness-allocation')
     await expect(admission).rejects.toThrow(
       mode === 'harness-allocation'
         ? 'NanoHost retained Sandbox is not admitting a new Harness.'
-        : mode === 'matching'
-          ? 'Controlled paired Create receiver boundary.'
-          : 'FULL storage result differs from the frozen Create command.'
+        : 'Controlled paired Create receiver boundary.'
     );
   expect(reservationPort).toHaveBeenCalledTimes(1);
   expect(preparations).toHaveLength(1);
@@ -2512,6 +2522,29 @@ async function observeOriginalCreateReservation(
           .get(original!.placement.sandboxRuntimeId)
       ).toEqual(preparations[0]!.projection);
       expect(original!.binding.contributors).toHaveLength(1);
+      if (mode === 'unverified-ack' || mode === 'ack-mismatch') {
+        const anchor = getWorkerBackendSession({ sqlite: reader }, attemptId)!;
+        expect(anchor.state).not.toBe('cleaned');
+        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closing');
+        // The failed pre-Create attempt has no capture. Isolate the cleanup decision from the uncomposed A9 capture reader.
+        const captures = vi
+          .spyOn(
+            await import('./nanohost-capture-anchors.js'),
+            'readNanoHostWorkspaceCaptureAnchors'
+          )
+          .mockReturnValue([]);
+        try {
+          await expect(
+            fixture.runtime.cleanupBackendSession({ ...anchor, backendKind: 'openshell' })
+          ).rejects.toMatchObject({
+            code: 'storage_fenced',
+            message: 'Original Create reservation requires inspection before cleanup.',
+          });
+        } finally {
+          captures.mockRestore();
+        }
+        expect(readOriginal({ sqlite: reader }, attemptId)).toEqual(original);
+      }
       if (mode !== 'harness-allocation')
         expect(original!.binding.state).toBe(
           mode === 'matching' || mode === 'name-mismatch' ? 'unknown' : 'reserved'
@@ -2561,7 +2594,23 @@ async function observeOriginalCreateReservation(
         expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
         const { placement, ...ordinary } = proposedCreate!.input!;
         expect(Object.hasOwn(ordinary, 'sandboxId')).toBe(false);
-        const { stableNanoHostEffectJson } = await import('./nanohost-effect-identity.js');
+        const { nanoHostSandboxIdFromBackendSessionId, stableNanoHostEffectJson } = await import(
+          './nanohost-effect-identity.js'
+        );
+        const backendSessionId = reader
+          .prepare(
+            'SELECT backend_session_id AS id FROM worker_backend_sessions WHERE attempt_id = ?'
+          )
+          .pluck()
+          .get(attemptId) as string;
+        expect(backendSessionId).toMatch(/^nh-[0-9a-f]{16}-[0-9a-f]{16}$/);
+        const compatibilityKey = preparations[0]!.projection.sandboxCompatibilityKey;
+        expect(nanoHostSandboxIdFromBackendSessionId(backendSessionId)).toBe(
+          `nh-${compatibilityKey.slice(7, 23)}`
+        );
+        const { nanoHostSandboxId } = await import('./nanohost-capture-anchors.js');
+        expect(() => nanoHostSandboxId(compatibilityKey.slice(7))).toThrow('compatibility key');
+        expect(ordinary.backendSessionId).toBe(backendSessionId);
         expect(placement).toEqual(original!.placement);
         expect(ordinary.storage).toEqual(preparations[0]!.storage);
         expect(Object.keys(ordinary.storage as object).sort()).toEqual([

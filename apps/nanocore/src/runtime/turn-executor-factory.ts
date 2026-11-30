@@ -311,6 +311,7 @@ import {
 } from './worker-governance-turn-executor.js';
 import { requireMatchingWorkerReleaseIdentity } from './worker-release-identity.js';
 import {
+  getWorkerStoragePlacement,
   projectWorkerStorageResult,
   type WorkerStoragePlacementRecord,
   type WorkerStorageReservationProjection,
@@ -3832,8 +3833,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 .get(attemptId)
           )
       );
-      if (this.failedPreSandboxPreparations.has(identity.packageSnapshotId) || untouchedResident)
+      if (this.failedPreSandboxPreparations.has(identity.packageSnapshotId) || untouchedResident) {
+        // No Create proposal does not prove that the original Native reservation did not commit.
+        const held = this.readNanoHost(
+          (native) =>
+            getWorkerStoragePlacement(native, { createAttemptId: attemptId })?.releaseProofRef ===
+            null
+        );
+        if (held)
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'Original Create reservation requires inspection before cleanup.'
+          );
         return;
+      }
       if (
         durableSandbox &&
         nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId) !==
@@ -9621,7 +9634,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ? (this.readNanoHost(({ sqlite }) =>
             sqlite
               .prepare(`SELECT sandbox_binding_ref AS sandboxBindingRef
-        FROM sandbox_runtime_records WHERE ('nh-' || substr(sandbox_compatibility_key, 1, 16)) = ?
+        FROM sandbox_runtime_records WHERE ('nh-' || substr(sandbox_compatibility_key, 8, 16)) = ?
           AND origin_host_epoch_id = ? AND runtime_target_id = ?`)
               .get(input.sandboxId, originPhysicalEpoch, identity.runtimeTargetId)
           ) as { sandboxBindingRef: string } | undefined)
@@ -10114,7 +10127,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
          LEFT JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id
          LEFT JOIN worker_backend_sessions w
            ON w.package_snapshot_id = ? AND w.runtime_target_id = s.runtime_target_id
-         WHERE (('nh-' || substr(s.sandbox_compatibility_key, 1, 16)) = ?
+         WHERE (('nh-' || substr(s.sandbox_compatibility_key, 8, 16)) = ?
            OR s.sandbox_binding_ref = w.sandbox_binding_ref
            OR b.agent_session_id = ?)`
         )
