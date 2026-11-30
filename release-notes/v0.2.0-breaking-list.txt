@@ -1,0 +1,4 @@
+# Draft of ### Breaking operation changes; copied into release-notes/v0.2.0.md at publishing commit C (R1)
+# N-slot Material — The fresh Workspace baseline accepts distinct Material bindings on one Thread. The current bind operation still returns 409 with no mutation when another Material is bound.
+# N-slot NanoHost identity — The fresh NanoHost baseline accepts distinct identity rows for one deployment. Current enrollment and authority checks still refuse conflicting registrations; reconfiguration does not add a fleet member.
+# N-slot Harness — The fresh NanoHost baseline accepts distinct Harness identities for the same Sandbox incarnation and Harness compatibility key. The current Factory still derives one Harness identity per Sandbox incarnation and key and refuses ambiguous reuse.

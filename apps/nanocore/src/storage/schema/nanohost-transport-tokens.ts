@@ -4,18 +4,22 @@ import { index, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 export type NanoHostIntegrationIdentityStatus = 'active' | 'decommissioned';
 
 /** Durable configured NanoHost IntegrationIdentity projection. */
-export const nanohostIntegrationIdentities = sqliteTable('nanohost_integration_identities', {
-  /** Configured integration identity id. */
-  identityId: text('identity_id').primaryKey().notNull(),
-  /** Deployment binding for the configured identity. */
-  deploymentId: text('deployment_id').notNull().unique(),
-  /** Identity lifecycle status. */
-  status: text('status').$type<NanoHostIntegrationIdentityStatus>().notNull(),
-  /** Creation timestamp. */
-  createdAt: text('created_at').notNull(),
-  /** Decommission timestamp when terminal. */
-  decommissionedAt: text('decommissioned_at'),
-});
+export const nanohostIntegrationIdentities = sqliteTable(
+  'nanohost_integration_identities',
+  {
+    /** Configured integration identity id. */
+    identityId: text('identity_id').primaryKey().notNull(),
+    /** Deployment binding for the configured identity. */
+    deploymentId: text('deployment_id').notNull(),
+    /** Identity lifecycle status. */
+    status: text('status').$type<NanoHostIntegrationIdentityStatus>().notNull(),
+    /** Creation timestamp. */
+    createdAt: text('created_at').notNull(),
+    /** Decommission timestamp when terminal. */
+    decommissionedAt: text('decommissioned_at'),
+  },
+  (table) => [index('nanohost_integration_identities_deployment_idx').on(table.deploymentId)]
+);
 
 /** Closed NanoHost transport Token type stored in Core. */
 export type NanoHostTransportTokenType = 'nanohost-transport';

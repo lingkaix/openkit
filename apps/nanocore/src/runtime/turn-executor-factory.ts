@@ -2704,14 +2704,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       durableOriginPhysicalEpoch
     );
     const mapKey = nanoHostSharedHarnessMapKey(sandboxCompatibilityKey, harnessCompatibilityKey);
-    const existing = this.sharedHarnesses.get(mapKey);
-    if (existing) {
-      if (existing.sandbox.originPhysicalEpoch !== currentPhysicalEpoch) {
-        throw new Error('NanoHost cached Harness belongs to a different physical Epoch.');
-      }
-      return existing;
-    }
-    const row = this.readNanoHost(({ sqlite }) =>
+    const rows = this.readNanoHost(({ sqlite }) =>
       sqlite
         .prepare(
           `SELECT s.sandbox_runtime_id AS sandboxRuntimeId,
@@ -2736,33 +2729,44 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 h.drain_state AS harnessDrainState
          FROM sandbox_runtime_records s
          JOIN harness_instance_records h ON h.sandbox_runtime_id = s.sandbox_runtime_id
-         WHERE s.sandbox_compatibility_key = ? AND h.harness_compatibility_key = ?`
+         WHERE s.sandbox_compatibility_key = ? AND h.harness_compatibility_key = ?
+         LIMIT 2`
         )
-        .get(sandboxCompatibilityKey, harnessCompatibilityKey)
-    ) as
-      | {
-          readonly adapterId: string;
-          readonly adapterVersion: string;
-          readonly cleanupState: string;
-          readonly harnessBindingRef: string;
-          readonly harnessCompatibilityKey: string;
-          readonly harnessDrainState: string;
-          readonly harnessInstanceId: string;
-          readonly harnessLifecycleState: string;
-          readonly healthState: string;
-          readonly imageDigest: string;
-          readonly maxActiveTurns: number;
-          readonly maxOpenSessions: number;
-          readonly originPhysicalEpoch: string;
-          readonly runtimeTargetId: string;
-          readonly sandboxDrainState: string;
-          readonly sandboxBindingRef: string;
-          readonly sandboxLifecycleState: string;
-          readonly sandboxIntegrationBindingRef: string;
-          readonly sandboxRuntimeId: string;
-          readonly sandboxMaxActiveTurns: number;
-        }
-      | undefined;
+        .all(sandboxCompatibilityKey, harnessCompatibilityKey)
+    ) as Array<{
+      readonly adapterId: string;
+      readonly adapterVersion: string;
+      readonly cleanupState: string;
+      readonly harnessBindingRef: string;
+      readonly harnessCompatibilityKey: string;
+      readonly harnessDrainState: string;
+      readonly harnessInstanceId: string;
+      readonly harnessLifecycleState: string;
+      readonly healthState: string;
+      readonly imageDigest: string;
+      readonly maxActiveTurns: number;
+      readonly maxOpenSessions: number;
+      readonly originPhysicalEpoch: string;
+      readonly runtimeTargetId: string;
+      readonly sandboxDrainState: string;
+      readonly sandboxBindingRef: string;
+      readonly sandboxLifecycleState: string;
+      readonly sandboxIntegrationBindingRef: string;
+      readonly sandboxRuntimeId: string;
+      readonly sandboxMaxActiveTurns: number;
+    }>;
+    // Check the retained profile limit even on a cache hit; a cache key is not authority.
+    if (rows.length > 1) {
+      throw new Error('NanoHost persisted Harness compatibility is ambiguous.');
+    }
+    const existing = this.sharedHarnesses.get(mapKey);
+    if (existing) {
+      if (existing.sandbox.originPhysicalEpoch !== currentPhysicalEpoch) {
+        throw new Error('NanoHost cached Harness belongs to a different physical Epoch.');
+      }
+      return existing;
+    }
+    const row = rows[0];
     if (!row) {
       return null;
     }
@@ -4965,10 +4969,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       ]);
       const capacity = Math.min(sandbox.maxActiveTurns, this.configuredActiveTurnCapacity());
       if (heldAttempts.size >= capacity) return 'capacity-saturated';
-      const selectedHarness = harnesses.find(
-        (harness) =>
-          harness.harnessCompatibilityKey === nanoHostHarnessCompatibilityKey(environmentPackage)
+      const harnessKey = nanoHostHarnessCompatibilityKey(environmentPackage);
+      const compatibleHarnesses = harnesses.filter(
+        (harness) => harness.harnessCompatibilityKey === harnessKey
       );
+      // Treat an ambiguous compatible resident as occupied, not available capacity.
+      if (compatibleHarnesses.length > 1) return 'capacity-saturated';
+      const selectedHarness = compatibleHarnesses[0];
       if (selectedHarness) {
         if (selectedHarness.activeTurnCount >= selectedHarness.maxActiveTurns)
           return 'capacity-saturated';
@@ -6247,7 +6254,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       sandboxCompatibilityKey,
       harnessCompatibilityKey
     );
-    if (!this.sharedHarnesses.has(harnessMapKey)) {
+    if (this.sharedHarnesses.has(harnessMapKey)) {
+      this.restoreSharedHarness(
+        sandboxCompatibilityKey,
+        harnessCompatibilityKey,
+        requireNanoHostRuntimeTargetId(identity),
+        adapterId,
+        adapterVersion,
+        originPhysicalEpoch
+      );
+    } else {
       await createNanoHostHarnessRuntime(this.harnessWriter(), {
         maxActiveTurns: sharedHarness.maxActiveTurns,
         adapterId,

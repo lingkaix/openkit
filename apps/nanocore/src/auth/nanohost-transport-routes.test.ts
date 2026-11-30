@@ -2312,6 +2312,50 @@ async function administrationFixture(acceptingProductWork = true) {
 }
 
 describe('definition-derived deployment administration cutover', () => {
+  it('refuses conflicting registrations before enrollment or decommission', async () => {
+    const f = await administrationFixture();
+    try {
+      const sqlite = nativeFixtures.get(f.coreDb)!.sqlite;
+      const insert = sqlite.prepare(`INSERT INTO nanohost_integration_identities (
+        identity_id, deployment_id, status, created_at
+      ) VALUES (?, ?, 'active', '2026-11-21T00:00:00.000Z')`);
+      insert.run(f.config.identityId, f.config.deploymentId);
+      insert.run('host_00000000-0000-7000-8000-000000000005', f.config.deploymentId);
+      const read = () =>
+        sqlite
+          .prepare(
+            `SELECT identity_id, status FROM nanohost_integration_identities ORDER BY identity_id`
+          )
+          .all();
+      const before = read();
+      for (const [op, input] of [
+        ['nanohost.enroll', { targetSlot: 'A', expiresAt: '2999-01-01T00:00:00.000Z' }],
+        ['nanohost.decommission', {}],
+      ] as const) {
+        const response = await f.app.request(
+          ...operationRequest(
+            op,
+            {},
+            {
+              method: 'POST',
+              headers: { ...f.headers, 'content-type': 'application/json' },
+              body: JSON.stringify(input),
+            }
+          )
+        );
+        expect(response.status).toBe(409);
+        await expect(response.json()).resolves.toMatchObject({ code: 'nanohost_binding_conflict' });
+        expect(read()).toEqual(before);
+        expect(
+          sqlite.prepare('SELECT COUNT(*) AS count FROM nanohost_transport_tokens').get()
+        ).toEqual({ count: 0 });
+      }
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      f.coreDb.sqlite.close();
+    }
+  });
+
   it('serves an honest unready RuntimeTarget after the delayed restart admission ACK', async () => {
     const ack = Promise.withResolvers<void>();
     const queued = Promise.withResolvers<AbortSignal | undefined>();

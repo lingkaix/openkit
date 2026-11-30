@@ -176,7 +176,7 @@ export const harnessInstanceRecords = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
-    uniqueIndex('harness_instance_records_compatibility_idx').on(
+    index('harness_instance_records_compatibility_idx').on(
       table.sandboxRuntimeId,
       table.harnessCompatibilityKey
     ),

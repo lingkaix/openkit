@@ -1067,16 +1067,25 @@ export function getWorkspaceMaterialRevision(
   return toRevisionView(row);
 }
 
+/** Refuses an ambiguous Thread binding instead of projecting one Material from a wider retained shape. */
+function readSingleBoundThreadMaterial(workspaceDb: WorkspaceDb, threadId: string) {
+  const rows = workspaceDb.sqlite
+    .prepare(
+      `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound' LIMIT 2`
+    )
+    .all(workspaceDb.workspaceId, threadId) as BindingRow[];
+  if (rows.length > 1) {
+    throw materialError('recovery_required', 'The Thread has conflicting bound Materials.');
+  }
+  return rows[0];
+}
+
 /** Reads a Thread's singular Material. @param workspaceDb Workspace database. @param threadId Thread id. @returns Closed projection or null. @throws A recovery error for invalid binding lineage. */
 export function getThreadMaterial(
   workspaceDb: WorkspaceDb,
   threadId: string
 ): ThreadMaterialView | null {
-  const binding = workspaceDb.sqlite
-    .prepare(
-      `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`
-    )
-    .get(workspaceDb.workspaceId, threadId) as BindingRow | undefined;
+  const binding = readSingleBoundThreadMaterial(workspaceDb, threadId);
   if (!binding) {
     return null;
   }
@@ -1118,11 +1127,7 @@ export function selectQueuedThreadMaterialRevision(
   workspaceDb: WorkspaceDb,
   threadId: string
 ): QueuedThreadMaterialSelection | null {
-  const binding = workspaceDb.sqlite
-    .prepare(
-      `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`
-    )
-    .get(workspaceDb.workspaceId, threadId) as BindingRow | undefined;
+  const binding = readSingleBoundThreadMaterial(workspaceDb, threadId);
   if (!binding || binding.latestQueuedRevisionId === null) {
     return null;
   }
@@ -1342,10 +1347,10 @@ export function bindThreadMaterial(
     if (existing?.bindingState === 'bound') {
       throw materialError('conflict', 'The Material binding state does not match the request.');
     }
+    // Enforce the current slice limit inside the same transaction as insert or rebind.
     const bound = workspaceDb.sqlite
-      .prepare(
-        `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`
-      )
+      .prepare(`SELECT 1 FROM thread_material_bindings
+        WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound' LIMIT 1`)
       .get(workspaceDb.workspaceId, input.threadId);
     if (bound) {
       throw materialError('conflict', 'The Thread already has a bound Material.');

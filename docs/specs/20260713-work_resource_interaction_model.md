@@ -271,7 +271,7 @@ The save command MUST carry a request id and expected current revision id, inclu
 
 A material MUST be explicitly bound to a Thread before its revisions can be included automatically in that Thread's worker context.
 
-This slice permits at most one `bound` Material per Thread. Binding another Material while one is bound returns `409 conflict` with no mutation; an unbound historical binding does not block a new bind. This singular bound owner is the source for the Thread material read model.
+This slice permits at most one `bound` Material per Thread. The binding transaction enforces this limit before insert or rebind; the retained lookup index does not enforce it. Binding another Material while one is bound returns `409 conflict` with no mutation; an unbound historical binding does not block a new bind. The singular bound owner is the source for the Thread Material read model. If the current slice finds more than one bound Material, the read and automatic revision selection return `recovery_required`, not an arbitrary Material.
 
 Viewing a material beside a Thread, keeping it open, or editing an unrelated material in the same workspace MUST NOT create an implicit binding.
 

@@ -131,7 +131,7 @@ export const threadMaterialBindings = sqliteTable(
   },
   (table) => [
     primaryKey({ columns: [table.workspaceId, table.threadId, table.materialId] }),
-    uniqueIndex('thread_material_bindings_bound_thread_idx')
+    index('thread_material_bindings_bound_thread_idx')
       .on(table.workspaceId, table.threadId)
       .where(sql`${table.bindingState} = 'bound'`),
     index('thread_material_bindings_material_queue_idx').on(

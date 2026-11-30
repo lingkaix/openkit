@@ -478,7 +478,7 @@ export async function recordNanoHostTransportAudit(
   nativeResult(await commitNanoHostTransportStage(writer, input), 'audit');
 }
 
-/** Existing Main read; this function has no mutation or post-ACK reconstruction. */
+/** Checks the active Main registration and refuses a conflicting deployment binding. */
 export function isNanoHostTransportIdentityActive(
   owner: NanoHostTransportReadDb,
   identityId: string,
@@ -487,8 +487,13 @@ export function isNanoHostTransportIdentityActive(
   return Boolean(
     owner.sqlite
       .prepare(
-        `SELECT 1 FROM nanohost_integration_identities
-         WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`
+        `SELECT 1 FROM nanohost_integration_identities registration
+         WHERE registration.identity_id = ? AND registration.deployment_id = ?
+           AND registration.status = 'active' AND NOT EXISTS (
+             SELECT 1 FROM nanohost_integration_identities peer
+             WHERE peer.deployment_id = registration.deployment_id
+               AND peer.identity_id <> registration.identity_id
+           )`
       )
       .get(identityId, deploymentId)
   );

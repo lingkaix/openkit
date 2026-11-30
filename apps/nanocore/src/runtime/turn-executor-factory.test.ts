@@ -2299,6 +2299,10 @@ async function observeOriginalCreateReservation(
     mode === 'harness-allocation'
       ? vi.spyOn(await import('./nanohost-harness.js'), 'createNanoHostHarnessRuntime')
       : undefined;
+  const backend = (
+    fixture.runtime.turnExecutor as unknown as { readonly backend: WorkerGovernanceBackend }
+  ).backend;
+  const materialize = mode === 'harness-allocation' ? vi.spyOn(backend, 'materialize') : undefined;
   const readOriginal = attachmentModule.readOriginalWorkerStorageAttachment;
   const originalReader = vi
     .spyOn(attachmentModule, 'readOriginalWorkerStorageAttachment')
@@ -2410,6 +2414,7 @@ async function observeOriginalCreateReservation(
     reservationPort.mockRestore();
     activationPort.mockRestore();
     harnessPublisher?.mockRestore();
+    materialize?.mockRestore();
     await fixture.restore();
     await shutdownControlStoreWorkerClient();
     if (coreDb.sqlite.open) coreDb.sqlite.close();
@@ -2641,6 +2646,8 @@ async function observeOriginalCreateReservation(
       projection: preparations[0]!.projection,
       activation: activations[0],
       harnessInput: harnessPublisher?.mock.calls[0]?.[1],
+      environmentPackage: materialize?.mock.calls[0]?.[0],
+      coreDb,
       dispose,
     };
   } finally {
@@ -2700,6 +2707,70 @@ it('allocates distinct Harness identities for distinct original Sandboxes with e
     b.harnessInstanceId === a.harnessInstanceId,
     b.harnessBindingRef === a.harnessBindingRef,
   ]).toEqual([false, false]);
+});
+
+it('refuses ambiguous compatible Harnesses on cold and cached reads and idle admission', async () => {
+  const f = await observeOriginalCreateReservation('harness-allocation', 'harness_cardinality');
+  const input = f.harnessInput!;
+  const environmentPackage = f.environmentPackage!;
+  const makeReader = () =>
+    (
+      createConfiguredWorkerLifecycleRuntime({
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        coreDb: f.coreDb,
+        env: {},
+        workerControlGateway: new WorkerControlGateway(),
+      }).turnExecutor as unknown as {
+        readonly backend: WorkerGovernanceBackend & {
+          resolveResidentWorkerStorageWorkSlotRef(
+            environmentPackage: AgentEnvironmentPackage
+          ): string | null;
+        };
+      }
+    ).backend;
+  const cached = makeReader();
+  const cold = makeReader();
+  await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+    sqlite.prepare(`UPDATE sandbox_runtime_records
+      SET lifecycle_state = 'open', health_state = 'ready', drain_state = 'accepting', cleanup_state = 'clean'
+      WHERE sandbox_runtime_id = ?`).run(input.sandboxRuntimeId);
+    sqlite.prepare(`INSERT INTO harness_instance_records (
+      harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
+      runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
+      max_open_sessions, max_active_turns, open_session_count, active_turn_count, lifecycle_state,
+      drain_state, next_sequence, operation_state, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?, 0, 0, 'open', 'accepting', 0, 'idle', ?, ?)`)
+      .run(input.harnessInstanceId, input.sandboxRuntimeId, input.harnessBindingRef,
+        input.harnessCompatibilityKey, input.adapterId, input.adapterId, input.adapterVersion,
+        Math.max(8, input.maxActiveTurns!), input.maxActiveTurns, input.timestamp, input.timestamp);
+  });
+  const originalSlot = cached.resolveResidentWorkerStorageWorkSlotRef(environmentPackage);
+  expect(originalSlot).toBe(f.original!.binding.contributors[0]!.workSlotRef);
+  await expect(cached.inspectMaterializationCapacity!(environmentPackage)).resolves.toBe('available');
+
+  await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+    const result = sqlite.prepare(`INSERT INTO harness_instance_records (
+      harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
+      runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
+      max_open_sessions, max_active_turns, open_session_count, active_turn_count, lifecycle_state,
+      drain_state, next_sequence, operation_state, created_at, updated_at
+    ) SELECT ?, sandbox_runtime_id, ?, harness_compatibility_key,
+      runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
+      max_open_sessions, max_active_turns, open_session_count, active_turn_count, lifecycle_state,
+      drain_state, next_sequence, operation_state, created_at, updated_at
+      FROM harness_instance_records WHERE harness_instance_id = ?`)
+      .run('harness-format-peer', 'harness-binding-format-peer', input.harnessInstanceId);
+    expect(result.changes).toBe(1);
+  });
+  expect
+    .soft(() => cold.resolveResidentWorkerStorageWorkSlotRef(environmentPackage))
+    .toThrow('NanoHost persisted Harness compatibility is ambiguous.');
+  expect
+    .soft(() => cached.resolveResidentWorkerStorageWorkSlotRef(environmentPackage))
+    .toThrow('NanoHost persisted Harness compatibility is ambiguous.');
+  await expect(cached.inspectMaterializationCapacity!(environmentPackage)).resolves.toBe(
+    'capacity-saturated'
+  );
 });
 
 it('carries the admitted typed Host epoch to image inspection before any Sandbox delivery', async () => {

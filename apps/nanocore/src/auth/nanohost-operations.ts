@@ -333,16 +333,18 @@ export function createNanoHostOperationImplementations({
     const config = nanoHostConfig as OpenKitNanoHostConfig;
     const storage = administratorTransport?.storage ?? nanoHostEnrollment?.storage;
     if (!resolveRegistration || storage?.state !== 'ready') return config;
-    const registration = readTokenStore(
+    const registrations = readTokenStore(
       storage.value,
       (sqlite) =>
         sqlite
           .prepare(
-            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ?'
+            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ? LIMIT 2'
           )
-          .get(config.deploymentId) as { identity_id: string } | undefined
+          .all(config.deploymentId) as { identity_id: string }[]
     );
-    if (registration && !isEntityId('host', registration.identity_id))
+    // The current profile accepts one registration. Storage does not select an authority.
+    const registration = registrations[0];
+    if (registrations.length > 1 || (registration && !isEntityId('host', registration.identity_id)))
       return failure('NanoHost registration binding conflicts.', 'nanohost_binding_conflict', 409);
     return registration ? { ...config, identityId: registration.identity_id } : config;
   }
@@ -492,27 +494,36 @@ export function createNanoHostOperationImplementations({
       const config = requireNanoHostConfig(false);
       const readExistingIdentity = () =>
         storage.value.owner.read((sqlite) => {
-          const registration = sqlite
+          const registrations = sqlite
             .prepare(
               `SELECT identity_id, deployment_id, status FROM nanohost_integration_identities
-               WHERE deployment_id = ? OR identity_id = ?`
+               WHERE deployment_id = ? OR identity_id = ? LIMIT 2`
             )
-            .get(config.deploymentId, config.identityId) as
-            | { identity_id: string; deployment_id: string; status: string }
-            | undefined;
+            .all(config.deploymentId, config.identityId) as {
+            identity_id: string;
+            deployment_id: string;
+            status: string;
+          }[];
           const history = sqlite
             .prepare(
               `SELECT COUNT(*) AS count FROM nanohost_transport_tokens
                WHERE deployment_id = ? OR owner_nanohost_identity_id = ?`
             )
             .get(config.deploymentId, config.identityId) as { count: number };
-          return { registration, retainedHistory: history.count > 0 };
+          return { registrations, retainedHistory: history.count > 0 };
         });
       const existingIdentity = afterNanoHostTransportAcknowledgement
         ? await afterNanoHostTransportAcknowledgement(readExistingIdentity, context.signal)
         : readExistingIdentity();
       if (existingIdentity.state !== 'ready') return unavailableNanoHostTransportStorage();
-      const { registration, retainedHistory } = existingIdentity.value;
+      const { registrations, retainedHistory } = existingIdentity.value;
+      if (registrations.length > 1)
+        return failure(
+          'NanoHost registration binding conflicts.',
+          'nanohost_binding_conflict',
+          409
+        );
+      const registration = registrations[0];
       if (registration?.status === 'active')
         return failure(
           'Configured NanoHost identity is already enrolled.',
