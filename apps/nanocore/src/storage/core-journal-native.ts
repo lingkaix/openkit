@@ -121,6 +121,7 @@ import {
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  getWorkerStoragePlacement,
   releaseWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
@@ -3778,19 +3779,44 @@ export function reserveCoreIdleCleanupInDb(
     ) as { id: string; drain: string } | undefined;
   // Correlate pending workers through their original binding or retained Harness route, not adapter spelling.
   const peers = native
-    .prepare(`SELECT b.attempt_id AS attemptId, b.agent_session_id AS agentSessionId
-    FROM worker_backend_sessions b WHERE b.runtime_target_id=? AND b.origin_physical_epoch=?
-      AND (b.sandbox_binding_ref=? OR EXISTS (SELECT 1 FROM harness_instance_records h
-        WHERE h.harness_instance_id=json_extract(b.worker_route_binding_json,'$.harnessInstanceId')
-          AND h.sandbox_runtime_id=?))`)
-    .all(
-      target.targetId,
-      placement.originHostEpochId,
-      original.sandboxBindingRef,
-      placement.sandboxRuntimeId
-    ) as Array<{ attemptId: string; agentSessionId: string }>;
+    .prepare(`SELECT b.attempt_id AS attemptId, b.agent_session_id AS agentSessionId,
+      b.sandbox_binding_ref AS bindingRef,
+      (SELECT CASE WHEN h.schema_version=1 AND json_extract(b.worker_route_binding_json,'$.version')=1
+        THEN h.sandbox_runtime_id END FROM harness_instance_records h
+        WHERE h.harness_instance_id=json_extract(b.worker_route_binding_json,'$.harnessInstanceId')) AS incarnation
+    FROM worker_backend_sessions b WHERE b.runtime_target_id=? AND b.origin_physical_epoch=?`)
+    .all(target.targetId, placement.originHostEpochId) as Array<{
+    attemptId: string;
+    agentSessionId: string;
+    bindingRef: string;
+    incarnation: string | null;
+  }>;
   const live = peers.some((peer) => {
     const current = requireSchedulerExecutionAttempt(db, peer.attemptId);
+    const exact =
+      peer.bindingRef === original.sandboxBindingRef ||
+      peer.incarnation === placement.sandboxRuntimeId;
+    if (!exact) {
+      if (peer.incarnation !== null) {
+        const retained = readRetainedNanoHostSubmission(db, peer.attemptId);
+        if (
+          !retained ||
+          !readNanoHostWorkerLease(nanoHost, retained.lease.grant, retained.lease.attempt) ||
+          !getWorkerStoragePlacement(nanoHost, { sandboxRuntimeId: peer.incarnation })
+        )
+          throw new CoreJournalRefusal('Idle cleanup peer placement requires recovery.');
+        return false;
+      }
+      const other = readNanoHostOriginalSandboxBinding(nanoHost, peer.bindingRef);
+      if (other && other.placement.sandboxRuntimeId !== placement.sandboxRuntimeId) return false;
+      // A missing route is not absence. Hold a live contributor's unresolved placement.
+      if (
+        !original.contributors.some(
+          (slot) => slot.workspaceId === current.workspaceId && slot.threadId === current.threadId
+        )
+      )
+        return false;
+    }
     if (current.backendId !== input.backendId || current.agentSessionId !== peer.agentSessionId)
       throw new CoreJournalRefusal('Idle cleanup lacks an original Core backend admission.');
     return (
