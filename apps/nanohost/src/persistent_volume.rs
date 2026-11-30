@@ -3468,6 +3468,63 @@ pub(crate) mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A late exact predecessor proof cannot detach a different retained holder.
+    #[test]
+    fn predecessor_attach_and_late_release_preserve_successor_writer_and_bytes() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let (_, volume) = stored_association(&store, "storage-one", "sandbox-old", 3);
+        fs::write(volume.join("retained.txt"), b"original writer work").unwrap();
+        let layout = stored_layout();
+        let predecessor = StorageAttachmentRequest {
+            storage_ref: "storage-one".into(),
+            scope_digest: digest('b'),
+            attachment_generation: 3,
+            layout_digest: layout.layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: "storage-one-volume".into(),
+            }],
+        };
+        // Fixture proof exercises only the Host transition, not production absence qualification.
+        let old_proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-old"));
+        store.release_writer(&old_proof).unwrap();
+        let successor = StorageAttachmentRequest {
+            attachment_generation: 4,
+            ..predecessor.clone()
+        };
+        let mounts = store.attach("sandbox-next", &successor, &layout).unwrap();
+        assert_eq!(mounts[0].source, volume);
+        fs::write(volume.join("successor.txt"), b"successor writer work").unwrap();
+        let admitted = store.inspect("storage-one", 4);
+        assert_eq!(admitted["state"], "attached");
+        assert_eq!(
+            admitted["attachment"],
+            json!({"generation": 4, "sandboxId": "sandbox-next"})
+        );
+        drop(store);
+
+        let mut reopened = test_store(&root);
+        let stale_attach = reopened.attach("sandbox-old", &predecessor, &layout);
+        assert_eq!(stale_attach, Err("persistent storage identity conflict"));
+        reopened.release_writer(&old_proof).unwrap();
+        drop(reopened);
+        let observed = test_store(&root).inspect("storage-one", 4);
+        assert_eq!(observed["attachment"], admitted["attachment"]);
+        assert_eq!(observed["state"], "attached");
+        assert_eq!(observed["layoutDigest"], admitted["layoutDigest"]);
+        assert_eq!(observed["targets"], admitted["targets"]);
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"original writer work"
+        );
+        assert_eq!(
+            fs::read(volume.join("successor.txt")).unwrap(),
+            b"successor writer work"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn exact_detach_skips_unrelated_unreadable_associations() {
         let root = temporary_root();
