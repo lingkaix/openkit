@@ -1987,6 +1987,9 @@ impl NanoHostOpenShellClient {
                 if original.operation_id != original_intent
                     || original.attachment_generation != bound.attachment_generation()
                     || original.request != request
+                    // Two known expectations must agree before even a read; a miss cannot hide conflict.
+                    || original.native_id.as_deref().zip(bound.native_id())
+                        .is_some_and(|(known, expected)| known != expected)
                 {
                     return Err(AddressError::Conflict);
                 }
@@ -2910,6 +2913,53 @@ pub(crate) mod tests {
                     receiver.peer.abort();
                     let _ = receiver.peer.await;
                 });
+        });
+    }
+
+    /// Two known unequal native IDs conflict locally, even when the original Gateway reports a miss.
+    #[test]
+    fn incarnation_create_known_native_id_conflict_precedes_gateway_contact() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let (sdk, receiver) = create_gateway_fixture("incarnation-create-held").await;
+                let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                client.bind_provider_gateway("original-gateway").unwrap();
+                client.fixture_client(sdk);
+                let mut rows = incarnation_rows(false);
+                let unbound = crate::openshell_address::BoundAddress::from_rows(rows[0].scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                let spec = || openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() };
+                let mut first = Box::pin(client.create_incarnation(&unbound, "original-create", spec(), SandboxPolicy::default(), &[], deadline));
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! { _ = &mut first => panic!("Create reply must remain held"), () = tokio::task::yield_now() => {} }
+                        if !receiver.calls.lock().unwrap().is_empty() { break; }
+                    }
+                }).await.unwrap();
+                drop(first);
+                receiver.observe(GatewayObservation::Original);
+                assert_eq!(client.inspect_incarnation(&unbound).await.unwrap().unwrap().id, "native-id", "the client must first remember matched SDK evidence, not a test-injected cache entry");
+                let mut known_rows = incarnation_rows(false);
+                known_rows[0].native_id = Some("native-id");
+                let known = crate::openshell_address::BoundAddress::from_rows(known_rows[0].scope, &mut known_rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                assert_eq!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.unwrap().id, "native-id");
+                assert_eq!(client.create_incarnation(&unbound, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.unwrap().id, "native-id", "an unbound original view is not a known contradictory ID");
+                receiver.observe(GatewayObservation::Missing);
+                let before_miss = receiver.calls.lock().unwrap().len();
+                assert_eq!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Unknown));
+                assert_eq!(receiver.calls.lock().unwrap().len(), before_miss + 1, "a non-conflicting miss must still perform its exact read");
+                let mut foreign_rows = incarnation_rows(false);
+                foreign_rows[0].native_id = Some("foreign-id");
+                let foreign = crate::openshell_address::BoundAddress::from_rows(foreign_rows[0].scope, &mut foreign_rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                for visibility in [GatewayObservation::Missing, GatewayObservation::Original] {
+                    receiver.observe(visibility);
+                    let before = receiver.calls.lock().unwrap().len();
+                    assert_eq!(client.create_incarnation(&foreign, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Conflict), "two known unequal IDs must not be masked by a miss");
+                    assert_eq!(receiver.calls.lock().unwrap().len(), before, "a known native-ID contradiction must refuse before any SDK contact");
+                }
+                assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "CreateSandbox").count(), 1);
+                receiver.peer.abort(); let _ = receiver.peer.await;
+            });
         });
     }
 
