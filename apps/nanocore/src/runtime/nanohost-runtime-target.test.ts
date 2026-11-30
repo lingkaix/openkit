@@ -366,6 +366,67 @@ describe('durable NanoHost RuntimeTarget authority', () => {
     }
   });
 
+  it.each([
+    ['foreign Host', { identityId: 'host_019af584-8888-7abc-8123-bbbbbbbbbbbb' }],
+    ['wrong deployment', { deploymentId: 'other-deployment' }],
+    ['unallocated target', { targetId: 'other-target' }],
+    ['old generation', { connectionGeneration: 0 }],
+    ['future generation', { connectionGeneration: 99 }],
+    ['stale observation', { observedAt: '2026-08-10T00:00:00.000Z' }],
+    ['missing fence', { predecessorFenced: false }],
+    ['missing ready', { ready: false }],
+    ['missing empty proof', { freshEmpty: false }],
+    ['old digest', { physicalEpoch: 'a'.repeat(64) }],
+    ['wrong kind', { physicalEpoch: 'sbxi_019af584-8888-7abc-8123-aaaaaaaaaaaa' }],
+  ] satisfies readonly (readonly [string, Partial<UpsertNanoHostRuntimeTargetInput>])[])(
+    'A3.4 preserves committed ready and unready rows after rejecting %s',
+    async (_label, changed) => {
+      const owner = openNanoHostTestOwner();
+      const allocated = await allocateTarget(owner, {
+        targetId,
+        identityId: 'host_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+        deploymentId: 'deployment-test',
+        observedAt: '2026-08-10T00:00:00.000Z',
+      });
+      const legal = {
+        ...allocated,
+        observedAt: '2026-08-10T00:00:01.000Z',
+        physicalEpoch: physicalEpochA,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+      };
+      await markTargetReady(owner, legal);
+      await owner.reopen();
+      expect(getNanoHostRuntimeTarget(owner, targetId)).toMatchObject(legal);
+      // Each report differs from the legal positive control in exactly one field.
+      for (const isReady of [true, false]) {
+        if (!isReady) {
+          await allocateTarget(owner, {
+            targetId,
+            identityId: legal.identityId,
+            deploymentId: legal.deploymentId,
+            observedAt: '2026-08-10T00:00:02.000Z',
+          });
+        }
+        const before = getNanoHostRuntimeTarget(owner, targetId)!;
+        await expect(
+          markTargetReady(owner, {
+            ...legal,
+            connectionGeneration: before.connectionGeneration,
+            observedAt: '2026-08-10T00:00:03.000Z',
+            ...changed,
+          })
+        ).rejects.toThrow();
+        await owner.reopen();
+        expect(getNanoHostRuntimeTarget(owner, targetId)).toEqual(before);
+        expect(
+          owner.sqlite.prepare('SELECT COUNT(*) FROM nanohost_runtime_targets').pluck().get()
+        ).toBe(1);
+      }
+    }
+  );
+
   it('preserves successor readiness when a fenced predecessor closes late', async () => {
     const owner = openNanoHostTestOwner();
     await allocateTarget(owner, {
