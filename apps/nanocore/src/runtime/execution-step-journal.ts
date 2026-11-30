@@ -7,6 +7,7 @@ import type {
   KernelExecutionGrant,
   KernelInputStep,
 } from '../storage/control-kernel-proof-codecs.js';
+import type { NanoHostPlacementRetirementReceipt } from './nanohost-placement-retirement.js';
 
 /** Bounded pre-AEP claim. The Work owner retains the original input bytes. */
 export const SchedulerPreparationClaimSchema = z.strictObject({
@@ -120,6 +121,8 @@ export interface ExecutionInvocationCarriage {
   readonly kernelInput?: KernelInputStep | undefined;
   /** Verified local or backend evidence retained independently on the original execution. */
   readonly kernelEvidence?: KernelExecutionEvidence | undefined;
+  /** Original Core ingress-closure member; only a verified admission writer may issue it. */
+  readonly placementRetirement?: NanoHostPlacementRetirementReceipt | undefined;
 }
 
 /** Original local clock anchor; a missing process witness after restart cannot authorize a fresh allowance. */

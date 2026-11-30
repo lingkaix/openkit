@@ -8,6 +8,7 @@ import { publishCoreJournal } from '../runtime/core-journal-owner.js';
 import * as attempts from '../runtime/execution-attempt-records.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+  decodeExecutionJournalIntent,
   decodeExecutionJournalInvocation,
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
@@ -17,6 +18,7 @@ import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.j
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-harness-records.js';
+import { createNanoHostPlacementRetirementReceipt } from '../runtime/nanohost-placement-retirement.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
@@ -291,6 +293,45 @@ it('admits typed canonical retirement once and returns its first actual ref afte
     sandboxBindingRef: original.sandboxBindingRef,
     sandboxId: original.placement.providerAddress,
   };
+  const receipt = createNanoHostPlacementRetirementReceipt({
+    requestId: request.requestId!,
+    operation: 'sandbox.delete',
+    hostId,
+    deploymentId: target.deploymentId,
+    placement: original.placement,
+  });
+  const callerMarkedIntent = {
+    ...intent,
+    carriage: { ...intent.carriage, placementRetirement: receipt },
+  };
+  // A known retained shape must survive decoding; constructing its digest is not a closure decision.
+  expect(
+    decodeExecutionJournalIntent(encodeExecutionJournalValue(callerMarkedIntent)).carriage
+      .placementRetirement
+  ).toEqual(receipt);
+  expect(() =>
+    decodeExecutionJournalIntent(
+      encodeExecutionJournalValue({
+        ...callerMarkedIntent,
+        carriage: {
+          ...callerMarkedIntent.carriage,
+          placementRetirement: { ...receipt, version: 2 },
+        },
+      })
+    )
+  ).toThrow();
+  await expect(
+    publishCoreJournal(coreDb, {
+      ...input,
+      intentJson: encodeExecutionJournalValue(callerMarkedIntent),
+    })
+  ).rejects.toMatchObject({ commit: 'not-committed' });
+  expect(
+    coreDb.sqlite
+      .prepare('SELECT count(*) FROM control_executions WHERE definition_version=?')
+      .pluck()
+      .get(CORE_IDLE_CLEANUP_EXECUTION_DEFINITION)
+  ).toBe(0);
   await expect(
     publishCoreJournal(coreDb, {
       ...input,
@@ -383,6 +424,15 @@ it('admits typed canonical retirement once and returns its first actual ref afte
   expect(actual.control).toEqual(before.control);
   expect(actual.clock).toEqual(before.clock);
   expect(actual.carriage).toEqual(before.carriage);
+  expect(actual.carriage.placementRetirement).toBeUndefined();
+  expect(
+    decodeExecutionJournalInvocation(
+      encodeExecutionJournalValue({
+        ...actual,
+        carriage: { ...actual.carriage, placementRetirement: receipt },
+      })
+    ).carriage.placementRetirement
+  ).toEqual(receipt);
   expect(before.control.deadlineUnixNano).toBe(deadline);
   expect(before.control.authorityRefs).toEqual(
     expect.arrayContaining([hostId, original.placement.sandboxRuntimeId, reserved.storageRef])

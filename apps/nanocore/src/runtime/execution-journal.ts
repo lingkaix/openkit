@@ -66,6 +66,7 @@ import {
   createNanoHostEffectRequest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
+import { NanoHostPlacementRetirementReceiptSchema } from './nanohost-placement-retirement.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
@@ -458,6 +459,7 @@ const invocationSchema = z.object({
       .optional(),
     kernelInput: KernelInputStepSchema.optional(),
     kernelEvidence: KernelExecutionEvidenceSchema.optional(),
+    placementRetirement: NanoHostPlacementRetirementReceiptSchema.optional(),
   }),
   clock: z.object({ processWitness: text, admittedUnixNano: nano, admittedMonotonicNano: nano }),
 });
@@ -1172,6 +1174,10 @@ export function writeExecutionJournalIntent(
   authority?: typeof verifiedKernelStep
 ): ExecutionInvocation {
   requireWriter(db, input.execution.ref);
+  // #951: replace this hold only with the original Core ingress-closure verifier, never a caller flag.
+  // The adopted member is readable; a well-shaped digest or an old unmarked step is not closure.
+  if (input.carriage.placementRetirement !== undefined)
+    throw new Error('Placement retirement receipt requires verified Core ingress closure.');
   const admission = input.execution;
   const control = controlSchema.parse(input.control);
   requireContainmentControl(control);
