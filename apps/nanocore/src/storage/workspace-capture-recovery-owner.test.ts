@@ -11,7 +11,12 @@ import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
-import { publishWorkspaceCapture as acceptWorkspaceCapture } from '../runtime/workspace-capture-publication.js';
+import {
+  publishWorkspaceCapture as acceptWorkspaceCapture,
+  claimIdleWorkspaceCapture,
+  publishWorkspaceCaptureCompletion,
+  publishWorkspaceCaptureRecovery,
+} from '../runtime/workspace-capture-publication.js';
 import {
   hasPendingWorkspaceCapture,
   listWorkspaceReconciliationRecords,
@@ -24,6 +29,7 @@ import {
   readRawWorkspaceCapture,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
+  WorkspaceCaptureRecoveryRequired,
   type WorkspaceCollectionIdentity,
 } from '../runtime/workspace-snapshot-chain.js';
 import {
@@ -509,6 +515,36 @@ it('refuses capture recovery for another Sandbox at the native recovery owner', 
     native.close();
   }
 });
+
+it.each(['claim', 'recover', 'complete', 'accept'] as const)(
+  'preserves the typed original-placement hold through public %s without Workspace changes',
+  async (stage) => {
+    const f = await fixture();
+    await openNative(f);
+    const before = rows(f.db);
+    const identity = {
+      ...f.identity,
+      sandboxId: testEntityId('sbx', 'foreign-public-capture-owner'),
+    };
+    const publication = {
+      claim: () => claimIdleWorkspaceCapture(f.db, f.anchor, identity),
+      recover: () => publishWorkspaceCaptureRecovery(f.db, f.anchor, identity, null),
+      complete: () => publishWorkspaceCaptureCompletion(f.db, f.anchor, identity, null),
+      accept: () =>
+        acceptWorkspaceCapture(f.db, identity, { outcome: 'no_new_head', unstable: false }, null),
+    };
+    const error = await publication[stage]().then(
+      () => null,
+      (error: unknown) => error
+    );
+    expect(rows(f.db)).toEqual(before);
+    expect(error).toBeInstanceOf(WorkspaceCaptureRecoveryRequired);
+    expect(error).toHaveProperty(
+      'message',
+      'Workspace capture original placement is unavailable or changed.'
+    );
+  }
+);
 
 it('rolls back the complete recovery index on late native refusal while retaining original raw evidence', async () => {
   const f = await fixture();
