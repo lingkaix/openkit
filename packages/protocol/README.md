@@ -64,6 +64,8 @@ Core identifier schemas include `AutomationIdSchema` because Protocol owns the `
 
 A retained Task-to-Goal status Item keeps its immutable `goalId` separately from its opaque Item identity. Ordinary status Items omit this field. The [Task Mode owner](../../docs/specs/20260704-task_mode_worker_delegation.md) owns exact replay admission and derived names.
 
+`UserMessageItemSchema.text` preserves exact user text, including `""` for admitted attachment-only input. Submission admission, not the Item decoder, rejects requests with neither text nor attachments. Artifact references remain same-Turn Items, and original files remain in `Turn.fileInputs`.
+
 `Turn.fileInputs` is the optional ordered inventory of exact original conversation files. Its immutable array position is the input ordinal; names are display metadata and never path segments. Canonical original bytes remain under the receiving Turn outside its JSON record. Retained absence means no file inputs. New request validation and current admission belong to the conversation and storage owners; this inventory grants no access or Worker delivery.
 
 `context-summary` is an additive known Item variant with completed continuation text, required `strategy: rolling | compaction` and producing `logicalModelId`, an environment digest and an exact source range. Rolling covers admitted continuity history; compaction covers only committed Items in one bounded run. It preserves the closed Item discriminator and required source/evidence digests; unknown descriptive additions remain ignorable. Original Items remain canonical. [Context Management](../../docs/specs/20260902-agent_runtime_context_compaction.md#source-bound-summary-items) owns production and current-source validation.

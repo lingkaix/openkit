@@ -259,6 +259,8 @@ A separate product-record lifecycle for an unadmitted raw-audio/private-state ca
 
 Each OpenKit-owned retained family has an explicit format marker in its record header or its existing owning inventory. New record formats start at version 1. Writers and readers use the shared marker helper: writers emit the marker, and readers check it before decoding the family's payload. A missing or unknown version fails closed. Family-owned retained schemas are independent of release-coupled wire schemas; a wire-only change cannot change the meaning of a stored version. The shared v1 marker remains 1; a future family format selects its own decoder and does not change the shared version constant. Existing native database journals govern scalar-only SQL storage; independently decoded JSON-bearing rows carry their own version. Original content and opaque native bytes are not rewritten to add an OpenKit header. Their versioned owning descriptors retain their exact digest and interpretation.
 
+At the v0.2.0 baseline, public and retained user-message decoders both accept empty text to preserve exact attachment-only input under [Protocol Item semantics](protocol.md#item-semantics). Field names, string types, Item labels, enums and version markers remain unchanged. Older decoders reject these new empty-text records; updated decoders still accept earlier nonempty text. The [fresh-root cutover](contract-evolution.md#retained-data-continuity) requires rollback to restore the predecessor image and its verified whole-root archive as a pair; an older image must not read the new root or validate its exports.
+
 The pre-stable reset boundary adds no converter, legacy reader or dual write. This rule authorizes no host or account action.
 
 ### Storage Scope Direction

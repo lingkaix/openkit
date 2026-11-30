@@ -152,6 +152,8 @@ After a NanoCore-only restart, current package compatibility and the ready physi
 
 Git-source Turns accept a new Sandbox-reported commit-pinned baseline and retain captured work evidence without a host repository or host apply prerequisite. Non-Git Workspace publication retains its existing review/apply path.
 
+Attachment-only `conversation.submit` retains `""` in the initiating user-message Item and keeps the existing Thread preview. Artifact references remain separate same-Turn Items, and original files remain owned by the Turn. Empty text without attachments still fails at entry. Run `pnpm --filter @openkit/nanocore exec vitest run src/conversation-file-routes.test.ts src/storage/retained-work-public-codecs.test.ts --maxWorkers=2` for publication, retained decoding and replay after reopening storage.
+
 Structured `conversation.submit` accepts the existing `workerStorageChoice` only for warm/new Task Worker targets. The exact choice participates in both command and Worker checkpoint identity and is forwarded to admission with the actual receiving Task Thread; selection against an originating conversation never replaces receiving-audience, revision or layout validation. Inapplicable targets fail before command effects, and omission keeps the default new environment.
 
 The Agent catalog is a live, product-safe projection of current server manifests through the shared Workspace resources read path. Catalog list/detail, health refresh and dashboard consumers share it; Workspace launch pins do not hide supply. Missing authored roles project as null, and catalog presence does not claim observed runtime health.

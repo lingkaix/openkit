@@ -53158,8 +53158,7 @@
                                         ]
                                       },
                                       "text": {
-                                        "type": "string",
-                                        "minLength": 1
+                                        "type": "string"
                                       }
                                     },
                                     "required": [
@@ -56498,8 +56497,7 @@
                                           ]
                                         },
                                         "text": {
-                                          "type": "string",
-                                          "minLength": 1
+                                          "type": "string"
                                         }
                                       },
                                       "required": [
@@ -60374,8 +60372,7 @@
                                   ]
                                 },
                                 "text": {
-                                  "type": "string",
-                                  "minLength": 1
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -63748,8 +63745,7 @@
                                           ]
                                         },
                                         "text": {
-                                          "type": "string",
-                                          "minLength": 1
+                                          "type": "string"
                                         }
                                       },
                                       "required": [
@@ -67280,8 +67276,7 @@
                     ]
                   },
                   "text": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -70316,8 +70311,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -73818,8 +73812,7 @@
                                     ]
                                   },
                                   "text": {
-                                    "type": "string",
-                                    "minLength": 1
+                                    "type": "string"
                                   }
                                 },
                                 "required": [
@@ -78300,8 +78293,7 @@
                             ]
                           },
                           "text": {
-                            "type": "string",
-                            "minLength": 1
+                            "type": "string"
                           }
                         },
                         "required": [
@@ -82538,8 +82530,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -86310,8 +86301,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -90297,8 +90287,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -119760,8 +119749,7 @@
                           ]
                         },
                         "text": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -123364,8 +123352,7 @@
                     ]
                   },
                   "text": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -126784,8 +126771,7 @@
                           ]
                         },
                         "text": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -139059,8 +139045,7 @@
                             ]
                           },
                           "text": {
-                            "type": "string",
-                            "minLength": 1
+                            "type": "string"
                           }
                         },
                         "required": [
@@ -162957,8 +162942,7 @@
                           ]
                         },
                         "text": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -166561,8 +166545,7 @@
                     ]
                   },
                   "text": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -183960,5 +183943,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:ef5541faf66f1d4e35b5bd8de3abeae93a3daa6fe209f022bd4b2d5f4b94b1c9"
+  "x-openkit-source-digest": "sha256:4582b3996c454ba2f430b142121d4d492c171970aa6298603b5e80f7e32d63ee"
 }
