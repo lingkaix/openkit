@@ -2296,17 +2296,30 @@ pub(crate) mod tests {
     }
 
     /// Supplies authenticated native metadata at the existing external SDK fixture seam.
-    fn incarnation_response(case: &str) -> Vec<u8> {
+    fn incarnation_response(case: &str, original: Option<&serde_json::Value>) -> Vec<u8> {
         let epoch = if case == "incarnation-foreign-epoch" {
             "hepoch_019af584-1234-7abc-8123-456789abcdee"
         } else {
-            "hepoch_019af584-1234-7abc-8123-456789abcdef"
+            original
+                .and_then(|claim| claim["originHostEpochId"].as_str())
+                .unwrap_or("hepoch_019af584-1234-7abc-8123-456789abcdef")
         };
         let native_id = if case == "incarnation-foreign-native" {
             "foreign-id"
         } else {
-            "native-id"
+            original
+                .and_then(|claim| claim["providerNativeId"].as_str())
+                .unwrap_or("native-id")
         };
+        let name = original
+            .and_then(|claim| claim["providerAddress"].as_str())
+            .unwrap_or("nh-keplbp5c6sa3ohuf");
+        let workspace = original
+            .and_then(|claim| claim["providerWorkspace"].as_str())
+            .unwrap_or("original-workspace");
+        let incarnation = original
+            .and_then(|claim| claim["sandboxRuntimeId"].as_str())
+            .unwrap_or("sbxi_019af584-1234-7abc-8123-456789abcdef");
         let label = |key: &str, value: &str| {
             fixture_proto_field(
                 0x22,
@@ -2319,13 +2332,10 @@ pub(crate) mod tests {
         };
         let metadata = [
             fixture_proto_field(0x0a, native_id.as_bytes()),
-            fixture_proto_field(0x12, b"nh-keplbp5c6sa3ohuf"),
-            label(
-                "openkit.dev/sbxi",
-                "sbxi_019af584-1234-7abc-8123-456789abcdef",
-            ),
+            fixture_proto_field(0x12, name.as_bytes()),
+            label("openkit.dev/sbxi", incarnation),
             label("openkit.dev/hepoch", epoch),
-            fixture_proto_field(0x3a, b"original-workspace"),
+            fixture_proto_field(0x3a, workspace.as_bytes()),
         ]
         .concat();
         fixture_proto_field(
@@ -2341,6 +2351,22 @@ pub(crate) mod tests {
     /// Runs only the external gRPC peer; the production SDK and lifecycle mapping stay intact.
     pub(crate) async fn create_gateway_fixture(
         case: &'static str,
+    ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
+        gateway_fixture(case, None).await
+    }
+
+    /// Supplies the actual admitted Native claim projection to the existing external SDK peer.
+    pub(crate) async fn incarnation_gateway_fixture(
+        case: &'static str,
+        original: &serde_json::Value,
+    ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
+        gateway_fixture(case, Some(original.clone())).await
+    }
+
+    /// Keeps one real SDK transport fixture for fixed vectors and fresh Native claims.
+    async fn gateway_fixture(
+        case: &'static str,
+        original: Option<serde_json::Value>,
     ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2362,6 +2388,7 @@ pub(crate) mod tests {
                         let method = request.uri().path().rsplit('/').next().unwrap().to_string();
                         let observed = observed.clone();
                         let deleted = deleted.clone();
+                        let original = original.clone();
                         handlers.spawn(async move {
                             let mut body = request.into_body();
                             let mut bytes = Vec::new();
@@ -2371,10 +2398,14 @@ pub(crate) mod tests {
                                 bytes.extend_from_slice(&chunk);
                             }
                             let incarnation = case.starts_with("incarnation-");
+                            let name = original.as_ref().and_then(|claim| claim["providerAddress"].as_str()).unwrap_or("nh-keplbp5c6sa3ohuf");
+                            let workspace = original.as_ref().and_then(|claim| claim["providerWorkspace"].as_str()).unwrap_or("original-workspace");
+                            let incarnation_id = original.as_ref().and_then(|claim| claim["sandboxRuntimeId"].as_str()).unwrap_or("sbxi_019af584-1234-7abc-8123-456789abcdef");
+                            let epoch_id = original.as_ref().and_then(|claim| claim["originHostEpochId"].as_str()).unwrap_or("hepoch_019af584-1234-7abc-8123-456789abcdef");
                             if matches!(method.as_str(), "GetSandbox" | "DeleteSandbox") {
                                 // Check the original native lookup key independently of the adapter.
                                 let (name, workspace): (&[u8], &[u8]) = if incarnation {
-                                    (b"nh-keplbp5c6sa3ohuf", b"original-workspace")
+                                    (name.as_bytes(), workspace.as_bytes())
                                 } else {
                                     (b"sandbox-one", b"default")
                                 };
@@ -2389,8 +2420,8 @@ pub(crate) mod tests {
                             }
                             if incarnation && method == "CreateSandbox" {
                                 let payload = &bytes[5..];
-                                assert_eq!(fixture_proto_values(payload, 0x12), [b"nh-keplbp5c6sa3ohuf".as_slice()]);
-                                assert_eq!(fixture_proto_values(payload, 0x3a), [fixture_proto_field(0x0a, b"original-workspace").as_slice()], "Create must use the original workspace, not the current default");
+                                assert_eq!(fixture_proto_values(payload, 0x12), [name.as_bytes()]);
+                                assert_eq!(fixture_proto_values(payload, 0x3a), [fixture_proto_field(0x0a, workspace.as_bytes()).as_slice()], "Create must use the original workspace, not the current default");
                                 let labels = fixture_proto_values(payload, 0x1a);
                                 assert_eq!(labels.len(), 2);
                                 let labels: std::collections::HashMap<_, _> = labels.into_iter().map(|label| {
@@ -2398,15 +2429,15 @@ pub(crate) mod tests {
                                     let value = fixture_proto_values(label, 0x12)[0];
                                     (key, value)
                                 }).collect();
-                                assert_eq!(labels.get(b"openkit.dev/sbxi".as_slice()).copied(), Some(b"sbxi_019af584-1234-7abc-8123-456789abcdef".as_slice()));
-                                assert_eq!(labels.get(b"openkit.dev/hepoch".as_slice()).copied(), Some(b"hepoch_019af584-1234-7abc-8123-456789abcdef".as_slice()));
+                                assert_eq!(labels.get(b"openkit.dev/sbxi".as_slice()).copied(), Some(incarnation_id.as_bytes()));
+                                assert_eq!(labels.get(b"openkit.dev/hepoch".as_slice()).copied(), Some(epoch_id.as_bytes()));
                             }
                             if incarnation && method == "ListSandboxes" {
                                 let mut payload = vec![0x08, 1];
                                 if bytes.windows(9).any(|window| window == b"next-page") {
                                     payload.extend(fixture_proto_field(0x12, b"next-page"));
                                 }
-                                payload.extend(fixture_proto_field(0x22, &fixture_proto_field(0x0a, b"original-workspace")));
+                                payload.extend(fixture_proto_field(0x22, &fixture_proto_field(0x0a, workspace.as_bytes())));
                                 let mut expected = vec![0];
                                 expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
                                 expected.extend_from_slice(&payload);
@@ -2425,10 +2456,10 @@ pub(crate) mod tests {
                             let (code, payload) = match method.as_str() {
                                 "ListSandboxes" if case == "incarnation-create-held" => ("0", Vec::new()),
                                 "ListSandboxes" if incarnation && !next_page => ("0", fixture_proto_field(0x12, b"next-page")),
-                                "ListSandboxes" if incarnation => ("0", incarnation_response(case)),
+                                "ListSandboxes" if incarnation => ("0", incarnation_response(case, original.as_ref())),
                                 "GetSandbox" if case == "incarnation-create-held" || (incarnation && absent) => ("5", Vec::new()),
-                                "GetSandbox" if incarnation => ("0", incarnation_response(case)),
-                                "CreateSandbox" if incarnation => ("0", incarnation_response(case)),
+                                "GetSandbox" if incarnation => ("0", incarnation_response(case, original.as_ref())),
+                                "CreateSandbox" if incarnation => ("0", incarnation_response(case, original.as_ref())),
                                 "ExecSandbox" if case == "start-unavailable" => ("14", Vec::new()),
                                 "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
                                 "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", "sandbox-one", 2)),

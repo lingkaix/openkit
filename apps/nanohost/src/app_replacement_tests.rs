@@ -1,4 +1,4 @@
-//! App replacement through the native Core listener, resident shim, and NanoHost session owner.
+//! Runtime replacement and provider claims through real Native owners and the SDK.
 
 use crate::credential_slots::{
     CredentialSelectionContext, CredentialSlot, SlotPairPaths, SlotWriteMaterial,
@@ -110,6 +110,234 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
     });
 }
 
+/// Actual admitted Native setup and public transitions used by the SDK seam tests.
+/// The mapping-only collision fault follows A4.8; no canonical record or result is fabricated.
+const NATIVE_PROVIDER_FIXTURE: &str = r###"// Native-to-SDK fixture; all values below are non-secret test premises.
+// Uses the existing admitted owners and real fresh baselines. All values are non-secret fixtures.
+import assert from 'node:assert/strict';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
+const [core, root, collisionMode] = process.argv.slice(2);
+const load = (path) => import(pathToFileURL(join(core, 'src', path + '.ts')).href);
+const require = createRequire(join(core, 'package.json'));
+const Database = require('better-sqlite3');
+// Same v1-preimage-only fault as the accepted A4.8 witness; identity entropy and SQL stay real.
+const collisionProbe = new SharedArrayBuffer(10 + 41 + 41);
+if (collisionMode) {
+ const threads = require('node:worker_threads');
+ const Worker = threads.Worker;
+ threads.Worker = class extends Worker {
+  constructor(filename, options) {
+   super(`
+    const {workerData} = require('node:worker_threads');
+    const crypto = require('node:crypto');
+    const createHash = crypto.createHash;
+    const domain = Buffer.from('openkit/openshell-sandbox-name/v1\\0', 'ascii');
+    crypto.createHash = function(algorithm, ...options) {
+     const hash = createHash.call(this, algorithm, ...options);
+     if (algorithm !== 'sha256') return hash;
+     const update = hash.update, digest = hash.digest;
+     let bytes = Buffer.alloc(0);
+     hash.update = function(data, encoding) {
+      if (bytes !== null) {
+       const part = typeof data === 'string' ? Buffer.from(data, encoding) : Buffer.from(data);
+       bytes = bytes.length + part.length <= domain.length + 41 ? Buffer.concat([bytes, part]) : null;
+      }
+      return update.call(this, data, encoding);
+     };
+     hash.digest = function(encoding) {
+      const result = digest.call(this);
+      if (bytes?.length === domain.length + 41 && bytes.subarray(0, domain.length).equals(domain)) {
+       const id = bytes.subarray(domain.length);
+       const first = Buffer.from(workerData.probe, 10, 41), prefix = Buffer.from(workerData.probe, 0, 10);
+       if (first[0] === 0) { id.copy(first); result.copy(prefix, 0, 0, 10); }
+       else if (!first.equals(id)) { id.copy(Buffer.from(workerData.probe, 51, 41)); }
+       prefix.copy(result, 0);
+      }
+      return encoding ? result.toString(encoding) : result;
+     };
+     return hash;
+    };
+    require('node:module').syncBuiltinESMExports();
+    if (workerData.script) eval(workerData.script);
+    else import(workerData.entry);
+   `, { ...options, eval: true, workerData: { entry: options?.eval ? undefined : typeof filename === 'string' ? pathToFileURL(filename).href : filename.href, script: options?.eval ? filename : undefined, probe: collisionProbe } });
+  }
+ };
+ syncBuiltinESMExports();
+}
+const { openCoreDb, openWorkspaceDb, serverStoragePath } = await load('storage/db');
+const { applyMigrations, applyScopedMigrations } = await load('storage/migrate');
+const { openAdmittedTestNanoHost } = await load('test-support/admitted-nanohost');
+const { getControlStoreWorkerClient, shutdownControlStoreWorkerClient } = await load('storage/control-store-worker-client');
+const { nativeProductScope } = await load('storage/workspace-file-records');
+const { testEntityId } = await load('test-support/entity-ids');
+const { ensureLocalUser } = await load('test-support/local-user');
+const { recordWorkspaceOwnerMembership } = await load('workspace-membership');
+const { createTestQueueEntry } = await load('test-support/scheduler-admissions');
+const { createSchedulerExecutionAttempt, requireSchedulerExecutionAttempt } = await load('runtime/execution-attempt-records');
+const { prepareWorkerStorageContributor, getWorkerStoragePlacement, listHeldWorkerStoragePlacements, getWorkerStorageBinding } = await load('runtime/worker-storage-binding-records');
+const { bindWorkerStoragePlacementNativeId, createAndReserveWorkerStorageAttachment } = await load('runtime/worker-storage-bindings');
+const { getNanoHostRuntimeTarget } = await load('runtime/nanohost-runtime-target-records');
+const coreDb = openCoreDb(root);
+applyMigrations(coreDb);
+let admitted = await openAdmittedTestNanoHost(coreDb);
+const path = serverStoragePath(root, 'nanohost');
+const now = '2026-11-20T00:00:00.000Z';
+const workspaceId = testEntityId('ws', 'a5-native-workspace');
+const threadId = testEntityId('th', 'a5-native-thread');
+const userId = ensureLocalUser(coreDb);
+recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
+const workspace = openWorkspaceDb(root, workspaceId);
+applyScopedMigrations(workspace);
+workspace.sqlite.close();
+const targetId = 'a5-original-target';
+const epoch = testEntityId('hepoch', 'a5-native-epoch');
+const setup = new Database(path, { fileMustExist: true });
+setup.prepare(`INSERT INTO nanohost_runtime_targets (
+ target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+ ready, fresh_empty, physical_epoch, observed_at, slot_count
+) VALUES (?, ?, 'a5-fixture-deployment', 1, 1, 1, 1, ?, ?, 1)`)
+ .run(targetId, testEntityId('host', 'a5-native-host'), epoch, now);
+setup.close();
+const entry = await createTestQueueEntry(coreDb, {
+ workspaceId, threadId, backendId: 'nanohost', queueEntryId: 'a5-original-queue',
+ requestedAgentId: 'agent_worker', text: 'Reserve the original A5 provider claim.',
+ triggerActor: { kind: 'user', id: userId }, turnId: testEntityId('tu', 'a5-native-turn'),
+});
+const attempt = createSchedulerExecutionAttempt(coreDb, { entry, preparationInput: { admission: entry } });
+const storageRef = testEntityId('wst', 'a5-native-storage');
+const facts = {
+ kind: 'create-and-reserve', storageRef, expectedRevision: 1,
+ agentSessionId: testEntityId('as', 'a5-native-session'), deploymentId: 'a5-fixture-deployment',
+ layout: { family: 'openkit-worker', version: '1', uid: 1000, gid: 1000, workingDirectory: '/workspace', platform: { architecture: 'amd64', os: 'linux' }, targets: [{ target: '/workspace' }] },
+ now, purpose: 'work', responsibleUserId: userId, runtimeTargetId: targetId, threadId, workspaceId,
+};
+const contributor = prepareWorkerStorageContributor({ storageRef, workspaceId, contributors: [] }, { ...facts, authorizeContributor: () => true }, now, 1);
+const placement = {
+ target: { identityId: testEntityId('host', 'a5-native-host'), deploymentId: 'a5-fixture-deployment', connectionGeneration: 1, originHostEpochId: epoch },
+ createAttemptId: attempt.attemptId, createOperationId: 'a5-original-create',
+ createPayloadDigest: 'sha256:' + 'a'.repeat(64), createPrincipalRef: 'a5-fixture-principal',
+ createDeadline: '2026-11-20T01:00:00.000Z', providerGatewayRef: 'a5-original-gateway',
+ providerWorkspace: 'original-workspace', providerMappingVersion: 1,
+ providerRequestUuid: '00000000-0000-4000-8000-000000000001',
+ projection: { sandboxBindingRef: 'a5-original-binding', sandboxIntegrationBindingRef: 'a5-original-integration', sandboxCompatibilityKey: 'sha256:' + 'b'.repeat(64), imageDigest: 'sha256:' + 'c'.repeat(64), environmentClass: 'shared-worker', maxOpenSessions: 64, maxHarnesses: 8, maxActiveTurns: 1 },
+};
+const reserved = await admitted.value.owner.writeStorageAttachment({ ...facts, authorizedContributorRefs: [contributor.contributorRef], placement }, {
+ attemptId: attempt.attemptId,
+ verifyBeforePost: () => requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+});
+/** Rejoins the actual acknowledged owners after every joined worker shutdown. */
+async function reopen() {
+ await shutdownControlStoreWorkerClient();
+ admitted = await openAdmittedTestNanoHost(coreDb);
+ const scope = nativeProductScope(root, { kind: 'workspace', workspaceId });
+ await getControlStoreWorkerClient().open({ database: `workspace:${scope.path}`, path: scope.path, dataRoot: root, create: false, initialize: 'workspace', productOwner: scope.owner, contentMount: scope.contentMount });
+}
+/** Reads original-key and held-namespace facts independently from the retained Native bytes. */
+function observe() {
+ const reader = new Database(path, { readonly: true, fileMustExist: true });
+ try {
+  const original = getWorkerStoragePlacement({ sqlite: reader }, { createAttemptId: attempt.attemptId });
+  assert(original);
+  const held = listHeldWorkerStoragePlacements({ sqlite: reader }, original);
+  assert.equal(held.length, 1);
+  return { original, held, binding: getWorkerStorageBinding({ sqlite: reader }, { storageRef }) };
+ } finally { reader.close(); }
+}
+const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n');
+await reopen();
+emit({ stage: 'reserved-reopened', ...observe() });
+for await (const line of createInterface({ input: process.stdin })) {
+ const command = JSON.parse(line);
+ if (command.kind === 'bind-native') {
+  const original = observe().original;
+  await bindWorkerStoragePlacementNativeId(coreDb, { original, providerNativeId: command.nativeId }, {
+   attemptId: attempt.attemptId, read: admitted.value.owner.read, write: admitted.value.owner.writeStorageAttachment,
+  });
+  await reopen();
+  emit({ stage: 'bound-reopened', ...observe() });
+ } else if (command.kind === 'mark-unknown') {
+  await admitted.value.owner.writeStorageAttachment({ kind: 'mark-unknown', storageRef, expectedRevision: reserved.revision, attachmentGeneration: reserved.attachmentGeneration, now }, {
+   attemptId: attempt.attemptId, verifyBeforePost: () => requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+  });
+  await reopen();
+  emit({ stage: 'unknown-reopened', ...observe() });
+ } else if (command.kind === 'collide') {
+  assert(collisionMode);
+  const first = observe().original;
+  await shutdownControlStoreWorkerClient();
+  const secondTargetId = 'a5-collision-target';
+  const secondEpoch = testEntityId('hepoch', 'a5-collision-epoch');
+  const setup = new Database(path, { fileMustExist: true });
+  setup.prepare('UPDATE nanohost_runtime_targets SET ready = 0 WHERE target_id = ?').run(targetId);
+  setup.prepare(`INSERT INTO nanohost_runtime_targets (target_id,identity_id,deployment_id,connection_generation,predecessor_fenced,ready,fresh_empty,physical_epoch,observed_at,slot_count) VALUES (?,?,'a5-collision-deployment',2,1,1,1,?,?,1)`)
+   .run(secondTargetId, testEntityId('host', 'a5-collision-host'), secondEpoch, now);
+  const target = getNanoHostRuntimeTarget({ sqlite: setup }, secondTargetId);
+  setup.close();
+  await reopen();
+  const secondThread = testEntityId('th', 'a5-collision-thread');
+  const entry = await createTestQueueEntry(coreDb, { workspaceId, threadId: secondThread, backendId: 'nanohost', queueEntryId: 'a5-collision-queue', requestedAgentId: 'agent_worker', text: 'Reserve the distinct A5 collision contender.', triggerActor: { kind: 'user', id: userId }, turnId: testEntityId('tu', 'a5-collision-turn') });
+  const secondAttempt = createSchedulerExecutionAttempt(coreDb, { entry, preparationInput: { admission: entry } });
+  let secondStorageRef, posts = 0, refusal;
+  const { target: _target, createAttemptId: _attempt, ...originalPlacement } = placement;
+  const { kind: _kind, storageRef: _storage, expectedRevision: _revision, ...secondFacts } = facts;
+  try {
+   await createAndReserveWorkerStorageAttachment(coreDb, { ...secondFacts, agentSessionId: testEntityId('as', 'a5-collision-session'), runtimeTargetId: secondTargetId, deploymentId: 'a5-collision-deployment', threadId: secondThread, authorizeContributor: () => true }, {
+    attemptId: secondAttempt.attemptId, target, read: admitted.value.owner.read,
+    write: (input, authority) => { assert.equal(input.kind, 'create-and-reserve'); posts++; secondStorageRef = input.storageRef; return admitted.value.owner.writeStorageAttachment(input, authority); },
+    placement: { ...originalPlacement, createOperationId: 'a5-collision-create', createPayloadDigest: 'sha256:' + 'd'.repeat(64), providerRequestUuid: '00000000-0000-4000-8000-000000000002', projection: { ...placement.projection, sandboxBindingRef: 'a5-collision-binding', sandboxIntegrationBindingRef: 'a5-collision-integration' } },
+    authorizeContributor: () => true, isCurrentAttempt: () => requireSchedulerExecutionAttempt(coreDb, secondAttempt.attemptId).phase === 'open',
+   });
+  } catch (error) { refusal = error.code ?? 'unavailable'; }
+  await shutdownControlStoreWorkerClient();
+  const reader = new Database(path, { readonly: true, fileMustExist: true });
+  const heldCount = reader.prepare('SELECT count(*) AS count FROM sandbox_runtime_records WHERE release_proof_ref IS NULL').get().count;
+  const original = getWorkerStoragePlacement({ sqlite: reader }, { createAttemptId: attempt.attemptId });
+  const secondClaimCount = reader.prepare('SELECT count(*) AS count FROM sandbox_runtime_records WHERE create_attempt_id = ?').get(secondAttempt.attemptId).count;
+  const secondBinding = getWorkerStorageBinding({ sqlite: reader }, { storageRef: secondStorageRef });
+  const held = heldCount === 1 ? listHeldWorkerStoragePlacements({ sqlite: reader }, original) : null;
+  reader.close();
+  emit({ stage: 'collision-reopened', original, held, heldCount, secondClaimCount, secondBinding, secondStorageRef, posts, refusal, contender: Buffer.from(collisionProbe, 51, 41).toString('ascii'), secondEpoch });
+ } else if (command.kind === 'close') {
+  await shutdownControlStoreWorkerClient();
+  coreDb.sqlite.close();
+  emit({ stage: 'closed' });
+  break;
+ } else { throw new Error('Unowned fixture operation'); }
+}
+await shutdownControlStoreWorkerClient();
+if (coreDb.sqlite.open) coreDb.sqlite.close();
+"###;
+
+/// Borrows only the original admitted reader's real held namespace projection.
+fn native_claim_rows(snapshot: &Value) -> Vec<crate::openshell_address::IncarnationRow<'_>> {
+    snapshot["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|claim| crate::openshell_address::IncarnationRow {
+            scope: crate::openshell_address::ProviderScope {
+                gateway: claim["providerGatewayRef"].as_str().unwrap(),
+                workspace: claim["providerWorkspace"].as_str().unwrap(),
+                host_epoch: claim["originHostEpochId"].as_str().unwrap(),
+            },
+            incarnation: claim["sandboxRuntimeId"].as_str().unwrap(),
+            mapping_version: claim["providerMappingVersion"]
+                .as_u64()
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            create_intent: claim["createOperationId"].as_str().unwrap(),
+            native_id: claim["providerNativeId"].as_str(),
+            attachment_generation: claim["writerGeneration"].as_u64().unwrap(),
+            stopped: false,
+        })
+        .collect()
+}
+
 const BINDING: &str = "app-replacement-idle-sandbox";
 const DEADLINE: Duration = Duration::from_secs(15);
 
@@ -137,6 +365,49 @@ struct AppPeer {
 }
 
 impl AppPeer {
+    /// Starts the real admitted Native owner fixture without changing an A4 source path.
+    fn start_native(core: &Path, root: &Path, collision: bool) -> Self {
+        let script = root.join("native-provider-fixture.mts");
+        std::fs::write(&script, NATIVE_PROVIDER_FIXTURE).unwrap();
+        let data = root.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let mut command = Command::new("node");
+        command
+            .arg("--import")
+            .arg(core.join("node_modules/tsx/dist/loader.mjs"))
+            .arg(script)
+            .arg(core)
+            .arg(data);
+        if collision {
+            command.arg("collision");
+        }
+        let mut process = command
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(process.stdout.take().unwrap()).lines();
+        Self { process, lines }
+    }
+
+    /// Joins an actual Native commit/reopen observation before the next SDK effect.
+    async fn native_request(&mut self, command: Value, stage: &str) -> Value {
+        let mut bytes = serde_json::to_vec(&command).unwrap();
+        bytes.push(b'\n');
+        self.process
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&bytes)
+            .await
+            .unwrap();
+        let result = self.observation(stage).await;
+        assert_eq!(result["stage"], stage);
+        result
+    }
+
     fn start(core: &Path, root: &Path, port: Option<u16>) -> Self {
         let mut command = Command::new("node");
         command
@@ -165,6 +436,73 @@ impl AppPeer {
             .unwrap_or_else(|| panic!("App exited before observation at {stage}"));
         serde_json::from_str(&line).unwrap_or_else(|_| panic!("invalid App observation at {stage}"))
     }
+}
+
+/// A4.8's real occupied contender grants no Rust provider capability or second SDK Create.
+#[test]
+fn a5_native_collision_reopen_keeps_second_create_from_the_sdk() {
+    use crate::openshell_address::{AddressError, BoundAddress};
+    use crate::openshell_client::tests::{incarnation_gateway_fixture, on_create_fixture_stack};
+
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let root = FixtureRoot(std::env::temp_dir().join(format!("openkit-a5-collision-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
+            std::fs::create_dir(&root.0).unwrap();
+            let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
+            let mut native = AppPeer::start_native(&core, &root.0, true);
+            let initial = native.observation("reserved-reopened").await;
+            assert_eq!(initial["stage"], "reserved-reopened");
+            let original = &initial["original"];
+            assert!(original["providerNativeId"].is_null());
+            assert!(original["releaseProofRef"].is_null());
+            let (sdk, receiver) = incarnation_gateway_fixture("incarnation-create-held", original).await;
+            let mut client = crate::openshell_client::NanoHostOpenShellClient::new("fixture-original-route".into(), PathBuf::new());
+            client.bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap()).unwrap();
+            client.fixture_client(sdk);
+            let mut rows = native_claim_rows(&initial);
+            let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
+            assert_eq!(bound.name(), original["providerAddress"].as_str().unwrap());
+            let mut create = Box::pin(client.create_incarnation(&bound, original["createOperationId"].as_str().unwrap(), openshell_sdk::SandboxSpec {
+                image: Some("fixture-image".into()), ..Default::default()
+            }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120)));
+            tokio::time::timeout(DEADLINE, async {
+                loop {
+                    tokio::select! {
+                        _ = &mut create => panic!("the actual first Create reply must remain held"),
+                        () = tokio::task::yield_now() => {}
+                    }
+                    if receiver.calls.lock().unwrap().iter().any(|(method, _)| method == "CreateSandbox") { break; }
+                }
+            }).await.expect("first SDK Create must be received before recording unknown");
+            let unknown = native.native_request(serde_json::json!({"kind":"mark-unknown"}), "unknown-reopened").await;
+            assert_eq!(unknown["binding"]["state"], "unknown");
+            assert_eq!(unknown["original"], *original);
+            let conflict = native.native_request(serde_json::json!({"kind":"collide"}), "collision-reopened").await;
+            assert_eq!(conflict["heldCount"], 1, "only the original reservation may be committed");
+            assert_eq!(conflict["secondClaimCount"], 0);
+            assert_eq!(conflict["refusal"], "occupied");
+            assert_eq!(conflict["posts"], 1);
+            assert!(conflict["secondBinding"].is_null());
+            assert_ne!(conflict["secondStorageRef"], original["storageRef"]);
+            assert_ne!(conflict["secondEpoch"], original["originHostEpochId"]);
+            assert_ne!(conflict["contender"], original["sandboxRuntimeId"]);
+            assert_eq!(conflict["original"], *original);
+            let mut held = native_claim_rows(&conflict);
+            let contender = conflict["contender"].as_str().unwrap();
+            assert!(contender.starts_with("sbxi_") && contender.len() == 41);
+            assert!(conflict["secondStorageRef"].as_str().unwrap().starts_with("wst_"));
+            let mut scope = held[0].scope;
+            scope.host_epoch = conflict["secondEpoch"].as_str().unwrap();
+            assert!(matches!(BoundAddress::from_rows(scope, &mut held, contender), Err(AddressError::Conflict)), "the refused real contender must have no provider capability");
+            let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+            assert_eq!(methods, ["CreateSandbox"], "the SDK must receive only the original Create, not the conflicting contender");
+            drop(create);
+            native.native_request(serde_json::json!({"kind":"close"}), "closed").await;
+            assert!(native.process.wait().await.unwrap().success());
+            receiver.peer.abort();
+            let _ = receiver.peer.await;
+        });
+    });
 }
 
 /// Keeps one NanoHost loop, Epoch, and real idle Worker shim across a SIGTERM and fresh Core process.
