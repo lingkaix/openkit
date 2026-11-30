@@ -13,6 +13,7 @@ import {
   RotateNanoHostTransportTokenRequestSchema,
   RotateNanoHostTransportTokenResponseSchema,
 } from './nanohost.js';
+import { NANOHOST_OPERATION_DEFINITIONS } from './nanohost-operations.js';
 
 /**
  * S-2b-1 predicate start: NanoHost transport token class / schema surface.
@@ -108,7 +109,7 @@ describe('NanoHost safe-sink App API schemas', () => {
       predecessorFenced: true,
       ready: true,
       freshEmpty: true,
-      physicalEpoch: '0123456789abcdef'.repeat(4),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-456789abcdef',
       observedAt: '2026-08-15T01:02:03.000Z',
     });
 
@@ -135,7 +136,7 @@ describe('NanoHost safe-sink App API schemas', () => {
     ).toThrow();
   });
 
-  it('requires an explicit nullable physical Epoch with exact lowercase SHA-256 syntax', () => {
+  it('requires an explicit nullable physical Epoch with canonical typed UUIDv7 syntax', () => {
     const observation = {
       identityId: 'integration_nanohost_primary',
       deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
@@ -145,7 +146,7 @@ describe('NanoHost safe-sink App API schemas', () => {
       freshEmpty: true,
       observedAt: '2026-08-15T01:02:03.000Z',
     };
-    const physicalEpoch = '0123456789abcdef'.repeat(4);
+    const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-456789abcdef';
     expect(
       NanoHostRuntimeTargetStatusResponseSchema.parse({ ...observation, physicalEpoch })
     ).toEqual({ ...observation, physicalEpoch });
@@ -177,6 +178,50 @@ describe('NanoHost safe-sink App API schemas', () => {
         `invalid physical Epoch: ${JSON.stringify(invalid)}`
       ).toBe(false);
     }
+  });
+
+  it('C1.1 changes the existing operation to canonical typed runtime epochs', () => {
+    const operation = NANOHOST_OPERATION_DEFINITIONS['nanohost.runtime-target'];
+    const observation = {
+      identityId: 'host_019af584-8888-7abc-8123-456789abcdef',
+      deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
+      connectionGeneration: 3,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      observedAt: '2026-08-15T01:02:03.000Z',
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-456789abcdef',
+    };
+    expect(operation.outputSchema.parse(observation)).toEqual(observation);
+    for (const physicalEpoch of [
+      'a'.repeat(64),
+      `hepoch_${'a'.repeat(64)}`,
+      observation.physicalEpoch.replace('hepoch_', 'host_'),
+      observation.physicalEpoch.replace('-7abc-', '-4abc-'),
+      observation.physicalEpoch.replace('-8123-', '-c123-'),
+      observation.physicalEpoch.toUpperCase(),
+      null,
+    ]) {
+      expect(operation.outputSchema.safeParse({ ...observation, physicalEpoch }).success).toBe(
+        false
+      );
+    }
+    const unready = { ...observation, ready: false, freshEmpty: false, physicalEpoch: null };
+    expect(operation.outputSchema.parse(unready)).toEqual(unready);
+    expect(operation.outputSchema.safeParse({ ...observation, ready: false }).success).toBe(false);
+    expect(operation).toMatchObject({
+      binding: 'json',
+      successStatus: 200,
+      mutating: false,
+      credentials: ['local-user', 'user-session', 'deployment-administrator'],
+      scope: { kind: 'server' },
+      target: { kind: 'configured-runtime-target' },
+      policyOperation: 'api.call',
+    });
+    expect(operation.inputSchema.parse({})).toEqual({});
+    expect(operation.inputSchema.safeParse({ identityId: observation.identityId }).success).toBe(
+      false
+    );
   });
 
   it('keeps configured identity, deployment, and filesystem targets out of App API input', () => {

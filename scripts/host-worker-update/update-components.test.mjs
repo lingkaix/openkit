@@ -189,7 +189,10 @@ async function fixture(t) {
     identityId: 'configured-host',
     deploymentId: 'dep_0190f4c8-0000-7000-8000-000000000001',
     connectionGeneration: phase === 'old' ? 7 : 8,
-    physicalEpoch: (phase === 'old' ? 'a' : 'b').repeat(64),
+    physicalEpoch:
+      phase === 'old'
+        ? 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa'
+        : 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
     predecessorFenced: true,
     ready: true,
     freshEmpty: true,

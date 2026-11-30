@@ -574,7 +574,7 @@ it('closes native NanoHost effect delivery after real Token verification and phy
     mayCarryWork: true,
   });
   expect(authority.authoritativeGeneration(token.identityId)).toBe(1);
-  const physicalEpoch = randomBytes(32).toString('hex');
+  const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-456789abcdef';
   expect((await post('/api/nanohost/transport/session/readiness', { physicalEpoch })).status).toBe(
     204
   );

@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { test } from 'node:test';
@@ -1830,6 +1831,130 @@ test('credential.delete removes only the selected named slot', async () => {
   calls.length = 0;
   assert.deepEqual(operation.handler({ credentialStore, endpoint }, {}), { deleted: true });
   assert.deepEqual(calls, [['endpoint', { baseUrl: endpoint }]]);
+});
+
+test('C1.5 the in-place typed response agrees across source CLI, bundled CLI and OpenAPI', async () => {
+  const id = 'nanohost.runtime-target';
+  for (const executable of [sourceCliPath, cliPath]) {
+    const result = await runCli(['ops', 'describe', id], {}, '{}', [], undefined, executable);
+    assert.equal(result.code, 0, 'The current CLI must discover the existing operation');
+    const description = JSON.parse(result.stdout).data;
+    assert.equal(description.id, id);
+    assert.equal(description.mutating, false);
+    assert.equal(description.inputSchema.additionalProperties, false);
+    assert.deepEqual(description.inputSchema.properties, {});
+    const data = {
+      identityId: 'host_019af584-8888-7abc-8123-456789abcdef',
+      deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-456789abcdef',
+      observedAt: '2026-08-15T01:02:03.000Z',
+    };
+    const fetchStub = commandModule(`globalThis.fetch = async (url) => {
+      if (url !== 'http://nanocore.example/api/app/operations/${id}') throw new Error('Noncanonical status route');
+      return new Response(${JSON.stringify(JSON.stringify(data))}, {headers: {'content-type': 'application/json'}});
+    };`);
+    const read = await runCli(
+      ['ops', 'call', id, '--input', '-'],
+      {
+        OPENKIT_NANOCORE_URL: 'http://nanocore.example',
+        OPENKIT_NANOCORE_TOKEN: '',
+      },
+      '{}',
+      [fetchStub],
+      undefined,
+      executable
+    );
+    assert.equal(read.code, 0, 'The CLI must accept the typed response on the existing operation');
+    assert.deepEqual(JSON.parse(read.stdout).data, data);
+  }
+  const api = JSON.parse(
+    readFileSync(join(repoRoot, 'apps/nanocore/openapi/app-api.openapi.json'), 'utf8')
+  );
+  const operation = api.paths[`/api/app/operations/${id}`].post;
+  assert.equal(operation.operationId, id);
+  const output = operation.responses['200'].content['application/json'].schema.$ref
+    .split('/')
+    .at(-1);
+  assert.deepEqual(
+    api.components.schemas[output],
+    z.toJSONSchema(appSchemas.OPERATION_REGISTRY[id].outputSchema, { io: 'output' })
+  );
+});
+
+test('C1.6 root selection works in a depth-one checkout', (t) => {
+  const root = repoRoot;
+  const clone = mkdtempSync(join(tmpdir(), 'operation-shallow-root-'));
+  t.after(() => rmSync(clone, { recursive: true, force: true }));
+  execFileSync('git', ['clone', '--quiet', '--depth=1', new URL(root, 'file:').href, clone], {
+    stdio: 'pipe',
+  });
+  symlinkSync(join(root, 'node_modules'), join(clone, 'node_modules'), 'dir');
+  // Exercise current product bytes without giving the shallow checkout historical authority.
+  for (const path of [
+    'tests/nanohost-runtime-target-stability.test.mjs',
+    'scripts/validate-operation-stability.mjs',
+    'scripts/operation-stability.json',
+    'release-notes/v0.2.0-breaking-list.txt',
+    'release-notes/v0.2.0.md',
+  ]) {
+    if (existsSync(join(root, path))) cpSync(join(root, path), join(clone, path));
+    else rmSync(join(clone, path), { force: true });
+  }
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = execFileSync(
+    process.execPath,
+    [
+      '--test',
+      '--test-concurrency=1',
+      '--test-name-pattern=^C1.6 checks current published rows',
+      join(clone, 'tests/nanohost-runtime-target-stability.test.mjs'),
+    ],
+    { cwd: clone, stdio: 'pipe', encoding: 'utf8', env }
+  );
+  assert.match(result, /C1\.6 checks current published rows/);
+  assert.match(result, /(?:#|ℹ) pass 1(?:\r?\n|$)/);
+});
+
+test('C1.5 runtime and generated OpenAPI agree on all four readiness/epoch combinations', () => {
+  const api = JSON.parse(
+    readFileSync(join(repoRoot, 'apps/nanocore/openapi/app-api.openapi.json'), 'utf8')
+  );
+  const ref = api.paths['/api/app/operations/nanohost.runtime-target'].post.responses[
+    '200'
+  ].content['application/json'].schema.$ref
+    .split('/')
+    .at(-1);
+  const { default: Ajv2020 } = createRequire(
+    new URL('../apps/nanocore/package.json', import.meta.url)
+  )('ajv/dist/2020.js');
+  const ajv = new Ajv2020({ strict: false, formats: { 'date-time': true } });
+  const validate = ajv.compile(api.components.schemas[ref]);
+  const common = {
+    identityId: 'host_019af584-8888-7abc-8123-456789abcdef',
+    deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
+    connectionGeneration: 1,
+    predecessorFenced: true,
+    freshEmpty: true,
+    observedAt: '2026-08-15T01:02:03.000Z',
+  };
+  for (const [ready, physicalEpoch, accepted] of [
+    [true, 'hepoch_019af584-8888-7abc-8123-456789abcdef', true],
+    [false, null, true],
+    [true, null, false],
+    [false, 'hepoch_019af584-8888-7abc-8123-456789abcdef', false],
+  ]) {
+    const input = { ...common, ready, physicalEpoch };
+    assert.equal(
+      appSchemas.NanoHostRuntimeTargetStatusResponseSchema.safeParse(input).success,
+      accepted
+    );
+    assert.equal(validate(input), accepted);
+  }
 });
 
 test('catalog search is concise and describe returns one machine-readable input contract', async () => {

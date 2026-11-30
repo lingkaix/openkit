@@ -885,7 +885,7 @@
     "nanohost.runtime-target": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:538ff5f1e60d81e991bd363a0a64aac1bbc7687ba6f0ec4f23a28eb5592ff9d2"
+      "digest": "sha256:629d9b99e4711c4b73be3cf11eb5822cdb263152a2439a6c72eca3be8da77c81"
     },
     "nanohost.token-issue": {
       "stability": "release-coupled",

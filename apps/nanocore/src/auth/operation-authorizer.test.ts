@@ -2657,7 +2657,7 @@ describe('canonical administration Workspace admission', () => {
         predecessorFenced: true,
         ready: true,
         freshEmpty: true,
-        physicalEpoch: null,
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-456789abcdef',
         observedAt: '2026-10-05T00:00:00.000Z',
       };
       const execute = vi.fn(() => expected);
