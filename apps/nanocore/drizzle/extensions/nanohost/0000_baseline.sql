@@ -330,8 +330,6 @@ CREATE UNIQUE INDEX `sandbox_runtime_records_attempt_idx` ON `sandbox_runtime_re
 --> statement-breakpoint
 CREATE UNIQUE INDEX `sandbox_runtime_records_held_volume_idx` ON `sandbox_runtime_records` (`storage_ref`) WHERE `release_proof_ref` IS NULL;
 --> statement-breakpoint
-CREATE UNIQUE INDEX `sandbox_runtime_records_held_target_idx` ON `sandbox_runtime_records` (`runtime_target_id`) WHERE `release_proof_ref` IS NULL;
---> statement-breakpoint
 CREATE UNIQUE INDEX `sandbox_runtime_records_held_address_idx` ON `sandbox_runtime_records` (`provider_gateway_ref`,`provider_workspace`,`provider_address`) WHERE `release_proof_ref` IS NULL;
 --> statement-breakpoint
 CREATE UNIQUE INDEX `sandbox_runtime_records_binding_idx` ON `sandbox_runtime_records` (`sandbox_binding_ref`);
