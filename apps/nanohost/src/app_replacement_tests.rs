@@ -55,6 +55,11 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
                 assert_eq!(held["state"], "attached");
                 assert_eq!(held["attachment"]["sandboxId"], address);
                 assert_eq!(held["attachment"]["generation"], 1);
+                let assert_writer_held = |observed: Value| {
+                    // Live capacity can change independently of this writer's retained attachment.
+                    assert_eq!(observed["state"], held["state"]);
+                    assert_eq!(observed["attachment"], held["attachment"]);
+                };
                 coordinator.fixture_invalidation_reports(&root.0);
                 let tls = ProviderTlsFixture::new();
                 let budget = Duration::from_secs(20);
@@ -129,8 +134,14 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
                     (&bound, None),
                 );
                 assert!(matches!(result, Err(LifecycleEffectError::Epoch(EpochFault::MemberExited(None)))));
-                assert_eq!(coordinator.inspect_storage(storage_ref, 1), held);
+                assert_writer_held(coordinator.inspect_storage(storage_ref, 1));
                 assert!(root.0.join("fence-started").exists());
+                assert_eq!(std::fs::read(&retained).unwrap(), b"original bytes");
+                drop(coordinator);
+                let reopened = crate::persistent_volume::tests::test_store(&root.0.join("volumes"));
+                assert_writer_held(reopened.inspect(storage_ref, 1));
+                assert_eq!(std::fs::read(&retained).unwrap(), b"original bytes");
+                assert_eq!(receiver.delete_arrivals(), 0, "unknown Start must not send a Delete, even with a rejected selector");
                 let methods: Vec<_> = receiver
                     .calls
                     .lock()
@@ -143,12 +154,10 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
                     ["Health", "CreateSandbox", "GetSandbox", "GetSandbox", "ExecSandbox"],
                     "unknown Start must follow exact Carry inspection and must not authorize a compensating Delete"
                 );
-                assert_eq!(std::fs::read(&retained).unwrap(), b"original bytes");
-                drop(coordinator);
-                let reopened = crate::persistent_volume::tests::test_store(&root.0.join("volumes"));
-                assert_eq!(reopened.inspect(storage_ref, 1), held);
                 receiver.peer.abort();
-                let _ = receiver.peer.await;
+                if let Err(error) = receiver.peer.await {
+                    assert!(error.is_cancelled(), "Gateway peer failed: {error}");
+                }
             });
     });
 }

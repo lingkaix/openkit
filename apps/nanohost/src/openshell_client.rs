@@ -3079,12 +3079,19 @@ pub(crate) mod tests {
         pub address: std::net::SocketAddr,
         /// Fingerprint observed by the real required-client-auth TLS server; never certificate or key bytes.
         pub peer_client_principal: Arc<Mutex<Option<String>>>,
+        delete_arrivals: Arc<std::sync::atomic::AtomicUsize>,
         observation: std::sync::Arc<std::sync::atomic::AtomicU8>,
         delete_reply: std::sync::Arc<tokio::sync::Notify>,
         readback: std::sync::Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
     }
 
     impl CreateGatewayFixture {
+        /// Counts all Delete RPC arrivals, including requests the fixture rejects before recording their payload.
+        pub(crate) fn delete_arrivals(&self) -> usize {
+            self.delete_arrivals
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         /// Releases the first accepted Delete response independently of object read-back.
         pub(crate) fn release_delete(&self) {
             self.delete_reply.notify_one();
@@ -3395,6 +3402,8 @@ pub(crate) mod tests {
         let held_readback = readback.clone();
         let peer_client_principal = Arc::new(Mutex::new(None));
         let selected_principal = peer_client_principal.clone();
+        let delete_arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let arriving_deletes = delete_arrivals.clone();
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let socket: Box<dyn FixtureGatewayIo> = if let Some(config) = tls {
@@ -3427,6 +3436,10 @@ pub(crate) mod tests {
                         let Some(stream) = stream else { break };
                         let (request, mut respond) = stream.expect("Gateway H2 stream");
                         let method = request.uri().path().rsplit('/').next().unwrap().to_string();
+                        // A bad selector can fail payload validation, but it cannot hide an arriving Delete.
+                        if method == "DeleteSandbox" {
+                            arriving_deletes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                         let observed = observed.clone();
                         let deleted = deleted.clone();
                         let physical_creates = physical_creates.clone();
@@ -3651,6 +3664,7 @@ pub(crate) mod tests {
             calls,
             address,
             peer_client_principal,
+            delete_arrivals,
             observation,
             delete_reply,
             readback,
