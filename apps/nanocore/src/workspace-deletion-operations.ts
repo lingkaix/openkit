@@ -130,6 +130,7 @@ export function createWorkspaceDeletionOperationImplementations(
         );
       if (context.kind !== 'public')
         throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+      let loggedAdvanceFailure: { cause: unknown } | undefined;
       try {
         const deletionInput = {
           actorId: context.actor.userId,
@@ -232,6 +233,13 @@ export function createWorkspaceDeletionOperationImplementations(
           });
           context.observeSuccessStatus?.(result.status);
           return result.body;
+        } catch (error) {
+          // Record the primary failure before a cleanup failure can replace it.
+          if (!(error instanceof OperationError)) {
+            logWorkspaceDeletionCause('workspace.delete', value, error);
+            loggedAdvanceFailure = { cause: error };
+          }
+          throw error;
         } finally {
           if (freeze) {
             try {
@@ -266,7 +274,8 @@ export function createWorkspaceDeletionOperationImplementations(
         }
       } catch (error) {
         if (error instanceof OperationError) throw error;
-        logWorkspaceDeletionCause('workspace.delete', value, error);
+        if (!loggedAdvanceFailure || !Object.is(loggedAdvanceFailure.cause, error))
+          logWorkspaceDeletionCause('workspace.delete', value, error);
         throw recoveryRequired();
       }
     },

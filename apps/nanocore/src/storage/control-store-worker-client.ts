@@ -1593,7 +1593,8 @@ class ControlStoreWorkerClient {
         if (released) return;
         released = true;
         if (state.captureClosed !== closure) return;
-        if (closure.origin) {
+        // Ordinary closure revokes this owner but does not replace its capture exclusion.
+        if (closure.origin || state.closed) {
           closure.owner = null;
           delete closure.recovery;
         } else this.reopenScope(scope, workspaceId, 'capture');
