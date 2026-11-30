@@ -260,6 +260,38 @@ for await (const line of createInterface({ input: process.stdin })) {
   });
   await reopen();
   emit({ stage: 'bound-reopened', ...observe() });
+ } else if (command.kind === 'bind-native-lost-result') {
+  const lost = new Error('fixture bind caller result loss');
+  let acknowledged = 0;
+  try {
+   await bindWorkerStoragePlacementNativeId(coreDb, { original: command.original, providerNativeId: command.nativeId }, {
+    attemptId: attempt.attemptId, read: admitted.value.owner.read,
+    write: async (input, authority) => {
+     await admitted.value.owner.writeStorageAttachment(input, authority);
+     acknowledged++;
+     // Drop only delivery to the public caller, after the actual Native FULL acknowledgement.
+     throw lost;
+    },
+   });
+   assert.fail('the caller result must be lost');
+  } catch (error) { if (error !== lost) throw error; }
+  await reopen();
+  emit({ stage: 'binding-result-lost-reopened', acknowledged, ...observe() });
+ } else if (command.kind === 'probe-native-binding') {
+  let acknowledged = 0, refusal = null;
+  try {
+   await bindWorkerStoragePlacementNativeId(coreDb, { original: command.original, providerNativeId: command.nativeId }, {
+    attemptId: attempt.attemptId, read: admitted.value.owner.read,
+    write: async (input, authority) => {
+     const result = await admitted.value.owner.writeStorageAttachment(input, authority);
+     acknowledged++;
+     return result;
+    },
+   });
+  } catch (error) { if (error.code !== 'storage_fenced') throw error; refusal = error.code; }
+  // Known refusals use a fresh independent reader; restart after acknowledged writes.
+  if (refusal === null) await reopen();
+  emit({ stage: 'binding-probed', acknowledged, refusal, ...observe() });
  } else if (command.kind === 'mark-unknown') {
   await admitted.value.owner.writeStorageAttachment({ kind: 'mark-unknown', storageRef, expectedRevision: reserved.revision, attachmentGeneration: reserved.attachmentGeneration, now }, {
    attemptId: attempt.attemptId, verifyBeforePost: () => requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
@@ -811,7 +843,13 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             assert!(unbound["original"]["providerNativeId"].is_null());
             receiver.observe(GatewayObservation::Original);
             let recovered = client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline).await.unwrap();
-            let retained = native.native_request(serde_json::json!({"kind":"bind-native", "nativeId":recovered.id}), "bound-reopened").await;
+            let lost_binding = native.native_request(serde_json::json!({"kind":"bind-native-lost-result", "original":original, "nativeId":recovered.id}), "binding-result-lost-reopened").await;
+            assert_eq!(lost_binding["original"]["providerNativeId"], recovered.id, "independent reopen must see the committed native ID despite the lost caller result");
+            assert_eq!(lost_binding["acknowledged"], 1, "result loss must follow the actual Native acknowledgement");
+            let retained = native.native_request(serde_json::json!({"kind":"probe-native-binding", "original":original, "nativeId":recovered.id}), "binding-probed").await;
+            assert_eq!(retained["refusal"], serde_json::Value::Null, "the old unbound original snapshot may retry the same committed native ID");
+            assert_eq!(retained["binding"], lost_binding["binding"]);
+            assert_eq!(retained["original"], lost_binding["original"]);
             assert_eq!(retained["original"]["providerNativeId"], recovered.id);
             assert_eq!(retained["original"]["sandboxRuntimeId"], original["sandboxRuntimeId"]);
             assert_eq!(retained["original"]["writerGeneration"], original["writerGeneration"]);
@@ -824,6 +862,32 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             assert_eq!(unchanged["binding"]["state"], "unknown");
             let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
             assert_eq!(methods, ["CreateSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "ListSandboxes", "ListSandboxes"]);
+            let mut faults = vec![("native ID", original.clone(), "foreign-native".to_owned())];
+            for (field, value) in [
+                ("createOperationId", "different-create"),
+                ("createPayloadDigest", "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"),
+                ("createPrincipalRef", "different-principal"),
+                ("createDeadline", "2026-11-21T01:00:00.000Z"),
+                ("providerRequestUuid", "00000000-0000-4000-8000-000000000003"),
+                ("providerGatewayRef", "changed-current-gateway"),
+                ("providerWorkspace", "default"),
+            ] {
+                let mut faulted = original.clone();
+                faulted[field] = value.into();
+                faults.push((field, faulted, recovered.id.clone()));
+            }
+            for (field, faulted, native_id) in faults {
+                let refused = native.native_request(serde_json::json!({"kind":"probe-native-binding", "original":faulted, "nativeId":native_id}), "binding-probed").await;
+                assert_eq!(refused["refusal"], "storage_fenced", "{field} must not change under the original binding");
+                assert_eq!(refused["acknowledged"], 0);
+                assert_eq!(refused["original"], retained["original"]);
+                assert_eq!(refused["binding"], retained["binding"]);
+                assert_eq!(refused["held"], retained["held"]);
+            }
+            let final_binding = native.native_request(serde_json::json!({"kind":"bind-native", "nativeId":recovered.id}), "bound-reopened").await;
+            assert_eq!(final_binding["original"], retained["original"]);
+            assert_eq!(final_binding["binding"], retained["binding"]);
+            assert_eq!(final_binding["held"], retained["held"]);
             native.native_request(serde_json::json!({"kind":"close"}), "closed").await;
             assert!(native.process.wait().await.unwrap().success());
             tokio::time::pause();
