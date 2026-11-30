@@ -98,7 +98,7 @@ and are not listed here.
 - `docs/specs/20260703-schema_evolution_record_envelope.md` — Accepted, Partial — This specification is the single owner of the common record envelope, the required-feature registry, camelCase-to-snakecase field surface mapping, split…
 - `docs/specs/20260715-contract_stability_baseline.md` — Accepted, Partial — Owns the stability classification of current contract families and the gates that decide when a family is a baseline.
 - `docs/specs/20261012-product_integrity_check.md` — Accepted, Partial — Owns one read-only Workspace integrity check and the two invariant names in the first set.
-- `docs/specs/20261017-retained_format_register.md` — Accepted, Implemented — This register owns the inventory of retained families and their current format evidence.
+- `docs/specs/20261017-retained_format_register.md` — Accepted, Partial — This register owns the inventory of retained families and their current format evidence.
 
 ### evidence
 
