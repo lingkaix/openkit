@@ -367,28 +367,16 @@ await shutdownControlStoreWorkerClient();
 if (coreDb.sqlite.open) coreDb.sqlite.close();
 "###;
 
-/// Borrows only the original admitted reader's real held namespace projection.
+/// Validates A4's complete admitted held record before borrowing its existing adapter projection.
 fn native_claim_rows(snapshot: &Value) -> Vec<crate::openshell_address::IncarnationRow<'_>> {
     snapshot["held"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|claim| crate::openshell_address::IncarnationRow {
-            scope: crate::openshell_address::ProviderScope {
-                gateway: claim["providerGatewayRef"].as_str().unwrap(),
-                workspace: claim["providerWorkspace"].as_str().unwrap(),
-                host_epoch: claim["originHostEpochId"].as_str().unwrap(),
-            },
-            incarnation: claim["sandboxRuntimeId"].as_str().unwrap(),
-            mapping_version: claim["providerMappingVersion"]
-                .as_u64()
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            create_intent: claim["createOperationId"].as_str().unwrap(),
-            native_id: claim["providerNativeId"].as_str(),
-            attachment_generation: claim["writerGeneration"].as_u64().unwrap(),
-            stopped: false,
+        .map(|claim| {
+            crate::openshell_address::OriginalPlacement::from_record(claim)
+                .expect("the admitted A4 reader must supply its complete original record")
+                .incarnation_row(false)
         })
         .collect()
 }
