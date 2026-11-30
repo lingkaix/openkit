@@ -2608,11 +2608,6 @@ impl NanoHostOpenShellClient {
         receiver
     }
 
-    /// Shortens only the test caller's accepted-Create readiness deadline.
-    pub(crate) fn fixture_create_ready_timeout(&mut self, timeout: Duration) {
-        self.ready_timeout = timeout;
-    }
-
     /// Prepares a fixture-owned Gateway's public identities; only the real mTLS constructor authenticates them.
     pub(crate) fn fixture_bind_installed_provider(
         &mut self,

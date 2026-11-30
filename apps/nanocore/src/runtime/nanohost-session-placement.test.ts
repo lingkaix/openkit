@@ -40,6 +40,7 @@ import {
 it.each([
   'first',
   'queued',
+  'native result',
   'readback',
   'missing',
   'stale',
@@ -247,13 +248,19 @@ it.each([
       },
       ...(change === 'missing' ? {} : { storageReservation: receipt }),
     };
-    if (change === 'queued') {
+    if (change === 'queued' || change === 'native result') {
       const abort = new AbortController();
+      let consumed: Readonly<Record<string, unknown>> | undefined;
+      let consumeCount = 0;
       const pending = dispatch
         .effect({
           ...request,
           signal: abort.signal,
           deliveryDeadlineUnixMs: Date.now() + 10_000,
+          consumeResult: async (result) => {
+            consumed = result;
+            consumeCount += 1;
+          },
           beforeDelivery: () => () => {
             if (!owner.verifyBeforePost()) throw new Error('Original attempt ended.');
           },
@@ -284,6 +291,42 @@ it.each([
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
       expect(received).toHaveLength(1);
+      if (change === 'native result') {
+        const result = {
+          requestId: prepared.requestId,
+          sandboxId: placement!.providerAddress,
+          state: placement!.providerAddress,
+          providerNativeId: 'native-id',
+          storage,
+        };
+        const { providerNativeId: _missing, ...withoutNative } = result;
+        await expect(
+          dispatch.result(physical, 'sandbox.create', withoutNative)
+        ).rejects.toMatchObject({ status: 409 });
+        await expect(
+          dispatch.result(physical, 'sandbox.create', {
+            ...result,
+            sandboxId: 'nh-aaaaaaaaaaaaaaaa',
+          })
+        ).rejects.toMatchObject({ status: 409 });
+        await expect(
+          dispatch.result(physical, 'sandbox.create', { ...result, providerNativeId: '' })
+        ).rejects.toMatchObject({ status: 409 });
+        expect(consumed).toBeUndefined();
+        await dispatch.result(physical, 'sandbox.create', result);
+        const { requestId: _correlation, ...observed } = result;
+        expect(await pending).toEqual({ value: observed });
+        expect(consumed?.providerNativeId).toBe('native-id');
+        expect(consumeCount).toBe(1);
+        await expect(
+          dispatch.result(physical, 'sandbox.create', {
+            ...result,
+            providerNativeId: 'different-native',
+          })
+        ).rejects.toMatchObject({ status: 409 });
+        expect(consumeCount).toBe(1);
+        return;
+      }
       // No invented native success: a lost post-write result stays held and cannot authorize another send.
       abort.abort();
       expect(await pending).toHaveProperty('error');

@@ -2487,6 +2487,12 @@ async function settleNanoHostCorrelatedResult(
       }
       return;
     }
+    if (operation === 'sandbox.create' && completed?.requestId === requestId) {
+      throw effectTransportError(
+        409,
+        'NanoHost Create result conflicts with its completed outcome.'
+      );
+    }
     if (operation === 'sandbox.delete' && completed?.requestId === requestId) {
       throw effectTransportError(
         409,
@@ -2615,6 +2621,22 @@ async function settleNanoHostCorrelatedResult(
     recordNanoHostEffectAcceptance(telemetryHeaders);
     pending.reject(effectTransportError(500, 'NanoHost effect failed: effect_failed.'));
     return;
+  }
+  if (operation === 'sandbox.create' && pending.command) {
+    const placement = WorkerStoragePlacementRecordSchema.parse(pending.command.placement);
+    if (
+      resultBody.sandboxId !== placement.providerAddress ||
+      typeof resultBody.providerNativeId !== 'string' ||
+      resultBody.providerNativeId.length === 0 ||
+      /[\r\n\0]/.test(resultBody.providerNativeId) ||
+      (placement.providerNativeId !== null &&
+        placement.providerNativeId !== resultBody.providerNativeId)
+    ) {
+      throw effectTransportError(
+        409,
+        'NanoHost Create result disagrees with its original placement.'
+      );
+    }
   }
   if (
     operation === 'sandbox.delete' &&
@@ -4868,8 +4890,8 @@ function readNanoHostEffectResult(
 ): Record<string, unknown> {
   if (Object.hasOwn(result, 'failureCode')) {
     if (
-      ['digest', 'state', 'sandboxId', 'accepted', 'integrationReady'].some((name) =>
-        Object.hasOwn(result, name)
+      ['digest', 'state', 'sandboxId', 'providerNativeId', 'accepted', 'integrationReady'].some(
+        (name) => Object.hasOwn(result, name)
       )
     )
       throw effectTransportError(409, 'NanoHost effect failure conflicts with success fields.');
@@ -4921,7 +4943,13 @@ function readNanoHostEffectResult(
       return core;
     }
     case 'sandbox.create': {
-      const core = resultFields(result, ['requestId', 'sandboxId', 'state', 'storage']);
+      const core = resultFields(result, [
+        'requestId',
+        'sandboxId',
+        'providerNativeId',
+        'state',
+        'storage',
+      ]);
       if (core.storage !== undefined) {
         const storage = resultFields(core.storage, [
           'attachmentGeneration',

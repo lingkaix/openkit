@@ -417,6 +417,11 @@ fn sandbox_lifecycle_result(
     output: epoch_coordinator::LifecycleEffectOutput,
 ) -> serde_json::Value {
     let mut result = serde_json::json!({"sandboxId": sandbox_id, "state": output.state});
+    if kind == RuntimeEffectKind::CreateSandbox
+        && let Some(native_id) = output.provider_native_id
+    {
+        result["providerNativeId"] = native_id.into();
+    }
     if kind == RuntimeEffectKind::DeleteSandbox
         && let Some(summary) = output.resource_summary
     {
@@ -533,15 +538,14 @@ fn check_original_create(
             stamp.nanos as u32,
         ))
         .ok_or(refused)?;
+    let monotonic = tokio::time::Instant::now();
     let remaining = absolute
         .duration_since(SystemTime::now())
         .map_err(|_| refused)?;
     if remaining.is_zero() {
         return Err(refused);
     }
-    let deadline = tokio::time::Instant::now()
-        .checked_add(remaining)
-        .ok_or(refused)?;
+    let deadline = monotonic.checked_add(remaining).ok_or(refused)?;
     let live = coordinator
         .provider_readiness(deadline)
         .map_err(|_| refused)?;
@@ -661,16 +665,8 @@ fn execute_effect_command(
                 Some(SandboxSpec {
                     name: Some(sandbox_id.to_string()),
                     image: Some(string("imageDigest")?.to_string()),
-                    labels: HashMap::from([
-                        (
-                            "openkit.dev/sbxi".to_string(),
-                            original.incarnation.to_string(),
-                        ),
-                        (
-                            "openkit.dev/hepoch".to_string(),
-                            original.scope.host_epoch.to_string(),
-                        ),
-                    ]),
+                    // The original-bound adapter is the sole producer of reserved reverse labels.
+                    labels: HashMap::new(),
                     environment: parse_sandbox_environment(command.input.get("environment"))?,
                     providers: Vec::new(),
                     gpu: false,
@@ -743,6 +739,14 @@ fn execute_effect_command(
                         "lifecycle effect failed"
                     }
                 })?;
+            if command.kind == RuntimeEffectKind::CreateSandbox
+                && state
+                    .provider_native_id
+                    .as_deref()
+                    .is_none_or(|id| id.is_empty() || id.contains(['\r', '\n', '\0']))
+            {
+                return Err("sandbox native Create observation unavailable");
+            }
             let mut result = sandbox_lifecycle_result(command.kind, sandbox_id, state);
             if let Some(storage) = storage_attachment {
                 let inspection = coordinator
@@ -4507,6 +4511,7 @@ mod tests {
                 kind,
                 "fixture",
                 LifecycleEffectOutput {
+                    provider_native_id: None,
                     state: "unchanged".into(),
                     resource_summary: Some(serde_json::json!({"pidsPeak": 2})),
                 },
@@ -4522,6 +4527,7 @@ mod tests {
             RuntimeEffectKind::DeleteSandbox,
             "fixture",
             LifecycleEffectOutput {
+                provider_native_id: None,
                 state: "deleted".into(),
                 resource_summary: None,
             },
