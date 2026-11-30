@@ -1125,7 +1125,7 @@
     "task.start": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:60990ae48490d195e8478d038ca47b3f4cb443b302138c90fe84dd40ed5b1e49"
+      "digest": "sha256:0540c9892ccffbe0ee9e8ad9c4e96c00f8ea75ae29df91be2324dc66c43a212e"
     },
     "task.steer": {
       "stability": "settled",
