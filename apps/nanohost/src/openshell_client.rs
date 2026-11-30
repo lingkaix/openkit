@@ -2208,6 +2208,62 @@ pub(crate) mod tests {
         )
     }
 
+    /// Encodes a length-delimited protobuf field, including full typed reverse labels.
+    fn fixture_proto_field(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut encoded = vec![tag];
+        let mut length = value.len();
+        while length >= 128 {
+            encoded.push((length as u8 & 0x7f) | 0x80);
+            length >>= 7;
+        }
+        encoded.push(length as u8);
+        encoded.extend_from_slice(value);
+        encoded
+    }
+
+    /// Supplies authenticated native metadata at the existing external SDK fixture seam.
+    fn incarnation_response(case: &str) -> Vec<u8> {
+        let epoch = if case == "incarnation-foreign-epoch" {
+            "hepoch_019af584-1234-7abc-8123-456789abcdee"
+        } else {
+            "hepoch_019af584-1234-7abc-8123-456789abcdef"
+        };
+        let native_id = if case == "incarnation-foreign-native" {
+            "foreign-id"
+        } else {
+            "native-id"
+        };
+        let label = |key: &str, value: &str| {
+            fixture_proto_field(
+                0x22,
+                &[
+                    fixture_proto_field(0x0a, key.as_bytes()),
+                    fixture_proto_field(0x12, value.as_bytes()),
+                ]
+                .concat(),
+            )
+        };
+        let metadata = [
+            fixture_proto_field(0x0a, native_id.as_bytes()),
+            fixture_proto_field(0x12, b"nh-keplbp5c6sa3ohuf"),
+            label(
+                "openkit.dev/sbxi",
+                "sbxi_019af584-1234-7abc-8123-456789abcdef",
+            ),
+            label("openkit.dev/hepoch", epoch),
+            fixture_proto_field(0x3a, b"original-workspace"),
+        ]
+        .concat();
+        fixture_proto_field(
+            0x0a,
+            &[
+                fixture_proto_field(0x0a, &metadata),
+                fixture_proto_field(0x1a, &[0x30, 2]),
+            ]
+            .concat(),
+        )
+    }
+
     /// Runs only the external gRPC peer; the production SDK and lifecycle mapping stay intact.
     pub(crate) async fn create_gateway_fixture(
         case: &'static str,
@@ -2240,22 +2296,49 @@ pub(crate) mod tests {
                                 body.flow_control().release_capacity(chunk.len()).unwrap();
                                 bytes.extend_from_slice(&chunk);
                             }
+                            let incarnation = case.starts_with("incarnation-");
                             if matches!(method.as_str(), "GetSandbox" | "DeleteSandbox") {
-                                // Name is the pinned native lookup key for both deletion and NotFound proof.
-                                let name = b"sandbox-one";
-                                let mut expected = vec![0, 0, 0, 0, (name.len() + 13) as u8, 0x0a, name.len() as u8];
-                                expected.extend_from_slice(name);
-                                expected.extend_from_slice(b"\x12\x09\x0a\x07default");
-                                assert_eq!(bytes, expected, "native cleanup must address the exact expected name in the default workspace");
+                                // Check the original native lookup key independently of the adapter.
+                                let (name, workspace): (&[u8], &[u8]) = if incarnation {
+                                    (b"nh-keplbp5c6sa3ohuf", b"original-workspace")
+                                } else {
+                                    (b"sandbox-one", b"default")
+                                };
+                                let payload = [
+                                    fixture_proto_field(0x0a, name),
+                                    fixture_proto_field(0x12, &fixture_proto_field(0x0a, workspace)),
+                                ].concat();
+                                let mut expected = vec![0];
+                                expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                expected.extend_from_slice(&payload);
+                                assert_eq!(bytes, expected, "native cleanup must address the original name and workspace");
                             }
+                            if incarnation && method == "ListSandboxes" {
+                                let mut payload = vec![0x08, 1];
+                                if bytes.windows(9).any(|window| window == b"next-page") {
+                                    payload.extend(fixture_proto_field(0x12, b"next-page"));
+                                }
+                                payload.extend(fixture_proto_field(0x22, &fixture_proto_field(0x0a, b"original-workspace")));
+                                let mut expected = vec![0];
+                                expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                expected.extend_from_slice(&payload);
+                                assert_eq!(bytes, expected, "inventory must keep the original workspace on every page");
+                            }
+                            let next_page = bytes.windows(9).any(|window| window == b"next-page");
                             observed.lock().unwrap().push((method.clone(), bytes));
                             let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
-                            if (method == "DeleteSandbox" && case == "delete-stalled")
+                            if (method == "CreateSandbox" && case == "incarnation-create-held")
+                                || (method == "DeleteSandbox" && case == "delete-stalled")
                                 || (method == "GetSandbox" && absent && case == "absence-stalled")
                                 || (method == "GetSandbox" && !absent && case == "ready-stalled") {
                                 std::future::pending::<()>().await;
                             }
                             let (code, payload) = match method.as_str() {
+                                "ListSandboxes" if case == "incarnation-create-held" => ("0", Vec::new()),
+                                "ListSandboxes" if incarnation && !next_page => ("0", fixture_proto_field(0x12, b"next-page")),
+                                "ListSandboxes" if incarnation => ("0", incarnation_response(case)),
+                                "GetSandbox" if case == "incarnation-create-held" || (incarnation && absent) => ("5", Vec::new()),
+                                "GetSandbox" if incarnation => ("0", incarnation_response(case)),
                                 "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
                                 "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
                                 "CreateSandbox" => match case {
@@ -2332,6 +2415,220 @@ pub(crate) mod tests {
             ),
             CreateGatewayFixture { peer, calls },
         )
+    }
+
+    /// Borrows an original claim at the SDK boundary; this is not a durable reservation fixture.
+    fn incarnation_rows(stopped: bool) -> [crate::openshell_address::IncarnationRow<'static>; 1] {
+        [crate::openshell_address::IncarnationRow {
+            scope: crate::openshell_address::ProviderScope {
+                gateway: "original-gateway",
+                workspace: "original-workspace",
+                host_epoch: "hepoch_019af584-1234-7abc-8123-456789abcdef",
+            },
+            incarnation: "sbxi_019af584-1234-7abc-8123-456789abcdef",
+            mapping_version: 1,
+            create_intent: "original-create",
+            native_id: stopped.then_some("native-id"),
+            attachment_generation: 7,
+            stopped,
+        }]
+    }
+
+    /// Exact cleanup must use the original scope and refuse foreign authenticated observations.
+    #[test]
+    fn incarnation_cleanup_uses_original_scope_and_refuses_foreign_lineage() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::environment_provider::Absent;
+                    use crate::openshell_address::{AddressError, BoundAddress};
+                    for case in [
+                        "incarnation-owned",
+                        "incarnation-foreign-epoch",
+                        "incarnation-foreign-native",
+                    ] {
+                        let (sdk, fixture) = create_gateway_fixture(case).await;
+                        let mut client =
+                            super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                        client.fixture_client(sdk);
+                        let mut rows = incarnation_rows(true);
+                        let bound = BoundAddress::from_rows(
+                            rows[0].scope,
+                            &mut rows,
+                            "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                        )
+                        .unwrap();
+                        let result = client
+                            .delete_incarnation(
+                                &bound,
+                                "native-id",
+                                7,
+                                tokio::time::Instant::now() + Duration::from_secs(5),
+                            )
+                            .await;
+                        let methods: Vec<_> = fixture
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(method, _)| method.clone())
+                            .collect();
+                        if case == "incarnation-owned" {
+                            assert_eq!(result, Ok(Absent::AwaitingPhysicalProof));
+                            assert_eq!(methods, ["GetSandbox", "DeleteSandbox", "GetSandbox"]);
+                        } else {
+                            assert_eq!(result, Err(AddressError::Conflict), "{case}");
+                            assert_eq!(
+                                methods,
+                                ["GetSandbox"],
+                                "foreign lineage must never reach Delete"
+                            );
+                        }
+                        fixture.peer.abort();
+                        let _ = fixture.peer.await;
+                    }
+                });
+        });
+    }
+
+    /// A stale original generation must not contact the live native receiver.
+    #[test]
+    fn incarnation_cleanup_rejects_stale_generation_before_provider_contact() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::environment_provider::Absent;
+                    use crate::openshell_address::{AddressError, BoundAddress};
+                    let (sdk, fixture) = create_gateway_fixture("incarnation-owned").await;
+                    let mut client =
+                        super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(true);
+                    let bound = BoundAddress::from_rows(
+                        rows[0].scope,
+                        &mut rows,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    assert_eq!(
+                        client
+                            .delete_incarnation(&bound, "native-id", 6, deadline)
+                            .await,
+                        Err(AddressError::Conflict)
+                    );
+                    assert!(fixture.calls.lock().unwrap().is_empty());
+                    // The same receiver must accept the exact original generation, not always refuse.
+                    assert_eq!(
+                        client
+                            .delete_incarnation(&bound, "native-id", 7, deadline)
+                            .await,
+                        Ok(Absent::AwaitingPhysicalProof)
+                    );
+                    assert_eq!(
+                        fixture
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(method, _)| method == "DeleteSandbox")
+                            .count(),
+                        1
+                    );
+                    fixture.peer.abort();
+                    let _ = fixture.peer.await;
+                });
+        });
+    }
+
+    /// Complete inventory must inspect later pages and validate the original reverse labels.
+    #[test]
+    fn incarnation_inventory_validates_later_pages_in_original_workspace() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::environment_provider::AbsenceProof;
+                    use crate::openshell_address::AddressError;
+                    for case in ["incarnation-owned", "incarnation-foreign-epoch"] {
+                        let (sdk, fixture) = create_gateway_fixture(case).await;
+                        let mut client =
+                            super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                        client.fixture_client(sdk);
+                        let rows = incarnation_rows(true);
+                        let result = client.inventory_incarnations(rows[0].scope, &rows, 1).await;
+                        if case == "incarnation-owned" {
+                            let inventory = result.unwrap();
+                            assert_eq!(inventory.absence, AbsenceProof::EpochRenewalOnly);
+                            assert_eq!(inventory.observed.len(), 1);
+                            assert_eq!(inventory.observed[0].id, "native-id");
+                        } else {
+                            assert!(matches!(result, Err(AddressError::Conflict)));
+                        }
+                        let methods: Vec<_> = fixture
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(method, _)| method.clone())
+                            .collect();
+                        assert_eq!(methods, ["ListSandboxes", "ListSandboxes"]);
+                        fixture.peer.abort();
+                        let _ = fixture.peer.await;
+                    }
+                });
+        });
+    }
+
+    /// An unjoined accepted create can coexist with empty Get/List; neither proves absence.
+    #[test]
+    fn incarnation_empty_inventory_during_accepted_create_keeps_renewal_only() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                use crate::environment_provider::AbsenceProof;
+                use crate::openshell_address::BoundAddress;
+                let (sdk, fixture) = create_gateway_fixture("incarnation-create-held").await;
+                let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                client.fixture_client(sdk);
+                let mut rows = incarnation_rows(false);
+                let scope = rows[0].scope;
+                let bound = BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                let create = client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec {
+                    image: Some("fixture-image".into()),
+                    ..Default::default()
+                }, SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(30));
+                tokio::pin!(create);
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! {
+                            result = &mut create => panic!("create must remain accepted and unjoined: {result:?}"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                        if fixture.calls.lock().unwrap().iter().any(|(method, _)| method == "CreateSandbox") {
+                            break;
+                        }
+                    }
+                }).await.expect("the actual Create RPC must reach the held receiver");
+                assert!(client.inspect_incarnation(&bound).await.unwrap().is_none());
+                // The owner view is borrowed by BoundAddress, not re-created as release authority.
+                let inventory_rows = incarnation_rows(false);
+                let inventory = client.inventory_incarnations(scope, &inventory_rows, 1).await.unwrap();
+                assert!(inventory.observed.is_empty());
+                assert_eq!(inventory.absence, AbsenceProof::EpochRenewalOnly);
+                let methods: Vec<_> = fixture.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+                assert_eq!(methods, ["CreateSandbox", "GetSandbox", "ListSandboxes"]);
+                fixture.peer.abort();
+                let _ = fixture.peer.await;
+            });
+        });
     }
 
     /// Both the ready deadline and failed absence proof use the production bounded cleanup path.

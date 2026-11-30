@@ -31,6 +31,8 @@ These are responsibility boundaries inside one binary, not separate crates, plug
 | Read-only live operator inspection | `src/live_inspection.rs` |
 | Epoch-external retained Worker volumes | `src/persistent_volume.rs` |
 
+The staged v1 incarnation adapter in `src/openshell_address.rs` and `src/openshell_client.rs` requires the original owner-supplied reservation before provider contact. The current session does not supply that durable claim, so this adapter is not enabled by the SDK-boundary tests. Run `cargo test --locked -j1 --bin nanohost incarnation_ -- --test-threads=1` from this directory for original-workspace cleanup, stale-generation and foreign-lineage refusal, paged inventory, and an empty Get/List while an accepted create remains unjoined. These tests use the real pinned SDK with a fixture Gateway peer; they do not qualify the shipping Gateway, durable reservation, duplicate delivery, or writer release. Inventory remains `EpochRenewalOnly`.
+
 Credential-slot ownership stays under the NanoCore-session role boundary rather than becoming another transport role: `src/credential_slots.rs` owns the stable deployment-configured A/B Token slot pair (raw `okt_` secret + non-secret companion metadata), `0600` usability checks, companion parse, runtime generation selection, the same-owner `write_credential_slot` delivery helper, and `clear_credential_slot` for rotation cutover/abort steady-state cleanup.
 
 The fixed Worker policy allows reads of the container's exact cgroup v2 `memory.max` and `cpu.max` files so DuckDB can initialize against the container limits.
