@@ -3080,6 +3080,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         return selected.currentSandboxBindingRef === sandboxBindingRef
           ? authorizeAttachedWorkerStorageReplacement(owner, {
               ...selection,
+              agentSessionId: environmentPackage.scope.agentSessionId,
               sandboxBindingRef,
             })
           : selectWorkerStorageBinding(owner, { ...selection, layout: selected.layout });
@@ -3325,15 +3326,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       }
       return inspection.reusable ? 'reusable' : 'replacement-required';
     }
+    const sharedHarness = [...this.sharedHarnesses.values()].find(
+      (harness) => harness.harnessBindingRef === inspection.harnessBindingRef
+    );
+    if (!sharedHarness) this.unavailableNanoHostRuntime();
+    this.requireSandboxReplacementStorageReleased(sharedHarness.sandbox);
     if (input.workerStorageChoice?.kind === 'selected') {
       const environmentPackage = input.environmentPackage;
       const responsibleUserId = environmentPackage
         ? responsibleUserIdForActor(environmentPackage.scope.triggerActor)
         : null;
-      const sharedHarness = [...this.sharedHarnesses.values()].find(
-        (harness) => harness.harnessBindingRef === inspection.harnessBindingRef
-      );
-      if (!environmentPackage || !responsibleUserId || !sharedHarness) {
+      if (!environmentPackage || !responsibleUserId) {
         throw new Error('Worker storage selection lacks current AgentSession lineage.');
       }
       this.validateWorkerStorageSelection(
@@ -5255,6 +5258,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       : 'closed';
   }
 
+  /** Refuses replacement while an original placement or its storage attachment still holds the target. */
+  private requireSandboxReplacementStorageReleased(sandbox: {
+    readonly sandboxRuntimeId: string;
+    readonly sandboxBindingRef: string;
+  }): void {
+    const held = this.readNanoHost(
+      (owner) =>
+        getWorkerStoragePlacement(owner, sandbox)?.releaseProofRef === null ||
+        getWorkerStorageBindingForSandbox(owner, sandbox) !== null
+    );
+    if (held) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'A held Work Slot blocks the whole one-slot v0.2.0 target. Use v0.2.1 p1-b2 retirement, start a new Thread on an unheld target, or request an operator pre-stable deployment reset.'
+      );
+    }
+  }
+
   /** Retires an incompatible idle resident through its own exact cleanup lineage, widening uncertain close to Sandbox/Epoch proof. */
   private async evictIncompatibleIdleSandbox(
     environmentPackage: AgentEnvironmentPackagePreview,
@@ -5282,6 +5303,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const eviction = inspected;
     if (!eviction) return null;
+    this.requireSandboxReplacementStorageReleased(eviction);
     const admitted = this.idleSandboxLifecycle();
     let authorizedReplacementBinding: WorkerStorageBinding | null = null;
     if (replacementSelection) {
@@ -5722,17 +5744,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       (contributor) =>
         contributor.workSlotRef === packageWorkerStorageWorkSlotRef(environmentPackage)
     );
-    const existingContributor = sharedSandbox?.workerStorageBinding.contributors.some(
-      (contributor) =>
-        contributor.threadId === environmentPackage.scope.threadId &&
-        contributor.responsibleUserId === responsibleUserId
-    );
     const plannedWorkSlotRef = packageWorkerStorageWorkSlotRef(environmentPackage);
+    const residentStorage = sharedSandbox?.workerStorageBinding;
+    const holdsPlannedSlot =
+      !choice &&
+      residentStorage &&
+      this.readNanoHost((owner) =>
+        getHeldWorkerStorageParticipant(owner, residentStorage, {
+          agentSessionId: environmentPackage.scope.agentSessionId,
+          threadId: environmentPackage.scope.threadId,
+          workspaceId: environmentPackage.scope.workspaceId,
+          workSlotRef: plannedWorkSlotRef,
+        })
+      );
     let replaceSharedSandbox =
       choice?.kind === 'fresh' ||
       (choice?.kind === 'selected'
-        ? choice.storageRef !== sharedSandbox?.workerStorageBinding.storageRef
-        : !existingContributor);
+        ? choice.storageRef !== residentStorage?.storageRef
+        : !holdsPlannedSlot);
     if (
       sharedSandbox &&
       choice?.kind === 'selected' &&
@@ -5754,15 +5783,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           responsibleUserId,
           threadId: environmentPackage.scope.threadId,
         });
-    } else if (sharedSandbox && !choice && existingContributor) {
-      const residentWorkSlotRef = requireWorkerStorageWorkSlot(
-        sharedSandbox.workerStorageBinding,
-        environmentPackage.scope.threadId,
-        responsibleUserId
-      );
-      if (plannedWorkSlotRef !== residentWorkSlotRef) {
-        throw new Error('Worker storage work slot changed after package planning.');
-      }
     }
     if (sharedSandbox && replaceSharedSandbox) {
       releasedSelectedBinding = await this.evictIncompatibleIdleSandbox(
@@ -11754,22 +11774,6 @@ function currentWorkerStorageAudienceAuthorizer(
       )
     );
   };
-}
-
-/** Selects the stable private work slot admitted for one exact Thread and responsible user. */
-function requireWorkerStorageWorkSlot(
-  binding: WorkerStorageBinding,
-  threadId: string,
-  responsibleUserId: string | null
-): string {
-  const contributor = binding.contributors.findLast(
-    (candidate) =>
-      candidate.threadId === threadId && candidate.responsibleUserId === responsibleUserId
-  );
-  if (!contributor) {
-    throw new Error('Worker storage work slot is missing.');
-  }
-  return contributor.workSlotRef;
 }
 
 /** Reads the exact work slot already validated into one Agent Environment Package. */
