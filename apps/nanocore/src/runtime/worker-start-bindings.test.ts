@@ -8,15 +8,24 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { openCoreDb } from '../storage/db.js';
+import { readProduct } from '../storage/control-store-product-records.js';
+import { type CoreDb, openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
 import { ControlHarnessLifecycleInputSchema } from '../storage/harness-lifecycle-codecs.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { createTestStore, shutdownTestStoreWorker } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordCoreHarnessConsumption } from './core-journal-records.js';
 import {
+  acknowledgeNanoHostHarnessResult,
+  dispatchNanoHostHarnessOperation,
+  inspectNanoHostIdleCloseConsumption,
   openNanoHostAgentSessionBinding,
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
   readNanoHostWorkerStartBinding,
+  settleNanoHostHarnessOperation,
 } from './nanohost-harness-records.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
@@ -35,10 +44,15 @@ import {
 const now = '2026-11-30T00:00:00.000Z';
 
 /** Uses the real A4 reservation owner; only this records owner's Harness projection is seeded locally. */
-function fixture(opening: 'original' | 'successor' = 'original') {
-  const root = mkdtempSync(join(tmpdir(), 'openkit-worker-start-binding-'));
-  const core = openCoreDb(root);
-  applyMigrations(core);
+function fixture(
+  arg?: 'original' | 'successor' | { core: CoreDb; workspaceId: string; threadId: string }
+) {
+  const opening = typeof arg === 'string' ? arg : 'original';
+  const scope = typeof arg === 'object' ? arg : undefined;
+  const core =
+    scope?.core ?? openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-worker-start-binding-')));
+  if (!scope) applyMigrations(core);
+  const root = core.dataRoot;
   const path = join(root, 'extension.sqlite');
   const owner = { sqlite: new Database(path) };
   migrate(drizzle(owner.sqlite), {
@@ -46,8 +60,10 @@ function fixture(opening: 'original' | 'successor' = 'original') {
   });
   onTestFinished(() => {
     if (owner.sqlite.open) owner.sqlite.close();
-    core.sqlite.close();
-    rmSync(root, { force: true, recursive: true });
+    if (!scope) {
+      core.sqlite.close();
+      rmSync(root, { force: true, recursive: true });
+    }
   });
   const target = { targetId: 'target', identityId: 'identity', deploymentId: 'deployment' };
   allocateNanoHostRuntimeTargetConnectionGeneration(owner, { ...target, observedAt: now });
@@ -62,8 +78,8 @@ function fixture(opening: 'original' | 'successor' = 'original') {
     observedAt: now,
   });
   const agentSessionId = allocateEntityId('as');
-  const workspaceId = allocateEntityId('ws');
-  const threadId = allocateEntityId('th');
+  const workspaceId = scope?.workspaceId ?? allocateEntityId('ws');
+  const threadId = scope?.threadId ?? allocateEntityId('th');
   const attemptId = allocateEntityId('attempt');
   const storageRef = allocateEntityId('wst');
   const responsibleUserId = allocateEntityId('usr');
@@ -274,6 +290,196 @@ describe('original Worker start bindings', () => {
       }
     }
   );
+
+  it('holds a ready binding until exact resume evidence is durable, then retains the original pair and placement on reopen', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-worker-close-handoff-'));
+    const core = openCoreDb(root);
+    onTestFinished(async () => {
+      await shutdownTestStoreWorker();
+      core.sqlite.close();
+      rmSync(root, { force: true, recursive: true });
+    });
+    applyMigrations(core);
+    const userId = ensureLocalUser(core);
+    const store = createTestStore({ dataRoot: root });
+    const workspace = await store.createWorkspace('Original close owner');
+    recordWorkspaceOwnerMembership({
+      coreDb: core,
+      workspaceId: workspace.id,
+      ownerUserId: userId,
+    });
+    const thread = await store.createThread(workspace.id, 'Original close Thread');
+    const { owner, path, input, placement } = fixture({
+      core,
+      workspaceId: workspace.id,
+      threadId: thread.id,
+    });
+    const retainedStorage = {
+      storageRef: placement.storageRef,
+      workSlotRef: input.workSlotRef,
+      attachmentGeneration: placement.writerGeneration,
+    };
+    const session = await store.createAgentSession({
+      id: input.body.agentSessionId,
+      agentId: 'fixture-agent',
+      workspaceId: workspace.id,
+      threadId: thread.id,
+      status: 'idle',
+      message: null,
+      createdAt: now,
+      updatedAt: now,
+      environmentPackageSnapshotId: 'original-package',
+      retainedStorage,
+    });
+    const sandboxIntegrationBindingRef = 'integration-binding';
+    const dispatch = () =>
+      dispatchNanoHostHarnessOperation(
+        core,
+        { sandboxIntegrationBindingRef, now: () => now },
+        { owner }
+      )!;
+    const settle = (result: Parameters<typeof settleNanoHostHarnessOperation>[1]['result']) =>
+      owner.sqlite.transaction(() =>
+        settleNanoHostHarnessOperation(
+          core,
+          { sandboxIntegrationBindingRef, result, timestamp: now },
+          owner
+        )
+      )();
+    queueNanoHostHarnessOperation(core, input, owner);
+    const open = dispatch();
+    const nativeHandleDigest = '8'.repeat(64);
+    const opened = {
+      schemaVersion: open.schemaVersion,
+      operationId: open.operationId,
+      sequence: open.sequence,
+      harnessInstanceId: open.harnessInstanceId,
+      disposition: 'succeeded' as const,
+      body: { state: 'open', nativeHandleState: 'ready', nativeHandleDigest, maxActiveTurns: 1 },
+    };
+    expect(settle(opened)).toBe('settled');
+    core.sqlite.transaction(() =>
+      acknowledgeNanoHostHarnessResult(
+        core,
+        {
+          harnessBindingRef: 'harness-binding',
+          result: opened,
+          timestamp: now,
+          consumerReceipt: JSON.stringify({
+            workspaceId: workspace.id,
+            turnId: allocateEntityId('tu'),
+            executionId: 'open-execution',
+            stepId: 'open-consumer',
+          }),
+        },
+        owner
+      )
+    )();
+    const original = readNanoHostWorkerStartBinding(core, open.operationId, owner)!;
+    const closeInput = {
+      ...input,
+      operation: 'session.close' as const,
+      body: {
+        agentSessionId: session.id,
+        agentSessionRuntimeBindingId: input.body.agentSessionRuntimeBindingId,
+      },
+    };
+    queueNanoHostHarnessOperation(
+      core,
+      { ...closeInput, prepared: prepareNanoHostHarnessOperation(core, closeInput, owner) },
+      owner
+    );
+    const close = dispatch();
+    const result = {
+      schemaVersion: close.schemaVersion,
+      operationId: close.operationId,
+      sequence: close.sequence,
+      harnessInstanceId: close.harnessInstanceId,
+      disposition: 'succeeded' as const,
+      body: { state: 'closed', childState: 'absent', privateState: 'absent' },
+    };
+    const observeClose = () =>
+      inspectNanoHostIdleCloseConsumption(
+        core,
+        { sandboxIntegrationBindingRef, result, timestamp: now },
+        owner
+      );
+    const capacity = () =>
+      owner.sqlite.prepare('SELECT open_session_count FROM harness_instance_records').pluck().get();
+    expect(() => observeClose()).toThrow(/resume handoff/);
+    expect(capacity()).toBe(1);
+    expect(readNanoHostWorkerStartBinding(core, open.operationId, owner)).toEqual(original);
+
+    await store.updateAgentSession(session.id, { nativeHandleDigest });
+    const consumer = observeClose()!;
+    core.sqlite.transaction(() =>
+      recordCoreHarnessConsumption(core, consumer.key, consumer.consumer, now)
+    )();
+    // Faults after the exact Core ACK must not let it substitute for the handoff at Native deletion.
+    const rollback = new Error('Restore fixture evidence');
+    for (const fault of [
+      () =>
+        owner.sqlite
+          .prepare(
+            "UPDATE agent_session_runtime_bindings SET native_handle_state = 'unknown', native_handle_digest = NULL WHERE agent_session_id = ?"
+          )
+          .run(session.id),
+      () =>
+        owner.sqlite
+          .prepare(
+            'UPDATE agent_session_runtime_bindings SET native_handle_digest = ? WHERE agent_session_id = ?'
+          )
+          .run('9'.repeat(64), session.id),
+      () =>
+        owner.sqlite
+          .prepare('DELETE FROM worker_start_bindings WHERE start_operation_id = ?')
+          .run(open.operationId),
+    ]) {
+      try {
+        owner.sqlite.transaction(() => {
+          fault();
+          expect(() => settle(result)).toThrow(/resume handoff/);
+          expect(capacity()).toBe(1);
+          throw rollback;
+        })();
+      } catch (error) {
+        if (error !== rollback) throw error;
+      }
+    }
+    expect(settle(result)).toBe('settled');
+    expect(capacity()).toBe(0);
+    expect(
+      owner.sqlite
+        .prepare('SELECT 1 FROM agent_session_runtime_bindings WHERE agent_session_id = ?')
+        .get(session.id)
+    ).toBeUndefined();
+
+    owner.sqlite.close();
+    owner.sqlite = new Database(path, { fileMustExist: true });
+    const reopened = openWorkspaceReadDb(root, workspace.id);
+    try {
+      const retained = readProduct(
+        reopened.sqlite,
+        { kind: 'workspace', workspaceId: workspace.id },
+        'agent-session',
+        session.id
+      );
+      expect(retained?.record).toMatchObject({
+        id: session.id,
+        nativeHandleDigest,
+        retainedStorage,
+        environmentPackageSnapshotId: 'original-package',
+      });
+      expect(readNanoHostWorkerStartBinding(core, open.operationId, owner)).toEqual(original);
+      expect(
+        getWorkerStoragePlacement(owner, { sandboxRuntimeId: placement.sandboxRuntimeId })
+      ).toEqual(placement);
+      expect(settle(result)).toBe('replayed');
+      expect(capacity()).toBe(0);
+    } finally {
+      reopened.sqlite.close();
+    }
+  });
 
   it('binds the selected second admitted slot on one placement, not the Volume current holder', () => {
     const { core, owner, input, storage, placement } = fixture();

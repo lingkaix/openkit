@@ -26,7 +26,7 @@ import { TurnStartValidationError } from '../operation-error.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { type CoreDb, openWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   applyNanoHostWorkerSubmission,
@@ -2008,6 +2008,8 @@ export function settleNanoHostHarnessOperation(
       ? readHarnessConsumerContext(owner, harness, command)
       : undefined;
     if (command) {
+      if (input.result.disposition === 'succeeded' && consumerContext)
+        requireNanoHostCloseResumeHandoff(coreDb, owner, harness, command, consumerContext);
       const key = idleHarnessConsumptionKey(harness, input.result);
       const consumer = idleHarnessConsumer(coreDb, owner, harness, command);
       if (admittedOwner) {
@@ -2649,6 +2651,14 @@ export function inspectNanoHostIdleCloseConsumption(
   const command = requireHarnessCloseCommand(harness);
   const result = requireHarnessResult('session.close', incoming, harness.max_active_turns);
   const consumer = idleHarnessConsumer(coreDb, owner, harness, command);
+  if (consumer !== null && result.disposition === 'succeeded')
+    requireNanoHostCloseResumeHandoff(
+      coreDb,
+      owner,
+      harness,
+      command,
+      readHarnessConsumerContext(owner, harness, command)
+    );
   return consumer === null ? null : { key: idleHarnessConsumptionKey(harness, result), consumer };
 }
 
@@ -2665,6 +2675,70 @@ function requireHarnessCloseCommand(harness: HarnessRow) {
   );
   requireSha256(harness.operation_id, 'recorded close operation identity');
   return command;
+}
+
+/** Retires a ready projection only after the original AgentSession and Worker/placement owners agree. */
+function requireNanoHostCloseResumeHandoff(
+  coreDb: CoreDb,
+  owner: NanoHostHarnessDb,
+  harness: HarnessRow,
+  command: Readonly<Record<string, unknown>>,
+  context: { readonly workspaceId: string; readonly threadId: string }
+): void {
+  const failure = 'NanoHost AgentSession close has no exact durable resume handoff.';
+  const binding = owner.sqlite
+    .prepare(`SELECT native_handle_state AS state, native_handle_digest AS digest
+      FROM agent_session_runtime_bindings
+      WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?`)
+    .get(command.agentSessionRuntimeBindingId, harness.harness_instance_id) as
+    | { state: string; digest: string | null }
+    | undefined;
+  if (!binding) throw new Error(failure);
+  // Pending proves that no ready reference was established. An unknown or absent observation can follow a ready one.
+  if (binding.state === 'pending' && binding.digest === null) return;
+  if (binding.state !== 'ready' || !binding.digest || !/^[a-f0-9]{64}$/.test(binding.digest))
+    throw new Error(failure);
+
+  const agentSessionId = requireIdentity(command.agentSessionId, 'close AgentSession');
+  try {
+    // Do not select by the current Harness command or the Volume's current holder.
+    const starts = owner.sqlite
+      .prepare(
+        'SELECT start_operation_id FROM worker_start_bindings WHERE agent_session_id = ? LIMIT 2'
+      )
+      .pluck()
+      .all(agentSessionId) as string[];
+    if (starts.length !== 1) throw new Error(failure);
+    const start = readNanoHostWorkerStartBinding(coreDb, starts[0]!, owner);
+    if (start?.sandboxRuntimeId !== harness.sandbox_runtime_id) throw new Error(failure);
+
+    // The Workspace is a separate owner. Observe its already committed proof; never repair it here.
+    const workspace = openWorkspaceReadDb(coreDb.dataRoot, context.workspaceId);
+    try {
+      const row = readProduct(
+        workspace.sqlite,
+        { kind: 'workspace', workspaceId: context.workspaceId },
+        'agent-session',
+        agentSessionId
+      );
+      const session = row && AgentSessionRecordSchema.parse(row.record);
+      if (
+        session?.id !== agentSessionId ||
+        session.threadId !== context.threadId ||
+        !session.environmentPackageSnapshotId ||
+        session.nativeHandleDigest !== binding.digest ||
+        session.retainedStorage?.storageRef !== start.placement.storageRef ||
+        session.retainedStorage.workSlotRef !== start.workSlotRef ||
+        session.retainedStorage.attachmentGeneration !== start.placement.writerGeneration
+      )
+        throw new Error(failure);
+    } finally {
+      workspace.sqlite.close();
+    }
+  } catch {
+    // Native/Workspace dependency errors do not permit deletion or leak retained values.
+    throw new Error(failure);
+  }
 }
 
 function idleHarnessConsumer(
