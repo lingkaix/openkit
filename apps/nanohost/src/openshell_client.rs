@@ -436,6 +436,16 @@ struct IncarnationCreateAdmission {
     native_id: Option<String>,
 }
 
+/// Shares only the original stopped lineage's local result, never physical release authority.
+struct IncarnationDeleteAdmission {
+    incarnation: String,
+    host_epoch: String,
+    native_id: String,
+    attachment_generation: u64,
+    deadline: tokio::time::Instant,
+    outcome: tokio::sync::watch::Receiver<Option<Result<Absent, AddressError>>>,
+}
+
 /// Owns one supported-release SDK connection and its fail-stop lifecycle mapping.
 pub struct NanoHostOpenShellClient {
     endpoint: String,
@@ -448,6 +458,8 @@ pub struct NanoHostOpenShellClient {
     worker_bootstrap_started: Mutex<HashSet<(String, String)>>,
     /// Original dispatch snapshots survive caller loss; duplicates inspect, never resend.
     incarnation_creates: Mutex<HashMap<(String, String), IncarnationCreateAdmission>>,
+    /// Duplicate stops join the original RPC; caller loss leaves its outcome unknown.
+    incarnation_deletes: Mutex<HashMap<(String, String), IncarnationDeleteAdmission>>,
     ready_timeout: Duration,
     #[cfg(test)]
     fixture_accepted_create: Option<mpsc::UnboundedSender<(String, String)>>,
@@ -512,6 +524,7 @@ impl NanoHostOpenShellClient {
             provider_gateway_ref: None,
             worker_bootstrap_started: Mutex::new(HashSet::new()),
             incarnation_creates: Mutex::new(HashMap::new()),
+            incarnation_deletes: Mutex::new(HashMap::new()),
             ready_timeout: READY_POLL_TIMEOUT,
             #[cfg(test)]
             fixture_accepted_create: None,
@@ -2120,7 +2133,61 @@ impl NanoHostOpenShellClient {
     ) -> Result<Absent, AddressError> {
         bound.check_delete(original_native_id, original_attachment_generation)?;
         let client = self.incarnation_client(bound.scope())?;
-        tokio::time::timeout_at(deadline, async {
+        let key = (bound.scope().workspace.to_owned(), bound.name().to_owned());
+        let (completion, mut outcome, deadline) = {
+            let mut admitted = self
+                .incarnation_deletes
+                .lock()
+                .map_err(|_| AddressError::Unknown)?;
+            if let Some(original) = admitted.get(&key) {
+                if original.incarnation != bound.incarnation()
+                    || original.host_epoch != bound.scope().host_epoch
+                    || original.native_id != original_native_id
+                    || original.attachment_generation != original_attachment_generation
+                {
+                    return Err(AddressError::Conflict);
+                }
+                (
+                    None,
+                    original.outcome.clone(),
+                    original.deadline.min(deadline),
+                )
+            } else {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(AddressError::Unknown);
+                }
+                let (completion, outcome) = tokio::sync::watch::channel(None);
+                admitted.insert(
+                    key,
+                    IncarnationDeleteAdmission {
+                        incarnation: bound.incarnation().to_owned(),
+                        host_epoch: bound.scope().host_epoch.to_owned(),
+                        native_id: original_native_id.to_owned(),
+                        attachment_generation: original_attachment_generation,
+                        deadline,
+                        outcome: outcome.clone(),
+                    },
+                );
+                (Some(completion), outcome, deadline)
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AddressError::Unknown);
+        }
+        let Some(completion) = completion else {
+            return tokio::time::timeout_at(deadline, async {
+                loop {
+                    let observed = *outcome.borrow();
+                    if let Some(result) = observed {
+                        return result;
+                    }
+                    outcome.changed().await.map_err(|_| AddressError::Unknown)?;
+                }
+            })
+            .await
+            .map_err(|_| AddressError::Unknown)?;
+        };
+        let result = tokio::time::timeout_at(deadline, async {
             if self.inspect_incarnation(bound).await?.is_none() {
                 return Ok(Absent::AwaitingPhysicalProof);
             }
@@ -2144,7 +2211,9 @@ impl NanoHostOpenShellClient {
             Ok(Absent::AwaitingPhysicalProof)
         })
         .await
-        .map_err(|_| AddressError::Unknown)?
+        .unwrap_or(Err(AddressError::Unknown));
+        let _ = completion.send_replace(Some(result));
+        result
     }
 }
 
@@ -2337,9 +2406,15 @@ pub(crate) mod tests {
         pub peer: tokio::task::JoinHandle<()>,
         pub calls: GatewayCalls,
         observation: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        delete_reply: std::sync::Arc<tokio::sync::Notify>,
     }
 
     impl CreateGatewayFixture {
+        /// Releases the first accepted Delete response independently of object read-back.
+        pub(crate) fn release_delete(&self) {
+            self.delete_reply.notify_one();
+        }
+
         /// Advances only external object visibility, not the held mutation response.
         pub(crate) fn observe(&self, state: GatewayObservation) {
             self.observation
@@ -2483,8 +2558,16 @@ pub(crate) mod tests {
         let address = listener.local_addr().unwrap();
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = calls.clone();
-        let observation = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let observation = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            if case == "incarnation-delete-held" {
+                GatewayObservation::Original as u8
+            } else {
+                GatewayObservation::Missing as u8
+            },
+        ));
         let visible = observation.clone();
+        let delete_reply = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_deletion = delete_reply.clone();
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut connection = h2::server::handshake(socket).await.unwrap();
@@ -2503,6 +2586,7 @@ pub(crate) mod tests {
                         let deleted = deleted.clone();
                         let original = original.clone();
                         let observation = visible.clone();
+                        let delete_reply = release_deletion.clone();
                         handlers.spawn(async move {
                             let mut body = request.into_body();
                             let mut bytes = Vec::new();
@@ -2559,9 +2643,14 @@ pub(crate) mod tests {
                             }
                             let next_page = bytes.windows(9).any(|window| window == b"next-page");
                             observed.lock().unwrap().push((method.clone(), bytes));
+                            let duplicate_delete = case == "incarnation-delete-held" && method == "DeleteSandbox"
+                                && observed.lock().unwrap().iter().filter(|(method, _)| method == "DeleteSandbox").count() > 1;
+                            if case == "incarnation-delete-held" && method == "DeleteSandbox" && !duplicate_delete {
+                                delete_reply.notified().await;
+                            }
                             let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
                             let materialization = observation.load(std::sync::atomic::Ordering::SeqCst);
-                            let response_case = if case == "incarnation-create-held" {
+                            let response_case = if matches!(case, "incarnation-create-held" | "incarnation-delete-held") {
                                 match materialization {
                                     2 => "incarnation-foreign-epoch",
                                     3 => "incarnation-foreign-native",
@@ -2579,7 +2668,7 @@ pub(crate) mod tests {
                                 "ListSandboxes" if case == "incarnation-create-held" && materialization == 0 => ("0", Vec::new()),
                                 "ListSandboxes" if incarnation && !next_page => ("0", fixture_proto_field(0x12, b"next-page")),
                                 "ListSandboxes" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
-                                "GetSandbox" if (case == "incarnation-create-held" && materialization == 0) || (incarnation && absent) => ("5", Vec::new()),
+                                "GetSandbox" if (case == "incarnation-create-held" && materialization == 0) || (case == "incarnation-delete-held" && materialization == GatewayObservation::Missing as u8) || (incarnation && absent) => ("5", Vec::new()),
                                 "GetSandbox" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
                                 "CreateSandbox" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
                                 "ExecSandbox" if case == "start-unavailable" => ("14", Vec::new()),
@@ -2610,6 +2699,7 @@ pub(crate) mod tests {
                                     "foreign-delete-completed" | "foreign-delete-accepted" | "start-unavailable" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
                                     _ => ("0", sandbox_response("native-id", "sandbox-one", 3)),
                                 },
+                                "DeleteSandbox" if duplicate_delete => ("9", Vec::new()),
                                 "DeleteSandbox" => {
                                     deleted.store(true, std::sync::atomic::Ordering::SeqCst);
                                     (match case {
@@ -2661,6 +2751,7 @@ pub(crate) mod tests {
                 peer,
                 calls,
                 observation,
+                delete_reply,
             },
         )
     }

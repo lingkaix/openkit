@@ -52,9 +52,8 @@ pub(crate) enum KeepAbsent<'a, B> {
     },
 }
 
-/// The immediate outcome of a keep-absent order. Only the owner of the stop
-/// unit can settle physical absence and authorize release.
-#[derive(Debug, PartialEq, Eq)]
+/// The original keep-absent outcome. Duplicate callers may join it; only the stop unit can prove physical absence and authorize release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Absent {
     CarrierClosed,
     /// Gateway NotFound for the original address. Retain the claim until the

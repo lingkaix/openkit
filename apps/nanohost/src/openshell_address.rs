@@ -114,6 +114,11 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
         &self.name
     }
 
+    /// Returns the original incarnation, not a name-addressed current occupant.
+    pub(crate) fn incarnation(&self) -> &str {
+        self.row.incarnation
+    }
+
     /// Returns the original writer generation, never a current-occupant expectation.
     pub(crate) fn attachment_generation(&self) -> u64 {
         self.row.attachment_generation

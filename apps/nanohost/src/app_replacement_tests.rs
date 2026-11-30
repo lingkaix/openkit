@@ -816,6 +816,119 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
     });
 }
 
+/// Duplicate stops join the original Delete; neither an early miss nor caller loss permits another RPC.
+#[test]
+fn a5_delete_redelivery_joins_original_and_keeps_unknown_caller_loss_held() {
+    use crate::environment_provider::Absent;
+    use crate::openshell_address::{AddressError, BoundAddress};
+    use crate::openshell_client::tests::{
+        GatewayObservation, incarnation_gateway_fixture, on_create_fixture_stack,
+    };
+
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            for lost_caller in [false, true] {
+                let root = FixtureRoot(std::env::temp_dir().join(format!("openkit-a5-delete-{}-{}-{lost_caller}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
+                std::fs::create_dir(&root.0).unwrap();
+                let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
+                let mut native = AppPeer::start_native(&core, &root.0, false);
+                let initial = native.observation("reserved-reopened").await;
+                let original = &initial["original"];
+                let (sdk, receiver) = incarnation_gateway_fixture("incarnation-delete-held", original).await;
+                let mut client = crate::openshell_client::NanoHostOpenShellClient::new("fixture-original-route".into(), PathBuf::new());
+                client.bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap()).unwrap();
+                client.fixture_client(sdk);
+                let observed = {
+                    let mut rows = native_claim_rows(&initial);
+                    let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
+                    client.create_incarnation(&bound, original["createOperationId"].as_str().unwrap(), openshell_sdk::SandboxSpec { image: Some(initial["template"]["imageDigest"].as_str().unwrap().into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120)).await.unwrap()
+                };
+                let retained = native.native_request(serde_json::json!({"kind":"bind-native", "nativeId":observed.id}), "bound-reopened").await;
+                let mut rows = native_claim_rows(&retained);
+                // Ingress closure is an explicit fixture premise, not proof of the pending A2/A6 fence.
+                rows[0].stopped = true;
+                let generation = rows[0].attachment_generation;
+                let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                let mut first = Box::pin(client.delete_incarnation(&bound, &observed.id, generation, deadline));
+                tokio::time::timeout(DEADLINE, async {
+                    loop {
+                        tokio::select! {
+                            _ = &mut first => panic!("original Delete response must stay held"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                        if receiver.calls.lock().unwrap().iter().any(|(method, _)| method == "DeleteSandbox") { break; }
+                    }
+                }).await.unwrap();
+                let unknown = native.native_request(serde_json::json!({"kind":"mark-unknown"}), "unknown-reopened").await;
+                assert_eq!(unknown["original"], retained["original"]);
+                if lost_caller {
+                    drop(first);
+                    receiver.observe(GatewayObservation::Missing);
+                    assert!(matches!(client.delete_incarnation(&bound, &observed.id, generation, deadline).await, Err(AddressError::Unknown)), "a lost original Delete cannot be replaced by a new call or a miss");
+                } else {
+                    let mut duplicate = Box::pin(client.delete_incarnation(&bound, &observed.id, generation, deadline));
+                    // Drive redelivery against live external read barriers before releasing the first RPC.
+                    for _ in 0..2 {
+                        let mut probe = Box::pin(client.inspect_incarnation(&bound));
+                        let ready = loop {
+                            tokio::select! {
+                                biased;
+                                _ = &mut duplicate => panic!("duplicate Delete settled before the original RPC joined; SDK Delete count: {}", receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "DeleteSandbox").count()),
+                                result = &mut probe => break result.unwrap().unwrap(),
+                                () = tokio::task::yield_now() => {}
+                            }
+                        };
+                        assert_eq!(ready.id, observed.id);
+                        assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "DeleteSandbox").count(), 1, "only the original Delete may be in flight");
+                    }
+                    receiver.observe(GatewayObservation::Missing);
+                    let mut missing = Box::pin(client.inspect_incarnation(&bound));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut duplicate => panic!("an early Get miss cannot settle the original pending Delete"),
+                            result = &mut missing => { assert!(result.unwrap().is_none()); break; },
+                            () = tokio::task::yield_now() => {}
+                        }
+                    }
+                    receiver.release_delete();
+                    let mut first_result = None;
+                    let duplicate_result = loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut duplicate => {
+                                assert!(first_result.is_some(), "duplicate must join the original Delete result, not an independent miss");
+                                break result;
+                            },
+                            result = &mut first, if first_result.is_none() => first_result = Some(result),
+                            () = tokio::task::yield_now() => {}
+                        }
+                    };
+                    assert_eq!(first_result.unwrap(), Ok(Absent::AwaitingPhysicalProof));
+                    assert_eq!(duplicate_result, Ok(Absent::AwaitingPhysicalProof));
+                    assert_eq!(client.delete_incarnation(&bound, &observed.id, generation, deadline).await, Ok(Absent::AwaitingPhysicalProof));
+                }
+                assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "DeleteSandbox").count(), 1, "redelivery or caller loss cannot send another Delete");
+                let held = native.native_request(serde_json::json!({"kind":"observe"}), "observed").await;
+                assert_eq!(held["original"], retained["original"]);
+                assert_eq!(held["binding"]["state"], "unknown");
+                assert_eq!(held["original"]["releaseProofRef"], serde_json::Value::Null);
+                native.native_request(serde_json::json!({"kind":"close"}), "closed").await;
+                assert!(native.process.wait().await.unwrap().success());
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(121)).await;
+                assert!(client.inspect_incarnation(&bound).await.unwrap().is_none(), "the original SDK route must remain live for the expiry control");
+                let before_expired = receiver.calls.lock().unwrap().len();
+                assert!(matches!(client.delete_incarnation(&bound, &observed.id, generation, tokio::time::Instant::now() + Duration::from_secs(120)).await, Err(AddressError::Unknown)), "Delete redelivery cannot extend the original deadline or reuse an expired result");
+                assert_eq!(receiver.calls.lock().unwrap().len(), before_expired);
+                tokio::time::resume();
+                receiver.peer.abort(); let _ = receiver.peer.await;
+            }
+        });
+    });
+}
+
 /// Keeps one NanoHost loop, Epoch, and real idle Worker shim across a SIGTERM and fresh Core process.
 #[tokio::test]
 async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
