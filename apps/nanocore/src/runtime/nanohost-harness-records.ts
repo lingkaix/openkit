@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { compareCodeUnits, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { compareCodeUnits, isEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   canonicalNativeEnvironment,
@@ -165,7 +165,7 @@ export function requireReleasedLoginPredecessor(
         .prepare(
           `SELECT s.sandbox_binding_ref AS sandboxBindingRef, s.sandbox_compatibility_key AS sandboxKey,
       h.harness_compatibility_key AS harnessKey, s.runtime_target_id AS runtimeTargetId,
-      s.origin_physical_epoch AS originPhysicalEpoch FROM agent_session_runtime_bindings b
+      s.origin_host_epoch_id AS originPhysicalEpoch FROM agent_session_runtime_bindings b
       JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
       WHERE b.agent_session_runtime_binding_id=?`
@@ -307,14 +307,14 @@ export function requireReleasedLoginPredecessor(
       !oldTarget.predecessorFenced ||
       !oldTarget.freshEmpty ||
       !oldTarget.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(oldTarget.physicalEpoch) ||
-      !/^[0-9a-f]{64}$/.test(domain.originPhysicalEpoch)
+      !isEntityId('hepoch', oldTarget.physicalEpoch) ||
+      !isEntityId('hepoch', domain.originPhysicalEpoch)
     )
       refuse();
     if (
       native.sqlite
         .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE runtime_target_id=?
-      AND origin_physical_epoch=? AND sandbox_compatibility_key=? LIMIT 1`)
+      AND origin_host_epoch_id=? AND sandbox_compatibility_key=? LIMIT 1`)
         .get(domain.runtimeTargetId, domain.originPhysicalEpoch, oldKey)
     )
       refuse();
@@ -604,7 +604,7 @@ export function createNanoHostHarnessRuntime(
   if (!/^sha256:[0-9a-f]{64}$/.test(input.imageDigest)) {
     throw new Error('NanoHost image digest is invalid.');
   }
-  if (!/^[0-9a-f]{64}$/.test(input.originPhysicalEpoch)) {
+  if (!isEntityId('hepoch', input.originPhysicalEpoch)) {
     throw new Error('NanoHost Sandbox physical Epoch origin is invalid.');
   }
   if (
@@ -621,7 +621,7 @@ export function createNanoHostHarnessRuntime(
       | {
           readonly image_digest: string;
           readonly max_harnesses: number;
-          readonly origin_physical_epoch: string;
+          readonly origin_host_epoch_id: string;
           readonly runtime_target_id: string;
           readonly sandbox_binding_ref: string;
           readonly sandbox_compatibility_key: string;
@@ -681,7 +681,7 @@ export function createNanoHostHarnessRuntime(
         );
     } else if (
       sandbox.runtime_target_id !== input.runtimeTargetId ||
-      sandbox.origin_physical_epoch !== input.originPhysicalEpoch ||
+      sandbox.origin_host_epoch_id !== input.originPhysicalEpoch ||
       sandbox.sandbox_binding_ref !== input.sandboxBindingRef ||
       sandbox.sandbox_integration_binding_ref !== input.sandboxIntegrationBindingRef ||
       sandbox.sandbox_compatibility_key !== input.sandboxCompatibilityKey ||
@@ -833,12 +833,12 @@ export function drainNanoHostSandboxAdmission(
     .transaction(() => {
       owner.sqlite
         .prepare(`UPDATE sandbox_runtime_records SET drain_state = 'draining'
-      WHERE sandbox_binding_ref = ? AND origin_physical_epoch = ?`)
+      WHERE sandbox_binding_ref = ? AND origin_host_epoch_id = ?`)
         .run(input.sandboxBindingRef, input.originPhysicalEpoch);
       owner.sqlite
         .prepare(`UPDATE harness_instance_records SET lifecycle_state = 'failed', drain_state = 'draining'
       WHERE sandbox_runtime_id IN (SELECT sandbox_runtime_id FROM sandbox_runtime_records
-        WHERE sandbox_binding_ref = ? AND origin_physical_epoch = ?)`)
+        WHERE sandbox_binding_ref = ? AND origin_host_epoch_id = ?)`)
         .run(input.sandboxBindingRef, input.originPhysicalEpoch);
     })
     .immediate();
@@ -1432,7 +1432,7 @@ function selectNanoHostHarnessDispatch(
   requireIdentity(sandboxIntegrationBindingRef, 'Sandbox Integration binding');
   const selected = owner.sqlite
     .prepare(
-      `SELECT s.runtime_target_id AS targetId, s.origin_physical_epoch AS physicalEpoch,
+      `SELECT s.runtime_target_id AS targetId, s.origin_host_epoch_id AS physicalEpoch,
               s.sandbox_binding_ref AS bindingRef,
               (SELECT h.harness_instance_id FROM harness_instance_records h
                WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND h.operation_state = 'queued'
@@ -2604,7 +2604,7 @@ export function readNanoHostRecoveredHarnessClose(
   const sandbox = owner.sqlite
     .prepare(`SELECT 1 FROM sandbox_runtime_records
       WHERE sandbox_runtime_id=? AND sandbox_binding_ref=? AND runtime_target_id=?
-        AND origin_physical_epoch=?`)
+        AND origin_host_epoch_id=?`)
     .get(
       harness.sandbox_runtime_id,
       session.sandboxBindingRef,
@@ -2626,7 +2626,7 @@ export function readNanoHostRecoveredHarnessClose(
     !target.freshEmpty ||
     !target.predecessorFenced ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch)
+    !isEntityId('hepoch', target.physicalEpoch)
   )
     return null;
   const command = requireHarnessCloseCommand(harness);
@@ -2785,7 +2785,7 @@ export function requireNanoHostLoginRemoval(
     target.connectionGeneration !== input.connectionGeneration ||
     !owner.sqlite
       .prepare(`SELECT 1 FROM sandbox_runtime_records
-      WHERE sandbox_runtime_id=? AND runtime_target_id=? AND origin_physical_epoch=?`)
+      WHERE sandbox_runtime_id=? AND runtime_target_id=? AND origin_host_epoch_id=?`)
       .get(harness.sandbox_runtime_id, input.runtimeTargetId, input.physicalEpoch)
   )
     throw new Error('Native Login removal placement is unavailable.');
@@ -3019,7 +3019,7 @@ export function readNanoHostReadyBindingCleanup(
       b.current_turn_id AS currentTurn, b.current_attempt_id AS currentAttempt,
       h.harness_instance_id AS harnessId, h.harness_binding_ref AS harnessBindingRef,
       h.active_turn_count AS activeTurns, s.runtime_target_id AS targetId,
-      s.sandbox_binding_ref AS sandboxBinding, s.origin_physical_epoch AS originEpoch
+      s.sandbox_binding_ref AS sandboxBinding, s.origin_host_epoch_id AS originEpoch
     FROM agent_session_runtime_bindings b
     JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
@@ -3643,7 +3643,7 @@ export function isHarnessReleaseRefusalFenced(
 ): boolean {
   const row = owner.sqlite
     .prepare(`SELECT s.runtime_target_id AS targetId,
-    s.origin_physical_epoch AS physicalEpoch, s.sandbox_binding_ref AS bindingRef
+    s.origin_host_epoch_id AS physicalEpoch, s.sandbox_binding_ref AS bindingRef
     FROM sandbox_runtime_records s JOIN harness_instance_records h
       ON h.sandbox_runtime_id=s.sandbox_runtime_id WHERE h.harness_instance_id=?`)
     .get(harnessInstanceId) as

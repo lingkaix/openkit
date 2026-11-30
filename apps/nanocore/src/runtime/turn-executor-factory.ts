@@ -2609,7 +2609,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
                 image_digest AS imageDigest,
                 max_active_turns AS maxActiveTurns,
-                origin_physical_epoch AS originPhysicalEpoch,
+                origin_host_epoch_id AS originPhysicalEpoch,
                 lifecycle_state AS lifecycleState,
                 health_state AS healthState,
                 drain_state AS drainState,
@@ -2695,7 +2695,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 s.sandbox_binding_ref AS sandboxBindingRef,
                 s.image_digest AS imageDigest,
                 s.max_active_turns AS sandboxMaxActiveTurns,
-                s.origin_physical_epoch AS originPhysicalEpoch,
+                s.origin_host_epoch_id AS originPhysicalEpoch,
                 s.sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
                 s.lifecycle_state AS sandboxLifecycleState,
                 s.health_state AS healthState,
@@ -7577,8 +7577,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           AND b.workspace_id = ? AND b.thread_id = ? AND b.lifecycle_state = 'active'
           AND w.package_snapshot_id = ? AND w.agent_session_id = b.agent_session_id
           AND w.workspace_id = b.workspace_id AND w.thread_id = b.thread_id AND w.turn_id = b.current_turn_id
-          AND s.runtime_target_id = ? AND s.origin_physical_epoch = ?
-          AND r.physical_epoch = s.origin_physical_epoch AND r.ready = 1
+          AND s.runtime_target_id = ? AND s.origin_host_epoch_id = ?
+          AND r.physical_epoch = s.origin_host_epoch_id AND r.ready = 1
           AND h.lifecycle_state = 'open' AND h.active_turn_count > 0 AND s.lifecycle_state = 'open'
       `)
               .get(
@@ -9415,7 +9415,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             sqlite
               .prepare(`SELECT sandbox_binding_ref AS sandboxBindingRef
         FROM sandbox_runtime_records WHERE ('nh-' || substr(sandbox_compatibility_key, 1, 16)) = ?
-          AND origin_physical_epoch = ? AND runtime_target_id = ?`)
+          AND origin_host_epoch_id = ? AND runtime_target_id = ?`)
               .get(input.sandboxId, originPhysicalEpoch, identity.runtimeTargetId)
           ) as { sandboxBindingRef: string } | undefined)
         : undefined;
@@ -9622,7 +9622,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 ON h.harness_instance_id=b.harness_instance_id
               JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
               WHERE b.agent_session_id=? AND b.workspace_id=? AND b.thread_id=?
-                AND s.runtime_target_id=? AND s.origin_physical_epoch=?
+                AND s.runtime_target_id=? AND s.origin_host_epoch_id=?
                 AND s.sandbox_binding_ref=? AND b.lifecycle_state IN ('open','closed')
                 AND b.cleanup_state='clean' AND b.current_turn_id IS NULL
                 AND b.current_attempt_id IS NULL AND h.operation_state IN ('idle','settled')`)
@@ -9896,7 +9896,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 s.health_state AS healthState,
                 s.drain_state AS drainState,
                 s.cleanup_state AS cleanupState,
-                s.origin_physical_epoch AS originPhysicalEpoch,
+                s.origin_host_epoch_id AS originPhysicalEpoch,
                 s.updated_at AS updatedAt
          FROM sandbox_runtime_records s
          LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
@@ -10022,7 +10022,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       runtimeTarget.ready !== 1 ||
       runtimeTarget.freshEmpty !== 1 ||
       !runtimeTarget.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(runtimeTarget.physicalEpoch) ||
+      !isEntityId('hepoch', runtimeTarget.physicalEpoch) ||
       runtimeTarget.physicalEpoch === originPhysicalEpoch
     ) {
       // Only coherent same-Epoch exclusion is an expected wait; every other proof refusal stays ordinary.
@@ -10032,7 +10032,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         runtimeTarget.ready === 1 &&
         runtimeTarget.freshEmpty === 1 &&
         runtimeTarget.physicalEpoch &&
-        /^[0-9a-f]{64}$/.test(runtimeTarget.physicalEpoch) &&
+        isEntityId('hepoch', runtimeTarget.physicalEpoch) &&
         runtimeTarget.physicalEpoch === originPhysicalEpoch
       )
         throw new NanoHostCleanupFencePendingError();
@@ -10091,7 +10091,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       target.ready !== 1 ||
       target.freshEmpty !== 1 ||
       !target.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(target.physicalEpoch)
+      !isEntityId('hepoch', target.physicalEpoch)
     ) {
       return null;
     }
@@ -10197,7 +10197,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               h.harness_compatibility_key AS harnessCompatibilityKey,
               s.sandbox_compatibility_key AS sandboxCompatibilityKey,
               s.sandbox_binding_ref AS sandboxBindingRef, s.runtime_target_id AS runtimeTargetId,
-              s.origin_physical_epoch AS originPhysicalEpoch,
+              s.origin_host_epoch_id AS originPhysicalEpoch,
               t.deployment_id AS deploymentId
        FROM agent_session_runtime_bindings b
        JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
@@ -10254,11 +10254,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         packageSnapshotId: environmentPackage.snapshotId,
         attemptId: attemptId,
         originPhysicalEpoch:
-          anchor && /^[0-9a-f]{64}$/.test(anchor.originPhysicalEpoch)
+          anchor && isEntityId('hepoch', anchor.originPhysicalEpoch)
             ? anchor.originPhysicalEpoch
             : null,
         attachmentPhysicalEpoch:
-          attachment && /^[0-9a-f]{64}$/.test(attachment.originPhysicalEpoch)
+          attachment && isEntityId('hepoch', attachment.originPhysicalEpoch)
             ? attachment.originPhysicalEpoch
             : null,
       });
@@ -10670,7 +10670,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           .prepare(`SELECT 1 FROM sandbox_runtime_records s
           JOIN harness_instance_records h ON h.sandbox_runtime_id=s.sandbox_runtime_id
           WHERE s.sandbox_runtime_id=? AND s.sandbox_binding_ref=? AND s.runtime_target_id=?
-          AND s.origin_physical_epoch=? AND s.updated_at=? AND s.drain_state='draining'
+          AND s.origin_host_epoch_id=? AND s.updated_at=? AND s.drain_state='draining'
           AND s.lifecycle_state='open' AND s.health_state='ready' AND s.cleanup_state='clean'
           AND h.harness_instance_id=? AND h.harness_binding_ref=? AND h.lifecycle_state='open'
           AND h.drain_state='draining' AND h.active_turn_count=0`)

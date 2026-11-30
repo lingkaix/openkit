@@ -1768,6 +1768,116 @@ function createConfiguredWorkerLifecycleRuntime(
   });
 }
 
+it('carries the admitted typed Host epoch to image inspection before any Sandbox delivery', async () => {
+  const coreDb = await createFactoryCoreDb();
+  const ownerUserId = ensureLocalUser(coreDb);
+  const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+  recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+  const manifest = createTestAgentSetup({
+    imageRef: `sha256:${'a'.repeat(64)}`,
+    requiredCapabilities: ['trusted-worker-inference-relay'],
+  }).manifest;
+  const configuration = createInMemoryRuntimeConfigSnapshot({
+    ...loadRuntimeConfig(coreDb.dataRoot),
+    agentManifests: [manifest],
+    gatewayConfig: createTestGatewayConfig(),
+    providerRegistry: new ProviderRegistry([
+      {
+        id: 'agent-openrouter',
+        displayName: 'Typed epoch inspection fixture',
+        kind: 'local',
+        models: ['openai/gpt-5.2'],
+      },
+    ]),
+  });
+  const fixture = await createNativeTaskAdmissionFixture(coreDb, store, {
+    readRuntimeConfig: () => configuration,
+  });
+  const effect = fixture.sessionDispatch.effect.bind(fixture.sessionDispatch);
+  const receiver = vi.spyOn(fixture.sessionDispatch, 'effect').mockImplementation(async (...args) => {
+    const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
+    const result = await effect(...args);
+    if (request.kind === 'image.inspect') throw new Error('Controlled image inspection result loss.');
+    return result;
+  });
+  onTestFinished(async () => {
+    receiver.mockRestore();
+    await fixture.restore();
+    await shutdownControlStoreWorkerClient();
+    if (coreDb.sqlite.open) coreDb.sqlite.close();
+  });
+  const attemptId = testEntityId('attempt', 'typed_epoch_image_inspection');
+  const agentSessionId = testEntityId('as', 'typed_epoch_image_inspection');
+  const entry = await createTestQueueEntry(coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: `queue:${attemptId}`,
+    requestId: testEntityId('tu', 'typed_epoch_image_request').slice(3),
+    requestedAgentId: manifest.id,
+    workspaceId: DEMO_WORKSPACE_ID,
+    threadId: DEMO_THREAD_ID,
+    turnId: testEntityId('tu', 'typed_epoch_image_turn'),
+    text: 'Inspect the image under the original typed Host epoch.',
+    triggerActor: { kind: 'user', id: ownerUserId },
+  });
+  await publishFactoryAdmission(store, entry);
+  await expect(
+    fixture.admitTurn(entry, { attemptId, agentSessionId, candidateAgentSessionId: agentSessionId })
+  ).rejects.toThrow('Controlled image inspection result loss.');
+  expect(fixture.effects.map((request) => request.kind)).toEqual(['image.acquire', 'image.inspect']);
+  const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+    fileMustExist: true,
+    readonly: true,
+  });
+  try {
+    const anchor = getWorkerBackendSession({ sqlite: reader }, attemptId);
+    expect(anchor).not.toBeNull();
+    const target = getNanoHostRuntimeTarget({ sqlite: reader }, anchor!.runtimeTargetId);
+    expect(isEntityId('hepoch', anchor!.originPhysicalEpoch)).toBe(true);
+    expect(anchor!.originPhysicalEpoch).toBe(target!.physicalEpoch);
+    expect(reader.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()).toEqual({
+      count: 0,
+    });
+    expect(reader.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get()).toEqual({
+      count: 0,
+    });
+  } finally {
+    reader.close();
+  }
+});
+
+it('observes no queued Harness on an absent original Sandbox through the admitted reader', async () => {
+  const coreDb = await createFactoryCoreDb();
+  try {
+    const { hasQueuedNanoHostHarnessOperation } = await import('./nanohost-harness-records.js');
+    expect(
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        hasQueuedNanoHostHarnessOperation(
+          { sqlite },
+          'absent-original-integration',
+          'absent-original-sandbox-binding'
+        )
+      )
+    ).toBe(false);
+    const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+      fileMustExist: true,
+      readonly: true,
+    });
+    try {
+      expect(reader.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()).toEqual({
+        count: 0,
+      });
+      expect(reader.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()).toEqual({
+        count: 0,
+      });
+    } finally {
+      reader.close();
+    }
+  } finally {
+    await shutdownControlStoreWorkerClient();
+    coreDb.sqlite.close();
+  }
+});
+
 // A cold reader has no live placement and must not depend on the ordinary live-proof template.
 it('returns null from a cold resident work-slot lookup without a durable Sandbox', async () => {
   const coreDb = await createFactoryCoreDb();
