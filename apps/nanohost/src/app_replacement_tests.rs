@@ -853,6 +853,33 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             assert_eq!(retained["original"]["providerNativeId"], recovered.id);
             assert_eq!(retained["original"]["sandboxRuntimeId"], original["sandboxRuntimeId"]);
             assert_eq!(retained["original"]["writerGeneration"], original["writerGeneration"]);
+            assert_eq!(retained["binding"]["state"], "unknown");
+            let mut reopened_rows = native_claim_rows(&retained);
+            assert_eq!(reopened_rows[0].native_id, Some(recovered.id.as_str()));
+            let reopened = BoundAddress::from_rows(reopened_rows[0].scope, &mut reopened_rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
+            assert!(tokio::time::Instant::now() < deadline, "fresh projection recovery must stay in the original window");
+            assert_eq!(client.inspect_incarnation(&reopened).await.unwrap().unwrap().id, recovered.id, "same-row exact Get is the positive control");
+            let before_reopened = receiver.calls.lock().unwrap().len();
+            let replay = client.create_incarnation(&reopened, intent, spec(), policy(), &[], deadline).await.map(|sandbox| sandbox.id);
+            assert_eq!(replay, Ok(recovered.id.clone()), "the newly bound Native projection must recover the identical request");
+            assert_eq!(receiver.calls.lock().unwrap()[before_reopened..].iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["GetSandbox"], "recognized bound redelivery must only Get the original address");
+            let mut changed_reopened = spec();
+            changed_reopened.image = Some("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into());
+            let before_changed_reopened = receiver.calls.lock().unwrap().len();
+            assert!(matches!(client.create_incarnation(&reopened, "different-intent", spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "bound redelivery still checks the original operation");
+            assert!(matches!(client.create_incarnation(&reopened, intent, changed_reopened, policy(), &[], deadline).await, Err(AddressError::Conflict)), "bound redelivery still checks the original native payload");
+            let mut wrong_reopened_rows = native_claim_rows(&retained);
+            wrong_reopened_rows[0].attachment_generation += 1;
+            let wrong_reopened = BoundAddress::from_rows(wrong_reopened_rows[0].scope, &mut wrong_reopened_rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
+            assert!(matches!(client.create_incarnation(&wrong_reopened, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "bound redelivery still checks the original generation");
+            assert_eq!(receiver.calls.lock().unwrap().len(), before_changed_reopened);
+            let (fresh_sdk, fresh_receiver) = incarnation_gateway_fixture("incarnation-owned", &retained["original"]).await;
+            let mut fresh_client = crate::openshell_client::NanoHostOpenShellClient::new("fixture-original-route".into(), PathBuf::new());
+            fresh_client.bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap()).unwrap();
+            fresh_client.fixture_client(fresh_sdk);
+            assert!(matches!(fresh_client.create_incarnation(&reopened, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "a bound row cannot authorize a fresh mutation without an original admission");
+            assert!(fresh_receiver.calls.lock().unwrap().is_empty());
+            fresh_receiver.peer.abort(); let _ = fresh_receiver.peer.await;
             receiver.observe(GatewayObservation::ForeignNative);
             assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "matched first native evidence cannot be replaced under an old unbound view");
             let stale_unbound = native_claim_rows(&initial);
@@ -861,7 +888,7 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             assert_eq!(unchanged["original"], retained["original"]);
             assert_eq!(unchanged["binding"]["state"], "unknown");
             let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
-            assert_eq!(methods, ["CreateSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "ListSandboxes", "ListSandboxes"]);
+            assert_eq!(methods, ["CreateSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "ListSandboxes", "ListSandboxes"]);
             let mut faults = vec![("native ID", original.clone(), "foreign-native".to_owned())];
             for (field, value) in [
                 ("createOperationId", "different-create"),
@@ -904,6 +931,8 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             };
             assert!(matches!(expired_result, Err(AddressError::Unknown)), "redelivery cannot extend the original deadline");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_expired, "an expired create has no provider contact authority");
+            assert!(matches!(client.create_incarnation(&reopened, intent, spec(), policy(), &[], tokio::time::Instant::now() + Duration::from_secs(120)).await, Err(AddressError::Unknown)), "the bound projection cannot extend the original deadline either");
+            assert_eq!(receiver.calls.lock().unwrap().len(), before_expired);
             tokio::time::resume();
             receiver.peer.abort(); let _ = receiver.peer.await;
         });

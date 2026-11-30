@@ -1990,6 +1990,10 @@ impl NanoHostOpenShellClient {
                 }
                 (true, original.deadline.min(deadline))
             } else {
+                // A bound row may recover a recognized request, never authorize a fresh Create.
+                if bound.native_id().is_some() {
+                    return Err(AddressError::Conflict);
+                }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(AddressError::Unknown);
                 }

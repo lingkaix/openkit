@@ -124,14 +124,18 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
         self.row.attachment_generation
     }
 
-    /// Project reserved labels only from the original admitted create.
+    /// Returns the original durable native binding, not a current SDK occupant.
+    pub(crate) fn native_id(&self) -> Option<&str> {
+        self.row.native_id
+    }
+
+    /// Projects the original request's labels; labels alone do not authorize a fresh mutation.
     pub(crate) fn create_labels(
         &self,
         intent: &str,
         labels: &mut HashMap<String, String>,
     ) -> Result<(), AddressError> {
         if self.row.stopped
-            || self.row.native_id.is_some()
             || self.row.create_intent != intent
             || labels.contains_key(INCARNATION_LABEL)
             || labels.contains_key(EPOCH_LABEL)
