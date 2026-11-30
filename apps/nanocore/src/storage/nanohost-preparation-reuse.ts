@@ -214,7 +214,7 @@ export function readUntouchedNanoHostPreparation(
       AND h.active_turn_count=0 AND h.lifecycle_state='open' AND h.drain_state='accepting'
       AND h.operation_state IN ('idle','settled')
       AND s.lifecycle_state='open' AND s.health_state='ready' AND s.cleanup_state='clean'
-      AND s.drain_state='accepting' AND s.runtime_target_id=? AND s.origin_physical_epoch=?`)
+      AND s.drain_state='accepting' AND s.runtime_target_id=? AND s.origin_host_epoch_id=?`)
     .get(
       session.agentSessionId,
       session.workspaceId,
