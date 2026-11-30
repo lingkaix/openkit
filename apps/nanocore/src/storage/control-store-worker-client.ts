@@ -8880,15 +8880,16 @@ class ControlStoreWorkerClient {
       let reply: Success;
       if (guard) {
         reply = await this.postWithNanoHostProof(database, guard.dataRoot, (pins) =>
-          post({ ...pins, attemptId: guard.attemptId, commitmentHash: guard.commitmentHash })
+          post({ ...pins, attemptId: guard.attemptId, commitmentHash: guard.commitmentHash }, pins)
         );
-      } else if (input.action === 'claim') {
+      } else {
+        // Every capture stage rechecks its retained placement in the existing Native proof scope.
         reply = await this.postWithNanoHostProof(
           database,
           this.openings.get(database)?.command.dataRoot,
           (pins) => post(undefined, pins)
         );
-      } else reply = await post();
+      }
       return (reply as Extract<Success, { operation: 'workspace-capture' }>).result;
     } catch (error) {
       if (
