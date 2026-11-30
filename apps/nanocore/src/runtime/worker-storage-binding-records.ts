@@ -464,6 +464,13 @@ export function reserveWorkerStoragePlacement(
     );
   // Invalid release evidence cannot retire an exclusion, even for a new attempt in the same namespace.
   listHeldWorkerStoragePlacements(owner, intent);
+  // The caller's serialized write transaction charges all held originals, across epochs and namespaces.
+  const { held } = owner.sqlite
+    .prepare(`SELECT count(*) AS held FROM sandbox_runtime_records
+      WHERE runtime_target_id = ? AND release_proof_ref IS NULL`)
+    .get(input.runtimeTargetId) as { held: number };
+  if (held >= target.slotCount)
+    throw new WorkerStorageBindingError('occupied', 'Worker storage placement is already held.');
   const authorizeContributor = (contributor: { contributorRef: string }) =>
     input.authorizedContributorRefs.includes(contributor.contributorRef);
   if (input.kind === 'create-and-reserve')
