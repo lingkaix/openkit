@@ -349,6 +349,8 @@ Workspace credential grant inputs admit the explicit high-risk `runtime-file` in
 
 `TaskModeEvidenceSchema` preserves the complete Item, Artifact and Review reference collections emitted by the retained Task owners. A response-only count limit must not invalidate original command replay or prevent terminal checkpoint cleanup; reference identity validation remains unchanged.
 
+`WorkspaceVaultGrantSchema.lifetime` projects the retained grant lifetime set: `capability-call`, `turn`, `agent-session`, `workspace` and `server`. It does not admit `session` or `until-revoked`. Server MCP grant responses still require the literal lifetime `server`. Stored grant rows keep their original lifetime values.
+
 `vault.grant-withdraw` declares fixed User primary admission and an explicit body-Workspace mutation target for a User-owned reference grant. It accepts only existing Workspace and grant ids and returns the existing redacted grant shape. NanoCore owns current reference ownership, actual administrator eligibility, User Policy/decision/Audit, native revocation and joined runtime closure; this schema grants no membership or Worker User-scope entry.
 
 Personal harness Login inventory and quarantine/release use fixed User Vault definitions and strict reference-only JSON. Their redacted DTO excludes upstream account identity and material; `observations: null` means unknown. The unpublished Web Account projection is tracked by [#604](https://github.com/lingkaix/openkit/issues/604), pending real Codex harness activation. Existing definition-derived Core Client, CLI and MCP projections retain the same admitted human credentials and Policy posture.

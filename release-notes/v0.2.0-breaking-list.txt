@@ -1,3 +1,7 @@
 # Draft of ### Breaking operation changes; copied into release-notes/v0.2.0.md at publishing commit C (R1)
 # #526 — New internal-role file creates/updates reject deadlineMs below 120000; existing shorter deadlines remain readable and are not rewritten.
 # #761 — Canonical envelopes with ownerScope=organization are refused, not remapped or rewritten. A Workspace-held record quarantines that Workspace; a server-held record blocks boot.
+# #632 — Align the public Vault grant lifetime field with the retained grant lifetime vocabulary.
+- `vault.grant-list` `sha256:1c5b5361440c3c036a33d65ec42a1776752c023ddabf6c602c0c38b85f881ef9` → `sha256:ad063e6c56432f85a7dca304755093bf34dd4c43bb6bc9513ba8ca57054039db` — Align the public Vault grant lifetime field with the retained grant lifetime vocabulary.
+- `vault.grant-narrow` `sha256:534a8c6624e4e0573de1755ad20c016620b8d9a5555f374ce6e79b97a39900ee` → `sha256:abd49dd0317d65ce3940d6ae395ab906ee397cedf6db5c8cc4f75eb3ffb5602c` — Align the public Vault grant lifetime field with the retained grant lifetime vocabulary.
+- `vault.grant-revoke` `sha256:b2e76ceb8dca0f2c6c00fc5b80add779cad2609e5985150740fea7f04e696933` → `sha256:c3adb2b941b998086e41ee71fa45163a9c2b7c05ac3fc8c00e4b9e38f4248372` — Align the public Vault grant lifetime field with the retained grant lifetime vocabulary.

@@ -31796,11 +31796,11 @@
           "lifetime": {
             "type": "string",
             "enum": [
-              "session",
-              "turn",
               "capability-call",
+              "turn",
+              "agent-session",
               "workspace",
-              "until-revoked"
+              "server"
             ]
           },
           "policyDecisionId": {
@@ -32020,11 +32020,11 @@
               "lifetime": {
                 "type": "string",
                 "enum": [
-                  "session",
-                  "turn",
                   "capability-call",
+                  "turn",
+                  "agent-session",
                   "workspace",
-                  "until-revoked"
+                  "server"
                 ]
               },
               "policyDecisionId": {
@@ -32179,11 +32179,11 @@
               "lifetime": {
                 "type": "string",
                 "enum": [
-                  "session",
-                  "turn",
                   "capability-call",
+                  "turn",
+                  "agent-session",
                   "workspace",
-                  "until-revoked"
+                  "server"
                 ]
               },
               "policyDecisionId": {
@@ -32365,11 +32365,11 @@
           "lifetime": {
             "type": "string",
             "enum": [
-              "session",
-              "turn",
               "capability-call",
+              "turn",
+              "agent-session",
               "workspace",
-              "until-revoked"
+              "server"
             ]
           },
           "policyDecisionId": {
@@ -32544,11 +32544,11 @@
           "lifetime": {
             "type": "string",
             "enum": [
-              "session",
-              "turn",
               "capability-call",
+              "turn",
+              "agent-session",
               "workspace",
-              "until-revoked"
+              "server"
             ]
           },
           "policyDecisionId": {
@@ -32880,11 +32880,11 @@
                 "lifetime": {
                   "type": "string",
                   "enum": [
-                    "session",
-                    "turn",
                     "capability-call",
+                    "turn",
+                    "agent-session",
                     "workspace",
-                    "until-revoked"
+                    "server"
                   ]
                 },
                 "policyDecisionId": {
@@ -183982,11 +183982,11 @@
           "lifetime": {
             "type": "string",
             "enum": [
-              "session",
-              "turn",
               "capability-call",
+              "turn",
+              "agent-session",
               "workspace",
-              "until-revoked"
+              "server"
             ]
           },
           "policyDecisionId": {
@@ -184124,5 +184124,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:14f7cbf3f3539933ce2b0ee92bf09e24426cdfd43295f2560cf3d76556230bd4"
+  "x-openkit-source-digest": "sha256:6aa57891a3ec55c0640f7a1bbe0434323d9f007a88244cf241e9581bfcea6ddb"
 }
