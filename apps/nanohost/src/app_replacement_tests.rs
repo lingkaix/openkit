@@ -244,7 +244,8 @@ function observe() {
   assert(original);
   const held = listHeldWorkerStoragePlacements({ sqlite: reader }, original);
   assert.equal(held.length, 1);
-  return { original, held, binding: getWorkerStorageBinding({ sqlite: reader }, { storageRef }) };
+  const template = reader.prepare('SELECT image_digest AS imageDigest FROM sandbox_runtime_records WHERE create_attempt_id = ?').get(attempt.attemptId);
+  return { original, held, template, binding: getWorkerStorageBinding({ sqlite: reader }, { storageRef }) };
  } finally { reader.close(); }
 }
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n');
@@ -301,6 +302,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const held = heldCount === 1 ? listHeldWorkerStoragePlacements({ sqlite: reader }, original) : null;
   reader.close();
   emit({ stage: 'collision-reopened', original, held, heldCount, secondClaimCount, secondBinding, secondStorageRef, posts, refusal, contender: Buffer.from(collisionProbe, 51, 41).toString('ascii'), secondEpoch });
+ } else if (command.kind === 'observe') {
+  emit({ stage: 'observed', ...observe() });
  } else if (command.kind === 'close') {
   await shutdownControlStoreWorkerClient();
   coreDb.sqlite.close();
@@ -362,6 +365,8 @@ impl Drop for FixtureRoot {
 struct AppPeer {
     process: Child,
     lines: Lines<BufReader<ChildStdout>>,
+    /// Bounds fixture preparation, not the product operation or renewal deadline.
+    setup_timeout: Duration,
 }
 
 impl AppPeer {
@@ -389,7 +394,11 @@ impl AppPeer {
             .spawn()
             .unwrap();
         let lines = BufReader::new(process.stdout.take().unwrap()).lines();
-        Self { process, lines }
+        Self {
+            process,
+            lines,
+            setup_timeout: Duration::from_secs(90),
+        }
     }
 
     /// Joins an actual Native commit/reopen observation before the next SDK effect.
@@ -425,11 +434,15 @@ impl AppPeer {
             .spawn()
             .unwrap();
         let lines = BufReader::new(process.stdout.take().unwrap()).lines();
-        Self { process, lines }
+        Self {
+            process,
+            lines,
+            setup_timeout: DEADLINE,
+        }
     }
 
     async fn observation(&mut self, stage: &str) -> Value {
-        let line = tokio::time::timeout(DEADLINE, self.lines.next_line())
+        let line = tokio::time::timeout(self.setup_timeout, self.lines.next_line())
             .await
             .unwrap_or_else(|_| panic!("App observation timed out at {stage}"))
             .unwrap()
@@ -441,6 +454,7 @@ impl AppPeer {
 /// A4.8's real occupied contender grants no Rust provider capability or second SDK Create.
 #[test]
 fn a5_native_collision_reopen_keeps_second_create_from_the_sdk() {
+    use crate::environment_provider::AbsenceProof;
     use crate::openshell_address::{AddressError, BoundAddress};
     use crate::openshell_client::tests::{incarnation_gateway_fixture, on_create_fixture_stack};
 
@@ -463,7 +477,7 @@ fn a5_native_collision_reopen_keeps_second_create_from_the_sdk() {
             let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
             assert_eq!(bound.name(), original["providerAddress"].as_str().unwrap());
             let mut create = Box::pin(client.create_incarnation(&bound, original["createOperationId"].as_str().unwrap(), openshell_sdk::SandboxSpec {
-                image: Some("fixture-image".into()), ..Default::default()
+                image: Some(initial["template"]["imageDigest"].as_str().unwrap().into()), ..Default::default()
             }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120)));
             tokio::time::timeout(DEADLINE, async {
                 loop {
@@ -477,6 +491,15 @@ fn a5_native_collision_reopen_keeps_second_create_from_the_sdk() {
             let unknown = native.native_request(serde_json::json!({"kind":"mark-unknown"}), "unknown-reopened").await;
             assert_eq!(unknown["binding"]["state"], "unknown");
             assert_eq!(unknown["original"], *original);
+            assert!(client.inspect_incarnation(&bound).await.unwrap().is_none());
+            let unknown_rows = native_claim_rows(&unknown);
+            let inventory = client.inventory_incarnations(unknown_rows[0].scope, &unknown_rows, 1).await.unwrap();
+            assert!(inventory.observed.is_empty());
+            assert_eq!(inventory.absence, AbsenceProof::EpochRenewalOnly);
+            let held_after_miss = native.native_request(serde_json::json!({"kind":"observe"}), "observed").await;
+            assert_eq!(held_after_miss["original"], *original);
+            assert_eq!(held_after_miss["binding"]["state"], "unknown");
+            assert_eq!(held_after_miss["held"].as_array().unwrap().len(), 1);
             let conflict = native.native_request(serde_json::json!({"kind":"collide"}), "collision-reopened").await;
             assert_eq!(conflict["heldCount"], 1, "only the original reservation may be committed");
             assert_eq!(conflict["secondClaimCount"], 0);
@@ -495,13 +518,198 @@ fn a5_native_collision_reopen_keeps_second_create_from_the_sdk() {
             scope.host_epoch = conflict["secondEpoch"].as_str().unwrap();
             assert!(matches!(BoundAddress::from_rows(scope, &mut held, contender), Err(AddressError::Conflict)), "the refused real contender must have no provider capability");
             let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
-            assert_eq!(methods, ["CreateSandbox"], "the SDK must receive only the original Create, not the conflicting contender");
+            assert_eq!(methods, ["CreateSandbox", "GetSandbox", "ListSandboxes"], "the SDK must receive only the original Create, not the conflicting contender");
             drop(create);
             native.native_request(serde_json::json!({"kind":"close"}), "closed").await;
             assert!(native.process.wait().await.unwrap().success());
             receiver.peer.abort();
             let _ = receiver.peer.await;
         });
+    });
+}
+
+/// Matched SDK evidence binds through the public Native owner and survives a real reopen into paged inventory.
+#[test]
+fn a5_native_bound_projection_validates_paged_inventory_and_exact_inspection() {
+    use crate::environment_provider::AbsenceProof;
+    use crate::openshell_address::{AddressError, BoundAddress};
+    use crate::openshell_client::tests::{incarnation_gateway_fixture, on_create_fixture_stack};
+
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = FixtureRoot(std::env::temp_dir().join(format!(
+                        "openkit-a5-bound-{}-{}",
+                        std::process::id(),
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    )));
+                std::fs::create_dir(&root.0).unwrap();
+                let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
+                let mut native = AppPeer::start_native(&core, &root.0, false);
+                let initial = native.observation("reserved-reopened").await;
+                let original = &initial["original"];
+                assert!(original["providerNativeId"].is_null());
+                let (sdk, receiver) =
+                    incarnation_gateway_fixture("incarnation-owned", original).await;
+                let mut client = crate::openshell_client::NanoHostOpenShellClient::new(
+                    "fixture-original-route".into(),
+                    PathBuf::new(),
+                );
+                client
+                    .bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap())
+                    .unwrap();
+                client.fixture_client(sdk);
+                let mut rows = native_claim_rows(&initial);
+                let bound = BoundAddress::from_rows(
+                    rows[0].scope,
+                    &mut rows,
+                    original["sandboxRuntimeId"].as_str().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(bound.name(), original["providerAddress"].as_str().unwrap());
+                let created = client
+                    .create_incarnation(
+                        &bound,
+                        original["createOperationId"].as_str().unwrap(),
+                        openshell_sdk::SandboxSpec {
+                            image: Some(
+                                initial["template"]["imageDigest"].as_str().unwrap().into(),
+                            ),
+                            ..Default::default()
+                        },
+                        openshell_sdk::raw::proto::SandboxPolicy::default(),
+                        &[],
+                        tokio::time::Instant::now() + Duration::from_secs(120),
+                    )
+                    .await
+                    .unwrap();
+                let retained = native
+                    .native_request(
+                        serde_json::json!({"kind":"bind-native", "nativeId":created.id}),
+                        "bound-reopened",
+                    )
+                    .await;
+                assert_eq!(retained["original"]["providerNativeId"], created.id);
+                assert_eq!(
+                    retained["original"]["sandboxRuntimeId"],
+                    original["sandboxRuntimeId"]
+                );
+                assert_eq!(
+                    retained["original"]["originHostEpochId"],
+                    original["originHostEpochId"]
+                );
+                assert_eq!(
+                    retained["original"]["writerGeneration"],
+                    original["writerGeneration"]
+                );
+                assert!(retained["original"]["releaseProofRef"].is_null());
+                let held = native_claim_rows(&retained);
+                let inventory = client
+                    .inventory_incarnations(held[0].scope, &held, 1)
+                    .await
+                    .unwrap();
+                assert_eq!(inventory.absence, AbsenceProof::EpochRenewalOnly);
+                assert_eq!(
+                    inventory.observed.len(),
+                    1,
+                    "the original bound object must survive the empty first page"
+                );
+                assert_eq!(inventory.observed[0].id, created.id);
+                assert_eq!(inventory.observed[0].name, created.name);
+                assert_eq!(inventory.observed[0].workspace, created.workspace);
+                let methods: Vec<_> = receiver
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(method, _)| method.clone())
+                    .collect();
+                assert_eq!(
+                    methods,
+                    [
+                        "CreateSandbox",
+                        "GetSandbox",
+                        "ListSandboxes",
+                        "ListSandboxes"
+                    ]
+                );
+                let (foreign_sdk, foreign) = incarnation_gateway_fixture(
+                    "incarnation-foreign-native",
+                    &retained["original"],
+                )
+                .await;
+                let mut foreign_client = crate::openshell_client::NanoHostOpenShellClient::new(
+                    "fixture-original-route".into(),
+                    PathBuf::new(),
+                );
+                foreign_client
+                    .bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap())
+                    .unwrap();
+                foreign_client.fixture_client(foreign_sdk);
+                assert!(matches!(
+                    foreign_client
+                        .inventory_incarnations(held[0].scope, &held, 1)
+                        .await,
+                    Err(AddressError::Conflict)
+                ));
+                let methods: Vec<_> = foreign
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(method, _)| method.clone())
+                    .collect();
+                assert_eq!(methods, ["ListSandboxes", "ListSandboxes"]);
+                let (epoch_sdk, epoch_receiver) =
+                    incarnation_gateway_fixture("incarnation-foreign-epoch", &retained["original"])
+                        .await;
+                let mut epoch_client = crate::openshell_client::NanoHostOpenShellClient::new(
+                    "fixture-original-route".into(),
+                    PathBuf::new(),
+                );
+                epoch_client
+                    .bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap())
+                    .unwrap();
+                epoch_client.fixture_client(epoch_sdk);
+                let mut bound_rows = native_claim_rows(&retained);
+                let exact = BoundAddress::from_rows(
+                    bound_rows[0].scope,
+                    &mut bound_rows,
+                    original["sandboxRuntimeId"].as_str().unwrap(),
+                )
+                .unwrap();
+                assert!(matches!(
+                    epoch_client.inspect_incarnation(&exact).await,
+                    Err(AddressError::Conflict)
+                ));
+                let methods: Vec<_> = epoch_receiver
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(method, _)| method.clone())
+                    .collect();
+                assert_eq!(methods, ["GetSandbox"]);
+                let unchanged = native
+                    .native_request(serde_json::json!({"kind":"observe"}), "observed")
+                    .await;
+                assert_eq!(unchanged["original"], retained["original"]);
+                assert_eq!(unchanged["held"], retained["held"]);
+                native
+                    .native_request(serde_json::json!({"kind":"close"}), "closed")
+                    .await;
+                assert!(native.process.wait().await.unwrap().success());
+                for peer in [receiver.peer, foreign.peer, epoch_receiver.peer] {
+                    peer.abort();
+                    let _ = peer.await;
+                }
+            });
     });
 }
 
