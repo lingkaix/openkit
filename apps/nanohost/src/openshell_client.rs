@@ -433,6 +433,8 @@ pub struct NanoHostOpenShellClient {
     auth_path: PathBuf,
     network_namespace: Option<Arc<OwnedFd>>,
     client: Option<OpenShellClient>,
+    /// Identity of the resolved original Gateway; never inferred from a workspace or label.
+    provider_gateway_ref: Option<String>,
     ready_timeout: Duration,
     #[cfg(test)]
     fixture_accepted_create: Option<mpsc::UnboundedSender<(String, String)>>,
@@ -494,6 +496,7 @@ impl NanoHostOpenShellClient {
             auth_path,
             network_namespace: None,
             client: None,
+            provider_gateway_ref: None,
             ready_timeout: READY_POLL_TIMEOUT,
             #[cfg(test)]
             fixture_accepted_create: None,
@@ -1856,12 +1859,39 @@ pub(crate) async fn dormant_provider_refresh_status(
 // The current Host session has no admitted v1 incarnation-row projection.
 #[allow(dead_code)]
 impl NanoHostOpenShellClient {
+    /// Binds the route's resolved Gateway identity before opening its sole SDK connection.
+    ///
+    /// The caller resolves this reference from the original claim, not current defaults.
+    /// A connected or already-bound route cannot be relabelled to match another claim.
+    pub(crate) fn bind_provider_gateway(&mut self, gateway_ref: &str) -> Result<(), AddressError> {
+        if gateway_ref.is_empty()
+            || gateway_ref.chars().any(char::is_control)
+            || self.client.is_some()
+            || self.provider_gateway_ref.is_some()
+        {
+            return Err(AddressError::Conflict);
+        }
+        self.provider_gateway_ref = Some(gateway_ref.to_owned());
+        Ok(())
+    }
+
+    /// Refuses an original-claim operation on an unbound or different Gateway route.
+    fn incarnation_client(
+        &self,
+        scope: ProviderScope<'_>,
+    ) -> Result<&OpenShellClient, AddressError> {
+        if self.provider_gateway_ref.as_deref() != Some(scope.gateway) {
+            return Err(AddressError::Conflict);
+        }
+        self.connected().map_err(|_| AddressError::Unknown)
+    }
+
     /// Reads the original operation address only. A miss leaves delivery unknown.
     pub(crate) async fn inspect_incarnation(
         &self,
         bound: &BoundAddress<'_, '_>,
     ) -> Result<Option<SandboxRef>, AddressError> {
-        let client = self.connected().map_err(|_| AddressError::Unknown)?;
+        let client = self.incarnation_client(bound.scope())?;
         let observed = match client
             .workspace(bound.scope().workspace)
             .get_sandbox(bound.name())
@@ -1894,7 +1924,7 @@ impl NanoHostOpenShellClient {
         if spec.name.is_some() {
             return Err(AddressError::Conflict);
         }
-        let client = self.connected().map_err(|_| AddressError::Unknown)?;
+        let client = self.incarnation_client(bound.scope())?;
         let request = Self::sandbox_create_request(
             spec,
             policy,
@@ -1950,7 +1980,7 @@ impl NanoHostOpenShellClient {
         rows: &[IncarnationRow<'_>],
         page_size: i32,
     ) -> Result<ProviderInventory<SandboxRef>, AddressError> {
-        let client = self.connected().map_err(|_| AddressError::Unknown)?;
+        let client = self.incarnation_client(scope)?;
         let observed = client
             .workspace(scope.workspace)
             .list_all_sandboxes(ListOptions {
@@ -1983,7 +2013,7 @@ impl NanoHostOpenShellClient {
         deadline: tokio::time::Instant,
     ) -> Result<Absent, AddressError> {
         bound.check_delete(original_native_id, original_attachment_generation)?;
-        let client = self.connected().map_err(|_| AddressError::Unknown)?;
+        let client = self.incarnation_client(bound.scope())?;
         tokio::time::timeout_at(deadline, async {
             if self.inspect_incarnation(bound).await?.is_none() {
                 return Ok(Absent::AwaitingPhysicalProof);
@@ -2434,6 +2464,146 @@ pub(crate) mod tests {
         }]
     }
 
+    /// A connected default route is not authority to inspect an original Gateway claim.
+    #[test]
+    fn incarnation_unbound_gateway_refuses_original_claim_before_contact() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::openshell_address::{AddressError, BoundAddress};
+                    let (sdk, fixture) = create_gateway_fixture("incarnation-owned").await;
+                    let mut client = super::NanoHostOpenShellClient::new(
+                        "changed-default-gateway".into(),
+                        PathBuf::new(),
+                    );
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(true);
+                    let bound = BoundAddress::from_rows(
+                        rows[0].scope,
+                        &mut rows,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        client.inspect_incarnation(&bound).await,
+                        Err(AddressError::Conflict)
+                    ));
+                    assert!(fixture.calls.lock().unwrap().is_empty());
+                    fixture.peer.abort();
+                    let _ = fixture.peer.await;
+                });
+        });
+    }
+
+    /// Every incarnation operation uses its bound original Gateway, never a changed default.
+    #[test]
+    fn incarnation_changed_gateway_refuses_all_operations_without_contact() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::openshell_address::{AddressError, BoundAddress};
+                    let (default_sdk, default_receiver) =
+                        create_gateway_fixture("incarnation-owned").await;
+                    let (original_sdk, original_receiver) =
+                        create_gateway_fixture("incarnation-owned").await;
+                    let mut changed = super::NanoHostOpenShellClient::new(
+                        "changed-default-route".into(),
+                        PathBuf::new(),
+                    );
+                    changed
+                        .bind_provider_gateway("changed-default-gateway")
+                        .unwrap();
+                    assert_eq!(
+                        changed.bind_provider_gateway("original-gateway"),
+                        Err(AddressError::Conflict)
+                    );
+                    changed.fixture_client(default_sdk);
+                    assert_eq!(
+                        changed.bind_provider_gateway("original-gateway"),
+                        Err(AddressError::Conflict)
+                    );
+                    let mut original = super::NanoHostOpenShellClient::new(
+                        "original-route".into(),
+                        PathBuf::new(),
+                    );
+                    original.bind_provider_gateway("original-gateway").unwrap();
+                    original.fixture_client(original_sdk);
+                    let mut held = incarnation_rows(true);
+                    let scope = held[0].scope;
+                    let bound = BoundAddress::from_rows(
+                        scope,
+                        &mut held,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        changed.inspect_incarnation(&bound).await,
+                        Err(AddressError::Conflict)
+                    ));
+                    let inventory_rows = incarnation_rows(true);
+                    assert!(matches!(
+                        changed
+                            .inventory_incarnations(scope, &inventory_rows, 1)
+                            .await,
+                        Err(AddressError::Conflict)
+                    ));
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    assert_eq!(
+                        changed
+                            .delete_incarnation(&bound, "native-id", 7, deadline)
+                            .await,
+                        Err(AddressError::Conflict)
+                    );
+                    let mut pending = incarnation_rows(false);
+                    let create = BoundAddress::from_rows(
+                        scope,
+                        &mut pending,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        changed
+                            .create_incarnation(
+                                &create,
+                                "original-create",
+                                openshell_sdk::SandboxSpec {
+                                    image: Some("fixture-image".into()),
+                                    ..Default::default()
+                                },
+                                SandboxPolicy::default(),
+                                &[],
+                                deadline
+                            )
+                            .await,
+                        Err(AddressError::Conflict)
+                    ));
+                    assert!(default_receiver.calls.lock().unwrap().is_empty());
+                    let observed = original.inspect_incarnation(&bound).await.unwrap().unwrap();
+                    assert_eq!(observed.id, "native-id");
+                    assert_eq!(
+                        original_receiver
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(method, _)| method.as_str())
+                            .collect::<Vec<_>>(),
+                        ["GetSandbox"]
+                    );
+                    default_receiver.peer.abort();
+                    original_receiver.peer.abort();
+                    let _ = default_receiver.peer.await;
+                    let _ = original_receiver.peer.await;
+                });
+        });
+    }
+
     /// Exact cleanup must use the original scope and refuse foreign authenticated observations.
     #[test]
     fn incarnation_cleanup_uses_original_scope_and_refuses_foreign_lineage() {
@@ -2453,6 +2623,7 @@ pub(crate) mod tests {
                         let (sdk, fixture) = create_gateway_fixture(case).await;
                         let mut client =
                             super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                        client.bind_provider_gateway("original-gateway").unwrap();
                         client.fixture_client(sdk);
                         let mut rows = incarnation_rows(true);
                         let bound = BoundAddress::from_rows(
@@ -2508,6 +2679,7 @@ pub(crate) mod tests {
                     let (sdk, fixture) = create_gateway_fixture("incarnation-owned").await;
                     let mut client =
                         super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.bind_provider_gateway("original-gateway").unwrap();
                     client.fixture_client(sdk);
                     let mut rows = incarnation_rows(true);
                     let bound = BoundAddress::from_rows(
@@ -2562,6 +2734,7 @@ pub(crate) mod tests {
                         let (sdk, fixture) = create_gateway_fixture(case).await;
                         let mut client =
                             super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                        client.bind_provider_gateway("original-gateway").unwrap();
                         client.fixture_client(sdk);
                         let rows = incarnation_rows(true);
                         let result = client.inventory_incarnations(rows[0].scope, &rows, 1).await;
@@ -2597,6 +2770,7 @@ pub(crate) mod tests {
                 use crate::openshell_address::BoundAddress;
                 let (sdk, fixture) = create_gateway_fixture("incarnation-create-held").await;
                 let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                client.bind_provider_gateway("original-gateway").unwrap();
                 client.fixture_client(sdk);
                 let mut rows = incarnation_rows(false);
                 let scope = rows[0].scope;
