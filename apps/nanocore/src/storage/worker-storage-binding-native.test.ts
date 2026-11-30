@@ -29,6 +29,7 @@ import {
   selectWorkerStorageBinding,
   settleWorkerStoragePurge,
   WorkerStorageBindingError,
+  type WorkerStorageReservationAcknowledgement,
   workerStorageProviderAddress,
   workerStorageSchedulerRows,
 } from '../runtime/worker-storage-binding-records.js';
@@ -50,10 +51,11 @@ import {
 } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
-import type {
-  ControlWorkerStorageInput,
-  WorkerStoragePlacementInput,
-  WorkerStoragePlacementRecord,
+import {
+  type ControlWorkerStorageInput,
+  ControlWorkerStorageResultSchema,
+  type WorkerStoragePlacementInput,
+  type WorkerStoragePlacementRecord,
 } from './worker-storage-binding-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
@@ -1247,6 +1249,203 @@ it('C1 Native reserve requires permission for the proposed contributor as well a
     ).toEqual({ count: 1 });
   } finally {
     independent.close();
+  }
+});
+
+/** Equal frozen selected calls receive different provenance from the actual transaction, not from metadata equality. */
+it('FIRST-COMMIT distinguishes the selected-idle winner from identical original-key readback', async () => {
+  const f = await admittedPlacementFixture();
+  await shutdownControlStoreWorkerClient();
+  const sqlite = new Database(f.path, { fileMustExist: true });
+  let idle: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
+  try {
+    idle = createWorkerStorageBinding({ sqlite }, f.command);
+  } finally {
+    sqlite.close();
+  }
+  const admitted = await f.reopen();
+  const input = {
+    agentSessionId: f.command.agentSessionId,
+    runtimeTargetId: f.command.runtimeTargetId,
+    storageRef: f.storageRef,
+    expectedRevision: idle.revision,
+    workspaceId: f.command.workspaceId,
+    threadId: f.command.threadId,
+    responsibleUserId: f.command.responsibleUserId,
+    purpose: f.command.purpose,
+    layout: f.command.layout,
+    now: f.command.now,
+    authorizeContributor: () => true,
+  };
+  const owner = { ...f.runtimeOwner, read: admitted.value.owner.read };
+  let entered!: () => void;
+  const atPost = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let historical: WorkerStorageReservationAcknowledgement | undefined;
+  let first: WorkerStorageReservationAcknowledgement | undefined;
+  let delayedInput: ControlWorkerStorageInput | undefined;
+  let firstInput: ControlWorkerStorageInput | undefined;
+  const pending = reservePublicWorkerStorageAttachment(f.coreDb, input, {
+    ...owner,
+    write: async (command, authority) => {
+      if (command.kind !== 'reserve-existing') throw new Error('Expected selected reservation.');
+      delayedInput = structuredClone(command);
+      entered();
+      await gate;
+      historical = await admitted.value.owner.writeStorageReservation(command, authority);
+      return historical.binding;
+    },
+  }).then(
+    (binding) => ({ binding, error: undefined }),
+    (error: unknown) => ({ binding: undefined, error })
+  );
+  try {
+    await atPost;
+    const winner = await reservePublicWorkerStorageAttachment(f.coreDb, input, {
+      ...owner,
+      write: async (command, authority) => {
+        if (command.kind !== 'reserve-existing') throw new Error('Expected selected reservation.');
+        firstInput = structuredClone(command);
+        first = await admitted.value.owner.writeStorageReservation(command, authority);
+        return first.binding;
+      },
+    });
+    expect(delayedInput).toEqual(firstInput);
+    expect(firstInput).toMatchObject({ expectedRevision: idle.revision });
+    release();
+    const recovered = await pending;
+    expect(recovered.error).toBeUndefined();
+    expect(recovered.binding).toEqual(winner);
+    expect(first!.binding).toEqual(historical!.binding);
+    expect([first!.firstCommit, historical!.firstCommit]).toEqual([true, false]);
+    expect(ControlWorkerStorageResultSchema.safeParse(first).success).toBe(true);
+    for (const invalid of [
+      { binding: winner },
+      { binding: winner, firstCommit: null },
+      { binding: winner, firstCommit: 'true' },
+      { binding: winner, firstCommit: true, unexpected: true },
+    ])
+      expect(ControlWorkerStorageResultSchema.safeParse(invalid).success).toBe(false);
+    if (delayedInput!.kind !== 'reserve-existing')
+      throw new Error('Expected selected reservation.');
+    const ordinary = await admitted.value.owner.writeStorageAttachment(delayedInput, {
+      attemptId: f.attempt.attemptId,
+      verifyBeforePost: () =>
+        requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+    });
+    expect(ordinary).toEqual(winner);
+    expect(Object.hasOwn(ordinary, 'firstCommit')).toBe(false);
+    await shutdownControlStoreWorkerClient();
+    const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      expect(getWorkerStorageBinding({ sqlite: reader }, { storageRef: f.storageRef })).toEqual(
+        winner
+      );
+      for (const table of [
+        'worker_storage_bindings',
+        'worker_storage_contributors',
+        'sandbox_runtime_records',
+      ])
+        expect(reader.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({
+          count: 1,
+        });
+      expect(
+        getWorkerStoragePlacement({ sqlite: reader }, { createAttemptId: f.attempt.attemptId })
+      ).toMatchObject({ storageRef: f.storageRef, writerGeneration: 1 });
+    } finally {
+      reader.close();
+    }
+  } finally {
+    release();
+    await pending;
+  }
+});
+
+/** Losing the actual FULL reply does not assign the unobserved first-commit fact to the reopened invocation. */
+it('FIRST-COMMIT never transfers lost-reply provenance to reopened or failed calls', async () => {
+  placementCommit.enabled = true;
+  placementCommit.worker = undefined;
+  const gate = new Int32Array(placementCommit.gate);
+  gate.fill(0);
+  new Uint8Array(placementCommit.attempt).fill(0);
+  const f = await admittedPlacementFixture();
+  const command = {
+    ...f.command,
+    placement: { ...f.command.placement, providerRequestUuid: null },
+  };
+  const authority = {
+    attemptId: f.attempt.attemptId,
+    verifyBeforePost: () =>
+      requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+  };
+  Buffer.from(f.attempt.attemptId, 'ascii').copy(Buffer.from(placementCommit.attempt));
+  Atomics.store(gate, 0, 1);
+  const pending = f.admitted.value.owner.writeStorageReservation(command, authority).then(
+    (acknowledgement) => ({ acknowledgement, error: undefined }),
+    (error: unknown) => ({ acknowledgement: undefined, error })
+  );
+  try {
+    await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), { timeout: 5000 });
+    expect(Atomics.load(gate, 5)).toBe(2);
+    Atomics.store(gate, 2, 1);
+    Atomics.notify(gate, 2);
+    await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(2), { timeout: 5000 });
+    expect(placementCommit.worker).toBeDefined();
+    await placementCommit.worker!.terminate();
+    const unknown = await pending;
+    expect(unknown.error).toMatchObject({ commit: 'unknown' });
+    expect(unknown.acknowledgement).toBeUndefined();
+    placementCommit.enabled = false;
+    Atomics.store(gate, 0, 0);
+    await shutdownControlStoreWorkerClient();
+    const reopened = await f.reopen();
+    const readback = await reopened.value.owner.writeStorageReservation(command, authority);
+    expect(readback.firstCommit).toBe(false);
+    expect(await reopened.value.owner.writeStorageAttachment(command, authority)).toEqual(
+      readback.binding
+    );
+    await expect(
+      reopened.value.owner.writeStorageReservation(
+        {
+          ...command,
+          placement: { ...command.placement, createPayloadDigest: `sha256:${'d'.repeat(64)}` },
+        },
+        authority
+      )
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+    await shutdownControlStoreWorkerClient();
+    const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      expect(getWorkerStorageBinding({ sqlite: reader }, { storageRef: f.storageRef })).toEqual(
+        readback.binding
+      );
+      expect(
+        getWorkerStoragePlacement({ sqlite: reader }, { createAttemptId: f.attempt.attemptId })
+      ).toMatchObject({ writerGeneration: 1, providerRequestUuid: null });
+      for (const table of [
+        'worker_storage_bindings',
+        'worker_storage_contributors',
+        'sandbox_runtime_records',
+      ])
+        expect(reader.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({
+          count: 1,
+        });
+    } finally {
+      reader.close();
+    }
+  } finally {
+    placementCommit.enabled = false;
+    Atomics.store(gate, 0, 0);
+    for (const permit of [2, 3]) {
+      Atomics.store(gate, permit, 1);
+      Atomics.notify(gate, permit);
+    }
+    await pending;
   }
 });
 

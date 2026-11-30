@@ -11,6 +11,7 @@ import {
   reserveWorkerStoragePlacement,
   settleWorkerStoragePurge,
   WorkerStorageBindingError,
+  type WorkerStorageReservationAcknowledgement,
   workerStorageSchedulerRows,
 } from '../runtime/worker-storage-binding-records.js';
 import { presentControlFacts } from './control-store-input.js';
@@ -22,13 +23,13 @@ import type { ControlWorkerStorageInput } from './worker-storage-binding-codecs.
 /** Applies the binding CAS against an admitted NanoHost handle after its external authority decision. */
 function applyLocalWorkerStorageBinding(
   owner: { readonly sqlite: Database.Database },
-  input: Exclude<ControlWorkerStorageInput, { kind: 'purge-pending' }>
+  input: Exclude<
+    ControlWorkerStorageInput,
+    { kind: 'purge-pending' | 'create-and-reserve' | 'reserve-existing' }
+  >
 ) {
   assertControlProductWriter(owner.sqlite);
   switch (input.kind) {
-    case 'create-and-reserve':
-    case 'reserve-existing':
-      return reserveWorkerStoragePlacement(owner, input);
     case 'bind-placement-native-id': {
       const placement = bindWorkerStoragePlacementNativeId(owner, input);
       return getWorkerStorageBinding(owner, { storageRef: placement.storageRef })!;
@@ -57,8 +58,13 @@ export function applyControlWorkerStorageBinding(
   db: CoreDb | { readonly scope?: never; readonly sqlite: Database.Database },
   input: ControlWorkerStorageInput,
   admitted?: { readonly coreDb: CoreDb }
-) {
-  if (input.kind !== 'purge-pending') return applyLocalWorkerStorageBinding(db, input);
+): WorkerStorageReservationAcknowledgement {
+  if (input.kind === 'create-and-reserve' || input.kind === 'reserve-existing') {
+    assertControlProductWriter(db.sqlite);
+    return reserveWorkerStoragePlacement(db, input);
+  }
+  if (input.kind !== 'purge-pending')
+    return { binding: applyLocalWorkerStorageBinding(db, input), firstCommit: false };
   assertControlProductWriter(db.sqlite);
   const coreDb = admitted?.coreDb;
   if (!coreDb || db.scope === 'core') throw new ControlProductPreconditionError();
@@ -75,12 +81,15 @@ export function applyControlWorkerStorageBinding(
       'purge_blocked',
       'Worker storage still has an attachment or surviving reference.'
     );
-  return markWorkerStoragePurgePending(
-    db,
-    presentControlFacts({
-      ...input,
-      authorizePurge: () => true,
-      hasSurvivingReferences: () => false,
-    })
-  );
+  return {
+    binding: markWorkerStoragePurgePending(
+      db,
+      presentControlFacts({
+        ...input,
+        authorizePurge: () => true,
+        hasSurvivingReferences: () => false,
+      })
+    ),
+    firstCommit: false,
+  };
 }
