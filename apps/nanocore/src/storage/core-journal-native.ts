@@ -365,7 +365,7 @@ export function applyControlCoreImageResult(
   const endedAt = now < earliestEnd ? earliestEnd : now;
   let decidingRef: ExecutionStepRef = ref;
   if (late) {
-    // A result after abandonment acknowledges the receiver receipt and leaves the original hold.
+    // Record the result separately so that abandonment and the original Host link stay immutable.
     const consumeSpan = {
       ...span,
       spanId: randomBytes(8).toString('hex'),
@@ -408,16 +408,17 @@ export function applyControlCoreImageResult(
     span = consumeSpan;
     root = readExecutionJournalRoot(db, ref.execution);
   }
-  const closes = success && !late;
+  // The exact Host success follows the synchronous acquire and verified import. A generic
+  // failure can follow an uncertain import and does not prove that writes have stopped.
   settleExecutionJournalStep(db, {
     ref: decidingRef,
     expectedExecutionRevision: root.revision,
     state,
     outputRefs: [digest],
     span: { ...span, endTimeUnixNano: endedAt, status: { code: success ? 'OK' : 'ERROR' } },
-    nextPhase: closes ? 'closed' : 'closing',
+    nextPhase: success ? 'closed' : 'closing',
     terminalCause: root.terminalCause ?? (success ? null : 'Image acquisition failed.'),
-    exclusionRefs: closes ? [] : root.exclusionRefs,
+    exclusionRefs: success ? [] : root.exclusionRefs,
   });
   return digest;
 }
