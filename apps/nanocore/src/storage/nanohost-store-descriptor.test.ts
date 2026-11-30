@@ -60,7 +60,7 @@ describe('NanoHost extension baseline', () => {
           .pluck()
           .all();
         expect(tables).toEqual(nanoHostStoreDescriptor.requiredTables);
-        expect(tables).toHaveLength(14);
+        expect(tables).toHaveLength(15);
         const references = nanoHostStoreDescriptor.requiredTables
           .flatMap((table) => {
             const foreignKeys = reader.pragma(`foreign_key_list(${table})`) as Array<{
@@ -76,6 +76,7 @@ describe('NanoHost extension baseline', () => {
           'agent_session_runtime_bindings → harness_instance_records CASCADE',
           'harness_instance_records → sandbox_runtime_records CASCADE',
           'sandbox_runtime_records → nanohost_runtime_targets RESTRICT',
+          'worker_start_bindings → sandbox_runtime_records RESTRICT',
           'worker_storage_bindings → nanohost_runtime_targets RESTRICT',
           'worker_storage_contributors → worker_storage_bindings CASCADE',
         ]);
@@ -91,7 +92,7 @@ describe('NanoHost extension baseline', () => {
         const indexes = reader
           .prepare("SELECT name, sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
           .all() as Array<{ name: string; sql: string }>;
-        expect(indexes).toHaveLength(27);
+        expect(indexes).toHaveLength(28);
         expect(
           indexes.some(({ sql }) => /gateway_(?:name|endpoint)|cell_target_id/.test(sql))
         ).toBe(false);
@@ -108,6 +109,52 @@ describe('NanoHost extension baseline', () => {
       }
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
+    }
+  });
+
+  it('installs retained original-start keys with unique Worker identity and non-cascading placement history', () => {
+    const sqlite = new Database(':memory:');
+    try {
+      migrate(drizzle(sqlite), { migrationsFolder });
+      // V1-P8 / retained register 052: history is keyed by the original session.open, not the current slot.
+      const columns = sqlite.pragma('table_info(worker_start_bindings)') as Array<{
+        name: string;
+        pk: number;
+        notnull: number;
+      }>;
+      expect(columns.map(({ name }) => name)).toEqual([
+        'start_operation_id',
+        'worker_id',
+        'sandbox_runtime_id',
+        'agent_session_id',
+        'work_slot_ref',
+        'schema_version',
+      ]);
+      expect(columns.filter(({ pk }) => pk === 1).map(({ name }) => name)).toEqual([
+        'start_operation_id',
+      ]);
+      expect(columns.every(({ notnull }) => notnull === 1)).toBe(true);
+      const indexes = sqlite.pragma('index_list(worker_start_bindings)') as Array<{
+        name: string;
+        unique: number;
+      }>;
+      expect(
+        indexes.some(
+          ({ name, unique }) =>
+            unique === 1 &&
+            JSON.stringify(sqlite.pragma(`index_info(${name})`)) ===
+              JSON.stringify([{ seqno: 0, cid: 1, name: 'worker_id' }])
+        )
+      ).toBe(true);
+      expect(sqlite.pragma('foreign_key_list(worker_start_bindings)')).toEqual([
+        expect.objectContaining({
+          table: 'sandbox_runtime_records',
+          from: 'sandbox_runtime_id',
+          on_delete: 'RESTRICT',
+        }),
+      ]);
+    } finally {
+      sqlite.close();
     }
   });
 
