@@ -1,0 +1,273 @@
+// openkit-test-platform: posix
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { allocateEntityId, isEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { openCoreDb } from '../storage/db.js';
+import { applyMigrations } from '../storage/migrate.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import {
+  openNanoHostAgentSessionBinding,
+  prepareNanoHostHarnessOperation,
+  queueNanoHostHarnessOperation,
+  readNanoHostWorkerStartBinding,
+} from './nanohost-harness-records.js';
+import {
+  allocateNanoHostRuntimeTargetConnectionGeneration,
+  upsertNanoHostRuntimeTarget,
+} from './nanohost-runtime-target-records.js';
+import {
+  getWorkerStoragePlacement,
+  prepareWorkerStorageContributor,
+  reserveWorkerStoragePlacement,
+} from './worker-storage-binding-records.js';
+
+const now = '2026-11-30T00:00:00.000Z';
+
+/** Uses the real A4 reservation owner; only this records owner's Harness projection is seeded locally. */
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-worker-start-binding-'));
+  const core = openCoreDb(root);
+  applyMigrations(core);
+  const path = join(root, 'extension.sqlite');
+  const owner = { sqlite: new Database(path) };
+  migrate(drizzle(owner.sqlite), {
+    migrationsFolder: fileURLToPath(new URL('../../drizzle/extensions/nanohost/', import.meta.url)),
+  });
+  onTestFinished(() => {
+    if (owner.sqlite.open) owner.sqlite.close();
+    core.sqlite.close();
+    rmSync(root, { force: true, recursive: true });
+  });
+  const target = { targetId: 'target', identityId: 'identity', deploymentId: 'deployment' };
+  allocateNanoHostRuntimeTargetConnectionGeneration(owner, { ...target, observedAt: now });
+  const epoch = testEntityId('hepoch', 'worker-start');
+  upsertNanoHostRuntimeTarget(owner, {
+    ...target,
+    connectionGeneration: 1,
+    physicalEpoch: epoch,
+    predecessorFenced: true,
+    freshEmpty: true,
+    ready: true,
+    observedAt: now,
+  });
+  const agentSessionId = allocateEntityId('as');
+  const workspaceId = allocateEntityId('ws');
+  const threadId = allocateEntityId('th');
+  const attemptId = allocateEntityId('attempt');
+  const storageRef = allocateEntityId('wst');
+  const responsibleUserId = allocateEntityId('usr');
+  const layout = {
+    family: 'worker',
+    version: '1',
+    uid: 1000,
+    gid: 1000,
+    workingDirectory: '/workspace',
+    platform: { architecture: 'amd64', os: 'linux' },
+    targets: [{ target: '/workspace' }],
+  };
+  const contributor = prepareWorkerStorageContributor(
+    { storageRef, workspaceId, contributors: [] },
+    {
+      layout,
+      workspaceId,
+      threadId,
+      responsibleUserId,
+      purpose: 'work',
+      authorizeContributor: () => true,
+    },
+    now,
+    1
+  );
+  const storage = owner.sqlite.transaction(() =>
+    reserveWorkerStoragePlacement(owner, {
+      kind: 'create-and-reserve',
+      storageRef,
+      deploymentId: target.deploymentId,
+      runtimeTargetId: target.targetId,
+      agentSessionId,
+      workspaceId,
+      threadId,
+      expectedRevision: 1,
+      responsibleUserId,
+      purpose: 'work',
+      authorizedContributorRefs: [contributor.contributorRef],
+      now,
+      layout,
+      placement: {
+        target: { ...target, connectionGeneration: 1, originHostEpochId: epoch },
+        createAttemptId: attemptId,
+        createOperationId: 'original-create',
+        createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+        createPrincipalRef: 'principal',
+        createDeadline: '2099-01-01T00:00:00.000Z',
+        providerGatewayRef: 'original-gateway',
+        providerWorkspace: 'original-workspace',
+        providerMappingVersion: 1,
+        providerRequestUuid: null,
+        projection: {
+          sandboxBindingRef: 'sandbox-binding',
+          sandboxIntegrationBindingRef: 'integration-binding',
+          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+          imageDigest: `sha256:${'c'.repeat(64)}`,
+          environmentClass: 'worker',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      },
+    })
+  )();
+  const placement = getWorkerStoragePlacement(owner, { createAttemptId: attemptId })!;
+  // A6's occupied materialization is not under test. This owner's metadata is not provider readiness or proof.
+  owner.sqlite
+    .prepare(`INSERT INTO harness_instance_records
+    (harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
+     runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
+     max_open_sessions, max_active_turns, open_session_count, active_turn_count,
+     lifecycle_state, drain_state, next_sequence, operation_state, created_at, updated_at)
+    VALUES ('harness', ?, 'harness-binding', ?, 'pi', 'pi', '1', 1, '{}',
+      2, 1, 0, 0, 'open', 'accepting', 0, 'idle', ?, ?)`)
+    .run(placement.sandboxRuntimeId, 'd'.repeat(64), now, now);
+  openNanoHostAgentSessionBinding(owner, {
+    harnessInstanceId: 'harness',
+    agentSessionRuntimeBindingId: 'binding',
+    agentSessionId,
+    workspaceId,
+    threadId,
+    agentSessionCompatibilityKey: 'e'.repeat(64),
+    effectiveSetupGeneration: 1,
+    timestamp: now,
+  });
+  const body = {
+    agentSessionRuntimeBindingId: 'binding',
+    agentSessionId,
+    agentSessionCompatibilityKey: 'e'.repeat(64),
+    effectiveSetupGeneration: 1,
+    adapterId: 'pi',
+    resume: null,
+    workspaceId,
+    threadId,
+  };
+  const input = {
+    harnessInstanceId: 'harness',
+    operation: 'session.open' as const,
+    body,
+    timestamp: now,
+  };
+  const prepared = prepareNanoHostHarnessOperation(core, input, owner);
+  return { core, owner, path, input: { ...input, prepared }, storage, placement };
+}
+
+describe('original Worker start bindings', () => {
+  it('publishes no start or Worker before commit and rolls both back on queue failure', () => {
+    const { core, owner, path, input } = fixture();
+    const observer = { sqlite: new Database(path, { readonly: true }) };
+    try {
+      expect(() =>
+        owner.sqlite.transaction(() => {
+          queueNanoHostHarnessOperation(core, input, owner);
+          expect(
+            readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)
+          ).toBeNull();
+          expect(
+            observer.sqlite
+              .prepare('SELECT operation_state FROM harness_instance_records')
+              .pluck()
+              .get()
+          ).toBe('idle');
+          throw new Error('lost transaction before commit');
+        })()
+      ).toThrow('lost transaction before commit');
+      expect(
+        readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)
+      ).toBeNull();
+      expect(
+        observer.sqlite
+          .prepare('SELECT operation_state FROM harness_instance_records')
+          .pluck()
+          .get()
+      ).toBe('idle');
+      // Inject a failure after the binding INSERT, at publication; neither half may survive.
+      owner.sqlite.exec(`CREATE TRIGGER hold_order BEFORE UPDATE OF operation_state ON harness_instance_records
+        WHEN NEW.operation_state = 'queued' BEGIN SELECT RAISE(ABORT, 'held queue publication'); END`);
+      expect(() => queueNanoHostHarnessOperation(core, input, owner)).toThrow(
+        'held queue publication'
+      );
+      expect(
+        readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)
+      ).toBeNull();
+      owner.sqlite.exec('DROP TRIGGER hold_order');
+      expect(queueNanoHostHarnessOperation(core, input, owner)).toBe(0);
+      expect(
+        readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)?.workerId
+      ).toSatisfy((id: string) => isEntityId('wkr', id));
+      expect(
+        observer.sqlite
+          .prepare('SELECT operation_state FROM harness_instance_records')
+          .pluck()
+          .get()
+      ).toBe('queued');
+    } finally {
+      observer.sqlite.close();
+    }
+  });
+
+  it('reads one original Worker after reply loss, reopen and loss of current projections without republishing', () => {
+    const { core, owner, path, input, storage, placement } = fixture();
+    queueNanoHostHarnessOperation(core, input, owner);
+    const original = readNanoHostWorkerStartBinding(
+      core,
+      input.prepared.command.operationId,
+      owner
+    )!;
+    expect(original).toMatchObject({
+      startOperationId: input.prepared.command.operationId,
+      agentSessionId: input.body.agentSessionId,
+      sandboxRuntimeId: placement.sandboxRuntimeId,
+      workSlotRef: storage.currentWorkSlotRef,
+      placement,
+    });
+    expect(isEntityId('wkr', original.workerId)).toBe(true);
+    expect(queueNanoHostHarnessOperation(core, input, owner)).toBe(0);
+    expect(readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, owner)).toEqual(
+      original
+    );
+    owner.sqlite.close();
+    owner.sqlite = new Database(path, { fileMustExist: true });
+    expect(readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, owner)).toEqual(
+      original
+    );
+    // Deliberate projection loss is not a real subsequent-command or stop witness; those need the paired pin.
+    owner.sqlite.exec(`DELETE FROM agent_session_runtime_bindings;
+      UPDATE harness_instance_records SET operation_state='idle', next_sequence=7,
+        operation_id=NULL, command_body_json=NULL, command_fingerprint=NULL, lifecycle_state='closed'`);
+    expect(readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, owner)).toEqual(
+      original
+    );
+    expect(queueNanoHostHarnessOperation(core, input, owner)).toBe(0);
+    expect(
+      owner.sqlite.prepare('SELECT operation_state FROM harness_instance_records').pluck().get()
+    ).toBe('idle');
+    expect(owner.sqlite.prepare('SELECT count(*) FROM worker_start_bindings').pluck().get()).toBe(
+      1
+    );
+    expect(readNanoHostWorkerStartBinding(core, 'f'.repeat(64), owner)).toBeNull();
+    const changed = { ...input, body: { ...input.body, effectiveSetupGeneration: 2 } };
+    expect(() => queueNanoHostHarnessOperation(core, changed, owner)).toThrow(/original command/);
+    const independent = fixture();
+    queueNanoHostHarnessOperation(independent.core, independent.input, independent.owner);
+    expect(
+      readNanoHostWorkerStartBinding(
+        independent.core,
+        independent.input.prepared.command.operationId,
+        independent.owner
+      )?.workerId
+    ).not.toBe(original.workerId);
+  });
+});

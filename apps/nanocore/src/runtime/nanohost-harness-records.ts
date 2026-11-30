@@ -2,7 +2,13 @@ import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { compareCodeUnits, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  compareCodeUnits,
+  isEntityId,
+  readRetainedV1,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   canonicalNativeEnvironment,
@@ -71,6 +77,8 @@ import { hashWorkerRouteToken } from './worker-control-gateway.js';
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  getWorkerStoragePlacement,
+  type WorkerStoragePlacementRecord,
 } from './worker-storage-binding-records.js';
 
 type NanoHostHarnessDb = { readonly sqlite: Database.Database };
@@ -1336,7 +1344,71 @@ export function prepareNanoHostHarnessOperation(
   };
 }
 
-/** Queues the prepared identity without credentials or unconsumed receipt retirement. */
+/** Original start identity with its independently retained placement, never a current-resident lookup. */
+export interface NanoHostWorkerStartBinding {
+  readonly startOperationId: string;
+  readonly workerId: string;
+  readonly sandboxRuntimeId: string;
+  readonly agentSessionId: string;
+  readonly workSlotRef: string;
+  readonly placement: WorkerStoragePlacementRecord;
+}
+
+/** Reads an original authorized start through the admitted Native opening, including after later commands. */
+export function readNanoHostWorkerStartBinding(
+  coreDb: CoreDb,
+  startOperationId: string,
+  owner?: NanoHostHarnessDb
+): NanoHostWorkerStartBinding | null {
+  if (!/^[0-9a-f]{64}$/.test(startOperationId))
+    throw new Error('NanoHost original Worker start identity is invalid.');
+  const read = (sqlite: Database.Database): NanoHostWorkerStartBinding | null => {
+    const row = sqlite
+      .prepare(`SELECT start_operation_id AS startOperationId, worker_id AS workerId,
+        sandbox_runtime_id AS sandboxRuntimeId, agent_session_id AS agentSessionId,
+        work_slot_ref AS workSlotRef, schema_version AS schemaVersion
+        FROM worker_start_bindings WHERE start_operation_id = ?`)
+      .get(startOperationId) as
+      | (Omit<NanoHostWorkerStartBinding, 'placement'> & { readonly schemaVersion: unknown })
+      | undefined;
+    if (!row) return null;
+    readRetainedV1(row, () => row);
+    if (
+      !isEntityId('wkr', row.workerId) ||
+      !isEntityId('sbxi', row.sandboxRuntimeId) ||
+      !isEntityId('as', row.agentSessionId) ||
+      !row.workSlotRef
+    )
+      throw new Error('NanoHost original Worker start binding is invalid.');
+    const placement = getWorkerStoragePlacement(
+      { sqlite },
+      {
+        sandboxRuntimeId: row.sandboxRuntimeId,
+      }
+    );
+    if (!placement) throw new Error('NanoHost original Worker placement is unavailable.');
+    const storage = getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef });
+    if (
+      !storage?.contributors.some(
+        (contributor) =>
+          contributor.attachmentGeneration === placement.writerGeneration &&
+          contributor.workSlotRef === row.workSlotRef
+      )
+    )
+      throw new Error('NanoHost original Worker work slot conflicts with its placement.');
+    return {
+      startOperationId: row.startOperationId,
+      workerId: row.workerId,
+      sandboxRuntimeId: row.sandboxRuntimeId,
+      agentSessionId: row.agentSessionId,
+      workSlotRef: row.workSlotRef,
+      placement,
+    };
+  };
+  return owner ? read(owner.sqlite) : requireNanoHostObservation(coreDb, read);
+}
+
+/** Queues the prepared identity and first Worker binding in one extension transaction. */
 export function queueNanoHostHarnessOperation(
   coreDb: CoreDb,
   input: QueueNanoHostHarnessOperationInput,
@@ -1344,10 +1416,60 @@ export function queueNanoHostHarnessOperation(
 ): number {
   const body = requireHarnessOperationBody(input.operation, input.body);
 
-  try {
+  return owner.sqlite.transaction(() => {
     const harness = requireHarness(owner, input.harnessInstanceId);
-    if (isHarnessReleaseRefusalFenced(coreDb, owner, input.harnessInstanceId))
-      throw new Error('NanoHost Harness is not accepting new work.');
+    const command = input.prepared.command;
+    const durableBody = redactHarnessWireBody(input.operation, input.prepared.wireBody);
+    const commandBodyJson = canonicalJson(durableBody);
+    if (
+      command.schemaVersion !== 2 ||
+      command.harnessInstanceId !== harness.harness_instance_id ||
+      command.operation !== input.operation ||
+      canonicalJson(command.body) !== commandBodyJson ||
+      canonicalJson(requireDurableHarnessBody(input.operation, command.body)) !==
+        canonicalJson(body) ||
+      command.operationId !==
+        harnessOperationId(harness, input.operation, command.sequence, durableBody)
+    )
+      throw new Error('NanoHost Harness prepared identity conflicts with the original command.');
+
+    if (input.operation === 'session.open') {
+      const original = readNanoHostWorkerStartBinding(coreDb, command.operationId, owner);
+      if (original) {
+        if (
+          original.sandboxRuntimeId !== harness.sandbox_runtime_id ||
+          original.agentSessionId !== body.agentSessionId
+        )
+          throw new Error('NanoHost original Worker start binding conflicts.');
+        // A replay only reads its original identity, even if a later command owns the slot or stop won.
+        return command.sequence;
+      }
+    }
+    const placement =
+      input.operation === 'session.open'
+        ? getWorkerStoragePlacement(owner, { sandboxRuntimeId: harness.sandbox_runtime_id })
+        : null;
+    if (input.operation === 'session.open' && (!placement || placement.releaseProofRef !== null))
+      throw new Error('NanoHost Worker start requires its original admitted placement.');
+    const startSandbox = placement
+      ? (owner.sqlite
+          .prepare(
+            'SELECT sandbox_binding_ref AS bindingRef FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+          )
+          .get(placement.sandboxRuntimeId) as { readonly bindingRef: string })
+      : null;
+    const releaseFenced =
+      placement && startSandbox
+        ? isSandboxReleaseRefusalFenced(
+            coreDb,
+            sandboxReleaseRefusalExecutionId(
+              placement.runtimeTargetId,
+              placement.originHostEpochId,
+              startSandbox.bindingRef
+            )
+          )
+        : isHarnessReleaseRefusalFenced(coreDb, owner, input.harnessInstanceId);
+    if (releaseFenced) throw new Error('NanoHost Harness is not accepting new work.');
     if (!['idle', 'settled'].includes(harness.operation_state)) {
       throw new Error('NanoHost Harness already has an unsettled operation.');
     }
@@ -1360,23 +1482,32 @@ export function queueNanoHostHarnessOperation(
       throw new Error('NanoHost Harness is not accepting new work.');
     }
     requireOperationLineage(coreDb, harness, input.operation, body, owner);
-    const command = input.prepared.command;
-    const durableBody = redactHarnessWireBody(input.operation, input.prepared.wireBody);
-    const commandBodyJson = canonicalJson(durableBody);
-    if (
-      command.schemaVersion !== 2 ||
-      command.harnessInstanceId !== harness.harness_instance_id ||
-      command.operation !== input.operation ||
-      command.sequence !== harness.next_sequence ||
-      canonicalJson(command.body) !== commandBodyJson ||
-      canonicalJson(requireDurableHarnessBody(input.operation, command.body)) !==
-        canonicalJson(body) ||
-      command.operationId !==
-        harnessOperationId(harness, input.operation, command.sequence, durableBody)
-    ) {
+    if (command.sequence !== harness.next_sequence) {
       throw new Error(
         'NanoHost Harness prepared identity conflicts with current binding or sequence.'
       );
+    }
+    if (placement) {
+      const storage = getWorkerStorageBinding(owner, { storageRef: placement.storageRef });
+      if (
+        !storage?.currentWorkSlotRef ||
+        storage.currentAgentSessionId !== body.agentSessionId ||
+        storage.currentThreadId !== body.threadId ||
+        storage.workspaceId !== body.workspaceId ||
+        storage.attachmentGeneration !== placement.writerGeneration
+      )
+        throw new Error('NanoHost Worker start conflicts with its admitted work slot.');
+      owner.sqlite
+        .prepare(`INSERT INTO worker_start_bindings
+          (start_operation_id, worker_id, sandbox_runtime_id, agent_session_id, work_slot_ref, schema_version)
+          VALUES (?, ?, ?, ?, ?, 1)`)
+        .run(
+          command.operationId,
+          allocateEntityId('wkr'),
+          placement.sandboxRuntimeId,
+          body.agentSessionId,
+          storage.currentWorkSlotRef
+        );
     }
     const update = owner.sqlite
       .prepare(
@@ -1399,9 +1530,7 @@ export function queueNanoHostHarnessOperation(
     if (update.changes !== 1) throw new Error('NanoHost Harness changed before enqueue.');
 
     return command.sequence;
-  } catch (error) {
-    throw error;
-  }
+  })();
 }
 
 /** Observes pending dispatch for one current Integration on the admitted Native reader. */
