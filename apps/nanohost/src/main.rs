@@ -3984,8 +3984,13 @@ mod tests {
         assert!(start < session_activation);
 
         let (session_call, after_session_call) = run[session_activation..]
-            .split_once("\n        .await;\n        match session_result")
-            .expect("awaited outer-session runner");
+            .split_once("\n        };\n        match session_result")
+            .expect("completed outer-session attempt");
+        // The attempt now returns through the credential match; the scoped future must still be awaited.
+        assert!(
+            session_call.contains("\n        .await,"),
+            "outer-session attempt does not await its scoped future"
+        );
         for required_input in [
             "session_inputs.rendezvous_url",
             "selection_context",
@@ -4383,7 +4388,7 @@ mod tests {
             .split_once("let terminal_connect = |reason|")
             .expect("bounded rendezvous connect loop")
             .1
-            .split_once("let session_result = nanocore_session::scope_member_failure(")
+            .split_once("nanocore_session::scope_member_failure(")
             .expect("end of rendezvous connect handling")
             .0;
         assert!(connect.contains("connect_verified_session_transport("));
