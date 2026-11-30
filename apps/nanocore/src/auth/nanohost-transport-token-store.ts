@@ -13,6 +13,7 @@ import {
   type ControlNanoHostTransportInput,
   ControlNanoHostTransportInputSchema,
   type ControlNanoHostTransportResult,
+  NANOHOST_TRANSPORT_ISSUANCE_CONFLICT,
   type NanoHostTransportTokenRow,
   nanoHostTransportAdminFacts,
   readNanoHostTransportTokenRecord,
@@ -46,6 +47,8 @@ export interface CreateNanoHostTransportTokenRecordInput {
   secret?: string;
   /** Previous token id when this token replaces an older token. */
   predecessorTokenId?: string | null;
+  /** Committed Host/deployment generation observed before this request's Native write. */
+  expectedIssuanceGeneration?: number;
 }
 
 /** Input for atomically persisting the configured identity and its delivered first Token. */
@@ -69,6 +72,8 @@ export interface NanoHostTransportTokenIssueResult {
 
 /** Input for rotating one durable NanoHost transport Token record. */
 export interface RotateNanoHostTransportTokenRecordInput {
+  /** Committed Host/deployment generation observed before this request's Native write. */
+  expectedIssuanceGeneration?: number;
   /** Overlap window in seconds for the predecessor token. */
   overlapSeconds: number;
   /** Current time. */
@@ -77,6 +82,8 @@ export interface RotateNanoHostTransportTokenRecordInput {
 
 /** Newly issued token plus the rotated predecessor record. */
 export interface NanoHostTransportTokenRotationResult extends NanoHostTransportTokenIssueResult {
+  /** Generation fixed by this successful expected-generation Native write. */
+  issuanceGeneration: number;
   /** Redacted predecessor record after rotation. */
   rotatedRecord: NanoHostTransportTokenRecord;
 }
@@ -163,6 +170,34 @@ type NanoHostTransportWriterSource =
   | NanoHostTransportMutationStorage
   | PreparedNanoHostTransportWriter;
 
+/** Reads the committed Host/deployment order before submitting an issuance expectation.
+ *
+ * @param storage Readable owning store; prepared-only writers must supply their captured expectation.
+ * @param identityId Registered Host that owns the retained history.
+ * @param deploymentId Exact deployment binding.
+ * @returns The retained committed Token count, including revoked history.
+ */
+export function readNanoHostTransportIssuanceGeneration(
+  storage: NanoHostTransportWriterSource,
+  identityId: string,
+  deploymentId: string
+): number {
+  if ('submit' in storage) throw new Error('Prepared issuance requires an expected generation.');
+  const read = (sqlite: NanoHostTransportReadDb['sqlite']) =>
+    Number(
+      sqlite
+        .prepare(
+          'SELECT COUNT(*) FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+        )
+        .pluck()
+        .get(identityId, deploymentId)
+    );
+  if (!('owner' in storage)) return read(storage.sqlite);
+  const result = storage.owner.read(read);
+  if (result.state !== 'ready') throw new ControlStoreWorkerError('precondition', 'not-committed');
+  return result.value;
+}
+
 /** Existing deciding transport stage, bound to the current Native or Core opening. */
 export interface PreparedNanoHostTransportWriter {
   submit(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
@@ -225,6 +260,10 @@ function nativeResult<K extends ControlNanoHostTransportResult['kind']>(
   value: ControlNanoHostTransportResult,
   kind: K
 ): Extract<ControlNanoHostTransportResult, { kind: K }> {
+  if (value.kind === 'issuance-conflict') {
+    const refusal = NANOHOST_TRANSPORT_ISSUANCE_CONFLICT;
+    throw new OperationError(refusal.code, refusal.message, refusal.status);
+  }
   if (value.kind !== kind) throw new Error('NanoHost native result has an unexpected form.');
   return value as Extract<ControlNanoHostTransportResult, { kind: K }>;
 }
@@ -272,17 +311,28 @@ export async function createNanoHostTransportTokenRecord(
   input: CreateNanoHostTransportTokenRecordInput,
   actor?: Actor,
   beforeSubmit?: () => Promise<void>
-): Promise<NanoHostTransportTokenIssueResult> {
+): Promise<NanoHostTransportTokenIssueResult & { issuanceGeneration: number }> {
+  const expectedIssuanceGeneration =
+    input.expectedIssuanceGeneration ??
+    readNanoHostTransportIssuanceGeneration(
+      storage,
+      input.ownerNanoHostIdentityId,
+      input.deploymentId
+    );
   const tokenId = input.tokenId ?? allocateEntityId('nhtok');
   const secret = input.secret ?? createOpenKitAccessTokenSecret();
   const result = await commitNanoHostTransportStage(
     storage,
-    { kind: 'issue', record: issuanceFacts(input, tokenId, secret), ...adminFacts(actor) },
+    {
+      kind: 'issue',
+      record: { ...issuanceFacts(input, tokenId, secret), expectedIssuanceGeneration },
+      ...adminFacts(actor),
+    },
     beforeSubmit
   );
   const record = nativeResult(result, 'record').record;
   if (!record) throw new Error('NanoHost transport token record was not created.');
-  return { record, secret, tokenId };
+  return { record, secret, tokenId, issuanceGeneration: expectedIssuanceGeneration + 1 };
 }
 
 /** The original identity and first-token tuple, with only the credential hash. */
@@ -417,6 +467,24 @@ export async function rotateNanoHostTransportTokenRecord(
   actor?: Actor,
   beforeSubmit?: () => Promise<void>
 ): Promise<NanoHostTransportTokenRotationResult | null> {
+  let expectedIssuanceGeneration = input.expectedIssuanceGeneration;
+  if (expectedIssuanceGeneration === undefined) {
+    if ('submit' in storage) throw new Error('Prepared rotation requires an expected generation.');
+    const observation =
+      'owner' in storage
+        ? storage.owner.read((sqlite) => getNanoHostTransportTokenRecord({ sqlite }, tokenId))
+        : { state: 'ready' as const, value: getNanoHostTransportTokenRecord(storage, tokenId) };
+    if (observation.state !== 'ready')
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    const current = observation.value;
+    expectedIssuanceGeneration = current
+      ? readNanoHostTransportIssuanceGeneration(
+          storage,
+          current.ownerNanoHostIdentityId,
+          current.deploymentId
+        )
+      : 0;
+  }
   const successorTokenId = allocateEntityId('nhtok');
   const secret = createOpenKitAccessTokenSecret();
   const result = nativeResult(
@@ -428,6 +496,7 @@ export async function rotateNanoHostTransportTokenRecord(
         successorTokenId,
         successorTokenHash: hashOpenKitAccessTokenSecret(secret),
         ...input,
+        expectedIssuanceGeneration,
         ...explicitClock(input.now),
         ...adminFacts(actor),
       },
@@ -435,7 +504,14 @@ export async function rotateNanoHostTransportTokenRecord(
     ),
     'rotation'
   ).result;
-  return result ? { ...result, tokenId: successorTokenId, secret } : null;
+  return result
+    ? {
+        ...result,
+        tokenId: successorTokenId,
+        secret,
+        issuanceGeneration: expectedIssuanceGeneration + 1,
+      }
+    : null;
 }
 
 /** Submits the existing all-Token plus identity tuple after preparation has settled. */

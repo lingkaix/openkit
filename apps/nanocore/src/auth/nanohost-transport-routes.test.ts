@@ -983,6 +983,213 @@ describe('NanoHost transport App API safe-sink routes', () => {
     }
   });
 
+  it.each(['issue', 'rotate'] as const)(
+    'serializes same-generation public issue versus %s before any losing slot delivery',
+    async (otherOperation) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-issuance-order-'));
+      const slotRoot = mkdtempSync(join(tmpdir(), 'openkit-issuance-order-slots-'));
+      const coreDb = openCoreDb(dataRoot);
+      try {
+        applyMigrations(coreDb);
+        const nanoHostStorage = await admitTransportFixture(coreDb);
+        insertTokenOwnerUser(coreDb);
+        const config = configuredNanoHost(slotRoot);
+        const admin = createOpenKitAccessTokenRecord(coreDb, {
+          expiresAt: '2999-01-01T00:00:00.000Z',
+          ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+          scope: 'server-admin',
+          workspaceIds: [],
+        });
+        const app = createApp({
+          auth: ownerSessionAuth(),
+          coreDb,
+          dataRoot,
+          mode: 'server',
+          nanoHostStorage,
+          enableNanoHostEnrollment: true,
+          nanohostTransportSessionAuthority: createNanoHostTransportSessionAuthority(),
+          openKitConfig: { nanohost: config },
+        });
+        const headers = {
+          authorization: `Bearer ${admin.secret}`,
+          'content-type': 'application/json',
+        };
+        const enrolled = await app.request(
+          ...operationRequest(
+            'nanohost.enroll',
+            {},
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ targetSlot: 'A', expiresAt: '2030-09-08T00:00:00.000Z' }),
+            }
+          )
+        );
+        expect(enrolled.status).toBe(201);
+        const original = (await enrolled.json()) as {
+          identityId: string;
+          record: { tokenId: string };
+        };
+        expect(original.identityId === config.identityId).toBe(false);
+        const snapshot = (slot: 'A' | 'B') =>
+          [config.credentialSlots[slot].secretPath, config.credentialSlots[slot].companionPath].map(
+            (path) => (existsSync(path) ? readFileSync(path) : null)
+          );
+        const before = { A: snapshot('A'), B: snapshot('B') };
+        const issue = (slot: 'A' | 'B') =>
+          app.request(
+            ...operationRequest(
+              'nanohost.token-issue',
+              {},
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ targetSlot: slot, expiresAt: '2030-09-08T00:00:00.000Z' }),
+              }
+            )
+          );
+        let bothArrived!: () => void;
+        const atNative = new Promise<void>((resolve) => {
+          bothArrived = resolve;
+        });
+        let secondSettled!: () => void;
+        const committed = new Promise<void>((resolve) => {
+          secondSettled = resolve;
+        });
+        let arrivals = 0;
+        const owner = nanoHostStorage.value.owner;
+        const submit = owner.administerTransport.bind(owner);
+        const barrier = vi.spyOn(owner, 'administerTransport').mockImplementation(async (input) => {
+          if (input.kind !== 'issue' && input.kind !== 'rotate') return submit(input);
+          const ordinal = ++arrivals;
+          if (ordinal === 2) bothArrived();
+          await atNative;
+          const loses = otherOperation === 'rotate' ? input.kind === 'rotate' : ordinal === 1;
+          if (loses) {
+            await committed;
+            return submit(input);
+          }
+          try {
+            return await submit(input);
+          } finally {
+            secondSettled();
+          }
+        });
+        let responses: Response[];
+        try {
+          responses = await Promise.all([
+            issue('A'),
+            otherOperation === 'issue'
+              ? issue('B')
+              : app.request(
+                  ...operationRequest(
+                    'nanohost.token-rotate',
+                    {},
+                    {
+                      method: 'POST',
+                      headers,
+                      body: JSON.stringify({
+                        tokenId: original.record.tokenId,
+                        overlapSeconds: 60,
+                      }),
+                    }
+                  )
+                ),
+          ]);
+        } finally {
+          barrier.mockRestore();
+        }
+        expect(arrivals).toBe(2);
+        const sqlite = nativeFixtures.get(coreDb)!.sqlite;
+        expect(
+          sqlite
+            .prepare(
+              'SELECT COUNT(*) FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+            )
+            .pluck()
+            .get(original.identityId, config.deploymentId)
+        ).toBe(2);
+        expect(responses.filter((response) => response.ok).length).toBe(1);
+        expect(responses.filter((response) => response.status === 409).length).toBe(1);
+        const winner = responses[0]!.ok ? 0 : 1;
+        const slot = winner === 0 ? 'A' : 'B';
+        const losingSlot = slot === 'A' ? 'B' : 'A';
+        const success = (await responses[winner]!.json()) as {
+          record: { tokenId: string };
+          slotResult: { issuanceGeneration: number };
+        };
+        const refusal = (await responses[1 - winner]!.json()) as { code: string };
+        expect(refusal.code).toBe('nanohost_transport_issuance_conflict');
+        expect(success.slotResult.issuanceGeneration).toBe(2);
+        const loserAfter = snapshot(losingSlot);
+        expect(
+          before[losingSlot].every((bytes, index) =>
+            bytes === null
+              ? loserAfter[index] === null
+              : loserAfter[index] !== null && bytes.equals(loserAfter[index]!)
+          )
+        ).toBe(true);
+        const metadata = readFileSync(config.credentialSlots[slot].companionPath, 'utf8');
+        expect(Number(metadata.match(/^issuance_generation=(\d+)$/m)?.[1])).toBe(2);
+        expect(
+          nanoHostSink.readNanoHostCredentialSlotTokenId(config.credentialSlots[slot]) ===
+            success.record.tokenId
+        ).toBe(true);
+        const usable = await verifyNanoHostTransportTokenRecord(
+          nativeFixtures.get(coreDb)!.storage.value,
+          readFileSync(config.credentialSlots[slot].secretPath, 'utf8')
+        );
+        expect(usable?.tokenId === success.record.tokenId).toBe(true);
+        const otherGeneration = existsSync(config.credentialSlots[losingSlot].companionPath)
+          ? Number(
+              readFileSync(config.credentialSlots[losingSlot].companionPath, 'utf8').match(
+                /^issuance_generation=(\d+)$/m
+              )?.[1]
+            )
+          : 0;
+        expect(otherGeneration < success.slotResult.issuanceGeneration).toBe(true);
+        expect(
+          sqlite
+            .prepare('SELECT status FROM nanohost_transport_tokens WHERE token_id = ?')
+            .pluck()
+            .get(original.record.tokenId)
+        ).toBe('active');
+        const priorUsable = await verifyNanoHostTransportTokenRecord(
+          nativeFixtures.get(coreDb)!.storage.value,
+          before.A[0]!.toString('utf8')
+        );
+        expect(priorUsable?.tokenId === original.record.tokenId).toBe(true);
+        expect(
+          sqlite.prepare('SELECT COUNT(*) FROM nanohost_integration_identities').pluck().get()
+        ).toBe(1);
+        // A retry is a new public request with a fresh expectation, never a hidden write retry.
+        const retried = await issue(losingSlot);
+        expect(retried.status).toBe(201);
+        const retry = (await retried.json()) as { slotResult: { issuanceGeneration: number } };
+        expect(retry.slotResult.issuanceGeneration).toBe(3);
+        expect(
+          Number(
+            readFileSync(config.credentialSlots[losingSlot].companionPath, 'utf8').match(
+              /^issuance_generation=(\d+)$/m
+            )?.[1]
+          )
+        ).toBe(3);
+        expect(
+          sqlite
+            .prepare(
+              'SELECT COUNT(*) FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+            )
+            .pluck()
+            .get(original.identityId, config.deploymentId)
+        ).toBe(3);
+      } finally {
+        await shutdownControlStoreWorkerClient();
+        coreDb.sqlite.close();
+        rmSync(slotRoot, { recursive: true, force: true });
+      }
+    }
+  );
+
   it('issues and rotates without returning raw okt_ and proves the declared slot write', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-issue-rotate-'));
     const slotRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-issue-slots-'));

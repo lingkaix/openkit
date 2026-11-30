@@ -55,6 +55,7 @@ import {
   nanoHostTransportCommitState,
   type PreparedNanoHostTransportWriter,
   prepareNanoHostTransportWriter,
+  readNanoHostTransportIssuanceGeneration,
   readNanoHostTransportRegistrationBinding,
   recordNanoHostTransportAudit,
   revokeNanoHostTransportTokenRecord,
@@ -407,33 +408,6 @@ export function createNanoHostOperationImplementations({
   }
 
   /**
-   * Counts retained Tokens for one registered Host and deployment, including revoked history.
-   *
-   * @param storage Admitted NanoHost database that owns the Tokens.
-   * @param ownerNanoHostIdentityId Core-issued NanoHost identity.
-   * @param deploymentId Declared deployment binding.
-   * @returns Committed issuance count; a pending enrollment adds one before delivery.
-   */
-  function readHostIssuanceCount(
-    storage: AdmittedNanoHostTransportStorage,
-    ownerNanoHostIdentityId: string,
-    deploymentId: string
-  ): number {
-    const row = readTokenStore(
-      storage,
-      (sqlite) =>
-        sqlite
-          .prepare(
-            `SELECT COUNT(*) AS count
-         FROM nanohost_transport_tokens
-         WHERE owner_nanohost_identity_id = ? AND deployment_id = ?`
-          )
-          .get(ownerNanoHostIdentityId, deploymentId) as { count: number }
-    );
-    return Number(row.count);
-  }
-
-  /**
    * Delivers a newly issued secret to the named sink or revokes the token.
    *
    * @param storage Admitted NanoHost database that owns the Token.
@@ -443,7 +417,12 @@ export function createNanoHostOperationImplementations({
    */
   async function deliverOrRevokeIssuedToken(
     storage: AdmittedNanoHostTransportStorage,
-    issued: { record: NanoHostTransportTokenRecord; secret: string; tokenId: string },
+    issued: {
+      record: NanoHostTransportTokenRecord;
+      secret: string;
+      tokenId: string;
+      issuanceGeneration: number;
+    },
     options: {
       readonly deploymentId: string;
       readonly identityId: string;
@@ -454,23 +433,23 @@ export function createNanoHostOperationImplementations({
   ): Promise<ReturnType<typeof deliverNanoHostTransportTokenToNamedSlot>> {
     try {
       await context.recheckAdmission?.();
-      requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
-      requireCurrentDelivery(storage, issued.record);
-      const issuanceGeneration = readHostIssuanceCount(
-        storage,
-        options.identityId,
-        options.deploymentId
-      );
-      return deliverNanoHostTransportTokenToNamedSlot({
-        deploymentId: options.deploymentId,
-        identityId: options.identityId,
-        issuanceGeneration,
-        secret: issued.secret,
-        sink: options.sink,
-        slot: options.slot,
-        tokenId: issued.tokenId,
-        writeDisposition: 'replace',
-      });
+      const deliver = () => {
+        requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
+        requireCurrentDelivery(storage, issued.record);
+        return deliverNanoHostTransportTokenToNamedSlot({
+          deploymentId: options.deploymentId,
+          identityId: options.identityId,
+          issuanceGeneration: issued.issuanceGeneration,
+          secret: issued.secret,
+          sink: options.sink,
+          slot: options.slot,
+          tokenId: issued.tokenId,
+          writeDisposition: 'replace',
+        });
+      };
+      return afterNanoHostTransportAcknowledgement
+        ? await afterNanoHostTransportAcknowledgement(deliver, context.signal)
+        : deliver();
     } catch (error) {
       // This remains the original separate compensator, without a fresh administrator requirement.
       await revokeNanoHostTransportTokenRecord(storage, issued.tokenId);
@@ -535,7 +514,11 @@ export function createNanoHostOperationImplementations({
           deploymentId: config.deploymentId,
           identityId,
           issuanceGeneration:
-            readHostIssuanceCount(storage.value, identityId, config.deploymentId) + 1,
+            readNanoHostTransportIssuanceGeneration(
+              storage.value,
+              identityId,
+              config.deploymentId
+            ) + 1,
           secret,
           sink,
           slot: input.targetSlot,
@@ -642,6 +625,11 @@ export function createNanoHostOperationImplementations({
             deploymentId: config.deploymentId,
             expiresAt: input.expiresAt,
             ownerNanoHostIdentityId: config.identityId,
+            expectedIssuanceGeneration: readNanoHostTransportIssuanceGeneration(
+              storage,
+              config.identityId,
+              config.deploymentId
+            ),
             responsibleServerAdminActorId: actorUserId,
           },
           publicOperationActor(context),
@@ -715,6 +703,11 @@ export function createNanoHostOperationImplementations({
           input.tokenId,
           {
             overlapSeconds: input.overlapSeconds,
+            expectedIssuanceGeneration: readNanoHostTransportIssuanceGeneration(
+              storage,
+              config.identityId,
+              config.deploymentId
+            ),
           },
           publicOperationActor(context),
           context.recheckAdmission
@@ -730,24 +723,25 @@ export function createNanoHostOperationImplementations({
         let slotResult: ReturnType<typeof deliverNanoHostTransportTokenToNamedSlot>;
         try {
           await context.recheckAdmission?.();
-          requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
-          requireCurrentDelivery(storage, rotated.record);
-          if (configuredSlotForToken(config, input.tokenId) !== predecessorSlot)
-            throw new Error('NanoHost predecessor slot changed before rotation delivery.');
-          slotResult = deliverNanoHostTransportTokenToNamedSlot({
-            deploymentId: config.deploymentId,
-            identityId: config.identityId,
-            issuanceGeneration: readHostIssuanceCount(
-              storage,
-              config.identityId,
-              config.deploymentId
-            ),
-            secret: rotated.secret,
-            sink: configuredSink(config, targetSlot),
-            slot: targetSlot,
-            tokenId: rotated.tokenId,
-            writeDisposition: 'replace',
-          });
+          const deliver = () => {
+            requireCurrentDeploymentAdmin(coreDb!, publicOperationActor(context));
+            requireCurrentDelivery(storage, rotated.record);
+            if (configuredSlotForToken(config, input.tokenId) !== predecessorSlot)
+              throw new Error('NanoHost predecessor slot changed before rotation delivery.');
+            return deliverNanoHostTransportTokenToNamedSlot({
+              deploymentId: config.deploymentId,
+              identityId: config.identityId,
+              issuanceGeneration: rotated.issuanceGeneration,
+              secret: rotated.secret,
+              sink: configuredSink(config, targetSlot),
+              slot: targetSlot,
+              tokenId: rotated.tokenId,
+              writeDisposition: 'replace',
+            });
+          };
+          slotResult = afterNanoHostTransportAcknowledgement
+            ? await afterNanoHostTransportAcknowledgement(deliver, context.signal)
+            : deliver();
         } catch (error) {
           if (sessionAuthority) {
             await abortNanoHostTransportRotation(storage, sessionAuthority, {

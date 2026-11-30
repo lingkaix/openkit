@@ -11,6 +11,7 @@ import {
   type ControlNanoHostTransportInput,
   type ControlNanoHostTransportResult,
   NANOHOST_TRANSPORT_ADMIN_REFUSAL,
+  NANOHOST_TRANSPORT_ISSUANCE_CONFLICT,
   type NanoHostTransportTokenRow,
   nanoHostTransportAdminFacts,
   readNanoHostTransportTokenRecord,
@@ -105,59 +106,103 @@ export function applyNanoHostTransportMutation(
   input: Exclude<ControlNanoHostTransportInput, { kind: 'lifecycle-audit' | 'decommission-audit' }>
 ): ControlNanoHostTransportResult {
   assertControlProductWriter(sqlite);
-  switch (input.kind) {
-    case 'issue':
-      return { kind: 'record', record: createNanoHostTransportTokenRecord(sqlite, input.record) };
-    case 'enroll':
-      return { kind: 'record', record: enrollNanoHostTransportIdentity(sqlite, input.record) };
-    case 'verify':
-      return {
-        kind: 'record',
-        record: verifyNanoHostTransportTokenRecord(sqlite, input.tokenHash, input),
-      };
-    case 'revoke':
-      return {
-        kind: 'record',
-        record: revokeNanoHostTransportTokenRecord(sqlite, input.tokenId, input),
-      };
-    case 'cutover':
-      return {
-        kind: 'record',
-        record: completeNanoHostTransportTokenCutover(sqlite, input.tokenId, input),
-      };
-    case 'rotate':
-      return {
-        kind: 'rotation',
-        result: rotateNanoHostTransportTokenRecord(sqlite, input.tokenId, input),
-      };
-    case 'abort':
-      return { kind: 'abort', result: abortNanoHostTransportTokenRotation(sqlite, input) };
-    case 'decommission': {
-      const records = decommissionNanoHostTransportTokens(sqlite, input.identityId, input);
-      decommissionNanoHostIntegrationIdentity(sqlite, input.identityId, input.deploymentId, input);
-      return { kind: 'decommission', records };
+  try {
+    switch (input.kind) {
+      case 'issue':
+        return {
+          kind: 'record',
+          record: createNanoHostTransportTokenRecord(
+            sqlite,
+            input.record,
+            input.record.expectedIssuanceGeneration
+          ),
+        };
+      case 'enroll':
+        return { kind: 'record', record: enrollNanoHostTransportIdentity(sqlite, input.record) };
+      case 'verify':
+        return {
+          kind: 'record',
+          record: verifyNanoHostTransportTokenRecord(sqlite, input.tokenHash, input),
+        };
+      case 'revoke':
+        return {
+          kind: 'record',
+          record: revokeNanoHostTransportTokenRecord(sqlite, input.tokenId, input),
+        };
+      case 'cutover':
+        return {
+          kind: 'record',
+          record: completeNanoHostTransportTokenCutover(sqlite, input.tokenId, input),
+        };
+      case 'rotate':
+        return {
+          kind: 'rotation',
+          result: rotateNanoHostTransportTokenRecord(sqlite, input.tokenId, input),
+        };
+      case 'abort':
+        return { kind: 'abort', result: abortNanoHostTransportTokenRotation(sqlite, input) };
+      case 'decommission': {
+        const records = decommissionNanoHostTransportTokens(sqlite, input.identityId, input);
+        decommissionNanoHostIntegrationIdentity(
+          sqlite,
+          input.identityId,
+          input.deploymentId,
+          input
+        );
+        return { kind: 'decommission', records };
+      }
     }
+  } catch (error) {
+    if (error instanceof OperationError && error.code === NANOHOST_TRANSPORT_ISSUANCE_CONFLICT.code)
+      return { kind: 'issuance-conflict' };
+    throw error;
   }
 }
 
+/** Checks the expected Host/deployment order and inserts its Token under the same writer lock.
+ * Enrollment alone omits the expectation: its enclosing transaction already arbitrates first/reactivation ownership.
+ * Issue and rotation always supply the expectation required by their closed Native input variants.
+ */
 function createNanoHostTransportTokenRecord(
   sqlite: Database.Database,
-  input: Extract<ControlNanoHostTransportInput, { kind: 'issue' }>['record']
+  input: Omit<
+    Extract<ControlNanoHostTransportInput, { kind: 'issue' }>['record'],
+    'expectedIssuanceGeneration'
+  >,
+  expectedIssuanceGeneration?: number
 ): NanoHostTransportTokenRecord {
-  if (
-    !isNanoHostTransportIdentityActive(sqlite, input.ownerNanoHostIdentityId, input.deploymentId)
-  ) {
-    throw new Error(
-      'NanoHost transport token issuance requires the exact active identity and deployment pair.'
-    );
-  }
+  return sqlite
+    .transaction(() => {
+      if (
+        !isNanoHostTransportIdentityActive(
+          sqlite,
+          input.ownerNanoHostIdentityId,
+          input.deploymentId
+        )
+      ) {
+        throw new Error(
+          'NanoHost transport token issuance requires the exact active identity and deployment pair.'
+        );
+      }
 
-  const tokenId = input.tokenId;
-  const now = (input.now ?? new Date()).toISOString();
+      if (expectedIssuanceGeneration !== undefined) {
+        const generation = sqlite
+          .prepare(
+            'SELECT COUNT(*) FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
+          )
+          .pluck()
+          .get(input.ownerNanoHostIdentityId, input.deploymentId) as number;
+        if (generation !== expectedIssuanceGeneration) {
+          const refusal = NANOHOST_TRANSPORT_ISSUANCE_CONFLICT;
+          throw new OperationError(refusal.code, refusal.message, refusal.status);
+        }
+      }
+      const tokenId = input.tokenId;
+      const now = (input.now ?? new Date()).toISOString();
 
-  sqlite
-    .prepare(
-      `INSERT INTO nanohost_transport_tokens (
+      sqlite
+        .prepare(
+          `INSERT INTO nanohost_transport_tokens (
         token_id,
         token_hash,
         owner_nanohost_identity_id,
@@ -170,26 +215,28 @@ function createNanoHostTransportTokenRecord(
         predecessor_token_id,
         responsible_server_admin_actor_id
       ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`
-    )
-    .run(
-      tokenId,
-      input.tokenHash,
-      input.ownerNanoHostIdentityId,
-      NANOHOST_TRANSPORT_TOKEN_TYPE,
-      NANOHOST_TRANSPORT_TOKEN_SCOPE,
-      input.deploymentId,
-      now,
-      input.expiresAt,
-      input.predecessorTokenId ?? null,
-      input.responsibleServerAdminActorId
-    );
+        )
+        .run(
+          tokenId,
+          input.tokenHash,
+          input.ownerNanoHostIdentityId,
+          NANOHOST_TRANSPORT_TOKEN_TYPE,
+          NANOHOST_TRANSPORT_TOKEN_SCOPE,
+          input.deploymentId,
+          now,
+          input.expiresAt,
+          input.predecessorTokenId ?? null,
+          input.responsibleServerAdminActorId
+        );
 
-  const record = getNanoHostTransportTokenRecord(sqlite, tokenId);
-  if (!record) {
-    throw new Error(`NanoHost transport token record was not created: ${tokenId}`);
-  }
+      const record = getNanoHostTransportTokenRecord(sqlite, tokenId);
+      if (!record) {
+        throw new Error(`NanoHost transport token record was not created: ${tokenId}`);
+      }
 
-  return record;
+      return record;
+    })
+    .immediate();
 }
 
 function enrollNanoHostTransportIdentity(
@@ -385,16 +432,20 @@ function rotateNanoHostTransportTokenRecord(
       )
       .run(overlapExpiresAt, tokenId);
 
-    const record = createNanoHostTransportTokenRecord(sqlite, {
-      tokenId: input.successorTokenId,
-      tokenHash: input.successorTokenHash,
-      deploymentId: current.deploymentId,
-      expiresAt: current.expiresAt,
-      now,
-      ownerNanoHostIdentityId: current.ownerNanoHostIdentityId,
-      predecessorTokenId: current.tokenId,
-      responsibleServerAdminActorId: current.responsibleServerAdminActorId,
-    });
+    const record = createNanoHostTransportTokenRecord(
+      sqlite,
+      {
+        tokenId: input.successorTokenId,
+        tokenHash: input.successorTokenHash,
+        deploymentId: current.deploymentId,
+        expiresAt: current.expiresAt,
+        now,
+        ownerNanoHostIdentityId: current.ownerNanoHostIdentityId,
+        predecessorTokenId: current.tokenId,
+        responsibleServerAdminActorId: current.responsibleServerAdminActorId,
+      },
+      input.expectedIssuanceGeneration
+    );
     const rotatedRecord = getNanoHostTransportTokenRecord(sqlite, tokenId);
 
     if (!rotatedRecord) {

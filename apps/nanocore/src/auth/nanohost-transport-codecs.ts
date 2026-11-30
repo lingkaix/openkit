@@ -52,7 +52,13 @@ const issuance = z
 
 /** Closed existing credential tuples and separate successful Audit stages, without material. */
 export const ControlNanoHostTransportInputSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('issue'), record: issuance, actor: actor.optional() }).strict(),
+  z
+    .object({
+      kind: z.literal('issue'),
+      record: issuance.extend({ expectedIssuanceGeneration: z.number().int().nonnegative() }),
+      actor: actor.optional(),
+    })
+    .strict(),
   z.object({ kind: z.literal('enroll'), record: issuance, actor: actor.optional() }).strict(),
   z
     .object({
@@ -81,6 +87,7 @@ export const ControlNanoHostTransportInputSchema = z.discriminatedUnion('kind', 
       successorTokenId: z.string(),
       successorTokenHash: z.string().regex(/^sha256:[0-9a-f]{64}$/u),
       overlapSeconds: z.number(),
+      expectedIssuanceGeneration: z.number().int().nonnegative(),
       now: clock,
       actor: actor.optional(),
     })
@@ -132,8 +139,16 @@ export const ControlNanoHostTransportInputSchema = z.discriminatedUnion('kind', 
 ]);
 export type ControlNanoHostTransportInput = z.infer<typeof ControlNanoHostTransportInputSchema>;
 
+/** A stale issuance expectation is a definite refusal, not owner failure or commit uncertainty. */
+export const NANOHOST_TRANSPORT_ISSUANCE_CONFLICT = {
+  code: 'nanohost_transport_issuance_conflict',
+  message: 'NanoHost issuance generation changed; submit a new request.',
+  status: 409,
+} as const;
+
 /** Complete results fixed inside the original savepoint and returned after covering FULL ACK. */
 export const ControlNanoHostTransportResultSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('issuance-conflict') }).strict(),
   z
     .object({ kind: z.literal('record'), record: NanoHostTransportTokenRecordSchema.nullable() })
     .strict(),
