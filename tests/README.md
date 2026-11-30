@@ -6,6 +6,8 @@ Package and app unit, contract, integration, and browser tests remain with their
 
 ## Layout
 
+- `operation-stability.test.mjs` checks the shared release-tooling gate, independently of product changes: actual semantic digests/registry, exact per-transition breaking rows in both BLG carriers, immutable real-Git history, publication copies and fail-closed release-tag inventory. Run it with `node --test --test-concurrency=1 tests/operation-stability.test.mjs` after building App API schemas. Synthetic repositories use a readable local origin. These full-history tests do not implement IDR or replace product-owned current/depth-one projection witnesses.
+
 - `check-commit-msg.test.mjs` checks the commit-message command and its metadata-only mode with in-memory fixtures.
 - `biome-check.test.mjs` checks the repository Biome guard, including zero-file refusal, colored checked-file summaries, per-channel complete lines and split CRLF summaries, byte-for-byte long-line forwarding on either channel under a 64 MiB old-space cap, streamed large output, live progress, signal termination, and pinned Biome scope behavior in a checkout beneath `temp` with checkout-local temporary evidence excluded.
 - `ci-shard-run.test.mjs` executes the shard evidence wrapper in temporary workspaces. It checks unchanged uninstrumented execution, preserved command output and exit status, explicit incomplete/completed/failed states, an unwritable evidence directory, a short marker write, a 64-byte file write that still exits 153, fixed disk-log labels with an unreadable private name omitted, periodic byte and inode samples, and inherited worker settings.

@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
+import { parseReleaseNotesInput } from './release-notes.mjs';
 
 const snapshotPath = 'scripts/operation-stability.json';
 /** Draft breaking list until publishing commit C. Not a release-notes input. */
@@ -78,77 +79,115 @@ export function validateSnapshot(snapshot) {
   }
 }
 
-/** Lines that start with `- ` and match the breaking-list form. Other lines are ignored. */
+/** Parse one carrier without losing row text, reasons or order; comments have no authority. */
 export function parseBreakingList(text) {
-  const allowed = new Set();
-  for (const raw of String(text).split('\n')) {
+  const rows = [];
+  const seen = new Set();
+  for (const raw of String(text ?? '').split('\n')) {
     const line = raw.replace(/\r$/, '');
-    if (!line.startsWith('- ')) continue;
+    if (!line.trim() || line.startsWith('#')) continue;
     const match = breakingLine.exec(line);
-    if (!match) continue;
-    allowed.add(`${match[1]}\0${match[2]}\0${match[3]}`);
+    if (!match) throw Error('Invalid breaking operation change row');
+    const row = { id: match[1], before: match[2], after: match[3], reason: match[4], line };
+    const key = rowKey(row);
+    if (seen.has(key)) throw Error('Duplicate breaking operation change row');
+    seen.add(key);
+    rows.push(row);
   }
-  return allowed;
+  return rows;
 }
 
-/** Body of the breaking section under the changes heading. Missing headings contribute nothing. */
-function breakingSection(text) {
+/** Select only the single exact release subsection; a misplaced or duplicate section is invalid. */
+export function parseBreakingOperationChanges(text) {
+  if (text === null) return [];
+  const notes = parseReleaseNotesInput(text);
   let changes = false;
   let section = false;
+  let seen = false;
   const body = [];
-  for (const raw of String(text).split('\n')) {
+  for (const raw of notes.split('\n')) {
     const line = raw.replace(/\r$/, '');
     if (line.startsWith('## ')) {
       changes = line === breakingListChangesHeading;
       section = false;
-      continue;
-    }
-    if (!changes) continue;
-    if (line.startsWith('### ')) {
+    } else if (line.startsWith('### ')) {
       section = line === breakingListSectionHeading;
-      continue;
+      if (section) {
+        if (!changes || seen)
+          throw Error('Breaking operation changes must be one Changes subsection');
+        seen = true;
+      }
+    } else if (section) body.push(line);
+  }
+  return parseBreakingList(body.join('\n'));
+}
+
+/** Logical identity excludes the reason so cross-carrier rewrites cannot masquerade as copies. */
+function rowKey(row) {
+  return `${row.id}\0${row.before}\0${row.after}`;
+}
+
+/** Combine the two authorized carriers, counting an exact publication copy only once. */
+function carriers(draft, notes) {
+  const draftRows = parseBreakingList(draft);
+  const notesRows = parseBreakingOperationChanges(notes);
+  const rows = [...draftRows];
+  const known = new Map(rows.map((row) => [rowKey(row), row]));
+  for (const row of notesRows) {
+    const original = known.get(rowKey(row));
+    if (original && original.line !== row.line)
+      throw Error('Conflicting breaking operation carriers');
+    if (!original) {
+      rows.push(row);
+      known.set(rowKey(row), row);
     }
-    if (section) body.push(line);
   }
-  return body.join('\n');
+  return { draft, notes, draftRows, notesRows, rows };
 }
 
-/**
- * Union of the draft list and, when the v0.2.0 notes exist, that file's breaking section.
- * Read from the checkout root. Publishing commit C can copy the lines without a code change.
- */
+/** Read both BLG carriers. Consumers must derive this transition's delta, not authorize history from HEAD. */
 export function readBreakingAllowances(root) {
-  const allowed = new Set();
-  const draft = join(root, breakingListDraftPath);
-  if (existsSync(draft)) {
-    for (const key of parseBreakingList(readFileSync(draft, 'utf8'))) allowed.add(key);
-  }
-  const notes = join(root, breakingListNotesPath);
-  if (existsSync(notes)) {
-    for (const key of parseBreakingList(breakingSection(readFileSync(notes, 'utf8'))))
-      allowed.add(key);
-  }
-  return allowed;
+  const read = (path) =>
+    existsSync(join(root, path)) ? readFileSync(join(root, path), 'utf8') : null;
+  return carriers(read(breakingListDraftPath), read(breakingListNotesPath)).rows;
 }
 
-/** Historical identities remain present. A settled digest may change only by a supplied list entry. */
-export function validateEvolution(previous, current, allowance = new Set()) {
+/** Preserve strict identities and allow only exact newly added callable settled replacements. */
+export function validateEvolution(previous, current, addedRows = []) {
   validateSnapshot(previous);
   validateSnapshot(current);
+  if (!Array.isArray(addedRows)) throw Error('Invalid breaking operation changes');
+  const keys = new Set();
+  for (const row of addedRows) {
+    if (!row || typeof row.reason !== 'string' || /[\r\n]/.test(row.reason))
+      throw Error('Invalid breaking operation change row');
+    const line = `- \`${row.id}\` \`${row.before}\` → \`${row.after}\` — ${row.reason}`;
+    if (!breakingLine.test(line)) throw Error('Invalid breaking operation change row');
+    if (keys.has(rowKey(row))) throw Error('Duplicate breaking operation change row');
+    keys.add(rowKey(row));
+  }
+  const used = new Set();
   for (const [id, before] of Object.entries(previous.operations)) {
     const after = current.operations[id];
     if (!after) throw Error(`Operation identity removed instead of retired: ${id}`);
     if (before.state === 'retired' && after.state !== 'retired')
       throw Error(`Retired operation id reused: ${id}`);
     if (before.stability === 'settled') {
-      const listed =
-        after.digest === before.digest || allowance.has(`${id}\0${before.digest}\0${after.digest}`);
-      if (after.stability !== 'settled' || !listed)
-        throw Error(`Settled semantic contract changed: ${id}`);
+      if (after.stability !== 'settled') throw Error(`Settled semantic contract changed: ${id}`);
+      if (after.digest !== before.digest) {
+        const row = addedRows.find(
+          (value) =>
+            value.id === id && value.before === before.digest && value.after === after.digest
+        );
+        if (!row || before.state === 'retired' || before.state !== after.state)
+          throw Error(`Settled semantic contract changed: ${id}`);
+        used.add(row);
+      }
       if (before.state === 'deprecated' && after.state === 'active')
         throw Error(`Settled deprecation reversed: ${id}`);
     }
   }
+  if (used.size !== addedRows.length) throw Error('Unused breaking operation change row');
 }
 
 /** Retirement removes discovery/dispatch definitions, not the permanent identity receipt. */
@@ -171,7 +210,7 @@ export function validateRegistry(snapshot, registry) {
   }
 }
 
-/** A git exit of 1 is a false answer. Any other failure stays a failure. */
+/** Exit 1 means false only for a Git predicate; all other failures stay failures. */
 function gitAccepts(git, args) {
   try {
     git(...args);
@@ -182,42 +221,119 @@ function gitAccepts(git, args) {
   }
 }
 
-/**
- * Compare every committed snapshot transition, including a rewritten digest/tombstone.
- * The breaking list is the checkout copy. It applies only while `v0.2.0` is absent, or
- * when the transition commit is an ancestor of that tag, including the tagged commit.
- */
+/** Obtain one trusted release inventory; RC identities and the exact stable digest window remain distinct. */
+export function readReleaseInventory(git) {
+  let remote;
+  try {
+    if (!git('remote').split('\n').includes('origin')) throw Error('Missing origin');
+    remote = git('ls-remote', '--tags', 'origin');
+  } catch {
+    throw Error('Release tag inventory was not obtained; the breaking window is unknown');
+  }
+  const release = /^refs\/tags\/v\d+\.\d+\.\d+(?:-rc\.\d+)?$/;
+  const refs = new Map();
+  for (const line of remote.split('\n').filter(Boolean)) {
+    const [oid, ref] = line.split(/\s+/);
+    const raw = ref?.replace(/\^\{\}$/, '');
+    if (!release.test(raw ?? '')) continue;
+    if (!/^[a-f0-9]{40,64}$/.test(oid)) throw Error('Invalid release tag inventory');
+    if (!ref.endsWith('^{}')) refs.set(raw, oid);
+  }
+  const local = git('for-each-ref', '--format=%(refname)', 'refs/tags')
+    .split('\n')
+    .filter((ref) => release.test(ref));
+  for (const [ref, oid] of refs) {
+    if (!local.includes(ref) || git('rev-parse', '--verify', ref) !== oid)
+      throw Error('Release tag inventory is incomplete; fetch the published release tags');
+  }
+  const tags = local.map((ref) => {
+    let commit;
+    try {
+      commit = git('rev-parse', '--verify', `${ref}^{commit}`);
+      // Force an actual readable tree, not merely a ref that looks like a commit.
+      const snapshot = git('ls-tree', commit, '--', snapshotPath);
+      if (snapshot) validateSnapshot(JSON.parse(git('show', `${commit}:${snapshotPath}`)));
+    } catch {
+      throw Error('Release tag tree is unreadable');
+    }
+    return { name: ref.slice('refs/tags/'.length), commit };
+  });
+  return { tags, stable: tags.find((tag) => tag.name === 'v0.2.0')?.commit ?? null };
+}
+
+/** Replay each actual parent transition and the working tree; never backfill old commits from today's list. */
 export function validateHistory(root, current) {
-  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  const rawGit = (...args) =>
+    execFileSync('git', ['-C', root, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  const git = (...args) => rawGit(...args).trim();
   if (git('rev-parse', '--is-shallow-repository') !== 'false')
     throw Error('Operation stability history requires a complete checkout (fetch-depth: 0)');
-  const allowance = readBreakingAllowances(root);
-  const tagged = gitAccepts(git, ['rev-parse', '--verify', '--quiet', 'refs/tags/v0.2.0']);
-  const windowFor = (commit) => {
-    if (!tagged) return allowance;
-    if (commit && gitAccepts(git, ['merge-base', '--is-ancestor', commit, 'v0.2.0']))
-      return allowance;
-    return new Set();
+  const { stable } = readReleaseInventory(git);
+  const allowed = (commit) =>
+    !stable ||
+    (commit !== null && gitAccepts(git, ['merge-base', '--is-ancestor', commit, stable]));
+  const treeText = (commit, path) =>
+    git('ls-tree', '--name-only', commit, '--', path) ? rawGit('show', `${commit}:${path}`) : null;
+  const empty = () => ({ snapshot: { schemaVersion: 1, operations: {} }, ...carriers(null, null) });
+  const cache = new Map();
+  const state = (commit) => {
+    if (!commit) return empty();
+    if (!cache.has(commit)) {
+      const snapshot = treeText(commit, snapshotPath);
+      cache.set(commit, {
+        snapshot: snapshot ? JSON.parse(snapshot) : empty().snapshot,
+        ...carriers(
+          treeText(commit, breakingListDraftPath),
+          treeText(commit, breakingListNotesPath)
+        ),
+      });
+    }
+    return cache.get(commit);
+  };
+  const transition = (before, after, mayAdd) => {
+    if (before.notesRows.some((row, index) => row.line !== after.notesRows[index]?.line))
+      throw Error('Published breaking operation history must be preserved unchanged');
+    if (before.rows.some((row, index) => row.line !== after.rows[index]?.line))
+      throw Error('Breaking operation history must be preserved unchanged');
+    // Publishing C must transcribe the complete prior ledger, even when draft still exists.
+    if (
+      after.notes !== null &&
+      after.notes !== before.notes &&
+      before.rows.some((row, index) => row.line !== after.notesRows[index]?.line)
+    )
+      throw Error('Publication must copy complete breaking operation history unchanged');
+    const added = after.rows.slice(before.rows.length);
+    if (added.length && !mayAdd) throw Error('Breaking operation changes are closed by v0.2.0');
+    validateEvolution(before.snapshot, after.snapshot, added);
   };
   const commits = git(
-    'log',
-    '--first-parent',
+    'rev-list',
+    '--full-history',
     '--reverse',
-    '--format=%H',
+    '--topo-order',
     'HEAD',
     '--',
-    snapshotPath
+    snapshotPath,
+    breakingListDraftPath,
+    breakingListNotesPath
   )
     .split('\n')
     .filter(Boolean);
-  let previous;
   for (const commit of commits) {
-    const next = JSON.parse(git('show', `${commit}:${snapshotPath}`));
-    validateSnapshot(next);
-    if (previous) validateEvolution(previous, next, windowFor(commit));
-    previous = next;
+    const parents = git('show', '-s', '--format=%P', commit).split(' ').filter(Boolean);
+    for (const parent of parents.length ? parents : [null])
+      transition(state(parent), state(commit), allowed(commit));
   }
-  if (previous) validateEvolution(previous, current, windowFor(null));
+  const read = (path) =>
+    existsSync(join(root, path)) ? readFileSync(join(root, path), 'utf8') : null;
+  transition(
+    state(git('rev-parse', 'HEAD')),
+    { snapshot: current, ...carriers(read(breakingListDraftPath), read(breakingListNotesPath)) },
+    allowed(null)
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

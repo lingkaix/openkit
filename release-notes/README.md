@@ -6,7 +6,9 @@ The tag workflow reads `release-notes/<tag>.md` before image promotion.
 
 When that file is missing or malformed, the workflow fails before it publishes images or the GitHub Release.
 
-Until publishing commit C, `v0.2.0-breaking-list.txt` is the draft breaking list and is not a release-notes input.
+Until publishing commit C, `v0.2.0-breaking-list.txt` is the draft breaking list and is not a release-notes input. Do not create `v0.2.0.md` before C.
+
+The operation-stability checker reads the draft and the final notes subsection as two carriers of one logical history. A row has the exact operation ID, complete old and new digests, and a non-empty reason. Add it atomically with that settled digest transition; a later row cannot repair an earlier commit. Rows and reasons cannot be deleted, rewritten or reordered. Comments are not authorization. Within-carrier duplicates and conflicting copies fail. At C, copy every prior row unchanged into `### Breaking operation changes` under `## Changes since the previous candidate`. An exact copy counts once, not as a second authorization, and the draft may then be removed. Final notes must retain their published rows. Registry validation still computes meaning from actual schemas. The exact stable `v0.2.0` tag closes new digest exceptions; RC tags do not. Full history and verified release-tag inventory remain required. See [the checker guide](../scripts/README.md).
 
 ## File format
 
