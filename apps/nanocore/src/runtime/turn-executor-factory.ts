@@ -5879,14 +5879,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
           if (!Number.isSafeInteger(deadlineUnixMs) || deadlineUnixMs <= Date.now())
             throw new Error('Original Create deadline is unavailable.');
-          const predecessor = readReleasedSandboxRefusalPredecessor(
-            this.coreDb,
-            attempt,
-            attemptId
-          );
-          const sandboxIdentity = predecessor
-            ? createHash('sha256').update(attemptId).digest('hex').slice(0, 24)
-            : sandboxCompatibilityKey.slice(0, 24);
+          // A new claim uses its original attempt, never the compatibility class of earlier incarnations.
+          const sandboxIdentity = createHash('sha256').update(attemptId).digest('hex').slice(0, 24);
           const maxActiveTurns = this.configuredActiveTurnCapacity();
           const request = structuredClone(
             createNanoHostEffectRequest(identity, attemptId, 'sandbox.create', {
@@ -5916,9 +5910,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             providerMappingVersion: acceptedProvider.providerMappingVersion,
             createPrincipalRef: acceptedProvider.createPrincipalRef,
             projection: {
-              sandboxBindingRef:
-                context.sandboxBindingRef ??
-                `sandbox-binding-${sandboxCompatibilityKey.slice(0, 24)}`,
+              sandboxBindingRef: context.sandboxBindingRef ?? `sandbox-binding-${sandboxIdentity}`,
               sandboxIntegrationBindingRef: `integration-binding-${sandboxIdentity}`,
               // The producer and retained placement use the same canonical key; this is not a provider address.
               sandboxCompatibilityKey,
@@ -6105,8 +6097,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         {
           attachmentGeneration: storageBinding.attachmentGeneration,
           expectedRevision: storageBinding.revision,
-          sandboxBindingRef:
-            context.sandboxBindingRef ?? `sandbox-binding-${sandboxCompatibilityKey.slice(0, 24)}`,
+          // FULL committed this exact original reference; activation must not allocate or recompute one.
+          sandboxBindingRef: facts.projection.sandboxBindingRef,
           storageRef: storageBinding.storageRef,
           targets: requireNanoHostSandboxStorageProof(sandboxResult, storageBinding),
         },

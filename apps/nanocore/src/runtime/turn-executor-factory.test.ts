@@ -2226,324 +2226,399 @@ it.each(['first-commit', 'historical-readback', 'unverified-ack'] as const)(
   }
 );
 
-it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch', 'unverified-ack'] as const)(
-  'prepares original Create before real Native reservation and holds on %s',
-  async (mode) => {
-    const coreDb = await createFactoryCoreDb();
-    const ownerUserId = ensureLocalUser(coreDb);
-    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
-    const manifest = createTestAgentSetup({
-      imageRef: `sha256:${'a'.repeat(64)}`,
-      requiredCapabilities: ['trusted-worker-inference-relay'],
-    }).manifest;
-    const configuration = createInMemoryRuntimeConfigSnapshot({
-      ...loadRuntimeConfig(coreDb.dataRoot),
-      agentManifests: [manifest],
-      gatewayConfig: createTestGatewayConfig(),
-      providerRegistry: new ProviderRegistry([
-        {
-          id: 'agent-openrouter',
-          displayName: 'Frozen original Create consumer fixture',
-          kind: 'local',
-          models: ['openai/gpt-5.2'],
+/** Observes Core allocation through real Native owners; the controlled Create result is not SDK evidence. */
+async function observeOriginalCreateReservation(
+  mode:
+    | 'matching'
+    | 'ack-mismatch'
+    | 'post-stale'
+    | 'name-mismatch'
+    | 'unverified-ack'
+    | 'harness-allocation',
+  original = mode as string
+) {
+  const coreDb = await createFactoryCoreDb();
+  const ownerUserId = ensureLocalUser(coreDb);
+  const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+  recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+  const manifest = createTestAgentSetup({
+    imageRef: `sha256:${'a'.repeat(64)}`,
+    requiredCapabilities: ['trusted-worker-inference-relay'],
+  }).manifest;
+  const configuration = createInMemoryRuntimeConfigSnapshot({
+    ...loadRuntimeConfig(coreDb.dataRoot),
+    agentManifests: [manifest],
+    gatewayConfig: createTestGatewayConfig(),
+    providerRegistry: new ProviderRegistry([
+      {
+        id: 'agent-openrouter',
+        displayName: 'Frozen original Create consumer fixture',
+        kind: 'local',
+        models: ['openai/gpt-5.2'],
+      },
+    ]),
+  });
+  const fixture = await createNativeTaskAdmissionFixture(coreDb, store, {
+    readRuntimeConfig: () => configuration,
+  });
+  let current = true;
+  const stale = Object.assign(new Error('Captured provider became stale before Native post.'), {
+    status: 409,
+  });
+  const assertCurrent = vi.fn(() => {
+    if (!current) throw stale;
+  });
+  Object.assign(fixture.sessionDispatch, {
+    readAcceptedProviderReadiness: () => ({
+      providerGatewayRef: `sha256:${'b'.repeat(64)}`,
+      providerWorkspace: 'original-bound-workspace',
+      providerMappingVersion: 1 as const,
+      createPrincipalRef: `sha256:${'c'.repeat(64)}`,
+      assertCurrent,
+    }),
+  });
+  const attachmentModule = await import('./worker-storage-bindings.js');
+  const reserve = attachmentModule.createAndReserveWorkerStorageAttachment;
+  const preparations: {
+    storage: ReturnType<typeof storageOwners.projectWorkerStorageResult>;
+    createOperationId: string;
+    createPayloadDigest: string;
+    createDeadline: string;
+    projection: storageOwners.WorkerStoragePlacementInput['projection'];
+  }[] = [];
+  const activate = attachmentModule.activateWorkerStorageAttachment;
+  const activations: Parameters<typeof activate>[1][] = [];
+  const activationPort = vi
+    .spyOn(attachmentModule, 'activateWorkerStorageAttachment')
+    .mockImplementation(async (...args) => {
+      const result = await activate(...args);
+      activations.push(structuredClone(args[1]));
+      return result;
+    });
+  const readOriginal = attachmentModule.readOriginalWorkerStorageAttachment;
+  const originalReader = vi
+    .spyOn(attachmentModule, 'readOriginalWorkerStorageAttachment')
+    .mockImplementation((owner, attemptId) => {
+      const original = readOriginal(owner, attemptId);
+      if (mode !== 'name-mismatch' || !original) return original;
+      // P, its digest and the actual Native row stay unchanged; corrupt only read-side address carriage.
+      return {
+        ...original,
+        placement: {
+          ...original.placement,
+          providerAddress: `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(0, 16)}`,
         },
-      ]),
+      };
     });
-    const fixture = await createNativeTaskAdmissionFixture(coreDb, store, {
-      readRuntimeConfig: () => configuration,
-    });
-    let current = true;
-    const stale = Object.assign(new Error('Captured provider became stale before Native post.'), {
-      status: 409,
-    });
-    const assertCurrent = vi.fn(() => {
-      if (!current) throw stale;
-    });
-    Object.assign(fixture.sessionDispatch, {
-      readAcceptedProviderReadiness: () => ({
-        providerGatewayRef: `sha256:${'b'.repeat(64)}`,
-        providerWorkspace: 'original-bound-workspace',
-        providerMappingVersion: 1 as const,
-        createPrincipalRef: `sha256:${'c'.repeat(64)}`,
-        assertCurrent,
-      }),
-    });
-    const attachmentModule = await import('./worker-storage-bindings.js');
-    const reserve = attachmentModule.createAndReserveWorkerStorageAttachment;
-    const preparations: {
-      storage: ReturnType<typeof storageOwners.projectWorkerStorageResult>;
-      createOperationId: string;
-      createPayloadDigest: string;
-      createDeadline: string;
-      projection: storageOwners.WorkerStoragePlacementInput['projection'];
-    }[] = [];
-    const readOriginal = attachmentModule.readOriginalWorkerStorageAttachment;
-    const originalReader = vi
-      .spyOn(attachmentModule, 'readOriginalWorkerStorageAttachment')
-      .mockImplementation((owner, attemptId) => {
-        const original = readOriginal(owner, attemptId);
-        if (mode !== 'name-mismatch' || !original) return original;
-        // P, its digest and the actual Native row stay unchanged; corrupt only read-side address carriage.
-        return {
-          ...original,
-          placement: {
-            ...original.placement,
-            providerAddress: `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(0, 16)}`,
+  // Run the real Native owner. Corrupt only the returned ACK or invalidate the captured read after preparation.
+  const reservationPort = vi
+    .spyOn(attachmentModule, 'createAndReserveWorkerStorageAttachment')
+    .mockImplementation(async (db, input, owner) => {
+      let reservationOwner = owner;
+      if (mode === 'unverified-ack') {
+        const writeReservation = owner?.writeReservation;
+        if (!writeReservation) throw new Error('Fresh C1 fixture lacks its Native receipt port.');
+        reservationOwner = Object.create(owner) as typeof owner;
+        Object.defineProperty(reservationOwner, 'writeReservation', {
+          value: async (...args: Parameters<typeof writeReservation>) => {
+            const acknowledged = await writeReservation(...args);
+            expect(acknowledged.firstCommit).toBe(true);
+            // Remove only the consumer's proof after the actual first FULL commit.
+            return { binding: acknowledged.binding } as typeof acknowledged;
           },
+        });
+      }
+      const result = await reserve(
+        db,
+        {
+          ...input,
+          prepareCreate: (storage) => {
+            expect(
+              readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
+              )
+            ).toEqual({ count: 0 });
+            const snapshot = structuredClone(storage);
+            input.prepareCreate?.(storage);
+            const facts = owner?.placement;
+            expect(facts).toBeDefined();
+            preparations.push({
+              storage: snapshot,
+              createOperationId: facts!.createOperationId,
+              createPayloadDigest: facts!.createPayloadDigest,
+              createDeadline: facts!.createDeadline,
+              projection: structuredClone(facts!.projection),
+            });
+            // Preview aliases cannot rewrite P after its operation identity was frozen.
+            Object.assign(storage, { scopeDigest: 'mutated-preview-alias' });
+            if (mode === 'post-stale') current = false;
+          },
+        },
+        reservationOwner
+      );
+      return mode === 'ack-mismatch' ? { ...result, scopeDigest: 'corrupted-full-ack' } : result;
+    });
+  const effect = fixture.sessionDispatch.effect.bind(fixture.sessionDispatch);
+  let proposedCreate: NanoHostSessionEffectRequest | undefined;
+  const outgoingNames: { matchesCorrelation: boolean; matchesOriginal: boolean }[] = [];
+  const receiver = vi
+    .spyOn(fixture.sessionDispatch, 'effect')
+    .mockImplementation(async (...args) => {
+      const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
+      if (request.kind === 'sandbox.create') {
+        proposedCreate = request;
+        const original = request.input!.placement as {
+          sandboxRuntimeId: string;
+          providerAddress: string;
         };
-      });
-    // Run the real Native owner. Corrupt only the returned ACK or invalidate the captured read after preparation.
-    const reservationPort = vi
-      .spyOn(attachmentModule, 'createAndReserveWorkerStorageAttachment')
-      .mockImplementation(async (db, input, owner) => {
-        let reservationOwner = owner;
-        if (mode === 'unverified-ack') {
-          const writeReservation = owner?.writeReservation;
-          if (!writeReservation) throw new Error('Fresh C1 fixture lacks its Native receipt port.');
-          reservationOwner = Object.create(owner) as typeof owner;
-          Object.defineProperty(reservationOwner, 'writeReservation', {
-            value: async (...args: Parameters<typeof writeReservation>) => {
-              const acknowledged = await writeReservation(...args);
-              expect(acknowledged.firstCommit).toBe(true);
-              // Remove only the consumer's proof after the actual first FULL commit.
-              return { binding: acknowledged.binding } as typeof acknowledged;
-            },
-          });
-        }
-        const result = await reserve(
-          db,
-          {
-            ...input,
-            prepareCreate: (storage) => {
-              expect(
-                readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                  sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
-                )
-              ).toEqual({ count: 0 });
-              const snapshot = structuredClone(storage);
-              input.prepareCreate?.(storage);
-              const facts = owner?.placement;
-              expect(facts).toBeDefined();
-              preparations.push({
-                storage: snapshot,
-                createOperationId: facts!.createOperationId,
-                createPayloadDigest: facts!.createPayloadDigest,
-                createDeadline: facts!.createDeadline,
-                projection: structuredClone(facts!.projection),
-              });
-              // Preview aliases cannot rewrite P after its operation identity was frozen.
-              Object.assign(storage, { scopeDigest: 'mutated-preview-alias' });
-              if (mode === 'post-stale') current = false;
-            },
-          },
-          reservationOwner
+        const { workerStorageProviderAddress } = await import(
+          './worker-storage-binding-records.js'
         );
-        return mode === 'ack-mismatch' ? { ...result, scopeDigest: 'corrupted-full-ack' } : result;
-      });
-    const effect = fixture.sessionDispatch.effect.bind(fixture.sessionDispatch);
-    let proposedCreate: NanoHostSessionEffectRequest | undefined;
-    const outgoingNames: { matchesCorrelation: boolean; matchesOriginal: boolean }[] = [];
-    const receiver = vi
-      .spyOn(fixture.sessionDispatch, 'effect')
-      .mockImplementation(async (...args) => {
-        const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
-        if (request.kind === 'sandbox.create') {
-          proposedCreate = request;
-          const original = request.input!.placement as {
-            sandboxRuntimeId: string;
-            providerAddress: string;
+        outgoingNames.push({
+          matchesCorrelation:
+            original.providerAddress ===
+            `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(0, 16)}`,
+          matchesOriginal:
+            original.providerAddress === workerStorageProviderAddress(original.sandboxRuntimeId),
+        });
+        expect(Object.hasOwn(request.input!, 'sandboxId')).toBe(false);
+        if (mode === 'harness-allocation') {
+          // A controlled dependency result exercises Core allocation, not physical SDK initialization.
+          const storage = request.input!.storage as { targets: object[] };
+          return {
+            sandboxId: original.providerAddress,
+            storage: {
+              ...storage,
+              targets: storage.targets.map((target) => ({ ...target, initialized: true })),
+            },
           };
-          const { workerStorageProviderAddress } = await import(
-            './worker-storage-binding-records.js'
-          );
-          outgoingNames.push({
-            matchesCorrelation:
-              original.providerAddress ===
-              `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(0, 16)}`,
-            matchesOriginal:
-              original.providerAddress === workerStorageProviderAddress(original.sandboxRuntimeId),
-          });
-          expect(Object.hasOwn(request.input!, 'sandboxId')).toBe(false);
-          throw new Error('Controlled paired Create receiver boundary.');
         }
-        return effect(...args);
-      });
-    onTestFinished(async () => {
-      receiver.mockRestore();
-      originalReader.mockRestore();
-      reservationPort.mockRestore();
-      await fixture.restore();
-      await shutdownControlStoreWorkerClient();
-      if (coreDb.sqlite.open) coreDb.sqlite.close();
+        throw new Error('Controlled paired Create receiver boundary.');
+      }
+      return effect(...args);
     });
-    const attemptId = testEntityId('attempt', `frozen_create_${mode}`);
-    const agentSessionId = testEntityId('as', `frozen_create_${mode}`);
-    const entry = await createTestQueueEntry(coreDb, {
-      backendId: 'nanohost',
-      queueEntryId: `queue:${attemptId}`,
-      requestId: testEntityId('tu', `frozen_create_${mode}_request`).slice(3),
-      requestedAgentId: manifest.id,
-      workspaceId: DEMO_WORKSPACE_ID,
-      threadId: DEMO_THREAD_ID,
-      turnId: testEntityId('tu', `frozen_create_${mode}_turn`),
-      text: 'Freeze the original Create before the exclusive Native claim.',
-      triggerActor: { kind: 'user', id: ownerUserId },
-    });
-    await publishFactoryAdmission(store, entry);
-    const admission = fixture.admitTurn(entry, {
-      attemptId,
-      agentSessionId,
-      candidateAgentSessionId: agentSessionId,
-    });
-    const postRefusal =
-      mode === 'post-stale' || mode === 'name-mismatch' || mode === 'unverified-ack'
-        ? await admission.then(
-            () => null,
-            (error: unknown) => error
-          )
-        : null;
-    if (mode === 'name-mismatch') {
-      expect(outgoingNames.some((name) => name.matchesCorrelation)).toBe(false);
-      expect(outgoingNames).toHaveLength(0);
-      expect(proposedCreate).toBeUndefined();
-      expect(String(postRefusal)).toContain(
-        'Sandbox Create requires only its original incarnation-bound placement address.'
-      );
-    }
-    if (mode === 'unverified-ack') {
-      expect(proposedCreate).toBeUndefined();
-      expect(postRefusal instanceof AggregateError ? postRefusal.errors : [postRefusal]).toEqual(
-        expect.arrayContaining([expect.objectContaining({ code: 'storage_fenced' })])
-      );
-    }
-    if (mode !== 'post-stale' && mode !== 'name-mismatch' && mode !== 'unverified-ack')
-      await expect(admission).rejects.toThrow(
-        mode === 'matching'
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    receiver.mockRestore();
+    originalReader.mockRestore();
+    reservationPort.mockRestore();
+    activationPort.mockRestore();
+    await fixture.restore();
+    await shutdownControlStoreWorkerClient();
+    if (coreDb.sqlite.open) coreDb.sqlite.close();
+  };
+  onTestFinished(dispose);
+  const attemptId = testEntityId('attempt', `frozen_create_${original}`);
+  const agentSessionId = testEntityId('as', `frozen_create_${original}`);
+  const entry = await createTestQueueEntry(coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: `queue:${attemptId}`,
+    requestId: testEntityId('tu', `frozen_create_${original}_request`).slice(3),
+    requestedAgentId: manifest.id,
+    workspaceId: DEMO_WORKSPACE_ID,
+    threadId: DEMO_THREAD_ID,
+    turnId: testEntityId('tu', `frozen_create_${original}_turn`),
+    text: 'Freeze the original Create before the exclusive Native claim.',
+    triggerActor: { kind: 'user', id: ownerUserId },
+  });
+  await publishFactoryAdmission(store, entry);
+  const admission = fixture.admitTurn(entry, {
+    attemptId,
+    agentSessionId,
+    candidateAgentSessionId: agentSessionId,
+  });
+  const postRefusal =
+    mode === 'post-stale' || mode === 'name-mismatch' || mode === 'unverified-ack'
+      ? await admission.then(
+          () => null,
+          (error: unknown) => error
+        )
+      : null;
+  if (mode === 'name-mismatch') {
+    expect(outgoingNames.some((name) => name.matchesCorrelation)).toBe(false);
+    expect(outgoingNames).toHaveLength(0);
+    expect(proposedCreate).toBeUndefined();
+    expect(String(postRefusal)).toContain(
+      'Sandbox Create requires only its original incarnation-bound placement address.'
+    );
+  }
+  if (mode === 'unverified-ack') {
+    expect(proposedCreate).toBeUndefined();
+    expect(postRefusal instanceof AggregateError ? postRefusal.errors : [postRefusal]).toEqual(
+      expect.arrayContaining([expect.objectContaining({ code: 'storage_fenced' })])
+    );
+  }
+  if (mode !== 'post-stale' && mode !== 'name-mismatch' && mode !== 'unverified-ack')
+    await expect(admission).rejects.toThrow(
+      mode === 'harness-allocation'
+        ? 'NanoHost retained Sandbox is not admitting a new Harness.'
+        : mode === 'matching'
           ? 'Controlled paired Create receiver boundary.'
           : 'FULL storage result differs from the frozen Create command.'
+    );
+  expect(reservationPort).toHaveBeenCalledTimes(1);
+  expect(preparations).toHaveLength(1);
+  expect(assertCurrent.mock.calls.length).toBeGreaterThanOrEqual(3);
+  expect(fixture.effects.map((request) => request.kind)).toEqual([
+    'image.acquire',
+    'image.inspect',
+  ]);
+  const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+    fileMustExist: true,
+    readonly: true,
+  });
+  try {
+    const original = readOriginal({ sqlite: reader }, attemptId);
+    if (mode === 'post-stale') {
+      expect(original).toBeNull();
+      expect(reader.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get()).toEqual(
+        { count: 0 }
       );
-    expect(reservationPort).toHaveBeenCalledTimes(1);
-    expect(preparations).toHaveLength(1);
-    expect(assertCurrent.mock.calls.length).toBeGreaterThanOrEqual(3);
-    expect(fixture.effects.map((request) => request.kind)).toEqual([
-      'image.acquire',
-      'image.inspect',
-    ]);
-    const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
-      fileMustExist: true,
-      readonly: true,
-    });
-    try {
-      const original = readOriginal({ sqlite: reader }, attemptId);
-      if (mode === 'post-stale') {
-        expect(original).toBeNull();
-        expect(
-          reader.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get()
-        ).toEqual({ count: 0 });
-        expect(proposedCreate).toBeUndefined();
-        // The Native writer owns its closed error, while the captured A2 check retains its own refusal shape.
-        expect(postRefusal).toMatchObject({ code: 'precondition', commit: 'not-committed' });
-        expect(
-          assertCurrent.mock.results.find((result) => result.type === 'throw')?.value
-        ).toMatchObject({ status: 409 });
-      } else {
-        expect(original).not.toBeNull();
-        expect(original!.storage).toEqual(preparations[0]!.storage);
-        expect(original!.placement).toMatchObject({
-          createOperationId: preparations[0]!.createOperationId,
-          createPayloadDigest: preparations[0]!.createPayloadDigest,
-          createDeadline: preparations[0]!.createDeadline,
-          providerGatewayRef: `sha256:${'b'.repeat(64)}`,
-          providerWorkspace: 'original-bound-workspace',
-          createPrincipalRef: `sha256:${'c'.repeat(64)}`,
-          providerRequestUuid: null,
-          providerNativeId: null,
-          releaseProofRef: null,
-        });
-        expect(
-          reader
-            .prepare(`SELECT sandbox_binding_ref AS sandboxBindingRef,
-            sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
-            sandbox_compatibility_key AS sandboxCompatibilityKey, image_digest AS imageDigest,
-            environment_class AS environmentClass, max_open_sessions AS maxOpenSessions,
-            max_harnesses AS maxHarnesses, max_active_turns AS maxActiveTurns
-            FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
-            .get(original!.placement.sandboxRuntimeId)
-        ).toEqual(preparations[0]!.projection);
-        expect(original!.binding.contributors).toHaveLength(1);
+      expect(proposedCreate).toBeUndefined();
+      // The Native writer owns its closed error, while the captured A2 check retains its own refusal shape.
+      expect(postRefusal).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+      expect(
+        assertCurrent.mock.results.find((result) => result.type === 'throw')?.value
+      ).toMatchObject({ status: 409 });
+    } else {
+      expect(original).not.toBeNull();
+      expect(original!.storage).toEqual(preparations[0]!.storage);
+      expect(original!.placement).toMatchObject({
+        createOperationId: preparations[0]!.createOperationId,
+        createPayloadDigest: preparations[0]!.createPayloadDigest,
+        createDeadline: preparations[0]!.createDeadline,
+        providerGatewayRef: `sha256:${'b'.repeat(64)}`,
+        providerWorkspace: 'original-bound-workspace',
+        createPrincipalRef: `sha256:${'c'.repeat(64)}`,
+        providerRequestUuid: null,
+        providerNativeId: null,
+        releaseProofRef: null,
+      });
+      expect(
+        reader
+          .prepare(`SELECT sandbox_binding_ref AS sandboxBindingRef,
+          sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
+          sandbox_compatibility_key AS sandboxCompatibilityKey, image_digest AS imageDigest,
+          environment_class AS environmentClass, max_open_sessions AS maxOpenSessions,
+          max_harnesses AS maxHarnesses, max_active_turns AS maxActiveTurns
+          FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+          .get(original!.placement.sandboxRuntimeId)
+      ).toEqual(preparations[0]!.projection);
+      expect(original!.binding.contributors).toHaveLength(1);
+      if (mode !== 'harness-allocation')
         expect(original!.binding.state).toBe(
           mode === 'matching' || mode === 'name-mismatch' ? 'unknown' : 'reserved'
         );
-        if (mode === 'matching' || mode === 'name-mismatch') {
-          const harnessRecords = await import('./nanohost-harness-records.js');
-          const placementProjection = preparations[0]!.projection;
-          const harnessInput = {
-            runtimeTargetId: original!.placement.runtimeTargetId,
-            originPhysicalEpoch: original!.placement.originHostEpochId,
-            sandboxRuntimeId: original!.placement.sandboxRuntimeId,
-            sandboxBindingRef: placementProjection.sandboxBindingRef,
-            sandboxIntegrationBindingRef: placementProjection.sandboxIntegrationBindingRef,
-            sandboxCompatibilityKey: placementProjection.sandboxCompatibilityKey,
-            imageDigest: placementProjection.imageDigest,
-            harnessInstanceId: 'harness-canonical-pending-placement',
-            harnessBindingRef: 'harness-binding-canonical-pending-placement',
-            harnessCompatibilityKey: 'd'.repeat(64),
-            adapterId: 'agent-openrouter',
-            adapterVersion: '1',
-          };
-          // Canonical recognition preserves this real Native unready hold without fabricating serving or SDK evidence.
+      if (mode === 'matching' || mode === 'name-mismatch') {
+        const harnessRecords = await import('./nanohost-harness-records.js');
+        const placementProjection = preparations[0]!.projection;
+        const harnessInput = {
+          runtimeTargetId: original!.placement.runtimeTargetId,
+          originPhysicalEpoch: original!.placement.originHostEpochId,
+          sandboxRuntimeId: original!.placement.sandboxRuntimeId,
+          sandboxBindingRef: placementProjection.sandboxBindingRef,
+          sandboxIntegrationBindingRef: placementProjection.sandboxIntegrationBindingRef,
+          sandboxCompatibilityKey: placementProjection.sandboxCompatibilityKey,
+          imageDigest: placementProjection.imageDigest,
+          harnessInstanceId: 'harness-canonical-pending-placement',
+          harnessBindingRef: 'harness-binding-canonical-pending-placement',
+          harnessCompatibilityKey: 'd'.repeat(64),
+          adapterId: 'agent-openrouter',
+          adapterVersion: '1',
+        };
+        // Canonical recognition preserves this real Native unready hold without fabricating serving or SDK evidence.
+        expect(() =>
+          harnessRecords.createNanoHostHarnessRuntime({ sqlite: reader }, harnessInput)
+        ).toThrow('NanoHost retained Sandbox is not admitting a new Harness.');
+        for (const sandboxCompatibilityKey of [
+          harnessInput.sandboxCompatibilityKey.slice(7),
+          `${harnessInput.sandboxCompatibilityKey}\n`,
+          `sha256:${'A'.repeat(64)}`,
+          `sha256:${harnessInput.sandboxCompatibilityKey}`,
+        ]) {
           expect(() =>
-            harnessRecords.createNanoHostHarnessRuntime({ sqlite: reader }, harnessInput)
-          ).toThrow('NanoHost retained Sandbox is not admitting a new Harness.');
-          for (const sandboxCompatibilityKey of [
-            harnessInput.sandboxCompatibilityKey.slice(7),
-            `${harnessInput.sandboxCompatibilityKey}\n`,
-            `sha256:${'A'.repeat(64)}`,
-            `sha256:${harnessInput.sandboxCompatibilityKey}`,
-          ]) {
-            expect(() =>
-              harnessRecords.createNanoHostHarnessRuntime(
-                { sqlite: reader },
-                { ...harnessInput, sandboxCompatibilityKey }
-              )
-            ).toThrow('Sandbox compatibility key');
-          }
-          expect(
-            reader.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
-          ).toEqual({
-            count: 0,
-          });
+            harnessRecords.createNanoHostHarnessRuntime(
+              { sqlite: reader },
+              { ...harnessInput, sandboxCompatibilityKey }
+            )
+          ).toThrow('Sandbox compatibility key');
         }
-        if (mode === 'matching') {
-          expect(proposedCreate).toBeDefined();
-          expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
-          const { placement, ...ordinary } = proposedCreate!.input!;
-          expect(Object.hasOwn(ordinary, 'sandboxId')).toBe(false);
-          const { stableNanoHostEffectJson } = await import('./nanohost-effect-identity.js');
-          expect(placement).toEqual(original!.placement);
-          expect(ordinary.storage).toEqual(preparations[0]!.storage);
-          expect(Object.keys(ordinary.storage as object).sort()).toEqual([
-            'attachmentGeneration',
-            'layoutDigest',
-            'scopeDigest',
-            'storageRef',
-            'targets',
-          ]);
-          expect(proposedCreate!.requestId).toBe(original!.placement.createOperationId);
-          expect(
-            `sha256:${createHash('sha256').update(stableNanoHostEffectJson(ordinary)).digest('hex')}`
-          ).toBe(original!.placement.createPayloadDigest);
-          expect(proposedCreate!.deliveryDeadlineUnixMs).toBe(
-            Date.parse(original!.placement.createDeadline)
-          );
-        } else expect(proposedCreate).toBeUndefined();
+        expect(
+          reader.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
+        ).toEqual({
+          count: 0,
+        });
       }
-    } finally {
-      reader.close();
+      if (mode === 'matching' || mode === 'harness-allocation') {
+        expect(proposedCreate).toBeDefined();
+        expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
+        const { placement, ...ordinary } = proposedCreate!.input!;
+        expect(Object.hasOwn(ordinary, 'sandboxId')).toBe(false);
+        const { stableNanoHostEffectJson } = await import('./nanohost-effect-identity.js');
+        expect(placement).toEqual(original!.placement);
+        expect(ordinary.storage).toEqual(preparations[0]!.storage);
+        expect(Object.keys(ordinary.storage as object).sort()).toEqual([
+          'attachmentGeneration',
+          'layoutDigest',
+          'scopeDigest',
+          'storageRef',
+          'targets',
+        ]);
+        expect(proposedCreate!.requestId).toBe(original!.placement.createOperationId);
+        expect(
+          `sha256:${createHash('sha256').update(stableNanoHostEffectJson(ordinary)).digest('hex')}`
+        ).toBe(original!.placement.createPayloadDigest);
+        expect(proposedCreate!.deliveryDeadlineUnixMs).toBe(
+          Date.parse(original!.placement.createDeadline)
+        );
+      } else expect(proposedCreate).toBeUndefined();
     }
+    return {
+      attemptId,
+      original,
+      projection: preparations[0]!.projection,
+      activation: activations[0],
+      dispose,
+    };
+  } finally {
+    reader.close();
+  }
+}
+
+it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch', 'unverified-ack'] as const)(
+  'prepares original Create before real Native reservation and holds on %s',
+  async (mode) => {
+    await observeOriginalCreateReservation(mode);
   }
 );
+
+it('allocates exact placement refs per original attempt with equal Sandbox compatibility', async () => {
+  // Independent Native stores avoid inventing physical retirement; both produce actual retained incarnations.
+  const first = await observeOriginalCreateReservation(
+    'harness-allocation',
+    'placement_original_a'
+  );
+  await first.dispose();
+  const second = await observeOriginalCreateReservation(
+    'harness-allocation',
+    'placement_original_b'
+  );
+  expect(second.projection.sandboxCompatibilityKey).toBe(first.projection.sandboxCompatibilityKey);
+  expect(second.attemptId).not.toBe(first.attemptId);
+  expect(second.original!.placement.sandboxRuntimeId).not.toBe(
+    first.original!.placement.sandboxRuntimeId
+  );
+  expect(second.projection.sandboxBindingRef).not.toBe(first.projection.sandboxBindingRef);
+  expect(second.projection.sandboxIntegrationBindingRef).not.toBe(
+    first.projection.sandboxIntegrationBindingRef
+  );
+  for (const item of [first, second]) {
+    expect(item.activation?.sandboxBindingRef).toBe(item.projection.sandboxBindingRef);
+    expect(item.original!.placement.releaseProofRef).toBeNull();
+  }
+});
 
 it('carries the admitted typed Host epoch to image inspection before any Sandbox delivery', async () => {
   const coreDb = await createFactoryCoreDb();
