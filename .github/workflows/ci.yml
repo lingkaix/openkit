@@ -351,6 +351,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set up the pinned NanoHost publication toolchain
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          cache: false
+          working_directory: apps/nanohost
+          install_args: rust
+      - name: Fetch locked NanoHost publication inputs
+        run: |
+          set -euo pipefail
+          # Identity observes compiler inputs offline in this same Cargo home.
+          export CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
+          printf 'CARGO_HOME=%s\n' "${CARGO_HOME}" >> "${GITHUB_ENV}"
+          cargo fetch --locked --manifest-path apps/nanohost/Cargo.toml
       - name: Fetch and verify the authorized candidate proof
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1480,6 +1493,19 @@ jobs:
           pattern: candidate-platform-${{ matrix.id }}-*-${{ github.run_attempt }}
           merge-multiple: true
           path: temp/candidate-platforms
+      - name: Set up the pinned NanoHost publication toolchain
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          cache: false
+          working_directory: apps/nanohost
+          install_args: rust
+      - name: Fetch locked NanoHost publication inputs
+        run: |
+          set -euo pipefail
+          # Identity observes compiler inputs offline in this same Cargo home.
+          export CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
+          printf 'CARGO_HOME=%s\n' "${CARGO_HOME}" >> "${GITHUB_ENV}"
+          cargo fetch --locked --manifest-path apps/nanohost/Cargo.toml
       - name: Assemble an index under a candidate-only reference
         env:
           IMAGE_ID: ${{ matrix.id }}
@@ -1521,6 +1547,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up the pinned NanoHost publication toolchain
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          cache: false
+          working_directory: apps/nanohost
+          install_args: rust
+      - name: Fetch locked NanoHost publication inputs
+        run: |
+          set -euo pipefail
+          # Identity observes compiler inputs offline in this same Cargo home.
+          export CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
+          printf 'CARGO_HOME=%s\n' "${CARGO_HOME}" >> "${GITHUB_ENV}"
+          cargo fetch --locked --manifest-path apps/nanohost/Cargo.toml
       - name: Inspect retained candidate indexes and immutable release identities
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1587,6 +1626,19 @@ jobs:
         with:
           name: release-portable-assets-${{ github.run_attempt }}
           path: qualified-assets
+      - name: Set up the pinned NanoHost publication toolchain
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          cache: false
+          working_directory: apps/nanohost
+          install_args: rust
+      - name: Fetch locked NanoHost publication inputs
+        run: |
+          set -euo pipefail
+          # Identity observes compiler inputs offline in this same Cargo home.
+          export CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
+          printf 'CARGO_HOME=%s\n' "${CARGO_HOME}" >> "${GITHUB_ENV}"
+          cargo fetch --locked --manifest-path apps/nanohost/Cargo.toml
       - name: Admit source and all image platforms with the reviewed secret and dry-run publication
         env:
           OPENKIT_SECURITY_FINDINGS: ${{ secrets.OPENKIT_SECURITY_FINDINGS }}
