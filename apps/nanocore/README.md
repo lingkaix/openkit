@@ -1,5 +1,7 @@
 # nanocore
 
+The [storage guide](src/storage/README.md) distinguishes the v0.2 retained SQL version floor from decoder support. Run the focused baseline tests and the Workspace journal `stores additive SQL versions` cases with one Vitest worker; this is schema/reader evidence, not a release-produced retained-root qualification.
+
 The private NanoHost recovery decoder preserves canonical Host epochs in the original cleanup occurrence and physical receipt, without changing digest request identities or recovery clocks. Run `pnpm --filter @openkit/nanocore exec vitest run src/storage/nanohost-epoch-invalidation.test.ts --maxWorkers=1 -t 'decodes original typed cleanup epochs'` for this decoder regression. Real restart, placement and successor qualification remain open; see the [storage guide](src/storage/README.md).
 
 The NanoHost extension retains original Worker starts in `worker_start_bindings`, keyed by the authorized `session.open` operation ID. Its queue transaction issues a Worker once and its original-key reader preserves placement history after current projections change. Run `pnpm --filter @openkit/nanocore exec vitest run src/runtime/worker-start-bindings.test.ts src/storage/nanohost-store-descriptor.test.ts --maxWorkers=1` for the owner checks. The private poll peer and full production start/receipt qualification remain separate; these owner tests do not prove adapter-open or consumer effect counts.

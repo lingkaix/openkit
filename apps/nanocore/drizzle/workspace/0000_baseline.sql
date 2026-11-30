@@ -117,7 +117,7 @@ CREATE TABLE `control_agent_sessions` (
   `workspace_id` text NOT NULL REFERENCES `control_workspaces` (`id`),
   `thread_id` text REFERENCES `control_threads` (`id`),
   `status` text NOT NULL CHECK (`status` IN ('created', 'initializing', 'ready', 'busy', 'idle', 'degraded', 'interrupted', 'failed', 'closed')),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`))
 );
@@ -125,7 +125,7 @@ CREATE TABLE `control_agent_sessions` (
 CREATE TABLE "control_execution_steps" (
   `execution_id` text NOT NULL REFERENCES `control_executions` (`id`),
   `step_id` text NOT NULL CHECK (length(`step_id`) > 0),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `ordinal` integer NOT NULL CHECK (typeof(`ordinal`) = 'integer' AND `ordinal` BETWEEN 1 AND 9007199254740991),
   `parent_step_id` text CHECK (`parent_step_id` IS NULL OR `parent_step_id` <> `step_id`),
   `state` text NOT NULL CHECK (`state` IN ('intent', 'completed', 'failed', 'unknown', 'cancelled')),
@@ -146,7 +146,7 @@ CREATE TABLE "control_execution_steps" (
 --> statement-breakpoint
 CREATE TABLE `control_executions` (
   `id` text PRIMARY KEY NOT NULL CHECK (length(`id`) > 0),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `owner_json` text NOT NULL CHECK (COALESCE(json_valid(`owner_json`) AND json_type(`owner_json`) = 'object' AND json_extract(`owner_json`, '$.kind') = 'workspace' AND json_type(`owner_json`, '$.workspaceId') = 'text' AND length(json_extract(`owner_json`, '$.workspaceId')) > 0 AND json_type(`owner_json`, '$.userId') IS NULL, 0)),
   `work_id` text NOT NULL CHECK (length(`work_id`) > 0),
   `definition_version` text NOT NULL CHECK (`definition_version` = 'workspace-worker-turn/v1'),
@@ -164,7 +164,7 @@ CREATE TABLE `control_product_entries` (
   `sequence` integer NOT NULL CHECK (`sequence` > 0),
   `id` text NOT NULL,
   `revision` integer NOT NULL CHECK (`revision` > 0),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `content_json` text NOT NULL CHECK (json_valid(`content_json`)),
   `identity_json` text NOT NULL CHECK (json_valid(`identity_json`)), `read_metadata_json` text, `is_current` integer NOT NULL DEFAULT 0, `turn_admission_order` integer NOT NULL DEFAULT 0, `item_order` integer NOT NULL DEFAULT 0,
   PRIMARY KEY (`kind`, `turn_id`, `sequence`)
@@ -174,7 +174,7 @@ CREATE TABLE `control_threads` (
   `id` text PRIMARY KEY NOT NULL,
   `workspace_id` text NOT NULL REFERENCES `control_workspaces` (`id`),
   `status` text NOT NULL CHECK (`status` IN ('active', 'archived')),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`))
 );
@@ -184,7 +184,7 @@ CREATE TABLE `control_turns` (
   `thread_id` text NOT NULL REFERENCES `control_threads` (`id`),
   `agent_session_id` text REFERENCES `control_agent_sessions` (`id`),
   `status` text NOT NULL CHECK (`status` IN ('pending', 'running', 'completed', 'interrupted', 'cancelled', 'failed')),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`))
 , `admission_order` integer NOT NULL DEFAULT 0 CHECK (`admission_order` >= 0 AND `admission_order` <= 9007199254740991), `thread_read_order` integer NOT NULL DEFAULT 0);
@@ -193,7 +193,7 @@ CREATE TABLE `control_work_observations` (
   `turn_id` text NOT NULL REFERENCES `control_turns` (`id`),
   `sequence` integer NOT NULL CHECK (`sequence` > 0),
   `id` text NOT NULL,
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`)),
   PRIMARY KEY (`turn_id`, `sequence`),
   UNIQUE (`turn_id`, `id`)
@@ -201,7 +201,7 @@ CREATE TABLE `control_work_observations` (
 --> statement-breakpoint
 CREATE TABLE `control_workspaces` (
   `id` text PRIMARY KEY NOT NULL,
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`))
 );
@@ -688,7 +688,7 @@ CREATE TABLE `workspace_work_inputs` (
   CONSTRAINT `workspace_work_inputs_identity_check` CHECK (length(`input_id`) > 0 AND length(`thread_id`) > 0 AND length(`turn_id`) > 0 AND length(`invocation_id`) > 0),
   CONSTRAINT `workspace_work_inputs_digest_check` CHECK (length(`input_digest`) = 64 AND `input_digest` NOT GLOB '*[^0-9a-f]*'),
   CONSTRAINT `workspace_work_inputs_bytes_check` CHECK (typeof(`input_bytes`) = 'blob'),
-  CONSTRAINT `workspace_work_inputs_version_check` CHECK (`schema_version` = 1)
+  CONSTRAINT `workspace_work_inputs_version_check` CHECK (`schema_version` >= 1)
 );
 --> statement-breakpoint
 CREATE TABLE workspace_quarantine_records (

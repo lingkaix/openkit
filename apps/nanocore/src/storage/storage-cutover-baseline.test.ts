@@ -69,11 +69,34 @@ const scopeJournals = Object.values(scopeConfigs).map((config) =>
 );
 const journals = [...new Set([...scopeJournals, ...ownerJournals])].sort();
 
+// SCHEMA-CHECK-RELAX is limited to these existing constraints, not every retained family.
+const sqlVersionFloorTables: Readonly<Record<string, readonly string[]>> = {
+  core: ['control_execution_steps', 'control_executions'],
+  workspace: [
+    'control_agent_sessions',
+    'control_execution_steps',
+    'control_executions',
+    'control_product_entries',
+    'control_threads',
+    'control_turns',
+    'control_work_observations',
+    'control_workspaces',
+    'workspace_work_inputs',
+  ],
+  'services/server-work': [
+    'control_product_entries',
+    'control_threads',
+    'control_turns',
+    'control_work_observations',
+    'server_work_intents',
+  ],
+};
+
 function retainedTagChecks(definition: string): string[] {
   // Keep quoted SQL and comments whole so parentheses in them cannot change the CHECK boundary.
   const tokens = (
     definition.match(
-      /--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|\w+|==|[^\s]/g
+      /--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|\w+|>=|==|[^\s]/g
     ) ?? []
   ).filter((token) => !token.startsWith('--') && !token.startsWith('/*'));
   const checks: string[] = [];
@@ -131,11 +154,24 @@ describe('storage cutover baseline', () => {
            WHERE tables.type = 'table' AND columns.name = 'schema_version'`
           )
           .all() as { name: string; tag: string | null; definition: string }[];
+        const floorTables = sqlVersionFloorTables[_journal] ?? [];
+        expect(
+          columns.map(({ name }) => name),
+          _journal
+        ).toEqual(expect.arrayContaining(floorTables));
         for (const { name, tag, definition } of columns) {
           if (tag !== null) expect(tag, `${name}.schema_version default`).toBe('1');
-          for (const check of retainedTagChecks(definition)) {
-            expect(check, `${name}.schema_version CHECK`).toMatch(
-              /^(?:schema_version ={1,2} 1|1 ={1,2} schema_version)$/
+          const checks = retainedTagChecks(definition);
+          if (floorTables.includes(name)) {
+            expect(checks, `${_journal}/${name}.schema_version CHECK`).toEqual([
+              'schema_version >= 1',
+            ]);
+          }
+          for (const check of checks) {
+            expect(check, `${_journal}/${name}.schema_version CHECK`).toMatch(
+              floorTables.includes(name)
+                ? /^schema_version >= 1$/
+                : /^(?:schema_version ={1,2} 1|1 ={1,2} schema_version)$/
             );
           }
           const table = `"${name.replaceAll('"', '""')}"`;
