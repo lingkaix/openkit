@@ -72,13 +72,13 @@ export interface ReadRuntimeCleanupViewInput {
 const sourceSelects: Record<Exclude<RuntimeSource, 'execution-attempt'>, string> = {
   'backend-session': `SELECT attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
     state, workspace_handoff_state, physical_cleaned_at, updated_at, runtime_target_id,
-    origin_physical_epoch, deployment_id
+    origin_physical_epoch AS originPhysicalEpoch, deployment_id
     FROM worker_backend_sessions ORDER BY attempt_id LIMIT ?`,
   'agent-session-binding': `SELECT agent_session_runtime_binding_id, agent_session_id,
     workspace_id, thread_id, lifecycle_state, cleanup_state, updated_at
     FROM agent_session_runtime_bindings ORDER BY agent_session_runtime_binding_id LIMIT ?`,
   'sandbox-runtime': `SELECT sandbox_runtime_id, runtime_target_id, lifecycle_state,
-    health_state, drain_state, cleanup_state, updated_at, origin_physical_epoch
+    health_state, drain_state, cleanup_state, updated_at, origin_host_epoch_id AS originPhysicalEpoch
     FROM sandbox_runtime_records ORDER BY sandbox_runtime_id LIMIT ?`,
   'worker-storage': `SELECT storage_ref, workspace_id, runtime_target_id, state, revision,
     purged_at, updated_at,
@@ -334,9 +334,9 @@ interface EpochObservation {
  */
 function observeEpoch(sqlite: Database.Database, row: Record<string, unknown>): EpochObservation {
   try {
-    if (typeof row.runtime_target_id !== 'string' || typeof row.origin_physical_epoch !== 'string')
+    if (typeof row.runtime_target_id !== 'string' || typeof row.originPhysicalEpoch !== 'string')
       return { relation: 'unknown', reason: 'missing' };
-    requireStoredNanoHostPhysicalEpoch(row.origin_physical_epoch);
+    requireStoredNanoHostPhysicalEpoch(row.originPhysicalEpoch);
     const target = getNanoHostRuntimeTarget({ sqlite }, row.runtime_target_id);
     if (!target) return { relation: 'unknown', reason: 'missing' };
     if (row.deployment_id !== undefined && target.deploymentId !== row.deployment_id)
@@ -345,7 +345,7 @@ function observeEpoch(sqlite: Database.Database, row: Record<string, unknown>): 
       return { relation: 'unknown', reason: 'stale' };
     requireNanoHostPhysicalEpoch(target.physicalEpoch);
     return {
-      relation: target.physicalEpoch === row.origin_physical_epoch ? 'same' : 'different',
+      relation: target.physicalEpoch === row.originPhysicalEpoch ? 'same' : 'different',
       reason: 'missing',
     };
   } catch {

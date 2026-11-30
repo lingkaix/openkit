@@ -297,7 +297,7 @@ export async function dispatchOpenkitWorkTool(
       WHERE caller.workspace_id = ? AND caller.thread_id = ? AND caller.agent_session_id = ?
         AND caller.current_turn_id = ? AND caller.lifecycle_state = 'active' AND caller.current_attempt_id IS NOT NULL
         AND target.ready=1 AND target.fresh_empty=1 AND target.predecessor_fenced=1
-        AND target.physical_epoch=physical.origin_physical_epoch
+        AND target.physical_epoch=physical.origin_host_epoch_id
         AND peer.agent_session_id <> caller.agent_session_id
       ORDER BY peer.agent_session_runtime_binding_id
     `)

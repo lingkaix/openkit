@@ -2315,7 +2315,7 @@ function provesCurrentVolumeAttachment(
         `SELECT 1
        FROM sandbox_runtime_records s
        WHERE s.sandbox_binding_ref = @sandboxBindingRef AND s.runtime_target_id = @targetId
-         AND s.origin_physical_epoch = @epoch
+         AND s.origin_host_epoch_id = @epoch
          AND ('nh-' || substr(s.sandbox_compatibility_key, 1, 16)) = @sandboxId
          AND (s.sandbox_binding_ref = @grantBindingRef OR EXISTS (
            SELECT 1 FROM harness_instance_records h
@@ -4035,7 +4035,7 @@ function recordSandboxReleaseRefusal(
         lifecycle_state AS lifecycle, health_state AS health, drain_state AS drain,
         cleanup_state AS cleanup
       FROM sandbox_runtime_records WHERE sandbox_integration_binding_ref = ?
-        AND runtime_target_id = ? AND origin_physical_epoch = ? AND sandbox_binding_ref = ?`)
+        AND runtime_target_id = ? AND origin_host_epoch_id = ? AND sandbox_binding_ref = ?`)
     .get(input.integrationBindingRef, targetId, physicalEpoch, sandboxBindingRef) as
     | {
         id: string;
@@ -4177,7 +4177,7 @@ function requireReleaseRefusalHandoff(
   const resident = native
     .prepare(`SELECT 1 FROM sandbox_runtime_records AS s
       WHERE sandbox_runtime_id=? AND sandbox_binding_ref=? AND runtime_target_id=?
-        AND origin_physical_epoch=? AND drain_state='draining' AND NOT EXISTS (
+        AND origin_host_epoch_id=? AND drain_state='draining' AND NOT EXISTS (
           SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id=s.sandbox_runtime_id
             AND (h.drain_state <> 'draining' OR h.lifecycle_state <> 'failed')
         )`)
@@ -4191,7 +4191,7 @@ function requireReleaseRefusalHandoff(
     !target.predecessorFenced ||
     target.deploymentId !== anchor.deploymentId ||
     !target.physicalEpoch ||
-    !/^[0-9a-f]{64}$/.test(target.physicalEpoch)
+    !isEntityId('hepoch', target.physicalEpoch)
   )
     throw new CoreJournalRefusal('Sandbox handoff has no exact retirement authority.');
   if (target.physicalEpoch === anchor.originPhysicalEpoch) {
@@ -4638,7 +4638,7 @@ export function applyUndeliveredRefusalSuccessorInDb(
     !target.predecessorFenced ||
     target.deploymentId !== session.deploymentId ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+    !isEntityId('hepoch', target.physicalEpoch) ||
     target.physicalEpoch === session.originPhysicalEpoch
   )
     throw new ControlProductPreconditionError();

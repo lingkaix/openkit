@@ -77,7 +77,7 @@ export function readTaskSteerState(
           JOIN nanohost_runtime_targets t ON t.target_id=s.runtime_target_id
           WHERE b.workspace_id=? AND b.thread_id=? AND b.current_turn_id=? AND b.lifecycle_state='active'
             AND t.ready=1 AND t.fresh_empty=1 AND t.predecessor_fenced=1
-            AND t.physical_epoch=s.origin_physical_epoch AND h.lifecycle_state='open'`)
+            AND t.physical_epoch=s.origin_host_epoch_id AND h.lifecycle_state='open'`)
               .get(workspaceId, threadId, item.turnId) as
               | {
                   version: number;

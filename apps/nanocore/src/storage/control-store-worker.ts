@@ -2185,7 +2185,7 @@ function applySandboxReleaseRefusalDrain(
       const parent = owner.sqlite.prepare(`SELECT lifecycle_state AS lifecycle,
       health_state AS health, drain_state AS drain, cleanup_state AS cleanup
       FROM sandbox_runtime_records WHERE sandbox_runtime_id=? AND sandbox_binding_ref=?
-        AND runtime_target_id=? AND origin_physical_epoch=?`);
+        AND runtime_target_id=? AND origin_host_epoch_id=?`);
       const read = () =>
         parent.get(order.runtimeId, order.bindingRef, order.targetId, order.physicalEpoch) as
           | { lifecycle: string; health: string; drain: string; cleanup: string }

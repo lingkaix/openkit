@@ -42,6 +42,7 @@ import { shutdownControlStoreWorkerClient } from './control-store-worker-client.
 import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 
 /** Creates the real admitted original claim; only the never-delivered preparation/drain is modeled. */
 async function createIdleCleanupFixture() {
@@ -537,6 +538,50 @@ it('admits typed canonical retirement once and returns its first actual ref afte
   } finally {
     reopened.sqlite.close();
   }
+});
+
+it('holds an unproved original claim after reading its canonical refusal scope', async () => {
+  const f = await createIdleCleanupFixture();
+  const owner = currentAdmittedTestNanoHostOwner(f.coreDb)!;
+  if (!owner.releaseRefusal) throw new Error('The real release-refusal owner is unavailable.');
+  const reads = createNanoHostCoreReads(owner);
+  expect(reads.readResident(f.original.sandboxBindingRef)).toMatchObject({
+    state: 'ready',
+    value: {
+      origin: f.original.placement.originHostEpochId,
+      drain: 'draining',
+      refusalDrained: false,
+    },
+  });
+  const input = {
+    kind: 'sandbox-release-refusal' as const,
+    sandboxBindingRef: f.original.sandboxBindingRef,
+    integrationBindingRef: 'canonical-original-integration',
+    target: {
+      targetId: f.target.targetId,
+      identityId: f.target.identityId,
+      deploymentId: f.target.deploymentId,
+      connectionGeneration: f.target.connectionGeneration,
+      physicalEpoch: f.original.placement.originHostEpochId,
+    },
+  };
+  await expect(owner.releaseRefusal.record(input)).rejects.toMatchObject({
+    domain: {
+      operation: 'core-journal',
+      message: 'Sandbox release refusal cannot order a different retirement.',
+    },
+  });
+  expect(
+    f.coreDb.sqlite
+      .prepare('SELECT count(*) FROM control_executions WHERE definition_version=?')
+      .pluck()
+      .get('core-sandbox-release-refusal/v1')
+  ).toBe(0);
+  expect(
+    readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+      readNanoHostOriginalSandboxBinding({ sqlite }, f.original.sandboxBindingRef)
+    )?.placement.releaseProofRef
+  ).toBeNull();
 });
 
 /** Builds a public idle-intent with a distinct request and input digest, as the producer does. */

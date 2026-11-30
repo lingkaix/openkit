@@ -4293,7 +4293,7 @@ class ControlStoreWorkerClient {
             const resident = readCurrent(
               (sqlite) =>
                 sqlite
-                  .prepare(`SELECT runtime_target_id AS targetId, origin_physical_epoch AS epoch,
+                  .prepare(`SELECT runtime_target_id AS targetId, origin_host_epoch_id AS epoch,
                 sandbox_binding_ref AS bindingRef FROM sandbox_runtime_records
                 WHERE sandbox_integration_binding_ref=? AND sandbox_binding_ref=?`)
                   .get(integrationBindingRef, sandboxBindingRef) as

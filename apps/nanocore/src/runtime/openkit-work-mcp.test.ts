@@ -263,6 +263,16 @@ async function submissionFixture(turnInputs: Buffer[] = []) {
   };
 }
 
+it('reads an empty peer list through the real Native baseline epoch join', async () => {
+  const f = await submissionFixture();
+  const before = f.counts();
+  const result = await dispatchOpenkitWorkTool(f.input, 'work_peer_list', {});
+  expect(result.structuredContent).toEqual({ peers: [] });
+  expect(result.isError).toBe(false);
+  expect(f.counts()).toEqual(before);
+  expect(f.captureArtifact).not.toHaveBeenCalled();
+});
+
 it('refuses old and unregistered Work spellings before an owner effect', async () => {
   const fixture = await submissionFixture();
   const before = fixture.counts();

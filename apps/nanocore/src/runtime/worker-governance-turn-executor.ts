@@ -3459,7 +3459,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         b.agent_session_id AS agentSessionId, b.current_turn_id AS currentTurnId,
         b.current_attempt_id AS currentAttemptId,
         h.harness_binding_ref AS harnessBindingRef, s.sandbox_binding_ref AS sandboxBindingRef,
-        s.origin_physical_epoch AS originPhysicalEpoch, s.runtime_target_id AS runtimeTargetId,
+        s.origin_host_epoch_id AS originPhysicalEpoch, s.runtime_target_id AS runtimeTargetId,
         b.workspace_id AS workspaceId, b.thread_id AS threadId
         FROM agent_session_runtime_bindings b JOIN harness_instance_records h
           ON h.harness_instance_id=b.harness_instance_id JOIN sandbox_runtime_records s
@@ -3698,7 +3698,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           (sqlite) =>
             sqlite
               .prepare(
-                'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_physical_epoch=?'
+                'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_host_epoch_id=?'
               )
               .get(sandboxBindingRef, anchor.originPhysicalEpoch),
           this.readNanoHostEnvironment

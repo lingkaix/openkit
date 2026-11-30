@@ -1,5 +1,6 @@
 import { scheduler } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { isEntityId } from '@openkit/protocol';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
 import type { CoreDb } from '../storage/db.js';
@@ -231,7 +232,7 @@ export class ExecutionReconciler {
       target.ready &&
       target.freshEmpty &&
       target.physicalEpoch &&
-      /^[0-9a-f]{64}$/.test(target.physicalEpoch) &&
+      isEntityId('hepoch', target.physicalEpoch) &&
       target.physicalEpoch !== session.originPhysicalEpoch;
     if (residentBinding !== undefined && (deleted || absent)) {
       const resident = nanoHost.readResident(residentBinding);
@@ -339,7 +340,7 @@ export class ExecutionReconciler {
       !target.freshEmpty ||
       target.deploymentId !== session.deploymentId ||
       !target.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(target.physicalEpoch)
+      !isEntityId('hepoch', target.physicalEpoch)
     )
       throw new NanoHostCleanupFencePendingError();
     if (target.physicalEpoch !== session.originPhysicalEpoch)
