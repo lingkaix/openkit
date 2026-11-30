@@ -565,6 +565,117 @@ describe('NanoHost transport lifecycle (WP-2b R3)', () => {
     ).toEqual({ ok: false, reason: 'unauthorized' });
   });
 
+  it.each(['active', 'decommissioned'] as const)(
+    'refuses every matching conflicting enrollment binding before sink or Native effects (%s)',
+    async (foreignStatus) => {
+      const coreDb = openMigratedCoreDb();
+      const native = openNanoHostTestOwner();
+      const userId = ensureLocalUser(coreDb);
+      const slots = slotPair();
+      onTestFinished(() => rmSync(slots.root, { recursive: true, force: true }));
+      const configuredKey = testEntityId('host', 'foreign-configured-key');
+      native.setup((sqlite) => {
+        sqlite
+          .prepare(
+            `INSERT INTO nanohost_integration_identities
+            (identity_id, deployment_id, status, created_at, decommissioned_at)
+            VALUES (?, ?, 'decommissioned', ?, ?)`
+          )
+          .run(IDENTITY, DEPLOYMENT, '2026-08-08T00:00:00.000Z', '2026-08-09T00:00:00.000Z');
+        sqlite
+          .prepare(
+            `INSERT INTO nanohost_integration_identities
+            (identity_id, deployment_id, status, created_at)
+            VALUES (?, ?, ?, ?)`
+          )
+          .run(
+            configuredKey,
+            testEntityId('dep', 'foreign-binding'),
+            foreignStatus,
+            '2026-08-08T00:00:00.000Z'
+          );
+      });
+      const commitEnroll = vi.fn(async () => {
+        throw new Error('A conflicting binding must not enter Native enrollment.');
+      });
+      const operations = createNanoHostOperationImplementations({
+        coreDb,
+        mode: 'server',
+        nanoHostConfig: {
+          identityId: configuredKey,
+          deploymentId: DEPLOYMENT,
+          credentialSlots: slots,
+        },
+        nanoHostEnrollment: { storage: { state: 'ready', value: native.storage }, commitEnroll },
+      });
+      await expect(
+        operations['nanohost.enroll'](
+          { targetSlot: 'A', expiresAt: '2030-08-08T01:00:00.000Z' },
+          {
+            kind: 'public',
+            actor: { kind: 'local', userId },
+            actorRef: { kind: 'user', id: userId },
+            scope: { kind: 'server' },
+          }
+        )
+      ).rejects.toMatchObject({ code: 'nanohost_binding_conflict', status: 409 });
+      expect(commitEnroll).not.toHaveBeenCalled();
+      expect(usableSlotCount(slots)).toBe(0);
+      expect(
+        native.sqlite.prepare('SELECT COUNT(*) FROM nanohost_transport_tokens').pluck().get()
+      ).toBe(0);
+      expect(
+        native.sqlite.prepare('SELECT COUNT(*) FROM nanohost_integration_identities').pluck().get()
+      ).toBe(2);
+    }
+  );
+
+  it.each([false, true])(
+    'refuses a missing deployment binding before uncertain decommission or a configured-key fence (foreign=%s)',
+    async (foreignBinding) => {
+      const coreDb = openMigratedCoreDb();
+      const native = openNanoHostTestOwner();
+      const userId = ensureLocalUser(coreDb);
+      const slots = slotPair();
+      onTestFinished(() => rmSync(slots.root, { recursive: true, force: true }));
+      const authority = createNanoHostTransportSessionAuthority();
+      const fence = vi.spyOn(authority, 'fenceAuthoritative');
+      if (foreignBinding)
+        native.setup((sqlite) => {
+          sqlite
+            .prepare(
+              `INSERT INTO nanohost_integration_identities
+            (identity_id, deployment_id, status, created_at) VALUES (?, ?, 'active', ?)`
+            )
+            .run(IDENTITY, testEntityId('dep', 'foreign-fence'), '2026-08-08T00:00:00.000Z');
+        });
+      const submit = vi.fn(async () => {
+        throw new ControlStoreWorkerError('unavailable', 'unknown');
+      });
+      const operations = createNanoHostOperationImplementations({
+        coreDb,
+        mode: 'server',
+        sessionAuthority: authority,
+        nanoHostConfig: { identityId: IDENTITY, deploymentId: DEPLOYMENT, credentialSlots: slots },
+        administratorTransport: { storage: { state: 'ready', value: native.storage }, submit },
+      });
+      await expect(
+        operations['nanohost.decommission'](
+          {},
+          {
+            kind: 'public',
+            actor: { kind: 'local', userId },
+            actorRef: { kind: 'user', id: userId },
+            scope: { kind: 'server' },
+          }
+        )
+      ).rejects.toMatchObject({ code: 'nanohost_binding_conflict', status: 409 });
+      expect(submit).not.toHaveBeenCalled();
+      expect(fence).not.toHaveBeenCalled();
+      expect(usableSlotCount(slots)).toBe(0);
+    }
+  );
+
   it('fences decommission on an unknown Native ACK without clearing the slot or auditing success', async () => {
     const coreDb = openMigratedCoreDb();
     const native = openNanoHostTestOwner();

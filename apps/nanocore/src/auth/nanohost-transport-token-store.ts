@@ -1,4 +1,4 @@
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import {
   ControlStoreWorkerError,
@@ -117,6 +117,45 @@ export interface NanoHostTransportTokenRecord {
 
 /** Verified durable NanoHost transport Token record. */
 export type VerifiedNanoHostTransportTokenRecord = NanoHostTransportTokenRecord;
+
+/** Reads the unique canonical deployment binding before any sink or authority effect.
+ *
+ * @param coreDb Admitted query-only NanoHost store.
+ * @param configured Independent scheduler key and configured deployment.
+ * @returns The unique registered Host, or undefined for a new deployment.
+ * @throws OperationError when any matching registration has a conflicting binding.
+ */
+export function readNanoHostTransportRegistrationBinding(
+  coreDb: NanoHostTransportReadDb,
+  configured: { readonly identityId: string; readonly deploymentId: string }
+): { identity_id: string; deployment_id: string; status: string } | undefined {
+  const registrations = coreDb.sqlite
+    .prepare(
+      `SELECT identity_id, deployment_id, status FROM nanohost_integration_identities
+       WHERE deployment_id = ? OR identity_id = ?`
+    )
+    .all(configured.deploymentId, configured.identityId) as {
+    identity_id: string;
+    deployment_id: string;
+    status: string;
+  }[];
+  if (registrations.length === 0) return undefined;
+  const registration = registrations[0];
+  if (
+    registrations.length !== 1 ||
+    !registration ||
+    registration.deployment_id !== configured.deploymentId ||
+    !isEntityId('host', registration.identity_id) ||
+    !['active', 'decommissioned'].includes(registration.status)
+  ) {
+    throw new OperationError(
+      'nanohost_binding_conflict',
+      'NanoHost registration binding conflicts.',
+      409
+    );
+  }
+  return registration;
+}
 
 type NanoHostTransportReadDb = { readonly sqlite: Pick<CoreDb['sqlite'], 'prepare'> };
 type NanoHostTransportMutationStorage = CoreDb | AdmittedNanoHostTransportStorage;

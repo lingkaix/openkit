@@ -55,6 +55,7 @@ import {
   nanoHostTransportCommitState,
   type PreparedNanoHostTransportWriter,
   prepareNanoHostTransportWriter,
+  readNanoHostTransportRegistrationBinding,
   recordNanoHostTransportAudit,
   revokeNanoHostTransportTokenRecord,
   rotateNanoHostTransportTokenRecord,
@@ -332,19 +333,14 @@ export function createNanoHostOperationImplementations({
       );
     const config = nanoHostConfig as OpenKitNanoHostConfig;
     const storage = administratorTransport?.storage ?? nanoHostEnrollment?.storage;
-    if (!resolveRegistration || storage?.state !== 'ready') return config;
-    const registration = readTokenStore(
-      storage.value,
-      (sqlite) =>
-        sqlite
-          .prepare(
-            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ?'
-          )
-          .get(config.deploymentId) as { identity_id: string } | undefined
+    if (!resolveRegistration) return config;
+    if (storage?.state !== 'ready') return unavailableNanoHostTransportStorage();
+    const registration = readTokenStore(storage.value, (sqlite) =>
+      readNanoHostTransportRegistrationBinding({ sqlite }, config)
     );
-    if (registration && !isEntityId('host', registration.identity_id))
-      return failure('NanoHost registration binding conflicts.', 'nanohost_binding_conflict', 409);
-    return registration ? { ...config, identityId: registration.identity_id } : config;
+    if (!registration)
+      return failure('NanoHost registration binding is missing.', 'nanohost_binding_conflict', 409);
+    return { ...config, identityId: registration.identity_id };
   }
 
   /** Returns the configured sink for one named slot. */
@@ -492,14 +488,7 @@ export function createNanoHostOperationImplementations({
       const config = requireNanoHostConfig(false);
       const readExistingIdentity = () =>
         storage.value.owner.read((sqlite) => {
-          const registration = sqlite
-            .prepare(
-              `SELECT identity_id, deployment_id, status FROM nanohost_integration_identities
-               WHERE deployment_id = ? OR identity_id = ?`
-            )
-            .get(config.deploymentId, config.identityId) as
-            | { identity_id: string; deployment_id: string; status: string }
-            | undefined;
+          const registration = readNanoHostTransportRegistrationBinding({ sqlite }, config);
           const history = sqlite
             .prepare(
               `SELECT COUNT(*) AS count FROM nanohost_transport_tokens

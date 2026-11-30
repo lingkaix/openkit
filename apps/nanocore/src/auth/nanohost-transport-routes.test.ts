@@ -1603,8 +1603,8 @@ describe('NanoHost transport App API safe-sink routes', () => {
         )
       );
 
-      expect(response.status).toBe(500);
-      expect(await response.text()).toBe('Internal Server Error');
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({ code: 'nanohost_binding_conflict' });
       expect(
         nativeFixtures
           .get(coreDb)!
@@ -1693,7 +1693,8 @@ describe('NanoHost transport App API safe-sink routes', () => {
         )
       );
 
-      expect(response.status).toBeGreaterThanOrEqual(400);
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({ code: 'nanohost_binding_conflict' });
       expect(
         nativeFixtures
           .get(coreDb)!
