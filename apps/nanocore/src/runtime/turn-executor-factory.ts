@@ -6115,6 +6115,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (!request?.input || !facts || !assertCurrent || !createPlacement || !attachment)
         this.unavailableNanoHostRuntime();
       let sandboxResult: Record<string, unknown>;
+      let attachmentTargets: WorkerStorageTarget[];
       try {
         assertCurrent();
         sandboxResult = await this.effect(identity, attemptId, 'sandbox.create', request.input, {
@@ -6123,6 +6124,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           owner: attachment,
           assertCurrent,
         });
+        attachmentTargets = requireNanoHostSandboxStorageProof(
+          sandboxResult,
+          request.input.storage as WorkerStorageReservationProjection
+        );
       } catch (error) {
         await markWorkerStorageAttachmentUnknown(
           this.coreDb,
@@ -6153,7 +6158,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           // FULL committed this exact original reference; activation must not allocate or recompute one.
           sandboxBindingRef: facts.projection.sandboxBindingRef,
           storageRef: storageBinding.storageRef,
-          targets: requireNanoHostSandboxStorageProof(sandboxResult, storageBinding),
+          targets: attachmentTargets,
         },
         attachment
       );
@@ -10002,11 +10007,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const consumeResult = async (value: Readonly<Record<string, unknown>>) => {
       if (value.failureCode !== 'effect_failed') {
         // A mismatched Create result proves neither success nor absence of an effect.
-        if (originalCreate && value.sandboxId !== originalCreate.placement.providerAddress)
-          throw new WorkerStorageBindingError(
-            'storage_fenced',
-            'NanoHost Create result does not match its original placement address.'
+        if (originalCreate) {
+          if (value.sandboxId !== originalCreate.placement.providerAddress)
+            throw new WorkerStorageBindingError(
+              'storage_fenced',
+              'NanoHost Create result does not match its original placement address.'
+            );
+          requireNanoHostSandboxStorageProof(
+            value,
+            input.storage as WorkerStorageReservationProjection
           );
+        }
         checkDeleteResult(value);
       }
       const providerNativeId =
@@ -11779,44 +11790,41 @@ function packageWorkerStorageWorkSlotRef(
   ).workerStorage.workSlotRef;
 }
 
-/** Parses and matches the host-proved storage attachment returned by sandbox.create. */
+/** Accepts only the initialized attachment in the frozen original Create command, not a current binding. */
 function requireNanoHostSandboxStorageProof(
-  result: Record<string, unknown>,
-  binding: WorkerStorageBinding
+  result: Readonly<Record<string, unknown>>,
+  expected: WorkerStorageReservationProjection
 ): WorkerStorageTarget[] {
+  const mismatch = () =>
+    new WorkerStorageBindingError(
+      'storage_fenced',
+      'NanoHost Sandbox storage proof does not match its original Create command.'
+    );
   const storage = result.storage;
-  if (!storage || typeof storage !== 'object' || Array.isArray(storage)) {
-    throw new Error('NanoHost Sandbox storage proof is required.');
-  }
+  if (!storage || typeof storage !== 'object' || Array.isArray(storage)) throw mismatch();
   const record = storage as Record<string, unknown>;
   if (
-    record.storageRef !== binding.storageRef ||
-    record.attachmentGeneration !== binding.attachmentGeneration ||
-    record.scopeDigest !== binding.scopeDigest ||
-    record.layoutDigest !== binding.layoutDigest ||
+    record.storageRef !== expected.storageRef ||
+    record.attachmentGeneration !== expected.attachmentGeneration ||
+    record.scopeDigest !== expected.scopeDigest ||
+    record.layoutDigest !== expected.layoutDigest ||
     !Array.isArray(record.targets)
-  ) {
-    throw new Error('NanoHost Sandbox storage proof does not match admission.');
-  }
-  return record.targets.map((target) => {
-    if (!target || typeof target !== 'object' || Array.isArray(target)) {
-      throw new Error('NanoHost Sandbox storage target proof is invalid.');
-    }
+  )
+    throw mismatch();
+  const targets = record.targets.map((target): WorkerStorageTarget => {
+    if (!target || typeof target !== 'object' || Array.isArray(target)) throw mismatch();
     const entry = target as Record<string, unknown>;
     if (
-      typeof entry.initialized !== 'boolean' ||
+      entry.initialized !== true ||
       typeof entry.target !== 'string' ||
       typeof entry.volumeRef !== 'string'
-    ) {
-      throw new Error('NanoHost Sandbox storage target proof is invalid.');
-    }
-    return {
-      active: true,
-      initialized: entry.initialized,
-      target: entry.target,
-      volumeRef: entry.volumeRef,
-    };
+    )
+      throw mismatch();
+    return { active: true, initialized: true, target: entry.target, volumeRef: entry.volumeRef };
   });
+  if (!isDeepStrictEqual(projectWorkerStorageResult({ ...expected, targets }), expected))
+    throw mismatch();
+  return targets;
 }
 
 /** Reads the RuntimeTarget identity already proved by NanoHost session planning. */

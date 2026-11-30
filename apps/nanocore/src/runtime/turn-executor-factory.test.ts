@@ -2256,6 +2256,10 @@ async function observeOriginalCreateReservation(
     | 'harness-allocation'
     | 'bad-key-correlation'
     | 'result-address-mismatch'
+    | 'result-storage-mismatch'
+    | 'result-storage-uninitialized'
+    | 'result-storage-missing'
+    | 'result-storage-malformed'
     | 'context-omitted'
     | 'context-conflict'
     | 'reservation-receipt-missing'
@@ -2266,6 +2270,7 @@ async function observeOriginalCreateReservation(
   const badKeyCorrelation = mode === 'bad-key-correlation';
   const fullMismatch = mode === 'ack-mismatch' || badKeyCorrelation;
   const resultMismatch = mode === 'result-address-mismatch';
+  const invalidStorageProof = mode.startsWith('result-storage-');
   const omittedContextRef = mode === 'context-omitted';
   const conflictingContextRef = mode === 'context-conflict';
   const missingReceipt = mode === 'reservation-receipt-missing';
@@ -2477,19 +2482,40 @@ async function observeOriginalCreateReservation(
           // Changing the caller copy after FULL must not change the exact ref used for activation.
           Object.assign(callerContext!, { sandboxBindingRef: foreignRef });
         }
-        if (canActivate || resultMismatch || missingNativeId) {
+        if (canActivate || resultMismatch || missingNativeId || invalidStorageProof) {
           // The controlled result exercises Core consumption; it is not physical SDK evidence.
-          const storage = request.input!.storage as { targets: object[] };
+          const storage = request.input!
+            .storage as storageOwners.WorkerStorageReservationProjection;
           const address = original.providerAddress;
+          const changedVolumeRef = `wsv_${'f'.repeat(32)}`;
+          const targets = storage.targets.map((target, index) => ({
+            ...target,
+            initialized: !(index === 0 && mode === 'result-storage-uninitialized'),
+            ...(index === 0 && mode === 'result-storage-mismatch'
+              ? { volumeRef: changedVolumeRef }
+              : {}),
+          }));
+          if (mode === 'result-storage-mismatch' || omittedContextRef) {
+            // The ACK stays the same object, but an aliased binding view is not frozen P.
+            const aliased = nativeReceipt!.binding.targets.find(
+              (target) => target.target === targets[0]!.target
+            );
+            expect(aliased!.volumeRef).not.toBe(changedVolumeRef);
+            Object.assign(aliased!, { volumeRef: changedVolumeRef });
+          }
           const result = {
             sandboxId: resultMismatch
               ? `nh-${address[3] === 'a' ? 'b' : 'a'}${address.slice(4)}`
               : address,
             ...(missingNativeId ? {} : { providerNativeId: nativeId }),
-            storage: {
-              ...storage,
-              targets: storage.targets.map((target) => ({ ...target, initialized: true })),
-            },
+            ...(mode === 'result-storage-missing'
+              ? {}
+              : {
+                  storage: {
+                    ...storage,
+                    targets: mode === 'result-storage-malformed' ? {} : targets,
+                  },
+                }),
           };
           if (replayNativeId) {
             // An authenticated consumer may see the same result while its first write is pending.
@@ -2548,6 +2574,7 @@ async function observeOriginalCreateReservation(
     mode === 'unverified-ack' ||
     fullMismatch ||
     resultMismatch ||
+    invalidStorageProof ||
     conflictingContextRef ||
     missingReceipt ||
     missingNativeId
@@ -2577,12 +2604,7 @@ async function observeOriginalCreateReservation(
       'Sandbox Create requires only its original incarnation-bound placement address.'
     );
   }
-  if (resultMismatch) {
-    expect(activationPort).not.toHaveBeenCalled();
-    expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
-    expect(String(postRefusal)).toContain(
-      'NanoHost Create result does not match its original placement address.'
-    );
+  if (resultMismatch || invalidStorageProof) {
     const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, DEMO_WORKSPACE_ID);
     try {
       expect(
@@ -2596,6 +2618,15 @@ async function observeOriginalCreateReservation(
     } finally {
       workspace.sqlite.close();
     }
+    expect(activationPort).not.toHaveBeenCalled();
+    expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
+    const primary = postRefusal instanceof AggregateError ? postRefusal.errors[0] : postRefusal;
+    expect(primary).toMatchObject({
+      code: 'storage_fenced',
+      message: resultMismatch
+        ? 'NanoHost Create result does not match its original placement address.'
+        : 'NanoHost Sandbox storage proof does not match its original Create command.',
+    });
   }
   if (mode === 'unverified-ack' || fullMismatch) {
     expect(proposedCreate).toBeUndefined();
@@ -2756,6 +2787,7 @@ async function observeOriginalCreateReservation(
           mode === 'matching' ||
             mode === 'name-mismatch' ||
             resultMismatch ||
+            invalidStorageProof ||
             missingReceipt ||
             missingNativeId
             ? 'unknown'
@@ -2801,7 +2833,13 @@ async function observeOriginalCreateReservation(
           count: 0,
         });
       }
-      if (mode === 'matching' || canActivate || resultMismatch || missingNativeId) {
+      if (
+        mode === 'matching' ||
+        canActivate ||
+        resultMismatch ||
+        invalidStorageProof ||
+        missingNativeId
+      ) {
         expect(proposedCreate).toBeDefined();
         expect(nativeReceipt?.firstCommit).toBe(true);
         expect(Reflect.get(proposedCreate!, 'storageReservation')).toBe(nativeReceipt);
@@ -2879,6 +2917,10 @@ it.each([
   'unverified-ack',
   'bad-key-correlation',
   'result-address-mismatch',
+  'result-storage-mismatch',
+  'result-storage-uninitialized',
+  'result-storage-missing',
+  'result-storage-malformed',
   'context-omitted',
   'context-conflict',
   'reservation-receipt-missing',
