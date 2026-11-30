@@ -1023,6 +1023,108 @@ fn a5_delete_redelivery_joins_original_and_keeps_unknown_caller_loss_held() {
     });
 }
 
+/// Ready I/O or a parked joiner cannot publish an original Delete result after its first deadline.
+#[test]
+fn a5_delete_result_deadline_guards_original_and_parked_waiter() {
+    use crate::environment_provider::Absent;
+    use crate::openshell_address::{AddressError, BoundAddress};
+    use crate::openshell_client::tests::{incarnation_gateway_fixture, on_create_fixture_stack};
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            for scenario in ["in-time", "late-original", "late-waiter"] {
+                let root = FixtureRoot(std::env::temp_dir().join(format!("openkit-a5-delete-deadline-{}-{}-{scenario}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
+                std::fs::create_dir(&root.0).unwrap();
+                let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
+                let mut native = AppPeer::start_native(&core, &root.0, false);
+                let initial = native.observation("reserved-reopened").await;
+                let original = &initial["original"];
+                let (sdk, receiver) = incarnation_gateway_fixture("incarnation-delete-held", original).await;
+                let mut client = crate::openshell_client::NanoHostOpenShellClient::new("fixture-original-route".into(), PathBuf::new());
+                client.bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap()).unwrap();
+                client.fixture_client(sdk);
+                let observed = {
+                    let mut rows = native_claim_rows(&initial);
+                    let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
+                    client.create_incarnation(&bound, original["createOperationId"].as_str().unwrap(), openshell_sdk::SandboxSpec { image: Some(initial["template"]["imageDigest"].as_str().unwrap().into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120)).await.unwrap()
+                };
+                let retained = native.native_request(serde_json::json!({"kind":"bind-native", "nativeId":observed.id}), "bound-reopened").await;
+                let mut rows = native_claim_rows(&retained);
+                // The test covers SDK result deadlines, not the still-unpaired product ingress fence.
+                rows[0].stopped = true;
+                let generation = rows[0].attachment_generation;
+                let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                receiver.hold_delete_readback();
+                let mut first = Box::pin(client.delete_incarnation(&bound, &observed.id, generation, deadline));
+                tokio::time::timeout(DEADLINE, async {
+                    loop {
+                        tokio::select! {
+                            _ = &mut first => panic!("original Delete reply must be held"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                        if receiver.calls.lock().unwrap().iter().any(|(method, _)| method == "DeleteSandbox") { break; }
+                    }
+                }).await.unwrap();
+                let unknown = native.native_request(serde_json::json!({"kind":"mark-unknown"}), "unknown-reopened").await;
+                assert_eq!(unknown["original"], retained["original"]);
+                assert_eq!(unknown["binding"]["state"], "unknown");
+                let mut duplicate = Box::pin(client.delete_incarnation(&bound, &observed.id, generation, deadline));
+                poll_fn(|context| {
+                    assert!(duplicate.as_mut().poll(context).is_pending(), "joiner must park before the original result exists");
+                    Poll::Ready(())
+                }).await;
+                receiver.release_delete();
+                tokio::time::timeout(DEADLINE, async {
+                    loop {
+                        tokio::select! {
+                            _ = &mut first => panic!("final exact Get reply must be held"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                        if receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "GetSandbox").count() == 3 { break; }
+                    }
+                }).await.unwrap();
+                native.native_request(serde_json::json!({"kind":"close"}), "closed").await;
+                assert!(native.process.wait().await.unwrap().success());
+                assert!(tokio::time::Instant::now() < deadline, "fixture preparation must finish within the original window");
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(if scenario == "late-original" { 121 } else { 1 })).await;
+                if scenario != "late-original" { assert!(tokio::time::Instant::now() < deadline); }
+                receiver.release_delete_readback();
+                assert!(client.inspect_incarnation(&bound).await.unwrap().is_none(), "the same SDK route must remain live after releasing the final Get");
+                let mut first_result = None;
+                if scenario == "late-waiter" {
+                    first_result = Some(loop {
+                        tokio::select! {
+                            result = &mut first => break result,
+                            () = tokio::task::yield_now() => {}
+                        }
+                    });
+                    assert_eq!(first_result, Some(Ok(Absent::AwaitingPhysicalProof)), "original result must be published in time for the parked-waiter arm");
+                    tokio::time::advance(Duration::from_secs(121)).await;
+                }
+                let mut duplicate_result = None;
+                while first_result.is_none() || duplicate_result.is_none() {
+                    tokio::select! {
+                        result = &mut first, if first_result.is_none() => first_result = Some(result),
+                        result = &mut duplicate, if duplicate_result.is_none() => duplicate_result = Some(result),
+                        () = tokio::task::yield_now() => {}
+                    }
+                }
+                let expected_first = if scenario == "late-original" { Err(AddressError::Unknown) } else { Ok(Absent::AwaitingPhysicalProof) };
+                let expected_duplicate = if scenario == "in-time" { Ok(Absent::AwaitingPhysicalProof) } else { Err(AddressError::Unknown) };
+                assert_eq!(first_result.unwrap(), expected_first, "{scenario}: original publication must obey its first deadline");
+                assert_eq!(duplicate_result.unwrap(), expected_duplicate, "{scenario}: parked waiter must obey its first deadline");
+                assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "DeleteSandbox").count(), 1);
+                tokio::time::resume();
+                receiver.peer.abort(); let _ = receiver.peer.await;
+            }
+        });
+    });
+}
+
 /// Keeps one NanoHost loop, Epoch, and real idle Worker shim across a SIGTERM and fresh Core process.
 #[tokio::test]
 async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {

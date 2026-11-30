@@ -2175,7 +2175,7 @@ impl NanoHostOpenShellClient {
             return Err(AddressError::Unknown);
         }
         let Some(completion) = completion else {
-            return tokio::time::timeout_at(deadline, async {
+            let result = tokio::time::timeout_at(deadline, async {
                 loop {
                     let observed = *outcome.borrow();
                     if let Some(result) = observed {
@@ -2185,7 +2185,13 @@ impl NanoHostOpenShellClient {
                 }
             })
             .await
-            .map_err(|_| AddressError::Unknown)?;
+            .unwrap_or(Err(AddressError::Unknown));
+            // A ready watch value can win over an elapsed timeout when this waiter resumes.
+            return if tokio::time::Instant::now() >= deadline {
+                Err(AddressError::Unknown)
+            } else {
+                result
+            };
         };
         let result = tokio::time::timeout_at(deadline, async {
             if self.inspect_incarnation(bound).await?.is_none() {
@@ -2212,6 +2218,12 @@ impl NanoHostOpenShellClient {
         })
         .await
         .unwrap_or(Err(AddressError::Unknown));
+        // Ready SDK I/O can win timeout_at's poll order after the original window has closed.
+        let result = if tokio::time::Instant::now() >= deadline {
+            Err(AddressError::Unknown)
+        } else {
+            result
+        };
         let _ = completion.send_replace(Some(result));
         result
     }
@@ -2407,12 +2419,25 @@ pub(crate) mod tests {
         pub calls: GatewayCalls,
         observation: std::sync::Arc<std::sync::atomic::AtomicU8>,
         delete_reply: std::sync::Arc<tokio::sync::Notify>,
+        delete_readback: std::sync::Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
     }
 
     impl CreateGatewayFixture {
         /// Releases the first accepted Delete response independently of object read-back.
         pub(crate) fn release_delete(&self) {
             self.delete_reply.notify_one();
+        }
+
+        /// Holds only the first exact Get after the Delete reply, independently of its deadline.
+        pub(crate) fn hold_delete_readback(&self) {
+            self.delete_readback
+                .0
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Releases that exact Get; other Gets remain available as live-route controls.
+        pub(crate) fn release_delete_readback(&self) {
+            self.delete_readback.1.notify_one();
         }
 
         /// Advances only external object visibility, not the held mutation response.
@@ -2568,6 +2593,11 @@ pub(crate) mod tests {
         let visible = observation.clone();
         let delete_reply = std::sync::Arc::new(tokio::sync::Notify::new());
         let release_deletion = delete_reply.clone();
+        let delete_readback = std::sync::Arc::new((
+            std::sync::atomic::AtomicBool::new(false),
+            tokio::sync::Notify::new(),
+        ));
+        let held_readback = delete_readback.clone();
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut connection = h2::server::handshake(socket).await.unwrap();
@@ -2587,6 +2617,7 @@ pub(crate) mod tests {
                         let original = original.clone();
                         let observation = visible.clone();
                         let delete_reply = release_deletion.clone();
+                        let delete_readback = held_readback.clone();
                         handlers.spawn(async move {
                             let mut body = request.into_body();
                             let mut bytes = Vec::new();
@@ -2649,6 +2680,10 @@ pub(crate) mod tests {
                                 delete_reply.notified().await;
                             }
                             let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
+                            if case == "incarnation-delete-held" && method == "GetSandbox" && absent
+                                && delete_readback.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                delete_readback.1.notified().await;
+                            }
                             let materialization = observation.load(std::sync::atomic::Ordering::SeqCst);
                             let response_case = if matches!(case, "incarnation-create-held" | "incarnation-delete-held") {
                                 match materialization {
@@ -2752,6 +2787,7 @@ pub(crate) mod tests {
                 calls,
                 observation,
                 delete_reply,
+                delete_readback,
             },
         )
     }
