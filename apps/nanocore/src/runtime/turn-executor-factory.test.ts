@@ -1497,20 +1497,12 @@ async function failLivePartialSandboxActivation(
     },
     snapshotId: `aepsnap_${label}`,
   });
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-    .prepare(
-      `INSERT INTO nanohost_runtime_targets (
-         target_id, identity_id, deployment_id, connection_generation,
-         predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-       ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`
-    )
-    .run(
-      `target_${label}`,
-      `identity_${label}`,
-      `deployment_${label}`,
-      'a'.repeat(64),
-      environmentPackage.createdAt
-    ));
+  await recordTestNativeRuntimeTarget(coreDb, `target_${label}`, {
+    identityId: `identity_${label}`,
+    deploymentId: `deployment_${label}`,
+    allocationAt: environmentPackage.createdAt,
+    readyAt: environmentPackage.createdAt,
+  });
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     coreDb,
@@ -2114,7 +2106,7 @@ describe('createConfiguredTurnExecutor', () => {
         ...first,
         freshEmpty: true,
         observedAt: '2026-08-21T00:00:01.000Z',
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         predecessorFenced: true,
         ready: true,
       });
@@ -2146,7 +2138,7 @@ describe('createConfiguredTurnExecutor', () => {
           identity.deploymentId,
           identity.backendSessionId,
           identity.runtimeTargetId,
-          'a'.repeat(64),
+          'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
           JSON.stringify({ imageRef: 'openkit/worker:test' }),
           identity.stagingDirectoryRef,
           '2026-08-21T00:00:01.000Z',
@@ -2213,7 +2205,7 @@ describe('createConfiguredTurnExecutor', () => {
         ...replacement,
         freshEmpty: true,
         observedAt: '2026-08-21T00:00:03.000Z',
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
         predecessorFenced: true,
         ready: true,
       });
@@ -15126,6 +15118,18 @@ describe('createConfiguredTurnExecutor', () => {
       mutateAdmittedTestNanoHost(factoryCoreDb, (sqlite) =>
         sqlite.exec('DROP TRIGGER reject_test_storage_contributor')
       );
+    }
+  });
+
+  it('materializes an admitted typed-epoch Turn through the factory and reaches image.acquire', async () => {
+    const fixture = await failLivePartialSandboxActivation('typed_epoch_dispatch');
+    try {
+      expect(readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, fixture.identity.runtimeTargetId)
+      )).toMatchObject({ ready: true, physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' });
+      expect(fixture.effects.filter((effect) => effect.kind === 'image.acquire')).toHaveLength(1);
+    } finally {
+      fixture.coreDb.sqlite.close();
     }
   });
 
