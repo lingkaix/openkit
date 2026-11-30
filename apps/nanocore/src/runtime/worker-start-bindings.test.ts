@@ -8,12 +8,15 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it, onTestFinished } from 'vitest';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
 import { ControlHarnessLifecycleInputSchema } from '../storage/harness-lifecycle-codecs.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestStore, shutdownTestStoreWorker } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { recordCoreHarnessConsumption } from './core-journal-records.js';
@@ -383,19 +386,26 @@ describe('original Worker start bindings', () => {
   );
 
   const observations = [
-    'ready',
-    'unknown with handoff',
-    'unknown without handoff',
-    'pending after ready',
-    'absent after ready',
-    'different digest after ready',
-    'resume with pending result',
-    'resume with different digest',
-    'genuine deferred handle',
-    'non-idle close',
+    ['ready', null],
+    ['unknown with handoff', null],
+    ['unknown without handoff', null],
+    ['pending after ready', null],
+    ['absent after ready', null],
+    ['different digest after ready', null],
+    ['resume with pending result', null],
+    ['resume with different digest', null],
+    ['genuine deferred handle', 'pending'],
+    ['deferred close after unknown', 'unknown'],
+    ['deferred close after absent', 'absent'],
+    ['absent inspection after unknown', 'unknown'],
+    ['ready inspection after absent', 'absent'],
+    ['unknown inspection after absent', 'absent'],
+    ['ready turn.start after absent', 'absent'],
+    ['non-idle close', null],
   ] as const;
 
-  it.each(observations)('uses exact resume evidence after %s', async (observation) => {
+  it.each(observations)('uses exact resume evidence after %s', async (observation, state) => {
+    const deferredState = state;
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-close-handoff-'));
     const core = openCoreDb(root);
     onTestFinished(async () => {
@@ -425,7 +435,7 @@ describe('original Worker start bindings', () => {
     const resume =
       observation === 'resume with pending result' ||
       observation === 'resume with different digest';
-    const deferred = observation === 'genuine deferred handle';
+    const deferred = deferredState !== null;
     const nonIdle = observation === 'non-idle close';
     const input = resume
       ? {
@@ -550,14 +560,19 @@ describe('original Worker start bindings', () => {
     if (observation === 'unknown with handoff')
       await store.updateAgentSession(session.id, { nativeHandleDigest });
     const observedState =
-      observation === 'pending after ready' || deferred
+      deferredState ??
+      (observation === 'pending after ready'
         ? 'pending'
         : observation === 'absent after ready'
           ? 'absent'
           : observation === 'different digest after ready'
             ? 'ready'
-            : 'unknown';
-    if (observation === 'different digest after ready' || nonIdle) {
+            : 'unknown');
+    if (
+      observation === 'different digest after ready' ||
+      nonIdle ||
+      observation === 'deferred close after unknown'
+    ) {
       // Owner fixture for an entered Turn; no scheduler submission or external effect is claimed.
       owner.sqlite
         .prepare(
@@ -566,24 +581,30 @@ describe('original Worker start bindings', () => {
         .run(allocateEntityId('tu'), session.id);
       owner.sqlite.prepare('UPDATE harness_instance_records SET active_turn_count = 1').run();
     }
-    if (observation !== 'ready' && !nonIdle) {
-      // Use actual inspection queue, dispatch and result settlement, including the terminal UPDATE arm.
+    // Use actual inspection queue, dispatch and result settlement, including the terminal UPDATE arm.
+    const inspect = (state: 'pending' | 'ready' | 'unknown' | 'absent', lifecycle = 'failed') => {
       const { schemaVersion, operationId, sequence, harnessInstanceId } =
         queueSelector('session.inspect');
-      const inspected = {
+      return {
         schemaVersion,
         operationId,
         sequence,
         harnessInstanceId,
         disposition: 'succeeded' as const,
         body: {
-          state: 'failed',
+          state: lifecycle,
           childState: 'absent',
           cleanupState: 'clean',
-          nativeHandleState: observedState,
-          nativeHandleDigest: observedState === 'ready' ? differentDigest : null,
+          nativeHandleState: state,
+          nativeHandleDigest: state === 'ready' ? differentDigest : null,
         },
       };
+    };
+    if (observation !== 'ready' && !nonIdle) {
+      const inspected = inspect(
+        observedState,
+        observation === 'ready turn.start after absent' ? 'open' : 'failed'
+      );
       if (!deferred && observedState !== 'unknown') {
         expect(() => settle(inspected)).toThrow(/native handle transition/);
         expect(readHandle()).toEqual({ state: 'ready', digest: nativeHandleDigest });
@@ -609,6 +630,98 @@ describe('original Worker start bindings', () => {
       expect(settle(inspected)).toBe('settled');
       acknowledge(inspected);
     }
+    if (
+      observation === 'absent inspection after unknown' ||
+      observation === 'ready inspection after absent'
+    ) {
+      const invalid = inspect(
+        observation === 'absent inspection after unknown' ? 'absent' : 'ready'
+      );
+      expect(() => settle(invalid)).toThrow(/native handle transition/);
+      expect(readHandle()).toEqual({ state: deferredState, digest: null });
+      // A corrected receipt for the same operation can complete and leave close available.
+      const corrected = {
+        ...invalid,
+        body: { ...invalid.body, nativeHandleState: deferredState, nativeHandleDigest: null },
+      };
+      expect(settle(corrected)).toBe('settled');
+      acknowledge(corrected);
+    }
+    if (observation === 'unknown inspection after absent') {
+      const unknown = inspect('unknown');
+      expect(settle(unknown)).toBe('settled');
+      expect(settle(unknown)).toBe('replayed');
+      acknowledge(unknown);
+      expect(readHandle()).toEqual({ state: 'absent', digest: null });
+    }
+    if (observation === 'ready turn.start after absent') {
+      const turnId = allocateEntityId('tu');
+      const leaseId = allocateEntityId('attempt');
+      const entry = createSchedulerAdmissionEntry(core, {
+        backendId: 'nanohost',
+        now: () => now,
+        queueEntryId: 'first-turn',
+        requestId: 'first-turn-request',
+        requestedAgentId: session.agentId,
+        threadId: thread.id,
+        triggerActor: { id: userId, kind: 'user' },
+        turnId,
+        inputRef: schedulerFixtureInput(workspace.id, turnId, 'Start the first Turn'),
+        workspaceId: workspace.id,
+      });
+      recordTestExecutionAttempt(core, {
+        entry,
+        attemptId: leaseId,
+        agentSessionId: session.id,
+        inputRef: 'original-package',
+        bindingRef: 'sandbox-binding',
+        now: () => now,
+      });
+      const request = {
+        harnessInstanceId: open.harnessInstanceId,
+        operation: 'turn.start' as const,
+        timestamp: now,
+        body: {
+          aepRef: 'sandbox://aep/1',
+          contextPackageId: 'context-package-1',
+          contextRef: 'sandbox://context/1',
+          deadline: '2099-01-01T00:00:00.000Z',
+          agentSessionId: session.id,
+          agentSessionRuntimeBindingId: input.body.agentSessionRuntimeBindingId,
+          leaseId,
+          packageSnapshotId: 'original-package',
+          threadId: thread.id,
+          turnId,
+          turnSequence: 0,
+          workspaceId: workspace.id,
+        },
+      };
+      const prepared = prepareNanoHostHarnessOperation(core, request, owner);
+      queueNanoHostHarnessOperation(core, { ...request, prepared }, owner);
+      const { schemaVersion, operationId, sequence, harnessInstanceId } = prepared.command;
+      // Dispatch is owned by the admitted Native writer. Seed only that boundary; settle the real queued command.
+      expect(
+        owner.sqlite
+          .prepare(`UPDATE harness_instance_records SET operation_state = 'dispatched'
+        WHERE operation_id = ? AND operation_state = 'queued'`)
+          .run(operationId).changes
+      ).toBe(1);
+      expect(() =>
+        settle({
+          schemaVersion,
+          operationId,
+          sequence,
+          harnessInstanceId,
+          disposition: 'succeeded',
+          body: { state: 'started', nativeHandleState: 'ready', nativeHandleDigest },
+        })
+      ).toThrow(/native handle transition/);
+      expect(readHandle()).toEqual({ state: 'absent', digest: null });
+      expect(
+        owner.sqlite.prepare('SELECT active_turn_count FROM harness_instance_records').pluck().get()
+      ).toBe(0);
+      return;
+    }
     const close = queueSelector('session.close');
     const result = {
       schemaVersion: close.schemaVersion,
@@ -630,12 +743,18 @@ describe('original Worker start bindings', () => {
     owner.sqlite.close();
     owner.sqlite = new Database(path, { fileMustExist: true });
     if (deferred) {
-      expect(readHandle()).toEqual({ state: 'pending', digest: null });
+      expect(readHandle()).toEqual({ state: deferredState, digest: null });
+      const durableSession = await store.getAgentSession(session.id);
+      expect(durableSession?.id).toBe(session.id);
+      expect(durableSession?.nativeHandleDigest ?? null).toBeNull();
+      expect(capacity()).toBe(initialCapacity);
       const consumer = observeClose()!;
       core.sqlite.transaction(() =>
         recordCoreHarnessConsumption(core, consumer.key, consumer.consumer, now)
       )();
       expect(settle(result)).toBe('settled');
+      expect(readHandle()).toBeUndefined();
+      expect(capacity()).toBe(0);
       expect(settle(result)).toBe('replayed');
       expect(capacity()).toBe(0);
       return;

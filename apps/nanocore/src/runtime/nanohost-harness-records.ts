@@ -2171,7 +2171,7 @@ function projectSuccessfulResult(
   if (harness.operation === 'turn.interrupt') {
     return;
   }
-  const nativeHandleState = body.nativeHandleState;
+  const reportedState = body.nativeHandleState;
   const reportedDigest = body.nativeHandleDigest;
   const bindingState = owner.sqlite
     .prepare(
@@ -2191,21 +2191,23 @@ function projectSuccessfulResult(
   }
   if (harness.operation === 'session.open' && command.resume !== null) {
     const resume = HarnessResumeSchema.parse(command.resume);
-    if (nativeHandleState !== 'ready' || reportedDigest !== resume.digest)
+    if (reportedState !== 'ready' || reportedDigest !== resume.digest)
       throw new Error('NanoHost Harness open conflicts with the original resume digest.');
   }
-  const acceptedDigest = bindingState.nativeHandleDigest;
+  const { nativeHandleState: priorState, nativeHandleDigest: acceptedDigest } = bindingState;
   if (
-    (nativeHandleState === 'pending' &&
-      (bindingState.nativeHandleState !== 'pending' || acceptedDigest !== null)) ||
-    (nativeHandleState === 'absent' &&
-      (bindingState.nativeHandleState === 'ready' || acceptedDigest !== null)) ||
-    (nativeHandleState === 'ready' && acceptedDigest !== null && reportedDigest !== acceptedDigest)
+    (reportedState === 'pending' && (priorState !== 'pending' || acceptedDigest !== null)) ||
+    (reportedState === 'absent' &&
+      ((priorState !== 'pending' && priorState !== 'absent') || acceptedDigest !== null)) ||
+    (reportedState === 'ready' &&
+      (priorState === 'absent' || (acceptedDigest !== null && reportedDigest !== acceptedDigest)))
   )
     throw new Error('NanoHost Harness native handle transition conflicts with its accepted proof.');
-  // Like the Shim, retain the first accepted digest when a later observation loses visibility.
-  // The result receipt still carries the actual unknown/null observation, not a ready result.
-  const nativeHandleDigest = nativeHandleState === 'unknown' ? acceptedDigest : reportedDigest;
+  // An unknown observation cannot erase accepted proof or reopen confirmed absence.
+  // Retain the actual observation in the receipt, independently of the binding projection.
+  const nativeHandleState =
+    reportedState === 'unknown' && priorState === 'absent' ? 'absent' : reportedState;
+  const nativeHandleDigest = reportedState === 'unknown' ? acceptedDigest : reportedDigest;
   if (harness.operation === 'turn.start') {
     const started = owner.sqlite
       .prepare(
@@ -2708,7 +2710,7 @@ function requireHarnessCloseCommand(harness: HarnessRow) {
   return command;
 }
 
-/** Retires a ready projection only after the original AgentSession and Worker/placement owners agree. */
+/** Requires the original Workspace and placement handoff when a close would remove accepted proof. */
 function requireNanoHostCloseResumeHandoff(
   coreDb: CoreDb,
   owner: NanoHostHarnessDb,
@@ -2725,15 +2727,12 @@ function requireNanoHostCloseResumeHandoff(
     | { state: string; digest: string | null }
     | undefined;
   if (!binding) throw new Error(failure);
-  // The monotonic result projection makes pending/null proof that no ready handle was established.
-  if (binding.state === 'pending' && binding.digest === null) return;
+  // These null-digest states never accepted ready proof, even if inspection lost visibility.
+  if (binding.digest === null && ['pending', 'unknown', 'absent'].includes(binding.state)) return;
   if (
-    !(
-      (binding.state === 'ready' || binding.state === 'unknown') &&
-      binding.digest &&
-      /^[a-f0-9]{64}$/.test(binding.digest)
-    ) &&
-    !(binding.state === 'unknown' && binding.digest === null)
+    (binding.state !== 'ready' && binding.state !== 'unknown') ||
+    binding.digest === null ||
+    !/^[a-f0-9]{64}$/.test(binding.digest)
   )
     throw new Error(failure);
 
@@ -2764,9 +2763,7 @@ function requireNanoHostCloseResumeHandoff(
         session?.id !== agentSessionId ||
         session.threadId !== context.threadId ||
         !session.environmentPackageSnapshotId ||
-        // A committed AgentSession digest still proves the original ready reference when live visibility is lost.
-        !session.nativeHandleDigest ||
-        (binding.digest !== null && session.nativeHandleDigest !== binding.digest) ||
+        session.nativeHandleDigest !== binding.digest ||
         session.retainedStorage?.storageRef !== start.placement.storageRef ||
         session.retainedStorage.workSlotRef !== start.workSlotRef ||
         session.retainedStorage.attachmentGeneration !== start.placement.writerGeneration
