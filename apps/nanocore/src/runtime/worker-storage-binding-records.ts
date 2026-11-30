@@ -789,6 +789,21 @@ export function activateWorkerStorageAttachment(
 ): WorkerStorageBinding {
   const binding = requireWorkerStorageBinding(owner, input.storageRef);
   assertExactAttachment(binding, input.expectedRevision, input.attachmentGeneration, 'reserved');
+  const row = owner.sqlite
+    .prepare(`SELECT ${placementColumns}, sandbox_binding_ref AS originalSandboxBindingRef
+    FROM sandbox_runtime_records WHERE storage_ref = ? AND release_proof_ref IS NULL`)
+    .get(binding.storageRef) as { originalSandboxBindingRef: unknown } | undefined;
+  const claim = row ? placementFromRow(owner, row) : null;
+  if (
+    !claim ||
+    claim.writerGeneration !== input.attachmentGeneration ||
+    row?.originalSandboxBindingRef !== input.sandboxBindingRef
+  ) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage activation does not match its held original placement.'
+    );
+  }
   const targets = normalizeStoredTargets(input.targets);
   const activeTargets = binding.targets.filter((target) => target.active);
   if (
@@ -826,7 +841,7 @@ export function activateWorkerStorageAttachment(
   return requireWorkerStorageBinding(owner, input.storageRef);
 }
 
-/** Releases one exact reservation or attachment only after ordinary cleanup proof. */
+/** Refuses legacy cleanup until the qualified retirement handoff can verify the exact original writer. */
 export function releaseWorkerStorageAttachment(
   owner: WorkerStorageBindingDb,
   input: {
@@ -841,49 +856,17 @@ export function releaseWorkerStorageAttachment(
   if (!input.cleanupProved) {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage cleanup is not proved.');
   }
-  if (
-    owner.sqlite
-      .prepare(`SELECT ${placementColumns} FROM sandbox_runtime_records WHERE storage_ref = ?`)
-      .all(input.storageRef)
-      .map((row) => placementFromRow(owner, row))
-      .some((claim) => claim.releaseProofRef === null)
-  )
-    throw new WorkerStorageBindingError(
-      'storage_fenced',
-      'Worker storage original placement requires qualified release proof.'
-    );
   const binding = requireWorkerStorageBinding(owner, input.storageRef);
   if (binding.state !== 'reserved' && binding.state !== 'attached' && binding.state !== 'unknown') {
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage is not releasable.');
   }
   assertExactAttachment(binding, input.expectedRevision, input.attachmentGeneration, binding.state);
-  if (
-    (binding.state === 'attached' || binding.state === 'unknown') &&
-    binding.currentSandboxBindingRef !== (input.sandboxBindingRef ?? null)
-  ) {
-    throw new WorkerStorageBindingError(
-      'storage_fenced',
-      'Worker storage Sandbox cleanup proof does not match.'
-    );
-  }
-  const changed = owner.sqlite
-    .prepare(
-      `UPDATE worker_storage_bindings
-       SET revision = revision + 1, state = 'idle', current_agent_session_id = NULL,
-           current_thread_id = NULL, current_work_slot_ref = NULL,
-           current_sandbox_binding_ref = NULL, updated_at = ?
-       WHERE storage_ref = ? AND revision = ? AND attachment_generation = ?
-         AND state = ?`
-    )
-    .run(
-      input.now ?? new Date().toISOString(),
-      binding.storageRef,
-      binding.revision,
-      binding.attachmentGeneration,
-      binding.state
-    );
-  if (changed.changes !== 1) throw revisionConflict();
-  return requireWorkerStorageBinding(owner, input.storageRef);
+  // P1-A4.7/A6.4 must supply the admitted retirement reader before this call can release.
+  // Neither a cleanup Boolean, a nonempty reference nor a missing claim verifies that proof.
+  throw new WorkerStorageBindingError(
+    'storage_fenced',
+    'Worker storage original placement requires qualified release proof.'
+  );
 }
 
 /** Fences one association after an uncertain external attachment or detach result. */

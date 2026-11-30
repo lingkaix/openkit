@@ -234,7 +234,7 @@ function readAttachmentBinding(
   return binding;
 }
 
-/** Adds the exact original Core attempt and admitted target to the caller's resolved create facts. */
+/** Keeps a retained origin distinct from the current admission target when recovering the original attempt. */
 function originalPlacement(
   coreDb: CoreDb,
   owner: AdmittedWorkerStorageAttachment | undefined
@@ -393,6 +393,24 @@ export async function activateWorkerStorageAttachment(
   const snapshot = structuredClone(input);
   const publish = await prepareAttachmentPublisher(coreDb, owner, undefined);
   const prior = owner ? readAttachmentBinding(coreDb, snapshot.storageRef, owner) : undefined;
+  if (owner) {
+    const original = requireNanoHostObservation(
+      coreDb,
+      (sqlite) => getWorkerStoragePlacement({ sqlite }, { createAttemptId: owner.attemptId }),
+      owner.read
+    );
+    if (
+      !original ||
+      original.releaseProofRef !== null ||
+      original.storageRef !== snapshot.storageRef ||
+      original.writerGeneration !== snapshot.attachmentGeneration
+    ) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage activation does not match its original attempt.'
+      );
+    }
+  }
   return publish(
     {
       ...snapshot,
@@ -404,7 +422,7 @@ export async function activateWorkerStorageAttachment(
   );
 }
 
-/** Existing Native release CAS after the owning caller establishes Sandbox cleanup. */
+/** Existing Native release entry; ordinary cleanup alone does not establish qualified retirement. */
 export type WriteNanoHostStorageRelease = (
   input: Extract<
     Parameters<ReturnType<typeof getControlStoreWorkerClient>['workerStorageBinding']>[1],
@@ -432,7 +450,7 @@ export type WriteNanoHostStoragePurge = (
   authorizePurge: () => boolean
 ) => Promise<WorkerStorageBinding>;
 
-/** Publishes the existing exact releaseWorkerStorageAttachment transition after its covering FULL acknowledgement. */
+/** Sends legacy cleanup to the Native guard; positive release requires the qualified retirement handoff. */
 export async function releaseWorkerStorageAttachment(
   coreDb: CoreDb,
   input: {

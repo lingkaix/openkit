@@ -32,6 +32,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
+  activateWorkerStorageAttachment as activatePublicWorkerStorageAttachment,
   bindWorkerStoragePlacementNativeId,
   createAndReserveWorkerStorageAttachment,
   reserveWorkerStorageAttachment as reservePublicWorkerStorageAttachment,
@@ -671,6 +672,257 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
     );
   } finally {
     corrupt.close();
+  }
+});
+
+/** Activation may acknowledge only the held incarnation's original carriage, never a caller's substitute. */
+it.each(['wrong-carriage', 'missing-claim'] as const)(
+  'C1 fences activation with %s',
+  async (fault) => {
+    const f = await admittedPlacementFixture();
+    const reserved = await f.write();
+    await shutdownControlStoreWorkerClient();
+    const editor = new Database(f.path, { fileMustExist: true });
+    try {
+      if (fault === 'missing-claim')
+        editor
+          .prepare('DELETE FROM sandbox_runtime_records WHERE storage_ref = ?')
+          .run(reserved.storageRef);
+    } finally {
+      editor.close();
+    }
+    const admitted = await f.reopen();
+    const input = {
+      attachmentGeneration: reserved.attachmentGeneration,
+      expectedRevision: reserved.revision,
+      storageRef: reserved.storageRef,
+      sandboxBindingRef:
+        fault === 'wrong-carriage'
+          ? 'unrelated-carriage'
+          : f.command.placement.projection.sandboxBindingRef,
+      targets: reserved.targets
+        .filter((target) => target.active)
+        .map((target) => ({ ...target, initialized: true })),
+      now: f.command.now,
+    };
+    /** Check the full group even when an owner fault has removed the claim. */
+    const snapshot = () => {
+      const sqlite = new Database(f.path, { fileMustExist: true, readonly: true });
+      try {
+        return {
+          binding: getWorkerStorageBinding({ sqlite }, { storageRef: reserved.storageRef }),
+          claims: sqlite.prepare('SELECT * FROM sandbox_runtime_records').all(),
+          contributors: sqlite.prepare('SELECT * FROM worker_storage_contributors').all(),
+        };
+      } finally {
+        sqlite.close();
+      }
+    };
+    const before = snapshot();
+    let result: unknown;
+    let refusal: unknown;
+    try {
+      result = await admitted.value.owner.writeStorageAttachment(
+        { ...input, kind: 'activate' },
+        {
+          attemptId: f.attempt.attemptId,
+          verifyBeforePost: () =>
+            requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+        }
+      );
+    } catch (error) {
+      refusal = error;
+    }
+    expect(
+      snapshot(),
+      'Mismatched or missing original authority must not activate the holder.'
+    ).toEqual(before);
+    expect(result).toBeUndefined();
+    expect(refusal).toMatchObject({ code: 'storage_fenced' });
+    const owner = {
+      ...f.runtimeOwner,
+      read: admitted.value.owner.read,
+      write: admitted.value.owner.writeStorageAttachment,
+    };
+    await expect(
+      activatePublicWorkerStorageAttachment(f.coreDb, input, owner)
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+    expect(snapshot()).toEqual(before);
+    if (fault === 'wrong-carriage') {
+      // Initialization evidence is a supplied metadata-boundary premise, not a claim of an actual Host mount.
+      const attached = await activatePublicWorkerStorageAttachment(
+        f.coreDb,
+        { ...input, sandboxBindingRef: f.command.placement.projection.sandboxBindingRef },
+        owner
+      );
+      expect(attached).toMatchObject({
+        state: 'attached',
+        currentSandboxBindingRef: f.command.placement.projection.sandboxBindingRef,
+        attachmentGeneration: reserved.attachmentGeneration,
+        revision: reserved.revision + 1,
+      });
+      const after = snapshot();
+      expect(after.binding).toEqual(attached);
+      expect(after.claims).toEqual(before.claims);
+      expect(after.contributors).toEqual(before.contributors);
+    }
+    await shutdownControlStoreWorkerClient();
+  }
+);
+
+/** Current Workspace authority does not transfer activation authority from the original create attempt. */
+it('C1 public activation refuses another live attempt for the same held carriage', async () => {
+  const f = await admittedPlacementFixture();
+  const reserved = await f.write();
+  const entry = await createTestQueueEntry(f.coreDb, {
+    workspaceId: f.command.workspaceId,
+    threadId: testEntityId('th', 'c1-activation-other'),
+    backendId: 'nanohost',
+    queueEntryId: 'queue-c1-activation-other',
+    requestedAgentId: 'agent_worker',
+    text: 'Do not activate another attempt writer.',
+    triggerActor: { kind: 'user', id: ensureLocalUser(f.coreDb) },
+    turnId: testEntityId('tu', 'c1-activation-other'),
+  });
+  const attempt = createSchedulerExecutionAttempt(f.coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  let result: unknown;
+  let refusal: unknown;
+  try {
+    result = await activatePublicWorkerStorageAttachment(
+      f.coreDb,
+      {
+        attachmentGeneration: reserved.attachmentGeneration,
+        expectedRevision: reserved.revision,
+        storageRef: reserved.storageRef,
+        sandboxBindingRef: f.command.placement.projection.sandboxBindingRef,
+        targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+        now: f.command.now,
+      },
+      {
+        ...f.runtimeOwner,
+        attemptId: attempt.attemptId,
+        isCurrentAttempt: () =>
+          requireSchedulerExecutionAttempt(f.coreDb, attempt.attemptId).phase === 'open',
+      }
+    );
+  } catch (error) {
+    refusal = error;
+  }
+  await shutdownControlStoreWorkerClient();
+  const sqlite = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(getWorkerStorageBinding({ sqlite }, { storageRef: reserved.storageRef })).toEqual(
+      reserved
+    );
+    expect(result).toBeUndefined();
+    expect(refusal).toMatchObject({ code: 'storage_fenced' });
+    expect(
+      getWorkerStoragePlacement({ sqlite }, { createAttemptId: f.attempt.attemptId })
+    ).toMatchObject({ writerGeneration: 1, releaseProofRef: null });
+    expect(
+      getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+    ).toBeNull();
+  } finally {
+    sqlite.close();
+  }
+});
+
+/** A legal idle owner isolates proposed-contributor authority from retirement or selection filtering. */
+it('C1 Native reserve requires permission for the proposed contributor as well as the old Thread', async () => {
+  const f = await admittedPlacementFixture();
+  await shutdownControlStoreWorkerClient();
+  const sqlite = new Database(f.path, { fileMustExist: true });
+  let idle: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
+  try {
+    idle = createWorkerStorageBinding({ sqlite }, f.command);
+  } finally {
+    sqlite.close();
+  }
+  const threadId = testEntityId('th', 'c1-proposed');
+  const entry = await createTestQueueEntry(f.coreDb, {
+    workspaceId: f.command.workspaceId,
+    threadId,
+    backendId: 'nanohost',
+    queueEntryId: 'queue-c1-proposed',
+    requestedAgentId: 'agent_worker',
+    text: 'Reserve for the proposed Thread.',
+    triggerActor: { kind: 'user', id: ensureLocalUser(f.coreDb) },
+    turnId: testEntityId('tu', 'c1-proposed'),
+  });
+  const attempt = createSchedulerExecutionAttempt(f.coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  const { kind: _kind, deploymentId: _deployment, ...facts } = f.command;
+  const proposed = {
+    ...facts,
+    threadId,
+    agentSessionId: testEntityId('as', 'c1-proposed'),
+    expectedRevision: idle.revision,
+  };
+  const contributor = prepareWorkerStorageContributor(
+    idle,
+    { ...proposed, authorizeContributor: () => true },
+    f.command.now,
+    1
+  );
+  const command = {
+    ...proposed,
+    kind: 'reserve-existing' as const,
+    placement: { ...f.command.placement, createAttemptId: attempt.attemptId },
+    authorizedContributorRefs: [...f.command.authorizedContributorRefs],
+  };
+  const admitted = await f.reopen();
+  const authority = {
+    attemptId: attempt.attemptId,
+    verifyBeforePost: () =>
+      requireSchedulerExecutionAttempt(f.coreDb, attempt.attemptId).phase === 'open',
+  };
+  await expect(
+    admitted.value.owner.writeStorageAttachment(command, authority)
+  ).rejects.toMatchObject({ code: 'authorization_denied' });
+  const before = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(getWorkerStorageBinding({ sqlite: before }, { storageRef: idle.storageRef })).toEqual(
+      idle
+    );
+    expect(before.prepare('SELECT count(*) AS count FROM sandbox_runtime_records').get()).toEqual({
+      count: 0,
+    });
+    expect(
+      before.prepare('SELECT count(*) AS count FROM worker_storage_contributors').get()
+    ).toEqual({ count: 0 });
+  } finally {
+    before.close();
+  }
+  const reserved = await admitted.value.owner.writeStorageAttachment(
+    {
+      ...command,
+      authorizedContributorRefs: [...command.authorizedContributorRefs, contributor.contributorRef],
+    },
+    authority
+  );
+  await shutdownControlStoreWorkerClient();
+  const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+  try {
+    expect(
+      getWorkerStorageBinding({ sqlite: independent }, { storageRef: idle.storageRef })
+    ).toEqual(reserved);
+    expect(reserved).toMatchObject({
+      revision: idle.revision + 1,
+      attachmentGeneration: 1,
+      state: 'reserved',
+      currentThreadId: threadId,
+      contributors: [{ contributorRef: contributor.contributorRef, threadId }],
+    });
+    expect(
+      independent.prepare('SELECT count(*) AS count FROM sandbox_runtime_records').get()
+    ).toEqual({ count: 1 });
+  } finally {
+    independent.close();
   }
 });
 
@@ -3026,50 +3278,28 @@ it('keeps an unproved attachment fenced across reopen while a disjoint binding c
     expect(disjoint.targets[0]?.volumeRef).not.toBe(retained.targets[0]?.volumeRef);
     expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(retained);
 
-    const idle = releaseWorkerStorageAttachment(
-      { sqlite },
-      { ...attachment, cleanupProved: true, expectedRevision: retained.revision, now: held.now }
-    );
-    expect(idle).toMatchObject({ currentAgentSessionId: null, state: 'idle' });
-    const successorFacts = {
-      ...held,
-      agentSessionId: 'session-successor',
-      expectedRevision: idle.revision,
-      threadId: 'thread-successor',
-    };
-    expect(() =>
-      reserveWorkerStorageAttachment(
-        { sqlite },
-        {
-          ...successorFacts,
-          authorizeContributor: (contributor) => contributor.threadId === held.threadId,
-        }
-      )
-    ).toThrow('Worker storage contributor is not currently authorized.');
-    expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(idle);
-
-    const successor = reserveWorkerStorageAttachment(
-      { sqlite },
-      {
-        ...successorFacts,
-        authorizeContributor: (contributor) =>
-          contributor.threadId === held.threadId ||
-          contributor.threadId === successorFacts.threadId,
-      }
-    );
-    expect(successor).toMatchObject({
-      attachmentGeneration: retained.attachmentGeneration + 1,
-      currentAgentSessionId: successorFacts.agentSessionId,
-      state: 'reserved',
-      targets: retained.targets,
-    });
+    // GOV-016 disposition: an empty claim set is missing authority, not qualified cleanup proof.
+    expect(
+      sqlite
+        .prepare('SELECT count(*) AS count FROM sandbox_runtime_records WHERE storage_ref = ?')
+        .get(held.storageRef)
+    ).toEqual({ count: 0 });
     expect(() =>
       releaseWorkerStorageAttachment(
         { sqlite },
-        { ...attachment, cleanupProved: true, expectedRevision: successor.revision, now: held.now }
+        {
+          ...attachment,
+          cleanupProved: true,
+          expectedRevision: retained.revision,
+          now: held.now,
+        }
       )
-    ).toThrow('Worker storage revision changed.');
-    expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(successor);
+    ).toThrow('Worker storage original placement requires qualified release proof.');
+    expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(retained);
+    sqlite.close();
+    sqlite = new Database(path, { fileMustExist: true });
+    sqlite.pragma('foreign_keys = ON');
+    expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(retained);
     expect(sqlite.pragma('foreign_key_check')).toEqual([]);
   } finally {
     if (sqlite.open) sqlite.close();
