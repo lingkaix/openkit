@@ -23,6 +23,8 @@ use openshell_sdk::{
     SandboxPhase, SandboxRef, SandboxSpec, ServiceStatus,
 };
 use prost_types::{ListValue, Struct, Value as ProstValue, value::Kind};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -33,11 +35,11 @@ use tower::service_fn;
 
 use crate::environment_provider::{
     AbsenceProof, Absent, EnvironmentProvider, KeepAbsent, KeepPresent, LifecycleEffectError,
-    Present, ProviderInventory,
+    Present, ProviderInventory, ProviderReadiness,
 };
 use crate::epoch_coordinator::{
-    CreateCertaintyLossPoint, CreateUncertainty, EpochFault, MemberFailureSubject, WatchedTask,
-    record_task_abort, record_task_return,
+    CreateCertaintyLossPoint, CreateUncertainty, EpochFault, EpochPlan, EpochProcessRole,
+    MemberFailureSubject, WatchedTask, record_task_abort, record_task_return,
 };
 use crate::nanocore_session::OuterRouteProjection;
 use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
@@ -461,6 +463,56 @@ struct IncarnationDeleteAdmission {
     outcome: tokio::sync::watch::Receiver<Option<Result<Absent, AddressError>>>,
 }
 
+/// Public bootstrap material pinned before connection; private keys never enter the readiness value.
+// C1 step 1 API; remove non-test allowances here and below after A2 step 2 adds the paired call sites.
+#[cfg_attr(not(test), allow(dead_code))]
+struct ProviderBootstrap {
+    readiness: ProviderReadiness,
+    ca_pem: Vec<u8>,
+    client_pem: Vec<u8>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ProviderBootstrap {
+    /// Reads the selected public certificates; the managed installation owner supplies their provenance.
+    fn from_public_material(
+        ca_pem: Vec<u8>,
+        client_pem: Vec<u8>,
+        workspace: &str,
+    ) -> Result<Self, EpochFault> {
+        if workspace.is_empty() || workspace.len() > 512 || workspace.chars().any(char::is_control)
+        {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        let anchors = CertificateDer::pem_slice_iter(&ca_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        // A dedicated installed anchor is not a general-purpose trust store or a CA-selection policy.
+        if anchors.len() != 1 {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        let anchor = rustls::server::ParsedCertificate::try_from(&anchors[0])
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        let chain = CertificateDer::pem_slice_iter(&client_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        let leaf = chain.first().ok_or(EpochFault::IdentityMismatch)?;
+        rustls::server::ParsedCertificate::try_from(leaf)
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        let fingerprint = |bytes: &[u8]| format!("sha256:{:x}", Sha256::digest(bytes));
+        let readiness = ProviderReadiness::bound_client(
+            fingerprint(anchor.subject_public_key_info().as_ref()),
+            workspace.to_owned(),
+            fingerprint(leaf.as_ref()),
+        );
+        Ok(Self {
+            readiness,
+            ca_pem,
+            client_pem,
+        })
+    }
+}
+
 /// Owns one supported-release SDK connection and its fail-stop lifecycle mapping.
 pub struct NanoHostOpenShellClient {
     endpoint: String,
@@ -468,7 +520,14 @@ pub struct NanoHostOpenShellClient {
     network_namespace: Option<Arc<OwnedFd>>,
     client: Option<OpenShellClient>,
     /// Identity of the resolved original Gateway; never inferred from a workspace or label.
+    /// Original-claim route expectation; the actual managed bootstrap must match it before connection.
     provider_gateway_ref: Option<String>,
+    /// Bound only from the managed Gateway installation, never a readiness/caller label.
+    provider_bootstrap: Option<ProviderBootstrap>,
+    /// Only the production mTLS constructor can set this; installing a fixture SDK is not authentication.
+    provider_authenticated: bool,
+    #[cfg(test)]
+    fixture_dial_address: Option<std::net::SocketAddr>,
     /// Admission is retained for this client Epoch even when Start loses its reply.
     worker_bootstrap_started: Mutex<HashSet<(String, String)>>,
     /// Original dispatch snapshots survive caller loss; duplicates inspect, never resend.
@@ -537,6 +596,10 @@ impl NanoHostOpenShellClient {
             network_namespace: None,
             client: None,
             provider_gateway_ref: None,
+            provider_bootstrap: None,
+            provider_authenticated: false,
+            #[cfg(test)]
+            fixture_dial_address: None,
             worker_bootstrap_started: Mutex::new(HashSet::new()),
             incarnation_creates: Mutex::new(HashMap::new()),
             incarnation_deletes: Mutex::new(HashMap::new()),
@@ -555,13 +618,78 @@ impl NanoHostOpenShellClient {
         &mut self,
         namespace_descriptor: Arc<OwnedFd>,
     ) -> Result<(), EpochFault> {
-        if self
-            .network_namespace
-            .replace(namespace_descriptor)
-            .is_some()
+        if self.network_namespace.is_some() {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        self.network_namespace = Some(namespace_descriptor);
+        Ok(())
+    }
+
+    /// Binds public identities from the actual managed Gateway installation before any connection. EpochPlan owns its sole Gateway, dedicated bundle and mandatory mTLS configuration. The caller supplies the concrete SDK selector, not an omitted/default-on-delivery selector.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an unbound namespace, another installation, changed binding or unavailable public material.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bind_managed_gateway(
+        &mut self,
+        plan: &EpochPlan,
+        workspace: &str,
+    ) -> Result<(), EpochFault> {
+        if self.network_namespace.is_none()
+            || self.endpoint != plan.gateway_endpoint()
+            || self.auth_path != plan.gateway_auth_path()
+            || plan
+                .members()
+                .iter()
+                .filter(|member| member.role() == EpochProcessRole::OpenShellGateway)
+                .count()
+                != 1
+            || self.client.is_some()
         {
             return Err(EpochFault::IdentityMismatch);
         }
+        if let Some(bound) = &self.provider_bootstrap {
+            return if bound.readiness.provider_workspace() == workspace {
+                Ok(())
+            } else {
+                Err(EpochFault::IdentityMismatch)
+            };
+        }
+        self.bind_installed_provider(workspace)
+    }
+
+    /// Pins the public material read from this route's installed bundle, not a caller-provided CA.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn bind_installed_provider(&mut self, workspace: &str) -> Result<(), EpochFault> {
+        let ca = fs::read(self.auth_path.join("ca.crt")).map_err(|_| EpochFault::PartialStart)?;
+        let client = fs::read(self.auth_path.join("client/tls.crt"))
+            .map_err(|_| EpochFault::PartialStart)?;
+        self.install_provider_bootstrap(ProviderBootstrap::from_public_material(
+            ca, client, workspace,
+        )?)
+    }
+
+    /// Installs one immutable public identity snapshot; this alone never permits advertisement.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn install_provider_bootstrap(
+        &mut self,
+        bootstrap: ProviderBootstrap,
+    ) -> Result<(), EpochFault> {
+        if self.client.is_some()
+            || self.provider_bootstrap.is_some()
+            || self
+                .provider_gateway_ref
+                .as_deref()
+                .is_some_and(|expected| expected != bootstrap.readiness.provider_gateway_ref())
+        {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        if self.provider_gateway_ref.is_none() {
+            self.bind_provider_gateway(bootstrap.readiness.provider_gateway_ref())
+                .map_err(|_| EpochFault::IdentityMismatch)?;
+        }
+        self.provider_bootstrap = Some(bootstrap);
         Ok(())
     }
 
@@ -571,20 +699,37 @@ impl NanoHostOpenShellClient {
     ///
     /// Returns [`EpochFault::PartialStart`] when the CA or channel is unavailable.
     pub async fn connect(&mut self) -> Result<(), EpochFault> {
-        let namespace_descriptor = Arc::clone(
-            self.network_namespace
-                .as_ref()
-                .ok_or(EpochFault::PartialStart)?,
-        );
-        let ca = fs::read(self.auth_path.join("ca.crt")).map_err(|_| EpochFault::PartialStart)?;
-        let cert = fs::read(self.auth_path.join("client/tls.crt"))
-            .map_err(|_| EpochFault::PartialStart)?;
+        if self.client.is_some() {
+            return if self.provider_authenticated {
+                Ok(())
+            } else {
+                Err(EpochFault::IdentityMismatch)
+            };
+        }
+        if self.network_namespace.is_none() || self.provider_bootstrap.is_none() {
+            return Err(EpochFault::PartialStart);
+        }
         let key = fs::read(self.auth_path.join("client/tls.key"))
             .map_err(|_| EpochFault::PartialStart)?;
+        self.connect_with_private_key(key).await
+    }
+
+    /// Uses the exact frozen public identity on the existing Tonic mTLS constructor and sole connector.
+    async fn connect_with_private_key(&mut self, key: Vec<u8>) -> Result<(), EpochFault> {
+        let bootstrap = self
+            .provider_bootstrap
+            .as_ref()
+            .ok_or(EpochFault::PartialStart)?;
+        if self.client.is_some() {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        let namespace_descriptor = self.network_namespace.clone();
+        #[cfg(test)]
+        let fixture_address = self.fixture_dial_address;
         let tls = ClientTlsConfig::new()
             .domain_name("127.0.0.1")
-            .ca_certificate(Certificate::from_pem(ca))
-            .identity(Identity::from_pem(cert, key));
+            .ca_certificate(Certificate::from_pem(bootstrap.ca_pem.clone()))
+            .identity(Identity::from_pem(bootstrap.client_pem.clone(), key));
         let endpoint = Endpoint::from_shared(self.endpoint.clone())
             .map_err(|_| EpochFault::PartialStart)?
             .tls_config(tls)
@@ -592,7 +737,7 @@ impl NanoHostOpenShellClient {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120));
         let connector = service_fn(move |uri: http::Uri| {
-            let namespace_descriptor = Arc::clone(&namespace_descriptor);
+            let namespace_descriptor = namespace_descriptor.clone();
             async move {
                 let host = uri
                     .host()
@@ -603,11 +748,23 @@ impl NanoHostOpenShellClient {
                     .port_u16()
                     .filter(|port| *port == 17670)
                     .ok_or_else(|| io::Error::other("Gateway connector port rejected"))?;
+                // The TLS fixture changes only namespace entry/destination, not the sole socket constructor.
+                #[cfg(test)]
+                let (host, port) = fixture_address.map_or((host, port), |address| {
+                    (address.ip().to_string(), address.port())
+                });
                 let worker = thread::spawn(move || {
-                    // SAFETY: this dedicated connector thread changes only its
-                    // own namespace and terminates after producing one socket.
-                    if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0 {
-                        return Err(io::Error::last_os_error());
+                    #[cfg(test)]
+                    let enter_namespace = fixture_address.is_none();
+                    #[cfg(not(test))]
+                    let enter_namespace = true;
+                    if enter_namespace {
+                        let namespace_descriptor = namespace_descriptor
+                            .ok_or_else(|| io::Error::other("Gateway namespace is unbound"))?;
+                        // SAFETY: this dedicated connector thread changes only its own namespace and terminates after producing one socket.
+                        if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
                     }
                     let stream = TcpStream::connect((host.as_str(), port))?;
                     stream.set_nonblocking(true)?;
@@ -627,7 +784,26 @@ impl NanoHostOpenShellClient {
             channel,
             EdgeAuthInterceptor::noop(),
         ));
+        self.provider_authenticated = true;
         Ok(())
+    }
+
+    /// Returns immutable non-secret facts only after this same managed mTLS client passes health. This is a readiness attestation, not a reservation, replay permission or lifecycle order.
+    ///
+    /// # Errors
+    ///
+    /// Refuses missing bootstrap/authentication, unavailable health or a mismatched stock release.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn provider_readiness(&self) -> Result<ProviderReadiness, EpochFault> {
+        if !self.provider_authenticated || self.client.is_none() {
+            return Err(EpochFault::PartialStart);
+        }
+        let bootstrap = self
+            .provider_bootstrap
+            .as_ref()
+            .ok_or(EpochFault::PartialStart)?;
+        self.health().await?;
+        Ok(bootstrap.readiness.clone())
     }
 
     /// Proves the connected Gateway is healthy and matches the supported release.
@@ -1913,10 +2089,7 @@ pub(crate) async fn dormant_provider_refresh_status(
 // The current Host session has no admitted v1 incarnation-row projection.
 #[allow(dead_code)]
 impl NanoHostOpenShellClient {
-    /// Binds the route's resolved Gateway identity before opening its sole SDK connection.
-    ///
-    /// The caller resolves this reference from the original claim, not current defaults.
-    /// A connected or already-bound route cannot be relabelled to match another claim.
+    /// Binds the expected Gateway identity before opening the sole SDK connection. Production bootstrap derives it from the dedicated installed anchor; a retained claim must match that actual route. A connected or already-bound route cannot be relabelled to match another claim.
     pub(crate) fn bind_provider_gateway(&mut self, gateway_ref: &str) -> Result<(), AddressError> {
         if gateway_ref.is_empty()
             || gateway_ref.chars().any(char::is_control)
@@ -2374,9 +2547,18 @@ impl NanoHostOpenShellClient {
         self.ready_timeout = timeout;
     }
 
+    /// Prepares a fixture-owned Gateway's public identities; only the real mTLS constructor authenticates them.
+    pub(crate) fn fixture_bind_installed_provider(
+        &mut self,
+        workspace: &str,
+    ) -> Result<(), EpochFault> {
+        self.bind_installed_provider(workspace)
+    }
+
     /// Installs a fixture-owned channel at the external Gateway boundary.
     pub(crate) fn fixture_client(&mut self, client: OpenShellClient) {
         self.client = Some(client);
+        self.provider_authenticated = false;
     }
 }
 
@@ -2396,24 +2578,30 @@ impl WorkerBootstrapMonitor {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
 
-    use openshell_sdk::SandboxPhase;
     use openshell_sdk::raw::proto::{
         ExecSandboxEvent, ExecSandboxExit, ExecSandboxStderr, ExecSandboxStdout, FilesystemPolicy,
         LandlockPolicy, ProcessPolicy, SandboxPolicy, exec_sandbox_event,
     };
+    use openshell_sdk::{EdgeAuthInterceptor, OpenShellClient, SandboxPhase};
+    use sha2::{Digest, Sha256};
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::{Duration, timeout};
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::Status;
+    use tonic::transport::Endpoint;
 
     use super::{
         AbortOnDropJoin, CompiledOpenShellClient, LifecycleEffectKind, LifecycleEffectRequest,
-        ReadinessFailure, TypedOpenShellLifecycleClient, WorkerBootstrapMonitor,
-        classify_ready_observation, monitor_worker_bootstrap, storage_driver_config,
+        NanoHostOpenShellClient, ProviderBootstrap, ReadinessFailure,
+        TypedOpenShellLifecycleClient, WorkerBootstrapMonitor, classify_ready_observation,
+        monitor_worker_bootstrap, storage_driver_config,
     };
-    use crate::epoch_coordinator::{CreateCertaintyLossPoint, EpochFault};
+    use crate::epoch_coordinator::{CreateCertaintyLossPoint, EpochFault, EpochPlan};
+    use crate::openshell_release;
     use crate::persistent_volume::StorageMount;
 
     /// Exact fixed worker-entry vocabulary accepted from stdout.
@@ -2444,10 +2632,386 @@ pub(crate) mod tests {
         ForeignNative = 3,
     }
 
+    /// Readiness is published only after the sole managed mTLS client receives its own healthy reply.
+    #[tokio::test]
+    async fn provider_bootstrap_same_mtls_client_controls_readiness() {
+        let tls = ProviderTlsFixture::new();
+        let mut provider = tls.provider("default");
+        let receiver = tls.receiver("provider-bootstrap", None).await;
+        assert!(
+            provider.provider_readiness().await.is_err(),
+            "a public snapshot is not authenticated readiness"
+        );
+        assert!(receiver.calls.lock().unwrap().is_empty());
+        assert!(
+            provider
+                .bind_managed_gateway(&tls.plan, "changed-workspace")
+                .is_err()
+        );
+        // Later public-file rotation must not change this client's captured authority or selected leaf.
+        let replacement = ProviderTlsFixture::new();
+        replacement.write_public_material(tls.plan.gateway_auth_path());
+        tls.connect(&mut provider, &receiver).await.unwrap();
+        assert!(
+            receiver.calls.lock().unwrap().is_empty(),
+            "TLS bootstrap must not issue a lifecycle or identity RPC"
+        );
+        receiver.hold_readback();
+        let mut delivery = Box::pin(provider.provider_readiness());
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut delivery => panic!("readiness must await the same-client healthy reply: {result:?}"),
+                () = async {
+                    while receiver.calls.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+                } => {}
+            }
+        }).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), &mut delivery)
+                .await
+                .is_err(),
+            "held health cannot publish readiness"
+        );
+        receiver.release_readback();
+        let readiness = timeout(Duration::from_secs(2), &mut delivery)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(delivery);
+        assert_eq!(readiness.provider_gateway_ref(), tls.gateway_ref);
+        assert_eq!(readiness.provider_workspace(), "default");
+        assert_eq!(readiness.provider_mapping_version(), 1);
+        assert_eq!(
+            readiness.create_principal_ref(),
+            tls.principal_ref,
+            "principal must fingerprint the selected public leaf DER"
+        );
+        assert_eq!(
+            receiver.peer_client_principal.lock().unwrap().as_deref(),
+            Some(readiness.create_principal_ref()),
+            "principal must name the leaf actually seen on this connection"
+        );
+        assert_eq!(
+            serde_json::to_value(&readiness).unwrap(),
+            serde_json::json!({
+                "providerGatewayRef": tls.gateway_ref, "providerWorkspace": "default", "providerMappingVersion": 1, "createPrincipalRef": tls.principal_ref,
+            }),
+            "only the four bounded non-secret producer fields cross to A2"
+        );
+        assert_eq!(
+            receiver
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>(),
+            ["Health"]
+        );
+        assert!(
+            provider
+                .bind_managed_gateway(&tls.plan, "changed-workspace")
+                .is_err()
+        );
+        assert!(provider.bind_provider_gateway("caller-relabel").is_err());
+        // Installing a test SDK cannot inherit the managed constructor's authentication marker.
+        let (sdk, plain) = create_gateway_fixture("create-right").await;
+        provider.fixture_client(sdk);
+        assert!(provider.provider_readiness().await.is_err());
+        assert!(plain.calls.lock().unwrap().is_empty());
+        plain.peer.abort();
+        receiver.peer.abort();
+    }
+
+    /// Unmanaged scope, bad client authentication and non-stock health cannot produce first-admission facts.
+    #[tokio::test]
+    async fn provider_bootstrap_rejects_unmanaged_or_unhealthy_identity() {
+        let tls = ProviderTlsFixture::new();
+        let mut unbound = NanoHostOpenShellClient::new(
+            tls.plan.gateway_endpoint(),
+            tls.plan.gateway_auth_path().to_owned(),
+        );
+        assert!(
+            unbound.bind_managed_gateway(&tls.plan, "default").is_err(),
+            "namespace binding must precede public identity binding"
+        );
+        assert!(unbound.connect().await.is_err());
+        unbound
+            .bind_network_namespace(Arc::new(
+                fs::File::open("/proc/self/ns/net").unwrap().into(),
+            ))
+            .unwrap();
+        let another = ProviderTlsFixture::new();
+        assert!(
+            unbound
+                .bind_managed_gateway(&another.plan, "default")
+                .is_err(),
+            "a trust-store CA or another installation is not this managed Gateway"
+        );
+        unbound
+            .bind_provider_gateway("opaque-caller-label")
+            .unwrap();
+        assert!(
+            unbound.bind_managed_gateway(&tls.plan, "default").is_err(),
+            "a caller label cannot stand in for the installed authority"
+        );
+        assert!(unbound.provider_readiness().await.is_err());
+        for case in [
+            "provider-bootstrap-unhealthy",
+            "provider-bootstrap-wrong-version",
+            "provider-bootstrap",
+        ] {
+            let mut provider = tls.provider("default");
+            let receiver = tls.receiver(case, None).await;
+            tls.connect(&mut provider, &receiver).await.unwrap();
+            let result = provider.provider_readiness().await;
+            assert_eq!(
+                result.is_ok(),
+                case == "provider-bootstrap",
+                "only the supported healthy same-client response qualifies readiness"
+            );
+            assert_eq!(
+                receiver.peer_client_principal.lock().unwrap().as_deref(),
+                Some(tls.principal_ref.as_str())
+            );
+            assert_eq!(
+                receiver
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(method, _)| method.as_str())
+                    .collect::<Vec<_>>(),
+                ["Health"]
+            );
+            receiver.peer.abort();
+        }
+        let mut provider = tls.provider("default");
+        let receiver = tls.receiver("provider-bootstrap", None).await;
+        provider.fixture_dial_address = Some(receiver.address);
+        let wrong_key = rcgen::KeyPair::generate().unwrap();
+        assert!(
+            provider
+                .connect_with_private_key(wrong_key.serialize_pem().into_bytes())
+                .await
+                .is_err(),
+            "a leaf without its authentication key cannot become readiness"
+        );
+        assert!(provider.provider_readiness().await.is_err());
+        assert!(receiver.calls.lock().unwrap().is_empty());
+        receiver.peer.abort();
+    }
+
+    /// Gateway identity follows the dedicated authority key, not its certificate spelling, epoch or workspace.
+    #[test]
+    fn provider_bootstrap_gateway_reference_follows_anchor_key() {
+        let tls = ProviderTlsFixture::new();
+        let snapshot = |ca: Vec<u8>, workspace: &str| {
+            ProviderBootstrap::from_public_material(ca, tls.client.pem().into_bytes(), workspace)
+        };
+        let original = snapshot(tls.ca.pem().into_bytes(), "original-workspace").unwrap();
+        let mut reissue_params = tls.ca_params.clone();
+        reissue_params.serial_number = Some(2u64.into());
+        let reissue = reissue_params.self_signed(&tls.ca_key).unwrap();
+        assert_ne!(tls.ca.der(), reissue.der());
+        let next = snapshot(reissue.pem().into_bytes(), "changed-default").unwrap();
+        assert_eq!(
+            original.readiness.provider_gateway_ref(),
+            tls.gateway_ref,
+            "Gateway reference must fingerprint the installed anchor SPKI"
+        );
+        assert_eq!(
+            original.readiness.provider_gateway_ref(),
+            next.readiness.provider_gateway_ref(),
+            "Gateway identity must survive a same-key anchor reissue"
+        );
+        assert_ne!(
+            original.readiness.provider_workspace(),
+            next.readiness.provider_workspace()
+        );
+        assert_eq!(
+            original.readiness.create_principal_ref(),
+            next.readiness.create_principal_ref()
+        );
+        let rotated = ProviderTlsFixture::new();
+        assert_ne!(
+            original.readiness.provider_gateway_ref(),
+            rotated.gateway_ref
+        );
+        assert!(
+            snapshot(
+                [tls.ca.pem(), rotated.ca.pem()].concat().into_bytes(),
+                "default"
+            )
+            .is_err(),
+            "a multi-authority trust store cannot establish one dedicated Gateway"
+        );
+        assert!(snapshot(b"not a certificate".to_vec(), "default").is_err());
+        assert!(snapshot(tls.ca.pem().into_bytes(), "").is_err());
+        assert!(
+            ProviderBootstrap::from_public_material(
+                tls.ca.pem().into_bytes(),
+                Vec::new(),
+                "default"
+            )
+            .is_err()
+        );
+    }
+
+    /// Owns fresh in-memory signing keys and writes only public fixture certificates. The existing SDK/H2 peer remains the receiver; no identity RPC or private-key file is used.
+    pub(crate) struct ProviderTlsFixture {
+        root: PathBuf,
+        plan: EpochPlan,
+        ca: rcgen::Certificate,
+        ca_params: rcgen::CertificateParams,
+        ca_key: rcgen::KeyPair,
+        client: rcgen::Certificate,
+        client_key: rcgen::KeyPair,
+        server: Arc<rustls::ServerConfig>,
+        pub gateway_ref: String,
+        pub principal_ref: String,
+    }
+
+    impl ProviderTlsFixture {
+        /// Creates one dedicated test Gateway authority, server and required client identity in memory.
+        pub(crate) fn new() -> Self {
+            use rcgen::{
+                BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer,
+                KeyPair, KeyUsagePurpose, PublicKeyData,
+            };
+            let ca_key = KeyPair::generate().unwrap();
+            let mut ca_params = CertificateParams::default();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let ca = ca_params.self_signed(&ca_key).unwrap();
+            let issuer = Issuer::from_params(&ca_params, &ca_key);
+            let server_key = KeyPair::generate().unwrap();
+            let mut server_params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+            server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+            let client_key = KeyPair::generate().unwrap();
+            let mut client_params = CertificateParams::default();
+            client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            let client = client_params.signed_by(&client_key, &issuer).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca.der().clone()).unwrap();
+            let crypto = Arc::new(rustls::crypto::ring::default_provider());
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                crypto.clone(),
+            )
+            .build()
+            .unwrap();
+            let mut server = rustls::ServerConfig::builder_with_provider(crypto)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![server_cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
+                )
+                .unwrap();
+            server.alpn_protocols = vec![b"h2".to_vec()];
+            let root = std::env::temp_dir().join(format!(
+                "nanohost-provider-public-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&root).unwrap();
+            let plan = EpochPlan::fresh(
+                &root.join("state"),
+                &root.join("run"),
+                std::path::Path::new("/fixture-only/openshell"),
+                &[],
+            )
+            .unwrap();
+            let fixture = Self {
+                gateway_ref: format!(
+                    "sha256:{:x}",
+                    Sha256::digest(ca_key.subject_public_key_info())
+                ),
+                principal_ref: format!("sha256:{:x}", Sha256::digest(client.der().as_ref())),
+                root,
+                plan,
+                ca,
+                ca_params,
+                ca_key,
+                client,
+                client_key,
+                server: Arc::new(server),
+            };
+            fixture.write_public_material(fixture.plan.gateway_auth_path());
+            fixture.write_public_material(&fixture.lab_root().join("auth"));
+            fixture
+        }
+
+        /// Writes public CA and leaf certificates only; private keys remain in this fixture's memory.
+        fn write_public_material(&self, path: &std::path::Path) {
+            fs::create_dir_all(path.join("client")).unwrap();
+            fs::write(path.join("ca.crt"), self.ca.pem()).unwrap();
+            fs::write(path.join("client/tls.crt"), self.client.pem()).unwrap();
+        }
+
+        /// Returns the fixture-owned public bundle used by the stock consumer's configuration owner.
+        pub(crate) fn lab_root(&self) -> PathBuf {
+            self.root.join("stock")
+        }
+
+        /// Calls the real plan-bound producer; only namespace TCP entry is outside this TLS witness.
+        pub(crate) fn provider(&self, workspace: &str) -> NanoHostOpenShellClient {
+            let mut provider = NanoHostOpenShellClient::new(
+                self.plan.gateway_endpoint(),
+                self.plan.gateway_auth_path().to_owned(),
+            );
+            provider
+                .bind_network_namespace(Arc::new(
+                    fs::File::open("/proc/self/ns/net").unwrap().into(),
+                ))
+                .unwrap();
+            provider
+                .bind_managed_gateway(&self.plan, workspace)
+                .unwrap();
+            provider
+        }
+
+        /// Starts the same receiver with mandatory client authentication and no extra SDK/channel.
+        pub(crate) async fn receiver(
+            &self,
+            case: &'static str,
+            original: Option<serde_json::Value>,
+        ) -> CreateGatewayFixture {
+            spawn_gateway_fixture(case, original, Some(self.server.clone())).await
+        }
+
+        /// Runs the production Tonic constructor with an ephemeral key; no key is persisted or logged.
+        pub(crate) async fn connect(
+            &self,
+            provider: &mut NanoHostOpenShellClient,
+            receiver: &CreateGatewayFixture,
+        ) -> Result<(), EpochFault> {
+            provider.fixture_dial_address = Some(receiver.address);
+            provider
+                .connect_with_private_key(self.client_key.serialize_pem().into_bytes())
+                .await
+        }
+    }
+
+    impl Drop for ProviderTlsFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
     /// Records only fixture-owned RPC methods and request bytes for exact-name cleanup checks.
     pub(crate) struct CreateGatewayFixture {
         pub peer: tokio::task::JoinHandle<()>,
         pub calls: GatewayCalls,
+        pub address: std::net::SocketAddr,
+        /// Fingerprint observed by the real required-client-auth TLS server; never certificate or key bytes.
+        pub peer_client_principal: Arc<Mutex<Option<String>>>,
         observation: std::sync::Arc<std::sync::atomic::AtomicU8>,
         delete_reply: std::sync::Arc<tokio::sync::Notify>,
         readback: std::sync::Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
@@ -2459,7 +3023,7 @@ pub(crate) mod tests {
             self.delete_reply.notify_one();
         }
 
-        /// Holds the next exact Get in the controlled Create or Delete case, independently of its deadline.
+        /// Holds the next exact Get or bootstrap Health in the controlled Create or Delete case, independently of its deadline.
         pub(crate) fn hold_readback(&self) {
             self.readback
                 .0
@@ -2610,6 +3174,28 @@ pub(crate) mod tests {
         case: &'static str,
         original: Option<serde_json::Value>,
     ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
+        let receiver = spawn_gateway_fixture(case, original, None).await;
+        let channel = Endpoint::from_shared(format!("http://{}", receiver.address))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        (
+            OpenShellClient::from_parts(channel, EdgeAuthInterceptor::noop()),
+            receiver,
+        )
+    }
+
+    /// Allows the same H2 receiver to consume plain or real mTLS fixture streams.
+    trait FixtureGatewayIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+    impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> FixtureGatewayIo for T {}
+
+    /// Starts the existing peer without manufacturing another SDK client for bootstrap tests.
+    async fn spawn_gateway_fixture(
+        case: &'static str,
+        original: Option<serde_json::Value>,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> CreateGatewayFixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2629,8 +3215,27 @@ pub(crate) mod tests {
             tokio::sync::Notify::new(),
         ));
         let held_readback = readback.clone();
+        let peer_client_principal = Arc::new(Mutex::new(None));
+        let selected_principal = peer_client_principal.clone();
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
+            let socket: Box<dyn FixtureGatewayIo> = if let Some(config) = tls {
+                let Ok(stream) = tokio_rustls::TlsAcceptor::from(config).accept(socket).await
+                else {
+                    return;
+                };
+                let leaf = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|chain| chain.first())
+                    .expect("managed fixture requires client authentication");
+                *selected_principal.lock().unwrap() =
+                    Some(format!("sha256:{:x}", Sha256::digest(leaf.as_ref())));
+                Box::new(stream)
+            } else {
+                Box::new(socket)
+            };
             let mut connection = h2::server::handshake(socket).await.unwrap();
             let mut handlers = tokio::task::JoinSet::new();
             let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2733,10 +3338,9 @@ pub(crate) mod tests {
                                 delete_reply.notified().await;
                             }
                             let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
-                            let controlled_get = case == "incarnation-create-deadline"
-                                || (case == "incarnation-delete-held" && absent);
-                            if controlled_get && method == "GetSandbox"
-                                && readback.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            let controlled_readback = (method == "GetSandbox" && (case == "incarnation-create-deadline"
+                                || (case == "incarnation-delete-held" && absent))) || method == "Health";
+                            if controlled_readback && readback.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
                                 readback.1.notified().await;
                             }
                             let materialization = observation.load(std::sync::atomic::Ordering::SeqCst);
@@ -2756,6 +3360,11 @@ pub(crate) mod tests {
                             }
                             let current_physical_id = if physical_creates.load(std::sync::atomic::Ordering::SeqCst) == 1 { "native-a" } else { "native-b" };
                             let (code, payload) = match method.as_str() {
+                                "Health" => {
+                                    let status = if case == "provider-bootstrap-unhealthy" { 3 } else { 1 };
+                                    let version = if case == "provider-bootstrap-wrong-version" { "unsupported".to_owned() } else { openshell_release::version().unwrap() };
+                                    ("0", [vec![0x08, status], fixture_proto_field(0x12, version.as_bytes())].concat())
+                                },
                                 "CreateSandbox" if case == "same-name-recreate" => {
                                     let count = physical_creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                                     assert!(count <= 2);
@@ -2846,24 +3455,15 @@ pub(crate) mod tests {
                 completion.expect("Gateway handler assertions");
             }
         });
-        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        (
-            openshell_sdk::OpenShellClient::from_parts(
-                channel,
-                openshell_sdk::EdgeAuthInterceptor::noop(),
-            ),
-            CreateGatewayFixture {
-                peer,
-                calls,
-                observation,
-                delete_reply,
-                readback,
-            },
-        )
+        CreateGatewayFixture {
+            peer,
+            calls,
+            address,
+            peer_client_principal,
+            observation,
+            delete_reply,
+            readback,
+        }
     }
 
     /// Borrows an original claim at the SDK boundary; this is not a durable reservation fixture.

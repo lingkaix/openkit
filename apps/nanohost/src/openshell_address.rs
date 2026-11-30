@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const INCARNATION_LABEL: &str = "openkit.dev/sbxi";
 pub(crate) const EPOCH_LABEL: &str = "openkit.dev/hepoch";
+/// Frozen adapter mapping advertised by the actual provider bootstrap, never a negotiated version.
+pub(crate) const PROVIDER_MAPPING_VERSION: u8 = 1;
 
 /// A physical locator is never authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
