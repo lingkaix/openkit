@@ -1,4 +1,8 @@
-import { DeploymentIdSchema, NanoHostTransportTokenIdSchema } from '@openkit/protocol';
+import {
+  DeploymentIdSchema,
+  entityIdPattern,
+  NanoHostTransportTokenIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 
 import { addRawSecretIssues } from './raw-secrets.js';
@@ -26,10 +30,7 @@ export const NanoHostRuntimeTargetStatusResponseSchema = z
     identityId: z.string().min(1),
     deploymentId: DeploymentIdSchema,
     connectionGeneration: z.number().int().positive(),
-    physicalEpoch: z
-      .string()
-      .regex(/^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u)
-      .nullable(),
+    physicalEpoch: z.string().regex(entityIdPattern('hepoch')).nullable(),
     predecessorFenced: z.boolean(),
     ready: z.boolean(),
     freshEmpty: z.boolean(),

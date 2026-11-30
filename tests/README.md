@@ -6,6 +6,8 @@ Package and app unit, contract, integration, and browser tests remain with their
 
 ## Layout
 
+- `nanohost-public-epoch-pattern.test.mjs` compares the generated public OpenAPI epoch pattern with the protocol owner and public Zod boundary. Its Linux check uses Python 3 and the test image's raw PCRE2 shared library to reject trailing newline characters that PCRE2's `$` would otherwise accept. It starts no runtime and uses no network or credential material.
+
 - `check-commit-msg.test.mjs` checks the commit-message command and its metadata-only mode with in-memory fixtures.
 - `biome-check.test.mjs` checks the repository Biome guard, including zero-file refusal, colored checked-file summaries, per-channel complete lines and split CRLF summaries, byte-for-byte long-line forwarding on either channel under a 64 MiB old-space cap, streamed large output, live progress, signal termination, and pinned Biome scope behavior in a checkout beneath `temp` with checkout-local temporary evidence excluded.
 - `ci-shard-run.test.mjs` executes the shard evidence wrapper in temporary workspaces. It checks unchanged uninstrumented execution, preserved command output and exit status, explicit incomplete/completed/failed states, an unwritable evidence directory, a short marker write, a 64-byte file write that still exits 153, fixed disk-log labels with an unreadable private name omitted, periodic byte and inode samples, and inherited worker settings.

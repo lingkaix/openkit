@@ -1,5 +1,7 @@
 # @openkit/app-api-schemas
 
+The public NanoHost runtime epoch schema projects `entityIdPattern('hepoch')` from Protocol, including its strict end-of-string assertion. Generated OpenAPI and CLI artifacts must retain that assertion so non-JavaScript regex consumers also reject a trailing newline. The repository-level public-pattern regression checks the generated contract with raw PCRE2 as well as the JavaScript owner and schema.
+
 Notification read schemas recognize the durable `security-notice` source reference. This structural tag grants no send or answer authority; current recipient, source, audience and channel admission remain with NanoCore.
 
 `vault.binding-deliver` returns the existing realized-protection receipt for a file binding or the existing `WorkspaceVaultInjectionReceipt` for completed access-only delivery. Both results contain metadata only. Token delivery does not claim file protection, and this response projection supplies no native readiness, credential authority or Thread activation proof.

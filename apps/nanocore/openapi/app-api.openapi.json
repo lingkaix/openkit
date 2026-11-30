@@ -175603,7 +175603,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                "pattern": "^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -184280,5 +184280,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:90363100cc89f65a984880a05911681fd672397dc97f75e0a8deecab302bd8a3"
+  "x-openkit-source-digest": "sha256:13300a4c0558aaa35b82a5b27e58eefb89065441ddab9818dc2e6ae2f2963c49"
 }
