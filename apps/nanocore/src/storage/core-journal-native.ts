@@ -3559,12 +3559,18 @@ function appendContainmentEvidenceHandoff(
 
 type IdleCleanupIntent = Extract<ControlCoreJournalInput, { kind: 'idle-intent' }>;
 
-/** Finds the sole retained operation on this original carriage binding, never the latest result. */
-function readOriginalIdleCleanup(db: CoreDb, input: IdleCleanupIntent, operation: string) {
+/** Finds the sole original retirement effect, not its linked consumption or the latest result. */
+function readOriginalIdleCleanup(
+  db: CoreDb,
+  input: IdleCleanupIntent,
+  operation: 'bridge.close' | 'sandbox.delete'
+) {
   const rows = db.sqlite
     .prepare(`SELECT s.execution_id AS executionId, s.step_id AS stepId
       FROM control_execution_steps s JOIN control_executions e ON e.id=s.execution_id
-      WHERE e.definition_version=? AND json_extract(s.invocation_json,'$.carriage.operation')=?
+      WHERE e.definition_version=?
+        AND s.step_id=('effect:' || json_extract(s.invocation_json,'$.carriage.requestId'))
+        AND json_extract(s.invocation_json,'$.carriage.operation')=?
         AND json_extract(s.invocation_json,'$.carriage.bindingRef')=? LIMIT 2`)
     .all(CORE_IDLE_CLEANUP_EXECUTION_DEFINITION, operation, input.sandboxBindingRef) as Array<{
     executionId: string;
@@ -3744,7 +3750,7 @@ export function reserveCoreIdleCleanupInDb(
     placement.storageRef,
     placement.createOperationId,
   ];
-  const retained = readOriginalIdleCleanup(db, input, operation);
+  const retained = cleanup ? readOriginalIdleCleanup(db, input, operation) : null;
   if (retained) {
     const originalPredecessor =
       operation === 'sandbox.delete'

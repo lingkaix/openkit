@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { publishCoreJournal } from '../runtime/core-journal-owner.js';
+import { hasCoreIdleCleanupConsumption } from '../runtime/core-journal-records.js';
 import * as attempts from '../runtime/execution-attempt-records.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
@@ -13,6 +14,8 @@ import {
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
   readExecutionJournalInvocation,
+  readExecutionJournalRoot,
+  writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
@@ -34,12 +37,14 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 
-it('admits typed canonical retirement once and returns its first actual ref after reopen', async () => {
+/** Creates the real admitted original claim; only the never-delivered preparation/drain is modeled. */
+async function createIdleCleanupFixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-core-retire-admission-'));
   const coreDb = openCoreDb(dataRoot);
   onTestFinished(async () => {
@@ -293,6 +298,41 @@ it('admits typed canonical retirement once and returns its first actual ref afte
     sandboxBindingRef: original.sandboxBindingRef,
     sandboxId: original.placement.providerAddress,
   };
+  return {
+    coreDb,
+    LOCAL_USER_ID,
+    workspaceId,
+    attemptId,
+    attempt,
+    hostId,
+    target,
+    identity,
+    reserved,
+    original,
+    request,
+    deadline,
+    intent,
+    input,
+  };
+}
+
+it('admits typed canonical retirement once and returns its first actual ref after reopen', async () => {
+  const {
+    coreDb,
+    LOCAL_USER_ID,
+    workspaceId,
+    attemptId,
+    attempt,
+    hostId,
+    target,
+    identity,
+    reserved,
+    original,
+    request,
+    deadline,
+    intent,
+    input,
+  } = await createIdleCleanupFixture();
   const receipt = createNanoHostPlacementRetirementReceipt({
     requestId: request.requestId!,
     operation: 'sandbox.delete',
@@ -497,4 +537,215 @@ it('admits typed canonical retirement once and returns its first actual ref afte
   } finally {
     reopened.sqlite.close();
   }
+});
+
+/** Builds a public idle-intent with a distinct request and input digest, as the producer does. */
+function idleIntent(
+  f: Awaited<ReturnType<typeof createIdleCleanupFixture>>,
+  operation: 'bridge.close' | 'sandbox.delete' | 'file.export' | 'workspace.collect',
+  body: Record<string, unknown>
+): ExecutionJournalIntent {
+  const requestId = createNanoHostEffectRequest(f.identity, f.attemptId, operation, body)
+    .requestId!;
+  const fingerprint = commandInputHash({
+    definition: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+    requestId,
+    operation,
+    identity: f.identity,
+    attemptId: f.attemptId,
+    originPhysicalEpoch: f.input.originPhysicalEpoch,
+    sandboxBindingRef: f.input.sandboxBindingRef,
+  });
+  return {
+    ...f.intent,
+    execution: {
+      ...f.intent.execution,
+      ref: { ...f.intent.execution.ref, executionId: `idle-cleanup:${requestId}` },
+      workId: requestId,
+      fingerprint,
+    },
+    stepId: `effect:${requestId}`,
+    carriage: { ...f.intent.carriage, operation, requestId },
+    control: {
+      ...f.intent.control,
+      kind:
+        operation === 'bridge.close'
+          ? 'inspect-cleanup'
+          : operation === 'sandbox.delete'
+            ? 'release'
+            : 'collect',
+      workId: requestId,
+      operationId: requestId,
+      invocationId: randomUUID(),
+      fingerprint,
+      inputRefs: [
+        f.identity.packageSnapshotId,
+        f.identity.agentSessionId,
+        f.attempt.bindingRef!,
+        f.input.sandboxBindingRef,
+        f.input.originPhysicalEpoch,
+        commandInputHash(body),
+      ],
+    },
+  };
+}
+
+/** Uses actual Native admission and settlement; the fingerprint models a result, not Host proof. */
+async function settleIdleIntent(
+  f: Awaited<ReturnType<typeof createIdleCleanupFixture>>,
+  intent: ExecutionJournalIntent
+) {
+  const admitted = decodeExecutionJournalInvocation(
+    (await publishCoreJournal(f.coreDb, {
+      ...f.input,
+      intentJson: encodeExecutionJournalValue(intent),
+    }))!
+  );
+  await publishCoreJournal(f.coreDb, {
+    kind: 'idle-settle',
+    state: 'completed',
+    processWitness: f.input.processWitness,
+    intentJson: encodeExecutionJournalValue({
+      ...intent,
+      control: admitted.control,
+      carriage: admitted.carriage,
+    }),
+    resultFingerprint: commandInputHash({ testReceiverResult: admitted.ref }),
+  });
+  const completed = readExecutionJournalInvocation(f.coreDb, admitted.ref);
+  const root = readExecutionJournalRoot(f.coreDb, admitted.ref.execution);
+  expect(completed.state).toBe('completed');
+  expect(hasCoreIdleCleanupConsumption(f.coreDb, completed)).toBe(true);
+  expect(root.phase).toBe('closed');
+  return { completed, predecessor: { ref: completed.ref, revision: root.revision } };
+}
+
+it('admits Delete after a settled bridge and retains its actual predecessor identities on retry', async () => {
+  const f = await createIdleCleanupFixture();
+  const bridge = idleIntent(f, 'bridge.close', {
+    attemptId: f.attemptId,
+    sandboxId: f.input.sandboxId,
+  });
+  const { completed, predecessor } = await settleIdleIntent(f, bridge);
+  const reopened = openCoreDb(f.coreDb.dataRoot);
+  try {
+    const input = { ...f.input, predecessor };
+    const first = await publishCoreJournal(reopened, input);
+    const deletion = decodeExecutionJournalInvocation(first!);
+    expect(deletion.ref).toEqual({ execution: f.intent.execution.ref, stepId: f.intent.stepId });
+    expect(deletion.control.authorityRefs).toEqual(
+      expect.arrayContaining([
+        completed.ref.execution.executionId,
+        completed.ref.stepId,
+        completed.control.invocationId,
+      ])
+    );
+    expect(await publishCoreJournal(reopened, input)).toBe(first);
+    expect(readExecutionJournalRoot(reopened, predecessor.ref.execution).revision).toBe(
+      predecessor.revision
+    );
+    expect(
+      readAdmittedTestNanoHost(reopened, (sqlite) =>
+        readNanoHostOriginalSandboxBinding({ sqlite }, f.original.sandboxBindingRef)
+      )
+    ).toEqual(f.original);
+  } finally {
+    reopened.sqlite.close();
+  }
+});
+
+it.each(['file.export', 'workspace.collect'] as const)(
+  'admits independent %s requests after settlement and retains duplicate-key protection',
+  async (operation) => {
+    const f = await createIdleCleanupFixture();
+    const body =
+      operation === 'file.export'
+        ? {
+            finalStatusAccepted: true,
+            maxByteLength: 65536,
+            presence: 'required',
+            relativePath: 'events.jsonl',
+            sandboxId: f.input.sandboxId,
+            slot: 'session',
+            terminalBarrierProved: true,
+          }
+        : {
+            mode: 'baseline',
+            collectionId: 'baseline',
+            sandboxId: f.input.sandboxId,
+            attemptNonce: 'first',
+          };
+    const firstIntent = idleIntent(f, operation, body);
+    const secondIntent = idleIntent(
+      f,
+      operation,
+      operation === 'file.export'
+        ? { ...body, relativePath: 'items.jsonl' }
+        : { ...body, attemptNonce: 'second' }
+    );
+    expect(secondIntent.carriage.requestId).not.toBe(firstIntent.carriage.requestId);
+    expect(secondIntent.control.inputRefs.at(-1)).not.toBe(firstIntent.control.inputRefs.at(-1));
+    const { completed } = await settleIdleIntent(f, firstIntent);
+    const secondInput = { ...f.input, intentJson: encodeExecutionJournalValue(secondIntent) };
+    const second = decodeExecutionJournalInvocation(
+      (await publishCoreJournal(f.coreDb, secondInput))!
+    );
+    expect(second.ref).toEqual({
+      execution: secondIntent.execution.ref,
+      stepId: secondIntent.stepId,
+    });
+    expect(second.ref).not.toEqual(completed.ref);
+    expect(second.control.inputRefs).toEqual(secondIntent.control.inputRefs);
+    await expect(publishCoreJournal(f.coreDb, secondInput)).rejects.toThrow(
+      'Core idle cleanup key already exists; inspect retained result only.'
+    );
+    expect(readExecutionJournalInvocation(f.coreDb, completed.ref)).toEqual(completed);
+    const inspected = readExecutionJournalInvocation(f.coreDb, second.ref);
+    expect(inspected.ref).toEqual(second.ref);
+    expect(inspected.control).toEqual(second.control);
+    expect(inspected.clock).toEqual(second.clock);
+  }
+);
+
+it('refuses two true original bridge effects instead of selecting one for Delete', async () => {
+  const f = await createIdleCleanupFixture();
+  const bridge = idleIntent(f, 'bridge.close', {
+    attemptId: f.attemptId,
+    sandboxId: f.input.sandboxId,
+  });
+  const { completed, predecessor } = await settleIdleIntent(f, bridge);
+  const otherRequestId = 'f'.repeat(64);
+  expect(completed.carriage.requestId).not.toBe(otherRequestId);
+  // Historical conflict uses the public journal writer, not invented SQL rows or a fake receipt.
+  const other = controlStoreFor(f.coreDb.sqlite).write(() =>
+    writeExecutionJournalIntent(f.coreDb, {
+      ...bridge,
+      execution: {
+        ...bridge.execution,
+        ref: { ...bridge.execution.ref, executionId: `idle-cleanup:${otherRequestId}` },
+        workId: otherRequestId,
+      },
+      stepId: `effect:${otherRequestId}`,
+      carriage: { ...bridge.carriage, requestId: otherRequestId },
+      control: {
+        ...completed.control,
+        outputRefs: [],
+        workId: otherRequestId,
+        operationId: otherRequestId,
+        invocationId: randomUUID(),
+      },
+    })
+  );
+  expect(other.ref).not.toEqual(completed.ref);
+  await expect(publishCoreJournal(f.coreDb, { ...f.input, predecessor })).rejects.toThrow(
+    'Original idle cleanup history is ambiguous.'
+  );
+  expect(readExecutionJournalInvocation(f.coreDb, other.ref)).toMatchObject({
+    ref: other.ref,
+    state: 'intent',
+    control: other.control,
+    carriage: other.carriage,
+    clock: other.clock,
+  });
+  expect(readExecutionJournalInvocation(f.coreDb, completed.ref)).toEqual(completed);
 });
