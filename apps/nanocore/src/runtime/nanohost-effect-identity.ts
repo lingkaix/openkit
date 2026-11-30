@@ -6,6 +6,7 @@ import type {
   NanoHostSessionEffectRequest,
 } from './nanohost-session-dispatch.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+import type { WorkerStoragePlacementRecord } from './worker-storage-binding-records.js';
 
 /**
  * Re-derives the complete fixed-effect identity shared by dispatch and retained-delivery correlation.
@@ -13,15 +14,24 @@ import type { WorkerBackendSessionRecord } from './worker-backend-session-record
  * @param identity Immutable backend attempt and package identity.
  * @param attemptId Exact execution attempt owning that attempt.
  * @param operation Fixed NanoHost effect.
- * @param input Canonical operation input, before wire projection.
- * @returns The unchanged command input and deterministic request identity; derivation grants no dispatch authority.
+ * @param input Ordinary operation input, before committed placement and wire correlation are added.
+ * @param placement Exact committed A4 record for lifecycle carriage, attached only after hashing.
+ * @returns Command input and deterministic request identity; carriage and derivation grant no dispatch authority.
  */
 export function createNanoHostEffectRequest(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
   attemptId: string,
   operation: NanoHostEffectOperation,
-  input: Readonly<Record<string, unknown>>
+  input: Readonly<Record<string, unknown>>,
+  placement?: WorkerStoragePlacementRecord
 ): NanoHostSessionEffectRequest {
+  if (Object.hasOwn(input, 'placement'))
+    throw new Error('Committed placement must not enter the ordinary effect identity input.');
+  if (
+    placement !== undefined &&
+    !['sandbox.create', 'bridge.open', 'bridge.close', 'sandbox.delete'].includes(operation)
+  )
+    throw new Error('This NanoHost effect has no committed placement carriage.');
   const { attemptId: _attemptId, ...carriedInput } = input;
   const commandInput =
     operation === 'bridge.open' || operation === 'image.inspect'
@@ -55,7 +65,25 @@ export function createNanoHostEffectRequest(
       })
     )
     .digest('hex');
-  return { input: commandInput, kind: operation, requestId };
+  return {
+    input: placement === undefined ? commandInput : { ...commandInput, placement },
+    kind: operation,
+    requestId,
+  };
+}
+
+/**
+ * Commits to the ordinary prepared Create command P, not selected fields, wire metadata or SDK bytes.
+ * @param commandInput The closed input returned by createNanoHostEffectRequest before carriage.
+ * @returns The ASTRA-C1 SHA-256 commitment using the existing recursive ordering and array order.
+ * @throws If correlation or committed placement has already been appended.
+ */
+export function nanoHostSandboxCreatePayloadDigest(
+  commandInput: Readonly<Record<string, unknown>>
+): string {
+  if (Object.hasOwn(commandInput, 'placement') || Object.hasOwn(commandInput, 'requestId'))
+    throw new Error('Sandbox Create payload requires ordinary pre-carriage command input.');
+  return `sha256:${createHash('sha256').update(stableNanoHostEffectJson(commandInput), 'utf8').digest('hex')}`;
 }
 
 /** Identifies the first image operation from the immutable Worker package and anchor. */
