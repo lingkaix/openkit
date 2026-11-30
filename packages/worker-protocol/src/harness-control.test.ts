@@ -1,5 +1,6 @@
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { describe, expect, it } from 'vitest';
+import { hashWorkerRouteToken } from '../../../apps/nanocore/src/runtime/worker-control-gateway.js';
 
 import {
   HarnessCommandBodySchemas,
@@ -127,15 +128,27 @@ describe('private Worker Shim poll material codecs', () => {
     ).toBe(false);
   });
 
-  it('matches the original input and steer lineage and all three original grant routes', () => {
+  /** Builds B material from the actual Core route-hash producer and the ruled original attempt input reference. */
+  function originalInputMaterial() {
+    const routeHashes = {
+      workerControlTokenHash: hashWorkerRouteToken(turnStart.workerControlToken),
+      inferenceTokenHash: hashWorkerRouteToken(turnStart.inferenceToken),
+      capabilityTokenHash: hashWorkerRouteToken(turnStart.capabilityToken),
+    };
+    // Signed B order: worker-control, inference, capability. No token-text hash oracle is copied here.
+    const routeGrant = sha256CanonicalJson([
+      routeHashes.workerControlTokenHash,
+      routeHashes.inferenceTokenHash,
+      routeHashes.capabilityTokenHash,
+    ]);
     const work = {
       workerId: worker.workerId,
       operationId: 'b'.repeat(64),
       payloadDigest: sha256Hex('original input'),
       attemptId: 'attempt_00000000-0000-7b98-8803-ea4242ad797b',
       turnId: turnStart.turnId,
-      inputRef: 'original-input-ref',
-      routeGrant: 'original-route-grant',
+      inputRef: turnStart.packageSnapshotId,
+      routeGrant,
     };
     const command = {
       ...originalCommand,
@@ -143,12 +156,19 @@ describe('private Worker Shim poll material codecs', () => {
       operationId: work.operationId,
       body: { ...turnStart, leaseId: work.attemptId },
     };
-    const routeBinding = {
-      routeGrant: work.routeGrant,
-      workerControlTokenHash: sha256Hex(turnStart.workerControlToken),
-      inferenceTokenHash: sha256Hex(turnStart.inferenceToken),
-      capabilityTokenHash: sha256Hex(turnStart.capabilityToken),
+    const routeBinding = { routeGrant, ...routeHashes };
+    const material = { work, command, routeBinding };
+    return {
+      work,
+      command,
+      routeBinding,
+      material,
+      envelope: { ...empty, desired: { ...empty.desired, inputs: [work] }, inputs: [material] },
     };
+  }
+
+  it('matches the original input and steer lineage and all three original grant routes', () => {
+    const { work, command, routeBinding, material } = originalInputMaterial();
     const steerWork = {
       operationId: 'c'.repeat(64),
       workerId: worker.workerId,
@@ -178,7 +198,6 @@ describe('private Worker Shim poll material codecs', () => {
         },
       },
     };
-    const material = { work, command, routeBinding };
     const envelope = {
       ...empty,
       desired: { ...empty.desired, inputs: [work], steers: [steerWork] },
@@ -214,6 +233,30 @@ describe('private Worker Shim poll material codecs', () => {
         }).success
       ).toBe(false);
     }
+    // Equal arbitrary labels do not prove the fixed-order original Core grant.
+    for (const grant of [
+      'arbitrary-matching-label',
+      sha256CanonicalJson([
+        routeBinding.capabilityTokenHash,
+        routeBinding.inferenceTokenHash,
+        routeBinding.workerControlTokenHash,
+      ]),
+    ]) {
+      const changedWork = { ...work, routeGrant: grant };
+      expect(
+        WorkerShimPollDesiredEnvelopeSchema.safeParse({
+          ...envelope,
+          desired: { ...envelope.desired, inputs: [changedWork] },
+          inputs: [
+            {
+              ...material,
+              work: changedWork,
+              routeBinding: { ...routeBinding, routeGrant: grant },
+            },
+          ],
+        }).success
+      ).toBe(false);
+    }
     expect(
       WorkerShimPollDesiredEnvelopeSchema.safeParse({
         ...envelope,
@@ -221,6 +264,26 @@ describe('private Worker Shim poll material codecs', () => {
           {
             ...steer,
             command: { ...steer.command, body: { ...steer.command.body, input: 'changed steer' } },
+          },
+        ],
+      }).success
+    ).toBe(false);
+  });
+
+  it('rejects only a changed input package while preserving the original attempt package positive case', () => {
+    const { material, envelope, work } = originalInputMaterial();
+    expect(material.command.body.packageSnapshotId).toBe(work.inputRef);
+    expect(WorkerShimPollDesiredEnvelopeSchema.parse(envelope)).toEqual(envelope);
+    expect(
+      WorkerShimPollDesiredEnvelopeSchema.safeParse({
+        ...envelope,
+        inputs: [
+          {
+            ...material,
+            command: {
+              ...material.command,
+              body: { ...material.command.body, packageSnapshotId: 'another-valid-package' },
+            },
           },
         ],
       }).success

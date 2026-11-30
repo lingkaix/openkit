@@ -813,10 +813,21 @@ export const WorkerShimPollDesiredEnvelopeSchema = z
     }
     for (const { work, command, routeBinding } of value.inputs) {
       if (
+        command.body.packageSnapshotId !== work.inputRef ||
         work.routeGrant !== routeBinding.routeGrant ||
-        sha256Hex(command.body.workerControlToken) !== routeBinding.workerControlTokenHash ||
-        sha256Hex(command.body.inferenceToken) !== routeBinding.inferenceTokenHash ||
-        sha256Hex(command.body.capabilityToken) !== routeBinding.capabilityTokenHash
+        work.routeGrant !==
+          sha256CanonicalJson([
+            routeBinding.workerControlTokenHash,
+            routeBinding.inferenceTokenHash,
+            routeBinding.capabilityTokenHash,
+          ]) ||
+        // Core hashes the decoded 32-byte route tokens; session loopback credentials have a different boundary.
+        sha256Hex(Buffer.from(command.body.workerControlToken, 'base64url')) !==
+          routeBinding.workerControlTokenHash ||
+        sha256Hex(Buffer.from(command.body.inferenceToken, 'base64url')) !==
+          routeBinding.inferenceTokenHash ||
+        sha256Hex(Buffer.from(command.body.capabilityToken, 'base64url')) !==
+          routeBinding.capabilityTokenHash
       )
         refuse();
     }
