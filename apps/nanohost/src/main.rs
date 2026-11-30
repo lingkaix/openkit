@@ -1143,6 +1143,7 @@ fn commit_acknowledged_readiness(
 ///
 /// Returns the existing terminal session or supervised member failure.
 /// Unavailable credentials use the same phase-specific Epoch invalidation as other terminal failures.
+/// Ready-Epoch credential loss is checked before each TCP attempt; startup retains its transport deadline.
 async fn run_sessions(
     session_inputs: NanoHostSessionInputs,
     mut coordinator: EpochCoordinator,
@@ -1163,83 +1164,94 @@ async fn run_sessions(
             )
             .with_reconnect_after(reconnect_after)
         };
-        let (io, startup_deadline) = loop {
-            // Outage retries preserve a healthy Epoch; each successor attempt gets one budget.
-            let startup_deadline = initial_startup_deadline
-                .unwrap_or_else(|| tokio::time::Instant::now() + STARTUP_READINESS_HARD_LIMIT);
-            if initial_startup_deadline.is_some() && tokio::time::Instant::now() >= startup_deadline
-            {
-                coordinator.invalidate_startup();
-                return Err(terminal_connect("outer-session startup hard bound exceeded").into());
-            }
-            let member_failure = coordinator.member_failure_signal();
-            let connect_fut = nanocore_session::connect_verified_session_transport(
-                &session_inputs.rendezvous_url,
-                &session_inputs.transport,
-                startup_deadline,
-            );
-            tokio::pin!(connect_fut);
-            let connected = tokio::select! {
-                biased;
-                () = member_failure.cancelled() => {
-                    let fault = coordinator.wait().await;
-                    return Err(attach_member_failure(
-                        terminal_connect("nanohost epoch member failed"),
-                        fault,
-                    )
-                    .into());
+        let member_failure = coordinator.member_failure_signal();
+        let session_result = 'session_attempt: {
+            let (io, startup_deadline) = loop {
+                if initial_startup_deadline.is_none()
+                    && registered_session_credentials(&session_inputs).is_none()
+                {
+                    break 'session_attempt Err(terminal_connect(
+                        "outer-session credential unavailable",
+                    ));
                 }
-                connected = &mut connect_fut => connected,
-            };
-            match connected {
-                Ok(io) => break (io, startup_deadline),
-                Err("nanohost NanoCore rendezvous timed out")
-                    if initial_startup_deadline.is_some() =>
+                // Outage retries preserve a healthy Epoch; each successor attempt gets one budget.
+                let startup_deadline = initial_startup_deadline
+                    .unwrap_or_else(|| tokio::time::Instant::now() + STARTUP_READINESS_HARD_LIMIT);
+                if initial_startup_deadline.is_some()
+                    && tokio::time::Instant::now() >= startup_deadline
                 {
                     coordinator.invalidate_startup();
                     return Err(
                         terminal_connect("outer-session startup hard bound exceeded").into(),
                     );
                 }
-                Err(reason)
-                    if reconnect_after.is_some()
-                        || (initial_startup_deadline.is_some()
-                            && matches!(
-                                reason,
-                                "nanohost NanoCore rendezvous failed"
-                                    | "nanohost NanoCore TLS transport failed"
-                            )) =>
-                {
-                    // Initial transport failures cannot outlive startup; a healthy successor
-                    // retains its existing delay even after a timed-out connect.
-                    let retry_deadline =
-                        tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY;
-                    let retry_deadline = if initial_startup_deadline.is_some() {
-                        retry_deadline.min(startup_deadline)
-                    } else {
-                        retry_deadline
-                    };
-                    tokio::select! {
-                        () = tokio::time::sleep_until(retry_deadline) => {}
-                        fault = coordinator.wait() => {
-                            return Err(attach_member_failure(
-                                terminal_connect("nanohost epoch member failed"),
-                                fault,
-                            )
-                            .into());
+                let member_failure = coordinator.member_failure_signal();
+                let connect_fut = nanocore_session::connect_verified_session_transport(
+                    &session_inputs.rendezvous_url,
+                    &session_inputs.transport,
+                    startup_deadline,
+                );
+                tokio::pin!(connect_fut);
+                let connected = tokio::select! {
+                    biased;
+                    () = member_failure.cancelled() => {
+                        let fault = coordinator.wait().await;
+                        return Err(attach_member_failure(
+                            terminal_connect("nanohost epoch member failed"),
+                            fault,
+                        )
+                        .into());
+                    }
+                    connected = &mut connect_fut => connected,
+                };
+                match connected {
+                    Ok(io) => break (io, startup_deadline),
+                    Err("nanohost NanoCore rendezvous timed out")
+                        if initial_startup_deadline.is_some() =>
+                    {
+                        coordinator.invalidate_startup();
+                        return Err(
+                            terminal_connect("outer-session startup hard bound exceeded").into(),
+                        );
+                    }
+                    Err(reason)
+                        if reconnect_after.is_some()
+                            || (initial_startup_deadline.is_some()
+                                && matches!(
+                                    reason,
+                                    "nanohost NanoCore rendezvous failed"
+                                        | "nanohost NanoCore TLS transport failed"
+                                )) =>
+                    {
+                        // Initial transport failures cannot outlive startup; a healthy successor
+                        // retains its existing delay even after a timed-out connect.
+                        let retry_deadline =
+                            tokio::time::Instant::now() + OUTER_SESSION_RECONNECT_DELAY;
+                        let retry_deadline = if initial_startup_deadline.is_some() {
+                            retry_deadline.min(startup_deadline)
+                        } else {
+                            retry_deadline
+                        };
+                        tokio::select! {
+                            () = tokio::time::sleep_until(retry_deadline) => {}
+                            fault = coordinator.wait() => {
+                                return Err(attach_member_failure(
+                                    terminal_connect("nanohost epoch member failed"),
+                                    fault,
+                                )
+                                .into());
+                            }
                         }
                     }
+                    Err(reason) => {
+                        coordinator.invalidate_startup();
+                        return Err(terminal_connect(reason).into());
+                    }
                 }
-                Err(reason) => {
-                    coordinator.invalidate_startup();
-                    return Err(terminal_connect(reason).into());
-                }
-            }
-        };
-        let readiness_fence = fence_started;
-        let physical_epoch = coordinator.physical_epoch().to_string();
-        let member_failure = coordinator.member_failure_signal();
-        let session_result = match registered_session_credentials(&session_inputs) {
+            };
+            let readiness_fence = fence_started;
+            let physical_epoch = coordinator.physical_epoch().to_string();
+            match registered_session_credentials(&session_inputs) {
             Some((selection_context, presentation)) => nanocore_session::scope_member_failure(
             member_failure.clone(),
             nanocore_session::run_outer_session(
@@ -1577,6 +1589,7 @@ async fn run_sessions(
         )
         .await,
             None => Err(terminal_connect("outer-session credential unavailable")),
+        }
         };
         match session_result {
             Ok(generation) => reconnect_after = Some(generation),
@@ -2604,6 +2617,214 @@ mod tests {
         );
     }
 
+    /// Acts as Core authority: each physical connection gets one admission and readiness.
+    async fn admitted_loopback_core_peer(
+        socket: tokio::net::TcpStream,
+        generation: u64,
+        observations: tokio::sync::mpsc::UnboundedSender<(u64, String)>,
+    ) {
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let mut epoch = None;
+        let mut admitted = false;
+        let mut ready_reported = false;
+        while let Some(request) = connection.accept().await {
+            let (request, mut respond) = request.unwrap();
+            let path = request.uri().path().to_string();
+            let mut body = request.into_body();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+                bytes.extend_from_slice(&chunk);
+            }
+            if path == "/api/nanohost/transport/session/admit" {
+                assert!(!admitted, "exactly one admission per physical connection");
+                admitted = true;
+                assert_eq!(bytes, b"{}");
+                let body = serde_json::json!({
+                    "connectionGeneration": generation, "deploymentId": "deployment-main",
+                    "identityId": "host_00000000-0000-7001-8000-000000000001", "mayCarryWork": true, "role": "authoritative"
+                });
+                let mut response = respond
+                    .send_response(
+                        http::Response::builder()
+                            .status(200)
+                            .header(
+                                crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                            )
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                response
+                    .send_data(bytes::Bytes::from(serde_json::to_vec(&body).unwrap()), true)
+                    .unwrap();
+            } else {
+                assert!(admitted);
+                if path == "/api/nanohost/transport/session/readiness" {
+                    assert!(epoch.is_none(), "exactly one readiness per generation");
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body.as_object().unwrap().len(), 1);
+                    epoch = Some(body["physicalEpoch"].as_str().unwrap().to_string());
+                } else {
+                    // No command or result is supplied: reconnect must not create a Sandbox or launch a worker.
+                    assert!(
+                        path.starts_with("/api/nanohost/transport/effects/")
+                            && !path.ends_with("/result"),
+                        "unexpected effect: {path}"
+                    );
+                    if !ready_reported {
+                        observations
+                            .send((generation, epoch.clone().expect("readiness before work")))
+                            .unwrap();
+                        ready_reported = true;
+                    }
+                }
+                respond
+                    .send_response(
+                        http::Response::builder().status(204).body(()).unwrap(),
+                        true,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    /// A ready Epoch must export terminal invalidation for local credential loss while Core stays offline.
+    #[tokio::test]
+    async fn ready_epoch_without_credentials_exports_terminal_report_while_core_offline() {
+        use crate::nanocore_session::OuterSessionDisposition;
+        use tokio::net::{TcpListener, TcpStream};
+
+        struct FixtureRoot(std::path::PathBuf);
+        impl Drop for FixtureRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "nanohost-ready-credential-loss-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
+        let slots = [
+            inputs.slot_paths.slot_a_secret.clone(),
+            inputs.slot_paths.slot_a_companion.clone(),
+            inputs.slot_paths.slot_b_secret.clone(),
+            inputs.slot_paths.slot_b_companion.clone(),
+        ];
+        let (mut coordinator, _) =
+            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+        let physical_epoch = coordinator.physical_epoch().to_string();
+        let reports = coordinator.fixture_invalidation_reports(&root.0);
+        let (observations, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let host = super::run_sessions(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(host);
+        let (socket, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before admission: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let peer = tokio::spawn(admitted_loopback_core_peer(socket, 1, observations));
+        let first = tokio::select! {
+            result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
+            observation = tokio::time::timeout(Duration::from_secs(5), observed.recv()) => observation.unwrap().unwrap(),
+        };
+        assert!(
+            first == (1, physical_epoch),
+            "actual readiness ACK must precede credential loss"
+        );
+        for path in slots {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => panic!("synthetic credential removal failed"),
+            }
+        }
+        drop(listener);
+        peer.abort();
+        assert!(peer.await.unwrap_err().is_cancelled());
+        assert!(
+            TcpStream::connect(address).await.is_err(),
+            "Core must refuse TCP"
+        );
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let mut terminal = None;
+        for _ in 0..200 {
+            tokio::select! {
+                biased;
+                result = &mut host => {
+                    terminal = Some(result.expect_err("missing credentials must terminate the ready Epoch"));
+                    break;
+                }
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        if terminal.is_none() {
+            // Use only the existing outage test's clock advance, never restore the listener.
+            tokio::time::advance(Duration::from_secs(301)).await;
+            for _ in 0..200 {
+                tokio::select! {
+                    biased;
+                    result = &mut host => {
+                        terminal = Some(result.expect_err("missing credentials must terminate the ready Epoch"));
+                        break;
+                    }
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+        }
+        assert!(tokio::time::Instant::now() - started <= Duration::from_secs(301));
+        tokio::time::resume();
+        assert!(
+            TcpStream::connect(address).await.is_err(),
+            "Core must remain offline"
+        );
+        let reports = std::fs::read_dir(reports)
+            .unwrap()
+            .map(|entry| {
+                serde_json::from_slice::<serde_json::Value>(
+                    &std::fs::read(entry.unwrap().path()).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reports.len(),
+            1,
+            "offline credential loss must export exactly one report"
+        );
+        assert_eq!(reports[0]["trigger"], "terminal-session-failure");
+        assert_eq!(
+            reports[0]["fields"]["readiness"],
+            "last_succeeded=core-acknowledgement"
+        );
+        assert_eq!(reports[0]["complete"], true);
+        assert!(root.0.join("fence-started").is_file());
+        let super::NanoHostRunFailure::OuterSession(failure) =
+            terminal.expect("ready Epoch must terminate without waiting for TCP")
+        else {
+            panic!("expected classified credential failure");
+        };
+        assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
+        assert_eq!(failure.reason(), "outer-session credential unavailable");
+    }
+
     /// Drives production admission, reconnect, readiness, and member supervision over loopback.
     #[tokio::test]
     async fn post_admission_core_outage_over_300s_preserves_nanohost_epoch() {
@@ -2672,81 +2893,6 @@ mod tests {
         let members = coordinator.fixture_invalidation_requester();
         let (observations, mut observed) = tokio::sync::mpsc::unbounded_channel();
 
-        /// Acts as Core authority: each physical connection gets one admission and readiness.
-        async fn core_peer(
-            socket: TcpStream,
-            generation: u64,
-            observations: tokio::sync::mpsc::UnboundedSender<(u64, String)>,
-        ) {
-            let mut connection = h2::server::handshake(socket).await.unwrap();
-            let mut epoch = None;
-            let mut admitted = false;
-            let mut ready_reported = false;
-            while let Some(request) = connection.accept().await {
-                let (request, mut respond) = request.unwrap();
-                let path = request.uri().path().to_string();
-                let mut body = request.into_body();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.unwrap();
-                    body.flow_control().release_capacity(chunk.len()).unwrap();
-                    bytes.extend_from_slice(&chunk);
-                }
-                if path == "/api/nanohost/transport/session/admit" {
-                    assert!(!admitted, "exactly one admission per physical connection");
-                    admitted = true;
-                    assert_eq!(bytes, b"{}");
-                    let body = serde_json::json!({
-                        "connectionGeneration": generation, "deploymentId": "deployment-main",
-                        "identityId": "host_00000000-0000-7001-8000-000000000001", "mayCarryWork": true, "role": "authoritative"
-                    });
-                    let mut response = respond
-                        .send_response(
-                            http::Response::builder()
-                                .status(200)
-                                .header(
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                                    crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
-                                )
-                                .body(())
-                                .unwrap(),
-                            false,
-                        )
-                        .unwrap();
-                    response
-                        .send_data(bytes::Bytes::from(serde_json::to_vec(&body).unwrap()), true)
-                        .unwrap();
-                } else {
-                    assert!(admitted);
-                    if path == "/api/nanohost/transport/session/readiness" {
-                        assert!(epoch.is_none(), "exactly one readiness per generation");
-                        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                        assert_eq!(body.as_object().unwrap().len(), 1);
-                        epoch = Some(body["physicalEpoch"].as_str().unwrap().to_string());
-                    } else {
-                        // No command or result is supplied: reconnect must not create a Sandbox or launch a worker.
-                        assert!(
-                            path.starts_with("/api/nanohost/transport/effects/")
-                                && !path.ends_with("/result"),
-                            "unexpected effect: {path}"
-                        );
-                        if !ready_reported {
-                            observations
-                                .send((generation, epoch.clone().expect("readiness before work")))
-                                .unwrap();
-                            ready_reported = true;
-                        }
-                    }
-                    respond
-                        .send_response(
-                            http::Response::builder().status(204).body(()).unwrap(),
-                            true,
-                        )
-                        .unwrap();
-                }
-            }
-        }
-
         let host = super::run_sessions(
             inputs,
             coordinator,
@@ -2758,7 +2904,7 @@ mod tests {
             result = &mut host => panic!("Host ended before admission: {}", result.unwrap_err()),
             accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
         };
-        let peer = tokio::spawn(core_peer(socket, 1, observations.clone()));
+        let peer = tokio::spawn(admitted_loopback_core_peer(socket, 1, observations.clone()));
         let first = tokio::select! {
             result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
             observation = tokio::time::timeout(Duration::from_secs(5), observed.recv()) => observation.unwrap().unwrap(),
@@ -2800,7 +2946,7 @@ mod tests {
             result = &mut host => panic!("Host ended before successor: {}", result.unwrap_err()),
             accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
         };
-        let peer = tokio::spawn(core_peer(socket, 2, observations));
+        let peer = tokio::spawn(admitted_loopback_core_peer(socket, 2, observations));
         let successor = tokio::select! {
             result = &mut host => panic!("Host ended before successor readiness: {}", result.unwrap_err()),
             observation = tokio::time::timeout(Duration::from_secs(5), observed.recv()) => observation.unwrap().unwrap(),
