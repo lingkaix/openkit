@@ -15,7 +15,8 @@ export const StartTaskModeRequestSchema = z.object({
   input: z.string().min(1),
   /** Narrows eligible workers to this exact Agent without substitution. */
   agentId: z.string().min(1).optional(),
-  modelId: z.string().min(1).optional(),
+  /** Exact logical model selected by the caller; omission adds no replay input. */
+  logicalModelId: z.string().min(1).optional(),
   requestId: RequestIdSchema,
   workerStorageChoice: WorkerEnvironmentStorageChoiceSchema.optional(),
 });

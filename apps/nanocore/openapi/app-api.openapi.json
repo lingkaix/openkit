@@ -126349,7 +126349,7 @@
             "type": "string",
             "minLength": 1
           },
-          "modelId": {
+          "logicalModelId": {
             "type": "string",
             "minLength": 1
           },
@@ -183960,5 +183960,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:097a5fae18fc1f6eb449f6a3819b573a6887cde5ba9be9e8f5754c02403963c4"
+  "x-openkit-source-digest": "sha256:ef5541faf66f1d4e35b5bd8de3abeae93a3daa6fe209f022bd4b2d5f4b94b1c9"
 }

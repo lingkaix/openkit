@@ -3399,12 +3399,12 @@ describe('app api schemas', () => {
     ).toBe(false);
   });
 
-  it('preserves an optional exact Task Agent selector in the shared and operation schemas', () => {
+  it('preserves optional exact Task Agent and logical model selectors in the shared and operation schemas', () => {
     const request = {
       input: 'Implement the focused fix.',
       requestId: '0190f4c8-0000-7000-8000-000000000133',
     };
-    const selector = { agentId: 'agent_selected' };
+    const selector = { agentId: 'agent_selected', logicalModelId: 'openai/gpt-5.2' };
     const scope = {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',

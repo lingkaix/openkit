@@ -2245,7 +2245,7 @@ describe('exact Task Agent selection', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
     };
-    const post = (target: typeof app, choice: { agentId?: string; modelId?: string } = {}) =>
+    const post = (target: typeof app, choice: { agentId?: string; logicalModelId?: string } = {}) =>
       target.request(
         ...operationRequest(
           'task.start',
@@ -2351,17 +2351,25 @@ describe('exact Task Agent selection', () => {
     }
   });
 
-  it.each(['omitted', 'supplied'] as const)(
+  it.each(['omitted', 'supplied Agent', 'supplied Agent and model'] as const)(
     'keeps %s selection and replay identity through duplicate admission and changed readiness',
     async (selector) => {
       const f = await fixture();
-      const choice = selector === 'supplied' ? { agentId: f.selected.id } : {};
-      const expectedAgentId = selector === 'supplied' ? f.selected.id : f.preferred.id;
-      // Fixed canonical bytes make adding a null/default selector observable for old commands.
-      const canonicalInput =
-        selector === 'supplied'
-          ? '{"agentId":"agent_selected","input":"Implement a focused change."}'
-          : '{"input":"Implement a focused change."}';
+      const logicalModelId = 'openai/gpt-5.2';
+      const selectsAgent = selector !== 'omitted';
+      const selectsModel = selector === 'supplied Agent and model';
+      const choice = {
+        ...(selectsAgent ? { agentId: f.selected.id } : {}),
+        ...(selectsModel ? { logicalModelId } : {}),
+      };
+      const expectedAgentId = selectsAgent ? f.selected.id : f.preferred.id;
+      // Fixed canonical bytes detect both the wrong key and a synthesized default on omission.
+      const canonicalInput = {
+        omitted: '{"input":"Implement a focused change."}',
+        'supplied Agent': '{"agentId":"agent_selected","input":"Implement a focused change."}',
+        'supplied Agent and model':
+          '{"agentId":"agent_selected","input":"Implement a focused change.","logicalModelId":"openai/gpt-5.2"}',
+      }[selector];
       const expectedHash = `sha256:${createHash('sha256').update(canonicalInput).digest('hex')}`;
       try {
         const responses = await Promise.all([f.post(f.app, choice), f.post(f.app, choice)]);
@@ -2404,6 +2412,7 @@ describe('exact Task Agent selection', () => {
         expect(f.executor.launches).toBe(0);
 
         // Reopen the durable store with the original Agent unavailable and a different ready supply.
+        await shutdownControlStoreWorkerClient();
         const remaining = createTestAgentSetup({ agentId: 'agent_replacement' }).manifest;
         const reloaded = await createDemoStore({ dataRoot: f.dataRoot });
         const restarted = f.makeApp(reloaded, [remaining]);
@@ -2411,10 +2420,11 @@ describe('exact Task Agent selection', () => {
         const replay = await f.post(restarted, choice);
         expect(replay.status, await replay.clone().text()).toBe(202);
         expect(StartTaskModeResponseSchema.parse(await replay.json()).turn).toEqual(turn);
-        const changedSelectors =
-          selector === 'supplied'
-            ? [{}, { agentId: remaining.id }]
-            : [{ agentId: expectedAgentId }];
+        const changedSelectors: (typeof choice)[] = selectsAgent
+          ? [{}, { agentId: remaining.id }]
+          : [{ agentId: expectedAgentId }];
+        changedSelectors.push({ ...choice, logicalModelId: 'other-model' });
+        if (selectsModel) changedSelectors.push({ agentId: f.selected.id });
         for (const changed of changedSelectors) {
           const conflict = await f.post(restarted, changed);
           expect(conflict.status, await conflict.clone().text()).toBe(409);
@@ -2511,7 +2521,7 @@ describe('exact Task Agent selection', () => {
       const before = f.effects();
       const response = await f.post(f.app, {
         agentId: f.selected.id,
-        modelId: 'other-model',
+        logicalModelId: 'other-model',
       });
       expect(response.status, await response.clone().text()).toBe(400);
       expect(await response.json()).toMatchObject({ code: 'model_not_supported_by_agent' });
@@ -2584,7 +2594,7 @@ describe('exact Task Agent selection', () => {
         ]),
         providerCredentialResolver: () => null,
       });
-      const response = await f.post(app, { agentId: selected.id, modelId: healthyModelId });
+      const response = await f.post(app, { agentId: selected.id, logicalModelId: healthyModelId });
       expect(response.status, await response.clone().text()).toBe(202);
       const { turn } = StartTaskModeResponseSchema.parse(await response.json());
       expect(turn).toMatchObject({ agentId: selected.id, status: 'pending' });
@@ -2665,7 +2675,10 @@ describe('exact Task Agent selection', () => {
         providerCredentialResolver: () => null,
       });
       const before = f.effects();
-      const response = await f.post(app, { agentId: selected.id, modelId: unavailableModelId });
+      const response = await f.post(app, {
+        agentId: selected.id,
+        logicalModelId: unavailableModelId,
+      });
       expect(response.status, await response.clone().text()).toBe(409);
       expect(knowledge).not.toHaveBeenCalled();
       expect(await response.json()).toMatchObject({ code: 'task_mode_not_delegated' });
