@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Worker as NativeWorker, WorkerOptions } from 'node:worker_threads';
-import { isRecord } from '@openkit/protocol';
+import { allocateEntityId, isRecord } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
@@ -31,7 +31,7 @@ import {
 import { stageSchedulerStartInput } from './scheduler-input-staging.js';
 import { workerStorageWorkSlotRef } from './worker-governance-turn-executor.js';
 import {
-  activateWorkerStorageAttachment as seedAttachedStorage,
+  getWorkerStoragePlacement,
   createWorkerStorageBinding as seedStorageBinding,
 } from './worker-storage-binding-records.js';
 import {
@@ -193,15 +193,16 @@ async function admitAttachmentFixture(
   } finally {
     workspace.sqlite.close();
   }
+  const turnId = allocateEntityId('tu');
   const entry = await createTestQueueEntry(coreDb, {
     workspaceId: input.workspaceId,
     threadId: testEntityId('th', input.threadId),
     backendId: 'nanohost',
-    queueEntryId: `queue-attachment-fixture-${input.threadId}`,
+    queueEntryId: `queue-attachment-fixture-${turnId}`,
     requestedAgentId: 'agent_worker',
     text: 'Prepare an attachment for the original Workspace.',
     triggerActor: { kind: 'user', id: ownerUserId },
-    turnId: testEntityId('tu', input.threadId),
+    turnId,
   });
   const attempt = createSchedulerExecutionAttempt(coreDb, {
     entry,
@@ -213,7 +214,7 @@ async function admitAttachmentFixture(
     read: value.owner.read,
     write: value.owner.writeStorageAttachment,
     placement: {
-      createOperationId: `fixture-create-${input.threadId}`,
+      createOperationId: `fixture-create-${turnId}`,
       createPayloadDigest: `sha256:${'a'.repeat(64)}`,
       createPrincipalRef: 'fixture-original-principal',
       createDeadline: '2099-09-10T01:00:00.000Z',
@@ -542,12 +543,12 @@ describe('Worker storage bindings', () => {
   it('preserves an attached shared work slot when the native owner admits its next contributor', async () => {
     const coreDb = await createCoreDb();
     try {
-      const { reserved } = await createHeldBinding(
+      const { reserved, activate } = await createHeldBinding(
         coreDb,
         reservation(undefined, 'shared-owner'),
         'sandbox_shared_owner'
       );
-      const attached = seedAttachedStorage(bindingDb(coreDb), {
+      const attached = await activate({
         attachmentGeneration: reserved.attachmentGeneration,
         expectedRevision: reserved.revision,
         sandboxBindingRef: 'sandbox_shared_owner',
@@ -749,13 +750,13 @@ describe('Worker storage bindings', () => {
   it('authorizes only the exact selected revision attached to a replaced Sandbox', async () => {
     const coreDb = await createCoreDb();
     try {
-      const { reserved } = await createHeldBinding(coreDb, {
+      const { reserved, activate } = await createHeldBinding(coreDb, {
         ...reservation(),
         agentSessionId: 'session_1',
         threadId: 'thread_1',
       });
       const binding = reserved;
-      const attached = seedAttachedStorage(bindingDb(coreDb), {
+      const attached = await activate({
         attachmentGeneration: reserved.attachmentGeneration,
         expectedRevision: reserved.revision,
         sandboxBindingRef: 'sandbox_1',
@@ -1168,25 +1169,50 @@ describe('Worker storage bindings', () => {
         targets: first.targets.map((target) => ({ ...target, initialized: true })),
       });
       const idle = await qualifiedRetirementFixture(attached);
-      const successor = await attachment.reserve({
+      const successorInput = {
         ...selection(idle),
         agentSessionId: 'session_2',
         runtimeTargetId: 'target_1',
         threadId: 'thread_2',
+      };
+      const successorAttachment = await admitAttachmentFixture(coreDb, successorInput, 'sandbox_2');
+      expect(successorAttachment.owner.attemptId).not.toBe(attachment.owner.attemptId);
+      expect(
+        requireSchedulerExecutionAttempt(coreDb, successorAttachment.owner.attemptId).queueEntryId
+      ).not.toBe(requireSchedulerExecutionAttempt(coreDb, attachment.owner.attemptId).queueEntryId);
+      expect(successorAttachment.owner.placement!.createOperationId).not.toBe(
+        attachment.owner.placement!.createOperationId
+      );
+      expect(successorAttachment.owner.placement!.projection.sandboxBindingRef).toBe('sandbox_2');
+      const successor = await successorAttachment.reserve(successorInput);
+      expect(
+        getWorkerStoragePlacement(bindingDb(coreDb), {
+          createAttemptId: successorAttachment.owner.attemptId,
+        })
+      ).toMatchObject({
+        storageRef: successor.storageRef,
+        writerGeneration: successor.attachmentGeneration,
+        createOperationId: successorAttachment.owner.placement!.createOperationId,
       });
       expect(successor.attachmentGeneration).toBe(first.attachmentGeneration + 1);
       expect(successor.contributors).toHaveLength(first.contributors.length + 1);
       expect(successor.currentWorkSlotRef).not.toBe(first.currentWorkSlotRef);
-      await expect(
-        attachment.reserve({
-          ...selection(successor),
-          agentSessionId: 'session_3',
-          reuseWorkSlotRef: first.currentWorkSlotRef!,
-          runtimeTargetId: 'target_1',
-          threadId: 'thread_3',
-        })
-      ).rejects.toThrow('already has an attachment');
-      const successorAttached = await attachment.activate({
+      const blockedInput = {
+        ...selection(successor),
+        agentSessionId: 'session_blocked',
+        reuseWorkSlotRef: first.currentWorkSlotRef!,
+        runtimeTargetId: 'target_1',
+        threadId: 'thread_blocked',
+      };
+      const blockedAttachment = await admitAttachmentFixture(
+        coreDb,
+        blockedInput,
+        'sandbox_blocked'
+      );
+      await expect(blockedAttachment.reserve(blockedInput)).rejects.toThrow(
+        'already has an attachment'
+      );
+      const successorAttached = await successorAttachment.activate({
         attachmentGeneration: successor.attachmentGeneration,
         expectedRevision: successor.revision,
         sandboxBindingRef: 'sandbox_2',
@@ -1194,12 +1220,37 @@ describe('Worker storage bindings', () => {
         targets: successor.targets.map((target) => ({ ...target, initialized: true })),
       });
       const successorIdle = await qualifiedRetirementFixture(successorAttached);
-      const transferred = await attachment.reserve({
+      const transferredInput = {
         ...selection(successorIdle),
         agentSessionId: 'session_3',
         reuseWorkSlotRef: first.currentWorkSlotRef!,
         runtimeTargetId: 'target_1',
         threadId: 'thread_3',
+      };
+      const transferredAttachment = await admitAttachmentFixture(
+        coreDb,
+        transferredInput,
+        'sandbox_3'
+      );
+      expect(transferredAttachment.owner.attemptId).not.toBe(successorAttachment.owner.attemptId);
+      expect(
+        requireSchedulerExecutionAttempt(coreDb, transferredAttachment.owner.attemptId).queueEntryId
+      ).not.toBe(
+        requireSchedulerExecutionAttempt(coreDb, successorAttachment.owner.attemptId).queueEntryId
+      );
+      expect(transferredAttachment.owner.placement!.createOperationId).not.toBe(
+        successorAttachment.owner.placement!.createOperationId
+      );
+      expect(transferredAttachment.owner.placement!.projection.sandboxBindingRef).toBe('sandbox_3');
+      const transferred = await transferredAttachment.reserve(transferredInput);
+      expect(
+        getWorkerStoragePlacement(bindingDb(coreDb), {
+          createAttemptId: transferredAttachment.owner.attemptId,
+        })
+      ).toMatchObject({
+        storageRef: transferred.storageRef,
+        writerGeneration: transferred.attachmentGeneration,
+        createOperationId: transferredAttachment.owner.placement!.createOperationId,
       });
       expect(transferred.currentWorkSlotRef).toBe(first.currentWorkSlotRef);
       expect(
@@ -1303,12 +1354,41 @@ describe('Worker storage bindings', () => {
         targets: [{ target: '/workspace' }, { target: '/data' }],
       };
 
-      const changed = await attachment.reserve({
+      const changedInput = {
         ...selection(idle),
         agentSessionId: 'session_after_image_change',
         expectedRevision: idle.revision,
         layout: changedLayout,
         runtimeTargetId: 'target_1',
+      };
+      const successorAttachment = await admitAttachmentFixture(
+        coreDb,
+        changedInput,
+        'sandbox_after_image_change'
+      );
+      const originalAttempt = requireSchedulerExecutionAttempt(coreDb, attachment.owner.attemptId);
+      const successorAttempt = requireSchedulerExecutionAttempt(
+        coreDb,
+        successorAttachment.owner.attemptId
+      );
+      expect(successorAttempt.attemptId).not.toBe(originalAttempt.attemptId);
+      expect(successorAttempt.threadId).toBe(originalAttempt.threadId);
+      expect(successorAttempt.queueEntryId).not.toBe(originalAttempt.queueEntryId);
+      expect(successorAttachment.owner.placement!.createOperationId).not.toBe(
+        attachment.owner.placement!.createOperationId
+      );
+      expect(successorAttachment.owner.placement!.projection.sandboxBindingRef).toBe(
+        'sandbox_after_image_change'
+      );
+      const changed = await successorAttachment.reserve(changedInput);
+      expect(
+        getWorkerStoragePlacement(bindingDb(coreDb), {
+          createAttemptId: successorAttempt.attemptId,
+        })
+      ).toMatchObject({
+        storageRef: changed.storageRef,
+        writerGeneration: changed.attachmentGeneration,
+        createOperationId: successorAttachment.owner.placement!.createOperationId,
       });
       expect(changed.layout.targets).toEqual([{ target: '/data' }, { target: '/workspace' }]);
       expect(changed.targets).toEqual([
@@ -1317,7 +1397,7 @@ describe('Worker storage bindings', () => {
         expect.objectContaining({ active: true, initialized: true, target: '/workspace' }),
       ]);
 
-      const attached = await attachment.activate({
+      const attached = await successorAttachment.activate({
         attachmentGeneration: changed.attachmentGeneration,
         expectedRevision: changed.revision,
         sandboxBindingRef: 'sandbox_after_image_change',
