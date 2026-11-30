@@ -1606,20 +1606,21 @@ impl NanoHostOpenShellClient {
     ) -> Result<WorkerBootstrapMonitor, EpochFault> {
         request.validate()?;
         let WorkerBootstrapRequest {
-            sandbox_id: _,
+            sandbox_id,
             request_id,
             sandbox_integration_binding_ref: _,
             sandbox_binding_ref: _,
         } = request;
         let _request_id = request_id;
         let client = self.connected()?;
-        // Physical address admission is monotone for the Epoch: an ambiguous Start
-        // requires recycle, not a new request ID or a dropped caller future.
+        // Physical native-ID admission is monotone for the Epoch. A reused name
+        // is a different object only with a new native ID; caller loss, monitor
+        // cleanup, and deletion never reset the old object's Start admission.
         if !self
             .worker_bootstrap_started
             .lock()
             .map_err(|_| EpochFault::IdentityMismatch)?
-            .insert(("default".to_owned(), sandbox_name.to_owned()))
+            .insert(("default".to_owned(), sandbox_id))
         {
             return Err(EpochFault::IdentityMismatch);
         }
@@ -2386,7 +2387,7 @@ pub(crate) mod tests {
         ReadinessFailure, TypedOpenShellLifecycleClient, WorkerBootstrapMonitor,
         classify_ready_observation, monitor_worker_bootstrap, storage_driver_config,
     };
-    use crate::epoch_coordinator::CreateCertaintyLossPoint;
+    use crate::epoch_coordinator::{CreateCertaintyLossPoint, EpochFault};
     use crate::persistent_volume::StorageMount;
 
     /// Exact fixed worker-entry vocabulary accepted from stdout.
@@ -2607,6 +2608,7 @@ pub(crate) mod tests {
             let mut connection = h2::server::handshake(socket).await.unwrap();
             let mut handlers = tokio::task::JoinSet::new();
             let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let physical_creates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             loop {
                 tokio::select! {
                     completion = handlers.join_next(), if !handlers.is_empty() => {
@@ -2618,6 +2620,7 @@ pub(crate) mod tests {
                         let method = request.uri().path().rsplit('/').next().unwrap().to_string();
                         let observed = observed.clone();
                         let deleted = deleted.clone();
+                        let physical_creates = physical_creates.clone();
                         let original = original.clone();
                         let observation = visible.clone();
                         let delete_reply = release_deletion.clone();
@@ -2677,7 +2680,26 @@ pub(crate) mod tests {
                                 assert_eq!(bytes, expected, "inventory must keep the original workspace on every page");
                             }
                             let next_page = bytes.windows(9).any(|window| window == b"next-page");
+                            if case == "same-name-recreate" && method == "ExecSandbox" {
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x0a), [b"sandbox-one".as_slice()]);
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x62), [fixture_proto_field(0x0a, b"default").as_slice()]);
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x12), [b"/usr/local/bin/openkit-worker-shim".as_slice()]);
+                            }
                             observed.lock().unwrap().push((method.clone(), bytes));
+                            if case == "same-name-recreate" && method == "ExecSandbox" {
+                                assert!(!deleted.load(std::sync::atomic::Ordering::SeqCst), "Start must target a present physical object");
+                                let mut stream = respond.send_response(http::Response::builder().status(200)
+                                    .header("content-type", "application/grpc").body(()).unwrap(), false).unwrap();
+                                // Pinned ExecSandboxEvent.stdout(1).data(1); retain the live monitor stream.
+                                let payload = fixture_proto_field(0x0a, &fixture_proto_field(0x0a, WORKER_ENTRY_MARKER));
+                                let mut frame = vec![0];
+                                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                frame.extend(payload);
+                                stream.send_data(bytes::Bytes::from(frame), false).unwrap();
+                                std::future::pending::<()>().await;
+                                drop(stream);
+                                return;
+                            }
                             let duplicate_delete = case == "incarnation-delete-held" && method == "DeleteSandbox"
                                 && observed.lock().unwrap().iter().filter(|(method, _)| method == "DeleteSandbox").count() > 1;
                             if case == "incarnation-delete-held" && method == "DeleteSandbox" && !duplicate_delete {
@@ -2703,7 +2725,20 @@ pub(crate) mod tests {
                                 || (method == "GetSandbox" && !absent && case == "ready-stalled") {
                                 std::future::pending::<()>().await;
                             }
+                            let current_physical_id = if physical_creates.load(std::sync::atomic::Ordering::SeqCst) == 1 { "native-a" } else { "native-b" };
                             let (code, payload) = match method.as_str() {
+                                "CreateSandbox" if case == "same-name-recreate" => {
+                                    let count = physical_creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                    assert!(count <= 2);
+                                    deleted.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    ("0", sandbox_response(if count == 1 { "native-a" } else { "native-b" }, "sandbox-one", 2))
+                                },
+                                "GetSandbox" if case == "same-name-recreate" && absent => ("5", Vec::new()),
+                                "GetSandbox" if case == "same-name-recreate" => ("0", sandbox_response(current_physical_id, "sandbox-one", 2)),
+                                "DeleteSandbox" if case == "same-name-recreate" => {
+                                    deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    ("0", [vec![0x10, 1], fixture_proto_field(0x1a, current_physical_id.as_bytes())].concat())
+                                },
                                 "ListSandboxes" if case == "incarnation-create-held" && materialization == 0 => ("0", Vec::new()),
                                 "ListSandboxes" if incarnation && !next_page => ("0", fixture_proto_field(0x12, b"next-page")),
                                 "ListSandboxes" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
@@ -2871,6 +2906,46 @@ pub(crate) mod tests {
                     receiver.peer.abort();
                     let _ = receiver.peer.await;
                 });
+        });
+    }
+
+    /// A reused address is not physical identity; each SDK native ID gets exactly one Start.
+    #[test]
+    fn carrier_reused_name_starts_each_physical_sandbox_once() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let (sdk, receiver) = create_gateway_fixture("same-name-recreate").await;
+                let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                client.fixture_client(sdk);
+                let spec = || openshell_sdk::SandboxSpec { name: Some("sandbox-one".into()), image: Some("fixture-image".into()), ..Default::default() };
+                let bootstrap = |id: &str, request: &str| super::WorkerBootstrapRequest {
+                    sandbox_id: id.into(), request_id: request.into(),
+                    sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                    sandbox_binding_ref: "fixture-sandbox-binding".into(),
+                };
+                let first = client.create_sandbox(spec(), SandboxPolicy::default(), "first-create", &[]).await.unwrap();
+                let first_monitor = client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "first-start"), &first.name).await.unwrap();
+                assert!(first_monitor.is_live());
+                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "duplicate-start"), &first.name).await, Err(EpochFault::IdentityMismatch)));
+                client.delete_sandbox(&first.name, Some(&first.id), Duration::from_secs(5)).await.unwrap();
+                assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["CreateSandbox", "GetSandbox", "ExecSandbox", "DeleteSandbox", "GetSandbox"], "Delete acknowledgement must be followed by the independent exact Get");
+                first_monitor.discard_after_sandbox_deletion();
+                let before_old = receiver.calls.lock().unwrap().len();
+                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "old-object-after-delete"), &first.name).await, Err(EpochFault::IdentityMismatch)), "deletion or monitor cleanup cannot reset the old object's Start admission");
+                assert_eq!(receiver.calls.lock().unwrap().len(), before_old);
+                let second = client.create_sandbox(spec(), SandboxPolicy::default(), "second-create", &[]).await.unwrap();
+                assert_eq!(second.name, first.name);
+                assert_ne!(second.id, first.id);
+                let second_monitor = client.exec_sandbox_worker_bootstrap(bootstrap(&second.id, "second-start"), &second.name).await;
+                assert!(second_monitor.is_ok(), "a new physical Sandbox must get its first Start even when its name is reused");
+                let second_monitor = second_monitor.unwrap();
+                assert!(second_monitor.is_live());
+                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&second.id, "second-duplicate"), &second.name).await, Err(EpochFault::IdentityMismatch)));
+                let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+                assert_eq!(methods, ["CreateSandbox", "GetSandbox", "ExecSandbox", "DeleteSandbox", "GetSandbox", "CreateSandbox", "GetSandbox", "ExecSandbox"]);
+                drop(second_monitor);
+                receiver.peer.abort(); let _ = receiver.peer.await;
+            });
         });
     }
 
