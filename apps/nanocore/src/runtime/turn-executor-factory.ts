@@ -178,6 +178,7 @@ import {
 } from './nanohost-compatibility.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostSandboxCreatePayloadDigest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import {
@@ -310,6 +311,11 @@ import {
 } from './worker-governance-turn-executor.js';
 import { requireMatchingWorkerReleaseIdentity } from './worker-release-identity.js';
 import {
+  projectWorkerStorageResult,
+  type WorkerStoragePlacementRecord,
+  type WorkerStorageReservationProjection,
+} from './worker-storage-binding-records.js';
+import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
@@ -319,6 +325,7 @@ import {
   getWorkerStorageBindingForSandbox,
   listWorkerStorageBindings,
   markWorkerStorageAttachmentUnknown,
+  readOriginalWorkerStorageAttachment,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   resolveWorkerStorageWorkSlotRef,
@@ -5545,7 +5552,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
   }
 
-  /** Acquires or builds the immutable image and creates the exact NanoHost sandbox. */
+  /** Holds original-attempt recovery before fresh input, freezes Create before reservation, and proposes only the exact FULL-acknowledged command through the existing effect admission. */
   public async materialize(
     environmentPackage: AgentEnvironmentPackage,
     context: WorkerGovernanceMaterializationContext = { workspaceRoots: [] }
@@ -5558,6 +5565,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new WorkerStorageBindingError(
         'authorization_denied',
         'Worker materialization requires its current open admission.'
+      );
+    const originalAttachment = this.readNanoHost((native) =>
+      readOriginalWorkerStorageAttachment(native, attemptId)
+    );
+    const liveMaterialization = this.sessions.get(environmentPackage.snapshotId);
+    if (
+      originalAttachment &&
+      (!liveMaterialization ||
+        liveMaterialization.attemptId !== attemptId ||
+        liveMaterialization.sharedHarness.sandbox.sandboxRuntimeId !==
+          originalAttachment.placement.sandboxRuntimeId)
+    )
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Original Create reservation requires inspection; readback grants no first delivery.'
       );
     const image = environmentPackage.runtime.image;
     const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
@@ -5808,8 +5830,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       sharedSandbox.workerStorageBinding = admitted;
     }
     if (!sharedSandbox) {
+      const sandboxId = nanoHostSandboxId(sandboxCompatibilityKey);
+      const preparedCreate: {
+        request?: NanoHostSessionEffectRequest;
+        placement?: NonNullable<AdmittedWorkerStorageAttachment['placement']>;
+        assertCurrent?: () => void;
+      } = {};
       let storageBinding: WorkerStorageBinding;
       let attachment: AdmittedWorkerStorageAttachment | undefined;
+      let createPlacement: WorkerStoragePlacementRecord | undefined;
       try {
         attachment = this.storageAttachmentAdmission(
           identity,
@@ -5827,9 +5856,90 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           connectionGeneration: attachment.target.connectionGeneration,
           physicalEpoch: originPhysicalEpoch,
         });
+        preparedCreate.assertCurrent = () => acceptedProvider.assertCurrent();
+        const prepareCreate = (storage: WorkerStorageReservationProjection) => {
+          acceptedProvider.assertCurrent();
+          if (preparedCreate.request)
+            throw new Error('Original Create command was already prepared.');
+          if (
+            environmentPackage.credentials.declarations.filter(
+              (item) => item.visibility === 'runtime-file'
+            ).length !== runtimeCredentialBindings.length
+          )
+            throw new Error('New Sandbox requires every declared credential file binding.');
+          const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+          const deadlineUnixMs = Math.min(
+            Date.now() + 300_000,
+            attempt.phase === 'open' && attempt.deadline !== null
+              ? Date.parse(attempt.deadline)
+              : Infinity
+          );
+          if (!Number.isSafeInteger(deadlineUnixMs) || deadlineUnixMs <= Date.now())
+            throw new Error('Original Create deadline is unavailable.');
+          const predecessor = readReleasedSandboxRefusalPredecessor(
+            this.coreDb,
+            attempt,
+            attemptId
+          );
+          const sandboxIdentity = predecessor
+            ? createHash('sha256').update(attemptId).digest('hex').slice(0, 24)
+            : sandboxCompatibilityKey.slice(0, 24);
+          const maxActiveTurns = this.configuredActiveTurnCapacity();
+          const request = structuredClone(
+            createNanoHostEffectRequest(identity, attemptId, 'sandbox.create', {
+              credentialBindings: runtimeCredentialBindings,
+              environment: {},
+              imageDigest,
+              attemptId,
+              policyIntent: {
+                additionalFilesystemGrants:
+                  openShellFilesystemGrantsFromPackagePolicy(environmentPackage),
+                additionalNetworkEndpoints:
+                  openShellNetworkEndpointsFromPackagePolicy(environmentPackage),
+              },
+              sandboxId,
+              storage,
+            })
+          );
+          if (!request.input || !request.requestId)
+            throw new Error('Original Create command has no identity.');
+          preparedCreate.request = request;
+          preparedCreate.placement = {
+            createOperationId: request.requestId,
+            createPayloadDigest: nanoHostSandboxCreatePayloadDigest(request.input),
+            createDeadline: new Date(deadlineUnixMs).toISOString(),
+            providerRequestUuid: null,
+            providerGatewayRef: acceptedProvider.providerGatewayRef,
+            providerWorkspace: acceptedProvider.providerWorkspace,
+            providerMappingVersion: acceptedProvider.providerMappingVersion,
+            createPrincipalRef: acceptedProvider.createPrincipalRef,
+            projection: {
+              sandboxBindingRef:
+                context.sandboxBindingRef ??
+                `sandbox-binding-${sandboxCompatibilityKey.slice(0, 24)}`,
+              sandboxIntegrationBindingRef: `integration-binding-${sandboxIdentity}`,
+              // Canonical v1 stores a typed digest; occupied reuse/cleanup must align legacy raw-key consumers before qualification (#951).
+              sandboxCompatibilityKey: `sha256:${sandboxCompatibilityKey}`,
+              imageDigest,
+              environmentClass: 'shared-worker',
+              // Preserve the existing Sandbox bounds, frozen before the Native claim (#951).
+              maxOpenSessions: Math.max(64, maxActiveTurns),
+              maxHarnesses: 8,
+              maxActiveTurns,
+            },
+          };
+        };
         const originalAttachment = attachment;
         attachment = {
           ...originalAttachment,
+          get placement() {
+            if (!preparedCreate.placement)
+              throw new WorkerStorageBindingError(
+                'authorization_denied',
+                'Original Create command has not been prepared.'
+              );
+            return preparedCreate.placement;
+          },
           write: (input, authority) =>
             originalAttachment.write(input, {
               ...authority,
@@ -5858,6 +5968,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                       : choice.expectedRevision,
                   ...(choice.goalId === undefined ? {} : { goalId: choice.goalId }),
                   layout: imageInspection.layout,
+                  prepareCreate,
                   purpose: choice.purpose,
                   responsibleUserId,
                   ...(choice.reuseWorkSlotRef ? { reuseWorkSlotRef: choice.reuseWorkSlotRef } : {}),
@@ -5877,6 +5988,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   deploymentId: identity.deploymentId,
                   ...(choice?.kind === 'fresh' ? { goalId: choice.goalId } : {}),
                   layout: imageInspection.layout,
+                  prepareCreate,
                   purpose: 'work',
                   responsibleUserId,
                   runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
@@ -5886,12 +5998,47 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 },
                 attachment
               );
+        const request = preparedCreate.request;
+        const facts = preparedCreate.placement;
+        if (!request?.input || !facts || !preparedCreate.assertCurrent)
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'Original reservation readback cannot prepare another first Create.'
+          );
+        if (!isDeepStrictEqual(projectWorkerStorageResult(storageBinding), request.input.storage))
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'FULL storage result differs from the frozen Create command.'
+          );
+        const original = this.readNanoHost((native) =>
+          readOriginalWorkerStorageAttachment(native, attemptId)
+        );
+        if (
+          !original ||
+          original.binding.state !== 'reserved' ||
+          !isDeepStrictEqual(original.storage, request.input.storage) ||
+          original.placement.providerNativeId !== null ||
+          original.placement.createOperationId !== request.requestId ||
+          original.placement.createPayloadDigest !== facts.createPayloadDigest ||
+          original.placement.createDeadline !== facts.createDeadline ||
+          original.placement.providerRequestUuid !== facts.providerRequestUuid ||
+          original.placement.providerGatewayRef !== facts.providerGatewayRef ||
+          original.placement.providerWorkspace !== facts.providerWorkspace ||
+          original.placement.createPrincipalRef !== facts.createPrincipalRef ||
+          original.placement.runtimeTargetId !== requireNanoHostRuntimeTargetId(identity) ||
+          original.placement.originHostEpochId !== originPhysicalEpoch
+        )
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'FULL reservation has no matching original Create claim.'
+          );
+        createPlacement = original.placement;
+        preparedCreate.assertCurrent();
       } catch (error) {
         this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
         throw error;
       }
-      // No Host writer has started. A post-ACK refusal releases this exact reservation,
-      // outside the effect catch that conservatively marks uncertain contact unknown.
+      // Neither a pre-contact refusal nor readback closes original ingress; keep the committed claim held.
       try {
         if (!storageBinding.contributors.every(authorizeContributor)) {
           throw new WorkerStorageBindingError(
@@ -5901,48 +6048,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
       } catch (error) {
         this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
-        await releaseWorkerStorageAttachment(
-          this.coreDb,
-          {
-            attachmentGeneration: storageBinding.attachmentGeneration,
-            cleanupProved: true,
-            expectedRevision: storageBinding.revision,
-            storageRef: storageBinding.storageRef,
-          },
-          this.storageTransitionWriter()
-        );
         throw error;
       }
-      const sandboxId = nanoHostSandboxId(sandboxCompatibilityKey);
+      const request = preparedCreate.request;
+      const facts = preparedCreate.placement;
+      const assertCurrent = preparedCreate.assertCurrent;
+      if (!request?.input || !facts || !assertCurrent || !createPlacement)
+        this.unavailableNanoHostRuntime();
       let sandboxResult: Record<string, unknown>;
       try {
-        if (
-          environmentPackage.credentials.declarations.filter(
-            (item) => item.visibility === 'runtime-file'
-          ).length !== runtimeCredentialBindings.length
-        )
-          throw new Error('New Sandbox requires every declared credential file binding.');
-        sandboxResult = await this.effect(identity, attemptId, 'sandbox.create', {
-          credentialBindings: runtimeCredentialBindings,
-          environment: {},
-          imageDigest,
-          attemptId: attemptId,
-          policyIntent: {
-            additionalFilesystemGrants:
-              openShellFilesystemGrantsFromPackagePolicy(environmentPackage),
-            additionalNetworkEndpoints:
-              openShellNetworkEndpointsFromPackagePolicy(environmentPackage),
-          },
-          sandboxId,
-          storage: {
-            attachmentGeneration: storageBinding.attachmentGeneration,
-            layoutDigest: storageBinding.layoutDigest,
-            scopeDigest: storageBinding.scopeDigest,
-            storageRef: storageBinding.storageRef,
-            targets: storageBinding.targets
-              .filter(({ active }) => active)
-              .map(({ target, volumeRef }) => ({ target, volumeRef })),
-          },
+        assertCurrent();
+        sandboxResult = await this.effect(identity, attemptId, 'sandbox.create', request.input, {
+          placement: createPlacement,
+          assertCurrent,
         });
       } catch (error) {
         await markWorkerStorageAttachmentUnknown(
@@ -5979,25 +6097,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         },
         attachment
       );
-      const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
-      const predecessor = readReleasedSandboxRefusalPredecessor(this.coreDb, attempt, attemptId);
-      const sandboxIdentity = predecessor
-        ? createHash('sha256').update(attemptId).digest('hex').slice(0, 24)
-        : sandboxCompatibilityKey.slice(0, 24);
       sharedSandbox = {
         bridgeOpen: false,
         providerComparisonValues: {},
         writerCleanupProved: false,
         imageDigest,
-        maxActiveTurns: this.configuredActiveTurnCapacity(),
+        maxActiveTurns: facts.projection.maxActiveTurns,
         originPhysicalEpoch,
         runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
-        sandboxBindingRef:
-          context.sandboxBindingRef ?? `sandbox-binding-${sandboxCompatibilityKey.slice(0, 24)}`,
+        sandboxBindingRef: facts.projection.sandboxBindingRef,
         sandboxId,
         sandboxCompatibilityKey,
-        sandboxIntegrationBindingRef: `integration-binding-${sandboxIdentity}`,
-        sandboxRuntimeId: `sandbox-runtime-${sandboxIdentity}`,
+        sandboxIntegrationBindingRef: facts.projection.sandboxIntegrationBindingRef,
+        sandboxRuntimeId: createPlacement.sandboxRuntimeId,
         workerStorageBinding: attachedStorage,
       };
       evidence.push(
@@ -9401,13 +9513,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     this.idleCleanup.onCommit();
   }
 
-  /** Dispatches one fixed effect with an identity derived from durable lineage. */
+  /** Dispatches through the original journal grant; Create requires its exact committed record, unchanged P, captured currentness check and remaining original deadline. */
   private async effect(
     identity: WorkerGovernanceBackendSessionIdentity,
     attemptId: string,
     operation: NanoHostEffectOperation,
     input: Readonly<Record<string, unknown>>,
-    retiringSandboxOrigin?: string,
+    origin?:
+      | string
+      | {
+          readonly placement: WorkerStoragePlacementRecord;
+          readonly assertCurrent: () => void;
+        },
     signal?: AbortSignal,
     predecessor?: ExecutionCandidate,
     recheckAuthority?: (() => Promise<void>) | NanoHostSessionEffectRequest['beforeDelivery'],
@@ -9419,6 +9536,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!this.sessionDispatch) {
       throw new Error('NanoHost fixed-effect dispatcher is not configured.');
     }
+    const originalCreate = origin !== null && typeof origin === 'object' ? origin : undefined;
+    const retiringSandboxOrigin = typeof origin === 'string' ? origin : undefined;
+    if ((operation === 'sandbox.create') !== (originalCreate !== undefined))
+      throw new Error('Sandbox Create requires its original committed placement.');
+    const assertCreateCurrent = () => {
+      originalCreate?.assertCurrent();
+      if (originalCreate && Date.now() >= Date.parse(originalCreate.placement.createDeadline))
+        throw new WorkerStorageBindingError('storage_fenced', 'Original Create deadline expired.');
+    };
+    assertCreateCurrent();
     const servingArtifact = operation === 'file.export' && input.purpose === 'artifact-submission';
     const originPhysicalEpoch =
       retiringSandboxOrigin ??
@@ -9434,7 +9561,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     ) {
       throw new Error('NanoHost retiring Sandbox physical Epoch is no longer current.');
     }
-    const request = createNanoHostEffectRequest(identity, attemptId, operation, input);
+    const request = createNanoHostEffectRequest(
+      identity,
+      attemptId,
+      operation,
+      input,
+      originalCreate?.placement
+    );
+    if (
+      originalCreate &&
+      (originalCreate.placement.createAttemptId !== attemptId ||
+        originalCreate.placement.createOperationId !== request.requestId ||
+        originalCreate.placement.createPayloadDigest !==
+          nanoHostSandboxCreatePayloadDigest(input) ||
+        originalCreate.placement.originHostEpochId !== originPhysicalEpoch ||
+        originalCreate.placement.runtimeTargetId !== identity.runtimeTargetId)
+    )
+      throw new WorkerStorageBindingError('storage_fenced', 'Original Create command changed.');
     const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
     const tracksPreparation =
       attempt.phase === 'open' &&
@@ -9446,6 +9589,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           operationId: request.requestId!,
         })
       : null;
+    assertCreateCurrent();
     const readCleanupTarget = () =>
       operation === 'bridge.close' || operation === 'sandbox.delete'
         ? (this.readNanoHost(({ sqlite }) =>
@@ -9476,8 +9620,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       : null;
     admittedDb?.sqlite.close();
     const deadlineUnixMs = Math.min(
-      Date.now() +
-        (operation === 'image.acquire' || operation === 'image.build' ? 900_000 : 300_000),
+      originalCreate
+        ? Date.parse(originalCreate.placement.createDeadline)
+        : Date.now() +
+            (operation === 'image.acquire' || operation === 'image.build' ? 900_000 : 300_000),
       attempt.phase === 'open' && attempt.deadline !== null
         ? Date.parse(attempt.deadline)
         : Infinity
@@ -9625,6 +9771,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
       return () => {
         effectSignal.throwIfAborted();
+        assertCreateCurrent();
         cleanupCarriage?.assertCurrent();
         assertCapture?.();
         this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch);

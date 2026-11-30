@@ -1971,6 +1971,224 @@ it.each(['read', 'liveness'] as const)(
   }
 );
 
+it.each(['matching', 'ack-mismatch', 'post-stale'] as const)(
+  'prepares original Create before real Native reservation and holds on %s',
+  async (mode) => {
+    const coreDb = await createFactoryCoreDb();
+    const ownerUserId = ensureLocalUser(coreDb);
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+    const manifest = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const configuration = createInMemoryRuntimeConfigSnapshot({
+      ...loadRuntimeConfig(coreDb.dataRoot),
+      agentManifests: [manifest],
+      gatewayConfig: createTestGatewayConfig(),
+      providerRegistry: new ProviderRegistry([
+        {
+          id: 'agent-openrouter',
+          displayName: 'Frozen original Create consumer fixture',
+          kind: 'local',
+          models: ['openai/gpt-5.2'],
+        },
+      ]),
+    });
+    const fixture = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => configuration,
+    });
+    let current = true;
+    const stale = Object.assign(new Error('Captured provider became stale before Native post.'), {
+      status: 409,
+    });
+    const assertCurrent = vi.fn(() => {
+      if (!current) throw stale;
+    });
+    Object.assign(fixture.sessionDispatch, {
+      readAcceptedProviderReadiness: () => ({
+        providerGatewayRef: `sha256:${'b'.repeat(64)}`,
+        providerWorkspace: 'original-bound-workspace',
+        providerMappingVersion: 1 as const,
+        createPrincipalRef: `sha256:${'c'.repeat(64)}`,
+        assertCurrent,
+      }),
+    });
+    const attachmentModule = await import('./worker-storage-bindings.js');
+    const reserve = attachmentModule.createAndReserveWorkerStorageAttachment;
+    const preparations: {
+      storage: ReturnType<typeof storageOwners.projectWorkerStorageResult>;
+      createOperationId: string;
+      createPayloadDigest: string;
+      createDeadline: string;
+      projection: storageOwners.WorkerStoragePlacementInput['projection'];
+    }[] = [];
+    // Run the real Native owner. Corrupt only the returned ACK or invalidate the captured read after preparation.
+    const reservationPort = vi
+      .spyOn(attachmentModule, 'createAndReserveWorkerStorageAttachment')
+      .mockImplementation(async (db, input, owner) => {
+        const result = await reserve(
+          db,
+          {
+            ...input,
+            prepareCreate: (storage) => {
+              expect(
+                readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                  sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
+                )
+              ).toEqual({ count: 0 });
+              const snapshot = structuredClone(storage);
+              input.prepareCreate?.(storage);
+              const facts = owner?.placement;
+              expect(facts).toBeDefined();
+              preparations.push({
+                storage: snapshot,
+                createOperationId: facts!.createOperationId,
+                createPayloadDigest: facts!.createPayloadDigest,
+                createDeadline: facts!.createDeadline,
+                projection: structuredClone(facts!.projection),
+              });
+              // Preview aliases cannot rewrite P after its operation identity was frozen.
+              Object.assign(storage, { scopeDigest: 'mutated-preview-alias' });
+              if (mode === 'post-stale') current = false;
+            },
+          },
+          owner
+        );
+        return mode === 'ack-mismatch' ? { ...result, scopeDigest: 'corrupted-full-ack' } : result;
+      });
+    const effect = fixture.sessionDispatch.effect.bind(fixture.sessionDispatch);
+    let proposedCreate: NanoHostSessionEffectRequest | undefined;
+    const receiver = vi
+      .spyOn(fixture.sessionDispatch, 'effect')
+      .mockImplementation(async (...args) => {
+        const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
+        if (request.kind === 'sandbox.create') {
+          proposedCreate = request;
+          throw new Error('Controlled paired Create receiver boundary.');
+        }
+        return effect(...args);
+      });
+    onTestFinished(async () => {
+      receiver.mockRestore();
+      reservationPort.mockRestore();
+      await fixture.restore();
+      await shutdownControlStoreWorkerClient();
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
+    });
+    const attemptId = testEntityId('attempt', `frozen_create_${mode}`);
+    const agentSessionId = testEntityId('as', `frozen_create_${mode}`);
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${attemptId}`,
+      requestId: testEntityId('tu', `frozen_create_${mode}_request`).slice(3),
+      requestedAgentId: manifest.id,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: DEMO_THREAD_ID,
+      turnId: testEntityId('tu', `frozen_create_${mode}_turn`),
+      text: 'Freeze the original Create before the exclusive Native claim.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+    });
+    await publishFactoryAdmission(store, entry);
+    const admission = fixture.admitTurn(entry, {
+      attemptId,
+      agentSessionId,
+      candidateAgentSessionId: agentSessionId,
+    });
+    const postRefusal =
+      mode === 'post-stale'
+        ? await admission.then(
+            () => null,
+            (error: unknown) => error
+          )
+        : null;
+    if (mode !== 'post-stale')
+      await expect(admission).rejects.toThrow(
+        mode === 'matching'
+          ? 'Controlled paired Create receiver boundary.'
+          : 'FULL storage result differs from the frozen Create command.'
+      );
+    expect(reservationPort).toHaveBeenCalledTimes(1);
+    expect(preparations).toHaveLength(1);
+    expect(assertCurrent.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(fixture.effects.map((request) => request.kind)).toEqual([
+      'image.acquire',
+      'image.inspect',
+    ]);
+    const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+      fileMustExist: true,
+      readonly: true,
+    });
+    try {
+      const original = attachmentModule.readOriginalWorkerStorageAttachment(
+        { sqlite: reader },
+        attemptId
+      );
+      if (mode === 'post-stale') {
+        expect(original).toBeNull();
+        expect(
+          reader.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get()
+        ).toEqual({ count: 0 });
+        expect(proposedCreate).toBeUndefined();
+        // The Native writer owns its closed error, while the captured A2 check retains its own refusal shape.
+        expect(postRefusal).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+        expect(
+          assertCurrent.mock.results.find((result) => result.type === 'throw')?.value
+        ).toMatchObject({ status: 409 });
+      } else {
+        expect(original).not.toBeNull();
+        expect(original!.storage).toEqual(preparations[0]!.storage);
+        expect(original!.placement).toMatchObject({
+          createOperationId: preparations[0]!.createOperationId,
+          createPayloadDigest: preparations[0]!.createPayloadDigest,
+          createDeadline: preparations[0]!.createDeadline,
+          providerGatewayRef: `sha256:${'b'.repeat(64)}`,
+          providerWorkspace: 'original-bound-workspace',
+          createPrincipalRef: `sha256:${'c'.repeat(64)}`,
+          providerRequestUuid: null,
+          providerNativeId: null,
+          releaseProofRef: null,
+        });
+        expect(
+          reader
+            .prepare(`SELECT sandbox_binding_ref AS sandboxBindingRef,
+            sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
+            sandbox_compatibility_key AS sandboxCompatibilityKey, image_digest AS imageDigest,
+            environment_class AS environmentClass, max_open_sessions AS maxOpenSessions,
+            max_harnesses AS maxHarnesses, max_active_turns AS maxActiveTurns
+            FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+            .get(original!.placement.sandboxRuntimeId)
+        ).toEqual(preparations[0]!.projection);
+        expect(original!.binding.contributors).toHaveLength(1);
+        expect(original!.binding.state).toBe(mode === 'matching' ? 'unknown' : 'reserved');
+        if (mode === 'matching') {
+          expect(proposedCreate).toBeDefined();
+          const { placement, ...ordinary } = proposedCreate!.input!;
+          const { stableNanoHostEffectJson } = await import('./nanohost-effect-identity.js');
+          expect(placement).toEqual(original!.placement);
+          expect(ordinary.storage).toEqual(preparations[0]!.storage);
+          expect(Object.keys(ordinary.storage as object).sort()).toEqual([
+            'attachmentGeneration',
+            'layoutDigest',
+            'scopeDigest',
+            'storageRef',
+            'targets',
+          ]);
+          expect(proposedCreate!.requestId).toBe(original!.placement.createOperationId);
+          expect(
+            `sha256:${createHash('sha256').update(stableNanoHostEffectJson(ordinary)).digest('hex')}`
+          ).toBe(original!.placement.createPayloadDigest);
+          expect(proposedCreate!.deliveryDeadlineUnixMs).toBe(
+            Date.parse(original!.placement.createDeadline)
+          );
+        } else expect(proposedCreate).toBeUndefined();
+      }
+    } finally {
+      reader.close();
+    }
+  }
+);
+
 it('carries the admitted typed Host epoch to image inspection before any Sandbox delivery', async () => {
   const coreDb = await createFactoryCoreDb();
   const ownerUserId = ensureLocalUser(coreDb);
@@ -2088,6 +2306,145 @@ it('observes no queued Harness on an absent original Sandbox through the admitte
   } finally {
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
+  }
+});
+
+it('reads the original attempt after an actual Native commit loses its reply without preparing another Create', async () => {
+  const coreDb = await createFactoryCoreDb();
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    if (coreDb.sqlite.open) coreDb.sqlite.close();
+  });
+  const ownerUserId = ensureLocalUser(coreDb);
+  await createDemoStore({ dataRoot: coreDb.dataRoot });
+  recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+  const target = await recordTestNativeRuntimeTarget(coreDb);
+  const entry = await createTestQueueEntry(coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: 'queue-original-create-lost-ack',
+    requestId: testEntityId('tu', 'original_create_lost_ack_request').slice(3),
+    requestedAgentId: 'agent_worker',
+    workspaceId: DEMO_WORKSPACE_ID,
+    threadId: DEMO_THREAD_ID,
+    turnId: testEntityId('tu', 'original_create_lost_ack_turn'),
+    text: 'Read original reservation metadata after reply loss; never grant provider replay.',
+    triggerActor: { kind: 'user', id: ownerUserId },
+  });
+  const attempt = attempts.createSchedulerExecutionAttempt(coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  const admitted = admittedTestStorageAttachment(coreDb, attempt.attemptId, target.targetId);
+  if (!admitted) throw new Error('Lost-ACK fixture has no admitted Native owner.');
+  const lostReply = new Error('Controlled reply loss after actual Native FULL commit.');
+  const write = vi.fn(async (...args: Parameters<typeof admitted.write>) => {
+    await admitted.write(...args);
+    throw lostReply;
+  });
+  const owner = {
+    ...admitted,
+    write,
+    // Explicit metadata authority, not an A2 attestation or an SDK receipt.
+    placement: {
+      createOperationId: 'lost-ack-original-operation',
+      createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+      createPrincipalRef: 'lost-ack-original-principal',
+      createDeadline: '2099-09-10T01:00:00.000Z',
+      providerGatewayRef: 'lost-ack-original-gateway',
+      providerWorkspace: 'lost-ack-original-workspace',
+      providerMappingVersion: 1 as const,
+      providerRequestUuid: null,
+      projection: {
+        sandboxBindingRef: 'lost-ack-original-binding',
+        sandboxIntegrationBindingRef: 'lost-ack-original-integration',
+        sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+        imageDigest: `sha256:${'c'.repeat(64)}`,
+        environmentClass: 'fixture',
+        maxOpenSessions: 2,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    },
+  };
+  const input = {
+    agentSessionId: testEntityId('as', 'original_create_lost_ack'),
+    authorizeContributor: () => true,
+    deploymentId: target.deploymentId,
+    layout: {
+      family: 'openkit-worker',
+      gid: 1000,
+      uid: 1000,
+      version: '1',
+      platform: { architecture: 'amd64', os: 'linux' },
+      targets: [{ target: '/workspace' }],
+      workingDirectory: '/tmp/openkit-bootstrap',
+    },
+    purpose: 'work' as const,
+    responsibleUserId: ownerUserId,
+    runtimeTargetId: target.targetId,
+    threadId: DEMO_THREAD_ID,
+    workspaceId: DEMO_WORKSPACE_ID,
+  };
+  await expect(createAndReserveWorkerStorageAttachment(coreDb, input, owner)).rejects.toBe(
+    lostReply
+  );
+  const attachmentModule = await import('./worker-storage-bindings.js');
+  const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    attachmentModule.readOriginalWorkerStorageAttachment({ sqlite }, attempt.attemptId)
+  );
+  expect(original).not.toBeNull();
+  await transitionTestNativeRuntimeTargetFields('close', coreDb, {
+    targetId: target.targetId,
+    closedGeneration: target.connectionGeneration,
+    authoritativeGeneration: null,
+    observedAt: new Date().toISOString(),
+  });
+  const prepareCreate = vi.fn(() => {
+    throw new Error('Fresh preparation after original claim.');
+  });
+  await expect(
+    createAndReserveWorkerStorageAttachment(coreDb, { ...input, prepareCreate }, owner)
+  ).rejects.toMatchObject({
+    code: 'storage_fenced',
+    message: 'Original Create reservation requires inspection before any new preparation.',
+  });
+  await expect(
+    attachmentModule.reserveWorkerStorageAttachment(
+      coreDb,
+      {
+        ...input,
+        storageRef: original!.binding.storageRef,
+        expectedRevision: original!.binding.revision,
+        prepareCreate,
+      },
+      owner
+    )
+  ).rejects.toMatchObject({
+    code: 'storage_fenced',
+    message: 'Original Create reservation requires inspection before any new preparation.',
+  });
+  expect(prepareCreate).not.toHaveBeenCalled();
+  expect(write).toHaveBeenCalledTimes(1);
+  await shutdownControlStoreWorkerClient();
+  coreDb.sqlite.close();
+  const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+    fileMustExist: true,
+    readonly: true,
+  });
+  try {
+    expect(
+      attachmentModule.readOriginalWorkerStorageAttachment({ sqlite: reader }, attempt.attemptId)
+    ).toEqual(original);
+    expect(reader.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()).toEqual({
+      count: 1,
+    });
+    expect(reader.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get()).toEqual({
+      count: 1,
+    });
+    expect(original!.placement.releaseProofRef).toBeNull();
+    expect(original!.placement.providerNativeId).toBeNull();
+  } finally {
+    reader.close();
   }
 });
 
