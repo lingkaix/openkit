@@ -3365,7 +3365,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const row = this.readNanoHost(({ sqlite }) =>
       sqlite
         .prepare(
-          `SELECT origin_physical_epoch AS originPhysicalEpoch,
+          `SELECT origin_host_epoch_id AS originPhysicalEpoch,
                 runtime_target_id AS runtimeTargetId
          FROM sandbox_runtime_records WHERE sandbox_compatibility_key = ?`
         )
@@ -4766,7 +4766,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           `SELECT sandbox_runtime_id AS sandboxRuntimeId,
                 sandbox_binding_ref AS sandboxBindingRef,
                 sandbox_compatibility_key AS sandboxCompatibilityKey,
-                origin_physical_epoch AS originPhysicalEpoch,
+                origin_host_epoch_id AS originPhysicalEpoch,
                 lifecycle_state AS lifecycleState, health_state AS healthState,
                 drain_state AS drainState, cleanup_state AS cleanupState,
                 max_active_turns AS maxActiveTurns

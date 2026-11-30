@@ -139,7 +139,7 @@ The [runtime guide](src/runtime/README.md) describes the five fixed slow synchro
 
 Harness result timeouts identify the fixed operation and whether it was never dispatched or dispatched while awaiting a result. These diagnostics use the existing Turn failure projection without runtime identities or command content; they do not prove whether a dispatched effect executed or authorize automatic retry.
 
-After a NanoCore-only restart, current package compatibility and the ready physical Epoch can restore an exact healthy idle Sandbox/Harness and its attached storage before later-Turn reuse classification. Empty process-local caches alone do not authorize replacement; native-session proof and current admission remain required.
+After a NanoCore-only restart, current package compatibility and the ready physical Epoch can restore an exact healthy idle Sandbox/Harness and its attached storage before later-Turn reuse classification. The initial cold work-slot lookup reads the canonical placement's original Host epoch and returns no slot when no durable Sandbox exists. Empty process-local caches alone do not authorize replacement; native-session proof and current admission remain required.
 
 Git-source Turns accept a new Sandbox-reported commit-pinned baseline and retain captured work evidence without a host repository or host apply prerequisite. Non-Git Workspace publication retains its existing review/apply path.
 

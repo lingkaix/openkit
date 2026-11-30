@@ -1768,6 +1768,69 @@ function createConfiguredWorkerLifecycleRuntime(
   });
 }
 
+// A cold reader has no live placement and must not depend on the ordinary live-proof template.
+it('returns null from a cold resident work-slot lookup without a durable Sandbox', async () => {
+  const coreDb = await createFactoryCoreDb();
+  try {
+    const environmentPackage = await completeNanoHostPackage({
+      scope: {
+        agentSessionId: testEntityId('as', 'as_cold_slot_absent'),
+        threadId: 'th_00000000-0000-7d65-8e5e-41063cbfcd4f',
+        turnId: testEntityId('tu', 'turn_cold_slot_absent'),
+        workspaceId: 'ws_00000000-0000-74d8-aece-4769474f6ae5',
+      },
+      snapshotId: 'snapshot_cold_slot_absent',
+    });
+    const backend = (
+      createConfiguredWorkerLifecycleRuntime({
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        coreDb,
+        env: {},
+        workerControlGateway: new WorkerControlGateway(),
+      }).turnExecutor as unknown as {
+        readonly backend: WorkerGovernanceBackend & {
+          resolveResidentWorkerStorageWorkSlotRef(
+            environmentPackage: AgentEnvironmentPackage
+          ): string | null;
+        };
+      }
+    ).backend;
+    expect(backend.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toBeNull();
+  } finally {
+    coreDb.sqlite.close();
+  }
+});
+
+it('reads cold materialization capacity from the admitted RuntimeTarget without a Sandbox', async () => {
+  const coreDb = await createFactoryCoreDb();
+  try {
+    const target = await recordTestNativeRuntimeTarget(coreDb);
+    expect(isEntityId('hepoch', target.physicalEpoch)).toBe(true);
+    const environmentPackage = await completeNanoHostPackage({
+      scope: {
+        agentSessionId: testEntityId('as', 'as_cold_capacity_absent'),
+        threadId: testEntityId('th', 'thread_cold_capacity_absent'),
+        turnId: testEntityId('tu', 'turn_cold_capacity_absent'),
+        workspaceId: DEMO_WORKSPACE_ID,
+      },
+      snapshotId: 'snapshot_cold_capacity_absent',
+    });
+    const backend = (
+      createConfiguredWorkerLifecycleRuntime({
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        coreDb,
+        env: {},
+        workerControlGateway: new WorkerControlGateway(),
+      }).turnExecutor as unknown as { readonly backend: WorkerGovernanceBackend }
+    ).backend;
+    await expect(backend.inspectMaterializationCapacity!(environmentPackage)).resolves.toBe(
+      'available'
+    );
+  } finally {
+    coreDb.sqlite.close();
+  }
+});
+
 describe('createConfiguredTurnExecutor', () => {
   it('exposes NanoHost as the sole production runtime selector', () => {
     const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -11156,38 +11219,6 @@ describe('createConfiguredTurnExecutor', () => {
           .get())
       ).toEqual({ key: legacyKey });
       expect(effects.slice(settledEffectCount)).toEqual([]);
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
-
-  it('returns null from a cold resident work-slot lookup without a durable Sandbox', async () => {
-    const coreDb = await createFactoryCoreDb();
-    try {
-      const environmentPackage = await completeNanoHostPackage({
-        scope: {
-          agentSessionId: testEntityId('as', 'as_cold_slot_absent'),
-          threadId: 'th_00000000-0000-7d65-8e5e-41063cbfcd4f',
-          turnId: testEntityId('tu', 'turn_cold_slot_absent'),
-          workspaceId: 'ws_00000000-0000-74d8-aece-4769474f6ae5',
-        },
-        snapshotId: 'snapshot_cold_slot_absent',
-      });
-      const backend = (
-        createConfiguredWorkerLifecycleRuntime({
-          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-          coreDb,
-          env: {},
-          workerControlGateway: new WorkerControlGateway(),
-        }).turnExecutor as unknown as {
-          readonly backend: WorkerGovernanceBackend & {
-            resolveResidentWorkerStorageWorkSlotRef(
-              environmentPackage: AgentEnvironmentPackage
-            ): string | null;
-          };
-        }
-      ).backend;
-      expect(backend.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toBeNull();
     } finally {
       coreDb.sqlite.close();
     }
