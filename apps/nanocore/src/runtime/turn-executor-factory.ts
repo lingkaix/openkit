@@ -10998,6 +10998,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           body,
           harnessInstanceId: session.harnessInstanceId,
           operation,
+          ...(operation === 'session.open'
+            ? { workSlotRef: packageWorkerStorageWorkSlotRef(session.environmentPackage) }
+            : {}),
           timestamp: new Date().toISOString(),
         });
         pending.journal!.prepared = prepared;
