@@ -69,6 +69,7 @@ import type { NanoHostCleanupCarriage } from './nanohost-cleanup-continuation.js
 import {
   createNanoHostEffectRequest,
   nanoHostSandboxIdFromBackendSessionId,
+  stableNanoHostEffectJson,
 } from './nanohost-effect-identity.js';
 import {
   type AdmittedNanoHostHarnessTurnLifecycle,
@@ -404,11 +405,54 @@ interface NanoHostReadinessRuntimeTarget {
   readonly targetId: string;
 }
 
-/** One process-local physical readiness observation, rechecked against its durable owner. */
+/** Exact authenticated Core selection; none of these members comes from readiness JSON. */
+export interface NanoHostProviderReadinessTarget {
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly targetId: string;
+  readonly connectionGeneration: number;
+  readonly physicalEpoch: string;
+}
+
+/** Immutable provider attestation with a repeatable check of its original connection. */
+export interface NanoHostAcceptedProviderReadiness {
+  readonly providerGatewayRef: string;
+  readonly providerWorkspace: string;
+  readonly providerMappingVersion: 1;
+  readonly createPrincipalRef: string;
+  readonly assertCurrent: () => void;
+}
+
+/** Existing request-local transport refusal representation, not a new wire result. */
+export type NanoHostProviderReadinessRefusal = Error & { readonly status: 400 | 409 | 503 };
+
+const providerReadinessFields = {
+  providerGatewayRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  providerWorkspace: z
+    .string()
+    .min(1)
+    .max(512)
+    .refine((value) =>
+      Array.from(value).every(
+        (character) => character.charCodeAt(0) >= 32 && character.charCodeAt(0) !== 127
+      )
+    ),
+  providerMappingVersion: z.literal(1),
+  createPrincipalRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+};
+const ProviderReadinessBodySchema = z
+  .object({ physicalEpoch: z.string(), ...providerReadinessFields })
+  .strict();
+type ProviderReadinessFacts = z.infer<typeof ProviderReadinessBodySchema>;
+
+/** One accepted connection observation, never an independent provider registry. */
 interface NanoHostPhysicalReadiness {
   readonly connectionGeneration: number;
   readonly physicalEpoch: string;
   readonly runtimeTarget: NanoHostReadinessRuntimeTarget;
+  readonly physicalConnection: object;
+  readonly provider: ProviderReadinessFacts;
+  providerConflict: boolean;
 }
 
 type NanoHostCleanupTarget = Pick<
@@ -474,6 +518,10 @@ export type NanoHostHarnessLoginHandler = (
 
 /** Authoritative NanoHost route and effect dispatcher. */
 export interface NanoHostSessionDispatch {
+  /** Reads only a fully accepted exact tuple; the captured assertion never refreshes to a successor. */
+  readAcceptedProviderReadiness(
+    target: NanoHostProviderReadinessTarget
+  ): NanoHostAcceptedProviderReadiness;
   /** Installs the one Core lifecycle dependency after construction; never an ambient service registry. */
   bindHarnessLogin?(handler: NanoHostHarnessLoginHandler): void;
   /** Truthful serving support only after the closed lifecycle dependency is actually installed. */
@@ -764,10 +812,25 @@ export function createNanoHostSessionDispatch(
   };
   let harnessLoginHandler: NanoHostHarnessLoginHandler | undefined;
 
+  /** Requires the admitted Host accessor; generation equality cannot identify a physical Host. */
+  function requireBoundIdentity(physical: object, identityId: string): void {
+    const authority = input.sessionAuthority as NanoHostTransportSessionAuthority & {
+      connectionIdentityId?: (connection: object) => string | null;
+    };
+    if (typeof authority.connectionIdentityId !== 'function')
+      throw effectTransportError(503, 'NanoHost admitted Host identity read is unavailable.');
+    if (authority.connectionIdentityId(physical) !== identityId)
+      throw effectTransportError(409, 'NanoHost admitted Host identity changed.');
+  }
+
   /** Repeats both native session and RuntimeTarget authority on the exact selected connection. */
   function assertCurrentCarriage(physical: object, readiness: NanoHostPhysicalReadiness): void {
     requireAuthoritativeSession(input.sessionAuthority, physical);
+    requireBoundIdentity(physical, readiness.runtimeTarget.identityId);
     if (
+      (physical as { destroyed?: boolean; closed?: boolean }).destroyed === true ||
+      (physical as { closed?: boolean }).closed === true ||
+      readiness.providerConflict ||
       currentReadiness !== readiness ||
       readyPhysicalConnections.get(physical) !== readiness ||
       input.sessionAuthority.connectionGeneration(physical) !== readiness.connectionGeneration
@@ -778,6 +841,41 @@ export function createNanoHostSessionDispatch(
   }
 
   return {
+    readAcceptedProviderReadiness(target) {
+      if (
+        !target ||
+        !['identityId', 'deploymentId', 'targetId'].every(
+          (key) =>
+            typeof target[key as keyof NanoHostProviderReadinessTarget] === 'string' &&
+            String(target[key as keyof NanoHostProviderReadinessTarget]).length > 0 &&
+            String(target[key as keyof NanoHostProviderReadinessTarget]).length <= 512
+        ) ||
+        !Number.isSafeInteger(target.connectionGeneration) ||
+        target.connectionGeneration < 1
+      )
+        throw effectTransportError(400, 'NanoHost provider readiness selection is invalid.');
+      try {
+        requireNanoHostPhysicalEpoch(target.physicalEpoch);
+      } catch {
+        throw effectTransportError(400, 'NanoHost provider readiness epoch is invalid.');
+      }
+      const selected = { ...target };
+      const accepted = currentReadiness;
+      if (!accepted) throw effectTransportError(503, 'NanoHost provider readiness is unavailable.');
+      const assertCurrent = () => {
+        if (!matchesCleanupTarget(selected, accepted))
+          throw effectTransportError(409, 'NanoHost provider readiness selection changed.');
+        try {
+          assertCurrentCarriage(accepted.physicalConnection, accepted);
+        } catch (error) {
+          if ((error as { status?: number }).status === 503) throw error;
+          throw effectTransportError(409, 'NanoHost provider readiness authority changed.');
+        }
+      };
+      assertCurrent();
+      const { physicalEpoch: _epoch, ...provider } = accepted.provider;
+      return Object.freeze({ ...provider, assertCurrent });
+    },
     ...(input.orderReleaseRefusalRecycle
       ? {
           async recordSandboxReleaseRefusal(
@@ -1624,20 +1722,32 @@ export function createNanoHostSessionDispatch(
         throw new Error('NanoHost readiness requires a native physical connection.');
       }
       requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
-      const readiness = parseJsonObject(body, 'NanoHost readiness body is invalid.');
-      if (typeof readiness.physicalEpoch !== 'string') {
-        throw new Error('NanoHost readiness body requires physicalEpoch.');
-      }
+      const parsed = ProviderReadinessBodySchema.safeParse(
+        parseJsonObject(body, 'NanoHost readiness body is invalid.')
+      );
+      if (!parsed.success)
+        throw effectTransportError(400, 'NanoHost provider readiness body is invalid.');
+      const readiness = Object.freeze(parsed.data);
       const physicalEpoch = requireNanoHostPhysicalEpoch(readiness.physicalEpoch);
       const previous = readyPhysicalConnections.get(physicalConnection);
-      if (previous && previous.physicalEpoch !== physicalEpoch)
-        throw effectTransportError(
-          409,
-          'NanoHost physical Epoch changed on the original connection.'
-        );
+      if (previous) {
+        if (
+          previous.providerConflict ||
+          stableNanoHostEffectJson(previous.provider) !== stableNanoHostEffectJson(readiness)
+        ) {
+          previous.providerConflict = true;
+          throw effectTransportError(
+            409,
+            'NanoHost provider readiness conflicts on the original connection.'
+          );
+        }
+        assertCurrentCarriage(physicalConnection, previous);
+        return;
+      }
       if (!runtimeTarget) {
         throw new Error('NanoHost RuntimeTarget readiness composition is unavailable.');
       }
+      requireBoundIdentity(physicalConnection, runtimeTarget.identityId);
       const connectionGeneration = input.sessionAuthority.connectionGeneration(physicalConnection);
       if (connectionGeneration === null) {
         throw new Error('NanoHost readiness connection generation is unavailable.');
@@ -1665,10 +1775,13 @@ export function createNanoHostSessionDispatch(
       } else {
         await upsertNanoHostRuntimeTarget(runtimeTarget.coreDb, observation);
       }
-      const acceptedReadiness = {
+      const acceptedReadiness: NanoHostPhysicalReadiness = {
         connectionGeneration,
         physicalEpoch,
         runtimeTarget,
+        physicalConnection,
+        provider: readiness,
+        providerConflict: false,
       };
       if (native) {
         requireCurrentReadiness(acceptedReadiness);
