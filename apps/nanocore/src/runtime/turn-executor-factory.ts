@@ -1384,6 +1384,19 @@ export function prepareRuntimeFileCarriage(
   };
 }
 
+/** Types the exact A2 C1 read until its paired exports arrive (#951); replace on pairing. This supplies no implementation or fallback. */
+type FirstCreateProviderDispatch = NanoHostSessionDispatch & {
+  readAcceptedProviderReadiness(
+    target: Pick<
+      AdmittedWorkerStorageAttachment['target'],
+      'identityId' | 'deploymentId' | 'targetId' | 'connectionGeneration'
+    > & { readonly physicalEpoch: string }
+  ): Pick<
+    NonNullable<AdmittedWorkerStorageAttachment['placement']>,
+    'providerGatewayRef' | 'providerWorkspace' | 'providerMappingVersion' | 'createPrincipalRef'
+  > & { readonly assertCurrent: () => void };
+};
+
 /** NanoHost-backed effect boundary used by the sole production turn executor. */
 class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Configured identity is shared by admission, effects and observations; deployment placement adds no target. */
@@ -5804,6 +5817,30 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           originPhysicalEpoch,
           authorizeContributor
         );
+        const dispatch = this.sessionDispatch as FirstCreateProviderDispatch | undefined;
+        if (!attachment || typeof dispatch?.readAcceptedProviderReadiness !== 'function')
+          this.unavailableNanoHostRuntime();
+        const acceptedProvider = dispatch.readAcceptedProviderReadiness({
+          identityId: attachment.target.identityId,
+          deploymentId: attachment.target.deploymentId,
+          targetId: attachment.target.targetId,
+          connectionGeneration: attachment.target.connectionGeneration,
+          physicalEpoch: originPhysicalEpoch,
+        });
+        const originalAttachment = attachment;
+        attachment = {
+          ...originalAttachment,
+          write: (input, authority) =>
+            originalAttachment.write(input, {
+              ...authority,
+              verifyBeforePost: (sqlite) => {
+                acceptedProvider.assertCurrent();
+                return authority.verifyBeforePost(sqlite);
+              },
+            }),
+        };
+        // The captured read is not a lease; recheck here and after the publisher's awaited preparation.
+        acceptedProvider.assertCurrent();
         storageBinding =
           choice?.kind === 'selected'
             ? await reserveWorkerStorageAttachment(
