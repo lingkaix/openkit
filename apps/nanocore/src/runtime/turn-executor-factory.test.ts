@@ -2236,12 +2236,17 @@ async function observeOriginalCreateReservation(
     | 'unverified-ack'
     | 'harness-allocation'
     | 'bad-key-correlation'
-    | 'result-address-mismatch',
+    | 'result-address-mismatch'
+    | 'context-omitted'
+    | 'context-conflict',
   original = mode as string
 ) {
   const badKeyCorrelation = mode === 'bad-key-correlation';
   const fullMismatch = mode === 'ack-mismatch' || badKeyCorrelation;
   const resultMismatch = mode === 'result-address-mismatch';
+  const omittedContextRef = mode === 'context-omitted';
+  const conflictingContextRef = mode === 'context-conflict';
+  const canActivate = mode === 'harness-allocation' || omittedContextRef;
   const coreDb = await createFactoryCoreDb();
   const ownerUserId = ensureLocalUser(coreDb);
   const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -2266,6 +2271,24 @@ async function observeOriginalCreateReservation(
   const fixture = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => configuration,
   });
+  const foreignRef = `attempt-binding:${testEntityId('attempt', 'foreign-create-binding')}`;
+  const backend = (
+    fixture.executor as unknown as {
+      backend: Pick<WorkerGovernanceBackend, 'materialize'>;
+    }
+  ).backend;
+  let callerContext: Parameters<WorkerGovernanceBackend['materialize']>[1];
+  const materialize = backend.materialize.bind(backend);
+  const materializationPort =
+    omittedContextRef || conflictingContextRef
+      ? vi.spyOn(backend, 'materialize').mockImplementation((pkg, context) => {
+          expect(context?.sandboxBindingRef).toBeDefined();
+          const { sandboxBindingRef: _originalRef, ...rest } = context!;
+          // Vary only the optional copy on the real Factory call, not the Core launch and anchor closure.
+          callerContext = omittedContextRef ? rest : { ...rest, sandboxBindingRef: foreignRef };
+          return materialize(pkg, callerContext);
+        })
+      : undefined;
   let current = true;
   const stale = Object.assign(new Error('Captured provider became stale before Native post.'), {
     status: 409,
@@ -2319,18 +2342,21 @@ async function observeOriginalCreateReservation(
         },
       };
     });
+  let reservationWrites = 0;
   // Run the real Native owner. Corrupt only the returned ACK or invalidate the captured read after preparation.
   const reservationPort = vi
     .spyOn(attachmentModule, 'createAndReserveWorkerStorageAttachment')
     .mockImplementation(async (db, input, owner) => {
       let reservationOwner = owner;
-      if (mode === 'unverified-ack') {
+      if (mode === 'unverified-ack' || conflictingContextRef) {
         const writeReservation = owner?.writeReservation;
         if (!writeReservation) throw new Error('Fresh C1 fixture lacks its Native receipt port.');
         reservationOwner = Object.create(owner) as typeof owner;
         Object.defineProperty(reservationOwner, 'writeReservation', {
           value: async (...args: Parameters<typeof writeReservation>) => {
+            reservationWrites++;
             const acknowledged = await writeReservation(...args);
+            if (conflictingContextRef) return acknowledged;
             expect(acknowledged.firstCommit).toBe(true);
             // Remove only the consumer's proof after the actual first FULL commit.
             return { binding: acknowledged.binding } as typeof acknowledged;
@@ -2391,7 +2417,12 @@ async function observeOriginalCreateReservation(
             original.providerAddress === workerStorageProviderAddress(original.sandboxRuntimeId),
         });
         expect(Object.hasOwn(request.input!, 'sandboxId')).toBe(false);
-        if (mode === 'harness-allocation' || resultMismatch) {
+        if (omittedContextRef) {
+          expect(callerContext).not.toHaveProperty('sandboxBindingRef');
+          // Changing the caller copy after FULL must not change the exact ref used for activation.
+          Object.assign(callerContext!, { sandboxBindingRef: foreignRef });
+        }
+        if (canActivate || resultMismatch) {
           // This controlled result varies only the reply's address; it is not physical SDK evidence.
           const storage = request.input!.storage as { targets: object[] };
           const address = original.providerAddress;
@@ -2418,6 +2449,7 @@ async function observeOriginalCreateReservation(
     reservationPort.mockRestore();
     activationPort.mockRestore();
     harnessPublisher?.mockRestore();
+    materializationPort?.mockRestore();
     await fixture.restore();
     await shutdownControlStoreWorkerClient();
     if (coreDb.sqlite.open) coreDb.sqlite.close();
@@ -2447,7 +2479,8 @@ async function observeOriginalCreateReservation(
     mode === 'name-mismatch' ||
     mode === 'unverified-ack' ||
     fullMismatch ||
-    resultMismatch
+    resultMismatch ||
+    conflictingContextRef
       ? await admission.then(
           () => null,
           (error: unknown) => error
@@ -2496,15 +2529,27 @@ async function observeOriginalCreateReservation(
       expect.objectContaining({ message: 'Control product transition precondition failed.' }),
     ]);
   }
-  if (mode === 'matching' || mode === 'harness-allocation')
+  if (mode === 'matching' || canActivate)
     await expect(admission).rejects.toThrow(
-      mode === 'harness-allocation'
+      canActivate
         ? 'NanoHost retained Sandbox is not admitting a new Harness.'
         : 'Controlled paired Create receiver boundary.'
     );
+  if (materializationPort) expect(materializationPort).toHaveBeenCalledTimes(1);
+  if (conflictingContextRef) {
+    expect(reservationWrites).toBe(0);
+    expect(proposedCreate).toBeUndefined();
+    expect(activationPort).not.toHaveBeenCalled();
+    expect(
+      postRefusal instanceof AggregateError ? postRefusal.errors[0] : postRefusal
+    ).toMatchObject({
+      code: 'authorization_denied',
+      message: 'Original Create Sandbox binding does not match its execution attempt.',
+    });
+  }
   expect(reservationPort).toHaveBeenCalledTimes(1);
-  expect(preparations).toHaveLength(1);
-  expect(assertCurrent.mock.calls.length).toBeGreaterThanOrEqual(3);
+  expect(preparations).toHaveLength(conflictingContextRef ? 0 : 1);
+  if (!conflictingContextRef) expect(assertCurrent.mock.calls.length).toBeGreaterThanOrEqual(3);
   expect(fixture.effects.map((request) => request.kind)).toEqual([
     'image.acquire',
     'image.inspect',
@@ -2515,17 +2560,19 @@ async function observeOriginalCreateReservation(
   });
   try {
     const original = readOriginal({ sqlite: reader }, attemptId);
-    if (mode === 'post-stale') {
+    if (mode === 'post-stale' || conflictingContextRef) {
       expect(original).toBeNull();
       expect(reader.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get()).toEqual(
         { count: 0 }
       );
       expect(proposedCreate).toBeUndefined();
-      // The Native writer owns its closed error, while the captured A2 check retains its own refusal shape.
-      expect(postRefusal).toMatchObject({ code: 'precondition', commit: 'not-committed' });
-      expect(
-        assertCurrent.mock.results.find((result) => result.type === 'throw')?.value
-      ).toMatchObject({ status: 409 });
+      if (mode === 'post-stale') {
+        // The Native writer owns its closed error, while the captured A2 check retains its own refusal shape.
+        expect(postRefusal).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+        expect(
+          assertCurrent.mock.results.find((result) => result.type === 'throw')?.value
+        ).toMatchObject({ status: 409 });
+      }
     } else {
       expect(original).not.toBeNull();
       expect(original!.storage).toEqual(preparations[0]!.storage);
@@ -2551,6 +2598,17 @@ async function observeOriginalCreateReservation(
           .get(original!.placement.sandboxRuntimeId)
       ).toEqual(preparations[0]!.projection);
       expect(original!.binding.contributors).toHaveLength(1);
+      if (omittedContextRef) {
+        const bindingRef = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).bindingRef;
+        expect(bindingRef).toBeTruthy();
+        expect(preparations[0]!.projection.sandboxBindingRef).toBe(bindingRef);
+        expect(getWorkerBackendSession({ sqlite: reader }, attemptId)?.sandboxBindingRef).toBe(
+          bindingRef
+        );
+        expect(activations).toHaveLength(1);
+        expect(activations[0]!.sandboxBindingRef).toBe(bindingRef);
+        expect(original!.binding.currentSandboxBindingRef).toBe(bindingRef);
+      }
       if (mode === 'unverified-ack' || fullMismatch) {
         const anchor = getWorkerBackendSession({ sqlite: reader }, attemptId)!;
         expect(anchor.state).not.toBe('cleaned');
@@ -2609,7 +2667,7 @@ async function observeOriginalCreateReservation(
         }
         expect(readOriginal({ sqlite: reader }, attemptId)).toEqual(original);
       }
-      if (mode !== 'harness-allocation')
+      if (!canActivate)
         expect(original!.binding.state).toBe(
           mode === 'matching' || mode === 'name-mismatch' || resultMismatch ? 'unknown' : 'reserved'
         );
@@ -2653,7 +2711,7 @@ async function observeOriginalCreateReservation(
           count: 0,
         });
       }
-      if (mode === 'matching' || mode === 'harness-allocation' || resultMismatch) {
+      if (mode === 'matching' || canActivate || resultMismatch) {
         expect(proposedCreate).toBeDefined();
         expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
         const { placement, ...ordinary } = proposedCreate!.input!;
@@ -2702,7 +2760,7 @@ async function observeOriginalCreateReservation(
     return {
       attemptId,
       original,
-      projection: preparations[0]!.projection,
+      projection: preparations[0]?.projection,
       activation: activations[0],
       harnessInput: harnessPublisher?.mock.calls[0]?.[1],
       dispose,
@@ -2720,6 +2778,8 @@ it.each([
   'unverified-ack',
   'bad-key-correlation',
   'result-address-mismatch',
+  'context-omitted',
+  'context-conflict',
 ] as const)(
   'prepares original Create before real Native reservation and holds on %s',
   async (mode) => {
@@ -2738,17 +2798,19 @@ it('allocates exact placement refs per original attempt with equal Sandbox compa
     'harness-allocation',
     'placement_original_b'
   );
-  expect(second.projection.sandboxCompatibilityKey).toBe(first.projection.sandboxCompatibilityKey);
+  expect(second.projection!.sandboxCompatibilityKey).toBe(
+    first.projection!.sandboxCompatibilityKey
+  );
   expect(second.attemptId).not.toBe(first.attemptId);
   expect(second.original!.placement.sandboxRuntimeId).not.toBe(
     first.original!.placement.sandboxRuntimeId
   );
-  expect(second.projection.sandboxBindingRef).not.toBe(first.projection.sandboxBindingRef);
-  expect(second.projection.sandboxIntegrationBindingRef).not.toBe(
-    first.projection.sandboxIntegrationBindingRef
+  expect(second.projection!.sandboxBindingRef).not.toBe(first.projection!.sandboxBindingRef);
+  expect(second.projection!.sandboxIntegrationBindingRef).not.toBe(
+    first.projection!.sandboxIntegrationBindingRef
   );
   for (const item of [first, second]) {
-    expect(item.activation?.sandboxBindingRef).toBe(item.projection.sandboxBindingRef);
+    expect(item.activation?.sandboxBindingRef).toBe(item.projection!.sandboxBindingRef);
     expect(item.original!.placement.releaseProofRef).toBeNull();
   }
 });
@@ -2760,7 +2822,7 @@ it('allocates distinct Harness identities for distinct original Sandboxes with e
   for (const observation of [first, second]) {
     expect(observation.harnessInput).toMatchObject({
       sandboxRuntimeId: observation.original!.placement.sandboxRuntimeId,
-      sandboxCompatibilityKey: observation.projection.sandboxCompatibilityKey,
+      sandboxCompatibilityKey: observation.projection!.sandboxCompatibilityKey,
     });
   }
   const a = first.harnessInput!;

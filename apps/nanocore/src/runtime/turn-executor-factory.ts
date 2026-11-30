@@ -5893,6 +5893,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           )
             throw new Error('New Sandbox requires every declared credential file binding.');
           const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+          // The admitted attempt owns the binding; the optional caller copy can only confirm it.
+          if (
+            attempt.bindingRef === null ||
+            (context.sandboxBindingRef !== undefined &&
+              context.sandboxBindingRef !== attempt.bindingRef)
+          )
+            throw new WorkerStorageBindingError(
+              'authorization_denied',
+              'Original Create Sandbox binding does not match its execution attempt.'
+            );
           const deadlineUnixMs = Math.min(
             Date.now() + 300_000,
             attempt.phase === 'open' && attempt.deadline !== null
@@ -5901,8 +5911,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
           if (!Number.isSafeInteger(deadlineUnixMs) || deadlineUnixMs <= Date.now())
             throw new Error('Original Create deadline is unavailable.');
-          // A new claim uses its original attempt, never the compatibility class of earlier incarnations.
-          const sandboxIdentity = createHash('sha256').update(attemptId).digest('hex').slice(0, 24);
+          // A new Integration binding is also scoped to the original attempt, not compatibility.
+          const integrationIdentity = createHash('sha256')
+            .update(attemptId)
+            .digest('hex')
+            .slice(0, 24);
           const maxActiveTurns = this.configuredActiveTurnCapacity();
           const request = structuredClone(
             createNanoHostEffectRequest(identity, attemptId, 'sandbox.create', {
@@ -5932,8 +5945,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             providerMappingVersion: acceptedProvider.providerMappingVersion,
             createPrincipalRef: acceptedProvider.createPrincipalRef,
             projection: {
-              sandboxBindingRef: context.sandboxBindingRef ?? `sandbox-binding-${sandboxIdentity}`,
-              sandboxIntegrationBindingRef: `integration-binding-${sandboxIdentity}`,
+              sandboxBindingRef: attempt.bindingRef,
+              sandboxIntegrationBindingRef: `integration-binding-${integrationIdentity}`,
               // The producer and retained placement use the same canonical key; this is not a provider address.
               sandboxCompatibilityKey,
               imageDigest,
