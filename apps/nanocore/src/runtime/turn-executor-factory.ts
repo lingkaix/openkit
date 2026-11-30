@@ -407,9 +407,10 @@ export interface TurnExecutorFactoryEnv {
 type NanoHostLifecycleOwner = Pick<
   AdmittedNanoHostTransportStorage['owner'],
   'harnessLifecycle' | 'read' | 'releaseRefusal'
-> & { readonly workerStorageBinding: WriteNanoHostStorageTransition } & Partial<
-    Pick<NanoHostOwnerBinding, 'readWorkerCompletion' | 'commitCleanupOnly'>
-  >;
+> &
+  Pick<NanoHostOwnerBinding, 'writeStorageReservation'> & {
+    readonly workerStorageBinding: WriteNanoHostStorageTransition;
+  } & Partial<Pick<NanoHostOwnerBinding, 'readWorkerCompletion' | 'commitCleanupOnly'>>;
 
 export interface AdmittedNanoHostIdleSandbox {
   readonly writeIdleHarnessDrain: WriteNanoHostIdleSandboxLifecycle;
@@ -1614,6 +1615,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       attemptId,
       target,
       write,
+      writeReservation: owner.value.writeStorageReservation,
       read: owner.value.read,
       authorizeContributor,
       isCurrentAttempt: () => {
@@ -5930,6 +5932,22 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           };
         };
         const originalAttachment = attachment;
+        const writeReservation = originalAttachment.writeReservation;
+        if (!writeReservation)
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'Original Create requires its admitted Native reservation writer.'
+          );
+        // Both writer ports retain the captured original liveness assertion and unchanged Core guard.
+        const withCreateAuthority = (
+          authority: Parameters<WriteNanoHostStorageAttachment>[1]
+        ): Parameters<WriteNanoHostStorageAttachment>[1] => ({
+          ...authority,
+          verifyBeforePost: (sqlite) => {
+            acceptedProvider.assertCurrent();
+            return authority.verifyBeforePost(sqlite);
+          },
+        });
         attachment = {
           ...originalAttachment,
           get placement() {
@@ -5941,13 +5959,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             return preparedCreate.placement;
           },
           write: (input, authority) =>
-            originalAttachment.write(input, {
-              ...authority,
-              verifyBeforePost: (sqlite) => {
-                acceptedProvider.assertCurrent();
-                return authority.verifyBeforePost(sqlite);
-              },
-            }),
+            originalAttachment.write(input, withCreateAuthority(authority)),
+          writeReservation: (input, authority) =>
+            writeReservation(input, withCreateAuthority(authority)),
         };
         // The captured read is not a lease; recheck here and after the publisher's awaited preparation.
         acceptedProvider.assertCurrent();
@@ -5998,6 +6012,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 },
                 attachment
               );
+        // C1 success already requires this invocation's first-commit receipt; equality below verifies content only.
         const request = preparedCreate.request;
         const facts = preparedCreate.placement;
         if (!request?.input || !facts || !preparedCreate.assertCurrent)
@@ -9538,6 +9553,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const originalCreate = origin !== null && typeof origin === 'object' ? origin : undefined;
     const retiringSandboxOrigin = typeof origin === 'string' ? origin : undefined;
+    // Only the first-commit-qualified C1 producer installs this Create context; readback equality never does.
     if ((operation === 'sandbox.create') !== (originalCreate !== undefined))
       throw new Error('Sandbox Create requires its original committed placement.');
     // Create freezes no physical name in P; the original FULL placement carries the sole provider address (#951, C1 Create amendment).

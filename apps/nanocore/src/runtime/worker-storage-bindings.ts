@@ -1,7 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  type NanoHostOwnerBinding,
+} from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
@@ -55,6 +58,8 @@ export interface AdmittedWorkerStorageAttachment {
   readonly target: NanoHostRuntimeTargetRecord;
   readonly read: AdmittedNanoHostTransportStorage['owner']['read'];
   readonly write: WriteNanoHostStorageAttachment;
+  /** Native per-call provenance is required for C1; metadata-only recovery does not need this port. */
+  readonly writeReservation?: NanoHostOwnerBinding['writeStorageReservation'];
   readonly authorizeContributor: AuthorizeWorkerStorageContributor;
   /** Original resolved create facts supplied by the placement owner; absence refuses v1 reservation. */
   readonly placement?: Omit<WorkerStoragePlacementInput, 'createAttemptId' | 'target'>;
@@ -139,13 +144,19 @@ function admittedSelection<
   };
 }
 
-/** Uses the existing pre-post authority boundary. The Native transaction still decides the CAS. */
+/** Uses the existing pre-post guard; only a Native first-commit acknowledgement grants C1 success. */
 async function prepareAttachmentPublisher(
   coreDb: CoreDb,
   admitted: AdmittedWorkerStorageAttachment | undefined,
-  authorizeContributor: AuthorizeWorkerStorageContributor | undefined
+  authorizeContributor: AuthorizeWorkerStorageContributor | undefined,
+  requireFirstCommit = false
 ) {
   if (!admitted) {
+    if (requireFirstCommit)
+      throw new WorkerStorageBindingError(
+        'authorization_denied',
+        'Original Create requires its admitted Native reservation writer.'
+      );
     const { client, database } = await bindingWriter(coreDb);
     return (input: WorkerStorageAttachmentCommand) => client.workerStorageBinding(database, input);
   }
@@ -158,9 +169,9 @@ async function prepareAttachmentPublisher(
   ) => {
     let authorityRefused = false;
     try {
-      return await admitted.write(input, {
+      const authority = {
         attemptId,
-        verifyBeforePost: (sqlite) =>
+        verifyBeforePost: (sqlite: Database.Database) =>
           sqlite
             .transaction(() => {
               const owner = { sqlite };
@@ -197,7 +208,25 @@ async function prepareAttachmentPublisher(
               return !authorityRefused;
             })
             .deferred(),
-      });
+      };
+      if (requireFirstCommit) {
+        if (
+          !admitted.writeReservation ||
+          (input.kind !== 'create-and-reserve' && input.kind !== 'reserve-existing')
+        )
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'Original Create requires its Native first-commit acknowledgement.'
+          );
+        const acknowledged = await admitted.writeReservation(input, authority);
+        if (acknowledged?.firstCommit !== true)
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'Original Create reservation is historical or lacks first-commit provenance.'
+          );
+        return acknowledged.binding;
+      }
+      return await admitted.write(input, authority);
     } catch (error) {
       if (authorityRefused)
         throw new WorkerStorageBindingError(
@@ -324,7 +353,7 @@ export async function bindWorkerStoragePlacementNativeId(
   return record;
 }
 
-/** Prepares the original Create from A4's pure storage projection before the atomic FULL post; original-attempt readback never grants delivery. */
+/** Prepares Create before Native FULL; C1 returns only for this call's first commit, while frozen metadata callers retain original-key recovery. */
 export async function createAndReserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: Omit<
@@ -347,7 +376,12 @@ export async function createAndReserveWorkerStorageAttachment(
       'storage_fenced',
       'Original Create reservation requires inspection before any new preparation.'
     );
-  const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
+  const publish = await prepareAttachmentPublisher(
+    coreDb,
+    owner,
+    authorizeContributor,
+    prepareCreate !== undefined
+  );
   // Already frozen callers recover through A4's original-intent comparator, without another identity or preview.
   const storageRef = original?.placement.storageRef ?? allocateEntityId('wst');
   prepareCreate?.(
@@ -376,7 +410,7 @@ export async function createAndReserveWorkerStorageAttachment(
   );
 }
 
-/** Prepares from the selected binding before the existing revision CAS/FULL boundary; an original attempt holds before any new preparation. */
+/** Prepares from the selected binding; only an affirmative call-local Native commit permits C1 success, never a historical readback. */
 export async function reserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: WorkerStorageSelectionInput & {
@@ -403,7 +437,12 @@ export async function reserveWorkerStorageAttachment(
       'storage_fenced',
       'Original Create reservation requires inspection before any new preparation.'
     );
-  const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
+  const publish = await prepareAttachmentPublisher(
+    coreDb,
+    owner,
+    authorizeContributor,
+    prepareCreate !== undefined
+  );
   const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
   prepareCreate?.(projectWorkerStorageReservation(binding, snapshot.layout).storage);
   const now = snapshot.now ?? new Date().toISOString();

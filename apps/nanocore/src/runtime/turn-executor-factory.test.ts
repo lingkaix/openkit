@@ -1971,7 +1971,262 @@ it.each(['read', 'liveness'] as const)(
   }
 );
 
-it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch'] as const)(
+it.each(['first-commit', 'historical-readback', 'unverified-ack'] as const)(
+  'qualifies the %s selected reservation invocation before proposing Create',
+  async (side) => {
+    const coreDb = await createFactoryCoreDb();
+    const ownerUserId = ensureLocalUser(coreDb);
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+    const target = await recordTestNativeRuntimeTarget(coreDb);
+    await shutdownControlStoreWorkerClient();
+    const nativePath = serverStoragePath(coreDb.dataRoot, 'nanohost');
+    const initial = new Database(nativePath, { fileMustExist: true });
+    const records = await import('./worker-storage-binding-records.js');
+    let idle: ReturnType<typeof records.createWorkerStorageBinding>;
+    try {
+      // Owner-created, never-materialized idle metadata, as in the original C3 fixture.
+      idle = records.createWorkerStorageBinding(
+        { sqlite: initial },
+        {
+          workspaceId: DEMO_WORKSPACE_ID,
+          deploymentId: target.deploymentId,
+          runtimeTargetId: target.targetId,
+          layout: {
+            family: 'openkit-worker',
+            gid: 1000,
+            uid: 1000,
+            version: '1',
+            platform: { architecture: 'amd64', os: 'linux' },
+            workingDirectory: '/tmp/openkit-bootstrap',
+            targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({ target })),
+          },
+        }
+      );
+    } finally {
+      initial.close();
+    }
+    const manifest = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const configuration = createInMemoryRuntimeConfigSnapshot({
+      ...loadRuntimeConfig(coreDb.dataRoot),
+      agentManifests: [manifest],
+      gatewayConfig: createTestGatewayConfig(),
+      providerRegistry: new ProviderRegistry([
+        {
+          id: 'agent-openrouter',
+          displayName: 'First-commit consumer fixture',
+          kind: 'local',
+          models: ['openai/gpt-5.2'],
+        },
+      ]),
+    });
+    const fixture = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => configuration,
+    });
+    Object.assign(fixture.sessionDispatch, {
+      readAcceptedProviderReadiness: () => ({
+        providerGatewayRef: `sha256:${'b'.repeat(64)}`,
+        providerWorkspace: 'first-commit-bound-workspace',
+        providerMappingVersion: 1 as const,
+        createPrincipalRef: `sha256:${'c'.repeat(64)}`,
+        assertCurrent: () => {},
+      }),
+    });
+    const attachments = await import('./worker-storage-bindings.js');
+    const reserve = attachments.reserveWorkerStorageAttachment;
+    const prepared: ReturnType<typeof records.projectWorkerStorageResult>[] = [];
+    const preparedFacts: unknown[] = [];
+    let winningCalls = 0;
+    let historicalCalls = 0;
+    let metadataCalls = 0;
+    const nativeAcknowledgements: boolean[] = [];
+    const reservation = vi
+      .spyOn(attachments, 'reserveWorkerStorageAttachment')
+      .mockImplementation(async (db, input, owner) => {
+        if (!owner || !input.prepareCreate)
+          throw new Error('C1 overlap fixture lacks its original owner.');
+        const writeReservation = owner.writeReservation;
+        if (!writeReservation) throw new Error('C1 overlap fixture lacks its Native receipt port.');
+        let entered!: () => void;
+        const atPost = new Promise<void>((resolve) => {
+          entered = resolve;
+        });
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        // Preserve the lazy placement accessor; reading it before preparation is not authority.
+        const delayedOwner = Object.create(owner) as typeof owner;
+        Object.defineProperty(delayedOwner, 'write', {
+          value: async (...args: Parameters<typeof owner.write>) => {
+            entered();
+            await gate;
+            historicalCalls += 1;
+            metadataCalls += 1;
+            return owner.write(...args);
+          },
+        });
+        Object.defineProperty(delayedOwner, 'writeReservation', {
+          value: async (...args: Parameters<typeof writeReservation>) => {
+            entered();
+            await gate;
+            const acknowledged = await writeReservation(...args);
+            historicalCalls += 1;
+            nativeAcknowledgements.push(acknowledged.firstCommit);
+            return acknowledged;
+          },
+        });
+        const winningOwner = Object.create(owner) as typeof owner;
+        Object.defineProperty(winningOwner, 'write', {
+          value: async (...args: Parameters<typeof owner.write>) => {
+            winningCalls += 1;
+            metadataCalls += 1;
+            return owner.write(...args);
+          },
+        });
+        Object.defineProperty(winningOwner, 'writeReservation', {
+          value: async (...args: Parameters<typeof writeReservation>) => {
+            const acknowledged = await writeReservation(...args);
+            winningCalls += 1;
+            nativeAcknowledgements.push(acknowledged.firstCommit);
+            // Fault at the consumer port after the actual Native FULL, not invented Native authority.
+            return side === 'unverified-ack'
+              ? ({ binding: acknowledged.binding } as typeof acknowledged)
+              : acknowledged;
+          },
+        });
+        const pending = reserve(
+          db,
+          {
+            ...input,
+            prepareCreate: (storage) => {
+              prepared.push(structuredClone(storage));
+              input.prepareCreate!(storage);
+              preparedFacts.push(structuredClone(owner.placement));
+            },
+          },
+          delayedOwner
+        ).then(
+          (binding) => ({ binding, error: undefined }),
+          (error: unknown) => ({ binding: undefined, error })
+        );
+        try {
+          await atPost;
+          const winner = await reserve(
+            db,
+            {
+              ...input,
+              // Both C1 callbacks use the same already-frozen original facts and projection.
+              prepareCreate: (storage) => {
+                prepared.push(structuredClone(storage));
+                expect(storage).toEqual(prepared[0]);
+                preparedFacts.push(structuredClone(owner.placement));
+                expect(preparedFacts[1]).toEqual(preparedFacts[0]);
+              },
+            },
+            winningOwner
+          );
+          release();
+          const historical = await pending;
+          if (side === 'first-commit' || side === 'unverified-ack') return winner;
+          if (historical.error !== undefined) throw historical.error;
+          if (!historical.binding) throw new Error('Historical reservation has no result.');
+          return historical.binding;
+        } finally {
+          release();
+          await pending;
+        }
+      });
+    const actualEffect = fixture.sessionDispatch.effect.bind(fixture.sessionDispatch);
+    const proposals: NanoHostSessionEffectRequest[] = [];
+    const sender = vi
+      .spyOn(fixture.sessionDispatch, 'effect')
+      .mockImplementation(async (...args) => {
+        const command = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
+        if (command.kind === 'sandbox.create') {
+          proposals.push(command);
+          throw new Error('Controlled first-commit sender boundary.');
+        }
+        return actualEffect(...args);
+      });
+    onTestFinished(async () => {
+      sender.mockRestore();
+      reservation.mockRestore();
+      await fixture.restore();
+      await shutdownControlStoreWorkerClient();
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
+    });
+    const attemptId = testEntityId('attempt', `selected_overlap_${side}`);
+    const agentSessionId = testEntityId('as', `selected_overlap_${side}`);
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${attemptId}`,
+      requestId: testEntityId('tu', `selected_overlap_${side}_request`).slice(3),
+      requestedAgentId: manifest.id,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: DEMO_THREAD_ID,
+      turnId: testEntityId('tu', `selected_overlap_${side}_turn`),
+      text: 'Only this invocation first committing the original claim may propose Create.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+      workerStorageChoice: {
+        kind: 'selected',
+        storageRef: idle.storageRef,
+        expectedRevision: idle.revision,
+        purpose: 'work',
+        goalId: null,
+        taskId: null,
+      },
+    });
+    await publishFactoryAdmission(store, entry);
+    const error = await fixture
+      .admitTurn(entry, {
+        attemptId,
+        agentSessionId,
+        candidateAgentSessionId: agentSessionId,
+      })
+      .then(
+        () => null,
+        (error: unknown) => error
+      );
+    expect(error).not.toBeNull();
+    // This actual sender count, not the equal bindings or one-row counts below, decides eligibility.
+    expect(proposals).toHaveLength(side === 'first-commit' ? 1 : 0);
+    expect(prepared).toHaveLength(2);
+    expect(prepared[0]).toEqual(prepared[1]);
+    expect(preparedFacts).toHaveLength(2);
+    expect(preparedFacts[0]).toEqual(preparedFacts[1]);
+    expect(winningCalls).toBe(1);
+    expect(historicalCalls).toBe(1);
+    expect(metadataCalls).toBe(0);
+    expect(nativeAcknowledgements).toEqual([true, false]);
+    const reader = new Database(nativePath, { fileMustExist: true, readonly: true });
+    try {
+      for (const table of [
+        'worker_storage_bindings',
+        'worker_storage_contributors',
+        'sandbox_runtime_records',
+      ])
+        expect(reader.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()).toEqual({
+          count: 1,
+        });
+      expect(
+        storageOwners.getWorkerStoragePlacement({ sqlite: reader }, { createAttemptId: attemptId })
+      ).toMatchObject({ storageRef: idle.storageRef, writerGeneration: 1, releaseProofRef: null });
+    } finally {
+      reader.close();
+    }
+    // The historical and unverified arms retain the same one-row claims without a Create proposal.
+    expect(fixture.effects.map((command) => command.kind)).toEqual([
+      'image.acquire',
+      'image.inspect',
+    ]);
+  }
+);
+
+it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch', 'unverified-ack'] as const)(
   'prepares original Create before real Native reservation and holds on %s',
   async (mode) => {
     const coreDb = await createFactoryCoreDb();
@@ -2042,6 +2297,20 @@ it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch'] as const)(
     const reservationPort = vi
       .spyOn(attachmentModule, 'createAndReserveWorkerStorageAttachment')
       .mockImplementation(async (db, input, owner) => {
+        let reservationOwner = owner;
+        if (mode === 'unverified-ack') {
+          const writeReservation = owner?.writeReservation;
+          if (!writeReservation) throw new Error('Fresh C1 fixture lacks its Native receipt port.');
+          reservationOwner = Object.create(owner) as typeof owner;
+          Object.defineProperty(reservationOwner, 'writeReservation', {
+            value: async (...args: Parameters<typeof writeReservation>) => {
+              const acknowledged = await writeReservation(...args);
+              expect(acknowledged.firstCommit).toBe(true);
+              // Remove only the consumer's proof after the actual first FULL commit.
+              return { binding: acknowledged.binding } as typeof acknowledged;
+            },
+          });
+        }
         const result = await reserve(
           db,
           {
@@ -2068,7 +2337,7 @@ it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch'] as const)(
               if (mode === 'post-stale') current = false;
             },
           },
-          owner
+          reservationOwner
         );
         return mode === 'ack-mismatch' ? { ...result, scopeDigest: 'corrupted-full-ack' } : result;
       });
@@ -2128,7 +2397,7 @@ it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch'] as const)(
       candidateAgentSessionId: agentSessionId,
     });
     const postRefusal =
-      mode === 'post-stale' || mode === 'name-mismatch'
+      mode === 'post-stale' || mode === 'name-mismatch' || mode === 'unverified-ack'
         ? await admission.then(
             () => null,
             (error: unknown) => error
@@ -2142,7 +2411,13 @@ it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch'] as const)(
         'Sandbox Create requires only its original incarnation-bound placement address.'
       );
     }
-    if (mode !== 'post-stale' && mode !== 'name-mismatch')
+    if (mode === 'unverified-ack') {
+      expect(proposedCreate).toBeUndefined();
+      expect(postRefusal instanceof AggregateError ? postRefusal.errors : [postRefusal]).toEqual(
+        expect.arrayContaining([expect.objectContaining({ code: 'storage_fenced' })])
+      );
+    }
+    if (mode !== 'post-stale' && mode !== 'name-mismatch' && mode !== 'unverified-ack')
       await expect(admission).rejects.toThrow(
         mode === 'matching'
           ? 'Controlled paired Create receiver boundary.'
