@@ -35,3 +35,5 @@ Write what changed since the previous candidate.
 Write the known issues for this tag.
 
 The workflow copies both sections into the GitHub Release notes unchanged.
+
+For BREAKING-020, `v0.2.0.md` has one `### Breaking operation changes` subsection under Changes. Each row is `- ` followed by the backtick-quoted operation ID, old digest, `→`, new digest, `—`, and a non-empty reason. Both digests are full lowercase `sha256:` values. This published list is also the stability gate input; do not copy it into another exception file. Append a row only with its exact snapshot replacement in the same commit. Keep previous rows and reasons unchanged. New exceptions close when the exact `v0.2.0` tag exists; historical rows remain for verification.

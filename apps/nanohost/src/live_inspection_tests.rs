@@ -369,7 +369,8 @@ fn uid() -> u32 {
 }
 
 /// Builds the complete accepted property set without importing producer constants.
-fn unit_properties(pid: u32) -> String {
+/// Builds the test unit observation with its actual coordinator process binding.
+pub(crate) fn unit_properties(pid: u32) -> String {
     let names = "Type ExecStart ExecStop ExecStopPost User Group SupplementaryGroups DynamicUser NoNewPrivileges PrivateMounts PrivateTmp ProtectSystem ProtectHome InaccessiblePaths ReadOnlyPaths ReadWritePaths BindPaths BindReadOnlyPaths RootDirectory RootImage WorkingDirectory EnvironmentFiles LoadCredential LoadCredentialEncrypted PassEnvironment UnsetEnvironment Slice KillMode Restart RestartUSec RestartPreventExitStatus TimeoutStopUSec CapabilityBoundingSet AmbientCapabilities RestrictNamespaces RestrictAddressFamilies SystemCallFilter DevicePolicy DeviceAllow DropInPaths";
     let mut fields: BTreeMap<&str, String> = names
         .split_whitespace()

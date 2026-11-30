@@ -33,6 +33,8 @@ The finite governance contract tests project declared document and role seams. T
 
 The administrator CLI catalog tests consume the shared Kernel definition keys and retain their complete catalog and duplicate checks. Cross-projection result and stored-record behavior belongs to NanoCore's `src/operation-projections.test.ts`; a test-local disposition list does not replace that composition proof or an actual Web journey.
 
+`operation-stability.test.mjs` retains the original semantic, identity and registry checks. BREAKING-020 cases use real disposable Git repositories to prove atomic digest/list changes, rejection of split or rewritten history, exact tuple matching, unchanged registry enforcement and the exact `v0.2.0` tag cutoff. The existing operation's published rows are checked through the normal release-notes reader without requiring history in the shallow CI root shard or limiting future legal list additions. A real depth-one clone executes that root case. Temporal checks remain in full disposable Git histories and the separate formal history gate; tag tests distinguish verified absence from missing or unavailable inventory.
+
 ## Commands
 
 Run root JavaScript unit tests, including Story parser tests, through the root unit gate:

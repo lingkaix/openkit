@@ -38,7 +38,7 @@ const inspectionSchema = z.object({
   nonce: digest,
   outcome: z.literal('observed'),
   machineIdentityDigest: digest,
-  physicalEpoch: digest,
+  physicalEpoch: NanoHostRuntimeTargetStatusResponseSchema.shape.physicalEpoch.unwrap(),
   identityId: z.string().min(1),
   deploymentId: z.string().min(1),
   connectionGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
@@ -66,7 +66,7 @@ const archiveSchema = archiveIdentitySchema.extend({
 });
 const observedHost = z.object({
   machineIdentityDigest: digest,
-  physicalEpoch: digest,
+  physicalEpoch: NanoHostRuntimeTargetStatusResponseSchema.shape.physicalEpoch.unwrap(),
   archiveAttribution: archiveSchema,
   inspection: inspectionSchema,
   runtimeTargetBefore: StoredRuntimeTargetSchema,
