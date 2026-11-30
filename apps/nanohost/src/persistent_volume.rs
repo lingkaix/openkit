@@ -333,6 +333,7 @@ struct AttachFixture {
     seeds: std::sync::atomic::AtomicUsize,
     seed_archive: Option<Vec<u8>>,
     lookup_error: Option<(AttachLookup, i32)>,
+    metadata_read_error_after_successes: std::sync::Mutex<Option<usize>>,
     root_swap: Option<(AttachSwapPoint, PathBuf, PathBuf)>,
     leaf_swap: Option<(AttachSwapPoint, PathBuf, PathBuf, PathBuf)>,
     tomb_collision: Option<PathBuf>,
@@ -927,8 +928,10 @@ impl PersistentVolumeStore {
                 None => forgotten.push(name.clone()),
             }
         }
+        let mut recreated_unconfirmed = BTreeSet::new();
         for name in forgotten {
             self.verified_associations.remove(&name);
+            recreated_unconfirmed.insert(name);
         }
         // Check remembered writers first so a missing covered name cannot look released.
         let remembered = self
@@ -936,6 +939,7 @@ impl PersistentVolumeStore {
             .iter()
             .map(|(name, association)| (name.clone(), Arc::clone(&association.directory)))
             .collect::<Vec<_>>();
+        let mut covered_pending = BTreeSet::new();
         for (name, approved) in remembered {
             if dead_retained.contains(&name) {
                 continue;
@@ -960,11 +964,13 @@ impl PersistentVolumeStore {
                 .as_ref()
                 .is_some_and(|writer| proof.covers(&writer.sandbox_id))
             {
-                self.check_association(&root_path.join(name), &approved)
+                self.check_association(&root_path.join(&name), &approved)
                     .map_err(|_| "persistent storage association identity unavailable")?;
+                covered_pending.insert(name);
             }
         }
         let entries = fs::read_dir(root_path).map_err(|_| "persistent storage root unreadable")?;
+        let mut scanned_names = BTreeSet::new();
         let mut matches = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|_| "persistent storage root unreadable")?;
@@ -974,10 +980,15 @@ impl PersistentVolumeStore {
             if name.starts_with('.') {
                 continue;
             }
+            scanned_names.insert(name.clone());
             let path = entry.path();
             let (approved, metadata) = match self.remember_association(&name, &path) {
                 Ok(remembered) => remembered,
-                Err(_) if dead_retained.contains(&name) => {
+                Err(_)
+                    if dead_retained.contains(&name)
+                        || recreated_unconfirmed.contains(&name)
+                        || covered_pending.contains(&name) =>
+                {
                     return Err("persistent storage association identity unavailable");
                 }
                 Err(_) => continue,
@@ -989,6 +1000,12 @@ impl PersistentVolumeStore {
             {
                 matches.push((name, path, approved, metadata));
             }
+        }
+        if covered_pending
+            .iter()
+            .any(|name| !scanned_names.contains(name))
+        {
+            return Err("persistent storage association identity unavailable");
         }
         if !proof.is_renewal() && matches.len() > 1 {
             return Err("persistent storage attachment duplicated");
@@ -1598,6 +1615,21 @@ impl PersistentVolumeStore {
             return Err("persistent storage metadata identity invalid");
         }
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        #[cfg(test)]
+        {
+            let mut failure = self
+                .attach_fixture
+                .metadata_read_error_after_successes
+                .lock()
+                .unwrap();
+            if let Some(remaining) = *failure {
+                if remaining == 0 {
+                    *failure = None;
+                    return Err("persistent storage metadata unavailable");
+                }
+                *failure = Some(remaining - 1);
+            }
+        }
         OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -4844,6 +4876,73 @@ pub(crate) mod tests {
             "available",
             "release must not report success while the recreated association stays attached"
         );
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// A transient read failure cannot erase a writer already confirmed under the same proof.
+    #[test]
+    fn release_refuses_transient_metadata_read_for_confirmed_writer() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-first"));
+        *store
+            .attach_fixture
+            .metadata_read_error_after_successes
+            .lock()
+            .unwrap() = Some(1);
+
+        let outcome = store.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a read failure after writer confirmation does not establish release"
+        );
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+        store.release_writer(&proof).unwrap();
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "available");
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// A transient read failure cannot hide a recreated writer at a key this owner just forgot.
+    #[test]
+    fn release_refuses_transient_metadata_read_for_recreated_association() {
+        let (mut store, layout, request) = detached_association_fixture();
+        {
+            let mut other = test_store(&store.root);
+            other.attach_fixture.seed_archive = store.attach_fixture.seed_archive.clone();
+            assert_eq!(other.purge(&request.storage_ref, 1)["state"], "purged");
+            other
+                .attach(
+                    "sandbox-next",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::AuthorizedFirstCreate,
+                )
+                .unwrap();
+        }
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-next"));
+        *store
+            .attach_fixture
+            .metadata_read_error_after_successes
+            .lock()
+            .unwrap() = Some(0);
+
+        let outcome = store.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a read failure at a recreated known key does not establish release"
+        );
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+        store.release_writer(&proof).unwrap();
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "available");
         fs::remove_dir_all(&store.root).unwrap();
     }
 
