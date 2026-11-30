@@ -622,26 +622,50 @@ it('SERVING 2 does not promote a bound ID when post-Create mount verification yi
 });
 
 /** Each intervening target decision or drain commits after result capture but before activation. */
-it.each(['epoch', 'connection', 'readiness', 'freshness', 'predecessor', 'drain'] as const)(
-  'SERVING 3 refuses late success after %s commits first',
-  async (change) => {
-    const f = await admittedPlacementFixture();
-    const proof = originalCreateSuccess(f, await f.write());
-    const original = proof.createSuccess.original;
-    if (change === 'drain') {
-      const reserved = readPromotion(f.path, original);
-      await drainNanoHostSandboxAdmission(f.admitted.value.owner, {
-        sandboxBindingRef: proof.harness.sandboxBindingRef,
-        originPhysicalEpoch: testEntityId('hepoch', 'not-the-drained-original'),
-      });
-      expect(readPromotion(f.path, original)).toEqual(reserved);
-      await drainNanoHostSandboxAdmission(f.admitted.value.owner, {
-        sandboxBindingRef: proof.harness.sandboxBindingRef,
-        originPhysicalEpoch: original.originHostEpochId,
-      });
-    } else {
-      const sqlite = new Database(f.path, { fileMustExist: true });
-      try {
+it.each([
+  'target binding',
+  'deployment binding',
+  'epoch',
+  'connection',
+  'readiness',
+  'freshness',
+  'predecessor',
+  'drain',
+] as const)('SERVING 3 refuses late success after %s commits first', async (change) => {
+  const f = await admittedPlacementFixture();
+  const proof = originalCreateSuccess(f, await f.write());
+  const original = proof.createSuccess.original;
+  if (change === 'drain') {
+    const reserved = readPromotion(f.path, original);
+    await drainNanoHostSandboxAdmission(f.admitted.value.owner, {
+      sandboxBindingRef: proof.harness.sandboxBindingRef,
+      originPhysicalEpoch: testEntityId('hepoch', 'not-the-drained-original'),
+    });
+    expect(readPromotion(f.path, original)).toEqual(reserved);
+    await drainNanoHostSandboxAdmission(f.admitted.value.owner, {
+      sandboxBindingRef: proof.harness.sandboxBindingRef,
+      originPhysicalEpoch: original.originHostEpochId,
+    });
+  } else {
+    const sqlite = new Database(f.path, { fileMustExist: true });
+    try {
+      if (change === 'target binding' || change === 'deployment binding') {
+        const mismatch = 'different-retained-binding';
+        if (change === 'target binding') {
+          // Retained-lineage fault, not a second configured target or admitted placement.
+          sqlite
+            .prepare(`INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id,
+              connection_generation, predecessor_fenced, ready, fresh_empty, observed_at, slot_count)
+              VALUES (?, ?, ?, 1, 0, 0, 0, ?, 1)`)
+            .run(mismatch, testEntityId('host', mismatch), f.command.deploymentId, f.command.now);
+        }
+        const column = change === 'target binding' ? 'runtime_target_id' : 'deployment_id';
+        expect(
+          sqlite
+            .prepare(`UPDATE worker_storage_bindings SET ${column} = ? WHERE storage_ref = ?`)
+            .run(mismatch, original.storageRef).changes
+        ).toBe(1);
+      } else {
         const changed = {
           epoch: `physical_epoch = '${testEntityId('hepoch', 'late-create')}'`,
           connection: 'connection_generation = connection_generation + 1',
@@ -654,29 +678,72 @@ it.each(['epoch', 'connection', 'readiness', 'freshness', 'predecessor', 'drain'
             .prepare(`UPDATE nanohost_runtime_targets SET ${changed} WHERE target_id = ?`)
             .run(original.runtimeTargetId).changes
         ).toBe(1);
-      } finally {
-        sqlite.close();
       }
+    } finally {
+      sqlite.close();
+    }
+  }
+  const before = readPromotion(f.path, original);
+  await expect(
+    f.admitted.value.owner.writeStorageAttachment(proof.input, {
+      attemptId: f.attempt.attemptId,
+      // Leave physical authority to the deciding transaction, not the fixture's Main preflight.
+      verifyBeforePost: () =>
+        requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
+    })
+  ).rejects.toMatchObject({ code: 'storage_fenced' });
+  expect(readPromotion(f.path, original)).toEqual(before);
+  expect(before.sandbox).toEqual({
+    lifecycle_state: change === 'drain' ? 'failed' : 'open',
+    health_state: 'unknown',
+    drain_state: 'draining',
+    cleanup_state: 'unknown',
+  });
+  expect(before.claim?.providerNativeId).toBeNull();
+  expect(before.harness).toEqual([]);
+  expect(before.held).toBe(true);
+});
+
+/** The retained reader can report a matching Epoch without granting readiness. */
+it.each(['first activation', 'replay'] as const)(
+  'SERVING 3 refuses non-ready matching Epoch on %s',
+  async (call) => {
+    const f = await admittedPlacementFixture();
+    const proof = originalCreateSuccess(f, await f.write());
+    const original = proof.createSuccess.original;
+    if (call === 'replay') await f.write(proof.input);
+    const sqlite = new Database(f.path, { fileMustExist: true });
+    try {
+      // The shipped table accepts this retained fault with its constraints enabled.
+      expect(
+        sqlite
+          .prepare('UPDATE nanohost_runtime_targets SET ready = 2 WHERE target_id = ?')
+          .run(original.runtimeTargetId).changes
+      ).toBe(1);
+      expect(getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId)).toMatchObject({
+        ready: false,
+        physicalEpoch: original.originHostEpochId,
+        connectionGeneration: proof.createSuccess.connectionGeneration,
+        freshEmpty: true,
+        predecessorFenced: true,
+      });
+    } finally {
+      sqlite.close();
     }
     const before = readPromotion(f.path, original);
+    expect(before.binding?.state).toBe(call === 'replay' ? 'attached' : 'reserved');
+    expect(before.claim?.providerNativeId).toBe(
+      call === 'replay' ? proof.createSuccess.result.providerNativeId : null
+    );
     await expect(
       f.admitted.value.owner.writeStorageAttachment(proof.input, {
         attemptId: f.attempt.attemptId,
-        // Leave physical authority to the deciding transaction, not the fixture's Main preflight.
+        // Only Native can decide the target predicate; the Core attempt remains open.
         verifyBeforePost: () =>
           requireSchedulerExecutionAttempt(f.coreDb, f.attempt.attemptId).phase === 'open',
       })
     ).rejects.toMatchObject({ code: 'storage_fenced' });
     expect(readPromotion(f.path, original)).toEqual(before);
-    expect(before.sandbox).toEqual({
-      lifecycle_state: change === 'drain' ? 'failed' : 'open',
-      health_state: 'unknown',
-      drain_state: 'draining',
-      cleanup_state: 'unknown',
-    });
-    expect(before.claim?.providerNativeId).toBeNull();
-    expect(before.harness).toEqual([]);
-    expect(before.held).toBe(true);
   }
 );
 
