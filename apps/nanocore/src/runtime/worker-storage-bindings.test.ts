@@ -168,7 +168,7 @@ async function createCoreDb(): Promise<CoreDb> {
            predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
          ) VALUES ('target_1', 'identity_1', 'deployment_1', 1, 1, 1, 1, ?, ?, 1)`
     )
-    .run('a'.repeat(64), NOW);
+    .run(testEntityId('hepoch', 'worker-storage-bindings'), NOW);
   return coreDb;
 }
 
@@ -181,7 +181,8 @@ async function closeCoreDb(coreDb: CoreDb): Promise<void> {
 /** Gives the attachment operation a real pending Core attempt and its acknowledged Workspace. */
 async function admitAttachmentFixture(
   coreDb: CoreDb,
-  input: { workspaceId: string; threadId: string }
+  input: { workspaceId: string; threadId: string },
+  sandboxBindingRef = 'sandbox_1'
 ) {
   const { value } = await openAdmittedTestNanoHost(coreDb);
   const target = value.owner.readRuntimeTarget('target_1');
@@ -198,11 +199,11 @@ async function admitAttachmentFixture(
     workspaceId: input.workspaceId,
     threadId: testEntityId('th', input.threadId),
     backendId: 'nanohost',
-    queueEntryId: 'queue-attachment-fixture',
+    queueEntryId: `queue-attachment-fixture-${input.threadId}`,
     requestedAgentId: 'agent_worker',
     text: 'Prepare an attachment for the original Workspace.',
     triggerActor: { kind: 'user', id: ownerUserId },
-    turnId: testEntityId('tu', 'attachment-fixture'),
+    turnId: testEntityId('tu', input.threadId),
   });
   const attempt = createSchedulerExecutionAttempt(coreDb, {
     entry,
@@ -213,6 +214,26 @@ async function admitAttachmentFixture(
     target: target.value,
     read: value.owner.read,
     write: value.owner.writeStorageAttachment,
+    placement: {
+      createOperationId: `fixture-create-${input.threadId}`,
+      createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+      createPrincipalRef: 'fixture-original-principal',
+      createDeadline: '2099-09-10T01:00:00.000Z',
+      providerGatewayRef: 'fixture-original-gateway',
+      providerWorkspace: 'fixture-original-workspace',
+      providerMappingVersion: 1,
+      providerRequestUuid: null,
+      projection: {
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef: `integration-${sandboxBindingRef}`,
+        sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+        imageDigest: `sha256:${'c'.repeat(64)}`,
+        environmentClass: 'fixture',
+        maxOpenSessions: 2,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    },
     authorizeContributor: allowContributor,
     isCurrentAttempt: () =>
       requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
@@ -260,6 +281,11 @@ function seedReservation(coreDb: CoreDb, input: ReturnType<typeof reservation>) 
       });
     })
     .immediate();
+}
+
+/** Creates never-materialized idle metadata; it contains no retired writer or contributor history. */
+function createIdleBinding(coreDb: CoreDb, workspaceId?: string, seed?: string) {
+  return seedStorageBinding(bindingDb(coreDb), reservation(workspaceId, seed));
 }
 
 function createBinding(coreDb: CoreDb, workspaceId?: string, seed?: string) {
@@ -483,7 +509,7 @@ describe('Worker storage bindings', () => {
   it('publishes an existing binding reservation through the native owner while Main is query-only', async () => {
     const coreDb = await createCoreDb();
     try {
-      const binding = createBinding(coreDb);
+      const binding = createIdleBinding(coreDb);
       const input = {
         ...selection(binding),
         agentSessionId: 'session_native_owner',
@@ -549,7 +575,7 @@ describe('Worker storage bindings', () => {
   it('refuses a contributor whose authority changes after the native owner opens', async () => {
     const coreDb = await createCoreDb();
     try {
-      const binding = createBinding(coreDb, undefined, 'revoked');
+      const binding = createIdleBinding(coreDb, undefined, 'revoked');
       const before = getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef });
       let authorityChecks = 0;
       const input = {
@@ -580,7 +606,7 @@ describe('Worker storage bindings', () => {
   it('writes v1 storage and reads inert target additions without changing retained identity', async () => {
     const coreDb = await createCoreDb();
     try {
-      const original = createBinding(coreDb);
+      const original = createIdleBinding(coreDb);
       const retained = JSON.stringify(
         original.targets.map((target) => ({
           ...target,
@@ -608,7 +634,7 @@ describe('Worker storage bindings', () => {
   it('refuses an unknown storage version before target decode or attachment reservation', async () => {
     const coreDb = await createCoreDb();
     try {
-      const original = createBinding(coreDb);
+      const original = createIdleBinding(coreDb);
       bindingDb(coreDb)
         .sqlite.prepare(`UPDATE worker_storage_bindings SET schema_version = 2,
         targets_json = '{' WHERE storage_ref = ?`)
@@ -659,7 +685,7 @@ describe('Worker storage bindings', () => {
     async (change) => {
       const coreDb = await createCoreDb();
       try {
-        const original = createBinding(coreDb);
+        const original = createIdleBinding(coreDb);
         const retained = JSON.stringify(
           original.targets.map((target) => ({ ...target, ...change }))
         );
@@ -687,7 +713,7 @@ describe('Worker storage bindings', () => {
   it('refuses attachment generation exhaustion before changing storage or contributors', async () => {
     const coreDb = await createCoreDb();
     try {
-      const initial = createBinding(coreDb);
+      const initial = createIdleBinding(coreDb);
       bindingDb(coreDb)
         .sqlite.prepare(
           'UPDATE worker_storage_bindings SET attachment_generation = ? WHERE storage_ref = ?'
