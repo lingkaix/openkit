@@ -299,6 +299,15 @@ async function createHeldBinding(
   return { ...attachment, reserved };
 }
 
+/** Explicitly unimplemented: only A6.4's rereadable retirement sample can cross this boundary. */
+async function qualifiedRetirementFixture(
+  _held: NonNullable<ReturnType<typeof getWorkerStorageBinding>>
+): Promise<NonNullable<ReturnType<typeof getWorkerStorageBinding>>> {
+  throw new Error(
+    'OPEN A6.4/A4.7: no rereadable original retirement proof; successor isolation requires A6.5.'
+  );
+}
+
 function createBinding(coreDb: CoreDb, workspaceId?: string, seed?: string) {
   const reserved = seedReservation(coreDb, reservation(workspaceId, seed));
   return seedReleasedStorage(bindingDb(coreDb), {
@@ -805,7 +814,56 @@ describe('Worker storage bindings', () => {
   it('stores a host-verifiable layout and exposes only currently authorized candidates', async () => {
     const coreDb = await createCoreDb();
     try {
-      const binding = createBinding(coreDb);
+      const binding = createIdleBinding(coreDb);
+      const canonical = JSON.stringify({
+        family: 'openkit-worker',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/tmp/openkit-bootstrap',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/sandbox' }, { target: '/workspace' }],
+      });
+      expect(binding.layoutDigest).toBe(
+        `sha256:${createHash('sha256').update(canonical).digest('hex')}`
+      );
+      expect(binding.scopeDigest).toBe(workerStorageScopeDigest(binding.workspaceId));
+      expect(workerStorageLayoutDigest(LAYOUT)).toBe(binding.layoutDigest);
+      expect(binding.targets.map(({ initialized, target }) => ({ initialized, target }))).toEqual([
+        { initialized: false, target: '/sandbox' },
+        { initialized: false, target: '/workspace' },
+      ]);
+
+      const attachment = await admitAttachmentFixture(coreDb, selection(binding));
+      const reserved = await attachment.reserve({
+        ...selection(binding),
+        agentSessionId: 'session_1',
+        runtimeTargetId: 'target_1',
+      });
+      expect(
+        listWorkerStorageBindings(bindingDb(coreDb), {
+          authorizeContributor: allowContributor,
+          workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+        })
+      ).toHaveLength(1);
+      expect(
+        listWorkerStorageBindings(bindingDb(coreDb), {
+          authorizeContributor: () => false,
+          workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+        })
+      ).toEqual([]);
+      expect(reserved.contributors).toHaveLength(1);
+    } finally {
+      await closeCoreDb(coreDb);
+    }
+  });
+
+  // Only post-retirement history is OPEN; all original history assertions remain below.
+  it('OPEN A6.4: stores a host-verifiable layout and exposes only currently authorized candidates after retirement', async () => {
+    const coreDb = await createCoreDb();
+    try {
+      const { reserved: originalHeld } = await createHeldBinding(coreDb, reservation());
+      const binding = await qualifiedRetirementFixture(originalHeld);
       const canonical = JSON.stringify({
         family: 'openkit-worker',
         version: '1',
@@ -861,7 +919,53 @@ describe('Worker storage bindings', () => {
   it('rejects cross-Workspace, revoked-audience, and contributor-contaminated review reuse', async () => {
     const coreDb = await createCoreDb();
     try {
-      const binding = createBinding(coreDb);
+      const { reserved: held } = await createHeldBinding(coreDb, {
+        ...reservation(),
+        agentSessionId: 'session_1',
+        threadId: 'thread_1',
+      });
+
+      expect(() =>
+        selectWorkerStorageBinding(bindingDb(coreDb), {
+          ...selection(held),
+          workspaceId: 'ws_00000000-0000-7fee-b878-266b367d3b31',
+        })
+      ).toThrow('cannot cross Workspaces');
+      expect(() =>
+        selectWorkerStorageBinding(bindingDb(coreDb), {
+          ...selection(held),
+          authorizeContributor: () => false,
+        })
+      ).toThrow('audience is no longer authorized');
+      expect(() =>
+        selectWorkerStorageBinding(bindingDb(coreDb), {
+          ...selection(held),
+          adjudicatedThreadIds: ['thread_1'],
+          purpose: 'independent-review',
+          threadId: 'review_thread',
+        })
+      ).toThrow('Independent review cannot reuse contributor storage');
+      for (const adjudicatedThreadIds of [[], ['unrelated_thread']]) {
+        expect(() =>
+          selectWorkerStorageBinding(bindingDb(coreDb), {
+            ...selection(held),
+            adjudicatedThreadIds,
+            purpose: 'independent-review',
+            threadId: 'review_thread',
+          })
+        ).toThrow('Independent review cannot reuse contributor storage');
+      }
+    } finally {
+      await closeCoreDb(coreDb);
+    }
+  });
+
+  // Only post-retirement history is OPEN; all original history assertions remain below.
+  it('OPEN A6.4: rejects cross-Workspace, revoked-audience, and contributor-contaminated review reuse after retirement', async () => {
+    const coreDb = await createCoreDb();
+    try {
+      const { reserved: originalHeld } = await createHeldBinding(coreDb, reservation());
+      const binding = await qualifiedRetirementFixture(originalHeld);
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
         agentSessionId: 'session_1',
@@ -874,13 +978,7 @@ describe('Worker storage bindings', () => {
         storageRef: binding.storageRef,
         targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
       });
-      const idle = seedReleasedStorage(bindingDb(coreDb), {
-        attachmentGeneration: attached.attachmentGeneration,
-        cleanupProved: true,
-        expectedRevision: attached.revision,
-        sandboxBindingRef: 'sandbox_1',
-        storageRef: binding.storageRef,
-      });
+      const idle = await qualifiedRetirementFixture(attached);
 
       expect(() =>
         selectWorkerStorageBinding(bindingDb(coreDb), {
@@ -920,7 +1018,39 @@ describe('Worker storage bindings', () => {
   it('does not disclose one user contributor history to another member of the same Workspace', async () => {
     const coreDb = await createCoreDb();
     try {
-      const binding = createBinding(coreDb);
+      const { reserved: held } = await createHeldBinding(coreDb, {
+        ...reservation(),
+        agentSessionId: 'session_1',
+        threadId: 'thread_1',
+      });
+
+      expect(() =>
+        selectWorkerStorageBinding(bindingDb(coreDb), {
+          ...selection(held),
+          authorizeContributor: (contributor) =>
+            contributor.responsibleUserId === 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
+          responsibleUserId: 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
+          threadId: 'thread_2',
+        })
+      ).toThrow('audience is no longer authorized');
+      expect(
+        listWorkerStorageBindings(bindingDb(coreDb), {
+          authorizeContributor: (contributor) =>
+            contributor.responsibleUserId === 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
+          workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+        })
+      ).toEqual([]);
+    } finally {
+      await closeCoreDb(coreDb);
+    }
+  });
+
+  // Only post-retirement history is OPEN; all original history assertions remain below.
+  it('OPEN A6.4: does not disclose one user contributor history to another member of the same Workspace after retirement', async () => {
+    const coreDb = await createCoreDb();
+    try {
+      const { reserved: originalHeld } = await createHeldBinding(coreDb, reservation());
+      const binding = await qualifiedRetirementFixture(originalHeld);
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
         agentSessionId: 'session_1',
@@ -933,13 +1063,7 @@ describe('Worker storage bindings', () => {
         storageRef: binding.storageRef,
         targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
       });
-      const idle = seedReleasedStorage(bindingDb(coreDb), {
-        attachmentGeneration: attached.attachmentGeneration,
-        cleanupProved: true,
-        expectedRevision: attached.revision,
-        sandboxBindingRef: 'sandbox_1',
-        storageRef: binding.storageRef,
-      });
+      const idle = await qualifiedRetirementFixture(attached);
 
       expect(() =>
         selectWorkerStorageBinding(bindingDb(coreDb), {
