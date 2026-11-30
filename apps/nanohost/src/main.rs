@@ -1143,7 +1143,7 @@ fn commit_acknowledged_readiness(
 ///
 /// Returns the existing terminal session or supervised member failure.
 /// Unavailable credentials use the same phase-specific Epoch invalidation as other terminal failures.
-/// Ready-Epoch credential loss is checked before each TCP attempt; startup retains its transport deadline.
+/// Ready Epochs require a usable credential presentation before each TCP attempt; startup retains its transport deadline.
 async fn run_sessions(
     session_inputs: NanoHostSessionInputs,
     mut coordinator: EpochCoordinator,
@@ -1168,7 +1168,14 @@ async fn run_sessions(
         let session_result = 'session_attempt: {
             let (io, startup_deadline) = loop {
                 if initial_startup_deadline.is_none()
-                    && registered_session_credentials(&session_inputs).is_none()
+                    && registered_session_credentials(&session_inputs).is_none_or(
+                        |(_, presentation)| {
+                            !matches!(
+                                presentation,
+                                nanocore_session::CredentialPresentationOutcome::Presented { .. }
+                            )
+                        },
+                    )
                 {
                     break 'session_attempt Err(terminal_connect(
                         "outer-session credential unavailable",
@@ -2690,6 +2697,147 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    /// A ready Epoch must reject registered but unusable equal-generation slots while Core stays offline.
+    #[tokio::test]
+    async fn ready_epoch_with_ambiguous_credentials_exports_terminal_report_while_core_offline() {
+        use crate::nanocore_session::OuterSessionDisposition;
+        use tokio::net::{TcpListener, TcpStream};
+
+        struct FixtureRoot(std::path::PathBuf);
+        impl Drop for FixtureRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "nanohost-ambiguous-credential-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
+        let deployment_id = inputs.selection_context.deployment_id.clone();
+        let slots = [
+            inputs.slot_paths.slot_a_secret.clone(),
+            inputs.slot_paths.slot_a_companion.clone(),
+            inputs.slot_paths.slot_b_secret.clone(),
+            inputs.slot_paths.slot_b_companion.clone(),
+        ];
+        let (mut coordinator, _) =
+            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+        let physical_epoch = coordinator.physical_epoch().to_string();
+        let reports = coordinator.fixture_invalidation_reports(&root.0);
+        let (observations, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let host = super::run_sessions(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(host);
+        let (socket, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before admission: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let peer = tokio::spawn(admitted_loopback_core_peer(socket, 1, observations));
+        let first = tokio::select! {
+            result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
+            observation = tokio::time::timeout(Duration::from_secs(5), observed.recv()) => observation.unwrap().unwrap(),
+        };
+        assert!(
+            first == (1, physical_epoch),
+            "actual readiness ACK must precede credential loss"
+        );
+        std::fs::copy(&slots[0], &slots[2]).unwrap();
+        std::fs::copy(&slots[1], &slots[3]).unwrap();
+        let paths = crate::credential_slots::SlotPairPaths {
+            slot_a_secret: slots[0].clone(),
+            slot_a_companion: slots[1].clone(),
+            slot_b_secret: slots[2].clone(),
+            slot_b_companion: slots[3].clone(),
+        };
+        let context = crate::credential_slots::registered_host_context(&paths, &deployment_id)
+            .expect("both slots must retain one registered Host context");
+        assert!(matches!(
+            crate::nanocore_session::select_and_present_credential(&paths, &context),
+            crate::nanocore_session::CredentialPresentationOutcome::NonReady
+        ));
+        drop(listener);
+        peer.abort();
+        assert!(peer.await.unwrap_err().is_cancelled());
+        assert!(
+            TcpStream::connect(address).await.is_err(),
+            "Core must refuse TCP"
+        );
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let mut terminal = None;
+        for _ in 0..200 {
+            tokio::select! {
+                biased;
+                result = &mut host => {
+                    terminal = Some(result.expect_err("missing credentials must terminate the ready Epoch"));
+                    break;
+                }
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        if terminal.is_none() {
+            // Use only the existing outage test's clock advance, never restore the listener.
+            tokio::time::advance(Duration::from_secs(301)).await;
+            for _ in 0..200 {
+                tokio::select! {
+                    biased;
+                    result = &mut host => {
+                        terminal = Some(result.expect_err("missing credentials must terminate the ready Epoch"));
+                        break;
+                    }
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+        }
+        assert!(tokio::time::Instant::now() - started <= Duration::from_secs(301));
+        tokio::time::resume();
+        assert!(
+            TcpStream::connect(address).await.is_err(),
+            "Core must remain offline"
+        );
+        let reports = std::fs::read_dir(reports)
+            .unwrap()
+            .map(|entry| {
+                serde_json::from_slice::<serde_json::Value>(
+                    &std::fs::read(entry.unwrap().path()).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reports.len(),
+            1,
+            "offline unusable presentation must export exactly one report"
+        );
+        assert_eq!(reports[0]["trigger"], "terminal-session-failure");
+        assert_eq!(
+            reports[0]["fields"]["readiness"],
+            "last_succeeded=core-acknowledgement"
+        );
+        assert_eq!(reports[0]["complete"], true);
+        assert!(root.0.join("fence-started").is_file());
+        let super::NanoHostRunFailure::OuterSession(failure) =
+            terminal.expect("ready Epoch must terminate without waiting for TCP")
+        else {
+            panic!("expected classified credential failure");
+        };
+        assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
+        assert_eq!(failure.reason(), "outer-session credential unavailable");
     }
 
     /// A ready Epoch must export terminal invalidation for local credential loss while Core stays offline.
