@@ -1225,6 +1225,80 @@ describe('Worker storage bindings', () => {
     }
   });
 
+  it('retains the original held binding without a resident when cleanup has no qualified release proof', async () => {
+    const coreDb = await createCoreDb();
+    try {
+      // This proves the Native metadata fence, not physical attachment or ordinary-Turn dispatch.
+      const held = await createHeldBinding(coreDb, reservation());
+      const attached = await held.activate({
+        attachmentGeneration: held.reserved.attachmentGeneration,
+        expectedRevision: held.reserved.revision,
+        sandboxBindingRef: 'sandbox_1',
+        storageRef: held.reserved.storageRef,
+        targets: held.reserved.targets.map((target) => ({ ...target, initialized: true })),
+      });
+      const original = getWorkerStoragePlacement(bindingDb(coreDb), {
+        createAttemptId: held.owner.attemptId,
+      });
+      expect(original).toMatchObject({
+        storageRef: attached.storageRef,
+        writerGeneration: attached.attachmentGeneration,
+        releaseProofRef: null,
+      });
+      expect(
+        bindingDb(coreDb)
+          .sqlite.prepare('SELECT COUNT(*) AS count FROM harness_instance_records')
+          .get()
+      ).toEqual({ count: 0 });
+
+      // Logical resident absence plus a cleanup Boolean cannot authorize writer release.
+      const releaseError = await held
+        .release({
+          attachmentGeneration: attached.attachmentGeneration,
+          cleanupProved: true,
+          expectedRevision: attached.revision,
+          sandboxBindingRef: 'sandbox_1',
+          storageRef: attached.storageRef,
+        })
+        .then(
+          () => null,
+          (error: unknown) => error
+        );
+      const reopened = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+        fileMustExist: true,
+        readonly: true,
+      });
+      try {
+        expect(
+          getWorkerStorageBinding({ sqlite: reopened }, { storageRef: attached.storageRef })
+        ).toEqual(attached);
+        expect(
+          getWorkerStoragePlacement({ sqlite: reopened }, { createAttemptId: held.owner.attemptId })
+        ).toEqual(original);
+      } finally {
+        reopened.close();
+      }
+      expect(releaseError).toBeInstanceOf(Error);
+      expect(String(releaseError)).toContain('requires qualified release proof');
+
+      const successorInput = {
+        ...selection(attached),
+        agentSessionId: 'session_unproved_successor',
+        runtimeTargetId: 'target_1',
+      };
+      const successor = await admitAttachmentFixture(coreDb, successorInput, 'sandbox_successor');
+      await expect(successor.reserve(successorInput)).rejects.toThrow('already has an attachment');
+      expect(
+        getWorkerStoragePlacement(bindingDb(coreDb), { createAttemptId: successor.owner.attemptId })
+      ).toBeNull();
+      expect(
+        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: attached.storageRef })
+      ).toEqual(attached);
+    } finally {
+      await closeCoreDb(coreDb);
+    }
+  });
+
   // This genuine post-retirement arm remains red until the qualified A6.4 fixture exists.
   it('OPEN A6.4: successor generation and slot transfer after qualified detach', async () => {
     const coreDb = await createCoreDb();
