@@ -2320,6 +2320,7 @@ function provesCurrentVolumeAttachment(
        WHERE s.sandbox_binding_ref = @sandboxBindingRef AND s.runtime_target_id = @targetId
          AND s.origin_host_epoch_id = @epoch
          AND length(CAST(s.sandbox_compatibility_key AS BLOB)) = 71
+         AND length(s.sandbox_compatibility_key) = 71
          AND substr(s.sandbox_compatibility_key, 1, 7) = 'sha256:'
          AND substr(s.sandbox_compatibility_key, 8) NOT GLOB '*[^0-9a-f]*'
          AND ('nh-' || substr(s.sandbox_compatibility_key, 8, 16)) = @sandboxId
