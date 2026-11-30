@@ -187,6 +187,61 @@ function fixture(
   return { core, owner, path, input: { ...input, prepared }, storage, placement };
 }
 
+/** Admits a sibling slot without changing the Volume's first holder. */
+function admitSecondSlot(
+  { owner, input, storage, placement }: ReturnType<typeof fixture>,
+  threadId: string
+) {
+  const attached = activateWorkerStorageAttachment(owner, {
+    storageRef: storage.storageRef,
+    expectedRevision: storage.revision,
+    attachmentGeneration: placement.writerGeneration,
+    sandboxBindingRef: 'sandbox-binding',
+    targets: storage.targets
+      .filter(({ active }) => active)
+      .map((target) => ({ ...target, initialized: true })),
+    now,
+  });
+  const agentSessionId = allocateEntityId('as');
+  const shared = admitWorkerStorageContributor(owner, {
+    storageRef: storage.storageRef,
+    workspaceId: storage.workspaceId,
+    expectedRevision: attached.revision,
+    layout: attached.layout,
+    responsibleUserId: attached.contributors[0]!.responsibleUserId,
+    purpose: 'work',
+    threadId,
+    agentSessionId,
+    admissionAttemptId: allocateEntityId('attempt'),
+    authorizeContributor: () => true,
+    now,
+  });
+  const selected = shared.contributors.find((contributor) => contributor.threadId === threadId)!;
+  openNanoHostAgentSessionBinding(owner, {
+    harnessInstanceId: input.harnessInstanceId,
+    agentSessionRuntimeBindingId: 'second-binding',
+    agentSessionId,
+    workspaceId: storage.workspaceId,
+    threadId,
+    agentSessionCompatibilityKey: input.body.agentSessionCompatibilityKey,
+    effectiveSetupGeneration: 1,
+    timestamp: now,
+  });
+  const second = {
+    harnessInstanceId: input.harnessInstanceId,
+    operation: input.operation,
+    timestamp: input.timestamp,
+    workSlotRef: selected.workSlotRef,
+    body: {
+      ...input.body,
+      agentSessionRuntimeBindingId: 'second-binding',
+      agentSessionId,
+      threadId,
+    },
+  };
+  return { second, selected, shared };
+}
+
 describe('original Worker start bindings', () => {
   it('refuses a successor at the pre-effect selector but admits the same held session again', () => {
     const { owner, input, storage, placement } = fixture();
@@ -291,7 +346,12 @@ describe('original Worker start bindings', () => {
     }
   );
 
-  const observations = ['ready', 'unknown with handoff', 'unknown without handoff'] as const;
+  const observations = [
+    'ready',
+    'unknown with handoff',
+    'unknown without handoff',
+    'pending after ready',
+  ] as const;
 
   it.each(observations)('uses exact resume evidence after %s', async (observation) => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-close-handoff-'));
@@ -310,12 +370,15 @@ describe('original Worker start bindings', () => {
       workspaceId: workspace.id,
       ownerUserId: userId,
     });
-    const thread = await store.createThread(workspace.id, 'Original close Thread');
-    const { owner, path, input, placement } = fixture({
-      core,
-      workspaceId: workspace.id,
-      threadId: thread.id,
-    });
+    const firstThread = await store.createThread(workspace.id, 'First holder Thread');
+    const first = fixture({ core, workspaceId: workspace.id, threadId: firstThread.id });
+    const { owner, path, placement } = first;
+    const useSecondSlot = observation === 'unknown with handoff';
+    const thread = useSecondSlot
+      ? await store.createThread(workspace.id, 'Original close Thread')
+      : firstThread;
+    const input = useSecondSlot ? admitSecondSlot(first, thread.id).second : first.input;
+    const initialCapacity = useSecondSlot ? 2 : 1;
     const retainedStorage = {
       storageRef: placement.storageRef,
       workSlotRef: input.workSlotRef,
@@ -348,7 +411,11 @@ describe('original Worker start bindings', () => {
           owner
         )
       )();
-    queueNanoHostHarnessOperation(core, input, owner);
+    queueNanoHostHarnessOperation(
+      core,
+      { ...input, prepared: prepareNanoHostHarnessOperation(core, input, owner) },
+      owner
+    );
     const open = dispatch();
     const nativeHandleDigest = '8'.repeat(64);
     const opened = {
@@ -398,8 +465,9 @@ describe('original Worker start bindings', () => {
     };
     if (observation === 'unknown with handoff')
       await store.updateAgentSession(session.id, { nativeHandleDigest });
+    const observedState = observation === 'pending after ready' ? 'pending' : 'unknown';
     if (observation !== 'ready') {
-      // A real terminal inspection can lose current visibility of an already accepted handle.
+      // A later inspection result can replace the live projection without proving its history.
       const { schemaVersion, operationId, sequence, harnessInstanceId } =
         queueSelector('session.inspect');
       const inspected = {
@@ -412,7 +480,7 @@ describe('original Worker start bindings', () => {
           state: 'failed',
           childState: 'absent',
           cleanupState: 'clean',
-          nativeHandleState: 'unknown',
+          nativeHandleState: observedState,
           nativeHandleDigest: null,
         },
       };
@@ -445,15 +513,15 @@ describe('original Worker start bindings', () => {
           .prepare(`SELECT native_handle_state AS state, native_handle_digest AS digest
               FROM agent_session_runtime_bindings WHERE agent_session_id = ?`)
           .get(session.id)
-      ).toEqual({ state: 'unknown', digest: null });
+      ).toEqual({ state: observedState, digest: null });
     }
     if (observation !== 'unknown with handoff') {
       expect(() => observeClose()).toThrow(/resume handoff/);
-      expect(capacity()).toBe(1);
+      expect(capacity()).toBe(initialCapacity);
       expect(readNanoHostWorkerStartBinding(core, open.operationId, owner)).toEqual(original);
-      if (observation === 'unknown without handoff') {
+      if (observation === 'unknown without handoff' || observation === 'pending after ready') {
         expect(() => settle(result)).toThrow(/resume handoff/);
-        expect(capacity()).toBe(1);
+        expect(capacity()).toBe(initialCapacity);
         return;
       }
       await store.updateAgentSession(session.id, { nativeHandleDigest });
@@ -475,12 +543,27 @@ describe('original Worker start bindings', () => {
         owner.sqlite
           .prepare('DELETE FROM worker_start_bindings WHERE start_operation_id = ?')
           .run(open.operationId),
+      ...(useSecondSlot
+        ? [
+            () => {
+              // Both slots are valid contributors of this generation; only the original agrees with the AgentSession.
+              owner.sqlite
+                .prepare(
+                  'UPDATE worker_start_bindings SET work_slot_ref = ? WHERE start_operation_id = ?'
+                )
+                .run(first.input.workSlotRef, open.operationId);
+              expect(
+                readNanoHostWorkerStartBinding(core, open.operationId, owner)?.workSlotRef
+              ).toBe(first.input.workSlotRef);
+            },
+          ]
+        : []),
     ]) {
       try {
         owner.sqlite.transaction(() => {
           fault();
           expect(() => settle(result)).toThrow(/resume handoff/);
-          expect(capacity()).toBe(1);
+          expect(capacity()).toBe(initialCapacity);
           throw rollback;
         })();
       } catch (error) {
@@ -488,7 +571,21 @@ describe('original Worker start bindings', () => {
       }
     }
     expect(settle(result)).toBe('settled');
-    expect(capacity()).toBe(0);
+    expect(capacity()).toBe(initialCapacity - 1);
+    if (useSecondSlot) {
+      expect(input.workSlotRef).not.toBe(first.input.workSlotRef);
+      expect(
+        getWorkerStorageParticipant(owner, { admissionAttemptId: placement.createAttemptId })
+      ).toMatchObject({
+        agentSessionId: first.input.body.agentSessionId,
+        workSlotRef: first.input.workSlotRef,
+      });
+      expect(
+        owner.sqlite
+          .prepare('SELECT 1 FROM agent_session_runtime_bindings WHERE agent_session_id = ?')
+          .get(first.input.body.agentSessionId)
+      ).toBeDefined();
+    }
     expect(
       owner.sqlite
         .prepare('SELECT 1 FROM agent_session_runtime_bindings WHERE agent_session_id = ?')
@@ -516,40 +613,17 @@ describe('original Worker start bindings', () => {
         getWorkerStoragePlacement(owner, { sandboxRuntimeId: placement.sandboxRuntimeId })
       ).toEqual(placement);
       expect(settle(result)).toBe('replayed');
-      expect(capacity()).toBe(0);
+      expect(capacity()).toBe(initialCapacity - 1);
     } finally {
       reopened.sqlite.close();
     }
   });
 
   it('binds the selected second admitted slot on one placement, not the Volume current holder', () => {
-    const { core, owner, input, storage, placement } = fixture();
-    const attached = activateWorkerStorageAttachment(owner, {
-      storageRef: storage.storageRef,
-      expectedRevision: storage.revision,
-      attachmentGeneration: placement.writerGeneration,
-      sandboxBindingRef: 'sandbox-binding',
-      targets: storage.targets
-        .filter(({ active }) => active)
-        .map((target) => ({ ...target, initialized: true })),
-      now,
-    });
-    const threadId = allocateEntityId('th');
-    const agentSessionId = allocateEntityId('as');
-    const shared = admitWorkerStorageContributor(owner, {
-      storageRef: storage.storageRef,
-      workspaceId: storage.workspaceId,
-      expectedRevision: attached.revision,
-      layout: attached.layout,
-      responsibleUserId: attached.contributors[0]!.responsibleUserId,
-      purpose: 'work',
-      threadId,
-      agentSessionId,
-      admissionAttemptId: allocateEntityId('attempt'),
-      authorizeContributor: () => true,
-      now,
-    });
-    const selected = shared.contributors.find((contributor) => contributor.threadId === threadId)!;
+    const first = fixture();
+    const { core, owner, input, placement } = first;
+    const { second, selected } = admitSecondSlot(first, allocateEntityId('th'));
+    const { agentSessionId } = second.body;
     const original = getWorkerStorageParticipant(owner, {
       admissionAttemptId: placement.createAttemptId,
     });
@@ -558,27 +632,9 @@ describe('original Worker start bindings', () => {
       workSlotRef: input.prepared.workSlotRef,
     });
     expect(selected.workSlotRef).not.toBe(original?.workSlotRef);
+    expect(original?.agentSessionId).toBe(input.body.agentSessionId);
+    expect(original?.workSlotRef).toBe(input.workSlotRef);
     expect(selected.attachmentGeneration).toBe(placement.writerGeneration);
-    openNanoHostAgentSessionBinding(owner, {
-      harnessInstanceId: input.harnessInstanceId,
-      agentSessionRuntimeBindingId: 'second-binding',
-      agentSessionId,
-      workspaceId: storage.workspaceId,
-      threadId,
-      agentSessionCompatibilityKey: input.body.agentSessionCompatibilityKey,
-      effectiveSetupGeneration: 1,
-      timestamp: now,
-    });
-    const second = {
-      ...input,
-      workSlotRef: selected.workSlotRef,
-      body: {
-        ...input.body,
-        agentSessionRuntimeBindingId: 'second-binding',
-        agentSessionId,
-        threadId,
-      },
-    };
     const prepared = prepareNanoHostHarnessOperation(core, second, owner);
     const originalOrder = prepared.command.operationId;
     const queued = {
@@ -625,6 +681,63 @@ describe('original Worker start bindings', () => {
         owner
       )
     ).toThrow(/original Worker start binding conflicts/);
+  });
+
+  it('refuses a new open after the original open was refused without losing the original Worker', () => {
+    const { core, owner, input } = fixture();
+    const sandboxIntegrationBindingRef = 'integration-binding';
+    expect(queueNanoHostHarnessOperation(core, input, owner)).toBe(0);
+    const { schemaVersion, operationId, sequence, harnessInstanceId } =
+      dispatchNanoHostHarnessOperation(
+        core,
+        { sandboxIntegrationBindingRef, now: () => now },
+        { owner }
+      )!;
+    const result = {
+      schemaVersion,
+      operationId,
+      sequence,
+      harnessInstanceId,
+      disposition: 'refused' as const,
+      body: { reasonCode: 'dependency_failed' },
+    };
+    expect(
+      owner.sqlite.transaction(() =>
+        settleNanoHostHarnessOperation(
+          core,
+          { sandboxIntegrationBindingRef, result, timestamp: now },
+          owner
+        )
+      )()
+    ).toBe('settled');
+    core.sqlite.transaction(() =>
+      acknowledgeNanoHostHarnessResult(
+        core,
+        {
+          harnessBindingRef: 'harness-binding',
+          result,
+          timestamp: now,
+          consumerReceipt: JSON.stringify({
+            workspaceId: input.body.workspaceId,
+            turnId: allocateEntityId('tu'),
+            executionId: operationId,
+            stepId: 'open-consumer',
+          }),
+        },
+        owner
+      )
+    )();
+    const original = readNanoHostWorkerStartBinding(core, operationId, owner);
+    expect(original?.workerId).toSatisfy((id: string) => isEntityId('wkr', id));
+    expect(queueNanoHostHarnessOperation(core, input, owner)).toBe(0);
+    const prepared = prepareNanoHostHarnessOperation(core, input, owner);
+    expect(prepared.command.sequence).toBe(1);
+    expect(prepared.command.operationId).not.toBe(operationId);
+    expect(() => queueNanoHostHarnessOperation(core, { ...input, prepared }, owner)).toThrow(
+      /already has an original Worker start/
+    );
+    expect(readNanoHostWorkerStartBinding(core, prepared.command.operationId, owner)).toBeNull();
+    expect(readNanoHostWorkerStartBinding(core, operationId, owner)).toEqual(original);
   });
 
   it('publishes no start or Worker before commit and rolls both back on queue failure', () => {

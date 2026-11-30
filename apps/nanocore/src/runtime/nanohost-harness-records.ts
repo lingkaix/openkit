@@ -1517,6 +1517,12 @@ export function queueNanoHostHarnessOperation(
         // A replay only reads its original identity, even if a later command owns the slot or stop won.
         return command.sequence;
       }
+      if (
+        owner.sqlite
+          .prepare('SELECT 1 FROM worker_start_bindings WHERE agent_session_id = ? LIMIT 1')
+          .get(body.agentSessionId)
+      )
+        throw new Error('NanoHost AgentSession already has an original Worker start.');
     }
     const placement =
       input.operation === 'session.open'
@@ -2694,11 +2700,10 @@ function requireNanoHostCloseResumeHandoff(
     | { state: string; digest: string | null }
     | undefined;
   if (!binding) throw new Error(failure);
-  // Pending proves that no ready reference was established. Unknown only loses live visibility.
-  if (binding.state === 'pending' && binding.digest === null) return;
+  // Pending and unknown report current visibility, not whether a prior ready reference existed.
   if (
     !(binding.state === 'ready' && binding.digest && /^[a-f0-9]{64}$/.test(binding.digest)) &&
-    !(binding.state === 'unknown' && binding.digest === null)
+    !((binding.state === 'pending' || binding.state === 'unknown') && binding.digest === null)
   )
     throw new Error(failure);
 
@@ -2729,7 +2734,7 @@ function requireNanoHostCloseResumeHandoff(
         session?.id !== agentSessionId ||
         session.threadId !== context.threadId ||
         !session.environmentPackageSnapshotId ||
-        // A committed AgentSession digest still proves the original ready reference after an unknown inspection.
+        // A committed AgentSession digest still proves the original ready reference when live visibility is lost.
         !session.nativeHandleDigest ||
         (binding.digest !== null && session.nativeHandleDigest !== binding.digest) ||
         session.retainedStorage?.storageRef !== start.placement.storageRef ||
