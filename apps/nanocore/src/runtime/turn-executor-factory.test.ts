@@ -21634,16 +21634,16 @@ describe('createConfiguredTurnExecutor', () => {
   // Real resident setup shares gate CPU; the assertions still check fencing and no replay.
   // biome-ignore format: Preserve the unchanged lifecycle matrix body while exposing its case signal.
   it.for([
-    { label: 'previous-Epoch A2', origin: 'f'.repeat(64), dirty: false, operation: 'dispatched' },
-    { label: 'same-Epoch A2', origin: 'a'.repeat(64), dirty: false, operation: 'dispatched' },
+    { label: 'previous-Epoch A2', origin: 'hepoch_019af584-8888-7abc-8123-ffffffffffff', dirty: false, operation: 'dispatched' },
+    { label: 'same-Epoch A2', origin: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa', dirty: false, operation: 'dispatched' },
     {
       label: 'Round 33 Codex close unknown, independent Pi',
-      origin: 'a'.repeat(64),
+      origin: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
       dirty: false,
       operation: 'unknown',
     },
-    { label: 'previous-Epoch queued', origin: 'f'.repeat(64), dirty: false, operation: 'queued' },
-    { label: 'previous-Epoch dirty', origin: 'f'.repeat(64), dirty: true, operation: 'dispatched' },
+    { label: 'previous-Epoch queued', origin: 'hepoch_019af584-8888-7abc-8123-ffffffffffff', dirty: false, operation: 'queued' },
+    { label: 'previous-Epoch dirty', origin: 'hepoch_019af584-8888-7abc-8123-ffffffffffff', dirty: true, operation: 'dispatched' },
   ] as const)('handles $label resident admission without replaying old Harness work', { timeout: 60_000 }, async ({
     label,
     origin,
@@ -22327,7 +22327,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         snapshotId: 'snapshot_capacity_guard_desired',
       });
       await authorizeNanoHostPackage(coreDb, desiredPackage);
-      if (origin === 'a'.repeat(64)) {
+      if (origin === 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa') {
         expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe(
           'capacity-saturated'
         );
@@ -22393,7 +22393,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare('SELECT origin_physical_epoch AS origin FROM sandbox_runtime_records')
           .all())
-      ).toEqual([{ origin: 'a'.repeat(64) }]);
+      ).toEqual([{ origin: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' }]);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
@@ -22436,7 +22436,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     ['pre-witness', true, false, 'idle'],
     ['pre-witness', false, false, 'idle'],
     ['pre-witness', true, true, 'idle'],
-    ['f'.repeat(64), true, true, 'unknown'],
+    ['hepoch_019af584-8888-7abc-8123-ffffffffffff', true, true, 'unknown'],
   ] as const)(
     'retires a failed resident from %s (Harness: %s, storage: %s, operation: %s) before fresh materialization',
     async (originPhysicalEpoch, withHarness, withStorage, operationState) => {
@@ -22548,7 +22548,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         for (const readinessField of ['ready', 'fresh_empty', 'predecessor_fenced']) {
           // A target that is not ready has no physical Epoch; the target codec refuses that mix.
           const unset = readinessField === 'ready' ? 'ready = 0, physical_epoch = NULL' : `${readinessField} = 0`;
-          const reset = readinessField === 'ready' ? `ready = 1, physical_epoch = '${'a'.repeat(64)}'` : `${readinessField} = 1`;
+          const reset = readinessField === 'ready' ? `ready = 1, physical_epoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa'` : `${readinessField} = 1`;
           mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`UPDATE nanohost_runtime_targets SET ${unset}`));
           expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe(
             'capacity-saturated'
@@ -22634,7 +22634,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare('SELECT origin_physical_epoch AS origin FROM sandbox_runtime_records')
             .all())
-        ).toEqual([{ origin: 'a'.repeat(64) }]);
+        ).toEqual([{ origin: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' }]);
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare("SELECT state FROM worker_storage_bindings WHERE state = 'attached'")
