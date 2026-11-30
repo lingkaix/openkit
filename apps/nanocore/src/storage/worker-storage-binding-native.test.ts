@@ -15,6 +15,7 @@ import {
 } from '../runtime/execution-attempt-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
+  admitWorkerStorageContributor as admitWorkerStorageContributorInDb,
   createWorkerStorageBinding,
   getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
@@ -56,6 +57,7 @@ import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import {
   type ControlWorkerStorageInput,
+  ControlWorkerStorageInputSchema,
   ControlWorkerStorageResultSchema,
   type WorkerStoragePlacementInput,
   type WorkerStoragePlacementRecord,
@@ -695,6 +697,78 @@ it('B2 keeps separate slots and reuses only the exact open session across Tasks'
       denied: getWorkerStorageParticipant({ sqlite }, { admissionAttemptId: c.attempt.attemptId }),
     }))
   ).toMatchObject({ state: 'ready', value: { binding: next, denied: null } });
+});
+
+/** A direct records caller must not retain an attempt that the closed Native input codec refuses. */
+it('B2 rejects malformed admission attempt IDs before retaining a participant', async () => {
+  const f = await admittedPlacementFixture();
+  const b = await admitCapacityContender(f, 'participant-attempt-format');
+  const reserved = await f.write();
+  const attached = await f.write({
+    kind: 'activate',
+    storageRef: f.storageRef,
+    expectedRevision: reserved.revision,
+    attachmentGeneration: reserved.attachmentGeneration,
+    sandboxBindingRef: f.command.placement.projection.sandboxBindingRef,
+    targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+  });
+  await shutdownControlStoreWorkerClient();
+  const { agentSessionId, threadId, workspaceId, responsibleUserId, purpose, layout, now } =
+    b.command;
+  const facts = {
+    agentSessionId,
+    threadId,
+    workspaceId,
+    responsibleUserId,
+    purpose,
+    layout,
+    now,
+    storageRef: attached.storageRef,
+    expectedRevision: attached.revision,
+  };
+  const codecInput = { ...facts, kind: 'admit-contributor', authorizedContributorRefs: [] };
+  expect(
+    ControlWorkerStorageInputSchema.safeParse({
+      ...codecInput,
+      admissionAttemptId: b.attempt.attemptId,
+    }).success
+  ).toBe(true);
+  const sqlite = new Database(f.path, { fileMustExist: true });
+  try {
+    sqlite.pragma('foreign_keys = ON');
+    const snapshot = () => [
+      getWorkerStorageBinding({ sqlite }, facts),
+      sqlite
+        .prepare('SELECT * FROM worker_storage_participants ORDER BY admission_attempt_id')
+        .all(),
+    ];
+    const original = snapshot();
+    const admit = (admissionAttemptId: string) =>
+      admitWorkerStorageContributorInDb(
+        { sqlite },
+        {
+          ...facts,
+          admissionAttemptId,
+          authorizeContributor: () => true,
+        }
+      );
+    for (const invalid of [agentSessionId, `${b.attempt.attemptId}\n`]) {
+      expect(
+        ControlWorkerStorageInputSchema.safeParse({ ...codecInput, admissionAttemptId: invalid })
+          .success
+      ).toBe(false);
+      expect(() => admit(invalid)).toThrow(
+        expect.objectContaining({ code: 'authorization_denied' })
+      );
+      expect(snapshot()).toEqual(original);
+    }
+    expect(admit(b.attempt.attemptId).revision).toBe(attached.revision + 1);
+    expect(
+      getWorkerStorageParticipant({ sqlite }, { admissionAttemptId: b.attempt.attemptId })
+    ).toMatchObject({ agentSessionId, threadId, releaseProofRef: null });
+  } finally {
+    sqlite.close();
+  }
 });
 
 /** Exercises representation only; the current admission policy still rejects quantity-one inputs. */
@@ -3826,13 +3900,23 @@ it('A4.6 rejects unsupported fields and broken Volume lineage after an admitted 
   );
   await shutdownControlStoreWorkerClient();
   const sqlite = new Database(f.path, { fileMustExist: true });
-  let history: WorkerStoragePlacementRecord;
+  let original: WorkerStoragePlacementRecord;
+  let originalBinding: ReturnType<typeof getWorkerStorageBinding>;
+  let originalParticipant: ReturnType<typeof getWorkerStorageParticipant>;
   try {
     // These are deliberate corruption injections, not admissible SQL producer inputs.
     sqlite.pragma('foreign_keys = OFF');
     sqlite.pragma('ignore_check_constraints = ON');
+    // None of the corrupted or history-shaped samples may escape this rollback-only snapshot.
+    sqlite.exec('BEGIN IMMEDIATE');
     const key = { sandboxRuntimeId: before.value.sandboxRuntimeId };
-    const original = getWorkerStoragePlacement({ sqlite }, key)!;
+    original = getWorkerStoragePlacement({ sqlite }, key)!;
+    originalBinding = getWorkerStorageBinding({ sqlite }, { storageRef: f.storageRef });
+    originalParticipant = getWorkerStorageParticipant(
+      { sqlite },
+      { admissionAttemptId: f.attempt.attemptId }
+    );
+    expect(originalParticipant).toMatchObject({ releaseProofRef: null });
     const rawClaim = sqlite
       .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
       .get(key.sandboxRuntimeId) as Record<string, string | number | Buffer | null>;
@@ -3932,39 +4016,40 @@ it('A4.6 rejects unsupported fields and broken Volume lineage after an admitted 
       }
       expect(getWorkerStoragePlacement({ sqlite }, key)).toEqual(original);
     }
-    // Legal retained-history format premise, not proof that the release producer has run.
+    // Decoder-only history sample. A newer generation and epoch must not rewrite the old tuple.
+    // The marker is not qualified release evidence, and this transaction cannot publish it.
     sqlite.pragma('ignore_check_constraints = OFF');
-    sqlite.pragma('foreign_keys = ON');
-    history = { ...original, releaseProofRef: 'fixture-qualified-original-writer-reference' };
-    sqlite.transaction(() => {
-      sqlite
-        .prepare(
-          'UPDATE sandbox_runtime_records SET release_proof_ref = ? WHERE sandbox_runtime_id = ?'
-        )
-        .run(history.releaseProofRef, original.sandboxRuntimeId);
-      sqlite
-        .prepare(`UPDATE worker_storage_bindings SET state = 'idle', revision = revision + 1,
-        current_agent_session_id = NULL, current_thread_id = NULL, current_work_slot_ref = NULL,
-        current_sandbox_binding_ref = NULL WHERE storage_ref = ?`)
-        .run(f.storageRef);
-      sqlite
-        .prepare(
-          'UPDATE nanohost_runtime_targets SET physical_epoch = ?, connection_generation = 2 WHERE target_id = ?'
-        )
-        .run(testEntityId('hepoch', 'a4-historical-successor'), original.runtimeTargetId);
-    })();
+    const history = { ...original, releaseProofRef: 'decoder-only-marker' };
+    sqlite
+      .prepare(
+        'UPDATE sandbox_runtime_records SET release_proof_ref = ? WHERE sandbox_runtime_id = ?'
+      )
+      .run(history.releaseProofRef, original.sandboxRuntimeId);
+    sqlite
+      .prepare('UPDATE worker_storage_bindings SET attachment_generation = ? WHERE storage_ref = ?')
+      .run(original.writerGeneration + 1, f.storageRef);
+    sqlite
+      .prepare(
+        'UPDATE nanohost_runtime_targets SET physical_epoch = ?, connection_generation = 2 WHERE target_id = ?'
+      )
+      .run(testEntityId('hepoch', 'a4-historical-successor'), original.runtimeTargetId);
+    expect(getWorkerStoragePlacement({ sqlite }, key)).toEqual(history);
+    expect(listHeldWorkerStoragePlacements({ sqlite }, history)).toEqual([]);
   } finally {
+    if (sqlite.inTransaction) sqlite.exec('ROLLBACK');
     sqlite.close();
   }
   const reopened = new Database(f.path, { fileMustExist: true, readonly: true });
   try {
+    const owner = { sqlite: reopened };
     expect(
-      getWorkerStoragePlacement(
-        { sqlite: reopened },
-        { sandboxRuntimeId: history.sandboxRuntimeId }
-      )
-    ).toEqual(history);
-    expect(listHeldWorkerStoragePlacements({ sqlite: reopened }, history)).toEqual([]);
+      getWorkerStoragePlacement(owner, { sandboxRuntimeId: original.sandboxRuntimeId })
+    ).toEqual(original);
+    expect(listHeldWorkerStoragePlacements(owner, original)).toEqual([original]);
+    expect(getWorkerStorageBinding(owner, { storageRef: f.storageRef })).toEqual(originalBinding);
+    expect(getWorkerStorageParticipant(owner, { admissionAttemptId: f.attempt.attemptId })).toEqual(
+      originalParticipant
+    );
   } finally {
     reopened.close();
   }
