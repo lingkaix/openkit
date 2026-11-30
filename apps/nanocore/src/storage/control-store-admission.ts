@@ -851,7 +851,7 @@ type Turn = ReturnType<FsStore['getTurnById']>;
 /**
  * Selects and admits complete Knowledge work against current native scope state in the caller's savepoint.
  *
- * Workspace/User maintenance serializes on its existing notebook Thread. Queries always create a fresh Thread. User Memory receipts remain in User SQLite and cannot join this Workspace transaction. No file effects, callback or commit occurs here. User-home admission reads its Core binding through the existing read-only view; it writes only this scope.
+ * Workspace/User maintenance serializes all retained scope runs and admits new work only to its knowledge-manager Thread. Queries always create a fresh Thread. User Memory receipts remain in User SQLite and cannot join this Workspace transaction. No file effects, callback or commit occurs here. User-home admission reads its Core binding through the existing read-only view; it writes only this scope.
  */
 function admitKnowledgeWork(
   db: CoreDb | WorkspaceDb,
@@ -985,7 +985,18 @@ function admitKnowledgeWork(
                 trigger?.summary === 'Knowledge Manager scheduled maintenance.')
           );
         });
-  const ids = new Set(priorRuns.map(({ record }) => record.threadId as string));
+  const threadEntryPaths = new Map(
+    threads.map(({ record }) => [record.id as string, record.entryPath])
+  );
+  if (priorRuns.some(({ record }) => !threadEntryPaths.has(record.threadId as string)))
+    throw new NotebookError('recovery_required');
+  const ids = new Set(
+    priorRuns
+      .filter(
+        ({ record }) => threadEntryPaths.get(record.threadId as string) === 'knowledge-manager'
+      )
+      .map(({ record }) => record.threadId as string)
+  );
   if (input.ownerScope.kind === 'server' && input.purpose === 'maintenance')
     for (const thread of threads)
       if (thread.record.entryPath === 'knowledge-manager') ids.add(thread.record.id as string);
@@ -1006,7 +1017,7 @@ function admitKnowledgeWork(
     if (input.ownerScope.kind !== 'user' && parent.record.visibility === 'workspace')
       visibility = 'workspace';
   }
-  // Exact retained maintenance scope owns Thread selection; older runs can use a conversation entry path.
+  // New maintenance belongs only to a knowledge-manager Thread; retained conversation Threads remain readable history.
   if (
     existing &&
     (existing.record.status !== 'active' ||
@@ -1018,10 +1029,7 @@ function admitKnowledgeWork(
   const threadId = existingId ?? input.threadId;
   const busy =
     input.purpose === 'maintenance' &&
-    turns.some(
-      ({ record }) =>
-        record.threadId === threadId && (record.status === 'running' || record.status === 'pending')
-    );
+    priorRuns.some(({ record }) => record.status === 'running' || record.status === 'pending');
   const title =
     input.purpose === 'query'
       ? 'Knowledge question'
