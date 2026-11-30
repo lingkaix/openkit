@@ -3026,21 +3026,10 @@ impl EpochCoordinator {
         });
         let result = match result {
             Err(fault) if request.kind() == LifecycleEffectKind::OpenBridge => {
-                let sandbox = self
-                    .current_sandbox
-                    .clone()
-                    .ok_or(EpochFault::IdentityMismatch)?;
-                let deletion = tokio::task::block_in_place(|| {
-                    self.runtime.block_on(self.client.delete_sandbox(
-                        &sandbox.name,
-                        Some(&sandbox.id),
-                        lifecycle_timeout,
-                    ))
-                });
-                self.settle(deletion)?;
-                self.complete_sandbox_cleanup(&sandbox.name)?;
-                self.current_sandbox = None;
-                self.worker_bootstrap_monitor = None;
+                // A received Start may still take effect after its response is lost.
+                // Gateway Delete/read-back cannot join that work. Keep the original
+                // writer held and use the existing whole-Epoch fence, not name-delete
+                // compensation. See OpenShell Gateway, Worker Shim bootstrap (#951/A5).
                 return self.settle(Err(fault)).map_err(Into::into);
             }
             result => result,

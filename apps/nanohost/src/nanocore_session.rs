@@ -539,13 +539,22 @@ pub fn effect_kind_for_cursor(cursor: usize) -> RuntimeEffectKind {
 ///
 /// Collection, inspection, and purge stay bound to the current correlation. A lost collection delivery is cleared so Core can issue a new request from its unchanged cursor. Export and the other retained effects keep their existing redelivery rule.
 pub fn clear_lost_effect_result(kind: RuntimeEffectKind) -> bool {
-    matches!(
-        kind,
+    match kind {
         RuntimeEffectKind::InspectImage
-            | RuntimeEffectKind::InspectStorage
-            | RuntimeEffectKind::PurgeStorage
-            | RuntimeEffectKind::CollectWorkspace
-    )
+        | RuntimeEffectKind::InspectStorage
+        | RuntimeEffectKind::PurgeStorage
+        | RuntimeEffectKind::CollectWorkspace => true,
+        // In particular, carrier-open delivery loss keeps the original result;
+        // it is not permission to repeat the image-owned Start (#951/A5).
+        RuntimeEffectKind::CreateSandbox
+        | RuntimeEffectKind::DeleteSandbox
+        | RuntimeEffectKind::OpenBridge
+        | RuntimeEffectKind::CloseBridge
+        | RuntimeEffectKind::AcquireImage
+        | RuntimeEffectKind::BuildImage
+        | RuntimeEffectKind::ExportFile
+        | RuntimeEffectKind::ImportReference => false,
+    }
 }
 
 /// Decision for NanoHost→NanoCore rendezvous transport security.
@@ -3481,6 +3490,13 @@ mod tests {
         NANOHOST_CONTROL_IN_FLIGHT_BYTES, OUTER_MAX_CONCURRENT_STREAMS,
         PER_STREAM_RECEIVE_WINDOW_BYTES, WORKER_CONTROL_IN_FLIGHT_BYTES,
     };
+
+    /// Losing carrier-result delivery retains its original lineage, unlike a fresh read-only query.
+    #[test]
+    fn a5_carrier_result_delivery_loss_keeps_original_lineage() {
+        assert!(!clear_lost_effect_result(RuntimeEffectKind::OpenBridge));
+        assert!(clear_lost_effect_result(RuntimeEffectKind::InspectImage));
+    }
 
     /// Provider metadata framing must not become credential bytes or implicit native authority.
     #[tokio::test]
