@@ -34,6 +34,7 @@ import {
   type AdmittedWorkerStorageAttachment,
   bindWorkerStoragePlacementNativeId,
   createAndReserveWorkerStorageAttachment,
+  reserveWorkerStorageAttachment as reservePublicWorkerStorageAttachment,
 } from '../runtime/worker-storage-bindings.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -672,6 +673,201 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
     corrupt.close();
   }
 });
+
+/** A prior read is a first-write guard, not evidence that the original attempt did not commit meanwhile. */
+it('C3 recovers a public reserve overlap after its captured idle prior has changed', async () => {
+  const f = await admittedPlacementFixture();
+  await shutdownControlStoreWorkerClient();
+  const sqlite = new Database(f.path, { fileMustExist: true });
+  let idle: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
+  try {
+    idle = createWorkerStorageBinding({ sqlite }, f.command);
+  } finally {
+    sqlite.close();
+  }
+  const admitted = await f.reopen();
+  const input = {
+    agentSessionId: f.command.agentSessionId,
+    runtimeTargetId: f.command.runtimeTargetId,
+    storageRef: f.storageRef,
+    expectedRevision: idle.revision,
+    workspaceId: f.command.workspaceId,
+    threadId: f.command.threadId,
+    responsibleUserId: f.command.responsibleUserId,
+    purpose: f.command.purpose,
+    layout: f.command.layout,
+    now: f.command.now,
+    authorizeContributor: () => true,
+  };
+  let entered!: () => void;
+  const atPost = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const owner = {
+    ...f.runtimeOwner,
+    read: admitted.value.owner.read,
+    write: admitted.value.owner.writeStorageAttachment,
+  };
+  const pending = reservePublicWorkerStorageAttachment(f.coreDb, input, {
+    ...owner,
+    write: async (command, authority) => {
+      entered();
+      await gate;
+      return owner.write(command, authority);
+    },
+  }).then(
+    (binding) => ({ binding, error: undefined }),
+    (error: unknown) => ({ binding: undefined, error })
+  );
+  try {
+    await atPost;
+    const winner = await reservePublicWorkerStorageAttachment(f.coreDb, input, owner);
+    release();
+    const recovered = await pending;
+    expect(recovered.error).toBeUndefined();
+    expect(recovered.binding).toEqual(winner);
+    await shutdownControlStoreWorkerClient();
+    const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      expect(getWorkerStorageBinding({ sqlite: reader }, { storageRef: f.storageRef })).toEqual(
+        winner
+      );
+      expect(
+        getWorkerStoragePlacement({ sqlite: reader }, { createAttemptId: f.attempt.attemptId })
+      ).toMatchObject({
+        storageRef: winner.storageRef,
+        writerGeneration: 1,
+        originHostEpochId: f.command.placement.target.originHostEpochId,
+      });
+      for (const table of [
+        'worker_storage_bindings',
+        'worker_storage_contributors',
+        'sandbox_runtime_records',
+      ])
+        expect(reader.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({
+          count: 1,
+        });
+    } finally {
+      reader.close();
+    }
+  } finally {
+    release();
+    await pending;
+  }
+});
+
+/** A lost reply retains the original epoch; neither stale connection generation nor a refreshed epoch changes that history. */
+it.each(['stale-generation', 'refreshed-epoch'] as const)(
+  'C3 recovers public lost-reply create with %s',
+  async (context) => {
+    placementCommit.enabled = true;
+    placementCommit.worker = undefined;
+    const gate = new Int32Array(placementCommit.gate);
+    gate.fill(0);
+    new Uint8Array(placementCommit.attempt).fill(0);
+    const f = await admittedPlacementFixture();
+    Buffer.from(f.attempt.attemptId, 'ascii').copy(Buffer.from(placementCommit.attempt));
+    const input = {
+      agentSessionId: f.command.agentSessionId,
+      runtimeTargetId: f.command.runtimeTargetId,
+      deploymentId: f.command.deploymentId,
+      workspaceId: f.command.workspaceId,
+      threadId: f.command.threadId,
+      responsibleUserId: f.command.responsibleUserId,
+      purpose: f.command.purpose,
+      layout: f.command.layout,
+      now: f.command.now,
+      authorizeContributor: () => true,
+    };
+    Atomics.store(gate, 0, 1);
+    const pending = createAndReserveWorkerStorageAttachment(f.coreDb, input, f.runtimeOwner).then(
+      (binding) => ({ binding, error: undefined }),
+      (error: unknown) => ({ binding: undefined, error })
+    );
+    try {
+      await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), { timeout: 5000 });
+      Atomics.store(gate, 2, 1);
+      Atomics.notify(gate, 2);
+      await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(2), { timeout: 5000 });
+      expect(Atomics.load(gate, 5)).toBe(2);
+      const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+      let original: WorkerStoragePlacementRecord;
+      let binding: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
+      try {
+        original = getWorkerStoragePlacement(
+          { sqlite: reader },
+          { createAttemptId: f.attempt.attemptId }
+        )!;
+        binding = getWorkerStorageBinding({ sqlite: reader }, { storageRef: original.storageRef })!;
+      } finally {
+        reader.close();
+      }
+      expect(placementCommit.worker).toBeDefined();
+      await placementCommit.worker!.terminate();
+      expect((await pending).error).toMatchObject({ commit: 'unknown' });
+      placementCommit.enabled = false;
+      Atomics.store(gate, 0, 0);
+      await shutdownControlStoreWorkerClient();
+      const editor = new Database(f.path, { fileMustExist: true });
+      let target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>;
+      try {
+        editor
+          .prepare(
+            'UPDATE nanohost_runtime_targets SET connection_generation = 2, physical_epoch = ? WHERE target_id = ?'
+          )
+          .run(
+            context === 'refreshed-epoch'
+              ? testEntityId('hepoch', 'c3-current-epoch')
+              : original.originHostEpochId,
+            f.command.runtimeTargetId
+          );
+        target = getNanoHostRuntimeTarget({ sqlite: editor }, f.command.runtimeTargetId)!;
+      } finally {
+        editor.close();
+      }
+      const admitted = await f.reopen();
+      const owner = {
+        ...f.runtimeOwner,
+        target: context === 'refreshed-epoch' ? target : f.runtimeOwner.target,
+        read: admitted.value.owner.read,
+        write: admitted.value.owner.writeStorageAttachment,
+      };
+      expect(await createAndReserveWorkerStorageAttachment(f.coreDb, input, owner)).toEqual(
+        binding
+      );
+      await shutdownControlStoreWorkerClient();
+      const independent = new Database(f.path, { fileMustExist: true, readonly: true });
+      try {
+        expect(
+          getWorkerStoragePlacement(
+            { sqlite: independent },
+            { createAttemptId: f.attempt.attemptId }
+          )
+        ).toEqual(original);
+        expect(
+          getWorkerStorageBinding({ sqlite: independent }, { storageRef: original.storageRef })
+        ).toEqual(binding);
+        expect(
+          independent.prepare('SELECT count(*) AS count FROM sandbox_runtime_records').get()
+        ).toEqual({ count: 1 });
+      } finally {
+        independent.close();
+      }
+    } finally {
+      placementCommit.enabled = false;
+      Atomics.store(gate, 0, 0);
+      for (const permit of [2, 3]) {
+        Atomics.store(gate, permit, 1);
+        Atomics.notify(gate, permit);
+      }
+      await pending;
+    }
+  }
+);
 
 /** A held original claim is not authority to reinterpret its session, Thread, layout or carriage. */
 it.each(['session', 'thread', 'layout', 'projection'] as const)(

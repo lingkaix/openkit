@@ -161,6 +161,14 @@ async function prepareAttachmentPublisher(
           sqlite
             .transaction(() => {
               const owner = { sqlite };
+              // Recovery is an original-key decision. A changed prior or connection cannot prove an earlier post failed.
+              if (
+                (input.kind === 'create-and-reserve' || input.kind === 'reserve-existing') &&
+                getWorkerStoragePlacement(owner, {
+                  createAttemptId: input.placement.createAttemptId,
+                })
+              )
+                return true;
               const current = getNanoHostRuntimeTarget(owner, target.targetId);
               if (
                 !current?.ready ||
@@ -228,6 +236,7 @@ function readAttachmentBinding(
 
 /** Adds the exact original Core attempt and admitted target to the caller's resolved create facts. */
 function originalPlacement(
+  coreDb: CoreDb,
   owner: AdmittedWorkerStorageAttachment | undefined
 ): WorkerStoragePlacementInput {
   if (!owner?.placement || !owner.target.physicalEpoch)
@@ -235,6 +244,11 @@ function originalPlacement(
       'authorization_denied',
       'Worker storage original create handoff is required.'
     );
+  const original = requireNanoHostObservation(
+    coreDb,
+    (sqlite) => getWorkerStoragePlacement({ sqlite }, { createAttemptId: owner.attemptId }),
+    owner.read
+  );
   return {
     ...structuredClone(owner.placement),
     createAttemptId: owner.attemptId,
@@ -242,7 +256,7 @@ function originalPlacement(
       identityId: owner.target.identityId,
       deploymentId: owner.target.deploymentId,
       connectionGeneration: owner.target.connectionGeneration,
-      originHostEpochId: owner.target.physicalEpoch,
+      originHostEpochId: original?.originHostEpochId ?? owner.target.physicalEpoch,
     },
   };
 }
@@ -317,7 +331,7 @@ export async function createAndReserveWorkerStorageAttachment(
       storageRef,
       expectedRevision: 1,
       kind: 'create-and-reserve',
-      placement: originalPlacement(owner),
+      placement: originalPlacement(coreDb, owner),
     },
     null,
     admitted.contributors
@@ -342,7 +356,7 @@ export async function reserveWorkerStorageAttachment(
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration + 1);
   return publish(
-    { ...admitted.input, kind: 'reserve-existing', placement: originalPlacement(owner) },
+    { ...admitted.input, kind: 'reserve-existing', placement: originalPlacement(coreDb, owner) },
     binding,
     admitted.contributors
   );
