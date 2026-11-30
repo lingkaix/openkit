@@ -310,6 +310,62 @@ describe('durable NanoHost RuntimeTarget authority', () => {
     expect(getNanoHostRuntimeTarget(owner, targetId)?.physicalEpoch).toBe(physicalEpochA);
   });
 
+  it('A3.2 reads one durable target through readiness replay, reconnect, Core restart and Host restart', async () => {
+    const owner = openNanoHostTestOwner();
+    const binding = {
+      targetId,
+      identityId: 'host_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+      deploymentId: 'deployment-test',
+    };
+    let tick = 0;
+    const observedAt = () => `2026-08-10T00:00:${String(tick++).padStart(2, '0')}.000Z`;
+    const readCommitted = async (generation: number, physicalEpoch: string | null) => {
+      await owner.reopen();
+      expect(
+        owner.sqlite.prepare('SELECT COUNT(*) FROM nanohost_runtime_targets').pluck().get()
+      ).toBe(1);
+      expect(getNanoHostRuntimeTarget(owner, targetId)).toMatchObject({
+        ...binding,
+        connectionGeneration: generation,
+        physicalEpoch,
+        ready: physicalEpoch !== null,
+        slotCount: 1,
+      });
+    };
+    const report = async (generation: number, physicalEpoch: string) =>
+      markTargetReady(owner, {
+        ...binding,
+        connectionGeneration: generation,
+        observedAt: observedAt(),
+        physicalEpoch,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+      });
+
+    // These typed epochs are private reader inputs, not evidence of A2 runtime issuance.
+    for (const [index, physicalEpoch] of [
+      physicalEpochA,
+      physicalEpochA,
+      physicalEpochA,
+      physicalEpochB,
+    ].entries()) {
+      const generation = index + 1;
+      const allocated = await allocateTarget(owner, { ...binding, observedAt: observedAt() });
+      expect(allocated.connectionGeneration).toBe(generation);
+      await readCommitted(generation, null);
+      const ready = await report(generation, physicalEpoch);
+      await readCommitted(generation, physicalEpoch);
+      const replay = await report(generation, physicalEpoch);
+      expect(replay).toEqual({ ...ready, observedAt: replay.observedAt });
+      await readCommitted(generation, physicalEpoch);
+      if (generation === 2) {
+        await restartTarget(owner, observedAt());
+        await readCommitted(generation, null);
+      }
+    }
+  });
+
   it('preserves successor readiness when a fenced predecessor closes late', async () => {
     const owner = openNanoHostTestOwner();
     await allocateTarget(owner, {
