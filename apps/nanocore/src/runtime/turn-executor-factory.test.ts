@@ -2295,6 +2295,10 @@ async function observeOriginalCreateReservation(
       activations.push(structuredClone(args[1]));
       return result;
     });
+  const harnessPublisher =
+    mode === 'harness-allocation'
+      ? vi.spyOn(await import('./nanohost-harness.js'), 'createNanoHostHarnessRuntime')
+      : undefined;
   const readOriginal = attachmentModule.readOriginalWorkerStorageAttachment;
   const originalReader = vi
     .spyOn(attachmentModule, 'readOriginalWorkerStorageAttachment')
@@ -2405,6 +2409,7 @@ async function observeOriginalCreateReservation(
     originalReader.mockRestore();
     reservationPort.mockRestore();
     activationPort.mockRestore();
+    harnessPublisher?.mockRestore();
     await fixture.restore();
     await shutdownControlStoreWorkerClient();
     if (coreDb.sqlite.open) coreDb.sqlite.close();
@@ -2575,11 +2580,18 @@ async function observeOriginalCreateReservation(
         );
       } else expect(proposedCreate).toBeUndefined();
     }
+    if (harnessPublisher) {
+      expect(harnessPublisher).toHaveBeenCalledTimes(1);
+      expect(
+        reader.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
+      ).toEqual({ count: 0 });
+    }
     return {
       attemptId,
       original,
       projection: preparations[0]!.projection,
       activation: activations[0],
+      harnessInput: harnessPublisher?.mock.calls[0]?.[1],
       dispose,
     };
   } finally {
@@ -2618,6 +2630,27 @@ it('allocates exact placement refs per original attempt with equal Sandbox compa
     expect(item.activation?.sandboxBindingRef).toBe(item.projection.sandboxBindingRef);
     expect(item.original!.placement.releaseProofRef).toBeNull();
   }
+});
+
+it('allocates distinct Harness identities for distinct original Sandboxes with equal compatibility', async () => {
+  const first = await observeOriginalCreateReservation('harness-allocation', 'harness_original_a');
+  await first.dispose();
+  const second = await observeOriginalCreateReservation('harness-allocation', 'harness_original_b');
+  for (const observation of [first, second]) {
+    expect(observation.harnessInput).toMatchObject({
+      sandboxRuntimeId: observation.original!.placement.sandboxRuntimeId,
+      sandboxCompatibilityKey: observation.projection.sandboxCompatibilityKey,
+    });
+  }
+  const a = first.harnessInput!;
+  const b = second.harnessInput!;
+  expect(b.sandboxRuntimeId).not.toBe(a.sandboxRuntimeId);
+  expect(b.sandboxCompatibilityKey).toBe(a.sandboxCompatibilityKey);
+  expect(b.harnessCompatibilityKey).toBe(a.harnessCompatibilityKey);
+  expect([
+    b.harnessInstanceId === a.harnessInstanceId,
+    b.harnessBindingRef === a.harnessBindingRef,
+  ]).toEqual([false, false]);
 });
 
 it('carries the admitted typed Host epoch to image inspection before any Sandbox delivery', async () => {

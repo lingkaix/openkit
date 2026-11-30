@@ -6125,8 +6125,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
     }
     if (!sharedHarness) {
+      // Compatibility selects reusable Harnesses; the original Sandbox incarnation scopes new identities.
       const harnessIdentity = createHash('sha256')
-        .update(`${sandboxCompatibilityKey}\0${harnessCompatibilityKey}`)
+        .update(`${sharedSandbox.sandboxRuntimeId}\0${harnessCompatibilityKey}`)
         .digest('hex')
         .slice(0, 24);
       sharedHarness = {
