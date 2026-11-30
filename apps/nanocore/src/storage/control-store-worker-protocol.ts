@@ -1265,11 +1265,11 @@ export type NanoHostOwnerMutationResult =
     >
   | {
       readonly kind: 'worker-storage-binding';
-      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageBinding;
+      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageReservationAcknowledgement;
     }
   | {
       readonly kind: 'worker-storage-purge';
-      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageBinding;
+      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageReservationAcknowledgement;
     };
 
 /** An execution close may carry one exact observation from the admitted Native file. */
@@ -2454,7 +2454,7 @@ export type ControlWorkerReply = {
   | {
       readonly status: 'ok';
       readonly operation: 'worker-storage-binding';
-      readonly result: import('../runtime/worker-storage-binding-records.js').WorkerStorageBinding;
+      readonly result: import('../runtime/worker-storage-binding-records.js').WorkerStorageReservationAcknowledgement;
     }
   | {
       readonly status: 'ok';

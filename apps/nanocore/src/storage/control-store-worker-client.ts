@@ -218,6 +218,7 @@ import { WorkerImageSettlementConflict } from '../runtime/worker-image-settlemen
 import {
   type WorkerStorageBinding,
   WorkerStorageBindingError,
+  type WorkerStorageReservationAcknowledgement,
 } from '../runtime/worker-storage-binding-records.js';
 import type {
   WriteNanoHostStorageAttachment,
@@ -826,6 +827,11 @@ export interface NanoHostOwnerBinding
   /** Reserves one purge after the Core Scheduler census holds in the same Native commit. */
   readonly reserveStoragePurge: WriteNanoHostStoragePurge;
   readonly writeStorageAttachment: WriteNanoHostStorageAttachment;
+  /** Returns this Native invocation's provenance after FULL ACK; content equality alone is insufficient. */
+  readonly writeStorageReservation: (
+    input: Extract<ControlWorkerStorageInput, { kind: 'create-and-reserve' | 'reserve-existing' }>,
+    authority: Parameters<WriteNanoHostStorageAttachment>[1]
+  ) => Promise<WorkerStorageReservationAcknowledgement>;
   readonly allocateTransportConnection: NonNullable<
     import('./nanohost-transport-owner.js').AdmittedNanoHostTransportStorage['owner']['allocateTransportConnection']
   >;
@@ -4311,7 +4317,10 @@ class ControlStoreWorkerClient {
             );
           }),
       };
-      const writeStorageAttachment: WriteNanoHostStorageAttachment = (input, authority) => {
+      const writeStorageAcknowledgement = (
+        input: Parameters<WriteNanoHostStorageAttachment>[0],
+        authority: Parameters<WriteNanoHostStorageAttachment>[1]
+      ): Promise<WorkerStorageReservationAcknowledgement> => {
         const original = structuredClone(input);
         const { attemptId, verifyBeforePost } = authority;
         return withCoreHold(() =>
@@ -4326,6 +4335,10 @@ class ControlStoreWorkerClient {
           })
         );
       };
+      const writeStorageAttachment: WriteNanoHostStorageAttachment = async (input, authority) =>
+        (await writeStorageAcknowledgement(input, authority)).binding;
+      const writeStorageReservation: NanoHostOwnerBinding['writeStorageReservation'] =
+        writeStorageAcknowledgement;
       const writeWorkerObservation = async <Value>(
         publish: (coreIdentity: string) => Promise<Value>
       ) =>
@@ -4787,10 +4800,11 @@ class ControlStoreWorkerClient {
                 { kind: 'worker-storage-binding', input: original },
                 () => original.cleanupProved && typeof original.sandboxBindingRef === 'string'
               )
-            ).value;
+            ).value.binding;
           },
           releaseTerminalScopes,
           writeStorageAttachment,
+          writeStorageReservation,
           afterWorkerControlAcknowledgement,
           afterNanoHostTransportAcknowledgement: (read, signal) =>
             afterAcknowledgement(true, read, signal),
@@ -5021,7 +5035,7 @@ class ControlStoreWorkerClient {
             }
           },
           workerStorageBinding: async (input) =>
-            (await write({ kind: 'worker-storage-binding', input })).value,
+            (await write({ kind: 'worker-storage-binding', input })).value.binding,
           reserveStoragePurge: (input, authorizePurge) => {
             const original = structuredClone(input);
             return withCoreHold(async (coreIdentity) => {
@@ -5032,7 +5046,7 @@ class ControlStoreWorkerClient {
                   'Worker storage purge is not authorized.'
                 );
               return (await write({ kind: 'worker-storage-purge', input: original, coreIdentity }))
-                .value;
+                .value.binding;
             });
           },
           prepareRuntimeTarget: async (input, occurrenceId) =>
@@ -9270,7 +9284,7 @@ class ControlStoreWorkerClient {
   ): Promise<WorkerStorageBinding> {
     try {
       const reply = await this.request({ operation: 'worker-storage-binding', database, input });
-      return (reply as Extract<Success, { operation: 'worker-storage-binding' }>).result;
+      return (reply as Extract<Success, { operation: 'worker-storage-binding' }>).result.binding;
     } catch (error) {
       if (
         error instanceof ControlStoreWorkerError &&
