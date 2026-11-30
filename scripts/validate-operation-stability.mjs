@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Declared semantic promises and permanent operation identities; not implementation proof. */
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -239,9 +239,14 @@ export function readReleaseInventory(git) {
     if (!/^[a-f0-9]{40,64}$/.test(oid)) throw Error('Invalid release tag inventory');
     if (!ref.endsWith('^{}')) refs.set(raw, oid);
   }
-  const local = git('for-each-ref', '--format=%(refname)', 'refs/tags')
-    .split('\n')
-    .filter((ref) => release.test(ref));
+  let local;
+  try {
+    local = git('for-each-ref', '--format=%(refname)', 'refs/tags')
+      .split('\n')
+      .filter((ref) => release.test(ref));
+  } catch {
+    throw Error('Release tag inventory is unknown; local ref enumeration failed');
+  }
   for (const [ref, oid] of refs) {
     if (!local.includes(ref) || git('rev-parse', '--verify', ref) !== oid)
       throw Error('Release tag inventory is incomplete; fetch the published release tags');
@@ -263,11 +268,20 @@ export function readReleaseInventory(git) {
 
 /** Replay each actual parent transition and the working tree; never backfill old commits from today's list. */
 export function validateHistory(root, current) {
-  const rawGit = (...args) =>
-    execFileSync('git', ['-C', root, ...args], {
+  const rawGit = (...args) => {
+    const result = spawnSync('git', ['-C', root, ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    // Git can report a broken ref on stderr while returning success and omitting it.
+    if (result.error || result.signal || result.status !== 0 || result.stderr.trim()) {
+      const failure = Error('Git operation failed or reported inconsistent repository state');
+      failure.status =
+        !result.error && !result.signal && !result.stderr.trim() ? result.status : null;
+      throw failure;
+    }
+    return result.stdout;
+  };
   const git = (...args) => rawGit(...args).trim();
   if (git('rev-parse', '--is-shallow-repository') !== 'false')
     throw Error('Operation stability history requires a complete checkout (fetch-depth: 0)');
@@ -293,21 +307,53 @@ export function validateHistory(root, current) {
     }
     return cache.get(commit);
   };
-  const transition = (before, after, mayAdd) => {
+  const publication = (record) => {
+    if (
+      record.notesRows.length !== record.rows.length ||
+      record.rows.some((row, index) => row.line !== record.notesRows[index]?.line)
+    )
+      throw Error('Publication must copy complete final logical breaking history unchanged');
+  };
+  if (stable) publication(state(stable));
+  const transition = (before, after, mayAdd, parents = []) => {
+    const inherited = new Set(parents.flatMap((parent) => parent.rows.map((row) => row.line)));
     if (before.notesRows.some((row, index) => row.line !== after.notesRows[index]?.line))
       throw Error('Published breaking operation history must be preserved unchanged');
     if (before.rows.some((row, index) => row.line !== after.rows[index]?.line))
       throw Error('Breaking operation history must be preserved unchanged');
-    // Publishing C must transcribe the complete prior ledger, even when draft still exists.
-    if (
-      after.notes !== null &&
-      after.notes !== before.notes &&
-      before.rows.some((row, index) => row.line !== after.notesRows[index]?.line)
-    )
-      throw Error('Publication must copy complete breaking operation history unchanged');
+    // C includes rows legally added in C itself, not only its parent's rows.
+    if (after.notes !== null && after.notes !== before.notes) publication(after);
     const added = after.rows.slice(before.rows.length);
-    if (added.length && !mayAdd) throw Error('Breaking operation changes are closed by v0.2.0');
-    validateEvolution(before.snapshot, after.snapshot, added);
+    if (!mayAdd && added.some((row) => !inherited.has(row.line)))
+      throw Error('Breaking operation changes are closed by v0.2.0');
+    // Imported rows are history, not a new direct exception from an old documentation parent.
+    // Only an exact resulting entry already present in an actual, validated parent can be adopted.
+    const projected = { ...after.snapshot, operations: { ...after.snapshot.operations } };
+    for (const [id, original] of Object.entries(before.snapshot.operations)) {
+      const result = after.snapshot.operations[id];
+      if (
+        original.stability !== 'settled' ||
+        original.state === 'retired' ||
+        !result ||
+        original.digest === result.digest
+      )
+        continue;
+      const adopted = parents.some((parent) => {
+        const entry = parent.snapshot.operations[id];
+        return (
+          entry &&
+          entry.stability === result.stability &&
+          entry.state === result.state &&
+          entry.digest === result.digest
+        );
+      });
+      if (adopted) projected.operations[id] = { ...result, digest: original.digest };
+    }
+    validateEvolution(
+      before.snapshot,
+      projected,
+      added.filter((row) => !inherited.has(row.line))
+    );
   };
   const commits = git(
     'rev-list',
@@ -324,8 +370,11 @@ export function validateHistory(root, current) {
     .filter(Boolean);
   for (const commit of commits) {
     const parents = git('show', '-s', '--format=%P', commit).split(' ').filter(Boolean);
+    // Other actual parents can carry already acquired authority into a documentation merge.
+    // Every parent's transition still checks identities, states and immutable row history.
+    const parentStates = parents.map(state);
     for (const parent of parents.length ? parents : [null])
-      transition(state(parent), state(commit), allowed(commit));
+      transition(state(parent), state(commit), allowed(commit), parentStates);
   }
   const read = (path) =>
     existsSync(join(root, path)) ? readFileSync(join(root, path), 'utf8') : null;

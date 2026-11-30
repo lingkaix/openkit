@@ -481,7 +481,7 @@ test('two carriers contribute distinct atomic rows and an exact cross-carrier co
   const both = structuredClone(breakingAfter);
   both.operations['other.read'].digest = breakingDigest;
   const other = { ...breakingRow, id: 'other.read' };
-  f.commitCarriers(both, [breakingRow], [other]);
+  f.commitCarriers(both, [breakingRow], [breakingRow, other]);
   validateHistory(f.root, both);
   assert.equal(readBreakingAllowances(f.root).length, 2);
   assert.throws(
@@ -500,7 +500,7 @@ test('two carriers contribute distinct atomic rows and an exact cross-carrier co
 test('the v0.2.0 tag closes the breaking list for a later snapshot transition', (t) => {
   const f = historyFixture(t);
   const initial = f.commitCarriers(breakingBefore);
-  f.commitCarriers(breakingAfter, [breakingRow]);
+  f.commitCarriers(breakingAfter, [breakingRow], [breakingRow]);
   validateHistory(f.root, breakingAfter);
   f.git('tag', 'v0.2.0', initial);
   assert.throws(() => validateHistory(f.root, breakingAfter), /closed by v0.2.0/);
@@ -508,7 +508,7 @@ test('the v0.2.0 tag closes the breaking list for a later snapshot transition', 
   validateHistory(f.root, breakingAfter);
   const next = structuredClone(breakingAfter);
   next.operations['other.read'].digest = breakingDigest;
-  f.commitCarriers(next, [breakingRow, { ...breakingRow, id: 'other.read' }]);
+  f.commitCarriers(next, [breakingRow, { ...breakingRow, id: 'other.read' }], [breakingRow]);
   assert.throws(() => validateHistory(f.root, next), /closed by v0.2.0/);
 });
 
@@ -699,4 +699,103 @@ test('an unreadable published snapshot cannot supply trustworthy tag facts', (t)
   f.git('checkout', main);
   assert.equal(f.git('rev-parse', 'HEAD'), base);
   assert.throws(() => validateHistory(f.root, breakingBefore), /unreadable/);
+});
+
+test('stable publication contains the final logical rows including its own atomic replacement', (t) => {
+  for (const complete of [true, false]) {
+    const f = historyFixture(t);
+    f.commitCarriers(breakingBefore);
+    f.commitCarriers(breakingAfter, [breakingRow]);
+    const final = structuredClone(breakingAfter);
+    final.operations['other.read'].digest = breakingDigest;
+    const second = { ...breakingRow, id: 'other.read' };
+    // P already had notes; C can leave their bytes unchanged while adding a legal draft row.
+    f.commitCarriers(breakingAfter, [breakingRow], [breakingRow]);
+    f.commitCarriers(
+      final,
+      [breakingRow, second],
+      complete ? [breakingRow, second] : [breakingRow]
+    );
+    f.git('tag', 'v0.2.0');
+    if (complete) {
+      validateHistory(f.root, final);
+      assert.equal(readBreakingAllowances(f.root).length, 2);
+    } else {
+      assert.throws(
+        () => validateHistory(f.root, final),
+        /complete final logical breaking history/
+      );
+    }
+  }
+});
+
+test('confirmed absent local tags differ from a broken ref omitted by successful enumeration', (t) => {
+  const origin = historyFixture(t);
+  origin.commitCarriers(breakingBefore);
+  const f = historyFixture(t);
+  f.commitCarriers(breakingBefore);
+  f.git('remote', 'set-url', 'origin', origin.root);
+  validateHistory(f.root, breakingBefore);
+  mkdirSync(join(f.root, '.git/refs/tags'), { recursive: true });
+  writeFileSync(join(f.root, '.git/refs/tags/v0.2.0'), 'broken\n');
+  assert.throws(() => validateHistory(f.root, breakingBefore), /inventory is unknown/);
+  rmSync(join(f.root, '.git/refs/tags/v0.2.0'));
+  validateHistory(f.root, breakingBefore);
+});
+
+test('clean documentation merge after stable inherits legal authority without consuming it again', (t) => {
+  for (const changes of [1, 2]) {
+    const f = historyFixture(t);
+    const base = f.commitCarriers(breakingBefore);
+    const main = f.git('branch', '--show-current');
+    f.git('checkout', '-qb', 'documentation', base);
+    writeFileSync(join(f.root, 'README.md'), 'Documentation only.\n');
+    f.git('add', '.');
+    f.git('commit', '-qm', 'documentation');
+    f.git('checkout', main);
+    f.commitCarriers(breakingAfter, [breakingRow]);
+    // Two historical changes of the same operation cannot be re-consumed as one direct exception.
+    const published = structuredClone(breakingAfter);
+    const rows = [breakingRow];
+    if (changes === 2) {
+      published.operations['work.read'].digest = semanticDigest({
+        ...definition,
+        outputSchema: z.object({ value: z.boolean() }).strict(),
+      });
+      rows.push({
+        ...breakingRow,
+        before: breakingDigest,
+        after: published.operations['work.read'].digest,
+        reason: 'Return Boolean values.',
+      });
+      f.commitCarriers(published, rows);
+    }
+    const stable = f.commitCarriers(published, rows, rows);
+    f.git('tag', 'v0.2.0');
+    validateHistory(f.root, published);
+    f.git('merge', '--no-ff', 'documentation', '-m', 'merge documentation');
+    assert.equal(f.git('diff', '--name-only', stable, 'HEAD'), 'README.md');
+    validateHistory(f.root, published);
+
+    // Both parents are legal, but a merge may not discard an identity from either parent.
+    f.git('checkout', '-qb', 'identity-parent');
+    const additional = structuredClone(published);
+    additional.operations['parent.read'] = settled();
+    f.commitCarriers(additional, rows, rows);
+    validateHistory(f.root, additional);
+    f.git('checkout', main);
+    const tree = f.git('rev-parse', 'HEAD^{tree}');
+    const dropping = f.git(
+      'commit-tree',
+      tree,
+      '-p',
+      'HEAD',
+      '-p',
+      'identity-parent',
+      '-m',
+      'drops other parent identity'
+    );
+    f.git('reset', '--hard', dropping);
+    assert.throws(() => validateHistory(f.root, published), /identity removed/);
+  }
 });
