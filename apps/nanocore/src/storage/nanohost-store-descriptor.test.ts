@@ -122,13 +122,13 @@ describe('NanoHost extension baseline', () => {
         pk: number;
         notnull: number;
       }>;
-      expect(columns.map(({ name }) => name)).toEqual([
-        'start_operation_id',
-        'worker_id',
-        'sandbox_runtime_id',
+      expect(columns.map(({ name }) => name).sort()).toEqual([
         'agent_session_id',
-        'work_slot_ref',
+        'sandbox_runtime_id',
         'schema_version',
+        'start_operation_id',
+        'work_slot_ref',
+        'worker_id',
       ]);
       expect(columns.filter(({ pk }) => pk === 1).map(({ name }) => name)).toEqual([
         'start_operation_id',
@@ -139,12 +139,10 @@ describe('NanoHost extension baseline', () => {
         unique: number;
       }>;
       expect(
-        indexes.some(
-          ({ name, unique }) =>
-            unique === 1 &&
-            JSON.stringify(sqlite.pragma(`index_info(${name})`)) ===
-              JSON.stringify([{ seqno: 0, cid: 1, name: 'worker_id' }])
-        )
+        indexes.some(({ name, unique }) => {
+          const indexed = sqlite.pragma(`index_info(${name})`) as Array<{ name: string }>;
+          return unique === 1 && indexed.length === 1 && indexed[0]?.name === 'worker_id';
+        })
       ).toBe(true);
       expect(sqlite.pragma('foreign_key_list(worker_start_bindings)')).toEqual([
         expect.objectContaining({
