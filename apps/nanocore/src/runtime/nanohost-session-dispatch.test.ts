@@ -3315,6 +3315,163 @@ describe('authoritative NanoHost session dispatch', () => {
     }
   });
 
+  it('A3.3 keeps a delayed readiness ACK and old close from replacing the admitted successor', async () => {
+    const nanoHost = openNanoHostTestOwner();
+    const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-a33-readiness-')));
+    applyMigrations(coreDb);
+    const authority = createNanoHostTransportSessionAuthority();
+    const committed = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let holdAcknowledgement = false;
+    const nativeStorage: AdmittedNanoHostTransportStorage = {
+      ...nanoHost.storage,
+      owner: {
+        ...nanoHost.storage.owner,
+        async transitionRuntimeTarget(...args) {
+          const result = await nanoHost.storage.owner.transitionRuntimeTarget(...args);
+          if (holdAcknowledgement) {
+            holdAcknowledgement = false;
+            committed.resolve();
+            await release.promise;
+          }
+          return result;
+        },
+      },
+    };
+    const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
+    const target = {
+      coreDb,
+      nativeStorage,
+      identityId: 'host_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+      deploymentId: 'a33-deployment',
+      targetId: 'a33-target',
+    };
+    const epochA = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
+    const epochB = 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb';
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerNanoHostSessionEffectRoutes({ app, dispatch });
+    const listener = getRequestListener(app.fetch);
+    let connected = Promise.withResolvers<object>();
+    const server = createHttp2Server((request, response) => {
+      if (request.url === '/connect') {
+        connected.resolve(readNanoHostPhysicalConnectionContext(request)!);
+        response.writeHead(204).end();
+      } else {
+        void listener(request, response);
+      }
+    });
+    const clients: ReturnType<typeof connectHttp2>[] = [];
+    const received: string[][] = [[], []];
+    const cancel = new AbortController();
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing A3.3 receiver.');
+      const connect = async (generation: number) => {
+        connected = Promise.withResolvers<object>();
+        const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+        clients.push(client);
+        const probe = client.request({ ':method': 'POST', ':path': '/connect' });
+        probe.resume();
+        probe.end();
+        const physicalConnection = await connected.promise;
+        authority.admit({
+          identityId: target.identityId,
+          connectionGeneration: generation,
+          physicalConnection,
+        });
+        return physicalConnection;
+      };
+      const report = (physical: object, physicalEpoch: string) =>
+        dispatch.readiness!(physical, Buffer.from(JSON.stringify({ physicalEpoch })), target);
+      const poll = async (receiver: number) => {
+        const request = clients[receiver]!.request({
+          ':method': 'POST',
+          ':path': '/api/nanohost/transport/effects/image.inspect',
+          'content-type': 'application/json',
+        });
+        let status: unknown;
+        request.on('response', (headers) => {
+          status = headers[':status'];
+        });
+        const chunks: Buffer[] = [];
+        request.on('data', (chunk: Buffer) => chunks.push(chunk));
+        request.end('{}');
+        await once(request, 'end');
+        if (status === 200) {
+          const command = JSON.parse(Buffer.concat(chunks).toString()) as { requestId: string };
+          received[receiver]!.push(command.requestId);
+        }
+        return status;
+      };
+      const effect = (requestId: string) =>
+        dispatch.effect({
+          kind: 'image.inspect',
+          requestId,
+          input: { imageDigest: `sha256:${'a'.repeat(64)}` },
+          signal: cancel.signal,
+        });
+      await allocateDispatchTarget(nanoHost, { ...target, observedAt: new Date().toISOString() });
+      const first = await connect(1);
+      await report(first, epochA);
+      const positiveId = '1'.repeat(64);
+      const positive = effect(positiveId);
+      expect(await poll(0)).toBe(200);
+      await dispatch.result(first, 'image.inspect', {
+        requestId: positiveId,
+        digest: `sha256:${'a'.repeat(64)}`,
+      });
+      await positive;
+      expect(received).toEqual([[positiveId], []]);
+
+      const stale = effect('2'.repeat(64));
+      void stale.catch(() => undefined);
+      holdAcknowledgement = true;
+      const delayed = report(first, epochA);
+      void delayed.catch(() => undefined);
+      await committed.promise;
+      await allocateDispatchTarget(nanoHost, { ...target, observedAt: new Date().toISOString() });
+      const second = await connect(2);
+      expect(authority.mayCarryWork(second)).toBe(false);
+      expect(await poll(1)).not.toBe(200);
+      expect(received[1]).toEqual([]);
+      authority.fencePredecessor(target.identityId, 1);
+      await report(second, epochB);
+      const successor = getNanoHostRuntimeTarget(nanoHost, target.targetId);
+      release.resolve();
+      await expect(delayed).rejects.toThrow(/authoritative|fenced/i);
+      await nanoHost.transition({
+        kind: 'close',
+        targetId: target.targetId,
+        closedGeneration: 1,
+        authoritativeGeneration: 2,
+        observedAt: new Date().toISOString(),
+      });
+      await nanoHost.reopen();
+      expect(getNanoHostRuntimeTarget(nanoHost, target.targetId)).toEqual(successor);
+      expect(await poll(0)).not.toBe(200);
+      expect(await poll(1)).toBe(204);
+      await expect(stale).rejects.toThrow(/physical Epoch|origin/i);
+      const successorId = '3'.repeat(64);
+      const current = effect(successorId);
+      expect(await poll(1)).toBe(200);
+      await dispatch.result(second, 'image.inspect', {
+        requestId: successorId,
+        digest: `sha256:${'a'.repeat(64)}`,
+      });
+      await current;
+      expect(received).toEqual([[positiveId], [successorId]]);
+    } finally {
+      release.resolve();
+      cancel.abort();
+      for (const client of clients) client.destroy();
+      server.close();
+      await once(server, 'close');
+      coreDb.sqlite.close();
+    }
+  });
+
   const preparedImageModes = [
     'held',
     'admitted',
