@@ -17,6 +17,99 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdout, Command};
 
+/// Unknown shim Start must enter the existing Epoch fence without name-delete compensation.
+#[test]
+fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
+    use crate::openshell_client::tests::{create_gateway_fixture, on_create_fixture_stack};
+    use crate::openshell_client::{
+        LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest,
+    };
+
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = FixtureRoot(std::env::temp_dir().join(format!(
+                "openkit-a5-start-fence-{}-{}", std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            )));
+                std::fs::create_dir(&root.0).unwrap();
+                let (sdk, receiver) = create_gateway_fixture("start-unavailable").await;
+                let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root.0);
+                coordinator.fixture_gateway(sdk);
+                coordinator.fixture_invalidation_reports(&root.0);
+                std::fs::write(worktree.join("retained"), b"original bytes").unwrap();
+                let create = LifecycleEffectRequest::new(
+                    "original-create",
+                    "fixture-lease",
+                    "sandbox-one",
+                    LifecycleEffectKind::CreateSandbox,
+                );
+                coordinator
+                    .execute_lifecycle_effect(
+                        &create,
+                        Some(openshell_sdk::SandboxSpec {
+                            name: Some("sandbox-one".into()),
+                            image: Some("fixture-image".into()),
+                            ..Default::default()
+                        }),
+                        Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap();
+                let open = LifecycleEffectRequest::new(
+                    "original-open",
+                    "fixture-integration-binding",
+                    "sandbox-one",
+                    LifecycleEffectKind::OpenBridge,
+                );
+                let result = coordinator.execute_lifecycle_effect(
+                    &open,
+                    None,
+                    None,
+                    Vec::new(),
+                    Some(WorkerBootstrapRequest {
+                        sandbox_id: "sandbox-one".into(),
+                        request_id: "original-open".into(),
+                        sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                        sandbox_binding_ref: "fixture-sandbox-binding".into(),
+                    }),
+                );
+                assert!(result.is_err());
+                assert_eq!(
+                    coordinator.inspect_storage("storage-one", 1)["state"],
+                    "attached"
+                );
+                assert!(root.0.join("fence-started").exists());
+                let methods: Vec<_> = receiver
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(method, _)| method.clone())
+                    .collect();
+                assert_eq!(
+                    methods,
+                    ["CreateSandbox", "GetSandbox", "ExecSandbox"],
+                    "unknown Start must not authorize a compensating Delete"
+                );
+                assert_eq!(
+                    std::fs::read(worktree.join("retained")).unwrap(),
+                    b"original bytes"
+                );
+                drop(coordinator);
+                let reopened = crate::persistent_volume::tests::test_store(&root.0.join("volumes"));
+                assert_eq!(reopened.inspect("storage-one", 1)["state"], "attached");
+                receiver.peer.abort();
+                let _ = receiver.peer.await;
+            });
+    });
+}
+
 const BINDING: &str = "app-replacement-idle-sandbox";
 const DEADLINE: Duration = Duration::from_secs(15);
 

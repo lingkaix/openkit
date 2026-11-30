@@ -2429,6 +2429,7 @@ pub(crate) mod tests {
                                 "GetSandbox" if case == "incarnation-create-held" || (incarnation && absent) => ("5", Vec::new()),
                                 "GetSandbox" if incarnation => ("0", incarnation_response(case)),
                                 "CreateSandbox" if incarnation => ("0", incarnation_response(case)),
+                                "ExecSandbox" if case == "start-unavailable" => ("14", Vec::new()),
                                 "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
                                 "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
                                 "CreateSandbox" => match case {
@@ -2453,7 +2454,7 @@ pub(crate) mod tests {
                                     "wrong-error-id" => ("0", sandbox_response("other-id", "sandbox-one", 3)),
                                     "wrong-pending-name" => ("0", sandbox_response("native-id", "other-name", 1)),
                                     "timeout" => ("0", sandbox_response("native-id", "sandbox-one", 1)),
-                                    "foreign-delete-completed" | "foreign-delete-accepted" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
+                                    "foreign-delete-completed" | "foreign-delete-accepted" | "start-unavailable" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
                                     _ => ("0", sandbox_response("native-id", "sandbox-one", 3)),
                                 },
                                 "DeleteSandbox" => {
