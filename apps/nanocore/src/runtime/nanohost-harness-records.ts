@@ -582,9 +582,7 @@ interface HarnessRow {
   readonly updated_at: string;
 }
 
-/**
- * Creates the private Sandbox projection and resident Harness in the caller's owner transaction.
- */
+/** Adds a resident Harness only to the original placement already admitted by the storage owner. */
 export function createNanoHostHarnessRuntime(
   owner: NanoHostHarnessDb,
   input: CreateNanoHostHarnessRuntimeInput
@@ -656,29 +654,7 @@ export function createNanoHostHarnessRuntime(
       throw new Error('NanoHost Sandbox publication physical Epoch is not current.');
     }
     if (!sandbox) {
-      owner.sqlite
-        .prepare(
-          `INSERT INTO sandbox_runtime_records (
-             sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-             sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
-             environment_class, max_open_sessions, max_harnesses, max_active_turns,
-             lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'shared-worker', ?, 8, ?,
-             'open', 'ready', 'accepting', 'clean', ?, ?)`
-        )
-        .run(
-          input.sandboxRuntimeId,
-          input.runtimeTargetId,
-          input.originPhysicalEpoch,
-          input.sandboxBindingRef,
-          input.sandboxIntegrationBindingRef,
-          input.sandboxCompatibilityKey,
-          input.imageDigest,
-          Math.max(64, capacity),
-          capacity,
-          input.timestamp,
-          input.timestamp
-        );
+      throw new Error('NanoHost Harness requires its original admitted Sandbox placement.');
     } else if (
       sandbox.runtime_target_id !== input.runtimeTargetId ||
       sandbox.origin_host_epoch_id !== input.originPhysicalEpoch ||
@@ -735,7 +711,7 @@ export function createNanoHostHarnessRuntime(
   }
 }
 
-/** Removes one fully deleted physical Sandbox projection and its cascading private bindings. */
+/** Holds legacy projection removal until #951 supplies the original qualified retirement handoff. */
 export function removeNanoHostSandboxRuntimeForHarness(
   owner: NanoHostHarnessDb,
   harnessInstanceId: string
@@ -743,32 +719,32 @@ export function removeNanoHostSandboxRuntimeForHarness(
   requireIdentity(harnessInstanceId, 'Harness');
   const row = owner.sqlite
     .prepare(
-      'SELECT schema_version AS schemaVersion, sandbox_runtime_id AS sandboxRuntimeId FROM harness_instance_records WHERE harness_instance_id = ?'
+      'SELECT schema_version AS schemaVersion FROM harness_instance_records WHERE harness_instance_id = ?'
     )
-    .get(harnessInstanceId) as
-    | { readonly schemaVersion: unknown; readonly sandboxRuntimeId: string }
-    | undefined;
+    .get(harnessInstanceId) as { readonly schemaVersion: unknown } | undefined;
   if (!row) {
     return;
   }
   readRetainedV1(row, () => row);
-  const removed = owner.sqlite
-    .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
-    .run(row.sandboxRuntimeId);
-  if (removed.changes !== 1) {
-    throw new Error('NanoHost deleted Sandbox runtime projection changed concurrently.');
-  }
+  // The referenced Sandbox owns original placement history, not a disposable physical projection.
+  throw new Error('Original Sandbox placement history requires qualified retirement.');
 }
 
-/** Removes one definitely deleted Sandbox projection by its exact physical binding. */
+/** Keeps the original claim held; a physical Delete result cannot authorize deletion of its history. */
 export function removeNanoHostSandboxRuntimeByBinding(
   owner: NanoHostHarnessDb,
   sandboxBindingRef: string
 ): void {
   requireIdentity(sandboxBindingRef, 'Sandbox binding');
-  owner.sqlite
-    .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?')
-    .run(sandboxBindingRef);
+  const original = owner.sqlite
+    .prepare(
+      'SELECT schema_version AS schemaVersion FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
+    )
+    .get(sandboxBindingRef) as { readonly schemaVersion: unknown } | undefined;
+  if (!original) return;
+  readRetainedV1(original, () => original);
+  // A6.4 must first join its existing proof owner; no Boolean or current-resident lookup can substitute.
+  throw new Error('Original Sandbox placement history requires qualified retirement.');
 }
 
 /**

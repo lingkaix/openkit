@@ -1794,12 +1794,15 @@ it('carries the admitted typed Host epoch to image inspection before any Sandbox
     readRuntimeConfig: () => configuration,
   });
   const effect = fixture.sessionDispatch.effect.bind(fixture.sessionDispatch);
-  const receiver = vi.spyOn(fixture.sessionDispatch, 'effect').mockImplementation(async (...args) => {
-    const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
-    const result = await effect(...args);
-    if (request.kind === 'image.inspect') throw new Error('Controlled image inspection result loss.');
-    return result;
-  });
+  const receiver = vi
+    .spyOn(fixture.sessionDispatch, 'effect')
+    .mockImplementation(async (...args) => {
+      const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
+      const result = await effect(...args);
+      if (request.kind === 'image.inspect')
+        throw new Error('Controlled image inspection result loss.');
+      return result;
+    });
   onTestFinished(async () => {
     receiver.mockRestore();
     await fixture.restore();
@@ -1823,7 +1826,10 @@ it('carries the admitted typed Host epoch to image inspection before any Sandbox
   await expect(
     fixture.admitTurn(entry, { attemptId, agentSessionId, candidateAgentSessionId: agentSessionId })
   ).rejects.toThrow('Controlled image inspection result loss.');
-  expect(fixture.effects.map((request) => request.kind)).toEqual(['image.acquire', 'image.inspect']);
+  expect(fixture.effects.map((request) => request.kind)).toEqual([
+    'image.acquire',
+    'image.inspect',
+  ]);
   const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
     fileMustExist: true,
     readonly: true,
@@ -1863,10 +1869,14 @@ it('observes no queued Harness on an absent original Sandbox through the admitte
       readonly: true,
     });
     try {
-      expect(reader.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()).toEqual({
-        count: 0,
-      });
-      expect(reader.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()).toEqual({
+      expect(reader.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()).toEqual(
+        {
+          count: 0,
+        }
+      );
+      expect(
+        reader.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
+      ).toEqual({
         count: 0,
       });
     } finally {
@@ -1875,6 +1885,126 @@ it('observes no queued Harness on an absent original Sandbox through the admitte
   } finally {
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
+  }
+});
+
+it('retains an admitted original placement when legacy projection cleanup has no qualified retirement', async () => {
+  const coreDb = await createFactoryCoreDb();
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    if (coreDb.sqlite.open) coreDb.sqlite.close();
+  });
+  const ownerUserId = ensureLocalUser(coreDb);
+  await createDemoStore({ dataRoot: coreDb.dataRoot });
+  recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+  const target = await recordTestNativeRuntimeTarget(coreDb);
+  const entry = await createTestQueueEntry(coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: 'queue-original-history-retention',
+    requestId: testEntityId('tu', 'original_history_request').slice(3),
+    requestedAgentId: 'agent_worker',
+    workspaceId: DEMO_WORKSPACE_ID,
+    threadId: DEMO_THREAD_ID,
+    turnId: testEntityId('tu', 'original_history_turn'),
+    text: 'Reserve original placement metadata without provider delivery.',
+    triggerActor: { kind: 'user', id: ownerUserId },
+  });
+  const attempt = attempts.createSchedulerExecutionAttempt(coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  const sandboxBindingRef = 'original-history-sandbox-binding';
+  const admitted = admittedTestStorageAttachment(coreDb, attempt.attemptId, target.targetId);
+  if (!admitted) throw new Error('Original history fixture has no admitted attachment owner.');
+  const reserved = await createAndReserveWorkerStorageAttachment(
+    coreDb,
+    {
+      agentSessionId: testEntityId('as', 'original_history_session'),
+      authorizeContributor: () => true,
+      deploymentId: target.deploymentId,
+      layout: {
+        family: 'openkit-worker',
+        gid: 1000,
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/sandbox' }, { target: '/workspace' }],
+        uid: 1000,
+        version: '1',
+        workingDirectory: '/tmp/openkit-bootstrap',
+      },
+      purpose: 'work',
+      responsibleUserId: ownerUserId,
+      runtimeTargetId: target.targetId,
+      threadId: DEMO_THREAD_ID,
+      workspaceId: DEMO_WORKSPACE_ID,
+    },
+    {
+      ...admitted,
+      // Explicit outside scope tests only the canonical metadata owner, not product provider wiring.
+      placement: {
+        createOperationId: 'original-history-create',
+        createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+        createPrincipalRef: 'original-history-principal',
+        createDeadline: '2099-09-10T01:00:00.000Z',
+        providerGatewayRef: 'original-history-gateway',
+        providerWorkspace: 'original-history-workspace',
+        providerMappingVersion: 1,
+        providerRequestUuid: null,
+        projection: {
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef: 'original-history-integration-binding',
+          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+          imageDigest: `sha256:${'c'.repeat(64)}`,
+          environmentClass: 'fixture',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      },
+    }
+  );
+  const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+  );
+  expect(original).toMatchObject({
+    originHostEpochId: target.physicalEpoch,
+    storageRef: reserved.storageRef,
+    writerGeneration: reserved.attachmentGeneration,
+    releaseProofRef: null,
+  });
+  const cleanupFailure = await harnessRecords
+    .removeNanoHostSandboxRuntimeByBinding(
+      currentAdmittedTestNanoHostOwner(coreDb)!,
+      sandboxBindingRef
+    )
+    .then(
+      () => null,
+      (error: unknown) => error
+    );
+  const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+    fileMustExist: true,
+    readonly: true,
+  });
+  try {
+    expect(
+      storageOwners.getWorkerStoragePlacement(
+        { sqlite: reader },
+        { createAttemptId: attempt.attemptId }
+      )
+    ).toEqual(original);
+    expect(
+      getWorkerStorageBinding({ sqlite: reader }, { storageRef: reserved.storageRef })
+    ).toEqual(reserved);
+    expect(cleanupFailure).toMatchObject({
+      message: 'Original Sandbox placement history requires qualified retirement.',
+    });
+    expect(reader.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()).toEqual({
+      count: 1,
+    });
+    expect(reader.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()).toEqual({
+      count: 0,
+    });
+  } finally {
+    reader.close();
   }
 });
 
