@@ -34,6 +34,16 @@ pub(crate) async fn scope_member_failure<F: Future>(
     MEMBER_FAILURE_WATCH.scope(signal, future).await
 }
 
+#[cfg(test)]
+/// Explicit protocol-fixture facts; production always obtains these from managed mTLS bootstrap.
+pub(crate) fn fixture_provider_readiness() -> crate::environment_provider::ProviderReadiness {
+    crate::environment_provider::ProviderReadiness::bound_client(
+        format!("sha256:{}", "a".repeat(64)),
+        "fixture-workspace".to_string(),
+        format!("sha256:{}", "b".repeat(64)),
+    )
+}
+
 fn member_failure_terminal(reconnect_after: Option<u64>) -> OuterSessionFailure {
     OuterSessionFailure::terminal(
         OuterSessionStage::Connect,
@@ -1546,6 +1556,7 @@ fn format_h2_driver_close(result: &Result<(), h2::Error>) -> String {
 ///
 /// Invokes the caller-owned readiness gate after admission and immediately before publication.
 /// The caller's absolute startup deadline includes time already used by connection setup.
+/// Provider facts must come from the same client's successful managed bootstrap.
 /// Optional operator observation uses that exact admission only after the complete ACK;
 /// physical close, cancellation and return clear it without changing runtime authority.
 ///
@@ -1557,6 +1568,7 @@ pub async fn run_outer_session<IO, R, D, F>(
     presentation: &CredentialPresentationOutcome,
     reconnect_after: Option<u64>,
     readiness: (
+        crate::environment_provider::ProviderReadiness,
         &str,
         tokio::time::Instant,
         Option<Arc<crate::live_inspection::InspectionState>>,
@@ -1570,7 +1582,7 @@ where
     D: FnOnce(u64, h2::client::SendRequest<Bytes>) -> F,
     F: Future<Output = Result<(), OuterSessionFailure>>,
 {
-    let (physical_epoch, startup_deadline, inspection, readiness_gate) = readiness;
+    let (provider, physical_epoch, startup_deadline, inspection, readiness_gate) = readiness;
     let _inspection_lifetime = inspection
         .as_ref()
         .map(|state| crate::live_inspection::ConnectionObservation::new(Arc::clone(state)));
@@ -1583,7 +1595,16 @@ where
         )
         .with_reconnect_after(reconnect_after));
     }
-    let readiness_body = Bytes::from(format!(r#"{{"physicalEpoch":"{physical_epoch}"}}"#));
+    let readiness_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "physicalEpoch": physical_epoch,
+            "providerGatewayRef": provider.provider_gateway_ref(),
+            "providerWorkspace": provider.provider_workspace(),
+            "providerMappingVersion": provider.provider_mapping_version(),
+            "createPrincipalRef": provider.create_principal_ref(),
+        }))
+        .expect("bounded provider readiness JSON"),
+    );
     let authorization_secret = match presentation {
         CredentialPresentationOutcome::Presented { secret, .. } if secret.starts_with("okt_") => {
             secret
@@ -2291,18 +2312,20 @@ async fn poll_effect_command_once(
                 "leaseId",
                 "packageSnapshotId",
                 "policyIntent",
+                "placement",
                 "requestId",
-                "sandboxId",
                 "storage",
             ],
             RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => &[
                 "backendSessionId",
                 "leaseId",
                 "packageSnapshotId",
+                "placement",
                 "requestId",
                 "sandboxId",
             ],
             RuntimeEffectKind::OpenBridge => &[
+                "placement",
                 "requestId",
                 "sandboxBindingRef",
                 "sandboxIntegrationBindingRef",
@@ -2358,8 +2381,21 @@ async fn poll_effect_command_once(
         if object.keys().any(|key| !allowed.contains(&key.as_str())) {
             return Err(terminal("effect command contains forbidden field"));
         }
+        if matches!(
+            kind,
+            RuntimeEffectKind::CreateSandbox
+                | RuntimeEffectKind::DeleteSandbox
+                | RuntimeEffectKind::CloseBridge
+                | RuntimeEffectKind::OpenBridge
+        ) {
+            let record = object
+                .get("placement")
+                .ok_or_else(|| terminal("original placement missing"))?;
+            crate::openshell_address::OriginalPlacement::from_record(record)
+                .map_err(|_| terminal("original placement invalid"))?;
+        }
         if kind == RuntimeEffectKind::OpenBridge
-            && (object.len() != 3
+            && (object.len() != 4
                 || !object
                     .get("sandboxBindingRef")
                     .and_then(serde_json::Value::as_str)
@@ -5896,8 +5932,14 @@ mod tests {
                     assert_eq!(request_bytes.as_ref(), b"{}");
                 } else {
                     assert_eq!(
-                        request_bytes.as_ref(),
-                        format!(r#"{{"physicalEpoch":"{TEST_PHYSICAL_EPOCH}"}}"#).as_bytes()
+                        serde_json::from_slice::<serde_json::Value>(&request_bytes).unwrap(),
+                        serde_json::json!({
+                            "physicalEpoch": TEST_PHYSICAL_EPOCH,
+                            "providerGatewayRef": format!("sha256:{}", "a".repeat(64)),
+                            "providerWorkspace": "fixture-workspace",
+                            "providerMappingVersion": 1,
+                            "createPrincipalRef": format!("sha256:{}", "b".repeat(64)),
+                        })
                     );
                 }
 
@@ -6060,9 +6102,13 @@ mod tests {
                 &context,
                 &presentation,
                 Some(7),
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    TEST_PHYSICAL_EPOCH,
+                    test_startup_deadline(),
+                    None,
+                    || Ok(None),
+                ),
                 |_, mut sender| async move {
                     let mut cursor = cursor;
                     for _ in 0..2 {
@@ -6114,9 +6160,13 @@ mod tests {
                 &context,
                 &presentation,
                 Some(7),
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    TEST_PHYSICAL_EPOCH,
+                    test_startup_deadline(),
+                    None,
+                    || Ok(None),
+                ),
                 |_, mut sender| async move {
                     let mut cursor = cursor;
                     poll_effect_command(
@@ -6159,9 +6209,13 @@ mod tests {
             &context,
             &presentation,
             None,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = 0;
                 poll_effect_command(
@@ -6292,10 +6346,16 @@ mod tests {
                 &context,
                 &presentation,
                 None,
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    gate_ran.set(true);
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    TEST_PHYSICAL_EPOCH,
+                    test_startup_deadline(),
+                    None,
+                    || {
+                        gate_ran.set(true);
+                        Ok(None)
+                    },
+                ),
                 |_, _| async {
                     dispatch_ran.set(true);
                     Ok(())
@@ -6407,10 +6467,16 @@ mod tests {
                     &context,
                     &presentation,
                     None,
-                    (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                        gate_ran.set(true);
-                        Ok(None)
-                    }),
+                    (
+                        crate::nanocore_session::fixture_provider_readiness(),
+                        TEST_PHYSICAL_EPOCH,
+                        test_startup_deadline(),
+                        None,
+                        || {
+                            gate_ran.set(true);
+                            Ok(None)
+                        },
+                    ),
                     |_, _| async {
                         dispatch_ran.set(true);
                         Ok(())
@@ -6469,10 +6535,16 @@ mod tests {
                 &context,
                 &presentation,
                 None,
-                (physical_epoch, test_startup_deadline(), None, move || {
-                    readiness_gate_observation.store(true, Ordering::Relaxed);
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    physical_epoch,
+                    test_startup_deadline(),
+                    None,
+                    move || {
+                        readiness_gate_observation.store(true, Ordering::Relaxed);
+                        Ok(None)
+                    },
+                ),
                 move |_, _| async move {
                     dispatch_observation.store(true, Ordering::Relaxed);
                     Ok(())
@@ -6501,9 +6573,13 @@ mod tests {
             &context,
             &presentation,
             None,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             move |_, _| async move {
                 first_dispatch.store(true, Ordering::Relaxed);
                 Ok(())
@@ -6529,9 +6605,13 @@ mod tests {
             &context,
             &presentation,
             Some(1),
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             move |_, _| async move {
                 successor_dispatch.store(true, Ordering::Relaxed);
                 Err(OuterSessionFailure::terminal(
@@ -6589,6 +6669,7 @@ mod tests {
             &presentation,
             None,
             (
+                crate::nanocore_session::fixture_provider_readiness(),
                 TEST_PHYSICAL_EPOCH,
                 test_startup_deadline(),
                 None,
@@ -6696,9 +6777,13 @@ mod tests {
             &context,
             &presentation,
             reconnect_after,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = effect_cursor_start(false);
                 poll_effect_command(
@@ -6769,9 +6854,13 @@ mod tests {
             &context,
             &presentation,
             Some(7),
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = effect_cursor_start(true);
                 submit_effect_result(
@@ -6822,9 +6911,13 @@ mod tests {
             &context,
             &presentation,
             Some(7),
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = effect_cursor_start(false);
                 assert!(
@@ -6901,9 +6994,13 @@ mod tests {
                 &context,
                 &presentation,
                 Some(7),
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    TEST_PHYSICAL_EPOCH,
+                    test_startup_deadline(),
+                    None,
+                    || Ok(None),
+                ),
                 |_, mut sender| async move {
                     let mut cursor = effect_cursor_start(has_retained_result);
                     if has_retained_result {
@@ -6975,9 +7072,13 @@ mod tests {
             &context,
             &presentation,
             None,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = 2;
                 poll_effect_command(

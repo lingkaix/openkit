@@ -2305,6 +2305,11 @@ impl EpochCoordinator {
                 return Err(EpochFault::PartialStart);
             }
 
+            // The stock adapter already sends this concrete selector on its single client.
+            if client.bind_managed_gateway(plan, "default").is_err() {
+                fence_failed_startup(EpochFault::IdentityMismatch, &mut children);
+                return Err(EpochFault::IdentityMismatch);
+            }
             let health = tokio::task::block_in_place(|| {
                 runtime.block_on(async {
                     await_gateway_health(startup_deadline, async {
@@ -2446,6 +2451,20 @@ impl EpochCoordinator {
     /// Returns the epoch-retained outer route projection for successor rebinding.
     pub fn outer_route_projection(&self) -> OuterRouteProjection {
         self.route_projection.clone()
+    }
+
+    /// Reads only the same managed mTLS client's health-gated attestation within the outer deadline.
+    pub(crate) fn provider_readiness(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<crate::environment_provider::ProviderReadiness, EpochFault> {
+        tokio::task::block_in_place(|| {
+            self.runtime.block_on(async {
+                tokio::time::timeout_at(deadline, self.client.provider_readiness())
+                    .await
+                    .map_err(|_| EpochFault::PartialStart)?
+            })
+        })
     }
 
     /// Returns the exact current ready Sandbox name for static bridge composition.
@@ -4505,6 +4524,192 @@ mod tests {
             "providerNativeId": null,
             "releaseProofRef": null,
         })
+    }
+
+    /// The real Host receiver must preserve frozen P while checking the sole physical address before effects.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn c1_create_receiver_checks_original_before_retained_write_or_sdk_contact() {
+        use crate::openshell_client::tests::ProviderTlsFixture;
+        use sha2::{Digest, Sha256};
+        for change in [
+            "valid",
+            "address",
+            "payload",
+            "epoch",
+            "lease",
+            "expired",
+            "principal",
+            "old name",
+            "bound native",
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("c1-create-receiver-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&root).unwrap();
+            let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+            let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef";
+            // Independent spec-57 vector, not the candidate's address mapper.
+            let address = "nh-keplbp5c6sa3ohuf";
+            let (association, volume) = crate::persistent_volume::tests::stored_association(
+                &coordinator.persistent_volumes,
+                storage_ref,
+                address,
+                1,
+            );
+            let sentinel = volume.join("c1-sentinel");
+            std::fs::write(&sentinel, b"original retained bytes").unwrap();
+            let layout = crate::persistent_volume::tests::stored_layout();
+            let p = serde_json::json!({
+                "backendSessionId": "nh-0123456789abcdef-0123456789abcdef",
+                "packageSnapshotId": "original-package",
+                "leaseId": "attempt_019af584-1234-7abc-8123-456789abcdef",
+                "imageDigest": format!("sha256:{}", "a".repeat(64)),
+                "credentialBindings": [], "environment": {},
+                "policyIntent": {"additionalFilesystemGrants": [], "additionalNetworkEndpoints": []},
+                "storage": {
+                    "storageRef": storage_ref, "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+                    "attachmentGeneration": 1, "layoutDigest": layout.layout_digest(),
+                    "targets": [{"target": "/workspace", "volumeRef": format!("{storage_ref}-volume")}],
+                },
+            });
+            // ASCII-key/safe-integer vector: this independent serializer equals the Core helper's closed-P bytes.
+            let frozen_p = serde_json::to_vec(&p).unwrap();
+            let digest = format!("sha256:{:x}", Sha256::digest(&frozen_p));
+            let mut record = origin_storage_record(coordinator.physical_epoch(), storage_ref, 1);
+            record["createPayloadDigest"] = digest.clone().into();
+            let operation_id = "a".repeat(64);
+            record["createOperationId"] = operation_id.clone().into();
+            let tls = ProviderTlsFixture::new();
+            record["providerGatewayRef"] = tls.gateway_ref.clone().into();
+            record["createPrincipalRef"] = tls.principal_ref.clone().into();
+            record["createDeadline"] = "2099-01-01T00:00:00Z".into();
+            let receiver = tls
+                .receiver("incarnation-owned", Some(record.clone()))
+                .await;
+            let mut client = tls.provider("default");
+            tls.connect(&mut client, &receiver).await.unwrap();
+            client.provider_readiness().await.unwrap();
+            coordinator.client = client;
+            coordinator.fixture_storage_layout = Some(layout);
+            receiver.calls.lock().unwrap().clear();
+            let before = std::fs::read(association.join("identity.json")).unwrap();
+            let mut input = p.clone();
+            input["requestId"] = operation_id.clone().into();
+            input["placement"] = record.clone();
+            if change == "address" {
+                input["placement"]["providerAddress"] = "nh-aaaaaaaaaaaaaaaa".into();
+                assert_eq!(input["placement"]["createPayloadDigest"], digest);
+                let mut unchanged = input.clone();
+                unchanged.as_object_mut().unwrap().remove("requestId");
+                unchanged.as_object_mut().unwrap().remove("placement");
+                assert_eq!(serde_json::to_vec(&unchanged).unwrap(), frozen_p);
+            } else if change == "payload" {
+                input["imageDigest"] = format!("sha256:{}", "c".repeat(64)).into();
+            } else if change == "epoch" {
+                input["placement"]["originHostEpochId"] =
+                    "hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa".into();
+            } else if change == "lease" {
+                input["leaseId"] = "attempt_019af584-8888-7abc-8123-aaaaaaaaaaaa".into();
+            } else if change == "expired" {
+                input["placement"]["createDeadline"] = "2000-01-01T00:00:00Z".into();
+            } else if change == "principal" {
+                input["placement"]["createPrincipalRef"] =
+                    format!("sha256:{}", "f".repeat(64)).into();
+            } else if change == "old name" {
+                input["sandboxId"] = address.into();
+            } else if change == "bound native" {
+                input["placement"]["providerNativeId"] = "prior-native".into();
+            }
+            let (wire_client, wire_server) = tokio::io::duplex(16_384);
+            let encoded = serde_json::to_vec(&input).unwrap();
+            let wire_peer = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(wire_server).await.unwrap();
+                let (request, mut response) = connection.accept().await.unwrap().unwrap();
+                assert_eq!(
+                    request.uri().path(),
+                    "/api/nanohost/transport/effects/sandbox.create"
+                );
+                let mut output = response
+                    .send_response(
+                        http::Response::builder().status(200).body(()).unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                output.send_data(bytes::Bytes::from(encoded), true).unwrap();
+                while connection.accept().await.is_some() {}
+            });
+            let (mut sender, connection) = h2::client::handshake(wire_client).await.unwrap();
+            let wire_driver = tokio::spawn(connection);
+            let mut cursor = 0;
+            let decoded = crate::nanocore_session::poll_effect_command(
+                "http://core.test",
+                &mut sender,
+                &mut cursor,
+                false,
+                &root,
+            )
+            .await;
+            let mut command = if matches!(change, "address" | "old name") {
+                assert!(
+                    decoded.is_err(),
+                    "the first closed decoder must reject the old or contradictory address"
+                );
+                // Also exercise the independent main decoder; no SDK or storage work occurred above.
+                crate::nanocore_session::PolledEffectCommand {
+                    kind: super::RuntimeEffectKind::CreateSandbox,
+                    request_id: operation_id.clone(),
+                    input,
+                    file_data: None,
+                    admission_failure: None,
+                    trace_context: opentelemetry::Context::new(),
+                }
+            } else {
+                assert!(decoded.is_ok(), "the authenticated wire shape must decode");
+                decoded.unwrap().unwrap()
+            };
+            let result = crate::execute_effect_command(&mut coordinator, &mut command);
+            let calls = receiver.calls.lock().unwrap();
+            let creates = calls
+                .iter()
+                .filter(|(method, _)| method == "CreateSandbox")
+                .count();
+            if change == "valid" {
+                assert!(
+                    result.is_ok(),
+                    "valid complete original must reach the actual receiver"
+                );
+                assert_eq!(creates, 1);
+                // The external peer independently checks the exact name, workspace and both labels in Create's protobuf.
+                assert!(calls.iter().any(|(method, _)| method == "GetSandbox"));
+            } else {
+                assert!(result.is_err(), "a changed original must be refused");
+                assert_eq!(creates, 0);
+                if change == "principal" {
+                    assert!(
+                        calls.iter().all(|(method, _)| method == "Health"),
+                        "no lifecycle contact under a changed principal"
+                    );
+                } else {
+                    assert!(
+                        calls.is_empty(),
+                        "refusal precedes even a provider health read"
+                    );
+                }
+                assert_eq!(
+                    std::fs::read(association.join("identity.json")).unwrap(),
+                    before
+                );
+            }
+            assert_eq!(
+                std::fs::read(&sentinel).unwrap(),
+                b"original retained bytes"
+            );
+            drop(calls);
+            wire_peer.abort();
+            wire_driver.abort();
+            receiver.peer.abort();
+            drop(coordinator);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// A stale first association must not reach even exclusive directory creation.

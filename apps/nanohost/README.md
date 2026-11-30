@@ -1,5 +1,7 @@
 # NanoHost (`@openkit/nanohost`)
 
+C1 provider readiness uses the sole managed mTLS client: bind its concrete workspace after namespace binding and before connect, then publish its health-gated four facts with the existing physical epoch. Create carries the physical name only in `placement.providerAddress`; both private decoders refuse a top-level `sandboxId`. The main receiver checks the full original incarnation/address, frozen payload, attempt, epoch, storage, deadline and live principal before preparation. Run the `c1_create_receiver` and `c1_create_digest` Cargo filters for the real mTLS receiver/retained-byte controls and the independent Core digest vector. Complete original UUID and scoped Carry consumption remain the A5 #951 recipient handoff; until that handoff a supplied Create UUID is refused, never silently omitted. This is not first-materialization or hosted qualification.
+
 NanoHost is the OpenKit execution-host service: one Rust binary crate that owns one private Runtime Epoch at a time, talks to one stock OpenShell Gateway over a loopback client channel, and maintains one authenticated NanoCore transport session.
 
 Token slot selection opens each declared secret and companion without following its final symbolic link. It checks the opened descriptor for a regular file owned by the effective service account with mode exactly `0600`, then reads that descriptor. Unusable material remains empty under the existing A/B selection rule; companion bytes do not change.
