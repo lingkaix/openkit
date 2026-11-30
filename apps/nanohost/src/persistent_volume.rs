@@ -915,32 +915,55 @@ impl PersistentVolumeStore {
         let mut exact_match = None;
         for entry in entries {
             let entry_name = entry.file_name();
-            let Some(name) = entry_name.to_str() else {
-                continue;
-            };
-            if name.starts_with('.') {
+            let tomb_key = canonical_purge_tomb_key(&entry_name);
+            if entry_name.as_bytes().starts_with(b".") && tomb_key.is_none() {
                 continue;
             }
+            if tomb_key.is_some() {
+                let tomb_path = Self::attachment_root_path(&root).join(&entry_name);
+                let tomb_metadata =
+                    fs::symlink_metadata(tomb_path).map_err(|_| IDENTITY_UNAVAILABLE)?;
+                if tomb_metadata.is_dir()
+                    && tomb_metadata.uid() == self.owner_uid
+                    && tomb_metadata.mode() & 0o777 != 0o700
+                {
+                    return Err(IDENTITY_UNAVAILABLE);
+                }
+            }
             let Some((directory, inspection)) = self
-                .inspect_entry(&root, &entry)
+                .inspect_entry(&root, &entry, tomb_key.is_none())
                 .map_err(|_| IDENTITY_UNAVAILABLE)?
             else {
                 continue;
             };
             self.sync_release_directory(&directory)
                 .map_err(|_| IDENTITY_UNAVAILABLE)?;
+            if tomb_key.is_some() {
+                let metadata = match inspection {
+                    AssociationInspection::Record(metadata)
+                    | AssociationInspection::VolumesMissing(metadata) => metadata,
+                    AssociationInspection::Unpublished => continue,
+                };
+                if covered(&metadata) {
+                    return Err(IDENTITY_UNAVAILABLE);
+                }
+                continue;
+            }
             let metadata = match inspection {
                 AssociationInspection::Record(metadata) => metadata,
                 AssociationInspection::Unpublished => continue,
                 AssociationInspection::VolumesMissing(_) => return Err(IDENTITY_UNAVAILABLE),
             };
             let covered = covered(&metadata);
-            if component_key(&metadata.storage_ref) != name {
+            let Some(name) = entry_name
+                .to_str()
+                .filter(|name| component_key(&metadata.storage_ref) == *name)
+            else {
                 if covered {
                     return Err(IDENTITY_UNAVAILABLE);
                 }
                 continue;
-            }
+            };
             if let Some(pin) = self.verified_associations.get(name) {
                 if !Self::same_file_identity(&directory, pin).map_err(|_| IDENTITY_UNAVAILABLE)? {
                     if covered {
@@ -963,7 +986,7 @@ impl PersistentVolumeStore {
         }
         for (key, pin) in unseen {
             let inspection = self
-                .inspect_association_directory(&pin)
+                .inspect_association_directory(&pin, false)
                 .map_err(|_| IDENTITY_UNAVAILABLE)?;
             let metadata = match inspection {
                 AssociationInspection::Record(metadata)
@@ -1303,21 +1326,29 @@ impl PersistentVolumeStore {
     }
 
     /// Classifies one opened association without using any cross-call evidence.
-    fn inspect_association_directory(&self, directory: &File) -> io::Result<AssociationInspection> {
-        let directory_metadata = directory.metadata()?;
-        if !private_directory_shape(&directory_metadata, self.owner_uid) {
-            return Err(io::Error::other("association identity undecidable"));
-        }
+    fn inspect_association_directory(
+        &self,
+        directory: &File,
+        require_empty_unpublished: bool,
+    ) -> io::Result<AssociationInspection> {
+        let directory_shape_valid = private_directory_shape(&directory.metadata()?, self.owner_uid);
         let association = Self::attachment_root_path(directory).join(".");
         let identity_path = association.join(METADATA_NAME);
         let identity_metadata = match fs::symlink_metadata(&identity_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(AssociationInspection::Unpublished);
+                if !require_empty_unpublished {
+                    return Ok(AssociationInspection::Unpublished);
+                }
+                let mut entries = fs::read_dir(&association)?;
+                if entries.next().is_none() {
+                    return Ok(AssociationInspection::Unpublished);
+                }
+                return Err(io::Error::other("association identity undecidable"));
             }
             Err(error) => return Err(error),
         };
-        if !identity_file_shape(&identity_metadata, self.owner_uid) {
+        if !directory_shape_valid || !identity_file_shape(&identity_metadata, self.owner_uid) {
             return Err(io::Error::other("association identity undecidable"));
         }
         #[cfg(test)]
@@ -1352,15 +1383,17 @@ impl PersistentVolumeStore {
         &self,
         root: &File,
         entry: &fs::DirEntry,
+        require_empty_unpublished: bool,
     ) -> io::Result<Option<(File, AssociationInspection)>> {
         let name = entry.file_name();
         let path = Self::attachment_root_path(root).join(&name);
         let metadata = fs::symlink_metadata(path)?;
-        if !private_directory_shape(&metadata, self.owner_uid) {
+        if !metadata.is_dir() || metadata.uid() != self.owner_uid {
             return Ok(None);
         }
         let directory = open_directory_at(root, &name)?;
-        let inspection = self.inspect_association_directory(&directory)?;
+        let inspection =
+            self.inspect_association_directory(&directory, require_empty_unpublished)?;
         Ok(Some((directory, inspection)))
     }
 
@@ -1678,7 +1711,7 @@ impl PersistentVolumeStore {
         let directory = Self::open_root_path(association, self.owner_uid)
             .map_err(|_| "persistent storage association identity invalid")?;
         match self
-            .inspect_association_directory(&directory)
+            .inspect_association_directory(&directory, true)
             .map_err(|_| "persistent storage metadata unavailable")?
         {
             AssociationInspection::Record(metadata) => Ok(metadata),
@@ -2257,6 +2290,19 @@ fn paths_overlap(left: &str, right: &str) -> bool {
 
 fn component_key(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+fn canonical_purge_tomb_key(name: &OsStr) -> Option<&str> {
+    let key = name.to_str()?.strip_prefix(".purging-")?;
+    if key.len() == 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        Some(key)
+    } else {
+        None
+    }
 }
 
 fn path_exists_nofollow(path: &Path) -> bool {
@@ -5062,6 +5108,148 @@ pub(crate) mod tests {
             b"cold scan bytes"
         );
         assert!(empty.is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must inspect canonical purge tombs before accepting release coverage.
+    #[test]
+    fn cold_release_refuses_covered_record_in_canonical_purge_tomb() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-tomb", "sandbox-tomb", 1);
+        fs::write(volume.join("retained.txt"), b"tomb writer bytes").unwrap();
+        let volume_name = volume.file_name().unwrap().to_os_string();
+        let tomb = store.purging_path("storage-tomb");
+        fs::rename(&association, &tomb).unwrap();
+        let tomb_volume = tomb.join("volumes").join(volume_name);
+        drop(store);
+        let mut cold = test_store(&root);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-tomb"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a cold scan skips a covered record in the canonical purge tomb"
+        );
+        assert_eq!(cold.inspect("storage-tomb", 1)["state"], "unknown");
+        assert_eq!(
+            fs::read(tomb_volume.join("retained.txt")).unwrap(),
+            b"tomb writer bytes"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must propagate a real read error from the canonical purge tomb.
+    #[test]
+    fn cold_release_refuses_read_error_in_canonical_purge_tomb() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, _) = stored_association(&store, "storage-tomb", "sandbox-tomb", 1);
+        fs::rename(&association, store.purging_path("storage-tomb")).unwrap();
+        drop(store);
+        let mut cold = test_store(&root);
+        *cold
+            .attach_fixture
+            .metadata_read_error_after_successes
+            .lock()
+            .unwrap() = Some(0);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-tomb"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a cold scan never reads the canonical purge tomb"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must not treat a published association with a missing identity as empty.
+    #[test]
+    fn cold_release_refuses_published_association_missing_identity() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-one", "sandbox-one", 1);
+        fs::write(volume.join("retained.txt"), b"published bytes").unwrap();
+        let identity = association.join(METADATA_NAME);
+        let moved_identity = association.join(".identity-away");
+        fs::rename(&identity, &moved_identity).unwrap();
+        drop(store);
+        let mut cold = test_store(&root);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-one"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a published association without identity establishes cold release"
+        );
+        fs::rename(&moved_identity, &identity).unwrap();
+        cold.release_writer(&proof).unwrap();
+        assert_eq!(cold.inspect("storage-one", 1)["state"], "available");
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"published bytes"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must refuse an owner-owned canonical directory whose mode is contradictory.
+    #[test]
+    fn cold_release_refuses_wrong_mode_directory_with_covered_record() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-one", "sandbox-one", 1);
+        fs::write(volume.join("retained.txt"), b"wrong mode bytes").unwrap();
+        fs::set_permissions(&association, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(store);
+        let mut cold = test_store(&root);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-one"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a wrong-mode canonical directory establishes cold release"
+        );
+        fs::set_permissions(&association, fs::Permissions::from_mode(0o700)).unwrap();
+        cold.release_writer(&proof).unwrap();
+        assert_eq!(cold.inspect("storage-one", 1)["state"], "available");
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"wrong mode bytes"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must inspect non-UTF-8 entries far enough to find covered evidence.
+    #[test]
+    fn cold_release_refuses_non_utf8_entry_with_covered_record() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-one", "sandbox-one", 1);
+        fs::write(volume.join("retained.txt"), b"non-utf8 bytes").unwrap();
+        let hidden_name = OsString::from_vec(b"non-utf8-\xff".to_vec());
+        let hidden = root.join(&hidden_name);
+        fs::rename(&association, &hidden).unwrap();
+        drop(store);
+        let mut cold = test_store(&root);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-one"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a non-UTF-8 entry with a covered record establishes cold release"
+        );
+        fs::rename(&hidden, &association).unwrap();
+        cold.release_writer(&proof).unwrap();
+        assert_eq!(cold.inspect("storage-one", 1)["state"], "available");
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"non-utf8 bytes"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
