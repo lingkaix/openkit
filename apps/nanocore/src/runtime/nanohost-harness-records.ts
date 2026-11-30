@@ -907,6 +907,20 @@ export function drainNanoHostSandboxAdmission(
 ): void {
   owner.sqlite
     .transaction(() => {
+      const unpromoted = owner.sqlite
+        .prepare(`SELECT 1 FROM sandbox_runtime_records
+        WHERE sandbox_binding_ref = ? AND origin_host_epoch_id = ? AND release_proof_ref IS NULL
+          AND lifecycle_state = 'open' AND health_state = 'unknown' AND drain_state = 'draining'
+          AND cleanup_state = 'unknown'`)
+        .get(input.sandboxBindingRef, input.originPhysicalEpoch);
+      if (unpromoted) {
+        // A reservation is already draining. Record accepted cleanup as a fence before a racing Create can promote.
+        fenceNanoHostSandboxRuntimeInTransaction(owner, {
+          sandboxBindingRef: input.sandboxBindingRef,
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
       owner.sqlite
         .prepare(`UPDATE sandbox_runtime_records SET drain_state = 'draining'
       WHERE sandbox_binding_ref = ? AND origin_host_epoch_id = ?`)

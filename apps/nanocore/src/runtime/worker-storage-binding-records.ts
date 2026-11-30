@@ -491,6 +491,11 @@ function insertWorkerStorageParticipant(
   input: { readonly agentSessionId: string; readonly admissionAttemptId: string },
   now: string
 ): void {
+  if (!isEntityId('attempt', input.admissionAttemptId))
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage participant admission attempt is invalid.'
+    );
   try {
     owner.sqlite
       .prepare(`INSERT INTO worker_storage_participants (
@@ -1065,29 +1070,63 @@ export function admitWorkerStorageContributor(
   return requireWorkerStorageBinding(owner, input.storageRef);
 }
 
-/** Records exact host attachment and per-target initialization proof. */
+/** Exact Volume activation; only the admitted original Create success can also open Sandbox admission. */
+interface WorkerStorageActivation {
+  readonly attachmentGeneration: number;
+  readonly expectedRevision: number;
+  readonly now?: string;
+  readonly sandboxBindingRef: string;
+  readonly storageRef: string;
+  readonly targets: readonly WorkerStorageTarget[];
+  readonly createSuccess?: Extract<
+    ControlWorkerStorageInput,
+    { kind: 'activate' }
+  >['createSuccess'];
+}
+
+/** Binds the observed object, activates the writer, and promotes the Sandbox in one Native savepoint. */
 export function activateWorkerStorageAttachment(
   owner: WorkerStorageBindingDb,
-  input: {
-    readonly attachmentGeneration: number;
-    readonly expectedRevision: number;
-    readonly now?: string;
-    readonly sandboxBindingRef: string;
-    readonly storageRef: string;
-    readonly targets: readonly WorkerStorageTarget[];
-  }
+  input: WorkerStorageActivation
+): WorkerStorageBinding {
+  return owner.sqlite
+    .transaction(() => activateWorkerStorageInTransaction(owner, input))
+    .immediate();
+}
+
+/** Applies first activation or reads back an exact committed result while the original still serves. */
+function activateWorkerStorageInTransaction(
+  owner: WorkerStorageBindingDb,
+  input: WorkerStorageActivation
 ): WorkerStorageBinding {
   const binding = requireWorkerStorageBinding(owner, input.storageRef);
-  assertExactAttachment(binding, input.expectedRevision, input.attachmentGeneration, 'reserved');
+  const success = input.createSuccess;
+  const replay = success !== undefined && binding.state === 'attached';
+  assertExactAttachment(
+    binding,
+    input.expectedRevision + Number(replay),
+    input.attachmentGeneration,
+    replay ? 'attached' : 'reserved'
+  );
   const row = owner.sqlite
-    .prepare(`SELECT ${placementColumns}, sandbox_binding_ref AS originalSandboxBindingRef
+    .prepare(`SELECT ${placementColumns}, sandbox_binding_ref AS originalSandboxBindingRef,
+      lifecycle_state AS lifecycle, health_state AS health, drain_state AS drain, cleanup_state AS cleanup
     FROM sandbox_runtime_records WHERE storage_ref = ? AND release_proof_ref IS NULL`)
-    .get(binding.storageRef) as { originalSandboxBindingRef: unknown } | undefined;
+    .get(binding.storageRef) as
+    | {
+        originalSandboxBindingRef: unknown;
+        lifecycle: string;
+        health: string;
+        drain: string;
+        cleanup: string;
+      }
+    | undefined;
   const claim = row ? placementFromRow(owner, row) : null;
   if (
+    !row ||
     !claim ||
     claim.writerGeneration !== input.attachmentGeneration ||
-    row?.originalSandboxBindingRef !== input.sandboxBindingRef
+    row.originalSandboxBindingRef !== input.sandboxBindingRef
   ) {
     throw new WorkerStorageBindingError(
       'storage_fenced',
@@ -1106,11 +1145,82 @@ export function activateWorkerStorageAttachment(
       'Worker storage target initialization does not match the admitted layout.'
     );
   }
+  if (success) {
+    const { original, result, connectionGeneration } = success;
+    if (
+      original.sandboxRuntimeId !== claim.sandboxRuntimeId ||
+      original.releaseProofRef !== null ||
+      (original.providerNativeId !== null &&
+        original.providerNativeId !== result.providerNativeId) ||
+      result.sandboxId !== claim.providerAddress ||
+      result.state !== claim.providerAddress ||
+      result.storage.storageRef !== binding.storageRef ||
+      result.storage.attachmentGeneration !== binding.attachmentGeneration ||
+      result.storage.scopeDigest !== binding.scopeDigest ||
+      result.storage.layoutDigest !== binding.layoutDigest ||
+      !isDeepStrictEqual(
+        normalizeStoredTargets(
+          result.storage.targets.map((target) => ({ ...target, active: true }))
+        ),
+        targets
+      )
+    )
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage Create result does not match its original placement and layout.'
+      );
+    const target = getNanoHostRuntimeTarget(owner, claim.runtimeTargetId);
+    // The target decoder only exposes a physical Epoch on a ready target.
+    if (
+      !target ||
+      !target.freshEmpty ||
+      !target.predecessorFenced ||
+      target.targetId !== binding.runtimeTargetId ||
+      target.deploymentId !== binding.deploymentId ||
+      target.physicalEpoch !== claim.originHostEpochId ||
+      target.connectionGeneration !== connectionGeneration
+    )
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage Create result authority is not current.'
+      );
+    const { held } = owner.sqlite
+      .prepare(`SELECT count(*) AS held FROM sandbox_runtime_records
+        WHERE runtime_target_id = ? AND release_proof_ref IS NULL`)
+      .get(target.targetId) as { held: number };
+    // The exact held original already owns one of these slots; promotion does not take another.
+    if (held > target.slotCount)
+      throw new WorkerStorageBindingError(
+        'occupied',
+        'Worker storage target has conflicting held placements.'
+      );
+    if (replay) {
+      if (
+        claim.providerNativeId !== result.providerNativeId ||
+        binding.currentSandboxBindingRef !== input.sandboxBindingRef ||
+        !isDeepStrictEqual(activeTargets, targets) ||
+        row.lifecycle !== 'open' ||
+        row.health !== 'ready' ||
+        row.drain !== 'accepting' ||
+        row.cleanup !== 'clean'
+      )
+        throw new WorkerStorageBindingError(
+          'storage_fenced',
+          'Worker storage committed Create no longer has its original serving attachment.'
+        );
+    }
+    bindWorkerStoragePlacementNativeId(owner, {
+      original,
+      providerNativeId: result.providerNativeId,
+    });
+    if (replay) return binding;
+  }
   const initializedByTarget = new Map(targets.map((target) => [target.target, target]));
   const retainedTargets = binding.targets.map((target) => {
     const initialized = initializedByTarget.get(target.target);
     return initialized ? { ...target, initialized: initialized.initialized } : target;
   });
+  const now = input.now ?? new Date().toISOString();
   const changed = owner.sqlite
     .prepare(
       `UPDATE worker_storage_bindings
@@ -1122,12 +1232,25 @@ export function activateWorkerStorageAttachment(
     .run(
       requireIdentity(input.sandboxBindingRef, 'Sandbox binding'),
       JSON.stringify(retainedTargets),
-      input.now ?? new Date().toISOString(),
+      now,
       binding.storageRef,
       binding.revision,
       binding.attachmentGeneration
     );
   if (changed.changes !== 1) throw revisionConflict();
+  if (success) {
+    const promoted = owner.sqlite
+      .prepare(`UPDATE sandbox_runtime_records
+      SET health_state = 'ready', drain_state = 'accepting', cleanup_state = 'clean', updated_at = ?
+      WHERE sandbox_runtime_id = ? AND lifecycle_state = 'open' AND health_state = 'unknown'
+        AND drain_state = 'draining' AND cleanup_state = 'unknown'`)
+      .run(now, claim.sandboxRuntimeId);
+    if (promoted.changes !== 1)
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage original Sandbox no longer admits promotion.'
+      );
+  }
   return requireWorkerStorageBinding(owner, input.storageRef);
 }
 
