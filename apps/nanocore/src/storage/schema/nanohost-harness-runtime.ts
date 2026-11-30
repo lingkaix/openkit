@@ -97,28 +97,6 @@ export const sandboxRuntimeRecords = sqliteTable(
   ]
 );
 
-/** Immutable original session.open to Core-issued Worker binding; later commands cannot replace it. */
-export const workerStartBindings = sqliteTable(
-  'worker_start_bindings',
-  {
-    /** Original authorized session.open journal child operation, not the current Harness sequence. */
-    startOperationId: text('start_operation_id').primaryKey().notNull(),
-    /** Core-issued Worker incarnation, allocated once for this original start. */
-    workerId: text('worker_id').notNull(),
-    /** Original placement retained independently of current resident selection. */
-    sandboxRuntimeId: text('sandbox_runtime_id')
-      .notNull()
-      .references(() => sandboxRuntimeRecords.sandboxRuntimeId, { onDelete: 'restrict' }),
-    /** AgentSession named by the original authorized open. */
-    agentSessionId: text('agent_session_id').notNull(),
-    /** Exact work slot admitted for this start. */
-    workSlotRef: text('work_slot_ref').notNull(),
-    /** Retained original-start relation format. */
-    schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
-  },
-  (table) => [uniqueIndex('worker_start_bindings_worker_idx').on(table.workerId)]
-);
-
 /** Private lifecycle, capacity, and current-operation projection for one Harness Instance. */
 export const harnessInstanceRecords = sqliteTable(
   'harness_instance_records',

@@ -14,19 +14,7 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { presentControlFacts } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
-import {
-  type ControlWorkerStorageInput,
-  type WorkerStoragePlacementRecord,
-  WorkerStoragePlacementRecordSchema,
-  type WorkerStorageReservationProjection,
-} from '../storage/worker-storage-binding-codecs.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
-
-export type {
-  WorkerStoragePlacementInput,
-  WorkerStoragePlacementRecord,
-  WorkerStorageReservationProjection,
-} from '../storage/worker-storage-binding-codecs.js';
 
 type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
 
@@ -51,6 +39,66 @@ export interface WorkerStorageTarget {
   readonly initialized: boolean;
   readonly target: string;
   readonly volumeRef: string;
+}
+
+/** Private Core-to-Native original create facts, not a provider receipt or retry grant. */
+export interface WorkerStoragePlacementInput {
+  readonly target: {
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly connectionGeneration: number;
+    readonly originHostEpochId: string;
+  };
+  readonly createAttemptId: string;
+  readonly createOperationId: string;
+  readonly createPayloadDigest: string;
+  readonly createPrincipalRef: string;
+  readonly createDeadline: string;
+  readonly providerGatewayRef: string;
+  readonly providerWorkspace: string;
+  readonly providerMappingVersion: 1;
+  readonly providerRequestUuid: string | null;
+  readonly projection: {
+    readonly sandboxBindingRef: string;
+    readonly sandboxIntegrationBindingRef: string;
+    readonly sandboxCompatibilityKey: string;
+    readonly imageDigest: string;
+    readonly environmentClass: string;
+    readonly maxOpenSessions: number;
+    readonly maxHarnesses: number;
+    readonly maxActiveTurns: number;
+  };
+}
+
+/** Original-scope projection consumed by inspection, recovery and the NanoHost adapter. */
+export interface WorkerStoragePlacementRecord {
+  readonly schemaVersion: 1;
+  readonly sandboxRuntimeId: string;
+  readonly runtimeTargetId: string;
+  readonly originHostEpochId: string;
+  readonly storageRef: string;
+  readonly writerGeneration: number;
+  readonly providerGatewayRef: string;
+  readonly providerWorkspace: string;
+  readonly providerAddress: string;
+  readonly providerMappingVersion: 1;
+  readonly createAttemptId: string;
+  readonly createOperationId: string;
+  readonly createPayloadDigest: string;
+  readonly createPrincipalRef: string;
+  readonly createDeadline: string;
+  readonly providerRequestUuid: string | null;
+  readonly providerNativeId: string | null;
+  readonly releaseProofRef: string | null;
+}
+
+/** Pure storage command members frozen before reservation; not a retained row or authority. */
+export interface WorkerStorageReservationProjection {
+  readonly attachmentGeneration: number;
+  readonly layoutDigest: string;
+  readonly scopeDigest: string;
+  readonly storageRef: string;
+  readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
 }
 
 /** Historical contributor whose current audience gates whole-volume reuse. */
@@ -284,12 +332,40 @@ const placementColumns = `schema_version AS schemaVersion, sandbox_runtime_id AS
   create_deadline AS createDeadline, provider_request_uuid AS providerRequestUuid,
   provider_native_id AS providerNativeId, release_proof_ref AS releaseProofRef`;
 
+const placementIdentity = z.string().min(1);
+const placementRevision = z.number().int().nonnegative().safe();
+const placementDigest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const placementRequestUuid = z
+  .string()
+  .uuid()
+  .refine((value) => value !== '00000000-0000-0000-0000-000000000000');
+const workerStoragePlacementRecordSchema = z.object({
+  schemaVersion: z.literal(1),
+  sandboxRuntimeId: z.string().regex(entityIdPattern('sbxi')),
+  runtimeTargetId: placementIdentity,
+  originHostEpochId: z.string().regex(entityIdPattern('hepoch')),
+  storageRef: z.string().regex(entityIdPattern('wst')),
+  writerGeneration: placementRevision.positive(),
+  providerGatewayRef: placementIdentity,
+  providerWorkspace: placementIdentity,
+  providerAddress: z.string().regex(/^nh-[a-z2-7]{16}$/),
+  providerMappingVersion: z.literal(1),
+  createAttemptId: z.string().regex(entityIdPattern('attempt')),
+  createOperationId: placementIdentity,
+  createPayloadDigest: placementDigest,
+  createPrincipalRef: placementIdentity,
+  createDeadline: z.string().datetime({ offset: true }),
+  providerRequestUuid: placementRequestUuid.nullable(),
+  providerNativeId: placementIdentity.nullable(),
+  releaseProofRef: placementIdentity.nullable(),
+}) satisfies z.ZodType<WorkerStoragePlacementRecord>;
+
 /** Decodes the v1 claim and its retained Volume authority before recovery or provider inspection. */
 function placementFromRow(
   owner: WorkerStorageBindingDb,
   row: unknown
 ): WorkerStoragePlacementRecord {
-  const parsed = WorkerStoragePlacementRecordSchema.safeParse(row);
+  const parsed = workerStoragePlacementRecordSchema.safeParse(row);
   if (
     !parsed.success ||
     parsed.data.providerAddress !== workerStorageProviderAddress(parsed.data.sandboxRuntimeId)
@@ -528,9 +604,35 @@ function insertWorkerStorageParticipant(
 }
 
 /** Reserves claim, Volume CAS, contributor and participant in the caller's single admitted FULL transaction. */
+type WorkerStoragePlacementReservationBase = {
+  readonly adjudicatedThreadIds?: readonly string[] | undefined;
+  readonly agentSessionId: string;
+  readonly authorizedContributorRefs: readonly string[];
+  readonly expectedRevision: number;
+  readonly goalId?: string | null | undefined;
+  readonly layout: WorkerStorageLayout;
+  readonly now?: string | undefined;
+  readonly placement: WorkerStoragePlacementInput;
+  readonly purpose: 'work' | 'independent-review';
+  readonly responsibleUserId: string;
+  readonly reuseWorkSlotRef?: string | undefined;
+  readonly runtimeTargetId: string;
+  readonly storageRef: string;
+  readonly taskId?: string | null | undefined;
+  readonly threadId: string;
+  readonly workspaceId: string;
+};
+
+type WorkerStoragePlacementReservationInput =
+  | (WorkerStoragePlacementReservationBase & {
+      readonly kind: 'create-and-reserve';
+      readonly deploymentId: string;
+    })
+  | (WorkerStoragePlacementReservationBase & { readonly kind: 'reserve-existing' });
+
 export function reserveWorkerStoragePlacement(
   owner: WorkerStorageBindingDb,
-  input: Extract<ControlWorkerStorageInput, { kind: 'create-and-reserve' | 'reserve-existing' }>
+  input: WorkerStoragePlacementReservationInput
 ): WorkerStorageReservationAcknowledgement {
   const intent = input.placement;
   // Recover the original ID before issuing another incarnation, including after an unknown commit reply.

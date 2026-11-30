@@ -1,5 +1,9 @@
 import { entityIdPattern } from '@openkit/protocol';
 import { z } from 'zod';
+import type {
+  WorkerStoragePlacementInput,
+  WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-binding-records.js';
 
 const identity = z.string().min(1);
 const revision = z.number().int().nonnegative().safe();
@@ -64,7 +68,7 @@ const requestUuid = z
   .uuid()
   .refine((value) => value !== '00000000-0000-0000-0000-000000000000');
 /** Exact authorized create handoff; connection authority is checked again inside the Native transaction. */
-export const WorkerStoragePlacementInputSchema = z
+const workerStoragePlacementInputSchema = z
   .object({
     target: z
       .object({
@@ -96,9 +100,9 @@ export const WorkerStoragePlacementInputSchema = z
       })
       .strict(),
   })
-  .strict();
+  .strict() satisfies z.ZodType<WorkerStoragePlacementInput>;
 /** Original persisted claim. Unknown additive columns have no authority and are ignored on read. */
-export const WorkerStoragePlacementRecordSchema = z.object({
+const workerStoragePlacementRecordSchema = z.object({
   schemaVersion: z.literal(1),
   sandboxRuntimeId: z.string().regex(entityIdPattern('sbxi')),
   runtimeTargetId: identity,
@@ -117,20 +121,7 @@ export const WorkerStoragePlacementRecordSchema = z.object({
   providerRequestUuid: requestUuid.nullable(),
   providerNativeId: identity.nullable(),
   releaseProofRef: identity.nullable(),
-});
-/** Pure storage command members frozen before reservation; not a retained row or authority. */
-export interface WorkerStorageReservationProjection {
-  readonly attachmentGeneration: number;
-  readonly layoutDigest: string;
-  readonly scopeDigest: string;
-  readonly storageRef: string;
-  readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
-}
-
-/** Private Core-to-Native original create facts, not a provider receipt or retry grant. */
-export type WorkerStoragePlacementInput = z.infer<typeof WorkerStoragePlacementInputSchema>;
-/** Original-scope projection consumed by inspection, recovery and the NanoHost adapter. */
-export type WorkerStoragePlacementRecord = z.infer<typeof WorkerStoragePlacementRecordSchema>;
+}) satisfies z.ZodType<WorkerStoragePlacementRecord>;
 const clock = { now: z.string().optional() };
 const selected = {
   ...clock,
@@ -164,7 +155,7 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...selected,
       ...reservation,
       kind: z.literal('create-and-reserve'),
-      placement: WorkerStoragePlacementInputSchema,
+      placement: workerStoragePlacementInputSchema,
       deploymentId: identity,
     })
     .strict(),
@@ -173,13 +164,13 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...selected,
       ...reservation,
       kind: z.literal('reserve-existing'),
-      placement: WorkerStoragePlacementInputSchema,
+      placement: workerStoragePlacementInputSchema,
     })
     .strict(),
   z
     .object({
       kind: z.literal('bind-placement-native-id'),
-      original: WorkerStoragePlacementRecordSchema.strict(),
+      original: workerStoragePlacementRecordSchema.strict(),
       providerNativeId: identity,
     })
     .strict(),
