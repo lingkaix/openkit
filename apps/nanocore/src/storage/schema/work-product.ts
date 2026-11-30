@@ -45,7 +45,9 @@ export const controlAgentSessions = sqliteTable(
     workspaceId: text('workspace_id')
       .notNull()
       .references(() => controlWorkspaces.id),
-    threadId: text('thread_id').references(() => controlThreads.id),
+    threadId: text('thread_id')
+      .notNull()
+      .references(() => controlThreads.id),
     status: text('status').notNull(),
     ...metadata(),
   },
