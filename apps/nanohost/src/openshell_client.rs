@@ -3616,8 +3616,8 @@ pub(crate) mod tests {
                                         "invalid-argument-delete-not-found" | "delete-not-found-unproved" => "5",
                                         _ => "0",
                                     }, match case {
-                                        "foreign-delete-completed" => b"\x10\x01\x1a\x08other-id".to_vec(),
-                                        "foreign-delete-accepted" => b"\x10\x02\x1a\x08other-id".to_vec(),
+                                        "foreign-delete-completed" | "incarnation-foreign-delete-completed" => b"\x10\x01\x1a\x08other-id".to_vec(),
+                                        "foreign-delete-accepted" | "incarnation-foreign-delete-accepted" => b"\x10\x02\x1a\x08other-id".to_vec(),
                                         _ => b"\x10\x01\x1a\x09native-id".to_vec(),
                                     })
                                 }
