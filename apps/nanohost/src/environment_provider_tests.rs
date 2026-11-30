@@ -330,6 +330,15 @@ struct StockFixture {
 }
 
 impl StockFixture {
+    /// Constructs the stock consumer before transport setup; peer-only tests do not read lab credentials.
+    fn unconnected_provider(lab: &Path) -> NanoHostOpenShellClient {
+        let mut provider =
+            NanoHostOpenShellClient::new("https://127.0.0.1:17670".to_owned(), lab.join("auth"));
+        provider.bind_provider_gateway("stock-dev-lab").unwrap();
+        provider
+    }
+
+    /// Connects the guarded stock consumer through its configured original Gateway.
     async fn connect(lab: &Path) -> Self {
         assert_ne!(
             fs::metadata("/proc/self/ns/mnt").unwrap().ino(),
@@ -357,8 +366,7 @@ impl StockFixture {
         );
         let endpoint = fs::read_to_string(lab.join("endpoint")).unwrap();
         let run_dir = endpoint.lines().nth(2).unwrap();
-        let mut provider =
-            NanoHostOpenShellClient::new("https://127.0.0.1:17670".to_owned(), lab.join("auth"));
+        let mut provider = Self::unconnected_provider(lab);
         let accepted = Mutex::new(provider.fixture_track_accepted_create());
         let namespace = OwnedFd::from(File::open("/proc/self/ns/net").unwrap());
         provider
@@ -642,6 +650,45 @@ fn v1_address_round_trip_preserves_original_identity() {
         bound.observe(scope.workspace, bound.name(), &observed[0].1, &foreign),
         Err(AddressError::Conflict)
     );
+}
+
+/// The actual stock consumer constructor binds its original Gateway before first and reopened SDK use.
+#[test]
+fn stock_consumer_binds_original_gateway_before_connection() {
+    use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
+    use crate::openshell_client::tests::{incarnation_gateway_fixture, on_create_fixture_stack};
+
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let vector = "sbxi_019af584-1234-7abc-8123-456789abcdef";
+            let scope = ProviderScope { gateway: "stock-dev-lab", workspace: "default", host_epoch: "hepoch_019af584-8888-7abc-8123-456789abcdef" };
+            let original = serde_json::json!({ "providerAddress":"nh-keplbp5c6sa3ohuf", "providerWorkspace":scope.workspace, "sandboxRuntimeId":vector, "originHostEpochId":scope.host_epoch, "providerNativeId":"native-id" });
+            for reopened in [false, true] {
+                let (sdk, receiver) = incarnation_gateway_fixture("incarnation-owned", &original).await;
+                // Only install the external SDK transport. Use the same stock configuration owner as connect().
+                // No guarded lab, namespace transition, credential files, Docker or stock Gateway is accessed.
+                let mut provider = StockFixture::unconnected_provider(Path::new("fixture-lab-not-read"));
+                provider.fixture_client(sdk);
+                let mut rows = [IncarnationRow { scope, incarnation:vector, mapping_version:1, create_intent:"first-create", native_id:reopened.then_some("native-id"), attachment_generation:1, stopped:false }];
+                let bound = BoundAddress::from_rows(scope, &mut rows, vector).unwrap();
+                let result = if reopened {
+                    provider.inspect_incarnation(&bound).await.map(|observed| observed.unwrap().id)
+                } else {
+                    provider.create_incarnation(&bound, "first-create", SandboxSpec { image:Some("fixture-image".into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], Instant::now() + Duration::from_secs(120)).await.map(|observed| observed.id)
+                };
+                assert_eq!(result, Ok("native-id".into()), "stock consumer must bind its original Gateway before installing or connecting the SDK transport");
+                assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>(), if reopened { vec!["GetSandbox"] } else { vec!["CreateSandbox", "GetSandbox"] });
+                assert_eq!(provider.bind_provider_gateway("other-gateway"), Err(AddressError::Conflict), "the consumer correction must not permit post-connect relabelling");
+                let foreign_scope = ProviderScope { gateway:"other-gateway", ..scope };
+                let mut foreign_rows = [IncarnationRow { scope:foreign_scope, incarnation:vector, mapping_version:1, create_intent:"first-create", native_id:Some("native-id"), attachment_generation:1, stopped:false }];
+                let foreign = BoundAddress::from_rows(foreign_scope, &mut foreign_rows, vector).unwrap();
+                let before = receiver.calls.lock().unwrap().len();
+                assert_eq!(provider.inspect_incarnation(&foreign).await.map(|observed| observed.map(|sandbox| sandbox.id)), Err(AddressError::Conflict));
+                assert_eq!(receiver.calls.lock().unwrap().len(), before, "the original-Gateway guard must still refuse foreign scope before contact");
+                receiver.peer.abort(); let _ = receiver.peer.await;
+            }
+        });
+    });
 }
 
 /// The v1 qualification uses the real SDK and a fixture-owned incarnation view.
