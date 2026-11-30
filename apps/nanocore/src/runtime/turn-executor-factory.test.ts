@@ -264,6 +264,7 @@ import {
   createNanoHostEffectRequest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
+import { readNanoHostOriginalSandboxBinding } from './nanohost-harness-records.js';
 import * as harnessRecords from './nanohost-harness.js';
 import {
   deriveNanoHostAgentSessionCompatibilityKey,
@@ -1888,7 +1889,7 @@ it('observes no queued Harness on an absent original Sandbox through the admitte
   }
 });
 
-it('retains an admitted original placement when legacy projection cleanup has no qualified retirement', async () => {
+it('retains and reopens an admitted original placement by binding without current target authority', async () => {
   const coreDb = await createFactoryCoreDb();
   onTestFinished(async () => {
     await shutdownControlStoreWorkerClient();
@@ -1971,6 +1972,31 @@ it('retains an admitted original placement when legacy projection cleanup has no
     writerGeneration: reserved.attachmentGeneration,
     releaseProofRef: null,
   });
+  const retained = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    readNanoHostOriginalSandboxBinding({ sqlite }, sandboxBindingRef)
+  );
+  expect(retained).toEqual({
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef: 'original-history-integration-binding',
+    sandboxId: reserved.sandboxId,
+    placement: original,
+    retirementTarget: {
+      runtimeTargetId: target.targetId,
+      deploymentId: target.deploymentId,
+      originHostEpochId: target.physicalEpoch,
+    },
+    contributors: reserved.contributors,
+  });
+  const storageBinding = {
+    storageRef: reserved.storageRef,
+    workSlotRef: reserved.contributors[0]!.workSlotRef,
+    attachmentGeneration: reserved.attachmentGeneration,
+  };
+  expect(
+    readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      readNanoHostOriginalSandboxBinding({ sqlite }, storageBinding)
+    )
+  ).toEqual(retained);
   const cleanupFailure = await harnessRecords
     .removeNanoHostSandboxRuntimeByBinding(
       currentAdmittedTestNanoHostOwner(coreDb)!,
@@ -1980,11 +2006,46 @@ it('retains an admitted original placement when legacy projection cleanup has no
       () => null,
       (error: unknown) => error
     );
+  // A lost connection is not retirement proof and must not erase the original target.
+  const closed = await transitionTestNativeRuntimeTargetFields('close', coreDb, {
+    targetId: target.targetId,
+    closedGeneration: target.connectionGeneration,
+    authoritativeGeneration: null,
+    observedAt: new Date().toISOString(),
+  });
+  expect(closed.ready).toBe(false);
+  expect(closed.physicalEpoch).toBeNull();
+  await shutdownControlStoreWorkerClient();
+  coreDb.sqlite.close();
   const reader = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
     fileMustExist: true,
     readonly: true,
   });
   try {
+    expect(readNanoHostOriginalSandboxBinding({ sqlite: reader }, sandboxBindingRef)).toEqual(
+      retained
+    );
+    expect(
+      readNanoHostOriginalSandboxBinding({ sqlite: reader }, 'unknown-original-binding')
+    ).toBeNull();
+    expect(
+      readNanoHostOriginalSandboxBinding({ sqlite: reader }, original!.providerAddress)
+    ).toBeNull();
+    expect(readNanoHostOriginalSandboxBinding({ sqlite: reader }, storageBinding)).toEqual(
+      retained
+    );
+    expect(
+      readNanoHostOriginalSandboxBinding(
+        { sqlite: reader },
+        { ...storageBinding, attachmentGeneration: storageBinding.attachmentGeneration + 1 }
+      )
+    ).toBeNull();
+    expect(
+      readNanoHostOriginalSandboxBinding(
+        { sqlite: reader },
+        { ...storageBinding, workSlotRef: 'another-original-slot' }
+      )
+    ).toBeNull();
     expect(
       storageOwners.getWorkerStoragePlacement(
         { sqlite: reader },

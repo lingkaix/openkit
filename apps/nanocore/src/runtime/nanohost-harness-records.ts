@@ -78,6 +78,7 @@ import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   getWorkerStoragePlacement,
+  type WorkerStorageContributor,
   type WorkerStoragePlacementRecord,
 } from './worker-storage-binding-records.js';
 
@@ -721,6 +722,90 @@ export function createNanoHostHarnessRuntime(
   } catch (error) {
     throw error;
   }
+}
+
+/** Original Sandbox metadata for retained operations, not current readiness or release authority. */
+export interface NanoHostOriginalSandboxBinding {
+  readonly sandboxBindingRef: string;
+  readonly sandboxIntegrationBindingRef: string;
+  readonly sandboxId: string;
+  readonly placement: WorkerStoragePlacementRecord;
+  readonly retirementTarget: {
+    readonly runtimeTargetId: string;
+    readonly deploymentId: string;
+    readonly originHostEpochId: string;
+  };
+  /** Append-only Thread slots for this original writer generation, not current attachment fields. */
+  readonly contributors: readonly WorkerStorageContributor[];
+}
+
+/**
+ * Resolves an original Sandbox or retained storage binding through the A4 claim, including after reopen.
+ * @param owner Admitted NanoHost reader that owns original placement and storage records.
+ * @param key Original Sandbox carriage binding or retained storage/Thread slot/generation tuple, never a Worker binding or adapter name.
+ * @returns Original placement, historical Thread slots and retirement target; null means no exact binding.
+ * @throws When original claim or storage lineage is invalid; absence never proves physical release.
+ */
+export function readNanoHostOriginalSandboxBinding(
+  owner: NanoHostHarnessDb,
+  key:
+    | string
+    | {
+        readonly storageRef: string;
+        readonly workSlotRef: string;
+        readonly attachmentGeneration: number;
+      }
+): NanoHostOriginalSandboxBinding | null {
+  const byCarriage = typeof key === 'string';
+  const values = byCarriage
+    ? [requireIdentity(key, 'original Sandbox binding')]
+    : [
+        requireIdentity(key.storageRef, 'original storage'),
+        z.number().int().positive().safe().parse(key.attachmentGeneration),
+      ];
+  if (!byCarriage) requireIdentity(key.workSlotRef, 'original Thread slot');
+  const rows = owner.sqlite
+    .prepare(`SELECT sandbox_runtime_id AS sandboxRuntimeId,
+      sandbox_binding_ref AS sandboxBindingRef,
+      sandbox_integration_binding_ref AS sandboxIntegrationBindingRef
+      FROM sandbox_runtime_records
+      WHERE ${byCarriage ? 'sandbox_binding_ref = ?' : 'storage_ref = ? AND writer_generation = ?'}
+      LIMIT 2`)
+    .all(...values) as Array<{
+    readonly sandboxRuntimeId: string;
+    readonly sandboxBindingRef: string;
+    readonly sandboxIntegrationBindingRef: string;
+  }>;
+  if (rows.length > 1) throw new Error('Original Sandbox binding is ambiguous.');
+  const row = rows[0];
+  if (!row) return null;
+  const placement = getWorkerStoragePlacement(owner, { sandboxRuntimeId: row.sandboxRuntimeId });
+  const storage = placement && getWorkerStorageBinding(owner, { storageRef: placement.storageRef });
+  if (!placement || !storage || storage.runtimeTargetId !== placement.runtimeTargetId)
+    throw new Error('Original Sandbox storage lineage is unavailable.');
+  requireIdentity(row.sandboxBindingRef, 'original Sandbox binding');
+  requireIdentity(row.sandboxIntegrationBindingRef, 'original Sandbox Integration binding');
+  const contributors = storage.contributors.filter(
+    (contributor) => contributor.attachmentGeneration === placement.writerGeneration
+  );
+  if (contributors.length === 0) throw new Error('Original Sandbox Thread slots are unavailable.');
+  if (
+    !byCarriage &&
+    !contributors.some((contributor) => contributor.workSlotRef === key.workSlotRef)
+  )
+    return null;
+  return {
+    sandboxBindingRef: row.sandboxBindingRef,
+    sandboxIntegrationBindingRef: row.sandboxIntegrationBindingRef,
+    sandboxId: storage.sandboxId,
+    placement,
+    retirementTarget: {
+      runtimeTargetId: placement.runtimeTargetId,
+      deploymentId: storage.deploymentId,
+      originHostEpochId: placement.originHostEpochId,
+    },
+    contributors,
+  };
 }
 
 /** Holds legacy projection removal until #951 supplies the original qualified retirement handoff. */
