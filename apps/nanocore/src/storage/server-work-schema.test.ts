@@ -87,8 +87,8 @@ describe('Server work baseline', () => {
       `INSERT INTO control_threads (id, status, schema_version, revision, record_json)
        VALUES ('thread', 'active', 1, 1, '{}')`
     );
-    expect(() => insertTurn.run('unsupported', 'thread', 'pending', 2)).toThrow(/CHECK/);
-    insertTurn.run('first', 'thread', 'running', 1);
+    expect(() => insertTurn.run('unsupported', 'thread', 'pending', 0)).toThrow(/CHECK/);
+    insertTurn.run('first', 'thread', 'running', 2);
     expect(() => insertTurn.run('busy', 'thread', 'pending', 1)).toThrow(/UNIQUE/);
     sqlite.exec("UPDATE control_turns SET status='completed' WHERE id='first'");
     insertTurn.run('second', 'thread', 'pending', 1);
