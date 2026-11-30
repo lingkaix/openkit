@@ -1086,7 +1086,7 @@ fn a5_delete_result_deadline_guards_original_and_parked_waiter() {
                 let generation = rows[0].attachment_generation;
                 let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-                receiver.hold_delete_readback();
+                receiver.hold_readback();
                 let mut first = Box::pin(client.delete_incarnation(&bound, &observed.id, generation, deadline));
                 tokio::time::timeout(DEADLINE, async {
                     loop {
@@ -1121,7 +1121,7 @@ fn a5_delete_result_deadline_guards_original_and_parked_waiter() {
                 tokio::time::pause();
                 tokio::time::advance(Duration::from_secs(if scenario == "late-original" { 121 } else { 1 })).await;
                 if scenario != "late-original" { assert!(tokio::time::Instant::now() < deadline); }
-                receiver.release_delete_readback();
+                receiver.release_readback();
                 assert!(client.inspect_incarnation(&bound).await.unwrap().is_none(), "the same SDK route must remain live after releasing the final Get");
                 let mut first_result = None;
                 if scenario == "late-waiter" {

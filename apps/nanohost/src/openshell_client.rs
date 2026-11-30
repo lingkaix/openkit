@@ -1954,6 +1954,7 @@ impl NanoHostOpenShellClient {
     }
 
     /// Submits the already-authorized original create once; redelivery only inspects its original address.
+    /// Late readiness stays Unknown and retains the admission under its original deadline.
     pub(crate) async fn create_incarnation(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -2014,7 +2015,7 @@ impl NanoHostOpenShellClient {
         if tokio::time::Instant::now() >= deadline {
             return Err(AddressError::Unknown);
         }
-        tokio::time::timeout_at(deadline, async {
+        let result = tokio::time::timeout_at(deadline, async {
             if redelivery {
                 let observed = self
                     .inspect_incarnation(bound)
@@ -2062,7 +2063,12 @@ impl NanoHostOpenShellClient {
             }
         })
         .await
-        .map_err(|_| AddressError::Unknown)?
+        .map_err(|_| AddressError::Unknown)?;
+        // Ready I/O can win timeout_at polling after expiry, on initial dispatch or redelivery.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AddressError::Unknown);
+        }
+        result
     }
 
     /// Keeps first matched native evidence for this dispatch; the Native owner still binds it durably.
@@ -2424,7 +2430,7 @@ pub(crate) mod tests {
         pub calls: GatewayCalls,
         observation: std::sync::Arc<std::sync::atomic::AtomicU8>,
         delete_reply: std::sync::Arc<tokio::sync::Notify>,
-        delete_readback: std::sync::Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
+        readback: std::sync::Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
     }
 
     impl CreateGatewayFixture {
@@ -2433,16 +2439,16 @@ pub(crate) mod tests {
             self.delete_reply.notify_one();
         }
 
-        /// Holds only the first exact Get after the Delete reply, independently of its deadline.
-        pub(crate) fn hold_delete_readback(&self) {
-            self.delete_readback
+        /// Holds the next exact Get in the controlled Create or Delete case, independently of its deadline.
+        pub(crate) fn hold_readback(&self) {
+            self.readback
                 .0
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
 
         /// Releases that exact Get; other Gets remain available as live-route controls.
-        pub(crate) fn release_delete_readback(&self) {
-            self.delete_readback.1.notify_one();
+        pub(crate) fn release_readback(&self) {
+            self.readback.1.notify_one();
         }
 
         /// Advances only external object visibility, not the held mutation response.
@@ -2598,11 +2604,11 @@ pub(crate) mod tests {
         let visible = observation.clone();
         let delete_reply = std::sync::Arc::new(tokio::sync::Notify::new());
         let release_deletion = delete_reply.clone();
-        let delete_readback = std::sync::Arc::new((
+        let readback = std::sync::Arc::new((
             std::sync::atomic::AtomicBool::new(false),
             tokio::sync::Notify::new(),
         ));
-        let held_readback = delete_readback.clone();
+        let held_readback = readback.clone();
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut connection = h2::server::handshake(socket).await.unwrap();
@@ -2624,7 +2630,7 @@ pub(crate) mod tests {
                         let original = original.clone();
                         let observation = visible.clone();
                         let delete_reply = release_deletion.clone();
-                        let delete_readback = held_readback.clone();
+                        let readback = held_readback.clone();
                         handlers.spawn(async move {
                             let mut body = request.into_body();
                             let mut bytes = Vec::new();
@@ -2706,9 +2712,11 @@ pub(crate) mod tests {
                                 delete_reply.notified().await;
                             }
                             let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
-                            if case == "incarnation-delete-held" && method == "GetSandbox" && absent
-                                && delete_readback.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                                delete_readback.1.notified().await;
+                            let controlled_get = case == "incarnation-create-deadline"
+                                || (case == "incarnation-delete-held" && absent);
+                            if controlled_get && method == "GetSandbox"
+                                && readback.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                readback.1.notified().await;
                             }
                             let materialization = observation.load(std::sync::atomic::Ordering::SeqCst);
                             let response_case = if matches!(case, "incarnation-create-held" | "incarnation-delete-held") {
@@ -2826,7 +2834,7 @@ pub(crate) mod tests {
                 calls,
                 observation,
                 delete_reply,
-                delete_readback,
+                readback,
             },
         )
     }
@@ -2906,6 +2914,76 @@ pub(crate) mod tests {
                     receiver.peer.abort();
                     let _ = receiver.peer.await;
                 });
+        });
+    }
+
+    /// Initial Create readiness cannot be published after its accepted deadline.
+    #[test]
+    fn incarnation_create_deadline_initial_publication() {
+        check_create_result_deadline(false);
+    }
+
+    /// Read-only redelivery cannot publish late readiness or renew the first deadline.
+    #[test]
+    fn incarnation_create_deadline_redelivery_publication() {
+        check_create_result_deadline(true);
+    }
+
+    /// Parks only the subject future while the real SDK receives Ready and the original timer expires.
+    fn check_create_result_deadline(redelivery: bool) {
+        on_create_fixture_stack(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                for late in [false, true] {
+                    let (sdk, receiver) = create_gateway_fixture("incarnation-create-deadline").await;
+                    let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.bind_provider_gateway("original-gateway").unwrap();
+                    client.fixture_client(sdk);
+                    // This borrows the SDK-boundary claim vector, not a durable Native reservation.
+                    let mut rows = incarnation_rows(false);
+                    let bound = crate::openshell_address::BoundAddress::from_rows(rows[0].scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                    let create = |limit| client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], limit);
+                    if redelivery { assert_eq!(create(deadline).await.unwrap().id, "native-id"); }
+                    receiver.hold_readback();
+                    // A duplicate's later requested limit must still be capped by the first admission.
+                    let mut publication = Box::pin(create(if redelivery { deadline + Duration::from_secs(600) } else { deadline }));
+                    timeout(Duration::from_secs(5), async {
+                        loop {
+                            tokio::select! {
+                                _ = &mut publication => panic!("the exact Ready Get must remain held"),
+                                () = tokio::task::yield_now() => {}
+                            }
+                            if receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "GetSandbox").count() == if redelivery { 2 } else { 1 } { break; }
+                        }
+                    }).await.unwrap();
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(if late { 121 } else { 1 })).await;
+                    receiver.release_readback();
+                    // Drain the same live H2 route without polling publication. Yield keeps paused time
+                    // from auto-advancing while I/O arrives in the in-time control.
+                    let mut live = Box::pin(client.inspect_incarnation(&bound));
+                    let control = loop {
+                        tokio::select! {
+                            result = &mut live => break result.unwrap().unwrap(),
+                            () = tokio::task::yield_now() => {}
+                        }
+                    };
+                    assert_eq!(control.phase, SandboxPhase::Ready);
+                    assert_eq!(tokio::time::Instant::now() >= deadline, late);
+                    let result = publication.await.map(|observed| observed.id);
+                    assert_eq!(result, if late { Err(crate::openshell_address::AddressError::Unknown) } else { Ok("native-id".into()) }, "redelivery={redelivery}, late={late}: Ready publication must obey the original deadline");
+                    let before_retry = receiver.calls.lock().unwrap().len();
+                    tokio::time::advance(Duration::from_secs(121)).await;
+                    assert_eq!(create(tokio::time::Instant::now() + Duration::from_secs(120)).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Unknown));
+                    assert_eq!(receiver.calls.lock().unwrap().len(), before_retry, "Unknown must retain the original admission, not renew its deadline or resend Create");
+                    let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+                    let expected = if redelivery { vec!["CreateSandbox", "GetSandbox", "GetSandbox", "GetSandbox"] } else { vec!["CreateSandbox", "GetSandbox", "GetSandbox"] };
+                    assert_eq!(methods, expected, "one original Create, exact Gets only, and no compensating Delete");
+                    tokio::time::resume();
+                    receiver.peer.abort(); let _ = receiver.peer.await;
+                }
+            });
         });
     }
 
