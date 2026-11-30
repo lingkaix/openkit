@@ -228,7 +228,7 @@ export async function assertCapturedOutcome(
     ...target,
     freshEmpty: true,
     observedAt: '2026-09-03T00:00:01.000Z',
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     predecessorFenced: true,
     ready: true,
   });

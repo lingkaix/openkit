@@ -2,6 +2,8 @@
 
 The runtime-configuration resident-capacity observation resolves the boot deployment's active Core-issued Host before reading process authority. The configured scheduler key is not a Host identity. Missing, conflicting, decommissioned, or non-authoritative bindings have no resident-capacity observation.
 
+`worker-mcp-lifecycle.fixture.ts` seeds the shared direct Task, warm Worker and transient-preparation cases through the admitted RuntimeTarget owner. Its physical epoch uses the same canonical `hepoch_` grammar as the [shared source fixtures](src/test-support/README.md); readiness must not reuse a digest as an epoch. Include package-root fixtures as well as `src/` when tracing a fixture producer.
+
 Knowledge answer integration fixtures must satisfy the accepted answer-sufficiency rule. `knowledge-manager.test.ts` checks a one-term title match and a two-term body match without changing answer assertions. The native Goal fixture asks about the seeded index rather than claiming that an empty notebook contains Goal facts.
 
 Internal Tool owners enforce source and destination audiences before observations enter the shared loop. The loop's shape checks and text redaction do not classify disclosure authority. The final publication owner rechecks current authority. See [Mediation](../../docs/core/mediation.md#internal-role-tool-identity-and-admission). Run `pnpm --filter @openkit/nanocore exec vitest run src/assistant-history-integration.test.ts --maxWorkers=2` for the real history-owner boundary, including private-history exclusion from a shared answer and publication refusal after source or membership changes.
