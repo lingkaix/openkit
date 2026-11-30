@@ -1996,9 +1996,7 @@ impl NanoHostOpenShellClient {
                 if bound.native_id().is_some() {
                     return Err(AddressError::Conflict);
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(AddressError::Unknown);
-                }
+                // Retain an expired first deadline too; redelivery cannot reopen its mutation window.
                 admitted.insert(
                     key.clone(),
                     IncarnationCreateAdmission {
@@ -2164,9 +2162,7 @@ impl NanoHostOpenShellClient {
                     original.deadline.min(deadline),
                 )
             } else {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(AddressError::Unknown);
-                }
+                // Retain an expired first deadline too; redelivery cannot reopen its mutation window.
                 let (completion, outcome) = tokio::sync::watch::channel(None);
                 admitted.insert(
                     key,
@@ -2914,6 +2910,56 @@ pub(crate) mod tests {
                     receiver.peer.abort();
                     let _ = receiver.peer.await;
                 });
+        });
+    }
+
+    /// An expired first Create call cannot acquire a new dispatch window on redelivery.
+    #[test]
+    fn incarnation_preexpired_create_cannot_renew_on_redelivery() {
+        check_preexpired_mutation_deadline(false);
+    }
+
+    /// An expired first Delete call cannot acquire a new dispatch window on redelivery.
+    #[test]
+    fn incarnation_preexpired_delete_cannot_renew_on_redelivery() {
+        check_preexpired_mutation_deadline(true);
+    }
+
+    /// Checks the admitted SDK boundary with a separate in-time transport control for each mutation.
+    fn check_preexpired_mutation_deadline(delete: bool) {
+        on_create_fixture_stack(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                for expired in [true, false] {
+                    let (sdk, receiver) = create_gateway_fixture("incarnation-owned").await;
+                    let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.bind_provider_gateway("original-gateway").unwrap();
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(delete);
+                    let bound = crate::openshell_address::BoundAddress::from_rows(rows[0].scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                    let mutate = async |deadline| {
+                        if delete {
+                            client.delete_incarnation(&bound, "native-id", 7, deadline).await.map(|proof| {
+                                assert_eq!(proof, crate::environment_provider::Absent::AwaitingPhysicalProof);
+                            })
+                        } else {
+                            client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], deadline).await.map(|observed| { assert_eq!(observed.id, "native-id"); })
+                        }
+                    };
+                    let now = tokio::time::Instant::now();
+                    let result = mutate(if expired { now } else { now + Duration::from_secs(120) }).await;
+                    if expired {
+                        assert_eq!(result, Err(crate::openshell_address::AddressError::Unknown));
+                        assert!(receiver.calls.lock().unwrap().is_empty(), "a pre-expired first call must send no SDK RPC");
+                        assert_eq!(mutate(tokio::time::Instant::now() + Duration::from_secs(120)).await, Err(crate::openshell_address::AddressError::Unknown), "delete={delete}: a later deadline cannot reopen the first expired window");
+                        assert!(receiver.calls.lock().unwrap().is_empty(), "expired redelivery must send neither mutation nor inspection");
+                    } else {
+                        assert_eq!(result, Ok(()), "the same SDK route and original tuple must work within their first window");
+                        let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+                        assert_eq!(methods, if delete { vec!["GetSandbox", "DeleteSandbox", "GetSandbox"] } else { vec!["CreateSandbox", "GetSandbox"] });
+                    }
+                    receiver.peer.abort(); let _ = receiver.peer.await;
+                }
+            });
         });
     }
 
