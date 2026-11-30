@@ -314,6 +314,7 @@ import {
   projectWorkerStorageResult,
   type WorkerStoragePlacementRecord,
   type WorkerStorageReservationProjection,
+  workerStorageProviderAddress,
 } from './worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
@@ -5897,7 +5898,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 additionalNetworkEndpoints:
                   openShellNetworkEndpointsFromPackagePolicy(environmentPackage),
               },
-              sandboxId,
               storage,
             })
           );
@@ -9540,6 +9540,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const retiringSandboxOrigin = typeof origin === 'string' ? origin : undefined;
     if ((operation === 'sandbox.create') !== (originalCreate !== undefined))
       throw new Error('Sandbox Create requires its original committed placement.');
+    // Create freezes no physical name in P; the original FULL placement carries the sole provider address (#951, C1 Create amendment).
+    if (
+      originalCreate &&
+      (Object.hasOwn(input, 'sandboxId') ||
+        originalCreate.placement.providerAddress !==
+          workerStorageProviderAddress(originalCreate.placement.sandboxRuntimeId))
+    )
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Sandbox Create requires only its original incarnation-bound placement address.'
+      );
+    // Other provider selectors remain separately owned; never substitute a Core correlation.
+    if (!originalCreate && input.sandboxId !== undefined)
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'NanoHost provider input has no original incarnation-bound name.'
+      );
     const assertCreateCurrent = () => {
       originalCreate?.assertCurrent();
       if (originalCreate && Date.now() >= Date.parse(originalCreate.placement.createDeadline))
