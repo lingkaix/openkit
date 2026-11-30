@@ -1769,6 +1769,100 @@ function createConfiguredWorkerLifecycleRuntime(
   });
 }
 
+it('keeps committed C1 placement outside the ordinary Create identity and payload commitment', () => {
+  // Descriptor-only hash vector, not an admitted reservation, native bind or SDK witness.
+  const identity = {
+    backendSessionId: 'nh-0123456789abcdef-fedcba9876543210',
+    packageSnapshotId: 'snapshot-c1',
+  };
+  const attemptId = 'attempt-c1';
+  const input = {
+    credentialBindings: [],
+    environment: {},
+    imageDigest: `sha256:${'a'.repeat(64)}`,
+    policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+    sandboxId: 'correlation-only',
+    storage: {
+      attachmentGeneration: 1,
+      layoutDigest: `sha256:${'c'.repeat(64)}`,
+      scopeDigest: `sha256:${'d'.repeat(64)}`,
+      storageRef: 'storage-c1',
+      targets: [
+        { target: '/openkit/threads', volumeRef: 'volume-threads' },
+        { target: '/workspace', volumeRef: 'volume-workspace' },
+      ],
+    },
+  };
+  const ordinary = createNanoHostEffectRequest(identity, attemptId, 'sandbox.create', input);
+  const digest = nanoHostEffectIdentity.nanoHostSandboxCreatePayloadDigest(ordinary.input);
+  // Independent Python compact, recursively key-sorted JSON vector: 723 UTF-8 bytes.
+  expect(digest).toBe('sha256:811a223b32c76aeef78754ef35b4f231cc253ccbbe71109558fab63b17696ac9');
+  const sandboxRuntimeId = testEntityId('sbxi', 'c1-hash-vector');
+  const placement = {
+    schemaVersion: 1 as const,
+    sandboxRuntimeId,
+    runtimeTargetId: 'target-c1',
+    originHostEpochId: testEntityId('hepoch', 'c1-hash-vector'),
+    storageRef: input.storage.storageRef,
+    writerGeneration: input.storage.attachmentGeneration,
+    providerGatewayRef: `sha256:${'e'.repeat(64)}`,
+    providerWorkspace: 'original-workspace',
+    providerAddress: storageOwners.workerStorageProviderAddress(sandboxRuntimeId),
+    providerMappingVersion: 1 as const,
+    createAttemptId: attemptId,
+    createOperationId: ordinary.requestId!,
+    createPayloadDigest: digest,
+    createPrincipalRef: `sha256:${'f'.repeat(64)}`,
+    createDeadline: '2099-01-01T00:00:00.000Z',
+    providerRequestUuid: null,
+    providerNativeId: null,
+    releaseProofRef: null,
+  };
+  for (const record of [placement, { ...placement, providerNativeId: 'bound-native-object' }]) {
+    const carried = createNanoHostEffectRequest(
+      identity,
+      attemptId,
+      'sandbox.create',
+      input,
+      record
+    );
+    expect(carried.requestId).toBe(ordinary.requestId);
+    expect(carried.input).toEqual({ ...ordinary.input, placement: record });
+    const { placement: _record, ...p } = carried.input;
+    expect(nanoHostEffectIdentity.nanoHostSandboxCreatePayloadDigest(p)).toBe(digest);
+  }
+  const reordered = createNanoHostEffectRequest(identity, attemptId, 'sandbox.create', {
+    ...Object.fromEntries(Object.entries(input).reverse()),
+    storage: {
+      targets: input.storage.targets.map(({ target, volumeRef }) => ({ volumeRef, target })),
+      storageRef: input.storage.storageRef,
+      scopeDigest: input.storage.scopeDigest,
+      layoutDigest: input.storage.layoutDigest,
+      attachmentGeneration: input.storage.attachmentGeneration,
+    },
+  });
+  expect(reordered.requestId).toBe(ordinary.requestId);
+  expect(nanoHostEffectIdentity.nanoHostSandboxCreatePayloadDigest(reordered.input)).toBe(digest);
+  const changed = createNanoHostEffectRequest(identity, attemptId, 'sandbox.create', {
+    ...input,
+    storage: { ...input.storage, targets: [...input.storage.targets].reverse() },
+  });
+  expect(changed.requestId).not.toBe(ordinary.requestId);
+  expect(nanoHostEffectIdentity.nanoHostSandboxCreatePayloadDigest(changed.input)).not.toBe(digest);
+  expect(() =>
+    createNanoHostEffectRequest(identity, attemptId, 'sandbox.create', { ...input, placement })
+  ).toThrow('ordinary effect identity');
+  expect(() =>
+    nanoHostEffectIdentity.nanoHostSandboxCreatePayloadDigest({ ...ordinary.input, placement })
+  ).toThrow('pre-carriage');
+  expect(() =>
+    nanoHostEffectIdentity.nanoHostSandboxCreatePayloadDigest({
+      ...ordinary.input,
+      requestId: ordinary.requestId,
+    })
+  ).toThrow('pre-carriage');
+});
+
 it('carries the admitted typed Host epoch to image inspection before any Sandbox delivery', async () => {
   const coreDb = await createFactoryCoreDb();
   const ownerUserId = ensureLocalUser(coreDb);
