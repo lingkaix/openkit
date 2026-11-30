@@ -66,6 +66,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { retrieveWorkspaceKnowledge } from './storage/index-rebuild.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
@@ -512,6 +513,108 @@ it('resumes an exact fenced request after its registry transition without ordina
     rmSync(dataRoot, { force: true, recursive: true });
   }
 });
+
+it.each([
+  {
+    kind: 'filesystem',
+    fail: (root: string, marker: string) => readFileSync(join(root, marker)),
+    diagnostic: {
+      errorClass: 'SystemError',
+      errorCode: 'ENOENT',
+      message: 'no such file or directory',
+    },
+  },
+  {
+    kind: 'control writer',
+    fail: (_root: string, marker: string) => {
+      throw Object.assign(new ControlStoreWorkerError('no-space', 'not-committed'), {
+        message: marker,
+      });
+    },
+    diagnostic: {
+      errorClass: 'ControlStoreWorkerError',
+      errorCode: 'no-space',
+      message: 'Control database writer failed.',
+    },
+  },
+  {
+    kind: 'opaque',
+    fail: (_root: string, marker: string) => {
+      throw Object.assign(new TypeError(marker.repeat(1024)), { name: marker });
+    },
+    diagnostic: { errorClass: 'TypeError', message: 'Exception message withheld.' },
+  },
+])(
+  'logs a safe $kind deletion cause without changing the public failure',
+  async ({ fail, diagnostic }) => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-deletion-cause-'));
+    const coreDb = openCoreDb(dataRoot);
+    const originalWrite = writeWorkspaceDeletionRequest;
+    const phaseWrite = vi.spyOn(deletionRequestOwner, 'writeWorkspaceDeletionRequest');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      applyMigrations(coreDb);
+      await openAdmittedTestNanoHost(coreDb);
+      const ownerUserId = ensureLocalUser(coreDb);
+      const store = new FsStore({ dataRoot });
+      const workspace = await store.createWorkspace('Deletion cause fixture');
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: workspace.id });
+      const app = createApp({
+        coreDb,
+        dataRoot,
+        mode: 'local',
+        store,
+        turnExecutor: new SimulatedTurnExecutor({ coreDb }),
+      });
+      const requestId = randomUUID();
+      const privateMarker = 'opaque-fixture-marker';
+      phaseWrite.mockImplementation((root, record) => {
+        if (record.requestId === requestId && record.phase === 'fenced') fail(root, privateMarker);
+        return originalWrite(root, record);
+      });
+      const response = await app.request(
+        ...operationRequest(
+          'workspace.delete',
+          { workspaceId: workspace.id },
+          {
+            body: JSON.stringify({
+              confirmation: `permanently-delete-workspace:${workspace.id}:1`,
+              expectedRegistryRevision: 1,
+              requestId,
+            }),
+          }
+        )
+      );
+      expect(response.status).toBe(409);
+      const body = await response.json();
+      expect(body).toMatchObject({
+        code: 'recovery_required',
+        message: 'Workspace deletion state requires operator recovery.',
+      });
+      expect(JSON.stringify(body)).not.toContain(privateMarker);
+      const messages = log.mock.calls.filter(
+        ([event]) => event === 'workspace.delete.recovery_required'
+      );
+      expect(messages).toEqual([
+        [
+          'workspace.delete.recovery_required',
+          {
+            workspaceId: workspace.id,
+            requestId,
+            ...diagnostic,
+          },
+        ],
+      ]);
+      expect(JSON.stringify(log.mock.calls)).not.toContain(privateMarker);
+    } finally {
+      log.mockRestore();
+      phaseWrite.mockRestore();
+      coreDb.sqlite.close();
+      await shutdownControlStoreWorkerClient();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  }
+);
 
 it('keeps every durable legal-hold schema in the deletion-owner inventory', () => {
   const repositoryRoot = join(import.meta.dirname, '..', '..', '..');

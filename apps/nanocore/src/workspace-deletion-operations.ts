@@ -11,7 +11,7 @@ import {
   rmSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { getSystemErrorMap, isDeepStrictEqual } from 'node:util';
 import {
   RecoverDeletedWorkspaceResponseSchema,
   WorkspaceDeletionResponseSchema,
@@ -41,6 +41,8 @@ import {
   getControlStoreWorkerClient,
   type WorkspaceFrozenAdmission,
 } from './storage/control-store-worker-client.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
+import { CONTROL_WORKER_FAILURE_CODES } from './storage/control-store-worker-protocol.js';
 import { workspaceRecoveryCandidateDigest } from './storage/data-root-backup.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
@@ -265,6 +267,15 @@ export function createWorkspaceDeletionOperationImplementations(
         }
       } catch (error) {
         if (error instanceof OperationError) throw error;
+        try {
+          console.error('workspace.delete.recovery_required', {
+            workspaceId: value.workspaceId,
+            requestId: value.requestId,
+            ...workspaceDeletionCause(error),
+          });
+        } catch {
+          // Process diagnostics must not change the recovery refusal.
+        }
         throw recoveryRequired();
       }
     },
@@ -1386,6 +1397,36 @@ function requireWorkerStorageAbsence(
 ): void {
   if (!workerStorageAbsenceProved(input.coreDb, input.workspaceId))
     refuseWorkerStorageDeletion(input, request);
+}
+
+/** Projects bounded diagnostic text without copying exception names, messages, paths or causes. */
+function workspaceDeletionCause(error: unknown) {
+  if (error instanceof ControlStoreWorkerError) {
+    const errorCode = error.code;
+    if (CONTROL_WORKER_FAILURE_CODES.includes(errorCode)) {
+      return {
+        errorClass: 'ControlStoreWorkerError',
+        errorCode,
+        message: 'Control database writer failed.',
+      };
+    }
+  }
+  if (error instanceof Error) {
+    const { code, errno } = error as NodeJS.ErrnoException;
+    const system = typeof errno === 'number' ? getSystemErrorMap().get(errno) : undefined;
+    if (system && system[0] === code) {
+      return { errorClass: 'SystemError', errorCode: system[0], message: system[1] };
+    }
+  }
+  const errorClass =
+    error instanceof TypeError
+      ? 'TypeError'
+      : error instanceof RangeError
+        ? 'RangeError'
+        : error instanceof Error
+          ? 'Error'
+          : 'NonError';
+  return { errorClass, message: 'Exception message withheld.' };
 }
 
 function recoveryRequired(): OperationError {
