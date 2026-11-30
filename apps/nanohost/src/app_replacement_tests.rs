@@ -713,6 +713,109 @@ fn a5_native_bound_projection_validates_paged_inventory_and_exact_inspection() {
     });
 }
 
+/// Unknown Create redelivery reads the original object without a second mutation or payload change.
+#[test]
+fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
+    use crate::openshell_address::{AddressError, BoundAddress};
+    use crate::openshell_client::tests::{
+        GatewayObservation, incarnation_gateway_fixture, on_create_fixture_stack,
+    };
+
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let root = FixtureRoot(std::env::temp_dir().join(format!("openkit-a5-replay-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
+            std::fs::create_dir(&root.0).unwrap();
+            let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
+            let mut native = AppPeer::start_native(&core, &root.0, false);
+            let initial = native.observation("reserved-reopened").await;
+            let original = &initial["original"];
+            let (sdk, receiver) = incarnation_gateway_fixture("incarnation-create-held", original).await;
+            let mut client = crate::openshell_client::NanoHostOpenShellClient::new("fixture-original-route".into(), PathBuf::new());
+            client.bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap()).unwrap();
+            client.fixture_client(sdk);
+            let mut rows = native_claim_rows(&initial);
+            let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
+            let spec = || openshell_sdk::SandboxSpec { image: Some(initial["template"]["imageDigest"].as_str().unwrap().into()), ..Default::default() };
+            let policy = || openshell_sdk::raw::proto::SandboxPolicy::default();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            let intent = original["createOperationId"].as_str().unwrap();
+            let mut first = Box::pin(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline));
+            tokio::time::timeout(DEADLINE, async {
+                loop {
+                    tokio::select! {
+                        _ = &mut first => panic!("original Create reply must stay held"),
+                        () = tokio::task::yield_now() => {}
+                    }
+                    if receiver.calls.lock().unwrap().iter().any(|(method, _)| method == "CreateSandbox") { break; }
+                }
+            }).await.expect("original Create must reach the SDK before redelivery");
+            let unknown = native.native_request(serde_json::json!({"kind":"mark-unknown"}), "unknown-reopened").await;
+            assert_eq!(unknown["original"], *original);
+            drop(first);
+            receiver.observe(GatewayObservation::Missing);
+            let mut duplicate = Box::pin(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline));
+            tokio::time::timeout(DEADLINE, async {
+                loop {
+                    tokio::select! {
+                        result = &mut duplicate => { assert!(matches!(result, Err(AddressError::Unknown))); break; },
+                        () = tokio::task::yield_now() => {}
+                    }
+                    assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "CreateSandbox").count(), 1, "unknown redelivery must not send another Create");
+                }
+            }).await.expect("redelivery must inspect instead of waiting for the held original response");
+            // Fault only the supplied projection; the canonical Native claim stays unchanged.
+            let mut wrong_projection = native_claim_rows(&initial);
+            wrong_projection[0].attachment_generation += 1;
+            let wrong_bound = BoundAddress::from_rows(wrong_projection[0].scope, &mut wrong_projection, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
+            let before_generation = receiver.calls.lock().unwrap().len();
+            assert!(matches!(client.create_incarnation(&wrong_bound, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "redelivery must keep the original Native writer generation");
+            assert_eq!(receiver.calls.lock().unwrap().len(), before_generation);
+            let mut changed = spec();
+            changed.image = Some("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into());
+            let before_changed = receiver.calls.lock().unwrap().len();
+            assert!(matches!(client.create_incarnation(&bound, intent, changed, policy(), &[], deadline).await, Err(AddressError::Conflict)), "a changed native payload must be a local conflict");
+            assert_eq!(receiver.calls.lock().unwrap().len(), before_changed, "changed payload has no provider contact authority");
+            receiver.observe(GatewayObservation::ForeignEpoch);
+            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)));
+            let unbound = native.native_request(serde_json::json!({"kind":"observe"}), "observed").await;
+            assert!(unbound["original"]["providerNativeId"].is_null());
+            receiver.observe(GatewayObservation::Original);
+            let recovered = client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline).await.unwrap();
+            let retained = native.native_request(serde_json::json!({"kind":"bind-native", "nativeId":recovered.id}), "bound-reopened").await;
+            assert_eq!(retained["original"]["providerNativeId"], recovered.id);
+            assert_eq!(retained["original"]["sandboxRuntimeId"], original["sandboxRuntimeId"]);
+            assert_eq!(retained["original"]["writerGeneration"], original["writerGeneration"]);
+            receiver.observe(GatewayObservation::ForeignNative);
+            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "matched first native evidence cannot be replaced under an old unbound view");
+            let stale_unbound = native_claim_rows(&initial);
+            assert!(matches!(client.inventory_incarnations(stale_unbound[0].scope, &stale_unbound, 1).await, Err(AddressError::Conflict)), "inventory must also retain first matched native evidence");
+            let unchanged = native.native_request(serde_json::json!({"kind":"observe"}), "observed").await;
+            assert_eq!(unchanged["original"], retained["original"]);
+            assert_eq!(unchanged["binding"]["state"], "unknown");
+            let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+            assert_eq!(methods, ["CreateSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "GetSandbox", "ListSandboxes", "ListSandboxes"]);
+            native.native_request(serde_json::json!({"kind":"close"}), "closed").await;
+            assert!(native.process.wait().await.unwrap().success());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(121)).await;
+            receiver.observe(GatewayObservation::Original);
+            assert_eq!(client.inspect_incarnation(&bound).await.unwrap().unwrap().id, recovered.id, "the original SDK route must still be live after deadline expiry");
+            let before_expired = receiver.calls.lock().unwrap().len();
+            let mut expired = Box::pin(client.create_incarnation(&bound, intent, spec(), policy(), &[], tokio::time::Instant::now() + Duration::from_secs(120)));
+            let expired_result = loop {
+                tokio::select! {
+                    result = &mut expired => break result,
+                    () = tokio::task::yield_now() => {}
+                }
+            };
+            assert!(matches!(expired_result, Err(AddressError::Unknown)), "redelivery cannot extend the original deadline");
+            assert_eq!(receiver.calls.lock().unwrap().len(), before_expired, "an expired create has no provider contact authority");
+            tokio::time::resume();
+            receiver.peer.abort(); let _ = receiver.peer.await;
+        });
+    });
+}
+
 /// Keeps one NanoHost loop, Epoch, and real idle Worker shim across a SIGTERM and fresh Core process.
 #[tokio::test]
 async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {

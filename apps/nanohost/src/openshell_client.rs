@@ -427,6 +427,15 @@ pub struct WorkerBootstrapCompletion {
     pub exit_status: i32,
 }
 
+/// Captures one admitted native Create for the existing client Epoch, not durable authority.
+struct IncarnationCreateAdmission {
+    operation_id: String,
+    attachment_generation: u64,
+    request: CreateSandboxRequest,
+    deadline: tokio::time::Instant,
+    native_id: Option<String>,
+}
+
 /// Owns one supported-release SDK connection and its fail-stop lifecycle mapping.
 pub struct NanoHostOpenShellClient {
     endpoint: String,
@@ -437,6 +446,8 @@ pub struct NanoHostOpenShellClient {
     provider_gateway_ref: Option<String>,
     /// Admission is retained for this client Epoch even when Start loses its reply.
     worker_bootstrap_started: Mutex<HashSet<(String, String)>>,
+    /// Original dispatch snapshots survive caller loss; duplicates inspect, never resend.
+    incarnation_creates: Mutex<HashMap<(String, String), IncarnationCreateAdmission>>,
     ready_timeout: Duration,
     #[cfg(test)]
     fixture_accepted_create: Option<mpsc::UnboundedSender<(String, String)>>,
@@ -500,6 +511,7 @@ impl NanoHostOpenShellClient {
             client: None,
             provider_gateway_ref: None,
             worker_bootstrap_started: Mutex::new(HashSet::new()),
+            incarnation_creates: Mutex::new(HashMap::new()),
             ready_timeout: READY_POLL_TIMEOUT,
             #[cfg(test)]
             fixture_accepted_create: None,
@@ -1920,10 +1932,14 @@ impl NanoHostOpenShellClient {
             &observed.id,
             &observed.labels,
         )?;
+        self.remember_incarnation_native_id(
+            &(bound.scope().workspace.to_owned(), bound.name().to_owned()),
+            &observed.id,
+        )?;
         Ok(Some(observed))
     }
 
-    /// Submits the already-authorized original create once. Recovery calls inspect.
+    /// Submits the already-authorized original create once; redelivery only inspects its original address.
     pub(crate) async fn create_incarnation(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -1946,7 +1962,51 @@ impl NanoHostOpenShellClient {
             bound.scope().workspace,
         )
         .map_err(|_| AddressError::Conflict)?;
+        let key = (bound.scope().workspace.to_owned(), bound.name().to_owned());
+        let (redelivery, deadline) = {
+            let mut admitted = self
+                .incarnation_creates
+                .lock()
+                .map_err(|_| AddressError::Unknown)?;
+            if let Some(original) = admitted.get(&key) {
+                if original.operation_id != original_intent
+                    || original.attachment_generation != bound.attachment_generation()
+                    || original.request != request
+                {
+                    return Err(AddressError::Conflict);
+                }
+                (true, original.deadline.min(deadline))
+            } else {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(AddressError::Unknown);
+                }
+                admitted.insert(
+                    key.clone(),
+                    IncarnationCreateAdmission {
+                        operation_id: original_intent.to_owned(),
+                        attachment_generation: bound.attachment_generation(),
+                        request: request.clone(),
+                        deadline,
+                        native_id: None,
+                    },
+                );
+                (false, deadline)
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AddressError::Unknown);
+        }
         tokio::time::timeout_at(deadline, async {
+            if redelivery {
+                let observed = self
+                    .inspect_incarnation(bound)
+                    .await?
+                    .ok_or(AddressError::Unknown)?;
+                return match observed.phase {
+                    SandboxPhase::Ready => Ok(observed),
+                    _ => Err(AddressError::Unknown),
+                };
+            }
             let accepted_id = match client.raw_grpc().create_sandbox(request).await {
                 Ok(response) => {
                     let meta = response
@@ -1965,6 +2025,7 @@ impl NanoHostOpenShellClient {
                 }
                 Err(_) => return Err(AddressError::Unknown),
             };
+            self.remember_incarnation_native_id(&key, &accepted_id)?;
             loop {
                 let observed = self
                     .inspect_incarnation(bound)
@@ -1984,6 +2045,34 @@ impl NanoHostOpenShellClient {
         })
         .await
         .map_err(|_| AddressError::Unknown)?
+    }
+
+    /// Keeps first matched native evidence for this dispatch; the Native owner still binds it durably.
+    fn remember_incarnation_native_id(
+        &self,
+        key: &(String, String),
+        native_id: &str,
+    ) -> Result<(), AddressError> {
+        let mut admitted = self
+            .incarnation_creates
+            .lock()
+            .map_err(|_| AddressError::Unknown)?;
+        let Some(original) = admitted.get_mut(key) else {
+            // Read-only recovery without a local Create has only the original Native view.
+            return Ok(());
+        };
+        if native_id.is_empty()
+            || original
+                .native_id
+                .as_deref()
+                .is_some_and(|first| first != native_id)
+        {
+            return Err(AddressError::Conflict);
+        }
+        original
+            .native_id
+            .get_or_insert_with(|| native_id.to_owned());
+        Ok(())
     }
 
     /// Validates complete stock inventory against the admitted incarnation map.
@@ -2006,6 +2095,10 @@ impl NanoHostOpenShellClient {
         let mut ids = std::collections::HashSet::new();
         for sandbox in &observed {
             BoundAddress::observe_inventory(scope, rows, sandbox)?;
+            self.remember_incarnation_native_id(
+                &(scope.workspace.to_owned(), sandbox.name.clone()),
+                &sandbox.id,
+            )?;
             if !names.insert(&sandbox.name) || !ids.insert(&sandbox.id) {
                 return Err(AddressError::Conflict);
             }
@@ -2230,10 +2323,28 @@ pub(crate) mod tests {
     /// Shares RPC observations between the fixture peer and its assertions.
     type GatewayCalls = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
 
+    /// Controlled external read-back while the first native mutation reply remains held.
+    #[derive(Clone, Copy)]
+    pub(crate) enum GatewayObservation {
+        Missing = 0,
+        Original = 1,
+        ForeignEpoch = 2,
+        ForeignNative = 3,
+    }
+
     /// Records only fixture-owned RPC methods and request bytes for exact-name cleanup checks.
     pub(crate) struct CreateGatewayFixture {
         pub peer: tokio::task::JoinHandle<()>,
         pub calls: GatewayCalls,
+        observation: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    impl CreateGatewayFixture {
+        /// Advances only external object visibility, not the held mutation response.
+        pub(crate) fn observe(&self, state: GatewayObservation) {
+            self.observation
+                .store(state as u8, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Encodes one pinned SandboxResponse without introducing another protobuf dependency.
@@ -2372,6 +2483,8 @@ pub(crate) mod tests {
         let address = listener.local_addr().unwrap();
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = calls.clone();
+        let observation = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let visible = observation.clone();
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut connection = h2::server::handshake(socket).await.unwrap();
@@ -2389,6 +2502,7 @@ pub(crate) mod tests {
                         let observed = observed.clone();
                         let deleted = deleted.clone();
                         let original = original.clone();
+                        let observation = visible.clone();
                         handlers.spawn(async move {
                             let mut body = request.into_body();
                             let mut bytes = Vec::new();
@@ -2446,6 +2560,14 @@ pub(crate) mod tests {
                             let next_page = bytes.windows(9).any(|window| window == b"next-page");
                             observed.lock().unwrap().push((method.clone(), bytes));
                             let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
+                            let materialization = observation.load(std::sync::atomic::Ordering::SeqCst);
+                            let response_case = if case == "incarnation-create-held" {
+                                match materialization {
+                                    2 => "incarnation-foreign-epoch",
+                                    3 => "incarnation-foreign-native",
+                                    _ => case,
+                                }
+                            } else { case };
                             if (method == "CreateSandbox" && case == "incarnation-create-held")
                                 || (method == "ExecSandbox" && case == "incarnation-shim-start-held")
                                 || (method == "DeleteSandbox" && case == "delete-stalled")
@@ -2454,12 +2576,12 @@ pub(crate) mod tests {
                                 std::future::pending::<()>().await;
                             }
                             let (code, payload) = match method.as_str() {
-                                "ListSandboxes" if case == "incarnation-create-held" => ("0", Vec::new()),
+                                "ListSandboxes" if case == "incarnation-create-held" && materialization == 0 => ("0", Vec::new()),
                                 "ListSandboxes" if incarnation && !next_page => ("0", fixture_proto_field(0x12, b"next-page")),
-                                "ListSandboxes" if incarnation => ("0", incarnation_response(case, original.as_ref())),
-                                "GetSandbox" if case == "incarnation-create-held" || (incarnation && absent) => ("5", Vec::new()),
-                                "GetSandbox" if incarnation => ("0", incarnation_response(case, original.as_ref())),
-                                "CreateSandbox" if incarnation => ("0", incarnation_response(case, original.as_ref())),
+                                "ListSandboxes" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
+                                "GetSandbox" if (case == "incarnation-create-held" && materialization == 0) || (incarnation && absent) => ("5", Vec::new()),
+                                "GetSandbox" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
+                                "CreateSandbox" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
                                 "ExecSandbox" if case == "start-unavailable" => ("14", Vec::new()),
                                 "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
                                 "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
@@ -2535,7 +2657,11 @@ pub(crate) mod tests {
                 channel,
                 openshell_sdk::EdgeAuthInterceptor::noop(),
             ),
-            CreateGatewayFixture { peer, calls },
+            CreateGatewayFixture {
+                peer,
+                calls,
+                observation,
+            },
         )
     }
 

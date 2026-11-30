@@ -114,6 +114,11 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
         &self.name
     }
 
+    /// Returns the original writer generation, never a current-occupant expectation.
+    pub(crate) fn attachment_generation(&self) -> u64 {
+        self.row.attachment_generation
+    }
+
     /// Project reserved labels only from the original admitted create.
     pub(crate) fn create_labels(
         &self,
