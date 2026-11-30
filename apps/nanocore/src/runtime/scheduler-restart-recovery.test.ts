@@ -136,9 +136,17 @@ import {
   recordAgentEnvironmentPackageSnapshot,
   requireAgentEnvironmentPackageSnapshot,
 } from './aep-snapshot-ledger.js';
+import { publishCoreJournal } from './core-journal-owner.js';
 import { recordCoreHarnessConsumption } from './core-journal-records.js';
 import * as attempts from './execution-attempt-records.js';
-import { kernelSchedulerScopeIsHeld } from './execution-journal.js';
+import {
+  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+  decodeExecutionJournalInvocation,
+  encodeExecutionJournalValue,
+  executionJournalProcessWitness,
+  kernelSchedulerScopeIsHeld,
+  readExecutionJournalInvocation,
+} from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
@@ -161,6 +169,7 @@ import {
   deriveNanoHostAgentSessionCompatibilityKey,
   openNanoHostAgentSessionBinding,
 } from './nanohost-harness.js';
+import { readNanoHostOriginalSandboxBinding } from './nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import type {
   NanoHostSessionDispatch,
@@ -3990,6 +3999,338 @@ async function createHeldHandoffFixture(
 }
 
 describe('scheduler restart recovery', () => {
+  it('admits typed canonical retirement once and returns its first actual ref after reopen', async () => {
+    const coreDb = await createMigratedCoreDb();
+    const suffix = 'canonical_retire_admission';
+    dispatchLease(
+      coreDb,
+      suffix,
+      undefined,
+      false,
+      true,
+      undefined,
+      new Date(Date.now() - 5_000).toISOString()
+    );
+    const attemptId = testEntityId('attempt', `lease_${suffix}`);
+    const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+    const hostId = testEntityId('host', suffix);
+    const target = await recordTestNativeRuntimeTarget(coreDb, 'runtime-target-test', {
+      deploymentId: testDeploymentId(coreDb),
+      identityId: hostId,
+    });
+    const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+    await owner.enrollTransport({
+      kind: 'enroll',
+      actor: { kind: 'local', userId: LOCAL_USER_ID },
+      record: {
+        tokenId: testEntityId('nhtok', suffix),
+        tokenHash: `sha256:${'a'.repeat(64)}`,
+        ownerNanoHostIdentityId: hostId,
+        deploymentId: target.deploymentId,
+        responsibleServerAdminActorId: LOCAL_USER_ID,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+    });
+    const identity = {
+      agentSessionId: attempt.agentSessionId!,
+      backendKind: 'openshell' as const,
+      backendSessionId: `nh-${'e'.repeat(16)}-${'f'.repeat(16)}`,
+      deploymentId: target.deploymentId,
+      packageSnapshotId: attempt.inputRef!,
+      runtimeTargetId: target.targetId,
+      stagingDirectoryRef: 'canonical-retire-staging',
+      transientProviderInstanceId: null,
+    };
+    await recordWorkerBackendSessionMaterializing(coreDb, {
+      identity,
+      lineage: {
+        workspaceId: attempt.workspaceId,
+        threadId: attempt.threadId,
+        turnId: attempt.turnId,
+      },
+      sandboxBindingRef: attempt.bindingRef!,
+      backendVersion: 'test',
+      backendLineage: { kind: 'reference', imageRef: 'registry.example/original-worker' },
+    });
+    const reserved = await createAndReserveWorkerStorageAttachment(
+      coreDb,
+      {
+        agentSessionId: attempt.agentSessionId!,
+        authorizeContributor: () => true,
+        deploymentId: target.deploymentId,
+        runtimeTargetId: target.targetId,
+        workspaceId: attempt.workspaceId,
+        threadId: attempt.threadId,
+        purpose: 'work',
+        responsibleUserId: LOCAL_USER_ID,
+        layout: {
+          family: 'openkit-worker',
+          version: '1',
+          uid: 1000,
+          gid: 1000,
+          workingDirectory: '/workspace',
+          platform: { architecture: 'amd64', os: 'linux' },
+          targets: [{ target: '/workspace' }],
+        },
+      },
+      {
+        attemptId,
+        target,
+        read: owner.read,
+        write: owner.writeStorageAttachment,
+        authorizeContributor: () => true,
+        isCurrentAttempt: () =>
+          attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+        placement: {
+          createOperationId: 'canonical-original-create',
+          createPayloadDigest: `sha256:${'b'.repeat(64)}`,
+          createPrincipalRef: LOCAL_USER_ID,
+          createDeadline: '2099-01-01T00:00:00.000Z',
+          providerGatewayRef: 'fixture-original-gateway',
+          providerWorkspace: 'fixture-original-workspace',
+          providerMappingVersion: 1,
+          providerRequestUuid: null,
+          projection: {
+            sandboxBindingRef: attempt.bindingRef!,
+            sandboxIntegrationBindingRef: 'canonical-original-integration',
+            sandboxCompatibilityKey: `sha256:${'c'.repeat(64)}`,
+            imageDigest: `sha256:${'d'.repeat(64)}`,
+            environmentClass: 'fixture',
+            maxOpenSessions: 2,
+            maxHarnesses: 2,
+            maxActiveTurns: 1,
+          },
+        },
+      }
+    );
+    const original = readAdmittedTestNanoHost(
+      coreDb,
+      (sqlite) => readNanoHostOriginalSandboxBinding({ sqlite }, attempt.bindingRef!)!
+    );
+    expect(original.placement.writerGeneration).toBe(reserved.attachmentGeneration);
+    expect(original.placement.providerAddress).not.toBe(`nh-${'e'.repeat(16)}`);
+    expect(original.placement.releaseProofRef).toBeNull();
+    // No provider Create or Worker was delivered. Close only that Core preparation; the A4 claim stays held.
+    attempts.recordSchedulerExecutionOperation(coreDb, {
+      attemptId,
+      operationId: 'canonical-original-create',
+      submission: false,
+    });
+    const closing = attempts.markSchedulerExecutionAttemptClosing(coreDb, {
+      attemptId,
+      cause: 'turn-start-failed',
+    });
+    attempts.closeSchedulerExecutionAttemptWithFence(coreDb, {
+      correlation: attempts.schedulerExecutionCorrelation(closing),
+      fenceRef: 'fixture-never-delivered-preparation',
+      proof: {
+        terminalHandoff: true,
+        output: true,
+        evidence: true,
+        outsideWorkspaceCollection: true,
+        integrationDrain: true,
+        routesRevoked: true,
+      },
+    });
+    // Model the existing ingress-drain projection, not physical absence or writer release.
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      sqlite
+        .prepare(
+          "UPDATE sandbox_runtime_records SET drain_state='draining' WHERE sandbox_runtime_id=?"
+        )
+        .run(original.placement.sandboxRuntimeId)
+    );
+    const request = createNanoHostEffectRequest(identity, attemptId, 'sandbox.delete', {
+      attemptId,
+      sandboxId: original.placement.providerAddress,
+    });
+    const deadline = BigInt(Date.now() + 60_000) * 1_000_000n;
+    const span: ExecutionJournalIntent['span'] = {
+      traceId: '1'.repeat(32),
+      spanId: '2'.repeat(16),
+      flags: 0,
+      name: 'canonical-retire-admission',
+      kind: 'INTERNAL',
+      startTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
+      endTimeUnixNano: null,
+      status: { code: 'UNSET' },
+      attributes: [],
+      droppedAttributesCount: 0,
+      events: [],
+      droppedEventsCount: 0,
+      links: [],
+      droppedLinksCount: 0,
+      instrumentationScope: { name: 'test', attributes: [], droppedAttributesCount: 0 },
+      resource: { attributes: [], droppedAttributesCount: 0 },
+    };
+    const intent: ExecutionJournalIntent = {
+      execution: {
+        ref: { owner: { kind: 'server' }, executionId: `idle-cleanup:${request.requestId}` },
+        definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+        workId: request.requestId!,
+        fingerprint: commandInputHash({ requestId: request.requestId }),
+        exclusionRefs: [original.sandboxBindingRef, original.placement.originHostEpochId],
+        span,
+      },
+      stepId: `effect:${request.requestId}`,
+      parentStepId: null,
+      parent: null,
+      inspectedStep: null,
+      carriage: {
+        operation: 'sandbox.delete',
+        requestId: request.requestId!,
+        sequence: null,
+        bindingRef: original.sandboxBindingRef,
+      },
+      control: {
+        definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+        kind: 'release',
+        target: {
+          backendKind: 'openshell',
+          targetId: target.targetId,
+          allocationRef: original.sandboxBindingRef,
+        },
+        workId: request.requestId!,
+        operationId: request.requestId!,
+        attemptId,
+        invocationId: randomUUID(),
+        actor: { kind: 'user', id: LOCAL_USER_ID },
+        inputRefs: [attempt.inputRef!],
+        outputRefs: [],
+        fingerprint: commandInputHash({ requestId: request.requestId }),
+        permittingDecisionRef: null,
+        authorityRefs: [attempt.bindingRef!],
+        retryDeclarationRef: null,
+        retryPermitted: false,
+        deadlineUnixNano: deadline,
+        physicalFenceRefs: [original.placement.originHostEpochId],
+      },
+      span: { ...span, spanId: '3'.repeat(16), parentSpanId: span.spanId },
+    };
+    const input = {
+      kind: 'idle-intent' as const,
+      intentJson: encodeExecutionJournalValue(intent),
+      processWitness: executionJournalProcessWitness(),
+      backendId: 'nanohost',
+      attemptId,
+      identity,
+      package: {
+        workspaceId: attempt.workspaceId,
+        threadId: attempt.threadId,
+        turnId: attempt.turnId,
+        agentSessionId: attempt.agentSessionId!,
+        triggerActor: { kind: 'user' as const, id: LOCAL_USER_ID },
+        snapshotId: attempt.inputRef!,
+      },
+      originPhysicalEpoch: original.placement.originHostEpochId,
+      sandboxBindingRef: original.sandboxBindingRef,
+      sandboxId: original.placement.providerAddress,
+    };
+    await expect(
+      publishCoreJournal(coreDb, {
+        ...input,
+        predecessor: {
+          revision: 1,
+          ref: {
+            execution: {
+              owner: { kind: 'server' },
+              executionId: 'idle-cleanup:unrelated-original',
+            },
+            stepId: 'effect:unrelated-original',
+          },
+        },
+      })
+    ).rejects.toThrow('Idle cleanup predecessor changed before delete admission.');
+    await expect(
+      publishCoreJournal(coreDb, {
+        ...input,
+        incomingRetirementClaim: {
+          attemptId,
+          workspaceId: attempt.workspaceId,
+          threadId: attempt.threadId,
+          turnId: attempt.turnId,
+          agentSessionId: attempt.agentSessionId,
+        },
+      })
+    ).rejects.toThrow('Incoming retirement claim changed before idle cleanup.');
+    const publication = publishCoreJournal(coreDb, input);
+    await expect(publication).resolves.toEqual(expect.any(String));
+    const first = await publication;
+    const before = readExecutionJournalInvocation(coreDb, {
+      execution: intent.execution.ref,
+      stepId: intent.stepId,
+    });
+    const actual = decodeExecutionJournalInvocation(first!);
+    expect(actual.ref).toEqual(before.ref);
+    expect(actual.control).toEqual(before.control);
+    expect(actual.clock).toEqual(before.clock);
+    expect(actual.carriage).toEqual(before.carriage);
+    expect(before.control.deadlineUnixNano).toBe(deadline);
+    expect(before.control.authorityRefs).toEqual(
+      expect.arrayContaining([hostId, original.placement.sandboxRuntimeId, reserved.storageRef])
+    );
+    const alternative = 'e'.repeat(64);
+    const proposal = {
+      ...intent,
+      execution: {
+        ...intent.execution,
+        ref: { ...intent.execution.ref, executionId: `idle-cleanup:${alternative}` },
+        workId: alternative,
+      },
+      stepId: `effect:${alternative}`,
+      carriage: { ...intent.carriage, requestId: alternative },
+      control: {
+        ...intent.control,
+        workId: alternative,
+        operationId: alternative,
+        invocationId: randomUUID(),
+        deadlineUnixNano: deadline + 1_000_000_000n,
+      },
+    };
+    const reopened = openCoreDb(coreDb.dataRoot);
+    try {
+      expect(
+        await publishCoreJournal(reopened, {
+          ...input,
+          intentJson: encodeExecutionJournalValue(proposal),
+        })
+      ).toBe(first);
+      const after = readExecutionJournalInvocation(reopened, {
+        execution: intent.execution.ref,
+        stepId: intent.stepId,
+      });
+      expect(after.ref).toEqual(before.ref);
+      expect(after.control).toEqual(before.control);
+      expect(after.clock).toEqual(before.clock);
+      expect(after.carriage).toEqual(before.carriage);
+      await expect(
+        publishCoreJournal(reopened, { ...input, sandboxId: 'not-the-original-provider-address' })
+      ).rejects.toThrow('Idle cleanup address conflicts with its original claim.');
+      await expect(
+        publishCoreJournal(reopened, {
+          ...input,
+          intentJson: encodeExecutionJournalValue({
+            ...proposal,
+            control: { ...proposal.control, inputRefs: ['different-original-package'] },
+          }),
+        })
+      ).rejects.toThrow('Original idle cleanup invocation conflicts with its provenance.');
+      expect(
+        reopened.sqlite
+          .prepare('SELECT count(*) FROM control_executions WHERE definition_version=?')
+          .pluck()
+          .get(CORE_IDLE_CLEANUP_EXECUTION_DEFINITION)
+      ).toBe(1);
+      expect(
+        readAdmittedTestNanoHost(reopened, (sqlite) =>
+          readNanoHostOriginalSandboxBinding({ sqlite }, original.sandboxBindingRef)
+        )
+      ).toEqual(original);
+    } finally {
+      reopened.sqlite.close();
+    }
+  });
+
   it('holds original unenqueued cleanup on a cold Native read without a Sandbox', async () => {
     const coreDb = await createMigratedCoreDb();
     const suffix = 'cold_unenqueued_cleanup_reader';

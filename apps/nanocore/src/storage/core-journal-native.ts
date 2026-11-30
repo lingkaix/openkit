@@ -10,6 +10,7 @@ import {
   canonicalJsonText,
   compareCodeUnits,
   deriveEntityId,
+  isEntityId,
   type KernelAuditEvent,
   readRetainedV1,
 } from '@openkit/protocol';
@@ -84,13 +85,15 @@ import type {
   ExecutionJournalIntent,
   ExecutionStepRef,
 } from '../runtime/execution-step-journal.js';
-import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
 import {
   createNanoHostEffectRequest,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
-import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
+import {
+  readNanoHostOriginalSandboxBinding,
+  readNanoHostReadyBindingCleanup,
+} from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   listWorkspaceRuntimeEvidence,
@@ -3555,46 +3558,74 @@ function appendContainmentEvidenceHandoff(
 
 type IdleCleanupIntent = Extract<ControlCoreJournalInput, { kind: 'idle-intent' }>;
 
+/** Finds the sole retained operation on this original carriage binding, never the latest result. */
+function readOriginalIdleCleanup(db: CoreDb, input: IdleCleanupIntent, operation: string) {
+  const rows = db.sqlite
+    .prepare(`SELECT s.execution_id AS executionId, s.step_id AS stepId
+      FROM control_execution_steps s JOIN control_executions e ON e.id=s.execution_id
+      WHERE e.definition_version=? AND json_extract(s.invocation_json,'$.carriage.operation')=?
+        AND json_extract(s.invocation_json,'$.carriage.bindingRef')=? LIMIT 2`)
+    .all(CORE_IDLE_CLEANUP_EXECUTION_DEFINITION, operation, input.sandboxBindingRef) as Array<{
+    executionId: string;
+    stepId: string;
+  }>;
+  if (rows.length > 1) throw new CoreJournalRefusal('Original idle cleanup history is ambiguous.');
+  if (!rows[0]) return null;
+  const ref: ExecutionStepRef = {
+    execution: { owner: { kind: 'server' }, executionId: rows[0].executionId },
+    stepId: rows[0].stepId,
+  };
+  const invocation = readExecutionJournalInvocation(db, ref);
+  const root = readExecutionJournalRoot(db, ref.execution);
+  if (
+    invocation.control.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
+    invocation.control.operationId !== invocation.carriage.requestId ||
+    invocation.control.workId !== invocation.carriage.requestId ||
+    invocation.control.attemptId !== input.attemptId ||
+    invocation.control.target?.backendKind !== input.identity.backendKind ||
+    invocation.control.target.targetId !== input.identity.runtimeTargetId ||
+    invocation.control.target.allocationRef !== input.sandboxBindingRef ||
+    !invocation.control.physicalFenceRefs.includes(input.originPhysicalEpoch) ||
+    !isDeepStrictEqual(invocation.control.actor, input.package.triggerActor) ||
+    ref.execution.executionId !== `idle-cleanup:${invocation.carriage.requestId}` ||
+    ref.stepId !== `effect:${invocation.carriage.requestId}` ||
+    root.workId !== invocation.carriage.requestId
+  )
+    throw new CoreJournalRefusal('Original idle cleanup history conflicts with its scope.');
+  return { ref, root, invocation };
+}
+
+/** Verifies the actual original bridge result and returns its immutable journal references. */
 function requireIdleDeletePredecessor(
   db: CoreDb,
   input: IdleCleanupIntent,
-  sandboxId: string
-): void {
-  const request = createNanoHostEffectRequest(input.identity, input.attemptId, 'bridge.close', {
-    attemptId: input.attemptId,
-    sandboxId,
-  });
-  const ref: ExecutionStepRef = {
-    execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${request.requestId}` },
-    stepId: `effect:${request.requestId}`,
-  };
-  const present = db.sqlite
-    .prepare('SELECT 1 FROM control_executions WHERE id = ?')
-    .get(ref.execution.executionId);
-  // The original direct delete is permitted when there is no bridge occurrence to continue.
-  if (!present && !input.predecessor) return;
-  const refusal = 'Idle cleanup predecessor changed before delete admission.';
-  if (!present || !input.predecessor || !isDeepStrictEqual(input.predecessor.ref, ref))
-    throw new CoreJournalRefusal(refusal);
-  const root = readExecutionJournalRoot(db, ref.execution);
-  const previous = readExecutionJournalInvocation(db, ref);
+  sandboxId: string,
+  provenance: readonly string[]
+): readonly string[] {
+  const original = readOriginalIdleCleanup(db, input, 'bridge.close');
+  // Direct delete remains possible only when no original bridge occurrence exists.
+  if (!original && !input.predecessor) return [];
   if (
-    root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
-    root.workId !== request.requestId ||
-    root.revision !== input.predecessor.revision ||
-    root.phase !== 'closed' ||
-    previous.state !== 'completed' ||
-    previous.carriage.operation !== 'bridge.close' ||
-    previous.carriage.requestId !== request.requestId ||
-    previous.carriage.bindingRef !== input.sandboxBindingRef ||
-    previous.control.attemptId !== input.attemptId ||
-    previous.control.target?.targetId !== input.identity.runtimeTargetId ||
-    previous.control.target.allocationRef !== input.sandboxBindingRef ||
-    !previous.control.physicalFenceRefs.includes(input.originPhysicalEpoch) ||
-    !isDeepStrictEqual(previous.control.actor, input.package.triggerActor) ||
-    !hasCoreIdleCleanupConsumption(db, previous)
+    !original ||
+    !input.predecessor ||
+    !isDeepStrictEqual(input.predecessor.ref, original.ref) ||
+    original.root.revision !== input.predecessor.revision ||
+    original.root.phase !== 'closed' ||
+    original.invocation.state !== 'completed' ||
+    !provenance.every((ref) => original.invocation.control.authorityRefs.includes(ref)) ||
+    original.invocation.carriage.requestId !==
+      createNanoHostEffectRequest(input.identity, input.attemptId, 'bridge.close', {
+        attemptId: input.attemptId,
+        sandboxId,
+      }).requestId ||
+    !hasCoreIdleCleanupConsumption(db, original.invocation)
   )
-    throw new CoreJournalRefusal(refusal);
+    throw new CoreJournalRefusal('Idle cleanup predecessor changed before delete admission.');
+  return [
+    original.ref.execution.executionId,
+    original.ref.stepId,
+    original.invocation.control.invocationId,
+  ];
 }
 
 /** Reserves the original closed resident's physical scope against one pinned Native snapshot. */
@@ -3650,7 +3681,7 @@ export function reserveCoreIdleCleanupInDb(
     !target.freshEmpty ||
     target.deploymentId !== anchor.deploymentId ||
     target.physicalEpoch !== input.originPhysicalEpoch ||
-    !/^[0-9a-f]{64}$/.test(input.originPhysicalEpoch)
+    !isEntityId('hepoch', input.originPhysicalEpoch)
   )
     throw new CoreJournalRefusal(
       'Core idle cleanup has no exact closed resident provenance or current Epoch.'
@@ -3668,14 +3699,114 @@ export function reserveCoreIdleCleanupInDb(
       'Core idle cleanup immutable package actor or physical lineage conflicts.'
     );
 
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId);
+  const original = readNanoHostOriginalSandboxBinding(nanoHost, input.sandboxBindingRef);
+  const placement = original?.placement;
+  const create = placement && requireSchedulerExecutionAttempt(db, placement.createAttemptId);
+  const createAnchor = create && getWorkerBackendSession(nanoHost, create.attemptId);
+  if (
+    !original ||
+    !placement ||
+    !create ||
+    !createAnchor ||
+    placement.releaseProofRef !== null ||
+    original.retirementTarget.runtimeTargetId !== target.targetId ||
+    original.retirementTarget.deploymentId !== anchor.deploymentId ||
+    placement.originHostEpochId !== input.originPhysicalEpoch ||
+    create.backendId !== input.backendId ||
+    create.workspaceId !== anchor.workspaceId ||
+    createAnchor.runtimeTargetId !== target.targetId ||
+    createAnchor.deploymentId !== anchor.deploymentId ||
+    createAnchor.originPhysicalEpoch !== placement.originHostEpochId ||
+    createAnchor.sandboxBindingRef !== original.sandboxBindingRef ||
+    !original.contributors.some(
+      (slot) => slot.workspaceId === anchor.workspaceId && slot.threadId === anchor.threadId
+    ) ||
+    !isEntityId('host', target.identityId) ||
+    !native
+      .prepare(`SELECT 1 FROM nanohost_integration_identities
+      WHERE identity_id=? AND deployment_id=? AND status='active'`)
+      .get(target.identityId, target.deploymentId) ||
+    (anchor.sandboxBindingRef !== original.sandboxBindingRef &&
+      !native
+        .prepare(`SELECT 1 FROM harness_instance_records h JOIN worker_backend_sessions b
+        ON h.harness_instance_id=json_extract(b.worker_route_binding_json,'$.harnessInstanceId')
+        WHERE b.attempt_id=? AND h.sandbox_runtime_id=?`)
+        .get(anchor.attemptId, placement.sandboxRuntimeId))
+  )
+    throw new CoreJournalRefusal('Core idle cleanup has no exact original placement.');
+  const sandboxId = placement.providerAddress;
+  if (input.sandboxId !== undefined && input.sandboxId !== sandboxId)
+    throw new CoreJournalRefusal('Idle cleanup address conflicts with its original claim.');
+  const provenance = [
+    target.identityId,
+    placement.sandboxRuntimeId,
+    placement.storageRef,
+    placement.createOperationId,
+  ];
+  const retained = readOriginalIdleCleanup(db, input, operation);
+  if (retained) {
+    const originalPredecessor =
+      operation === 'sandbox.delete'
+        ? requireIdleDeletePredecessor(db, input, sandboxId, provenance)
+        : [];
+    if (
+      !originalPredecessor.every((ref) =>
+        retained.invocation.control.authorityRefs.includes(ref)
+      ) ||
+      !provenance.every((ref) => retained.invocation.control.authorityRefs.includes(ref)) ||
+      !isDeepStrictEqual(retained.invocation.control.inputRefs, intent.control.inputRefs) ||
+      (cleanup &&
+        retained.invocation.carriage.requestId !==
+          createNanoHostEffectRequest(input.identity, input.attemptId, operation, {
+            attemptId: input.attemptId,
+            sandboxId,
+          }).requestId)
+    )
+      throw new CoreJournalRefusal(
+        'Original idle cleanup invocation conflicts with its provenance.'
+      );
+    return encodeExecutionJournalValue(retained.invocation);
+  }
   const resident = native
     .prepare(`SELECT sandbox_runtime_id AS id, drain_state AS drain FROM sandbox_runtime_records
-      WHERE sandbox_binding_ref = ? AND runtime_target_id = ? AND origin_physical_epoch = ?
-      AND ('nh-' || substr(sandbox_compatibility_key, 1, 16)) = ?`)
-    .get(input.sandboxBindingRef, target.targetId, input.originPhysicalEpoch, sandboxId) as
-    | { id: string; drain: string }
-    | undefined;
+      WHERE sandbox_runtime_id=? AND sandbox_binding_ref=? AND runtime_target_id=? AND origin_host_epoch_id=?`)
+    .get(
+      placement.sandboxRuntimeId,
+      original.sandboxBindingRef,
+      target.targetId,
+      placement.originHostEpochId
+    ) as { id: string; drain: string } | undefined;
+  // Correlate pending workers through their original binding or retained Harness route, not adapter spelling.
+  const peers = native
+    .prepare(`SELECT b.attempt_id AS attemptId, b.agent_session_id AS agentSessionId
+    FROM worker_backend_sessions b WHERE b.runtime_target_id=? AND b.origin_physical_epoch=?
+      AND (b.sandbox_binding_ref=? OR EXISTS (SELECT 1 FROM harness_instance_records h
+        WHERE h.harness_instance_id=json_extract(b.worker_route_binding_json,'$.harnessInstanceId')
+          AND h.sandbox_runtime_id=?))`)
+    .all(
+      target.targetId,
+      placement.originHostEpochId,
+      original.sandboxBindingRef,
+      placement.sandboxRuntimeId
+    ) as Array<{ attemptId: string; agentSessionId: string }>;
+  const live = peers.some((peer) => {
+    const current = requireSchedulerExecutionAttempt(db, peer.attemptId);
+    if (current.backendId !== input.backendId || current.agentSessionId !== peer.agentSessionId)
+      throw new CoreJournalRefusal('Idle cleanup lacks an original Core backend admission.');
+    return (
+      (!refusal || current.attemptId !== attempt.attemptId) &&
+      current.phase !== 'closed' &&
+      !(
+        current.phase === 'open' &&
+        current.operationId === null &&
+        current.deadline === null &&
+        current.workspaceId === input.package.workspaceId &&
+        current.threadId === input.package.threadId &&
+        current.turnId === input.package.turnId &&
+        current.inputRef === input.package.snapshotId
+      )
+    );
+  });
   const nativeRead = createNanoHostCoreReads({
     read: (query) => ({ state: 'ready', value: query(native) }),
   });
@@ -3684,16 +3815,7 @@ export function reserveCoreIdleCleanupInDb(
     !resident ||
     (cleanup && resident.drain !== 'draining') ||
     (refusal && (originalDrain?.state !== 'ready' || !originalDrain.value?.refusalDrained)) ||
-    (input.sandboxId !== undefined && input.sandboxId !== sandboxId) ||
-    nonClosedSandboxAttempts(
-      db,
-      input.backendId,
-      { scope: input.package, snapshotId: input.package.snapshotId },
-      target.targetId,
-      input.originPhysicalEpoch,
-      sandboxId,
-      nanoHost
-    ).some((active) => !refusal || active.attemptId !== attempt.attemptId) ||
+    live ||
     (!refusal &&
       native
         .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ?
@@ -3725,6 +3847,7 @@ export function reserveCoreIdleCleanupInDb(
     intent.carriage.bindingRef !== input.sandboxBindingRef ||
     intent.control.attemptId !== input.attemptId ||
     intent.control.target?.allocationRef !== input.sandboxBindingRef ||
+    intent.control.target.backendKind !== input.identity.backendKind ||
     intent.control.target.targetId !== target.targetId ||
     !isDeepStrictEqual(intent.execution.exclusionRefs, [
       input.sandboxBindingRef,
@@ -3751,8 +3874,12 @@ export function reserveCoreIdleCleanupInDb(
       'Core idle cleanup key already exists; inspect retained result only.',
       'idle_cleanup_result_only'
     );
-  if (operation === 'sandbox.delete') requireIdleDeletePredecessor(db, input, sandboxId);
-  else if (
+  const predecessorRefs =
+    operation === 'sandbox.delete'
+      ? requireIdleDeletePredecessor(db, input, sandboxId, provenance)
+      : [];
+  if (
+    operation !== 'sandbox.delete' &&
     input.predecessor &&
     !(operation === 'bridge.close' && refusal && isDeepStrictEqual(input.predecessor, refusal))
   )
@@ -3780,7 +3907,21 @@ export function reserveCoreIdleCleanupInDb(
       throw new CoreJournalRefusal('Incoming retirement claim changed before idle cleanup.');
   }
 
-  return encodeExecutionJournalValue(writeExecutionJournalIntent(db, intent, input.processWitness));
+  return encodeExecutionJournalValue(
+    writeExecutionJournalIntent(
+      db,
+      {
+        ...intent,
+        control: {
+          ...intent.control,
+          authorityRefs: [
+            ...new Set([...intent.control.authorityRefs, ...provenance, ...predecessorRefs]),
+          ],
+        },
+      },
+      input.processWitness
+    )
+  );
 }
 
 /** Finds the sole possible pre-submission handoff owner of the exact physical Sandbox. */
