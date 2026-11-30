@@ -494,7 +494,7 @@ Export retains Worker Knowledge exclusions. Older revision-absent exclusions rem
 
 `prepareControlCommandRequestStatement` and `prepareAuditEventStatement` use the existing row serializers. Native receipt insertion refuses an existing key instead of replacing an outcome. These statement builders grant no admission or effect success.
 
-Core and Workspace each start with `0000_baseline`. The frozen Workspace baseline includes the current AgentSession index in journal entry 0. Fresh Workspace setup applies the same journal. See [Native Drizzle SQL](../../drizzle/README.md).
+Core and Workspace each start with `0000_baseline`. The frozen Workspace baseline includes the current AgentSession index in journal entry 0. Fresh Workspace setup applies the same journal. AgentSession metadata requires an exact Thread in that Workspace. Its v1 decoder rejects a null or omitted Thread, and the fresh baseline enforces `NOT NULL` with the existing Thread foreign key. Snapshot import rejects invalid lineage before publication. A Turn can still have no AgentSession. See [Native Drizzle SQL](../../drizzle/README.md).
 
 Fresh Workspace creation prepares the original Notebook, immutable schema bytes, exact head and its two initial Audits inside the existing private staging owner before applying SQL. The complete Workspace journal, prepared authority and native ledger rows commit in Drizzle's original transaction. Raw schema-only setup creates no admitted Knowledge head and grants no serving authority. Published readers require the canonical SQL selection and never fall back to old files or Git refs. Physical layout movement and boot verification retain their existing close owners but no longer carry predecessor Knowledge files into SQL.
 

@@ -431,7 +431,7 @@ export const StoredAgentSessionPayloadV1Shape = {
   id: AgentSessionIdSchema,
   agentId: AgentIdSchema,
   workspaceId: WorkspaceIdSchema,
-  threadId: ThreadIdSchema.nullable(),
+  threadId: ThreadIdSchema,
   status: z.enum([
     'created',
     'initializing',
