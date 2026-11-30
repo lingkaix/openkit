@@ -1,12 +1,12 @@
 //! Typed OpenShell SDK lifecycle owner.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -435,6 +435,8 @@ pub struct NanoHostOpenShellClient {
     client: Option<OpenShellClient>,
     /// Identity of the resolved original Gateway; never inferred from a workspace or label.
     provider_gateway_ref: Option<String>,
+    /// Admission is retained for this client Epoch even when Start loses its reply.
+    worker_bootstrap_started: Mutex<HashSet<(String, String)>>,
     ready_timeout: Duration,
     #[cfg(test)]
     fixture_accepted_create: Option<mpsc::UnboundedSender<(String, String)>>,
@@ -497,6 +499,7 @@ impl NanoHostOpenShellClient {
             network_namespace: None,
             client: None,
             provider_gateway_ref: None,
+            worker_bootstrap_started: Mutex::new(HashSet::new()),
             ready_timeout: READY_POLL_TIMEOUT,
             #[cfg(test)]
             fixture_accepted_create: None,
@@ -1584,8 +1587,18 @@ impl NanoHostOpenShellClient {
             sandbox_binding_ref: _,
         } = request;
         let _request_id = request_id;
-        let events = self
-            .connected()?
+        let client = self.connected()?;
+        // Physical address admission is monotone for the Epoch: an ambiguous Start
+        // requires recycle, not a new request ID or a dropped caller future.
+        if !self
+            .worker_bootstrap_started
+            .lock()
+            .map_err(|_| EpochFault::IdentityMismatch)?
+            .insert(("default".to_owned(), sandbox_name.to_owned()))
+        {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        let events = client
             .raw_grpc()
             .exec_sandbox(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
@@ -2403,6 +2416,7 @@ pub(crate) mod tests {
                             observed.lock().unwrap().push((method.clone(), bytes));
                             let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
                             if (method == "CreateSandbox" && case == "incarnation-create-held")
+                                || (method == "ExecSandbox" && case == "incarnation-shim-start-held")
                                 || (method == "DeleteSandbox" && case == "delete-stalled")
                                 || (method == "GetSandbox" && absent && case == "absence-stalled")
                                 || (method == "GetSandbox" && !absent && case == "ready-stalled") {
@@ -2550,23 +2564,82 @@ pub(crate) mod tests {
                     assert_eq!(result.id, "native-id");
                     assert_eq!(result.workspace, "original-workspace");
                     assert_eq!(result.name, "nh-keplbp5c6sa3ohuf");
-                    let calls = receiver.calls.lock().unwrap();
-                    assert_eq!(
-                        calls
-                            .iter()
-                            .map(|(method, _)| method.as_str())
-                            .collect::<Vec<_>>(),
-                        ["CreateSandbox", "GetSandbox"]
-                    );
-                    let create = &calls[0].1[5..];
-                    assert_eq!(
-                        fixture_proto_values(create, 0x3a),
-                        [fixture_proto_field(0x0a, b"original-workspace").as_slice()]
-                    );
-                    drop(calls);
+                    {
+                        let calls = receiver.calls.lock().unwrap();
+                        assert_eq!(
+                            calls
+                                .iter()
+                                .map(|(method, _)| method.as_str())
+                                .collect::<Vec<_>>(),
+                            ["CreateSandbox", "GetSandbox"]
+                        );
+                        let create = &calls[0].1[5..];
+                        assert_eq!(
+                            fixture_proto_values(create, 0x3a),
+                            [fixture_proto_field(0x0a, b"original-workspace").as_slice()]
+                        );
+                    }
                     receiver.peer.abort();
                     let _ = receiver.peer.await;
                 });
+        });
+    }
+
+    /// A received but unconfirmed fixed Start is never a new Start grant on duplicate delivery.
+    #[test]
+    fn incarnation_duplicate_carrier_open_starts_shim_once_while_reply_is_held() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                use crate::environment_provider::{EnvironmentProvider, KeepPresent, LifecycleEffectError};
+                let (sdk, receiver) = create_gateway_fixture("incarnation-shim-start-held").await;
+                let mut client = super::NanoHostOpenShellClient::new("original-route".into(), PathBuf::new());
+                client.bind_provider_gateway("original-gateway").unwrap();
+                client.fixture_client(sdk);
+                let order = || KeepPresent::Carry((
+                    "nh-keplbp5c6sa3ohuf".to_owned(),
+                    super::WorkerBootstrapRequest {
+                        sandbox_id: "sbxi_019af584-1234-7abc-8123-456789abcdef".into(),
+                        request_id: "original-open".into(),
+                        sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                        sandbox_binding_ref: "fixture-sandbox-binding".into(),
+                    },
+                    crate::nanocore_session::OuterRouteProjection::new(),
+                ));
+                let mut first = Box::pin(client.keep_present("original-open", order()));
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! {
+                            _ = &mut first => panic!("the receiver must hold the first Start reply"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                        if !receiver.calls.lock().unwrap().is_empty() { break; }
+                    }
+                }).await.expect("first fixed Start must reach the actual SDK receiver");
+                let mut duplicate = Box::pin(client.keep_present("original-open", order()));
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! {
+                            result = &mut duplicate => {
+                                assert!(matches!(result, Err(LifecycleEffectError::Epoch(super::EpochFault::IdentityMismatch))));
+                                break;
+                            },
+                            () = tokio::task::yield_now() => {}
+                        }
+                        assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "ExecSandbox").count(), 1, "received-but-unconfirmed Start must not be sent twice");
+                    }
+                }).await.expect("duplicate Start must refuse without waiting for the original reply");
+                drop(first);
+                // Losing the caller's original future cannot turn unknown into new Start authority.
+                assert!(matches!(client.keep_present("original-open", order()).await, Err(LifecycleEffectError::Epoch(super::EpochFault::IdentityMismatch))));
+                {
+                    let calls = receiver.calls.lock().unwrap();
+                    assert_eq!(calls.iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["ExecSandbox"]);
+                    let command = fixture_proto_values(&calls[0].1[5..], 0x12);
+                    assert_eq!(command, [b"/usr/local/bin/openkit-worker-shim".as_slice()]);
+                }
+                receiver.peer.abort();
+                let _ = receiver.peer.await;
+            });
         });
     }
 
