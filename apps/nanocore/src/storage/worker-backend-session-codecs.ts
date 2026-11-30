@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isStoredNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
 
 const state = z.enum([
   'materializing',
@@ -69,7 +70,7 @@ export const ControlBackendSessionResultSchema = z.object({
   deploymentId: z.string(),
   backendVersion: z.string().nullable(),
   runtimeTargetId: z.string(),
-  originPhysicalEpoch: z.string(),
+  originPhysicalEpoch: z.string().refine(isStoredNanoHostPhysicalEpoch),
   backendLineage: z.union([referenceLineage, buildLineage]),
   sandboxBindingRef: z.string(),
   backendSessionId: z.string(),
