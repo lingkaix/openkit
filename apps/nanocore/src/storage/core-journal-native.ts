@@ -3742,8 +3742,13 @@ export function reserveCoreIdleCleanupInDb(
     ) ||
     !isEntityId('host', target.identityId) ||
     !native
-      .prepare(`SELECT 1 FROM nanohost_integration_identities
-      WHERE identity_id=? AND deployment_id=? AND status='active'`)
+      .prepare(`SELECT 1 FROM nanohost_integration_identities registration
+      WHERE registration.identity_id=? AND registration.deployment_id=?
+        AND registration.status='active' AND NOT EXISTS (
+          SELECT 1 FROM nanohost_integration_identities peer
+          WHERE peer.deployment_id=registration.deployment_id
+            AND peer.identity_id<>registration.identity_id
+        )`)
       .get(target.identityId, target.deploymentId) ||
     (anchor.sandboxBindingRef !== original.sandboxBindingRef &&
       !native

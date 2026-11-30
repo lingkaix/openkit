@@ -1456,21 +1456,23 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     nanohostTransportSessionAuthority.fenceAuthoritative();
     const deploymentId = startupOpenKitConfig.nanohost?.deploymentId;
     if (!deploymentId || nanoHostStorage.state !== 'ready') return;
-    const registration = nanoHostStorage.value.owner.read(
+    const registrations = nanoHostStorage.value.owner.read(
       (sqlite) =>
         sqlite
           .prepare(
-            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ?'
+            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ? LIMIT 2'
           )
-          .get(deploymentId) as { identity_id: string } | undefined
+          .all(deploymentId) as { identity_id: string }[]
     );
-    if (registration.state !== 'ready')
+    if (registrations.state !== 'ready')
       throw new Error('NanoHost transport storage is unavailable.');
-    if (!registration.value) return;
+    if (registrations.value.length > 1) throw new Error('NanoHost registration binding conflicts.');
+    const registration = registrations.value[0];
+    if (!registration) return;
     await fenceNanoHostTransportAuthority(
       nanoHostStorage.value,
       nanohostTransportSessionAuthority,
-      registration.value.identity_id,
+      registration.identity_id,
       new Date().toISOString()
     );
   });

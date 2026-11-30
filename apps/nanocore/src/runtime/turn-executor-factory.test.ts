@@ -2725,9 +2725,20 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
           resolveResidentWorkerStorageWorkSlotRef(
             environmentPackage: AgentEnvironmentPackage
           ): string | null;
+          restoreSharedSandbox(key: string, runtimeTargetId: string): unknown;
+          restoreSharedHarness(
+            sandboxKey: string,
+            harnessKey: string,
+            runtimeTargetId: string,
+            adapterId: string,
+            adapterVersion: string
+          ): unknown;
         };
       }
     ).backend;
+  // Model an idle retained placement, not a still-closing admission from the Create fixture.
+  f.coreDb.sqlite.prepare("UPDATE scheduler_execution_attempts SET phase = 'closed' WHERE attempt_id = ?")
+    .run(f.attemptId);
   const cached = makeReader();
   const cold = makeReader();
   await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
@@ -2744,6 +2755,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
         input.harnessCompatibilityKey, input.adapterId, input.adapterId, input.adapterVersion,
         Math.max(8, input.maxActiveTurns!), input.maxActiveTurns, input.timestamp, input.timestamp);
   });
+  await expect(cold.inspectMaterializationCapacity!(environmentPackage)).resolves.toBe('available');
   const originalSlot = cached.resolveResidentWorkerStorageWorkSlotRef(environmentPackage);
   expect(originalSlot).toBe(f.original!.binding.contributors[0]!.workSlotRef);
   await expect(cached.inspectMaterializationCapacity!(environmentPackage)).resolves.toBe('available');
@@ -2771,6 +2783,59 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   await expect(cached.inspectMaterializationCapacity!(environmentPackage)).resolves.toBe(
     'capacity-saturated'
   );
+  await expect.soft(cold.inspectMaterializationCapacity!(environmentPackage)).resolves.toBe(
+    'capacity-saturated'
+  );
+
+  await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+    sqlite.prepare('DELETE FROM harness_instance_records WHERE harness_instance_id = ?').run('harness-format-peer');
+    const original = sqlite.prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+      .get(input.sandboxRuntimeId) as Record<string, unknown>;
+    // Retained history can share compatibility but cannot hold the same live address or Volume.
+    const peer = {
+      ...original,
+      sandbox_runtime_id: 'sandbox-format-peer',
+      sandbox_binding_ref: 'sandbox-binding-format-peer',
+      sandbox_integration_binding_ref: 'integration-sandbox-format-peer',
+      create_attempt_id: 'sandbox-create-format-peer',
+      release_proof_ref: 'retained-format-witness',
+    };
+    const columns = Object.keys(peer);
+    const result = sqlite.prepare(`INSERT INTO sandbox_runtime_records (${columns.join(',')})
+      VALUES (${columns.map(() => '?').join(',')})`).run(...Object.values(peer));
+    expect(result.changes).toBe(1);
+    // Backend attempts have their own binding. Exercise the capture fallback when it is not the Sandbox binding.
+    expect(sqlite.prepare('UPDATE worker_backend_sessions SET sandbox_binding_ref = ? WHERE attempt_id = ?')
+      .run('capture-attempt-format-witness', f.attemptId).changes).toBe(1);
+  });
+  const { readNanoHostWorkspaceCaptureAnchors } = await import('./nanohost-capture-anchors.js');
+  const captureReader = new Database(serverStoragePath(f.coreDb.dataRoot, 'nanohost'), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  try {
+    expect(() =>
+      readNanoHostWorkspaceCaptureAnchors({ sqlite: captureReader }, input.sandboxBindingRef)
+    ).not.toThrow();
+    expect(() =>
+      readNanoHostWorkspaceCaptureAnchors({ sqlite: captureReader }, 'capture-attempt-format-witness')
+    ).toThrow('Workspace capture matches more than one compatible Sandbox.');
+  } finally {
+    captureReader.close();
+  }
+  expect.soft(() => cold.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toThrow(
+    'NanoHost persisted Sandbox compatibility is ambiguous.'
+  );
+  expect.soft(() => cached.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toThrow(
+    'NanoHost persisted Sandbox compatibility is ambiguous.'
+  );
+  for (const backend of [cold, cached]) {
+    expect.soft(() => backend.restoreSharedSandbox(input.sandboxCompatibilityKey, input.runtimeTargetId))
+      .toThrow('NanoHost persisted Sandbox compatibility is ambiguous.');
+    expect.soft(() => backend.restoreSharedHarness(input.sandboxCompatibilityKey, input.harnessCompatibilityKey,
+      input.runtimeTargetId, input.adapterId, input.adapterVersion))
+      .toThrow('NanoHost persisted Sandbox compatibility is ambiguous.');
+  }
 });
 
 it('carries the admitted typed Host epoch to image inspection before any Sandbox delivery', async () => {

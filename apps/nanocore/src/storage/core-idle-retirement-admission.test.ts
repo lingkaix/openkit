@@ -317,6 +317,31 @@ async function createIdleCleanupFixture() {
   };
 }
 
+it('refuses idle cleanup when the original target deployment has conflicting registrations', async () => {
+  const { coreDb, target, input } = await createIdleCleanupFixture();
+  const journalSize = () =>
+    coreDb.sqlite
+      .prepare(`SELECT (SELECT count(*) FROM control_executions) AS roots,
+        (SELECT count(*) FROM control_execution_steps) AS steps`)
+      .get();
+  const before = journalSize();
+  const peer = testEntityId('host', 'idle-cleanup-deployment-peer');
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    sqlite
+      .prepare(`INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
+        VALUES (?, ?, 'active', ?)`)
+      .run(peer, target.deploymentId, new Date().toISOString());
+  });
+  await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(
+    'Core idle cleanup has no exact original placement.'
+  );
+  expect(journalSize()).toEqual(before);
+  await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    sqlite.prepare('DELETE FROM nanohost_integration_identities WHERE identity_id = ?').run(peer);
+  });
+  await expect(publishCoreJournal(coreDb, input)).resolves.toEqual(expect.any(String));
+});
+
 it('admits typed canonical retirement once and returns its first actual ref after reopen', async () => {
   const {
     coreDb,

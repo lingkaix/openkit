@@ -2611,20 +2611,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     journal.consumerReceipt = receipt;
   }
 
-  /** Restores one compatible persisted Sandbox and its single Integration bridge. */
-  private restoreSharedSandbox(
-    sandboxCompatibilityKey: string,
-    runtimeTargetId: string
-  ): NanoHostSharedSandbox | null {
-    const currentPhysicalEpoch = this.requireCurrentPhysicalEpoch(runtimeTargetId);
-    const existing = this.sharedSandboxes.get(sandboxCompatibilityKey);
-    if (existing) {
-      if (existing.originPhysicalEpoch !== currentPhysicalEpoch) {
-        throw new Error('NanoHost cached Sandbox belongs to a different physical Epoch.');
-      }
-      return existing;
-    }
-    const row = this.readNanoHost(({ sqlite }) =>
+  /** Compatibility is not a Sandbox identity, even when the Factory has a cache hit. */
+  private readSingleCompatibleSandbox(sandboxCompatibilityKey: string) {
+    const rows = this.readNanoHost(({ sqlite }) =>
       sqlite
         .prepare(
           `SELECT sandbox_runtime_id AS sandboxRuntimeId,
@@ -2638,24 +2627,40 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 health_state AS healthState,
                 drain_state AS drainState,
                 cleanup_state AS cleanupState
-         FROM sandbox_runtime_records WHERE sandbox_compatibility_key = ?`
+         FROM sandbox_runtime_records WHERE sandbox_compatibility_key = ? LIMIT 2`
         )
-        .get(sandboxCompatibilityKey)
-    ) as
-      | {
-          readonly cleanupState: string;
-          readonly drainState: string;
-          readonly healthState: string;
-          readonly imageDigest: string;
-          readonly maxActiveTurns: number;
-          readonly lifecycleState: string;
-          readonly originPhysicalEpoch: string;
-          readonly runtimeTargetId: string;
-          readonly sandboxBindingRef: string;
-          readonly sandboxIntegrationBindingRef: string;
-          readonly sandboxRuntimeId: string;
-        }
-      | undefined;
+        .all(sandboxCompatibilityKey)
+    ) as Array<{
+      readonly cleanupState: string;
+      readonly drainState: string;
+      readonly healthState: string;
+      readonly imageDigest: string;
+      readonly maxActiveTurns: number;
+      readonly lifecycleState: string;
+      readonly originPhysicalEpoch: string;
+      readonly runtimeTargetId: string;
+      readonly sandboxBindingRef: string;
+      readonly sandboxIntegrationBindingRef: string;
+      readonly sandboxRuntimeId: string;
+    }>;
+    if (rows.length > 1) throw new Error('NanoHost persisted Sandbox compatibility is ambiguous.');
+    return rows[0];
+  }
+
+  /** Restores one compatible persisted Sandbox and its single Integration bridge. */
+  private restoreSharedSandbox(
+    sandboxCompatibilityKey: string,
+    runtimeTargetId: string
+  ): NanoHostSharedSandbox | null {
+    const currentPhysicalEpoch = this.requireCurrentPhysicalEpoch(runtimeTargetId);
+    const row = this.readSingleCompatibleSandbox(sandboxCompatibilityKey);
+    const existing = this.sharedSandboxes.get(sandboxCompatibilityKey);
+    if (existing) {
+      if (existing.originPhysicalEpoch !== currentPhysicalEpoch) {
+        throw new Error('NanoHost cached Sandbox belongs to a different physical Epoch.');
+      }
+      return existing;
+    }
     if (!row) {
       return null;
     }
@@ -2703,6 +2708,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       runtimeTargetId,
       durableOriginPhysicalEpoch
     );
+    // The Harness join cannot prove Sandbox uniqueness: a peer may have no matching Harness.
+    this.readSingleCompatibleSandbox(sandboxCompatibilityKey);
     const mapKey = nanoHostSharedHarnessMapKey(sandboxCompatibilityKey, harnessCompatibilityKey);
     const rows = this.readNanoHost(({ sqlite }) =>
       sqlite
@@ -3390,15 +3397,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
    */
   private restoreSameEpochIdleHarness(environmentPackage: AgentEnvironmentPackagePreview): void {
     const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
-    const row = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT origin_host_epoch_id AS originPhysicalEpoch,
-                runtime_target_id AS runtimeTargetId
-         FROM sandbox_runtime_records WHERE sandbox_compatibility_key = ?`
-        )
-        .get(sandboxCompatibilityKey)
-    ) as { readonly originPhysicalEpoch: string; readonly runtimeTargetId: string } | undefined;
+    const row = this.readSingleCompatibleSandbox(sandboxCompatibilityKey);
     if (!row) {
       return;
     }
@@ -4899,6 +4898,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       readonly lifecycleState: string;
       readonly operationState: string;
     }>;
+    const harnessKey = nanoHostHarnessCompatibilityKey(environmentPackage);
+    const compatibleHarnesses = harnesses.filter(
+      (harness) => harness.harnessCompatibilityKey === harnessKey
+    );
+    // Refuse ambiguity before either the cold or process-local reuse path can admit capacity.
+    if (
+      !physicalAbsent &&
+      sandbox.sandboxCompatibilityKey === desiredKey &&
+      compatibleHarnesses.length > 1
+    )
+      return 'capacity-saturated';
     if (
       !physicalAbsent &&
       harnesses.some(
@@ -4969,12 +4979,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       ]);
       const capacity = Math.min(sandbox.maxActiveTurns, this.configuredActiveTurnCapacity());
       if (heldAttempts.size >= capacity) return 'capacity-saturated';
-      const harnessKey = nanoHostHarnessCompatibilityKey(environmentPackage);
-      const compatibleHarnesses = harnesses.filter(
-        (harness) => harness.harnessCompatibilityKey === harnessKey
-      );
-      // Treat an ambiguous compatible resident as occupied, not available capacity.
-      if (compatibleHarnesses.length > 1) return 'capacity-saturated';
       const selectedHarness = compatibleHarnesses[0];
       if (selectedHarness) {
         if (selectedHarness.activeTurnCount >= selectedHarness.maxActiveTurns)

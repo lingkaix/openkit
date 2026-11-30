@@ -57,13 +57,15 @@ export function readNanoHostWorkspaceCaptureAnchors(
     epoch: string;
     compatibility: string;
   }>;
-  const resident = residents.find(
-    (row) =>
-      row.binding === sandboxBindingRef ||
-      (original &&
-        nanoHostSandboxId(row.compatibility) ===
-          nanoHostSandboxIdFromBackendSessionId(original.backendSessionId))
-  );
+  // An exact binding is authoritative; the attempt's compatibility correlation is not.
+  let resident = residents.find((row) => row.binding === sandboxBindingRef);
+  if (!resident && original) {
+    const sandboxId = nanoHostSandboxIdFromBackendSessionId(original.backendSessionId);
+    const matches = residents.filter((row) => nanoHostSandboxId(row.compatibility) === sandboxId);
+    if (matches.length > 1)
+      throw new Error('Workspace capture matches more than one compatible Sandbox.');
+    resident = matches[0];
+  }
   if (!resident && !original) return [];
   const target = resident?.target ?? original!.runtimeTargetId;
   const epoch = resident?.epoch ?? original!.originPhysicalEpoch;

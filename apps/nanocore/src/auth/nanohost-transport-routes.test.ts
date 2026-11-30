@@ -561,6 +561,50 @@ describe('NanoHost transport App API safe-sink routes', () => {
     }
   });
 
+  it.each([0, 1, 2])('reload fences globally before reading %i registrations', async (count) => {
+    const f = await administrationFixture();
+    try {
+      mkdirSync(join(f.dataRoot, 'config'), { recursive: true });
+      const configPath = join(f.dataRoot, 'config', 'server.jsonc');
+      const writeConfig = (credentialRef: string) =>
+        writeFileSync(
+          configPath,
+          JSON.stringify({ schemaVersion: 1, nanohost: { ...f.config, credentialRef } })
+        );
+      writeConfig(f.config.credentialRef);
+      const manager = createRuntimeConfigManager({ dataRoot: f.dataRoot });
+      const authority = createNanoHostTransportSessionAuthority();
+      const fence = vi.spyOn(authority, 'fenceAuthoritative');
+      createApp({
+        coreDb: f.coreDb,
+        dataRoot: f.dataRoot,
+        mode: 'server',
+        nanoHostStorage: f.nanoHostStorage,
+        runtimeConfigManager: manager,
+        nanohostTransportSessionAuthority: authority,
+      });
+      const sqlite = nativeFixtures.get(f.coreDb)!.sqlite;
+      const identities = [f.config.identityId, 'host_00000000-0000-7000-8000-000000000005'];
+      const insert = sqlite.prepare(`INSERT INTO nanohost_integration_identities (
+        identity_id, deployment_id, status, created_at
+      ) VALUES (?, ?, 'active', '2026-11-21T00:00:00.000Z')`);
+      for (const identity of identities.slice(0, count))
+        insert.run(identity, f.config.deploymentId);
+      writeConfig('nanohost-transport:changed');
+      const outcome = await manager.reload({ mode: 'safe' }).then(
+        () => null,
+        (error: unknown) => error
+      );
+      expect.soft(fence.mock.calls).toEqual(count === 1 ? [[], [identities[0]]] : [[]]);
+      if (count === 2)
+        expect(outcome).toMatchObject({ message: 'NanoHost registration binding conflicts.' });
+      else expect(outcome).toBeNull();
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      f.coreDb.sqlite.close();
+    }
+  });
+
   it.each(['ready', 'pending-successor', 'registration-read-failed'] as const)(
     'reload fences the Core-issued Host with a %s connection',
     async (state) => {
