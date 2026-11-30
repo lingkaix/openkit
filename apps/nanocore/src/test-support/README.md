@@ -55,7 +55,7 @@ See [NanoCore README](../../README.md) for the package test model.
 
 ## Confirmed Synthetic Images
 
-`recordTestNativeRuntimeTarget` records explicitly requested fresh Native target evidence for simulated consumer fixtures and leaves an existing target untouched. It grants no execution, cleanup or admission authority.
+`recordTestNativeRuntimeTarget` records explicitly requested fresh Native target evidence for simulated consumer fixtures and leaves an existing target untouched. Its default epoch is a typed fixture `hepoch_` ID, not a NanoHost-issued epoch or physical termination proof. It grants no execution, cleanup or admission authority.
 
 `native-environment.ts` explicitly confirms synthetic image defaults through the production settlement path for fixtures whose subject is another contract. `prepared-agent-environment.ts` resolves production AEP/metadata/compatibility against that fixture evidence and supplies explicit server-scoped default-off capture when unrelated consumer fixtures omit it. Explicit capture values remain unchanged. Missing/stale image and capture admission regressions call the production resolver directly. Historical image-effect fixtures may retain a package without the optional environment record; newly resolved packages always require confirmed evidence.
 
