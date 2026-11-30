@@ -1,4 +1,4 @@
-import { readRetainedV1 } from '@openkit/protocol';
+import { isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import {
   isSandboxReleaseRefusalFenced,
@@ -208,7 +208,7 @@ function restoreSandboxAdmission(
 ): void {
   const sandbox = owner.sqlite
     .prepare(`SELECT sandbox_binding_ref AS binding, runtime_target_id AS targetId,
-      origin_physical_epoch AS epoch, drain_state AS drain, updated_at AS updatedAt
+      origin_host_epoch_id AS epoch, drain_state AS drain, updated_at AS updatedAt
       FROM sandbox_runtime_records WHERE sandbox_runtime_id=?`)
     .get(sandboxRuntimeId) as
     | { binding: string; targetId: string; epoch: string; drain: string; updatedAt: string }
@@ -286,7 +286,7 @@ function claimIdleSandboxDrain(
   }
   const targets = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id, sandbox_binding_ref AS binding,
-    sandbox_compatibility_key AS compatibility, origin_physical_epoch AS epoch
+    sandbox_compatibility_key AS compatibility, origin_host_epoch_id AS epoch
     FROM sandbox_runtime_records WHERE runtime_target_id=?`)
     .all(input.runtimeTargetId) as Array<{
     id: string;
@@ -313,7 +313,7 @@ function claimIdleSandboxDrain(
     target.ready !== 1 ||
     target.fresh !== 1 ||
     !target.epoch ||
-    !/^[0-9a-f]{64}$/.test(target.epoch) ||
+    !isEntityId('hepoch', target.epoch) ||
     (target.epoch !== sandbox.epoch) !== input.physicalAbsent
   )
     refuse();
@@ -480,7 +480,7 @@ function claimIdleCaptureDrain(
       AND b.agent_session_runtime_binding_id=? AND b.agent_session_id=?
       AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL)
     AND sandbox_runtime_id IN (SELECT sandbox_runtime_id FROM sandbox_runtime_records
-    WHERE sandbox_binding_ref=? AND origin_physical_epoch=? AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
+    WHERE sandbox_binding_ref=? AND origin_host_epoch_id=? AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
         .run(
           input.harnessBindingRef,
           input.harnessInstanceId,

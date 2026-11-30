@@ -1,6 +1,8 @@
 import { deepStrictEqual } from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -8,7 +10,13 @@ import * as storage from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import {
+  closeSchedulerExecutionAttemptWithoutEffects,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
+import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
+import { restoreNanoHostSandboxAdmissionIfSafe } from '../runtime/nanohost-harness.js';
+import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-harness-records.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
 import {
@@ -35,6 +43,7 @@ import {
 import {
   currentAdmittedTestNanoHostOwner,
   openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
@@ -299,10 +308,88 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
       byteLength: bytes.length,
     },
   });
-  return { root, coreDb, db, store, pkg, anchor, identity, bytes, source, target };
+  return { root, coreDb, db, store, pkg, anchor, identity, bytes, source, target, readyTarget };
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** Settles original capture metadata without creating a Harness or sending an external command. */
+async function admitRenameSandbox(f: Fixture) {
+  const owner = currentAdmittedTestNanoHostOwner(f.coreDb)!;
+  const original = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    readNanoHostOriginalSandboxBinding(
+      { sqlite },
+      {
+        storageRef: f.identity.storageRef,
+        workSlotRef: f.identity.workSlot,
+        attachmentGeneration: f.identity.attachmentGeneration,
+      }
+    )
+  );
+  if (!original) throw new Error('Rename fixture lacks its admitted original placement.');
+  await acceptWorkspaceCapture(f.db, f.identity, f.source.result, f.source.candidate, f.source);
+  // This attempt has no submitted operation or external receiver. Metadata is not a physical release proof.
+  closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {
+    attemptId: f.anchor.attemptId,
+    noOutstandingEffects: true,
+    cause: 'rename fixture has no external delivery',
+    now: () => timestamp,
+  });
+  const projection = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    sqlite
+      .prepare(
+        'SELECT sandbox_compatibility_key AS sandboxCompatibilityKey, updated_at AS updatedAt FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
+      )
+      .get(original.placement.sandboxRuntimeId)
+  ) as { sandboxCompatibilityKey: string; updatedAt: string };
+  const target = {
+    targetId: f.readyTarget.targetId,
+    identityId: f.readyTarget.identityId,
+    deploymentId: f.readyTarget.deploymentId,
+    connectionGeneration: f.readyTarget.connectionGeneration,
+    physicalEpoch: f.readyTarget.physicalEpoch,
+  };
+  return { owner, original, projection, target };
+}
+
+type RenameSandbox = Awaited<ReturnType<typeof admitRenameSandbox>>;
+
+/** Reads the actual canonical row values after the public lifecycle owner's FULL acknowledgement. */
+function renameDrainStates(f: Fixture, h: RenameSandbox) {
+  return readAdmittedTestNanoHost(f.coreDb, (sqlite) => ({
+    sandbox: sqlite
+      .prepare(
+        'SELECT origin_host_epoch_id AS epoch, drain_state AS drain FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
+      )
+      .get(h.original.placement.sandboxRuntimeId),
+    harnesses: sqlite
+      .prepare(
+        'SELECT drain_state AS drain FROM harness_instance_records WHERE sandbox_runtime_id=? ORDER BY harness_instance_id'
+      )
+      .all(h.original.placement.sandboxRuntimeId),
+  }));
+}
+
+/** Original reversible claim input; this is not a retirement, release or absence proof. */
+function renameDrainInput(f: Fixture, h: RenameSandbox) {
+  return {
+    sandboxRuntimeId: h.original.placement.sandboxRuntimeId,
+    sandboxBindingRef: h.original.sandboxBindingRef,
+    sandboxCompatibilityKey: h.projection.sandboxCompatibilityKey,
+    runtimeTargetId: h.original.retirementTarget.runtimeTargetId,
+    originPhysicalEpoch: h.original.retirementTarget.originHostEpochId,
+    physicalAbsent: false,
+    timestamp: '2026-07-08T00:00:01.000Z',
+    incoming: {
+      workspaceId: f.identity.workspaceId,
+      threadId: f.identity.threadId,
+      turnId: f.identity.turnId,
+      packageSnapshotId: f.identity.packageSnapshotId,
+      backendId: 'nanohost',
+    },
+    bindings: [],
+  };
+}
 
 /** Joins the acknowledged Workspace writer used by attachment and capture publication. */
 async function openNativeWorkspace(db: WorkspaceDb) {
@@ -359,6 +446,107 @@ async function cold(f: Fixture) {
   handles.push(db);
   return db;
 }
+
+it('reads an empty capture-anchor set from the canonical Sandbox baseline without Harness links', async () => {
+  const f = await fixture();
+  const h = await admitRenameSandbox(f);
+  const before = renameDrainStates(f, h);
+  expect(before).toEqual({
+    sandbox: { epoch: f.readyTarget.physicalEpoch, drain: 'draining' },
+    harnesses: [],
+  });
+  let anchors: ReturnType<typeof readNanoHostWorkspaceCaptureAnchors> | undefined;
+  expect(() => {
+    anchors = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+      readNanoHostWorkspaceCaptureAnchors({ sqlite }, h.original.sandboxBindingRef)
+    );
+  }).not.toThrow();
+  expect(anchors).toEqual([]);
+  expect(renameDrainStates(f, h)).toEqual(before);
+});
+
+it('refuses a Harness-free idle Sandbox through the canonical baseline reader without changing its claim', async () => {
+  const f = await fixture();
+  const h = await admitRenameSandbox(f);
+  const input = renameDrainInput(f, h);
+  const before = renameDrainStates(f, h);
+  // #951, p1-a9-rename: the outer client currently erases idle-claim refusals.
+  // Exercise the public Native entry in its required Worker domain on the stopped private root.
+  // Replace this local Worker only after A8 preserves that refusal across its public facade.
+  await shutdownControlStoreWorkerClient();
+  const worker = new Worker(
+    `
+    void (async () => {
+      const { parentPort, workerData } = require('node:worker_threads');
+      const Database = require(workerData.sqliteModule);
+      const [native, db, codecs] = await Promise.all(workerData.modules.map((url) => import(url)));
+      const core = db.openCoreReadDb(workerData.root);
+      const sqlite = new Database(workerData.path, { fileMustExist: true });
+      sqlite.pragma('synchronous = FULL');
+      try {
+        sqlite.transaction(() => native.applyControlHarnessLifecycle(
+          { sqlite }, workerData.input, { coreDb: core, idleSandbox: workerData.authority }
+        )).immediate();
+        parentPort.postMessage({ state: 'accepted' });
+      } catch (error) {
+        parentPort.postMessage(error instanceof codecs.HarnessLifecycleRefusal
+          ? { state: 'refused', message: error.message } : { state: 'failed' });
+      } finally {
+        sqlite.close();
+        core.sqlite.close();
+        parentPort.close();
+      }
+    })();
+  `,
+    {
+      eval: true,
+      workerData: {
+        root: f.root,
+        path: serverStoragePath(f.root, 'nanohost'),
+        sqliteModule: createRequire(import.meta.url).resolve('better-sqlite3'),
+        modules: ['harness-lifecycle-native', 'db', 'harness-lifecycle-codecs'].map(
+          (name) => new URL(`../../dist/storage/${name}.js`, import.meta.url).href
+        ),
+        input: { ...input, kind: 'sandbox.claim-idle-drain' },
+        authority: { target: h.target },
+      },
+    }
+  );
+  const exited = once(worker, 'exit');
+  try {
+    const [result] = await once(worker, 'message');
+    await exited;
+    expect(result).toEqual({
+      state: 'refused',
+      message: 'NanoHost idle Sandbox eviction changed before drain claim.',
+    });
+  } finally {
+    await worker.terminate();
+    await openAdmittedTestNanoHost(f.coreDb);
+  }
+  expect(renameDrainStates(f, h)).toEqual(before);
+});
+
+it('holds an unmatched Sandbox restore through the canonical baseline reader', async () => {
+  const f = await fixture();
+  const h = await admitRenameSandbox(f);
+  const before = renameDrainStates(f, h);
+  const claimedAt = new Date(Date.parse(h.projection.updatedAt) + 1).toISOString();
+  await expect(
+    restoreNanoHostSandboxAdmissionIfSafe(
+      f.coreDb,
+      { sandboxRuntimeId: h.original.placement.sandboxRuntimeId },
+      {
+        write: h.owner.writeIdleHarnessDrain,
+        authority: {
+          target: h.target,
+          rollback: { sandboxBindingRef: h.original.sandboxBindingRef, claimedAt },
+        },
+      }
+    )
+  ).resolves.toBeUndefined();
+  expect(renameDrainStates(f, h)).toEqual(before);
+});
 
 it('accepts original raw capture with Main query-only, exact replay and cold receipt bytes', async () => {
   const f = await fixture();
