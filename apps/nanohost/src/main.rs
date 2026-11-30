@@ -94,7 +94,11 @@ fn is_definite_seed_failure(command: &PolledEffectCommand, error: &str) -> bool 
 /// Only complete create cleanup permits request-scoped failure without ending the Epoch.
 fn is_definite_create_failure(command: &PolledEffectCommand, error: &str) -> bool {
     command.kind == RuntimeEffectKind::CreateSandbox
-        && error == epoch_coordinator::SANDBOX_CREATE_CLEANUP_PROVED_FAILURE
+        && matches!(
+            error,
+            epoch_coordinator::SANDBOX_CREATE_CLEANUP_PROVED_FAILURE
+                | "sandbox original storage binding refused"
+        )
 }
 
 /// Parsed and verified NanoHost outer-session deployment inputs.
@@ -476,6 +480,7 @@ fn execute_effect_command(
                             "leaseId",
                             "packageSnapshotId",
                             "policyIntent",
+                            "placement",
                             "requestId",
                             "sandboxId",
                             "storage",
@@ -539,7 +544,20 @@ fn execute_effect_command(
                 {
                     return Err("sandbox storage targets not writable by policy");
                 }
-                coordinator.prepare_storage(sandbox_id, string("imageDigest")?, storage)?
+                let original = command
+                    .input
+                    .get("placement")
+                    .ok_or("sandbox original storage binding refused")
+                    .and_then(|record| {
+                        crate::openshell_address::OriginalPlacement::from_record(record)
+                            .map_err(|_| "sandbox original storage binding refused")
+                    })?;
+                coordinator.prepare_storage(
+                    sandbox_id,
+                    string("imageDigest")?,
+                    storage,
+                    &original,
+                )?
             } else {
                 Vec::new()
             };

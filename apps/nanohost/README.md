@@ -17,6 +17,8 @@ An ordinary admission refusal or lost allocation reply re-enters the existing re
 
 ## Internal roles
 
+The storage call-through requires the original C1 placement before image inspection or retained mutation. It compares `originHostEpochId` with the executing coordinator's own epoch and pins the original storage ref and writer generation through attach. A stale or mismatched order is a request-local `effect_failed`, not writer-release or absence evidence. The focused `origin_storage_epoch` tests use a real detached association with retained Worker bytes and a genuinely missing association; removing only the epoch comparison makes both mutation controls fail. This check does not authorize first materialization. B4S's separate attachment guard and the Core first-send/closure contract still decide that permission.
+
 These are responsibility boundaries inside one binary, not separate crates, plugins, or public interfaces:
 
 | Role | Module |

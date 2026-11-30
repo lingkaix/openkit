@@ -2630,7 +2630,16 @@ impl EpochCoordinator {
         sandbox_id: &str,
         image_digest: &str,
         request: &StorageAttachmentRequest,
+        original: &crate::openshell_address::OriginalPlacement<'_>,
     ) -> Result<Vec<StorageMount>, &'static str> {
+        // Pin the original claim before image inspection, directory creation or retained writes.
+        // This check grants no first-materialization or release permission.
+        if original.scope.host_epoch != self.physical_epoch()
+            || original.storage_ref != request.storage_ref
+            || original.writer_generation != request.attachment_generation
+        {
+            return Err("sandbox original storage binding refused");
+        }
         #[cfg(test)]
         if let Some(error) = self.fixture_storage_failure {
             return Err(error);
@@ -4474,6 +4483,154 @@ fn terminate_children(children: &mut [Child]) {
 
 #[cfg(test)]
 mod tests {
+    /// Supplies the owned v1 record, not a first-delivery grant.
+    fn origin_storage_record(epoch: &str, storage_ref: &str, generation: u64) -> serde_json::Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "sandboxRuntimeId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
+            "runtimeTargetId": "original-target",
+            "originHostEpochId": epoch,
+            "storageRef": storage_ref,
+            "writerGeneration": generation,
+            "providerGatewayRef": "fixture-gateway",
+            "providerWorkspace": "default",
+            "providerAddress": "nh-keplbp5c6sa3ohuf",
+            "providerMappingVersion": 1,
+            "createAttemptId": "attempt_019af584-1234-7abc-8123-456789abcdef",
+            "createOperationId": "original-create",
+            "createPayloadDigest": format!("sha256:{}", "a".repeat(64)),
+            "createPrincipalRef": "fixture-principal",
+            "createDeadline": "2026-12-01T00:00:00Z",
+            "providerRequestUuid": null,
+            "providerNativeId": null,
+            "releaseProofRef": null,
+        })
+    }
+
+    /// A stale first association must not reach even exclusive directory creation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn origin_storage_epoch_refuses_missing_association_before_creation() {
+        let root =
+            std::env::temp_dir().join(format!("origin-storage-missing-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+        let layout = crate::persistent_volume::tests::stored_layout();
+        let request = crate::persistent_volume::StorageAttachmentRequest {
+            storage_ref: "wst_019af584-1234-7abc-8123-456789abcdef".into(),
+            scope_digest: format!("sha256:{}", "b".repeat(64)),
+            attachment_generation: 1,
+            layout_digest: layout.layout_digest(),
+            targets: vec![crate::persistent_volume::StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: "fresh-volume".into(),
+            }],
+        };
+        coordinator.fixture_storage_layout = Some(layout);
+        let entries = || {
+            let mut entries = std::fs::read_dir(root.join("volumes"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            entries.sort();
+            entries
+        };
+        let before = entries();
+        let record = origin_storage_record(
+            "hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa",
+            &request.storage_ref,
+            1,
+        );
+        let original = crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+        let result = coordinator.prepare_storage(
+            "original-sandbox",
+            &format!("sha256:{}", "a".repeat(64)),
+            &request,
+            &original,
+        );
+        assert_eq!(
+            entries(),
+            before,
+            "stale epoch must not create an association or seed directory"
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "sandbox original storage binding refused"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Uses a real detached retained association to test the receiver before its first write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn origin_storage_epoch_refuses_stale_and_preserves_current_retained_bytes() {
+        use crate::persistent_volume::{StorageAttachmentRequest, StorageTargetBinding};
+        let root =
+            std::env::temp_dir().join(format!("origin-storage-epoch-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+        let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef";
+        let (association, volume) = crate::persistent_volume::tests::stored_association(
+            &coordinator.persistent_volumes,
+            storage_ref,
+            "original-sandbox",
+            1,
+        );
+        std::fs::write(volume.join("sentinel"), b"retained worker bytes").unwrap();
+        coordinator
+            .persistent_volumes
+            .release_writer(&super::WriterAbsenceProof::fixture(Some(
+                "original-sandbox",
+            )))
+            .unwrap();
+        let layout = crate::persistent_volume::tests::stored_layout();
+        let request = StorageAttachmentRequest {
+            storage_ref: storage_ref.into(),
+            scope_digest: format!("sha256:{}", "b".repeat(64)),
+            attachment_generation: 2,
+            layout_digest: layout.layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: format!("{storage_ref}-volume"),
+            }],
+        };
+        coordinator.fixture_storage_layout = Some(layout);
+        let record = |epoch: &str| origin_storage_record(epoch, storage_ref, 2);
+        let before = std::fs::read(association.join("identity.json")).unwrap();
+        let stale = record("hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa");
+        let stale = crate::openshell_address::OriginalPlacement::from_record(&stale).unwrap();
+        let outcome = coordinator.prepare_storage(
+            "original-sandbox",
+            &format!("sha256:{}", "a".repeat(64)),
+            &request,
+            &stale,
+        );
+        assert_eq!(
+            std::fs::read(association.join("identity.json")).unwrap(),
+            before
+        );
+        assert_eq!(
+            outcome.unwrap_err(),
+            "sandbox original storage binding refused"
+        );
+        let current = record(coordinator.physical_epoch());
+        let current = crate::openshell_address::OriginalPlacement::from_record(&current).unwrap();
+        assert!(
+            !coordinator
+                .prepare_storage(
+                    "original-sandbox",
+                    &format!("sha256:{}", "a".repeat(64)),
+                    &request,
+                    &current
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(volume.join("sentinel")).unwrap(),
+            b"retained worker bytes"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Uses real native H2 carriage and the local storage owner, without a deployed host.
     /// The process-global tracer needs an exact-test child so parallel tests cannot add spans or replace its provider.
     /// Keep the complete span count, including incorrectly unparented delivery spans, rather than filtering traces.
