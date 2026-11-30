@@ -83,6 +83,15 @@ describe('schema evolution record envelope', () => {
     ).toThrow();
   });
 
+  it('rejects an unsupported organization owner scope in the common parser and rewriter', () => {
+    const candidate = { ...(envelopeFixture() as object), ownerScope: 'organization' };
+
+    expect(() => parseRecordEnvelope(candidate)).toThrow('Invalid option: expected one of');
+    expect(() =>
+      rewriteRecordEnvelope(candidate, { updatedAt: '2026-07-04T01:00:00.000Z' })
+    ).toThrow('Invalid option: expected one of');
+  });
+
   it('rejects writer-required features that are not in the registry', () => {
     expect(() => assertRegisteredRequiredFeatures(['workspace.mount.telepathy'])).toThrow(
       'Unregistered required feature: workspace.mount.telepathy'
