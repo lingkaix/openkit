@@ -673,6 +673,89 @@ it('A4.5 reopens the original scope and binds only matching native evidence once
   }
 });
 
+/** A held original claim is not authority to reinterpret its session, Thread, layout or carriage. */
+it.each(['session', 'thread', 'layout', 'projection'] as const)(
+  'C2 fences changed %s on a held public create replay',
+  async (changed) => {
+    const f = await admittedPlacementFixture();
+    const input = {
+      agentSessionId: f.command.agentSessionId,
+      runtimeTargetId: f.command.runtimeTargetId,
+      deploymentId: f.command.deploymentId,
+      workspaceId: f.command.workspaceId,
+      threadId: f.command.threadId,
+      responsibleUserId: f.command.responsibleUserId,
+      purpose: f.command.purpose,
+      layout: f.command.layout,
+      now: f.command.now,
+      authorizeContributor: () => true,
+    };
+    const reserved = await createAndReserveWorkerStorageAttachment(f.coreDb, input, f.runtimeOwner);
+    /** Compare all committed holder facts, not only the number of claims. */
+    const snapshot = () => {
+      const sqlite = new Database(f.path, { fileMustExist: true, readonly: true });
+      try {
+        return {
+          bindings: sqlite
+            .prepare('SELECT * FROM worker_storage_bindings ORDER BY storage_ref')
+            .all(),
+          claims: sqlite
+            .prepare('SELECT * FROM sandbox_runtime_records ORDER BY sandbox_runtime_id')
+            .all(),
+          contributors: sqlite
+            .prepare('SELECT * FROM worker_storage_contributors ORDER BY contributor_ref')
+            .all(),
+        };
+      } finally {
+        sqlite.close();
+      }
+    };
+    const before = snapshot();
+    const replay = {
+      ...input,
+      ...(changed === 'session' ? { agentSessionId: testEntityId('as', 'c2-other-session') } : {}),
+      ...(changed === 'thread' ? { threadId: testEntityId('th', 'c2-other-thread') } : {}),
+      ...(changed === 'layout' ? { layout: { ...input.layout, uid: input.layout.uid + 1 } } : {}),
+    };
+    const owner =
+      changed === 'projection'
+        ? {
+            ...f.runtimeOwner,
+            placement: {
+              ...f.runtimeOwner.placement!,
+              projection: {
+                ...f.runtimeOwner.placement!.projection,
+                maxHarnesses: f.runtimeOwner.placement!.projection.maxHarnesses + 1,
+              },
+            },
+          }
+        : f.runtimeOwner;
+    let recovered: unknown;
+    let refusal: unknown;
+    try {
+      recovered = await createAndReserveWorkerStorageAttachment(f.coreDb, replay, owner);
+    } catch (error) {
+      refusal = error;
+    }
+    expect(snapshot()).toEqual(before);
+    expect(
+      recovered,
+      'Conflicting input must not return the current holder as an exact replay.'
+    ).toBeUndefined();
+    expect(refusal).toMatchObject({ code: 'storage_fenced' });
+    await shutdownControlStoreWorkerClient();
+    const admitted = await f.reopen();
+    expect(
+      await createAndReserveWorkerStorageAttachment(f.coreDb, input, {
+        ...f.runtimeOwner,
+        read: admitted.value.owner.read,
+        write: admitted.value.owner.writeStorageAttachment,
+      })
+    ).toEqual(reserved);
+    expect(snapshot()).toEqual(before);
+  }
+);
+
 /** Native evidence must match the saved request even when current handoff defaults and readiness differ. */
 it('A4.5 fences mismatched request evidence for an unknown writer before binding the saved original once', async () => {
   const f = await admittedPlacementFixture();

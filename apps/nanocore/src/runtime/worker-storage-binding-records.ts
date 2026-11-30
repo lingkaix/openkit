@@ -406,6 +406,28 @@ export function reserveWorkerStoragePlacement(
         'Worker storage original create intent does not match.'
       );
     const binding = requireWorkerStorageBinding(owner, original.storageRef);
+    // Only the held arm is handled here; released-predecessor recovery belongs to qualified retirement.
+    if (original.releaseProofRef === null) {
+      const projection = owner.sqlite
+        .prepare(`SELECT sandbox_binding_ref AS sandboxBindingRef,
+        sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
+        sandbox_compatibility_key AS sandboxCompatibilityKey, image_digest AS imageDigest,
+        environment_class AS environmentClass, max_open_sessions AS maxOpenSessions,
+        max_harnesses AS maxHarnesses, max_active_turns AS maxActiveTurns
+        FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+        .get(original.sandboxRuntimeId);
+      if (
+        binding.currentAgentSessionId !== input.agentSessionId ||
+        binding.currentThreadId !== input.threadId ||
+        binding.layoutDigest !==
+          workerStorageLayoutDigest(normalizeWorkerStorageLayout(input.layout)) ||
+        !isDeepStrictEqual(projection, intent.projection)
+      )
+        throw new WorkerStorageBindingError(
+          'storage_fenced',
+          'Worker storage held placement does not match the replay.'
+        );
+    }
     if (binding.workspaceId !== input.workspaceId)
       throw new WorkerStorageBindingError(
         'cross_workspace_forbidden',
