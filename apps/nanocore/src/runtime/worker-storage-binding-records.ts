@@ -1170,9 +1170,8 @@ function activateWorkerStorageInTransaction(
         'Worker storage Create result does not match its original placement and layout.'
       );
     const target = getNanoHostRuntimeTarget(owner, claim.runtimeTargetId);
-    // The target decoder only exposes a physical Epoch on a ready target.
     if (
-      !target ||
+      !target?.ready ||
       !target.freshEmpty ||
       !target.predecessorFenced ||
       target.targetId !== binding.runtimeTargetId ||
