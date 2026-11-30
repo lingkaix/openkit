@@ -117,6 +117,15 @@ export const WorkerStoragePlacementRecordSchema = z.object({
   providerNativeId: identity.nullable(),
   releaseProofRef: identity.nullable(),
 });
+/** Pure storage command members frozen before reservation; not a retained row or authority. */
+export interface WorkerStorageReservationProjection {
+  readonly attachmentGeneration: number;
+  readonly layoutDigest: string;
+  readonly scopeDigest: string;
+  readonly storageRef: string;
+  readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
+}
+
 /** Private Core-to-Native original create facts, not a provider receipt or retry grant. */
 export type WorkerStoragePlacementInput = z.infer<typeof WorkerStoragePlacementInputSchema>;
 /** Original-scope projection consumed by inspection, recovery and the NanoHost adapter. */

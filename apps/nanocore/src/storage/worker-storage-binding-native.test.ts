@@ -22,6 +22,8 @@ import {
   markWorkerStorageAttachmentUnknown,
   markWorkerStoragePurgePending,
   prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+  projectWorkerStorageResult,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   selectWorkerStorageBinding,
@@ -372,6 +374,101 @@ async function admittedPlacementFixture() {
     reopen,
   };
 }
+
+/** Checks advisory projection against actual FULL reservation and original-attempt read-back. */
+it('ASTRA-C1 uses the same plan for fresh and selected Native reservations and reopened results', async () => {
+  for (const selected of [false, true]) {
+    const f = await admittedPlacementFixture();
+    const requestedLayout = {
+      ...f.command.layout,
+      targets: [{ target: '/workspace' }, { target: '/data' }],
+    };
+    const initialWriter = new Database(f.path, { fileMustExist: true });
+    const initial = selected
+      ? createWorkerStorageBinding(
+          { sqlite: initialWriter },
+          {
+            ...f.command,
+            layout: {
+              ...f.command.layout,
+              targets: [{ target: '/obsolete' }, { target: '/workspace' }],
+            },
+          }
+        )
+      : {
+          storageRef: f.storageRef,
+          workspaceId: f.command.workspaceId,
+          attachmentGeneration: 0,
+          targets: [],
+        };
+    const before = [
+      'worker_storage_bindings',
+      'worker_storage_contributors',
+      'sandbox_runtime_records',
+    ].map((table) => initialWriter.prepare(`SELECT * FROM ${table}`).all());
+    const plan = projectWorkerStorageReservation(initial, requestedLayout);
+    const frozenStorage = structuredClone(plan.storage);
+    expect(plan.storage.attachmentGeneration).toBe(1);
+    expect(plan.storage.targets.map(({ target }) => target)).toEqual(['/data', '/workspace']);
+    expect(
+      ['worker_storage_bindings', 'worker_storage_contributors', 'sandbox_runtime_records'].map(
+        (table) => initialWriter.prepare(`SELECT * FROM ${table}`).all()
+      )
+    ).toEqual(before);
+    expect(
+      getWorkerStoragePlacement({ sqlite: initialWriter }, { createAttemptId: f.attempt.attemptId })
+    ).toBeNull();
+    initialWriter.close();
+
+    const { deploymentId: _deployment, ...selectedCommand } = f.command;
+    const fullResult = await f.write(
+      selected
+        ? { ...selectedCommand, kind: 'reserve-existing', layout: requestedLayout }
+        : { ...f.command, layout: requestedLayout }
+    );
+    expect(projectWorkerStorageResult(fullResult)).toEqual(frozenStorage);
+    expect(fullResult).toMatchObject({ state: 'reserved', attachmentGeneration: 1, revision: 2 });
+    await shutdownControlStoreWorkerClient();
+    const reader = new Database(f.path, { fileMustExist: true, readonly: true });
+    try {
+      const original = getWorkerStoragePlacement(
+        { sqlite: reader },
+        { createAttemptId: f.attempt.attemptId }
+      );
+      expect(original).toMatchObject({
+        storageRef: f.storageRef,
+        writerGeneration: 1,
+        releaseProofRef: null,
+      });
+      const binding = getWorkerStorageBinding(
+        { sqlite: reader },
+        { storageRef: original!.storageRef }
+      )!;
+      expect(projectWorkerStorageResult(binding)).toEqual(frozenStorage);
+      expect(binding.targets.filter(({ active }) => active).map(({ target }) => target)).toEqual([
+        '/data',
+        '/workspace',
+      ]);
+      if (selected) {
+        const oldWorkspace = initial.targets.find(({ target }) => target === '/workspace')!;
+        const oldObsolete = initial.targets.find(({ target }) => target === '/obsolete')!;
+        expect(binding.targets.find(({ target }) => target === '/workspace')).toEqual(oldWorkspace);
+        expect(binding.targets.find(({ target }) => target === '/obsolete')).toEqual({
+          ...oldObsolete,
+          active: false,
+        });
+      }
+      expect(reader.prepare('SELECT count(*) AS count FROM sandbox_runtime_records').get()).toEqual(
+        { count: 1 }
+      );
+      expect(
+        reader.prepare('SELECT count(*) AS count FROM worker_storage_contributors').get()
+      ).toEqual({ count: 1 });
+    } finally {
+      reader.close();
+    }
+  }
+});
 
 /** Runs the first A4.1 identity predicate on the admitted Native writer and retained bytes. */
 it('A4.1 retains a Core-issued Sandbox identity on a new association after FULL commit and reopen', async () => {
