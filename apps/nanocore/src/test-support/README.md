@@ -2,7 +2,7 @@
 
 The native TLS and App-replacement peers keep the configured scheduler key distinct from the enrolled Host. They read RuntimeTargets by the scheduler key and assert that each row retains the admitted physical Host; fixture credential replies still return that Host.
 
-This directory owns explicit reusable NanoCore test fixtures and no production behavior.
+This directory owns explicit reusable NanoCore test fixtures and no production behavior. Physical-epoch fixtures, including the prepared lease anchor in `tail-port-a.ts`, use canonical lowercase `hepoch_` UUIDv7 values. Preserve current, stale and different-epoch relationships; request IDs, compatibility keys and digests remain hashes.
 
 ## Boundaries
 

@@ -382,7 +382,7 @@ describe('Core execution candidate discovery', () => {
           },
         });
       });
-      const originPhysicalEpoch = 'e'.repeat(64);
+      const originPhysicalEpoch = 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee';
       const imageDigest = `sha256:${'a'.repeat(64)}`;
       const target = {
         targetId: 'pending-selection-target',

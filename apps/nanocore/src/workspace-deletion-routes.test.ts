@@ -943,7 +943,13 @@ it.each([
              'complete', 'physical-cleaned', ?, ?, ?
            )`
           )
-          .run(workspace.id, 'a'.repeat(64), timestamp, timestamp, timestamp)
+          .run(
+            workspace.id,
+            'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+            timestamp,
+            timestamp,
+            timestamp
+          )
       );
     } else if (blocker === 'idle ready native binding') {
       const suffix = 'deletion_idle_native';
@@ -3305,7 +3311,7 @@ function deletionStorageFixture(
     target_id, identity_id, deployment_id, connection_generation,
     predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
   ) VALUES ('delete-target', 'delete-identity', 'delete-deployment', 1, 1, 1, 1, ?, ?, 1)`)
-    .run('a'.repeat(64), '2026-11-18T00:00:00.000Z');
+    .run('hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa', '2026-11-18T00:00:00.000Z');
   const binding = createWorkerStorageBinding(db, {
     workspaceId: f.workspace.id,
     runtimeTargetId: 'delete-target',

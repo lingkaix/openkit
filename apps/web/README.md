@@ -4,6 +4,8 @@ The OpenKit Web UI is a React SPA that projects stable NanoCore / App API contra
 
 This guide owns the package's local purpose, boundaries, commands, and workflow.
 
+The local simulator e2e fixture admits its synthetic RuntimeTarget through the NanoHost owner with a canonical `hepoch_` UUIDv7. `e2e/_lib/demo-data.ts` retains the current epoch for its first generation and derives a distinct canonical value for each later generation; both startup and restart use this producer. `e2e/_lib/servers.spec.ts` checks the exact initial and restarted values.
+
 ## Boundaries
 
 Thread, Turn, Item and CapabilityCall share the explicit Workspace-or-Server owner defined by [Protocol](../../docs/core/protocol.md#thread-semantics). Workspace UI queries, caches, navigation and predicates use an explicit Workspace owner; Server work supplies no Workspace selector. Operation `workspaceId` parameters remain addressing inputs.

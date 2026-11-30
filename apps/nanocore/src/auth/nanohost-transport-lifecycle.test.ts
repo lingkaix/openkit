@@ -58,7 +58,7 @@ import {
 const IDENTITY = testEntityId('host', 'transport-lifecycle');
 const DEPLOYMENT = testEntityId('dep', 'transport-lifecycle');
 const TARGET = 'target_primary';
-const PHYSICAL_EPOCH = 'a'.repeat(64);
+const PHYSICAL_EPOCH = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
 
 /**
  * Opens a migrated Core database under a unique temp root.

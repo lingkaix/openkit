@@ -68,7 +68,7 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
     });
     await dispatch.readiness!(
       physical,
-      Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+      Buffer.from(JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })),
       target
     );
     const bytes = Buffer.from([0, 255, 128, 13, 10, 42]);

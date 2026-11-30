@@ -211,7 +211,7 @@ const turnId = testEntityId('tu', 'admitted-native-recovery');
 const agentSessionId = testEntityId('as', 'admitted-native-recovery');
 const deploymentId = testEntityId('dep', 'admitted-native-recovery');
 const targetId = 'recovery-target';
-const physicalEpoch = 'a'.repeat(64);
+const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
 const processKeyHash = 'b'.repeat(43);
 const inputRef = 'admitted-recovery-package';
 const bindingRef = 'admitted-recovery-binding';
@@ -519,7 +519,7 @@ it('reopens the original recovery window, refuses changed process authority and 
     input: { ...reconnect.input, reconnectProcessKeyHash: processKeyHash },
   };
   await expect(f.send(exact)).rejects.toThrow('exact reconnect authority');
-  setTargetEpoch('f'.repeat(64));
+  setTargetEpoch('hepoch_019af584-8888-7abc-8123-ffffffffffff');
   await expect(f.send(exact)).rejects.toThrow('exact reconnect authority');
   setTargetEpoch(physicalEpoch);
   await expect(f.send(reconnect)).rejects.toThrow('exact reconnect authority');
@@ -1547,7 +1547,7 @@ it('r1 refuses an absence proof for another backend before entering lifecycle cl
     kind: 'ready',
     observedAt: classifiedAt,
     connectionGeneration: 2,
-    physicalEpoch: 'b'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
@@ -1847,7 +1847,7 @@ it('joins the original orphan Audit after a lost acknowledgement and refuses cha
     kind: 'ready',
     observedAt: classifiedAt,
     connectionGeneration: 2,
-    physicalEpoch: 'b'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
@@ -2198,7 +2198,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
   f.owner.setup((sqlite) =>
     sqlite
       .prepare('UPDATE nanohost_runtime_targets SET connection_generation=2, physical_epoch=?')
-      .run('f'.repeat(64))
+      .run('hepoch_019af584-8888-7abc-8123-ffffffffffff')
   );
   const successor = getNanoHostRuntimeTarget(f.owner, targetId)!;
   await expect(submit(successor)).rejects.toThrow('changed before drain claim');
@@ -3623,7 +3623,7 @@ it('holds contradictory preparation cleanup coordinates and releases the origina
   };
   await expect(release()).resolves.toMatchObject({ state: 'released', fenceRef });
   await contradict({ ...receipt, connectionGeneration: 2 });
-  await contradict({ ...receipt, physicalEpoch: 'e'.repeat(64) });
+  await contradict({ ...receipt, physicalEpoch: 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee' });
   // Move only the independent target. The receipt keeps the original generation and Epoch.
   mutateAdmittedTestNanoHost(core, (sqlite) =>
     sqlite
@@ -3633,8 +3633,12 @@ it('holds contradictory preparation cleanup coordinates and releases the origina
   expect(
     readAdmittedTestNanoHost(core, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, targetId))
   ).toMatchObject({ connectionGeneration: 2, physicalEpoch });
-  await contradict({ ...receipt, physicalEpoch: 'e'.repeat(64) });
-  await contradict({ ...receipt, connectionGeneration: 2, physicalEpoch: 'e'.repeat(64) });
+  await contradict({ ...receipt, physicalEpoch: 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee' });
+  await contradict({
+    ...receipt,
+    connectionGeneration: 2,
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee',
+  });
   setReceipt(receipt);
   await expect(release()).resolves.toMatchObject({ state: 'released', fenceRef });
   const settled = coreRelease(receipt);

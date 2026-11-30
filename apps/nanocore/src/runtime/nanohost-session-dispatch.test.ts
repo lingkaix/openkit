@@ -3288,7 +3288,9 @@ describe('authoritative NanoHost session dispatch', () => {
       expect(authority.connectionGeneration(own)).toBe(1);
       expect(authority.connectionGeneration(foreign)).toBe(1);
       expect(authority.mayCarryWork(foreign)).toBe(true);
-      const body = new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) }));
+      const body = new TextEncoder().encode(
+        JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+      );
       await expect(dispatch.readiness!(foreign, body, target)).rejects.toThrow(
         /physical Host binding/i
       );

@@ -333,7 +333,7 @@ async function createFixture() {
         sqlite
           .prepare(`UPDATE nanohost_runtime_targets SET connection_generation = connection_generation + 1,
             predecessor_fenced = 1, ready = 1, fresh_empty = 1, physical_epoch = ?`)
-          .run('b'.repeat(64))
+          .run('hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb')
       );
     },
     session(): WorkerBackendSessionRecord {
@@ -2912,7 +2912,11 @@ describe('K8b accepted-final readback', () => {
     // (b) After a good inspection: the guarded read compares the original physical session. The
     // origin Epoch is also in the submit placement digest; the backend session id is only in the proof.
     for (const [column, value, restore] of [
-      ['origin_physical_epoch', 'f'.repeat(64), session.originPhysicalEpoch],
+      [
+        'origin_physical_epoch',
+        'hepoch_019af584-8888-7abc-8123-ffffffffffff',
+        session.originPhysicalEpoch,
+      ],
       ['backend_session_id', `${session.backendSessionId}-successor`, session.backendSessionId],
     ] as const) {
       const { backend, calls } = recordingBackend(session);
@@ -3087,7 +3091,7 @@ describe('K8b accepted-final readback', () => {
             .prepare(
               'UPDATE worker_backend_sessions SET origin_physical_epoch=? WHERE attempt_id=?'
             )
-            .run('f'.repeat(64), ATTEMPT_ID);
+            .run('hepoch_019af584-8888-7abc-8123-ffffffffffff', ATTEMPT_ID);
       });
       if (!survives.coreReceipt)
         fixture.coreDb.sqlite
@@ -3731,7 +3735,7 @@ describe('K8b accepted-final readback', () => {
     mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
       sqlite
         .prepare('UPDATE worker_backend_sessions SET origin_physical_epoch = ?')
-        .run('c'.repeat(64))
+        .run('hepoch_019af584-8888-7abc-8123-cccccccccccc')
     );
     await expect(post({ kind: 'finish-cleanup' })).resolves.toMatchObject({ state: 'unavailable' });
     expect(read().proof).toEqual(cleaned.proof);

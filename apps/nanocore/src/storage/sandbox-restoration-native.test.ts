@@ -41,7 +41,7 @@ import { nativeProductScope } from './workspace-file-records.js';
 const roots: string[] = [];
 const handles: (CoreDb | WorkspaceDb)[] = [];
 const timestamp = '2098-08-21T00:00:00.000Z';
-const physicalEpoch = 'e'.repeat(64);
+const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee';
 const sandboxRuntimeId = 'restore-sandbox';
 const sandboxBindingRef = 'restore-sandbox-binding';
 const compatibility = 'a'.repeat(64);
@@ -462,7 +462,8 @@ it.each(['harness', 'sandbox', 'epoch', 'state'] as const)(
           harnessBindingRef:
             changed === 'harness' ? 'other-harness-binding' : 'restore-harness-binding',
           sandboxBindingRef: changed === 'sandbox' ? 'other-sandbox-binding' : sandboxBindingRef,
-          originPhysicalEpoch: changed === 'epoch' ? 'c'.repeat(64) : physicalEpoch,
+          originPhysicalEpoch:
+            changed === 'epoch' ? 'hepoch_019af584-8888-7abc-8123-cccccccccccc' : physicalEpoch,
         },
         f.owner.harnessTurnLifecycle
       )

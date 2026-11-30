@@ -562,7 +562,9 @@ async function faultFixture({
     return { status, body: Buffer.concat(chunks).toString() };
   };
   expect(
-    await post('/api/nanohost/transport/session/readiness', { physicalEpoch: DIGEST })
+    await post('/api/nanohost/transport/session/readiness', {
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+    })
   ).toEqual({ status: 204, body: '' });
   // The real dispatcher requires the exact pending Turn and initiating native command receipt.
   const createdAt = new Date().toISOString();
@@ -856,7 +858,9 @@ async function faultFixture({
       generation = allocated.connectionGeneration;
       client = connectWorker();
       expect(
-        await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'f'.repeat(64) })
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch: 'hepoch_019af584-8888-7abc-8123-ffffffffffff',
+        })
       ).toEqual({ status: 204, body: '' });
     },
     maintenance: () =>
@@ -3316,7 +3320,7 @@ async function bootRefusalFixture() {
     targetId: 'refusal-boot-host',
     deploymentId: 'refusal-deployment',
     identityId: 'refusal-boot-host',
-    physicalEpoch: DIGEST,
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     connectionGeneration: 1,
   };
   await transitionTestNativeRuntimeTargetFields('allocate', coreDb, { ...target, observedAt: NOW });
@@ -3335,7 +3339,7 @@ async function bootRefusalFixture() {
       harnessCompatibilityKey: createHash('sha256').update(harness).digest('hex'),
       harnessInstanceId: `harness-${harness}`,
       imageDigest: `sha256:${DIGEST}`,
-      originPhysicalEpoch: DIGEST,
+      originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
       runtimeTargetId: target.targetId,
       sandboxBindingRef: `sandbox-binding-${key}`,
       sandboxCompatibilityKey: DIGEST,
@@ -3634,7 +3638,7 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
         harnessCompatibilityKey: DIGEST,
         harnessInstanceId: 'harness-refusal-successor',
         imageDigest: `sha256:${DIGEST}`,
-        originPhysicalEpoch: DIGEST,
+        originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         runtimeTargetId: targetId,
         sandboxBindingRef: successor,
         sandboxCompatibilityKey: DIGEST,
@@ -4540,7 +4544,7 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
 
     // The 409 ends the original Host epoch. Model the supervised fresh-empty epoch
     // after the provider has removed the old Sandbox, without inventing a Delete receipt.
-    await connectEpoch('c'.repeat(64), async () => {
+    await connectEpoch('hepoch_019af584-8888-7abc-8123-cccccccccccc', async () => {
       if (cut !== 'before Native FULL') return;
       await expect(
         nanoHostStorage.value.owner.recoverUndeliveredSuccessor(attempt, 'teardown')

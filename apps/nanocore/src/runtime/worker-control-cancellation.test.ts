@@ -219,7 +219,7 @@ async function createFixture() {
      * The NanoHost reconnect after the restart: a new connection generation reports the same target
      * fenced, ready and fresh-empty with a new physical Epoch, which recovery requires before cleanup.
      */
-    async reconnectFreshTarget(physicalEpoch = 'b'.repeat(64)) {
+    async reconnectFreshTarget(physicalEpoch = 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb') {
       const { runtimeTargetId } = launchedBackend(this as Fixture);
       const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, runtimeTargetId)
@@ -1117,7 +1117,7 @@ describe('Core cancellation-only final admission', () => {
             )
             .run(value, backend.attemptId)
         );
-      setOriginEpoch('b'.repeat(64));
+      setOriginEpoch('hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb');
       expect(resolve()).toEqual(rejected);
       setOriginEpoch(backend.originPhysicalEpoch);
       expect(resolve()).toEqual(accepted);
