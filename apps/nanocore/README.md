@@ -1,5 +1,7 @@
 # nanocore
 
+The private NanoHost recovery decoder preserves canonical Host epochs in the original cleanup occurrence and physical receipt, without changing digest request identities or recovery clocks. Run `pnpm --filter @openkit/nanocore exec vitest run src/storage/nanohost-epoch-invalidation.test.ts --maxWorkers=1 -t 'decodes original typed cleanup epochs'` for this decoder regression. Real restart, placement and successor qualification remain open; see the [storage guide](src/storage/README.md).
+
 The NanoHost extension retains original Worker starts in `worker_start_bindings`, keyed by the authorized `session.open` operation ID. Its queue transaction issues a Worker once and its original-key reader preserves placement history after current projections change. Run `pnpm --filter @openkit/nanocore exec vitest run src/runtime/worker-start-bindings.test.ts src/storage/nanohost-store-descriptor.test.ts --maxWorkers=1` for the owner checks. The private poll peer and full production start/receipt qualification remain separate; these owner tests do not prove adapter-open or consumer effect counts.
 
 Knowledge answer integration fixtures must satisfy the accepted answer-sufficiency rule. `knowledge-manager.test.ts` checks a one-term title match and a two-term body match without changing answer assertions. The native Goal fixture asks about the seeded index rather than claiming that an empty notebook contains Goal facts.
