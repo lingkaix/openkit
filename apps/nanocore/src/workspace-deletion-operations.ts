@@ -83,6 +83,7 @@ import {
   isTerminalWorkspaceDeletionRequest,
   listWorkspaceDeletionRequests,
   readWorkspaceDeletionRequest,
+  toBlockedWorkspaceDeletionRequest,
   type WorkspaceDeletionRequestRecord,
   workspaceDeletionStagingRelativePath,
   writeWorkspaceDeletionRequest,
@@ -664,11 +665,10 @@ async function advanceWorkspaceDeletion(input: {
     throw recoveryRequired();
   if (!isCanonicalUserActive(input.coreDb, request.originalOwnerUserId)) {
     if (['requested', 'fenced'].includes(request.phase)) {
-      request = persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        // The existing blocked shape retains the backup ID, but cannot carry a final-cut digest.
-        recoveryBackupManifestDigest: null,
-      });
+      request = writeWorkspaceDeletionRequest(
+        input.dataRoot,
+        toBlockedWorkspaceDeletionRequest(request)
+      );
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         input.workspaceId,
@@ -713,11 +713,7 @@ async function advanceWorkspaceDeletion(input: {
   if (request.phase === 'fenced') {
     const holdRecordIds = deletionHoldRecordIds(input.repositoryWorkspaceDb, input.workspaceId);
     if (holdRecordIds.length > 0) {
-      persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        // The existing blocked shape retains the backup ID, but cannot carry a final-cut digest.
-        recoveryBackupManifestDigest: null,
-      });
+      writeWorkspaceDeletionRequest(input.dataRoot, toBlockedWorkspaceDeletionRequest(request));
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         input.workspaceId,
@@ -816,10 +812,10 @@ async function advanceWorkspaceDeletion(input: {
       throw recoveryRequired();
     const holds = deletionHoldRecordIds(input.repositoryWorkspaceDb, input.workspaceId);
     if (holds.length || !isCanonicalUserActive(input.coreDb, request.originalOwnerUserId)) {
-      request = persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        recoveryBackupManifestDigest: null,
-      });
+      request = writeWorkspaceDeletionRequest(
+        input.dataRoot,
+        toBlockedWorkspaceDeletionRequest(request)
+      );
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         input.workspaceId,
@@ -1367,11 +1363,7 @@ function refuseWorkerStorageDeletion(
       registry.ownerUserId === request.originalOwnerUserId &&
       registry.registryRevision === request.expectedRegistryRevision
     ) {
-      persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        // The existing blocked shape retains the backup ID, but cannot carry a final-cut digest.
-        recoveryBackupManifestDigest: null,
-      });
+      writeWorkspaceDeletionRequest(input.dataRoot, toBlockedWorkspaceDeletionRequest(request));
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         input.workspaceId,

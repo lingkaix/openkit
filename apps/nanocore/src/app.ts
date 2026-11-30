@@ -373,6 +373,7 @@ import {
 import {
   isTerminalWorkspaceDeletionRequest,
   listAllWorkspaceDeletionRequests,
+  toBlockedWorkspaceDeletionRequest,
   writeWorkspaceDeletionRequest,
 } from './workspace-deletion-request.js';
 import { getWorkspaceRegistryLifecycleFact } from './workspace-sharing.js';
@@ -3834,7 +3835,7 @@ export function restoreWorkspaceDeletionMutationAdmission(input: {
       registry.registryRevision === request.expectedRegistryRevision &&
       !isCanonicalUserActive(input.coreDb, request.originalOwnerUserId)
     ) {
-      writeWorkspaceDeletionRequest(input.dataRoot, { ...request, phase: 'blocked' });
+      writeWorkspaceDeletionRequest(input.dataRoot, toBlockedWorkspaceDeletionRequest(request));
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         workspaceId,

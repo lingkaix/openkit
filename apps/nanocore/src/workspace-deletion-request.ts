@@ -122,6 +122,16 @@ export const WorkspaceDeletionRequestRecordSchema = z
 /** Strict durable state owned by one Workspace deletion request. */
 export type WorkspaceDeletionRequestRecord = z.infer<typeof WorkspaceDeletionRequestRecordSchema>;
 
+/** Forms a terminal pre-begin refusal without carrying authority from the unpublished final cut. */
+export function toBlockedWorkspaceDeletionRequest(
+  record: WorkspaceDeletionRequestRecord
+): WorkspaceDeletionRequestRecord {
+  if (record.phase !== 'requested' && record.phase !== 'fenced') {
+    throw new Error('Only a pre-begin deletion request can become blocked.');
+  }
+  return { ...record, phase: 'blocked', recoveryBackupManifestDigest: null };
+}
+
 /** Returns whether a deletion request no longer owns resumable work. */
 export function isTerminalWorkspaceDeletionRequest(
   record: WorkspaceDeletionRequestRecord

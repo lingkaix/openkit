@@ -21,6 +21,7 @@ import {
   parseWorkspaceSharingError,
 } from '../../../packages/core-client/src/index.js';
 import { asApiError } from './api-errors.js';
+import { restoreWorkspaceDeletionMutationAdmission } from './app.js';
 import {
   createOpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
@@ -28,6 +29,8 @@ import {
 import type { AuthVariables } from './auth/middleware.js';
 import { requireAdministratorOperation } from './auth/operation-authorizer.js';
 import { disableCanonicalUser } from './auth/user-lifecycle.js';
+import { runBootPhases } from './bootstrap/phases.js';
+import { createBootId } from './bootstrap/readiness.js';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { FsStore, quickChatWorkspaceIdForUser } from './lib/store.js';
@@ -2278,6 +2281,168 @@ it('terminates a pre-transition deletion request when its owner is disabled in t
     rmSync(dataRoot, { force: true, recursive: true });
   }
 });
+
+it.each(['live reconciliation', 'cold boot'] as const)(
+  'blocks deletion with a final-cut digest when user disable wins before Core begin at %s',
+  async (boundary) => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-delete-before-begin-disable-'));
+    let coreDb = openCoreDb(dataRoot);
+    try {
+      applyMigrations(coreDb);
+      await openAdmittedTestNanoHost(coreDb);
+      const ownerUserId = ensureLocalUser(coreDb);
+      const adminId = testEntityId('usr', 'before-begin-disable-admin');
+      const now = Date.now();
+      coreDb.sqlite
+        .prepare(`INSERT INTO users (
+        id, display_name, email, email_verified, created_at, updated_at, kind, status, disabled_at
+      ) VALUES (?, 'Admin', 'before-begin-admin@example.test', false, ?, ?, 'human', 'active', NULL)`)
+        .run(adminId, now, now);
+      const admin = createOpenKitAccessTokenRecord(coreDb, {
+        expiresAt: '2999-01-01T00:00:00.000Z',
+        ownerUserId: adminId,
+        scope: 'server-admin',
+        workspaceIds: [],
+      });
+      const store = new FsStore({ dataRoot });
+      const workspace = await store.createWorkspace('Disable before deletion begin');
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: workspace.id });
+      const buildApp = (currentStore: FsStore) =>
+        createApp({
+          coreDb,
+          dataRoot,
+          mode: 'server',
+          store: currentStore,
+          turnExecutor: new SimulatedTurnExecutor({ coreDb }),
+          releaseIdentity: {
+            releaseTag: null,
+            sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+          },
+        });
+      let app = buildApp(store);
+      const client = getControlStoreWorkerClient();
+      const requestId = randomUUID();
+      const headers = { authorization: `Bearer ${admin.secret}` };
+      const remove = () =>
+        app.request(
+          ...operationRequest(
+            'workspace.delete',
+            { workspaceId: workspace.id },
+            {
+              headers,
+              body: JSON.stringify({
+                requestId,
+                expectedRegistryRevision: 1,
+                confirmation: `permanently-delete-workspace:${workspace.id}:1`,
+              }),
+            }
+          )
+        );
+      const disable = () =>
+        app.request(
+          ...operationRequest(
+            'user.disable',
+            { targetUserId: ownerUserId },
+            {
+              headers,
+              body: JSON.stringify({ requestId: randomUUID() }),
+            }
+          )
+        );
+      const registry = () =>
+        coreDb.sqlite
+          .prepare('SELECT status, revision FROM workspace_registry WHERE workspace_id=?')
+          .get(workspace.id);
+      const readRequest = () => readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId);
+      const deleteRegistry = client.workspaceDeletion.bind(client);
+      let observedCut: ReturnType<typeof readRequest> | undefined;
+      let disableStatus: number | undefined;
+      const beginBoundary = vi
+        .spyOn(client, 'workspaceDeletion')
+        .mockImplementation(async (...args) => {
+          if (args[1].stage === 'begin' && args[1].workspaceId === workspace.id) {
+            expect(registry()).toEqual({ status: 'active', revision: 1 });
+            const cut = readRequest();
+            expect(cut.phase).toBe('fenced');
+            expect(cut.recoveryBackupManifestDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+            observedCut = cut;
+            if (boundary === 'cold boot') {
+              // Interrupt only live reconciliation, after the public command commits user disable.
+              const close = vi
+                .spyOn(client, 'closeWorkspaceMutations')
+                .mockRejectedValueOnce(
+                  new Error('Injected stop before live deletion reconciliation.')
+                );
+              try {
+                await disable();
+                expect(close).toHaveBeenCalledWith(dataRoot, workspace.id);
+              } finally {
+                close.mockRestore();
+              }
+            } else {
+              disableStatus = (await disable()).status;
+            }
+          }
+          return deleteRegistry(...args);
+        });
+      try {
+        const stopped = await remove();
+        expect(stopped.status).toBe(409);
+      } finally {
+        beginBoundary.mockRestore();
+      }
+      expect(observedCut).toBeDefined();
+      expect(coreDb.sqlite.prepare('SELECT status FROM users WHERE id=?').get(ownerUserId)).toEqual(
+        { status: 'disabled' }
+      );
+      expect(registry()).toEqual({ status: 'active', revision: 1 });
+      if (boundary === 'live reconciliation') {
+        expect(disableStatus).toBe(200);
+      } else {
+        expect(readRequest()).toEqual(observedCut);
+        await shutdownControlStoreWorkerClient();
+        coreDb.sqlite.close();
+        coreDb = openCoreDb(dataRoot);
+        const boot = await runBootPhases({
+          bootId: createBootId(),
+          phases: [
+            {
+              name: 'scheduler-restart-recovery',
+              subsystem: 'scheduler',
+              critical: true,
+              run: () => {
+                restoreWorkspaceDeletionMutationAdmission({ coreDb, dataRoot });
+                return { status: 'ok' };
+              },
+            },
+          ],
+        });
+        expect(boot.outcomes[0]?.outcome).toEqual({ status: 'ok' });
+        expect(boot.readiness).toMatchObject({ overall: 'ready', acceptingProductWork: true });
+        app = buildApp(new FsStore({ dataRoot }));
+      }
+      const blocked = readRequest();
+      expect(blocked).toEqual({
+        ...observedCut,
+        phase: 'blocked',
+        recoveryBackupManifestDigest: null,
+      });
+      const gate = getControlStoreWorkerClient();
+      expect(gate.isWorkspaceMutationClosed(dataRoot, workspace.id, 'capture')).toBe(false);
+      const release = gate.enterWorkspaceMutation(dataRoot, workspace.id);
+      expect(release).not.toBeNull();
+      release?.();
+      const retry = await remove();
+      expect(retry.status).toBe(200);
+      expect(await retry.json()).toMatchObject({ deletion: { phase: 'blocked' } });
+      expect(readRequest()).toEqual(blocked);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  }
+);
 
 it('keeps capture writes fenced when user disable closes a fresh deletion after Core begin', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-delete-begin-disable-owner-'));
