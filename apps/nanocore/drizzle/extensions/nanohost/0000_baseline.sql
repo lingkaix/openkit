@@ -241,6 +241,17 @@ CREATE TABLE `worker_image_settlements` (
       OR (`outcome` = 'failure' AND `image_digest` IS NULL AND `failure_code` = 'effect_failed'))
 );
 --> statement-breakpoint
+CREATE TABLE `worker_start_bindings` (
+	`start_operation_id` text PRIMARY KEY NOT NULL,
+	`worker_id` text NOT NULL,
+	`sandbox_runtime_id` text NOT NULL REFERENCES `sandbox_runtime_records`(`sandbox_runtime_id`) ON DELETE RESTRICT,
+	`agent_session_id` text NOT NULL,
+	`work_slot_ref` text NOT NULL,
+	`schema_version` integer DEFAULT 1 NOT NULL
+);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `worker_start_bindings_worker_idx` ON `worker_start_bindings` (`worker_id`);
+--> statement-breakpoint
 CREATE TABLE `worker_storage_bindings` (
 	`storage_ref` text PRIMARY KEY NOT NULL,
 	`sandbox_id` text NOT NULL,
