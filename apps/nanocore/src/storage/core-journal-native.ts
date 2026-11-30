@@ -299,7 +299,11 @@ export function applyControlCoreImageResult(
     throw new CoreJournalRefusal('Image result requires the Core writer transaction.');
   requireCoreImageTarget(target, nanoHost);
   const occurrence = readCoreImageAcquisitionRef(db, settlement.requestId);
-  if (!occurrence) throw new CoreJournalRefusal('Original image invocation is unavailable.');
+  if (!occurrence)
+    throw new CoreJournalRefusal(
+      'Original image invocation is unavailable.',
+      'image_result_conflict'
+    );
   if (!isDeepStrictEqual(occurrence, ref))
     throw new CoreJournalRefusal('Original image invocation conflicts.', 'image_result_conflict');
   const original = readExecutionJournalInvocation(db, ref);
