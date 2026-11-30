@@ -2975,6 +2975,172 @@ mod tests {
 
     /// Drives production admission, reconnect, readiness, and member supervision over loopback.
     #[tokio::test]
+    async fn post_admission_core_outage_over_300s_preserves_nanohost_epoch() {
+        use crate::credential_slots::{
+            CredentialSlot, SlotPairPaths, SlotWriteMaterial, write_credential_slot,
+        };
+        use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
+        use crate::nanocore_session::{
+            OuterSessionDisposition, TlsTrustMaterial, prepare_verified_session_transport,
+        };
+        use tokio::net::{TcpListener, TcpStream};
+
+        // Only synthetic fixture files and loopback sockets are used; no deployed backend starts.
+        struct FixtureRoot(std::path::PathBuf);
+        impl Drop for FixtureRoot {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let root = FixtureRoot(std::env::temp_dir().join(format!(
+            "nanohost-outage-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
+        let mut environment = valid_nanohost_environment();
+        environment.insert(
+            "OPENKIT_NANOHOST_NANOCORE_RENDEZVOUS_URL".into(),
+            url.clone(),
+        );
+        let slot_paths = SlotPairPaths {
+            slot_a_secret: root.0.join("token-a"),
+            slot_a_companion: root.0.join("token-a-meta"),
+            slot_b_secret: root.0.join("token-b"),
+            slot_b_companion: root.0.join("token-b-meta"),
+        };
+        let selection_context = super::CredentialSelectionContext {
+            identity_id: environment["OPENKIT_NANOHOST_IDENTITY_ID"].clone(),
+            deployment_id: environment["OPENKIT_NANOHOST_DEPLOYMENT_ID"].clone(),
+        };
+        write_credential_slot(
+            &slot_paths,
+            CredentialSlot::A,
+            &SlotWriteMaterial {
+                token_id: "outage-fixture".into(),
+                issuance_generation: 1,
+                identity_id: selection_context.identity_id.clone(),
+                deployment_id: selection_context.deployment_id.clone(),
+                secret: "okt_FAKE_be33".into(),
+            },
+        )
+        .unwrap();
+        let inputs = super::NanoHostSessionInputs {
+            rebuild_marker: root.0.join("fence-started"),
+            transport: prepare_verified_session_transport(&url, &TlsTrustMaterial::Platform)
+                .unwrap(),
+            rendezvous_url: url,
+            slot_paths,
+            selection_context,
+        };
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        let physical_epoch = coordinator.physical_epoch().to_string();
+        let reports = coordinator.fixture_invalidation_reports(&root.0);
+        let members = coordinator.fixture_invalidation_requester();
+        let (observations, mut observed) = tokio::sync::mpsc::unbounded_channel();
+
+        let host = super::run_sessions(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(host);
+        let (socket, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before admission: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let peer = tokio::spawn(admitted_loopback_core_peer(socket, 1, observations.clone()));
+        let first = tokio::select! {
+            result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
+            observation = tokio::time::timeout(Duration::from_secs(5), observed.recv()) => observation.unwrap().unwrap(),
+        };
+        assert_eq!(first, (1, physical_epoch.clone()));
+        drop(listener);
+        peer.abort();
+        assert!(peer.await.unwrap_err().is_cancelled());
+        assert!(
+            TcpStream::connect(address).await.is_err(),
+            "Core endpoint must refuse connections"
+        );
+
+        tokio::time::pause();
+        // Yield while polling the real loop so it observes close/refusal and installs its retry timer.
+        for _ in 0..200 {
+            tokio::select! {
+                biased;
+                result = &mut host => panic!("Host ended during outage: {}", result.unwrap_err()),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        tokio::time::advance(Duration::from_secs(301)).await;
+        for _ in 0..200 {
+            tokio::select! {
+                biased;
+                result = &mut host => panic!("Host ended beyond the aggregate deadline: {}", result.unwrap_err()),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(
+            observed.try_recv().is_err(),
+            "Host must stay non-ready during refusal"
+        );
+        tokio::time::resume();
+
+        let listener = TcpListener::bind(address).await.unwrap();
+        let (socket, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before successor: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
+        };
+        let peer = tokio::spawn(admitted_loopback_core_peer(socket, 2, observations));
+        let successor = tokio::select! {
+            result = &mut host => panic!("Host ended before successor readiness: {}", result.unwrap_err()),
+            observation = tokio::time::timeout(Duration::from_secs(5), observed.recv()) => observation.unwrap().unwrap(),
+        };
+        assert_eq!(successor, (2, physical_epoch));
+        assert!(
+            observed.try_recv().is_err(),
+            "only one successor becomes ready"
+        );
+        tokio::select! {
+            result = &mut host => panic!("Host ended after successor readiness: {}", result.unwrap_err()),
+            extra = tokio::time::timeout(Duration::from_millis(20), listener.accept()) => assert!(extra.is_err(), "only one physical successor connection"),
+        }
+        members.send(Some(EpochFault::MemberExited(None))).unwrap();
+        let terminal = tokio::time::timeout(Duration::from_secs(5), &mut host)
+            .await
+            .unwrap()
+            .unwrap_err();
+        let super::NanoHostRunFailure::OuterSession(terminal) = terminal else {
+            panic!("expected classified member failure")
+        };
+        assert_eq!(terminal.disposition(), OuterSessionDisposition::Terminal);
+        assert_eq!(terminal.reason(), "nanohost epoch member failed");
+        let reports = std::fs::read_dir(reports)
+            .unwrap()
+            .map(|entry| {
+                serde_json::from_slice::<serde_json::Value>(
+                    &std::fs::read(entry.unwrap().path()).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["trigger"], "member-exit");
+        assert_eq!(reports[0]["complete"], true);
+        assert_eq!(
+            reports[0]["fields"]["readiness"],
+            "last_succeeded=core-acknowledgement"
+        );
+        peer.abort();
+        assert!(peer.await.unwrap_err().is_cancelled());
+    }
+
+    /// Drives production admission, reconnect, readiness, and member supervision over loopback.
+    #[tokio::test]
+    #[ignore = "explicit qualification: privileged disposable executor"]
     async fn a2_2_post_admission_core_outage_over_300s_preserves_nanohost_epoch() {
         use crate::credential_slots::{
             CredentialSlot, SlotPairPaths, SlotWriteMaterial, write_credential_slot,
