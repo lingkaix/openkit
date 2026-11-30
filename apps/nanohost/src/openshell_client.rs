@@ -2697,6 +2697,8 @@ pub(crate) mod tests {
         Original = 1,
         ForeignEpoch = 2,
         ForeignNative = 3,
+        /// Changes only the full incarnation label on the observed original object.
+        ForeignIncarnation = 4,
     }
 
     /// Readiness is published only after the sole managed mTLS client receives its own healthy reply.
@@ -3197,9 +3199,16 @@ pub(crate) mod tests {
         let workspace = original
             .and_then(|claim| claim["providerWorkspace"].as_str())
             .unwrap_or("original-workspace");
-        let incarnation = original
+        let original_incarnation = original
             .and_then(|claim| claim["sandboxRuntimeId"].as_str())
             .unwrap_or("sbxi_019af584-1234-7abc-8123-456789abcdef");
+        let incarnation = match (case, original_incarnation) {
+            ("incarnation-foreign-incarnation", "sbxi_019af584-1234-7abc-8123-456789abcdee") => {
+                "sbxi_019af584-1234-7abc-8123-456789abcdef"
+            }
+            ("incarnation-foreign-incarnation", _) => "sbxi_019af584-1234-7abc-8123-456789abcdee",
+            _ => original_incarnation,
+        };
         let label = |key: &str, value: &str| {
             fixture_proto_field(
                 0x22,
@@ -3549,6 +3558,7 @@ pub(crate) mod tests {
                                 match materialization {
                                     2 => "incarnation-foreign-epoch",
                                     3 => "incarnation-foreign-native",
+                                    value if value == GatewayObservation::ForeignIncarnation as u8 => "incarnation-foreign-incarnation",
                                     _ => case,
                                 }
                             } else { case };
