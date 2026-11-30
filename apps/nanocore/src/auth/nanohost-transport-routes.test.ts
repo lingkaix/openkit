@@ -1521,6 +1521,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-decommission-orphan-'));
     const slotRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-decommission-orphan-slots-'));
     const coreDb = openCoreDb(dataRoot);
+    const targetId = 'orphan-decommission-scheduler';
 
     try {
       applyMigrations(coreDb);
@@ -1556,7 +1557,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         nanohostTransportSessionAuthority: authority,
         nanoHostStorage,
         enableNanoHostEnrollment: true,
-        openKitConfig: { nanohost: config },
+        openKitConfig: { nanohost: { ...config, identityId: targetId } },
       });
 
       expect(
@@ -1579,7 +1580,8 @@ describe('NanoHost transport App API safe-sink routes', () => {
         body: JSON.stringify({}),
       });
       expect(admission.status).toBe(401);
-      expect(authority.authoritativeGeneration(config.identityId)).toBeNull();
+      expect(token.record.ownerNanoHostIdentityId === targetId).toBe(false);
+      expect(authority.authoritativeGeneration(token.record.ownerNanoHostIdentityId)).toBeNull();
       expect(
         nativeFixtures.get(coreDb)!.sqlite.prepare('SELECT * FROM nanohost_runtime_targets').all()
       ).toEqual([]);
