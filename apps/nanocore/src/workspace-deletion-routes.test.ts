@@ -749,6 +749,148 @@ it.each(['before request creation', 'after Core begin'] as const)(
   }
 );
 
+it('reopens only the exact orphaned capture fence when a blocked deletion is retried', async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-blocked-deletion-freeze-'));
+  const coreDb = openCoreDb(dataRoot);
+  const originalList = deletionRequestOwner.listWorkspaceDeletionRequests;
+  const originalWrite = deletionRequestOwner.writeWorkspaceDeletionRequest;
+  const requestList = vi.spyOn(deletionRequestOwner, 'listWorkspaceDeletionRequests');
+  const phaseWrite = vi.spyOn(deletionRequestOwner, 'writeWorkspaceDeletionRequest');
+  try {
+    applyMigrations(coreDb);
+    await openAdmittedTestNanoHost(coreDb);
+    const ownerUserId = ensureLocalUser(coreDb);
+    const store = new FsStore({ dataRoot });
+    const workspace = await store.createWorkspace('Blocked deletion freeze');
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: workspace.id });
+    const app = createApp({
+      coreDb,
+      dataRoot,
+      mode: 'local',
+      store,
+      turnExecutor: new SimulatedTurnExecutor({ coreDb }),
+      releaseIdentity: {
+        releaseTag: null,
+        sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+      },
+    });
+    const client = getControlStoreWorkerClient();
+    const requestId = randomUUID();
+    const origin = { deletionRequestId: requestId, revision: 1 };
+    const remove = (id = requestId) =>
+      app.request(
+        ...operationRequest(
+          'workspace.delete',
+          { workspaceId: workspace.id },
+          {
+            body: JSON.stringify({
+              confirmation: `permanently-delete-workspace:${workspace.id}:1`,
+              expectedRegistryRevision: 1,
+              requestId: id,
+            }),
+          }
+        )
+      );
+    const originalRead = client.readAdmittedNanoHost.bind(client);
+    let blockedWritten = false;
+    const ledgerRead = vi
+      .spyOn(client, 'readAdmittedNanoHost')
+      .mockImplementation((root, query) => {
+        if (
+          root === dataRoot &&
+          originalList(root, workspace.id).some((r) => r.requestId === requestId)
+        )
+          throw new Error('Injected Worker storage ledger read failure after request creation.');
+        return originalRead(root, query);
+      });
+    phaseWrite.mockImplementation((root, record) => {
+      const written = originalWrite(root, record);
+      if (record.requestId === requestId && record.phase === 'blocked') {
+        blockedWritten = true;
+        throw new Error('Injected failure after the real blocked request write.');
+      }
+      return written;
+    });
+    requestList.mockImplementation((root, workspaceId) => {
+      if (root === dataRoot && workspaceId === workspace.id && blockedWritten)
+        throw new Error('Injected final deletion request listing failure.');
+      return originalList(root, workspaceId);
+    });
+    try {
+      const failed = await remove();
+      expect(failed.status).toBe(409);
+      expect(await failed.text()).toBe(
+        await asApiError(
+          'Workspace deletion state requires operator recovery.',
+          'recovery_required',
+          409
+        ).text()
+      );
+    } finally {
+      ledgerRead.mockRestore();
+      requestList.mockRestore();
+      phaseWrite.mockRestore();
+    }
+    expect(blockedWritten).toBe(true);
+    const blocked = readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId);
+    expect(blocked.phase).toBe('blocked');
+    expect(
+      coreDb.sqlite
+        .prepare('SELECT status, revision FROM workspace_registry WHERE workspace_id=?')
+        .get(workspace.id)
+    ).toEqual({ status: 'active', revision: 1 });
+    expect(client.isWorkspaceMutationClosed(dataRoot, workspace.id)).toBe(true);
+    expect(client.isWorkspaceCaptureActive(dataRoot, workspace.id)).toBe(false);
+    const expectBlockedRetry = async () => {
+      const retried = await remove();
+      expect(retried.status).toBe(200);
+      expect(await retried.json()).toMatchObject({ deletion: { phase: 'blocked' } });
+      expect(readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId)).toEqual(blocked);
+    };
+    await expectBlockedRetry();
+    const releaseMutation = client.enterWorkspaceMutation(dataRoot, workspace.id);
+    expect(releaseMutation).not.toBeNull();
+    releaseMutation?.();
+
+    client.restoreWorkspaceRecoveryClosed(dataRoot, workspace.id, origin);
+    const live = client.tryResumeWorkspaceRecovery(dataRoot, workspace.id, origin, () => []);
+    if (live.status !== 'frozen') throw new Error('Expected a live same-origin freeze.');
+    try {
+      await expectBlockedRetry();
+      expect(client.ownsWorkspaceFreeze(dataRoot, workspace.id, live)).toBe(true);
+    } finally {
+      live.release();
+    }
+    for (const other of [
+      { ...origin, revision: 2 },
+      { ...origin, deletionRequestId: randomUUID() },
+    ]) {
+      client.restoreWorkspaceRecoveryClosed(dataRoot, workspace.id, other);
+      await expectBlockedRetry();
+      const protectedFreeze = client.tryResumeWorkspaceRecovery(
+        dataRoot,
+        workspace.id,
+        other,
+        () => []
+      );
+      if (protectedFreeze.status !== 'frozen')
+        throw new Error('Expected the other origin to remain fenced.');
+      protectedFreeze.release();
+    }
+    client.restoreWorkspaceRecoveryClosed(dataRoot, workspace.id, origin);
+    await expectBlockedRetry();
+    const fresh = await remove(randomUUID());
+    expect(fresh.status).toBe(200);
+    expect(await fresh.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
+  } finally {
+    requestList.mockRestore();
+    phaseWrite.mockRestore();
+    coreDb.sqlite.close();
+    await shutdownControlStoreWorkerClient();
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
 it('keeps every durable legal-hold schema in the deletion-owner inventory', () => {
   const repositoryRoot = join(import.meta.dirname, '..', '..', '..');
   const schemaRoots = [

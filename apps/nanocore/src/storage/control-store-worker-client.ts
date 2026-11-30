@@ -1558,6 +1558,27 @@ class ControlStoreWorkerClient {
     state.captureClosed = { owner: null, origin: Object.freeze({ ...origin }) };
   }
 
+  /** Clears only the ownerless capture fence of a deletion that the caller proved blocked. */
+  public reopenBlockedWorkspaceDeletion(
+    dataRoot: string,
+    workspaceId: string,
+    origin: Extract<WorkspaceRecoveryFreezeOrigin, { deletionRequestId: string }>
+  ): void {
+    const scope = this.workspaceMutations(dataRoot);
+    const state = scope.gates.get(workspaceId);
+    const closure = state?.captureClosed;
+    if (
+      state &&
+      !state.closed &&
+      state.admitted === 0 &&
+      closure?.owner === null &&
+      !closure.preparing &&
+      isDeepStrictEqual(closure.origin, origin)
+    ) {
+      this.reopenScope(scope, workspaceId, 'capture');
+    }
+  }
+
   /** Gives the same closure a live owner; a resumed release restores its prior exclusion. */
   private ownFreeze(
     scope: WorkspaceMutationScope,

@@ -579,6 +579,14 @@ async function advanceWorkspaceDeletion(input: {
   let request = selectDeletionRequest(input)!;
   if (request.phase === 'blocked') {
     requireActiveBlockedRegistry(input.coreDb, request);
+    getControlStoreWorkerClient().reopenBlockedWorkspaceDeletion(
+      input.dataRoot,
+      request.workspaceId,
+      {
+        deletionRequestId: request.requestId,
+        revision: request.expectedRegistryRevision,
+      }
+    );
     return { body: deletionResponse(request), status: 200 };
   }
   if (request.phase === 'cleaned') {
