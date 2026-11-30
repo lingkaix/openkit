@@ -1971,7 +1971,7 @@ it.each(['read', 'liveness'] as const)(
   }
 );
 
-it.each(['matching', 'ack-mismatch', 'post-stale'] as const)(
+it.each(['matching', 'ack-mismatch', 'post-stale', 'name-mismatch'] as const)(
   'prepares original Create before real Native reservation and holds on %s',
   async (mode) => {
     const coreDb = await createFactoryCoreDb();
@@ -2023,6 +2023,21 @@ it.each(['matching', 'ack-mismatch', 'post-stale'] as const)(
       createDeadline: string;
       projection: storageOwners.WorkerStoragePlacementInput['projection'];
     }[] = [];
+    const readOriginal = attachmentModule.readOriginalWorkerStorageAttachment;
+    const originalReader = vi
+      .spyOn(attachmentModule, 'readOriginalWorkerStorageAttachment')
+      .mockImplementation((owner, attemptId) => {
+        const original = readOriginal(owner, attemptId);
+        if (mode !== 'name-mismatch' || !original) return original;
+        // P, its digest and the actual Native row stay unchanged; corrupt only read-side address carriage.
+        return {
+          ...original,
+          placement: {
+            ...original.placement,
+            providerAddress: `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(0, 16)}`,
+          },
+        };
+      });
     // Run the real Native owner. Corrupt only the returned ACK or invalidate the captured read after preparation.
     const reservationPort = vi
       .spyOn(attachmentModule, 'createAndReserveWorkerStorageAttachment')
@@ -2059,18 +2074,35 @@ it.each(['matching', 'ack-mismatch', 'post-stale'] as const)(
       });
     const effect = fixture.sessionDispatch.effect.bind(fixture.sessionDispatch);
     let proposedCreate: NanoHostSessionEffectRequest | undefined;
+    const outgoingNames: { matchesCorrelation: boolean; matchesOriginal: boolean }[] = [];
     const receiver = vi
       .spyOn(fixture.sessionDispatch, 'effect')
       .mockImplementation(async (...args) => {
         const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
         if (request.kind === 'sandbox.create') {
           proposedCreate = request;
+          const original = request.input!.placement as {
+            sandboxRuntimeId: string;
+            providerAddress: string;
+          };
+          const { workerStorageProviderAddress } = await import(
+            './worker-storage-binding-records.js'
+          );
+          outgoingNames.push({
+            matchesCorrelation:
+              original.providerAddress ===
+              `nh-${preparations[0]!.projection.sandboxCompatibilityKey.slice(0, 16)}`,
+            matchesOriginal:
+              original.providerAddress === workerStorageProviderAddress(original.sandboxRuntimeId),
+          });
+          expect(Object.hasOwn(request.input!, 'sandboxId')).toBe(false);
           throw new Error('Controlled paired Create receiver boundary.');
         }
         return effect(...args);
       });
     onTestFinished(async () => {
       receiver.mockRestore();
+      originalReader.mockRestore();
       reservationPort.mockRestore();
       await fixture.restore();
       await shutdownControlStoreWorkerClient();
@@ -2096,13 +2128,21 @@ it.each(['matching', 'ack-mismatch', 'post-stale'] as const)(
       candidateAgentSessionId: agentSessionId,
     });
     const postRefusal =
-      mode === 'post-stale'
+      mode === 'post-stale' || mode === 'name-mismatch'
         ? await admission.then(
             () => null,
             (error: unknown) => error
           )
         : null;
-    if (mode !== 'post-stale')
+    if (mode === 'name-mismatch') {
+      expect(outgoingNames.some((name) => name.matchesCorrelation)).toBe(false);
+      expect(outgoingNames).toHaveLength(0);
+      expect(proposedCreate).toBeUndefined();
+      expect(String(postRefusal)).toContain(
+        'Sandbox Create requires only its original incarnation-bound placement address.'
+      );
+    }
+    if (mode !== 'post-stale' && mode !== 'name-mismatch')
       await expect(admission).rejects.toThrow(
         mode === 'matching'
           ? 'Controlled paired Create receiver boundary.'
@@ -2120,10 +2160,7 @@ it.each(['matching', 'ack-mismatch', 'post-stale'] as const)(
       readonly: true,
     });
     try {
-      const original = attachmentModule.readOriginalWorkerStorageAttachment(
-        { sqlite: reader },
-        attemptId
-      );
+      const original = readOriginal({ sqlite: reader }, attemptId);
       if (mode === 'post-stale') {
         expect(original).toBeNull();
         expect(
@@ -2160,9 +2197,10 @@ it.each(['matching', 'ack-mismatch', 'post-stale'] as const)(
             .get(original!.placement.sandboxRuntimeId)
         ).toEqual(preparations[0]!.projection);
         expect(original!.binding.contributors).toHaveLength(1);
-        expect(original!.binding.state).toBe(mode === 'matching' ? 'unknown' : 'reserved');
-        if (mode === 'matching') {
-          expect(proposedCreate).toBeDefined();
+        expect(original!.binding.state).toBe(
+          mode === 'matching' || mode === 'name-mismatch' ? 'unknown' : 'reserved'
+        );
+        if (mode === 'matching' || mode === 'name-mismatch') {
           const harnessRecords = await import('./nanohost-harness-records.js');
           const placementProjection = preparations[0]!.projection;
           const harnessInput = {
@@ -2201,7 +2239,12 @@ it.each(['matching', 'ack-mismatch', 'post-stale'] as const)(
           ).toEqual({
             count: 0,
           });
+        }
+        if (mode === 'matching') {
+          expect(proposedCreate).toBeDefined();
+          expect(outgoingNames).toEqual([{ matchesCorrelation: false, matchesOriginal: true }]);
           const { placement, ...ordinary } = proposedCreate!.input!;
+          expect(Object.hasOwn(ordinary, 'sandboxId')).toBe(false);
           const { stableNanoHostEffectJson } = await import('./nanohost-effect-identity.js');
           expect(placement).toEqual(original!.placement);
           expect(ordinary.storage).toEqual(preparations[0]!.storage);
