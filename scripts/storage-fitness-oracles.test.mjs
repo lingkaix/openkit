@@ -86,6 +86,29 @@ test('signed partition names the 56 live tables and 2 retired tables', () => {
   assert.equal(new Set([...live, ...RETIRED_TABLES]).size, 58);
 });
 
+test('partition oracle assigns the approved original-start relation to NanoHost, not Kernel', () => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const nanoHost = evaluatePartition(root).owners.find((owner) => owner.id === 'nanohost');
+  assert.deepEqual(nanoHost.extra, [], 'register 052 worker_start_bindings must not be extra');
+  assert.deepEqual(nanoHost.missing, []);
+  assert.deepEqual(nanoHost.applyErrors, []);
+  assert.equal(nanoHost.expectedMoved, 15);
+  assert.equal(nanoHost.verdict, 'PASS');
+
+  withRoot((fixtureRoot) => {
+    writeSignedJournals(fixtureRoot, {
+      kernel: [...KERNEL_TABLES, 'worker_start_bindings'],
+    });
+    const kernel = evaluatePartition(fixtureRoot).owners.find((owner) => owner.id === 'kernel');
+    assert.equal(kernel.verdict, 'FAIL');
+    assert.ok(
+      kernel.misplaced.some(
+        (row) => row.table === 'worker_start_bindings' && row.owner === 'nanohost'
+      )
+    );
+  });
+});
+
 test('partition oracle passes a signed fixture and fails a misplaced table', () => {
   withRoot((root) => {
     writeSignedJournals(root);
