@@ -682,7 +682,7 @@ fn stock_consumer_binds_original_gateway_before_connection() {
                 let result = if reopened {
                     provider.inspect_incarnation(&bound).await.map(|observed| observed.unwrap().id)
                 } else {
-                    provider.create_incarnation(&bound, "first-create", SandboxSpec { image:Some("fixture-image".into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], Instant::now() + Duration::from_secs(120)).await.map(|observed| observed.id)
+                    provider.create_incarnation(&bound, "first-create", SandboxSpec { image:Some("fixture-image".into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], Instant::now() + Duration::from_secs(120), None).await.map(|observed| observed.id)
                 };
                 assert_eq!(result, Ok("native-id".into()), "stock consumer must bind its original Gateway before installing or connecting the SDK transport");
                 assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>(), if reopened { vec!["Health", "GetSandbox"] } else { vec!["Health", "CreateSandbox", "GetSandbox"] });
@@ -742,7 +742,15 @@ async fn stock_environment_provider_v1_address() {
         assert_eq!(bound.name(), "nh-keplbp5c6sa3ohuf");
         let result = fixture
             .provider
-            .create_incarnation(&bound, "first-create", spec(), policy(), &[], deadline())
+            .create_incarnation(
+                &bound,
+                "first-create",
+                spec(),
+                policy(),
+                &[],
+                deadline(),
+                None,
+            )
             .await
             .unwrap();
         // Drop the successful application-side reply before reopening the SDK
@@ -765,7 +773,15 @@ async fn stock_environment_provider_v1_address() {
         let bound = BoundAddress::from_rows(scope, &mut rows, &second).unwrap();
         reopened
             .provider
-            .create_incarnation(&bound, "first-create", spec(), policy(), &[], deadline())
+            .create_incarnation(
+                &bound,
+                "first-create",
+                spec(),
+                policy(),
+                &[],
+                deadline(),
+                None,
+            )
             .await
             .unwrap()
     };

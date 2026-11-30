@@ -14,6 +14,15 @@ pub(crate) const EPOCH_LABEL: &str = "openkit.dev/hepoch";
 /// Frozen adapter mapping advertised by the actual provider bootstrap, never a negotiated version.
 pub(crate) const PROVIDER_MAPPING_VERSION: u8 = 1;
 
+/// Accepts the stock no-UUID path or an original nonzero hyphenated UUID without changing its spelling.
+pub(crate) fn valid_provider_request_uuid(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        uuid::Uuid::parse_str(value).is_ok_and(|uuid| {
+            !uuid.is_nil() && uuid.hyphenated().to_string().eq_ignore_ascii_case(value)
+        })
+    })
+}
+
 /// A physical locator is never authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AddressError {
@@ -135,11 +144,7 @@ impl<'a> OriginalPlacement<'a> {
                             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                 })
             || original.deadline.parse::<prost_types::Timestamp>().is_err()
-            || original.request_uuid.is_some_and(|value| {
-                !uuid::Uuid::parse_str(value).is_ok_and(|uuid| {
-                    !uuid.is_nil() && uuid.hyphenated().to_string().eq_ignore_ascii_case(value)
-                })
-            })
+            || !valid_provider_request_uuid(original.request_uuid)
         {
             return Err(AddressError::Conflict);
         }

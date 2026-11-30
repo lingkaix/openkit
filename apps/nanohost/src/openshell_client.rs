@@ -2141,8 +2141,8 @@ impl NanoHostOpenShellClient {
         Ok(Some(observed))
     }
 
-    /// Submits the already-authorized original create once; redelivery only inspects its original address.
-    /// Late readiness stays Unknown and retains the admission under its original deadline.
+    /// Submits the already-authorized original Create once with its exact nullable SDK UUID; redelivery only inspects its original address. Late readiness stays Unknown and retains the admission under its original deadline.
+    #[allow(clippy::too_many_arguments)] // Keep original UUID explicit without a second request/envelope owner.
     pub(crate) async fn create_incarnation(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -2151,13 +2151,17 @@ impl NanoHostOpenShellClient {
         policy: SandboxPolicy,
         mounts: &[StorageMount],
         deadline: tokio::time::Instant,
+        original_request_uuid: Option<&str>,
     ) -> Result<SandboxRef, AddressError> {
+        if !crate::openshell_address::valid_provider_request_uuid(original_request_uuid) {
+            return Err(AddressError::Conflict);
+        }
         bound.create_labels(original_intent, &mut spec.labels)?;
         if spec.name.is_some() {
             return Err(AddressError::Conflict);
         }
         let client = self.incarnation_client(bound.scope())?;
-        let request = Self::sandbox_create_request(
+        let mut request = Self::sandbox_create_request(
             spec,
             policy,
             mounts,
@@ -2165,6 +2169,8 @@ impl NanoHostOpenShellClient {
             bound.scope().workspace,
         )
         .map_err(|_| AddressError::Conflict)?;
+        // This is the original SDK UUID, not the Core operation's correlation hash.
+        request.request_id = original_request_uuid.unwrap_or_default().to_owned();
         let key = (bound.scope().workspace.to_owned(), bound.name().to_owned());
         let (redelivery, deadline) = {
             let mut admitted = self
@@ -3483,6 +3489,98 @@ pub(crate) mod tests {
         }]
     }
 
+    /// The public recipient preserves null/nonzero UUIDs and rejects changed or invalid original UUIDs before contact.
+    #[tokio::test]
+    async fn incarnation_create_preserves_original_nullable_request_uuid() {
+        use crate::openshell_address::AddressError;
+        for original_uuid in [None, Some("12345678-1234-4234-ABCD-123456789ABC")] {
+            let (sdk, receiver) = create_gateway_fixture("incarnation-owned").await;
+            let mut client = NanoHostOpenShellClient::new("original-route".into(), PathBuf::new());
+            client.bind_provider_gateway("original-gateway").unwrap();
+            client.fixture_client(sdk);
+            let mut rows = incarnation_rows(false);
+            let bound = crate::openshell_address::BoundAddress::from_rows(
+                rows[0].scope,
+                &mut rows,
+                "sbxi_019af584-1234-7abc-8123-456789abcdef",
+            )
+            .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let create = |uuid: Option<&'static str>| {
+                client.create_incarnation(
+                    &bound,
+                    "original-create",
+                    openshell_sdk::SandboxSpec {
+                        image: Some("fixture-image".into()),
+                        ..Default::default()
+                    },
+                    SandboxPolicy::default(),
+                    &[],
+                    deadline,
+                    uuid,
+                )
+            };
+            assert_eq!(create(original_uuid).await.unwrap().id, "native-id");
+            {
+                let calls = receiver.calls.lock().unwrap();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .map(|(method, _)| method.as_str())
+                        .collect::<Vec<_>>(),
+                    ["CreateSandbox", "GetSandbox"]
+                );
+                let seen = fixture_proto_values(&calls[0].1[5..], 0x42);
+                assert_eq!(
+                    seen,
+                    original_uuid
+                        .map(|uuid| vec![uuid.as_bytes()])
+                        .unwrap_or_default(),
+                    "the SDK must receive the exact original nullable UUID, not an operation-derived value"
+                );
+            }
+            create(original_uuid).await.unwrap();
+            let before = receiver.calls.lock().unwrap().len();
+            let replacement = if original_uuid.is_some() {
+                None
+            } else {
+                Some("12345678-1234-4234-abcd-123456789abc")
+            };
+            assert_eq!(
+                create(replacement).await.map(|sandbox| sandbox.id),
+                Err(AddressError::Conflict),
+                "redelivery cannot replace the first nullable UUID"
+            );
+            for invalid in [
+                "",
+                "00000000-0000-0000-0000-000000000000",
+                "not-a-uuid",
+                "1234567812344234abcd123456789abc",
+            ] {
+                assert_eq!(
+                    create(Some(invalid)).await.map(|sandbox| sandbox.id),
+                    Err(AddressError::Conflict)
+                );
+            }
+            assert_eq!(
+                receiver.calls.lock().unwrap().len(),
+                before,
+                "changed/invalid UUIDs must not reach Get or Create"
+            );
+            assert_eq!(
+                receiver
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(method, _)| method == "CreateSandbox")
+                    .count(),
+                1
+            );
+            receiver.peer.abort();
+        }
+    }
+
     /// Create must retain the original physical mapping, full labels, and actual workspace selector.
     #[test]
     fn incarnation_create_sends_original_scope_mapping_and_full_labels() {
@@ -3517,6 +3615,7 @@ pub(crate) mod tests {
                             SandboxPolicy::default(),
                             &[],
                             tokio::time::Instant::now() + Duration::from_secs(5),
+                            None,
                         )
                         .await
                         .unwrap();
@@ -3560,7 +3659,7 @@ pub(crate) mod tests {
                     let spec = || openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() };
                     {
                         let bound = crate::openshell_address::BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
-                        let mut first = Box::pin(client.create_incarnation(&bound, "original-create", spec(), SandboxPolicy::default(), &[], deadline));
+                        let mut first = Box::pin(client.create_incarnation(&bound, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None));
                         timeout(Duration::from_secs(5), async {
                             loop {
                                 tokio::select! { _ = &mut first => panic!("Create reply must remain held"), () = tokio::task::yield_now() => {} }
@@ -3574,7 +3673,7 @@ pub(crate) mod tests {
                         let bound = crate::openshell_address::BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
                         let observed = client.inspect_incarnation(&bound).await;
                         assert_eq!(observed.map(|item| item.map(|sandbox| sandbox.id)), Ok(Some("native-id".into())), "{case}: rejected page order must not poison the subsequent original exact Get");
-                        assert_eq!(client.create_incarnation(&bound, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.unwrap().id, "native-id");
+                        assert_eq!(client.create_incarnation(&bound, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.unwrap().id, "native-id");
                     }
                     receiver.observe(GatewayObservation::Original);
                     let valid = client.inventory_incarnations(scope, &rows, 1).await.unwrap();
@@ -3607,7 +3706,7 @@ pub(crate) mod tests {
                 let unbound = crate::openshell_address::BoundAddress::from_rows(rows[0].scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
                 let spec = || openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() };
-                let mut first = Box::pin(client.create_incarnation(&unbound, "original-create", spec(), SandboxPolicy::default(), &[], deadline));
+                let mut first = Box::pin(client.create_incarnation(&unbound, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None));
                 timeout(Duration::from_secs(5), async {
                     loop {
                         tokio::select! { _ = &mut first => panic!("Create reply must remain held"), () = tokio::task::yield_now() => {} }
@@ -3620,11 +3719,11 @@ pub(crate) mod tests {
                 let mut known_rows = incarnation_rows(false);
                 known_rows[0].native_id = Some("native-id");
                 let known = crate::openshell_address::BoundAddress::from_rows(known_rows[0].scope, &mut known_rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
-                assert_eq!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.unwrap().id, "native-id");
-                assert_eq!(client.create_incarnation(&unbound, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.unwrap().id, "native-id", "an unbound original view is not a known contradictory ID");
+                assert_eq!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.unwrap().id, "native-id");
+                assert_eq!(client.create_incarnation(&unbound, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.unwrap().id, "native-id", "an unbound original view is not a known contradictory ID");
                 receiver.observe(GatewayObservation::Missing);
                 let before_miss = receiver.calls.lock().unwrap().len();
-                assert_eq!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Unknown));
+                assert_eq!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Unknown));
                 assert_eq!(receiver.calls.lock().unwrap().len(), before_miss + 1, "a non-conflicting miss must still perform its exact read");
                 let mut foreign_rows = incarnation_rows(false);
                 foreign_rows[0].native_id = Some("foreign-id");
@@ -3632,7 +3731,7 @@ pub(crate) mod tests {
                 for visibility in [GatewayObservation::Missing, GatewayObservation::Original] {
                     receiver.observe(visibility);
                     let before = receiver.calls.lock().unwrap().len();
-                    assert_eq!(client.create_incarnation(&foreign, "original-create", spec(), SandboxPolicy::default(), &[], deadline).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Conflict), "two known unequal IDs must not be masked by a miss");
+                    assert_eq!(client.create_incarnation(&foreign, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Conflict), "two known unequal IDs must not be masked by a miss");
                     assert_eq!(receiver.calls.lock().unwrap().len(), before, "a known native-ID contradiction must refuse before any SDK contact");
                 }
                 assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "CreateSandbox").count(), 1);
@@ -3670,7 +3769,7 @@ pub(crate) mod tests {
                                 assert_eq!(proof, crate::environment_provider::Absent::AwaitingPhysicalProof);
                             })
                         } else {
-                            client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], deadline).await.map(|observed| { assert_eq!(observed.id, "native-id"); })
+                            client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], deadline, None).await.map(|observed| { assert_eq!(observed.id, "native-id"); })
                         }
                     };
                     let now = tokio::time::Instant::now();
@@ -3716,7 +3815,7 @@ pub(crate) mod tests {
                     let mut rows = incarnation_rows(false);
                     let bound = crate::openshell_address::BoundAddress::from_rows(rows[0].scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-                    let create = |limit| client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], limit);
+                    let create = |limit| client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], limit, None);
                     if redelivery { assert_eq!(create(deadline).await.unwrap().id, "native-id"); }
                     receiver.hold_readback();
                     // A duplicate's later requested limit must still be capped by the first admission.
@@ -3973,7 +4072,8 @@ pub(crate) mod tests {
                                 },
                                 SandboxPolicy::default(),
                                 &[],
-                                deadline
+                                deadline,
+                                None
                             )
                             .await,
                         Err(AddressError::Conflict)
@@ -4173,7 +4273,7 @@ pub(crate) mod tests {
                 let create = client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec {
                     image: Some("fixture-image".into()),
                     ..Default::default()
-                }, SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(30));
+                }, SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(30), None);
                 tokio::pin!(create);
                 timeout(Duration::from_secs(5), async {
                     loop {
