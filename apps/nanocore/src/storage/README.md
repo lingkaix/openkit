@@ -1,6 +1,6 @@
 # Storage
 
-Current Vault placement and fence decoders use the same `isNanoHostPhysicalEpoch` rule as NanoHost invalidation. The agent environment view also requires canonical target and origin epochs before it can report an acknowledgement. These checks do not migrate or repair old persisted rows.
+Current Vault placement, fence, journal target and RuntimeTarget result decoders project Protocol's canonical epoch rule through the existing NanoHost validator. The agent environment view also requires canonical target and origin epochs before it can report an acknowledgement. Backend result and idle-intent origins use the existing stored-origin rule, which retains `pre-witness` as cold provenance rather than live identity. The untrusted readiness command still delegates validation to the target owner so its domain refusal remains intact. These checks do not migrate or repair old persisted rows.
 
 The active Worker completion reader waits while Core closes the original attempt under its pinned Native observation. It checks the Native opening before returning pending and leaves the completion query for the next poll after the reservation clears. The existing waiter then reads the durable close cause. Ordinary reads and writers remain excluded while Core holds the reservation.
 
