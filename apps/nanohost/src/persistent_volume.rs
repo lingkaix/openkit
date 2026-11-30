@@ -3212,6 +3212,50 @@ pub(crate) mod tests {
         fs::remove_dir(root).unwrap();
     }
 
+    /// Local reopen proves retained attachment identity, not transport or Worker admission.
+    #[test]
+    fn same_holder_reopen_preserves_writer_generation_layout_and_slot_bytes() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (_, volume) = stored_association(&store, "storage-one", "sandbox-one", 3);
+        let slot = volume.join("worktrees/thread-one");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("retained.txt"), b"original slot work").unwrap();
+        let before = store.inspect("storage-one", 3);
+        drop(store);
+
+        let layout = stored_layout();
+        let request = StorageAttachmentRequest {
+            storage_ref: "storage-one".into(),
+            scope_digest: digest('b'),
+            attachment_generation: 3,
+            layout_digest: layout.layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: "storage-one-volume".into(),
+            }],
+        };
+        // No Docker is available: reseeding an initialized target would fail this admission.
+        for _ in 0..2 {
+            let mut reopened = test_store(&root);
+            let mounts = reopened.attach("sandbox-one", &request, &layout).unwrap();
+            assert_eq!(mounts.len(), 1);
+            assert_eq!(mounts[0].source, volume);
+            assert_eq!(mounts[0].target, "/workspace");
+            let after = reopened.inspect("storage-one", 3);
+            assert_eq!(after["attachment"], before["attachment"]);
+            assert_eq!(after["state"], "attached");
+            assert_eq!(after["layoutDigest"], before["layoutDigest"]);
+            assert_eq!(after["scopeDigest"], before["scopeDigest"]);
+            assert_eq!(after["targets"], before["targets"]);
+            assert_eq!(
+                fs::read(slot.join("retained.txt")).unwrap(),
+                b"original slot work"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn assert_reconnect_refuses_layout_change(change_target: bool) {
         let root = temporary_root();
         let store = test_store(&root);
