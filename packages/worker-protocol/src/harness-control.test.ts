@@ -1,3 +1,4 @@
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -13,6 +14,8 @@ import {
   WorkerShimDesiredSetSchema,
   WorkerShimInventoryReaderSchema,
   WorkerShimInventorySchema,
+  WorkerShimPollDesiredEnvelopeSchema,
+  WorkerShimPollInventoryEnvelopeSchema,
   WorkerStartupFailureReaderSchema,
 } from './index.js';
 
@@ -49,6 +52,293 @@ const turnStart = {
   workerControlToken: credential('w'),
   workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
 };
+
+describe('private Worker Shim poll material codecs', () => {
+  const session = {
+    sandboxIncarnationId: 'sbxi_00000000-0000-7b98-8803-ea4242ad797b',
+    connectionGeneration: 2,
+  };
+  const worker = {
+    workerId: 'wkr_00000000-0000-7b98-8803-ea4242ad797b',
+    adapterId: sessionOpen.adapterId,
+    agentSessionId: sessionOpen.agentSessionId,
+    workSlotRef: 'original-slot',
+    resume: null,
+  };
+  const originalCommand = {
+    schemaVersion: 2,
+    harnessInstanceId: 'original-harness',
+    operationId: digest,
+    sequence: 4,
+    operation: 'session.open',
+    body: sessionOpen,
+  };
+  const start = { worker, packageSnapshotId: 'original-snapshot', command: originalCommand };
+  const empty = {
+    desired: {
+      session,
+      revision: 3,
+      workers: [{ state: 'run', worker }],
+      inputs: [],
+      steers: [],
+      interrupts: [],
+      acknowledgedOperations: [],
+    },
+    starts: [start],
+    inputs: [],
+    steers: [],
+    acknowledgedResults: [],
+  };
+
+  it('carries the original start snapshot, slot and open without changing the public desired shape', () => {
+    expect(WorkerShimPollDesiredEnvelopeSchema.parse(JSON.parse(JSON.stringify(empty)))).toEqual(
+      empty
+    );
+    expect(WorkerShimDesiredSetSchema.parse(empty.desired)).toEqual(empty.desired);
+    for (const changed of [
+      { ...start, packageSnapshotId: undefined },
+      { ...start, worker: { ...worker, workSlotRef: 'other-slot' } },
+      { ...start, worker: { ...worker, workerId: session.sandboxIncarnationId } },
+      { ...start, command: { ...originalCommand, body: { ...sessionOpen, adapterId: 'other' } } },
+      {
+        ...start,
+        command: {
+          ...originalCommand,
+          body: { ...sessionOpen, agentSessionId: 'as_00000000-0000-73c3-900f-8d310e4ba201' },
+        },
+      },
+      {
+        ...start,
+        command: {
+          ...originalCommand,
+          body: { ...sessionOpen, resume: { locator: sessionOpen.agentSessionId, digest } },
+        },
+      },
+    ]) {
+      expect(
+        WorkerShimPollDesiredEnvelopeSchema.safeParse({ ...empty, starts: [changed] }).success
+      ).toBe(false);
+    }
+    expect(
+      WorkerShimPollDesiredEnvelopeSchema.safeParse({ ...empty, starts: [start, start] }).success
+    ).toBe(false);
+    expect(
+      WorkerShimPollDesiredEnvelopeSchema.safeParse({ ...empty, unexpectedAuthority: true }).success
+    ).toBe(false);
+  });
+
+  it('matches the original input and steer lineage and all three original grant routes', () => {
+    const work = {
+      workerId: worker.workerId,
+      operationId: 'b'.repeat(64),
+      payloadDigest: sha256Hex('original input'),
+      attemptId: 'attempt_00000000-0000-7b98-8803-ea4242ad797b',
+      turnId: turnStart.turnId,
+      inputRef: 'original-input-ref',
+      routeGrant: 'original-route-grant',
+    };
+    const command = {
+      ...originalCommand,
+      operation: 'turn.start',
+      operationId: work.operationId,
+      body: { ...turnStart, leaseId: work.attemptId },
+    };
+    const routeBinding = {
+      routeGrant: work.routeGrant,
+      workerControlTokenHash: sha256Hex(turnStart.workerControlToken),
+      inferenceTokenHash: sha256Hex(turnStart.inferenceToken),
+      capabilityTokenHash: sha256Hex(turnStart.capabilityToken),
+    };
+    const steerWork = {
+      operationId: 'c'.repeat(64),
+      workerId: worker.workerId,
+      payloadDigest: sha256Hex('original steer'),
+      turnId: work.turnId,
+      attemptId: work.attemptId,
+      inputRef: 'it_00000000-0000-7b98-8803-ea4242ad797b',
+    };
+    const steer = {
+      work: steerWork,
+      command: {
+        ...originalCommand,
+        operation: 'turn.steer',
+        operationId: steerWork.operationId,
+        body: {
+          agentSessionId: sessionOpen.agentSessionId,
+          agentSessionRuntimeBindingId: sessionOpen.agentSessionRuntimeBindingId,
+          workspaceId: sessionOpen.workspaceId,
+          threadId: sessionOpen.threadId,
+          turnId: work.turnId,
+          leaseId: work.attemptId,
+          packageSnapshotId: turnStart.packageSnapshotId,
+          turnSequence: 0,
+          inputItemId: steerWork.inputRef,
+          inputDigest: steerWork.payloadDigest,
+          input: 'original steer',
+        },
+      },
+    };
+    const material = { work, command, routeBinding };
+    const envelope = {
+      ...empty,
+      desired: { ...empty.desired, inputs: [work], steers: [steerWork] },
+      inputs: [material],
+      steers: [steer],
+    };
+    expect(WorkerShimPollDesiredEnvelopeSchema.parse(JSON.parse(JSON.stringify(envelope)))).toEqual(
+      envelope
+    );
+    for (const body of [
+      { ...command.body, leaseId: 'attempt_00000000-0000-73c3-900f-8d310e4ba201' },
+      { ...command.body, turnId: 'tu_00000000-0000-73c3-900f-8d310e4ba201' },
+      { ...command.body, workerControlToken: credential('p') },
+      { ...command.body, inferenceToken: credential('p') },
+      { ...command.body, capabilityToken: credential('p') },
+    ]) {
+      expect(
+        WorkerShimPollDesiredEnvelopeSchema.safeParse({
+          ...envelope,
+          inputs: [{ ...material, command: { ...command, body } }],
+        }).success
+      ).toBe(false);
+    }
+    for (const changed of [
+      { ...work, workerId: 'wkr_00000000-0000-73c3-900f-8d310e4ba201' },
+      { ...work, payloadDigest: digest },
+      { ...work, routeGrant: 'previous-grant' },
+    ]) {
+      expect(
+        WorkerShimPollDesiredEnvelopeSchema.safeParse({
+          ...envelope,
+          inputs: [{ ...material, work: changed }],
+        }).success
+      ).toBe(false);
+    }
+    expect(
+      WorkerShimPollDesiredEnvelopeSchema.safeParse({
+        ...envelope,
+        steers: [
+          {
+            ...steer,
+            command: { ...steer.command, body: { ...steer.command.body, input: 'changed steer' } },
+          },
+        ],
+      }).success
+    ).toBe(false);
+  });
+
+  it('keeps original results and fingerprint ACKs separate from running inventory and intake ACKs', () => {
+    const inventory = {
+      session,
+      workers: [{ workerId: worker.workerId, state: 'running', stop: { kind: 'best-effort' } }],
+      receipts: [],
+      interrupts: [],
+    };
+    const result = {
+      schemaVersion: 2,
+      harnessInstanceId: 'original-harness',
+      operationId: digest,
+      sequence: 4,
+      disposition: 'succeeded',
+      body: {
+        state: 'open',
+        nativeHandleState: 'pending',
+        nativeHandleDigest: null,
+        maxActiveTurns: 1,
+        workspaceGitBaseline: { commit: '1'.repeat(40), tree: '2'.repeat(40) },
+      },
+    };
+    const evidence = {
+      workerId: worker.workerId,
+      operation: 'session.open',
+      result,
+      resultFingerprint: sha256CanonicalJson(result),
+    };
+    const ready = {
+      ...result,
+      operationId: 'b'.repeat(64),
+      body: {
+        ...result.body,
+        nativeHandleState: 'ready',
+        nativeHandleDigest: digest,
+        workspaceGitBaseline: { commit: '3'.repeat(40), tree: '4'.repeat(40) },
+      },
+    };
+    const refusal = {
+      ...result,
+      operationId: 'c'.repeat(64),
+      disposition: 'refused',
+      body: {
+        reasonCode: 'dependency_failed',
+        startupFailure: { stage: 'workspace_materialization', reason: 'missing_file' },
+      },
+    };
+    const envelope = {
+      inventory,
+      results: [
+        evidence,
+        {
+          ...evidence,
+          workerId: 'wkr_00000000-0000-73c3-900f-8d310e4ba201',
+          result: ready,
+          resultFingerprint: sha256CanonicalJson(ready),
+        },
+        { ...evidence, result: refusal, resultFingerprint: sha256CanonicalJson(refusal) },
+      ],
+    };
+    expect(
+      WorkerShimPollInventoryEnvelopeSchema.parse(JSON.parse(JSON.stringify(envelope)))
+    ).toEqual(envelope);
+    expect(WorkerShimInventorySchema.parse(inventory)).toEqual(inventory);
+    const ack = {
+      workerId: evidence.workerId,
+      harnessInstanceId: result.harnessInstanceId,
+      operationId: result.operationId,
+      sequence: result.sequence,
+      resultFingerprint: evidence.resultFingerprint,
+    };
+    const down = { ...empty, acknowledgedResults: [ack] };
+    expect(WorkerShimPollDesiredEnvelopeSchema.parse(down)).toEqual(down);
+    expect(
+      WorkerShimDesiredSetSchema.safeParse({ ...empty.desired, acknowledgedOperations: [ack] })
+        .success
+    ).toBe(false);
+    expect(
+      WorkerShimPollInventoryEnvelopeSchema.safeParse({
+        ...envelope,
+        results: [{ ...evidence, resultFingerprint: 'f'.repeat(64) }],
+      }).success
+    ).toBe(false);
+    expect(
+      WorkerShimPollInventoryEnvelopeSchema.safeParse({
+        ...envelope,
+        results: [
+          {
+            ...evidence,
+            result: { ...result, body: { ...result.body, nativeHandleState: 'running' } },
+            resultFingerprint: sha256CanonicalJson({
+              ...result,
+              body: { ...result.body, nativeHandleState: 'running' },
+            }),
+          },
+        ],
+      }).success
+    ).toBe(false);
+    expect(
+      WorkerShimPollDesiredEnvelopeSchema.safeParse({
+        ...down,
+        acknowledgedResults: [{ ...ack, resultFingerprint: undefined }],
+      }).success
+    ).toBe(false);
+    // A well-shaped but wrong ACK is still data: only the peer with the held original result can compare it.
+    expect(
+      WorkerShimPollDesiredEnvelopeSchema.safeParse({
+        ...down,
+        acknowledgedResults: [{ ...ack, resultFingerprint: 'f'.repeat(64) }],
+      }).success
+    ).toBe(true);
+  });
+});
 
 describe('staged Worker Shim poll codecs', () => {
   const session = {
