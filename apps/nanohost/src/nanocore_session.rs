@@ -34,16 +34,6 @@ pub(crate) async fn scope_member_failure<F: Future>(
     MEMBER_FAILURE_WATCH.scope(signal, future).await
 }
 
-#[cfg(test)]
-/// Explicit protocol-fixture facts; production always obtains these from managed mTLS bootstrap.
-pub(crate) fn fixture_provider_readiness() -> crate::environment_provider::ProviderReadiness {
-    crate::environment_provider::ProviderReadiness::bound_client(
-        format!("sha256:{}", "a".repeat(64)),
-        "fixture-workspace".to_string(),
-        format!("sha256:{}", "b".repeat(64)),
-    )
-}
-
 fn member_failure_terminal(reconnect_after: Option<u64>) -> OuterSessionFailure {
     OuterSessionFailure::terminal(
         OuterSessionStage::Connect,
@@ -3514,6 +3504,16 @@ mod nanocore_connection_tests;
 #[cfg(test)]
 #[path = "nanocore_tls_io_tests.rs"]
 mod nanocore_tls_io_tests;
+
+#[cfg(test)]
+/// Explicit protocol-fixture facts; production always obtains these from managed mTLS bootstrap.
+pub(crate) fn fixture_provider_readiness() -> crate::environment_provider::ProviderReadiness {
+    crate::environment_provider::ProviderReadiness::bound_client(
+        format!("sha256:{}", "a".repeat(64)),
+        "fixture-workspace".to_string(),
+        format!("sha256:{}", "b".repeat(64)),
+    )
+}
 
 #[cfg(test)]
 mod tests {
