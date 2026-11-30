@@ -2557,7 +2557,9 @@ it('A4.8 excludes a reopened unknown Create across epochs at the persistent addr
     // Authenticated target facts are fixture premises, not an A3 issuance or qualified release claim.
     setup.transaction(() => {
       setup
-        .prepare('UPDATE nanohost_runtime_targets SET ready = 0 WHERE target_id = ?')
+        .prepare(
+          'UPDATE nanohost_runtime_targets SET ready = 0, fresh_empty = 0, physical_epoch = NULL WHERE target_id = ?'
+        )
         .run(first.runtimeTargetId);
       setup
         .prepare(`INSERT INTO nanohost_runtime_targets (
@@ -2572,6 +2574,11 @@ it('A4.8 excludes a reopened unknown Create across epochs at the persistent addr
           f.command.now
         );
     })();
+    expect(getNanoHostRuntimeTarget({ sqlite: setup }, first.runtimeTargetId)).toMatchObject({
+      ready: false,
+      freshEmpty: false,
+      physicalEpoch: null,
+    });
     target = getNanoHostRuntimeTarget({ sqlite: setup }, secondTargetId)!;
     expect(target).toMatchObject({
       ready: true,
@@ -3204,9 +3211,14 @@ it('keeps an unproved attachment fenced across reopen while a disjoint binding c
     sqlite
       .prepare(`INSERT INTO nanohost_runtime_targets (
       target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-      ready, fresh_empty, observed_at, slot_count
-    ) VALUES ('fixture-target', 'fixture-identity', 'fixture-deployment', 1, 1, 1, 1, ?, 1)`)
-      .run(held.now);
+      ready, fresh_empty, physical_epoch, observed_at, slot_count
+    ) VALUES ('fixture-target', 'fixture-identity', 'fixture-deployment', 1, 1, 1, 1, ?, ?, 1)`)
+      .run(testEntityId('hepoch', 'claimless-fixture'), held.now);
+    expect(getNanoHostRuntimeTarget({ sqlite }, 'fixture-target')).toMatchObject({
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: testEntityId('hepoch', 'claimless-fixture'),
+    });
     createWorkerStorageBinding({ sqlite }, held);
     sqlite.exec(`CREATE TEMP TRIGGER refuse_contributor BEFORE INSERT ON worker_storage_contributors
       BEGIN SELECT RAISE(ABORT, 'fixture contributor write failed'); END`);
