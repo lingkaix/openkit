@@ -1,31 +1,23 @@
 // openkit-test-platform: posix
-// OPUS-TA TA-1 (A6.3/A6.4 closure prefix). Tests first: see ledgers/opus-ta.md for the
-// barrier, receiver count and single take-out of each case.
+// OPUS-TA TA-1 (A6.3 incoming-claim hold). Tests first: see ledgers/opus-ta.md for the
+// barrier, receiver count and single take-out of each case. The A6.4(a) positive closure
+// member is OPEN there: it needs the C1 first-Create producer and send-owner evidence.
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { publishCoreJournal } from '../runtime/core-journal-owner.js';
-import { hasCoreIdleCleanupConsumption } from '../runtime/core-journal-records.js';
 import * as attempts from '../runtime/execution-attempt-records.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-  decodeExecutionJournalInvocation,
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
-  readExecutionJournalInvocation,
-  readExecutionJournalRoot,
 } from '../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-harness-records.js';
-import {
-  createNanoHostPlacementRetirementReceipt,
-  encodeNanoHostPlacementRetirementRef,
-  requireNanoHostPlacementRetirementReceipt,
-} from '../runtime/nanohost-placement-retirement.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
@@ -322,109 +314,7 @@ async function createIdleCleanupFixture() {
   };
 }
 
-/** Builds a public idle-intent with a distinct request and input digest, as the producer does. */
-function idleIntent(
-  f: Awaited<ReturnType<typeof createIdleCleanupFixture>>,
-  operation: 'bridge.close' | 'sandbox.delete' | 'file.export' | 'workspace.collect',
-  body: Record<string, unknown>
-): ExecutionJournalIntent {
-  const requestId = createNanoHostEffectRequest(f.identity, f.attemptId, operation, body)
-    .requestId!;
-  const fingerprint = commandInputHash({
-    definition: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-    requestId,
-    operation,
-    identity: f.identity,
-    attemptId: f.attemptId,
-    originPhysicalEpoch: f.input.originPhysicalEpoch,
-    sandboxBindingRef: f.input.sandboxBindingRef,
-  });
-  return {
-    ...f.intent,
-    execution: {
-      ...f.intent.execution,
-      ref: { ...f.intent.execution.ref, executionId: `idle-cleanup:${requestId}` },
-      workId: requestId,
-      fingerprint,
-    },
-    stepId: `effect:${requestId}`,
-    carriage: { ...f.intent.carriage, operation, requestId },
-    control: {
-      ...f.intent.control,
-      kind:
-        operation === 'bridge.close'
-          ? 'inspect-cleanup'
-          : operation === 'sandbox.delete'
-            ? 'release'
-            : 'collect',
-      workId: requestId,
-      operationId: requestId,
-      invocationId: randomUUID(),
-      fingerprint,
-      inputRefs: [
-        f.identity.packageSnapshotId,
-        f.identity.agentSessionId,
-        f.attempt.bindingRef!,
-        f.input.sandboxBindingRef,
-        f.input.originPhysicalEpoch,
-        commandInputHash(body),
-      ],
-    },
-  };
-}
-
-/** Uses actual Native admission and settlement; the fingerprint models a result, not Host proof. */
-async function settleIdleIntent(
-  f: Awaited<ReturnType<typeof createIdleCleanupFixture>>,
-  intent: ExecutionJournalIntent
-) {
-  const admitted = decodeExecutionJournalInvocation(
-    (await publishCoreJournal(f.coreDb, {
-      ...f.input,
-      intentJson: encodeExecutionJournalValue(intent),
-    }))!
-  );
-  await publishCoreJournal(f.coreDb, {
-    kind: 'idle-settle',
-    state: 'completed',
-    processWitness: f.input.processWitness,
-    intentJson: encodeExecutionJournalValue({
-      ...intent,
-      control: admitted.control,
-      carriage: admitted.carriage,
-    }),
-    resultFingerprint: commandInputHash({ testReceiverResult: admitted.ref }),
-  });
-  const completed = readExecutionJournalInvocation(f.coreDb, admitted.ref);
-  const root = readExecutionJournalRoot(f.coreDb, admitted.ref.execution);
-  expect(completed.state).toBe('completed');
-  expect(hasCoreIdleCleanupConsumption(f.coreDb, completed)).toBe(true);
-  expect(root.phase).toBe('closed');
-  const { execution, stepId } = completed.ref;
-  if (execution.owner.kind !== 'server') throw new Error('Idle cleanup must be server-owned.');
-  const ref = {
-    execution: { owner: { kind: 'server' as const }, executionId: execution.executionId },
-    stepId,
-  };
-  return { completed, predecessor: { ref, revision: root.revision } };
-}
-
 type Fixture = Awaited<ReturnType<typeof createIdleCleanupFixture>>;
-
-/** Adopted v1 binding: original request/operation plus original Host, deployment and A4 claim. */
-function retirementBinding(
-  f: Fixture,
-  requestId: string,
-  operation: 'bridge.close' | 'sandbox.delete'
-) {
-  return {
-    requestId,
-    operation,
-    hostId: f.hostId,
-    deploymentId: f.target.deploymentId,
-    placement: f.original.placement,
-  };
-}
 
 /** Counts Core idle-cleanup roots; a physical bridge.close/Delete dispatch needs one first. */
 function idleRoots(coreDb: Fixture['coreDb']): unknown {
@@ -496,95 +386,6 @@ function recordIncomingClaim(f: Fixture, suffix: string) {
   };
 }
 
-// A6.4(a), receipt §3/§5. Barrier: none (sequential real Native admission, then reopen).
-// Receivers: Core idle roots 1; marked original steps 1; A4 release pointer 0.
-// Single take-out (builder): omit the Core-issued member -> the first toEqual(expected) is red.
-it('A6.4(a) Core commits the exact v1 closure member on the first admitted retirement step', async () => {
-  const f = await createIdleCleanupFixture();
-  const requestId = f.request.requestId!;
-  const binding = retirementBinding(f, requestId, 'sandbox.delete');
-  const expected = createNanoHostPlacementRetirementReceipt(binding);
-  const before = readOriginalClaimRows(f);
-  // The caller proposes an unmarked intent; only Core's closure admission may attach the member.
-  expect(f.intent.carriage.placementRetirement).toBeUndefined();
-  const first = await publishCoreJournal(f.coreDb, f.input);
-  const admitted = decodeExecutionJournalInvocation(first!);
-  expect(admitted.ref).toEqual({ execution: f.intent.execution.ref, stepId: f.intent.stepId });
-  expect(admitted.carriage.placementRetirement).toEqual(expected);
-  const persisted = readExecutionJournalInvocation(f.coreDb, admitted.ref);
-  expect(
-    requireNanoHostPlacementRetirementReceipt(persisted.carriage.placementRetirement, binding)
-  ).toEqual(expected);
-  expect(encodeNanoHostPlacementRetirementRef(admitted.ref)).toBe(
-    `core-execution-step/v1:server:idle-cleanup:${requestId}:effect:${requestId}`
-  );
-  // Closure is not release: the claim keeps its writer and null pointer; the binding stays held.
-  const after = readOriginalClaimRows(f);
-  expect(after.claim.releaseProofRef).toBeNull();
-  expect(after.claim.writerGeneration).toBe(before.claim.writerGeneration);
-  expect(after.binding.state).toBe(before.binding.state);
-  expect(after.binding.attachmentGeneration).toBe(before.binding.attachmentGeneration);
-  // Retry under another proposed key after reopen reads the same single marked step.
-  const alternative = 'e'.repeat(64);
-  const proposal = {
-    ...f.intent,
-    execution: {
-      ...f.intent.execution,
-      ref: { ...f.intent.execution.ref, executionId: `idle-cleanup:${alternative}` },
-      workId: alternative,
-    },
-    stepId: `effect:${alternative}`,
-    carriage: { ...f.intent.carriage, requestId: alternative },
-    control: {
-      ...f.intent.control,
-      workId: alternative,
-      operationId: alternative,
-      invocationId: randomUUID(),
-      deadlineUnixNano: f.deadline + 1_000_000_000n,
-    },
-  };
-  const reopened = openCoreDb(f.coreDb.dataRoot);
-  try {
-    expect(
-      await publishCoreJournal(reopened, {
-        ...f.input,
-        intentJson: encodeExecutionJournalValue(proposal),
-      })
-    ).toBe(first);
-    expect(
-      readExecutionJournalInvocation(reopened, admitted.ref).carriage.placementRetirement
-    ).toEqual(expected);
-    expect(idleRoots(reopened)).toBe(1);
-  } finally {
-    reopened.sqlite.close();
-  }
-});
-
-// A6.4(a), receipt §5 "actual first bridge.close or sandbox.delete"; register 137 "one per
-// placement incarnation". Barrier: none. Receivers: idle roots 2; marked steps 1 (bridge only).
-// Single take-out (builder): mark every admitted retirement step -> Delete toBeUndefined is red.
-it('A6.4(a) marks the first bridge.close and leaves its Delete continuation unmarked', async () => {
-  const f = await createIdleCleanupFixture();
-  const bridge = idleIntent(f, 'bridge.close', {
-    attemptId: f.attemptId,
-    sandboxId: f.input.sandboxId,
-  });
-  const expected = createNanoHostPlacementRetirementReceipt(
-    retirementBinding(f, bridge.carriage.requestId, 'bridge.close')
-  );
-  const { completed, predecessor } = await settleIdleIntent(f, bridge);
-  expect(completed.carriage.placementRetirement).toEqual(expected);
-  const deletion = decodeExecutionJournalInvocation(
-    (await publishCoreJournal(f.coreDb, { ...f.input, predecessor }))!
-  );
-  expect(deletion.ref).toEqual({ execution: f.intent.execution.ref, stepId: f.intent.stepId });
-  expect(deletion.carriage.placementRetirement).toBeUndefined();
-  expect(
-    readExecutionJournalInvocation(f.coreDb, completed.ref).carriage.placementRetirement
-  ).toEqual(expected);
-  expect(idleRoots(f.coreDb)).toBe(2);
-});
-
 // A6.3 control for the case below: the same real incoming claim, unchanged, admits the original
 // retirement once. Receivers: idle roots 1. Guards the deciding case against a refuse-all fix.
 it('A6.3 control: an unchanged incoming claim admits the original retirement once', async () => {
@@ -598,10 +399,11 @@ it('A6.3 control: an unchanged incoming claim admits the original retirement onc
 
 // A6.3 deciding. Barrier: after the Factory read the claim as not accepted and before the Native
 // intent transaction, the incoming attempt records a submission that may already be effective.
-// Receivers: idle roots 0 (so bridge.close/Delete/release/successor start have no intent);
+// Receivers: Core idle intents 0 (an intent count, not a physical dispatch count);
 // claim drain/pointer/writer and A4 binding revision/state/generation unchanged.
 // Single take-out: delete only the incoming-claim recheck inside the intent transaction
 // (core-journal-native.ts `if (claim) {...}`) -> rejects.toThrow is red (one intent written).
+// Any refusal through the owner interface passes; the diagnostic text is not the contract.
 it('A6.3 holds retirement when the incoming claim gains a possibly effective operation first', async () => {
   const f = await createIdleCleanupFixture();
   const claim = recordIncomingClaim(f, 'incoming_claim_late_effect');
@@ -613,7 +415,7 @@ it('A6.3 holds retirement when the incoming claim gains a possibly effective ope
   const before = readOriginalClaimRows(f);
   await expect(
     publishCoreJournal(f.coreDb, { ...f.input, incomingRetirementClaim: claim })
-  ).rejects.toThrow('Incoming retirement claim changed before idle cleanup.');
+  ).rejects.toThrow();
   expect(idleRoots(f.coreDb)).toBe(0);
   expect(readOriginalClaimRows(f)).toEqual(before);
   expect(
