@@ -321,6 +321,33 @@ describe('Agent public native environment administration', () => {
         matchesDesired: true,
       },
     ]);
+    // Equal malformed witnesses must not turn retained environment bytes into an acknowledgement.
+    for (const invalidEpoch of ['a'.repeat(64), 'pre-witness', `${physicalEpoch}\n`]) {
+      try {
+        f.native.setup((sqlite) => {
+          sqlite
+            .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?')
+            .run(invalidEpoch);
+          sqlite
+            .prepare('UPDATE sandbox_runtime_records SET origin_physical_epoch = ?')
+            .run(invalidEpoch);
+        });
+        expect(f.service.view(actor, f.fileId).applied[0]).toMatchObject({
+          state: 'unknown',
+          environment: null,
+          matchesDesired: false,
+        });
+      } finally {
+        f.native.setup((sqlite) => {
+          sqlite
+            .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?')
+            .run(physicalEpoch);
+          sqlite
+            .prepare('UPDATE sandbox_runtime_records SET origin_physical_epoch = ?')
+            .run(physicalEpoch);
+        });
+      }
+    }
     f.native.setup((sqlite) =>
       sqlite.prepare("UPDATE sandbox_runtime_records SET lifecycle_state = 'closed'").run()
     );

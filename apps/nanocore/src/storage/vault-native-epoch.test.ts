@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { expect, it, vi } from 'vitest';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
 import {
   getCommandRequestRecordFromDb,
   inspectNanoHostEpochFenceReceipt,
@@ -14,6 +15,7 @@ import {
 import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { NanoHostEpochPlacementSchema } from './nanohost-epoch-invalidation-codecs.js';
 import type { NanoHostEpochInvalidation } from './nanohost-port.js';
 import { storageRequestId } from './storage-owner.js';
 import {
@@ -23,7 +25,9 @@ import {
 } from './vault-native.js';
 import {
   getVaultInjectionReceipt,
+  NanoHostEpochInvalidationSchema,
   requireVaultReference,
+  VaultEpochPlacementSchema,
   vaultCredentialWriterOf,
 } from './vault-native-codecs.js';
 
@@ -31,6 +35,42 @@ vi.mock('node:worker_threads', async (load) => ({
   ...(await load<typeof import('node:worker_threads')>()),
   isMainThread: false,
 }));
+
+it('decodes current Vault placements and fences with the same canonical epoch rule as invalidation', () => {
+  const current = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
+  for (const [physicalEpoch, accepted] of [
+    [current, true],
+    ['hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb', true],
+    ['', false],
+    ['a'.repeat(64), false],
+    ['pre-witness', false],
+    [current.replace('-7abc-', '-4abc-'), false],
+    [current.toUpperCase(), false],
+    [`${current}\n`, false],
+  ] as const) {
+    const placement = {
+      deploymentId: 'deployment',
+      runtimeTargetId: 'target',
+      generation: '1',
+      physicalEpoch,
+    };
+    expect(isNanoHostPhysicalEpoch(physicalEpoch)).toBe(accepted);
+    expect(VaultEpochPlacementSchema.safeParse(placement).success).toBe(accepted);
+    expect(NanoHostEpochPlacementSchema.safeParse(placement).success).toBe(accepted);
+    expect(
+      NanoHostEpochInvalidationSchema.safeParse({
+        deploymentId: placement.deploymentId,
+        sourceOwner: 'nanohost',
+        verb: 'fence-vault-epoch',
+        occurrenceKey: 'occurrence',
+        requestId: '019af584-8888-7abc-8123-aaaaaaaaaaaa',
+        expectedGeneration: placement.generation,
+        inputDigest: 'a'.repeat(64),
+        target: { runtimeTargetId: placement.runtimeTargetId, physicalEpoch, holderReceiptIds: [] },
+      }).success
+    ).toBe(accepted);
+  }
+});
 
 it('holds the exact no-Turn epoch census across immutable staging and opens only a disjoint writer', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-vault-epoch-'));
@@ -40,7 +80,7 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
     const placement = {
       deploymentId: readDataRootLayoutMarker(root).deploymentId,
       runtimeTargetId: 'original-target',
-      physicalEpoch: 'original-physical-epoch',
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
       generation: 'original-connection-generation',
     };
     const createReference = () => {
@@ -98,6 +138,13 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
     const unscoped = createReference();
     const successor = createReference();
     const late = createReference();
+    for (const invalidEpoch of ['a'.repeat(64), 'pre-witness', `${placement.physicalEpoch}\n`]) {
+      const before = db.sqlite.serialize();
+      expect(() =>
+        reserve(first, 'malformed-holder', { ...placement, physicalEpoch: invalidEpoch })
+      ).toThrow();
+      expect(db.sqlite.serialize().equals(before)).toBe(true);
+    }
     reserve(first, 'first-pending-holder');
 
     const occurrence = vaultEpochFenceOccurrence(placement);
@@ -158,7 +205,7 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
       reserve(successor, 'disjoint-writer', {
         ...placement,
         generation: 'new-generation',
-        physicalEpoch: 'new-physical-epoch',
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
       })
     ).not.toThrow();
     abandon(abandoned, 'abandoned-holder');
