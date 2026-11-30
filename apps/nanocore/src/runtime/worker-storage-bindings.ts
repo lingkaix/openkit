@@ -69,9 +69,12 @@ export interface AdmittedWorkerStorageAttachment {
 export {
   type AuthorizeWorkerStorageContributor,
   authorizeAttachedWorkerStorageReplacement,
+  getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  getWorkerStorageParticipant,
   getWorkerStoragePlacement,
+  hasOtherHeldWorkerStorageParticipants,
   listHeldWorkerStoragePlacements,
   listWorkerStorageBindings,
   resolveWorkerStorageWorkSlotRef,
@@ -80,6 +83,7 @@ export {
   WorkerStorageBindingError,
   type WorkerStorageContributor,
   type WorkerStorageLayout,
+  type WorkerStorageParticipant,
   type WorkerStoragePlacementInput,
   type WorkerStoragePlacementRecord,
   type WorkerStorageSelectionInput,
@@ -457,16 +461,28 @@ export async function reserveWorkerStorageAttachment(
 /** Publishes the existing exact admitWorkerStorageContributor transition after its covering FULL acknowledgement. */
 export async function admitWorkerStorageContributor(
   coreDb: CoreDb,
-  input: WorkerStorageSelectionInput & { readonly reuseWorkSlotRef?: string },
+  input: WorkerStorageSelectionInput & {
+    readonly agentSessionId: string;
+    readonly reuseWorkSlotRef?: string;
+  },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
+  if (!owner)
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage participant admission requires the admitted owner.'
+    );
   const { authorizeContributor, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
   const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
   const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
   const now = new Date().toISOString();
   const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
-  return publish({ ...admitted.input, kind: 'admit-contributor' }, binding, admitted.contributors);
+  return publish(
+    { ...admitted.input, kind: 'admit-contributor', admissionAttemptId: owner.attemptId },
+    binding,
+    admitted.contributors
+  );
 }
 
 /** Publishes the existing exact activateWorkerStorageAttachment transition after its covering FULL acknowledgement. */

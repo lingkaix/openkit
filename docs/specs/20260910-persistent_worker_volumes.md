@@ -322,7 +322,7 @@ Permit user-supplied native harness configuration within existing policy, includ
 - Independent volume and contributor recovery - Verified restore, fenced reuse and absent extension-store fixtures await v0.2.0 implementation - #156
 
 - User-selected named Workspace-shared Sandboxes, administrator templates, shared-source and legacy-private admission, and equal-member operations are the accepted resource contract - Those operations are not implemented - #122
-- Volume writer and work-slot contract - Qualification remains for incarnation-scoped generation fencing, plural work-slot rows and cold wake - #951
+- Volume writer and work-slot contract - The NanoHost owner records plural participants and enforces live-slot exclusion. Qualified participant close, covering Sandbox release, the idle transition, incarnation-scoped generation fencing and cold-wake qualification remain open - #951
 
 ## Decisions
 

@@ -17,5 +17,6 @@ export const nanoHostStoreDescriptor = {
     'worker_start_bindings',
     'worker_storage_bindings',
     'worker_storage_contributors',
+    'worker_storage_participants',
   ],
 } as const;

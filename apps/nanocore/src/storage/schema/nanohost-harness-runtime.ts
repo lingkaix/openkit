@@ -1,6 +1,7 @@
 import { writeRetainedV1 } from '@openkit/protocol';
 import { sql } from 'drizzle-orm';
 import {
+  check,
   index,
   integer,
   primaryKey,
@@ -91,6 +92,8 @@ export const sandboxRuntimeRecords = sqliteTable(
       table.sandboxIntegrationBindingRef
     ),
     index('sandbox_runtime_records_target_idx').on(table.runtimeTargetId, table.lifecycleState),
+    check('sandbox_runtime_records_open_capacity_check', sql`${table.maxOpenSessions} >= 1`),
+    check('sandbox_runtime_records_harness_capacity_check', sql`${table.maxHarnesses} >= 1`),
   ]
 );
 
@@ -181,6 +184,10 @@ export const harnessInstanceRecords = sqliteTable(
       table.harnessCompatibilityKey
     ),
     uniqueIndex('harness_instance_records_binding_idx').on(table.harnessBindingRef),
+    check(
+      'harness_instance_records_open_capacity_check',
+      sql`${table.maxOpenSessions} >= 1 AND ${table.openSessionCount} >= 0 AND ${table.openSessionCount} <= ${table.maxOpenSessions}`
+    ),
   ]
 );
 

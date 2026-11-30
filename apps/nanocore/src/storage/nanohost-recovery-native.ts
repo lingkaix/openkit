@@ -42,7 +42,10 @@ import {
   transitionWorkerBackendSessionState,
   type WorkerBackendSessionRecord,
 } from '../runtime/worker-backend-session-records.js';
-import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
+import {
+  getHeldWorkerStorageParticipant,
+  getWorkerStorageBinding,
+} from '../runtime/worker-storage-binding-records.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
 import { commandInputHash } from './control-store-input.js';
 import { assertControlProductWriter } from './control-store-product-records.js';
@@ -267,8 +270,7 @@ export function readNanoHostPreparationOccurrence(
   if (
     !retained &&
     (!['reserved', 'attached', 'unknown'].includes(attachment.state) ||
-      attachment.currentAgentSessionId !== session.agentSessionId ||
-      attachment.currentThreadId !== session.threadId ||
+      !getHeldWorkerStorageParticipant({ sqlite }, attachment, session) ||
       (attachment.currentSandboxBindingRef !== null &&
         attachment.currentSandboxBindingRef !== session.sandboxBindingRef))
   )
@@ -522,7 +524,9 @@ export function applyNanoHostCleanupOnlyMutation(
         .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
         .get(session.sandboxBindingRef) ||
       sqlite
-        .prepare('SELECT 1 FROM worker_storage_bindings WHERE current_agent_session_id=?')
+        .prepare(
+          'SELECT 1 FROM worker_storage_participants WHERE agent_session_id=? AND release_proof_ref IS NULL LIMIT 1'
+        )
         .get(session.agentSessionId)
     )
       throw new Error('Image preparation still has a possible Worker effect.');

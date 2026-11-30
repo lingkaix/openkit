@@ -7,7 +7,10 @@ import {
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
-import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
+import {
+  getHeldWorkerStorageParticipant,
+  getWorkerStorageBinding,
+} from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import {
   acceptWorkspaceCapture,
@@ -105,9 +108,10 @@ function requireIdleCaptureAttachment(
     hold.workspaceId !== db.workspaceId ||
     hold.runtimeTargetId !== anchor.runtimeTargetId ||
     hold.deploymentId !== anchor.deploymentId ||
-    hold.currentAgentSessionId !== anchor.agentSessionId ||
-    hold.currentThreadId !== anchor.threadId ||
-    hold.currentWorkSlotRef !== input.identity.workSlot ||
+    !getHeldWorkerStorageParticipant({ sqlite: proof.native }, hold, {
+      ...anchor,
+      workSlotRef: input.identity.workSlot,
+    }) ||
     hold.attachmentGeneration !== input.identity.attachmentGeneration ||
     !hold.contributors.some(
       (contributor) =>
