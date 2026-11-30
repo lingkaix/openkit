@@ -291,7 +291,9 @@ describe('original Worker start bindings', () => {
     }
   );
 
-  it('holds a ready binding until exact resume evidence is durable, then retains the original pair and placement on reopen', async () => {
+  const observations = ['ready', 'unknown with handoff', 'unknown without handoff'] as const;
+
+  it.each(observations)('uses exact resume evidence after %s', async (observation) => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-close-handoff-'));
     const core = openCoreDb(root);
     onTestFinished(async () => {
@@ -358,38 +360,66 @@ describe('original Worker start bindings', () => {
       body: { state: 'open', nativeHandleState: 'ready', nativeHandleDigest, maxActiveTurns: 1 },
     };
     expect(settle(opened)).toBe('settled');
-    core.sqlite.transaction(() =>
-      acknowledgeNanoHostHarnessResult(
-        core,
-        {
-          harnessBindingRef: 'harness-binding',
-          result: opened,
-          timestamp: now,
-          consumerReceipt: JSON.stringify({
-            workspaceId: workspace.id,
-            turnId: allocateEntityId('tu'),
-            executionId: 'open-execution',
-            stepId: 'open-consumer',
-          }),
-        },
-        owner
-      )
-    )();
+    const acknowledge = (result: Parameters<typeof settle>[0]) =>
+      core.sqlite.transaction(() =>
+        acknowledgeNanoHostHarnessResult(
+          core,
+          {
+            harnessBindingRef: 'harness-binding',
+            result,
+            timestamp: now,
+            consumerReceipt: JSON.stringify({
+              workspaceId: workspace.id,
+              turnId: allocateEntityId('tu'),
+              executionId: result.operationId,
+              stepId: 'handoff-consumer',
+            }),
+          },
+          owner
+        )
+      )();
+    acknowledge(opened);
     const original = readNanoHostWorkerStartBinding(core, open.operationId, owner)!;
-    const closeInput = {
-      ...input,
-      operation: 'session.close' as const,
-      body: {
-        agentSessionId: session.id,
-        agentSessionRuntimeBindingId: input.body.agentSessionRuntimeBindingId,
-      },
+    const queueSelector = (operation: 'session.inspect' | 'session.close') => {
+      const request = {
+        ...input,
+        operation,
+        body: {
+          agentSessionId: session.id,
+          agentSessionRuntimeBindingId: input.body.agentSessionRuntimeBindingId,
+        },
+      };
+      queueNanoHostHarnessOperation(
+        core,
+        { ...request, prepared: prepareNanoHostHarnessOperation(core, request, owner) },
+        owner
+      );
+      return dispatch();
     };
-    queueNanoHostHarnessOperation(
-      core,
-      { ...closeInput, prepared: prepareNanoHostHarnessOperation(core, closeInput, owner) },
-      owner
-    );
-    const close = dispatch();
+    if (observation === 'unknown with handoff')
+      await store.updateAgentSession(session.id, { nativeHandleDigest });
+    if (observation !== 'ready') {
+      // A real terminal inspection can lose current visibility of an already accepted handle.
+      const { schemaVersion, operationId, sequence, harnessInstanceId } =
+        queueSelector('session.inspect');
+      const inspected = {
+        schemaVersion,
+        operationId,
+        sequence,
+        harnessInstanceId,
+        disposition: 'succeeded' as const,
+        body: {
+          state: 'failed',
+          childState: 'absent',
+          cleanupState: 'clean',
+          nativeHandleState: 'unknown',
+          nativeHandleDigest: null,
+        },
+      };
+      expect(settle(inspected)).toBe('settled');
+      acknowledge(inspected);
+    }
+    const close = queueSelector('session.close');
     const result = {
       schemaVersion: close.schemaVersion,
       operationId: close.operationId,
@@ -406,11 +436,28 @@ describe('original Worker start bindings', () => {
       );
     const capacity = () =>
       owner.sqlite.prepare('SELECT open_session_count FROM harness_instance_records').pluck().get();
-    expect(() => observeClose()).toThrow(/resume handoff/);
-    expect(capacity()).toBe(1);
-    expect(readNanoHostWorkerStartBinding(core, open.operationId, owner)).toEqual(original);
-
-    await store.updateAgentSession(session.id, { nativeHandleDigest });
+    // The close receipt remains actionable after Native reopens, including after an unknown inspection.
+    owner.sqlite.close();
+    owner.sqlite = new Database(path, { fileMustExist: true });
+    if (observation !== 'ready') {
+      expect(
+        owner.sqlite
+          .prepare(`SELECT native_handle_state AS state, native_handle_digest AS digest
+              FROM agent_session_runtime_bindings WHERE agent_session_id = ?`)
+          .get(session.id)
+      ).toEqual({ state: 'unknown', digest: null });
+    }
+    if (observation !== 'unknown with handoff') {
+      expect(() => observeClose()).toThrow(/resume handoff/);
+      expect(capacity()).toBe(1);
+      expect(readNanoHostWorkerStartBinding(core, open.operationId, owner)).toEqual(original);
+      if (observation === 'unknown without handoff') {
+        expect(() => settle(result)).toThrow(/resume handoff/);
+        expect(capacity()).toBe(1);
+        return;
+      }
+      await store.updateAgentSession(session.id, { nativeHandleDigest });
+    }
     const consumer = observeClose()!;
     core.sqlite.transaction(() =>
       recordCoreHarnessConsumption(core, consumer.key, consumer.consumer, now)
@@ -418,12 +465,6 @@ describe('original Worker start bindings', () => {
     // Faults after the exact Core ACK must not let it substitute for the handoff at Native deletion.
     const rollback = new Error('Restore fixture evidence');
     for (const fault of [
-      () =>
-        owner.sqlite
-          .prepare(
-            "UPDATE agent_session_runtime_bindings SET native_handle_state = 'unknown', native_handle_digest = NULL WHERE agent_session_id = ?"
-          )
-          .run(session.id),
       () =>
         owner.sqlite
           .prepare(
