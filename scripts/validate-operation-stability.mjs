@@ -315,8 +315,7 @@ export function validateHistory(root, current) {
       throw Error('Publication must copy complete final logical breaking history unchanged');
   };
   if (stable) publication(state(stable));
-  const transition = (before, after, mayAdd, parents = []) => {
-    const inherited = new Set(parents.flatMap((parent) => parent.rows.map((row) => row.line)));
+  const transition = (before, after, mayAdd) => {
     if (before.notesRows.some((row, index) => row.line !== after.notesRows[index]?.line))
       throw Error('Published breaking operation history must be preserved unchanged');
     if (before.rows.some((row, index) => row.line !== after.rows[index]?.line))
@@ -324,36 +323,8 @@ export function validateHistory(root, current) {
     // C includes rows legally added in C itself, not only its parent's rows.
     if (after.notes !== null && after.notes !== before.notes) publication(after);
     const added = after.rows.slice(before.rows.length);
-    if (!mayAdd && added.some((row) => !inherited.has(row.line)))
-      throw Error('Breaking operation changes are closed by v0.2.0');
-    // Imported rows are history, not a new direct exception from an old documentation parent.
-    // Only an exact resulting entry already present in an actual, validated parent can be adopted.
-    const projected = { ...after.snapshot, operations: { ...after.snapshot.operations } };
-    for (const [id, original] of Object.entries(before.snapshot.operations)) {
-      const result = after.snapshot.operations[id];
-      if (
-        original.stability !== 'settled' ||
-        original.state === 'retired' ||
-        !result ||
-        original.digest === result.digest
-      )
-        continue;
-      const adopted = parents.some((parent) => {
-        const entry = parent.snapshot.operations[id];
-        return (
-          entry &&
-          entry.stability === result.stability &&
-          entry.state === result.state &&
-          entry.digest === result.digest
-        );
-      });
-      if (adopted) projected.operations[id] = { ...result, digest: original.digest };
-    }
-    validateEvolution(
-      before.snapshot,
-      projected,
-      added.filter((row) => !inherited.has(row.line))
-    );
+    if (added.length && !mayAdd) throw Error('Breaking operation changes are closed by v0.2.0');
+    validateEvolution(before.snapshot, after.snapshot, added);
   };
   const commits = git(
     'rev-list',
@@ -370,11 +341,18 @@ export function validateHistory(root, current) {
     .filter(Boolean);
   for (const commit of commits) {
     const parents = git('show', '-s', '--format=%P', commit).split(' ').filter(Boolean);
-    // Other actual parents can carry already acquired authority into a documentation merge.
-    // Every parent's transition still checks identities, states and immutable row history.
-    const parentStates = parents.map(state);
-    for (const parent of parents.length ? parents : [null])
-      transition(state(parent), state(commit), allowed(commit), parentStates);
+    // Every parent-to-result pair is an ordinary transition; no other parent's digest is adopted.
+    for (const parent of parents.length ? parents : [null]) {
+      try {
+        transition(state(parent), state(commit), allowed(commit));
+      } catch (error) {
+        if (parents.length > 1)
+          throw Error(
+            `${error.message} Rebase or squash the branch onto the tagged line and run again.`
+          );
+        throw error;
+      }
+    }
   }
   const read = (path) =>
     existsSync(join(root, path)) ? readFileSync(join(root, path), 'utf8') : null;

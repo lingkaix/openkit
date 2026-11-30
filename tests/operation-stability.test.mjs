@@ -743,7 +743,7 @@ test('confirmed absent local tags differ from a broken ref omitted by successful
   validateHistory(f.root, breakingBefore);
 });
 
-test('clean documentation merge after stable inherits legal authority without consuming it again', (t) => {
+test('post-stable documentation merge refuses an ordinary parent transition with the rebase exit', (t) => {
   for (const changes of [1, 2]) {
     const f = historyFixture(t);
     const base = f.commitCarriers(breakingBefore);
@@ -754,7 +754,7 @@ test('clean documentation merge after stable inherits legal authority without co
     f.git('commit', '-qm', 'documentation');
     f.git('checkout', main);
     f.commitCarriers(breakingAfter, [breakingRow]);
-    // Two historical changes of the same operation cannot be re-consumed as one direct exception.
+    // Even legal one-step and multi-step histories cannot bypass the per-parent stable cutoff.
     const published = structuredClone(breakingAfter);
     const rows = [breakingRow];
     if (changes === 2) {
@@ -775,27 +775,81 @@ test('clean documentation merge after stable inherits legal authority without co
     validateHistory(f.root, published);
     f.git('merge', '--no-ff', 'documentation', '-m', 'merge documentation');
     assert.equal(f.git('diff', '--name-only', stable, 'HEAD'), 'README.md');
-    validateHistory(f.root, published);
-
-    // Both parents are legal, but a merge may not discard an identity from either parent.
-    f.git('checkout', '-qb', 'identity-parent');
-    const additional = structuredClone(published);
-    additional.operations['parent.read'] = settled();
-    f.commitCarriers(additional, rows, rows);
-    validateHistory(f.root, additional);
-    f.git('checkout', main);
-    const tree = f.git('rev-parse', 'HEAD^{tree}');
-    const dropping = f.git(
-      'commit-tree',
-      tree,
-      '-p',
-      'HEAD',
-      '-p',
-      'identity-parent',
-      '-m',
-      'drops other parent identity'
+    assert.throws(
+      () => validateHistory(f.root, published),
+      /closed by v0\.2\.0.*Rebase or squash the branch onto the tagged line and run again\./
     );
-    f.git('reset', '--hard', dropping);
-    assert.throws(() => validateHistory(f.root, published), /identity removed/);
   }
+});
+
+test('merge still refuses loss of an identity from either valid parent', (t) => {
+  const f = historyFixture(t);
+  f.commitCarriers(breakingBefore);
+  const main = f.git('branch', '--show-current');
+  f.git('tag', 'v0.2.0');
+  f.git('checkout', '-qb', 'identity-parent');
+  const additional = structuredClone(breakingBefore);
+  additional.operations['parent.read'] = settled();
+  f.commitCarriers(additional);
+  validateHistory(f.root, additional);
+  f.git('checkout', main);
+  validateHistory(f.root, breakingBefore);
+  const tree = f.git('rev-parse', 'HEAD^{tree}');
+  const dropping = f.git(
+    'commit-tree',
+    tree,
+    '-p',
+    'HEAD',
+    '-p',
+    'identity-parent',
+    '-m',
+    'drops other parent identity'
+  );
+  f.git('reset', '--hard', dropping);
+  assert.throws(() => validateHistory(f.root, breakingBefore), /identity removed/);
+});
+
+test('post-stable rollback merge cannot restore a superseded digest from its documentation parent', (t) => {
+  const f = historyFixture(t);
+  const base = f.commitCarriers(breakingBefore);
+  const main = f.git('branch', '--show-current');
+  f.git('checkout', '-qb', 'documentation', base);
+  writeFileSync(join(f.root, 'README.md'), 'Documentation only.\n');
+  f.git('add', '.');
+  f.git('commit', '-qm', 'documentation');
+  const documentation = f.git('rev-parse', 'HEAD');
+  f.git('checkout', main);
+  f.commitCarriers(breakingAfter, [breakingRow]);
+  const stable = f.commitCarriers(breakingAfter, [breakingRow], [breakingRow]);
+  f.git('tag', 'v0.2.0');
+  validateHistory(f.root, breakingAfter);
+  f.git('checkout', 'documentation');
+  validateHistory(f.root, breakingBefore);
+  f.git('checkout', main);
+
+  // The same rollback must fail as an ordinary worktree change and as a real two-parent merge.
+  f.writeCarriers(breakingBefore, [breakingRow], [breakingRow]);
+  assert.throws(() => validateHistory(f.root, breakingBefore), /Settled semantic contract changed/);
+  writeFileSync(join(f.root, 'README.md'), 'Documentation only.\n');
+  f.git('add', '.');
+  const tree = f.git('write-tree');
+  const rollback = f.git(
+    'commit-tree',
+    tree,
+    '-p',
+    stable,
+    '-p',
+    documentation,
+    '-m',
+    'rollback published digest'
+  );
+  f.git('reset', '--hard', rollback);
+  assert.equal(
+    f.git('diff', '--name-only', stable, 'HEAD'),
+    'README.md\nscripts/operation-stability.json'
+  );
+  assert.throws(
+    () => validateHistory(f.root, breakingBefore),
+    /Settled semantic contract changed.*Rebase or squash the branch onto the tagged line and run again\./
+  );
 });
