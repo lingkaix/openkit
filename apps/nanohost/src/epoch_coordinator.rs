@@ -2563,6 +2563,12 @@ impl EpochCoordinator {
         self.client.fixture_client(client);
     }
 
+    /// Installs the fixture's actual Gateway-bound client without rebuilding or relabelling its SDK connection.
+    #[cfg(test)]
+    pub(crate) fn fixture_bound_gateway(&mut self, client: NanoHostOpenShellClient) {
+        self.client = client;
+    }
+
     /// Uses the production invalidation monitor with only fixture-owned report and marker paths.
     #[cfg(test)]
     pub(crate) fn fixture_invalidation_reports(&mut self, root: &Path) -> PathBuf {
