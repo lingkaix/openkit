@@ -5756,22 +5756,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         contributor.workSlotRef === packageWorkerStorageWorkSlotRef(environmentPackage)
     );
     const plannedWorkSlotRef = packageWorkerStorageWorkSlotRef(environmentPackage);
-    const residentStorage = sharedSandbox?.workerStorageBinding;
+    const resident = sharedSandbox;
     const holdsPlannedSlot =
       !choice &&
-      residentStorage &&
-      this.readNanoHost((owner) =>
-        getHeldWorkerStorageParticipant(owner, residentStorage, {
+      resident &&
+      this.readNanoHost((owner) => {
+        // A participant stays held when its Volume becomes unknown. Cached residency cannot authorize reuse.
+        const attached = requireAttachedWorkerStorageBinding(
+          owner,
+          resident.sandboxBindingRef,
+          resident.runtimeTargetId
+        );
+        return getHeldWorkerStorageParticipant(owner, attached, {
           agentSessionId: environmentPackage.scope.agentSessionId,
           threadId: environmentPackage.scope.threadId,
           workspaceId: environmentPackage.scope.workspaceId,
           workSlotRef: plannedWorkSlotRef,
-        })
-      );
+        });
+      });
     let replaceSharedSandbox =
       choice?.kind === 'fresh' ||
       (choice?.kind === 'selected'
-        ? choice.storageRef !== residentStorage?.storageRef
+        ? choice.storageRef !== resident?.workerStorageBinding.storageRef
         : !holdsPlannedSlot);
     if (
       sharedSandbox &&
@@ -11679,7 +11685,7 @@ function requireNanoHostResultString(result: Record<string, unknown>, name: stri
   return value;
 }
 
-/** Requires one attached storage association for a restored durable Sandbox. */
+/** Requires the current attached storage association for the exact durable Sandbox and target. */
 function requireAttachedWorkerStorageBinding(
   owner: Pick<CoreDb, 'sqlite'>,
   sandboxBindingRef: string,

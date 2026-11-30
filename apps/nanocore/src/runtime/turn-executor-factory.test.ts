@@ -3296,6 +3296,8 @@ async function createHeldFactoryRouteFixture(label: string) {
 it.each([
   'same session',
   'existing binding restore',
+  'warm unknown Volume',
+  'cold unknown Volume',
   'omitted choice',
   'selected successor',
   'incompatible resident',
@@ -3306,12 +3308,14 @@ it.each([
     const label = route.replaceAll(' ', '_');
     const resident = await createHeldFactoryRouteFixture(label);
     const { backend, coreDb, effects, environmentPackage, original, storage } = resident;
+    const unknownVolume = route === 'warm unknown Volume' || route === 'cold unknown Volume';
     const reusable = route === 'same session' || route === 'existing binding restore';
+    const sameSession = reusable || unknownVolume;
     const next = await completeNanoHostPackage({
       snapshotId: `next_held_${label}`,
       scope: {
         ...environmentPackage.scope,
-        agentSessionId: reusable
+        agentSessionId: sameSession
           ? environmentPackage.scope.agentSessionId
           : testEntityId('as', `next_held_${label}`),
         threadId:
@@ -3321,7 +3325,7 @@ it.each([
         turnId: testEntityId('tu', `next_held_${label}`),
       },
     });
-    if (reusable || route === 'continuity replacement') {
+    if (sameSession || route === 'continuity replacement') {
       const { scope, agent, control } = environmentPackage;
       const bindingIdentity = createHash('sha256')
         .update(`${resident.harnessInstanceId}\0${scope.agentSessionId}`)
@@ -3380,10 +3384,35 @@ it.each([
     expect(
       nanoHostSandboxCompatibilityKey(next) === nanoHostSandboxCompatibilityKey(environmentPackage)
     ).toBe(route !== 'incompatible resident');
-    if (route === 'same session' || route === 'continuity replacement') {
+    if (
+      route === 'same session' ||
+      route === 'warm unknown Volume' ||
+      route === 'continuity replacement'
+    ) {
       expect(backend.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toBe(
         storage.contributors[0]!.workSlotRef
       );
+    }
+    if (unknownVolume) {
+      // Keep the original participant held while Native fences the actual Volume after any warm read.
+      const fenced = await storageOwners.markWorkerStorageAttachmentUnknown(
+        coreDb,
+        {
+          attachmentGeneration: storage.attachmentGeneration,
+          expectedRevision: storage.revision,
+          storageRef: storage.storageRef,
+        },
+        currentAdmittedTestNanoHostOwner(coreDb)!.workerStorageBinding
+      );
+      expect(fenced).toMatchObject({ state: 'unknown', revision: storage.revision + 1 });
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          storageOwners.getHeldWorkerStorageParticipant({ sqlite }, fenced, {
+            ...next.scope,
+            workSlotRef: storage.contributors[0]!.workSlotRef,
+          })
+        )
+      ).toMatchObject({ agentSessionId: next.scope.agentSessionId, releaseProofRef: null });
     }
     const attemptId = testEntityId('attempt', `next_held_${label}`);
     if (route !== 'continuity replacement') {
@@ -3454,12 +3483,28 @@ it.each([
         expect({
           published: beforeMaterialization.mock.calls.length,
           effects: effects.map(({ kind }) => kind),
+          identityCopy: copy.mock.calls.length,
+          anchor:
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, attemptId)
+            ) !== null,
           drain: drain.mock.calls.length,
           close: close.mock.calls.length,
           deletion: deletion.mock.calls.length,
           queue: queue.mock.calls.length,
-        }).toEqual({ published: 0, effects: [], drain: 0, close: 0, deletion: 0, queue: 0 });
-        if (route === 'selected successor') {
+        }).toEqual({
+          published: 0,
+          effects: [],
+          identityCopy: 0,
+          anchor: false,
+          drain: 0,
+          close: 0,
+          deletion: 0,
+          queue: 0,
+        });
+        if (unknownVolume) {
+          expect(result).toMatchObject({ error: { code: 'operation_storage_unavailable' } });
+        } else if (route === 'selected successor') {
           expect(result).toMatchObject({
             error: {
               code: 'occupied',
@@ -3479,23 +3524,20 @@ it.each([
             'Use v0.2.1 p1-b2 retirement, start a new Thread on an unheld target, or request an operator pre-stable deployment reset.'
           );
         }
-        expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            getWorkerBackendSession({ sqlite }, attemptId)
-          )
-        ).toBeNull();
-        expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            storageOwners.getWorkerStorageParticipant(
-              { sqlite },
-              {
-                storageRef: storage.storageRef,
-                attachmentGeneration: storage.attachmentGeneration,
-                agentSessionId: next.scope.agentSessionId,
-              }
+        if (!unknownVolume) {
+          expect(
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              storageOwners.getWorkerStorageParticipant(
+                { sqlite },
+                {
+                  storageRef: storage.storageRef,
+                  attachmentGeneration: storage.attachmentGeneration,
+                  agentSessionId: next.scope.agentSessionId,
+                }
+              )
             )
-          )
-        ).toBeNull();
+          ).toBeNull();
+        }
       }
       expect(close).not.toHaveBeenCalled();
       expect(deletion).not.toHaveBeenCalled();
