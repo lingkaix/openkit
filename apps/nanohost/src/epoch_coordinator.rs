@@ -2941,12 +2941,12 @@ impl EpochCoordinator {
         self.settle_definite_sandbox_deletion(name)
     }
 
-    /// Calls the existing lifecycle owner and retains only the one live bridge.
+    /// Calls the original-bound provider with the received claim and retains only the one live bridge.
+    /// Create preserves its remaining original budget and nullable UUID; Carry and Delete preserve scope and identity.
     ///
     /// # Errors
     ///
-    /// Returns request-local failed creation only after native absence, credential cleanup and attachment release.
-    /// Uncertainty or identity mismatch keeps the existing monitor fence over every member.
+    /// Refuses changed local binding before contact. Unknown Create or Gateway-only Delete absence retains the writer and uses the existing whole-Epoch fence; neither result is a physical release receipt.
     pub fn execute_lifecycle_effect(
         &mut self,
         request: &LifecycleEffectRequest,
@@ -2954,7 +2954,57 @@ impl EpochCoordinator {
         create_policy: Option<SandboxPolicy>,
         storage_mounts: Vec<StorageMount>,
         worker_bootstrap: Option<WorkerBootstrapRequest>,
+        original: (
+            &crate::openshell_address::OriginalPlacement<'_>,
+            Option<tokio::time::Instant>,
+        ),
     ) -> Result<LifecycleEffectOutput, LifecycleEffectError> {
+        let (original, create_deadline) = original;
+        request
+            .validate()
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        if original.scope.host_epoch != self.physical_epoch()
+            || original.release_proof_ref.is_some()
+            || original.address != request.sandbox_id()
+        {
+            return Err(EpochFault::IdentityMismatch.into());
+        }
+        // Only the authenticated admitted Delete command supplies stopped intent; the claim alone cannot.
+        let mut rows =
+            [original.incarnation_row(request.kind() == LifecycleEffectKind::DeleteSandbox)];
+        let bound = crate::openshell_address::BoundAddress::from_rows(
+            original.scope,
+            &mut rows,
+            original.incarnation,
+        )
+        .map_err(|_| EpochFault::IdentityMismatch)?;
+        if request.kind() != LifecycleEffectKind::CreateSandbox {
+            let current = self
+                .current_sandbox
+                .as_ref()
+                .ok_or(EpochFault::IdentityMismatch)?;
+            if original.native_id != Some(current.id.as_str()) {
+                return Err(EpochFault::IdentityMismatch.into());
+            }
+            bound
+                .observe(
+                    &current.workspace,
+                    &current.name,
+                    &current.id,
+                    &current.labels,
+                )
+                .map_err(|_| EpochFault::IdentityMismatch)?;
+            let attachment = self.inspect_storage(original.storage_ref, original.writer_generation);
+            if attachment.get("state").and_then(serde_json::Value::as_str) != Some("attached")
+                || attachment
+                    .get("attachment")
+                    .and_then(|value| value.get("sandboxId"))
+                    .and_then(serde_json::Value::as_str)
+                    != Some(original.address)
+            {
+                return Err(EpochFault::IdentityMismatch.into());
+            }
+        }
         // For OpenBridge the client composes the fixed Harness bootstrap before
         // `open_sandbox_bridge`, then proves the exact private-poll readiness latch.
         if request.kind() == LifecycleEffectKind::OpenBridge
@@ -3006,22 +3056,87 @@ impl EpochCoordinator {
         } else {
             worker_bootstrap
         };
-        let lifecycle_timeout = Duration::from_secs(120);
+        let operation_deadline = if request.kind() == LifecycleEffectKind::CreateSandbox {
+            create_deadline.ok_or(EpochFault::IdentityMismatch)?
+        } else {
+            tokio::time::Instant::now() + Duration::from_secs(120)
+        };
         let (result, resource_summary) = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                let operation_deadline = tokio::time::Instant::now() + lifecycle_timeout;
                 let client = &self.client;
-                let dispatch = |deletion_target| async move {
-                    client
-                        .execute_lifecycle_effect(
-                            request,
-                            create,
-                            bridge,
-                            worker_bootstrap,
-                            route_projection,
-                            deletion_target,
-                        )
-                        .await
+                let dispatch = |deletion_target: Option<(String, Duration)>| async move {
+                    match request.kind() {
+                        LifecycleEffectKind::CreateSandbox => {
+                            let (mut template, policy, mounts) =
+                                create.ok_or(EpochFault::IdentityMismatch)?;
+                            if template.name.as_deref() != Some(bound.name()) {
+                                return Err(EpochFault::IdentityMismatch);
+                            }
+                            // The adapter alone installs its verified physical name and reverse labels.
+                            template.name = None;
+                            client
+                                .create_incarnation(
+                                    &bound,
+                                    original.create_operation,
+                                    template,
+                                    policy,
+                                    &mounts,
+                                    operation_deadline,
+                                    original.request_uuid,
+                                )
+                                .await
+                                .map(|sandbox| {
+                                    LifecycleEffectResult::SandboxCreated(Box::new(sandbox))
+                                })
+                                .map_err(|error| {
+                                    if error == crate::openshell_address::AddressError::Conflict {
+                                        EpochFault::IdentityMismatch
+                                    } else {
+                                        EpochFault::MemberExited(None)
+                                    }
+                                })
+                        }
+                        LifecycleEffectKind::OpenBridge => {
+                            match client
+                                .carry_incarnation(
+                                    original,
+                                    worker_bootstrap.ok_or(EpochFault::IdentityMismatch)?,
+                                    route_projection.ok_or(EpochFault::IdentityMismatch)?,
+                                )
+                                .await
+                            {
+                                Ok(crate::environment_provider::Present::Carried {
+                                    bridge,
+                                    monitor,
+                                }) => Ok(LifecycleEffectResult::BridgeOpened {
+                                    bridge,
+                                    exec_monitor: monitor,
+                                }),
+                                Err(LifecycleEffectError::Epoch(fault)) => Err(fault),
+                                _ => Err(EpochFault::IdentityMismatch),
+                            }
+                        }
+                        LifecycleEffectKind::DeleteSandbox => {
+                            let (expected_id, _) =
+                                deletion_target.ok_or(EpochFault::IdentityMismatch)?;
+                            client
+                                .delete_incarnation(
+                                    &bound,
+                                    &expected_id,
+                                    original.writer_generation,
+                                    operation_deadline,
+                                )
+                                .await
+                                .map_err(|_| EpochFault::DeleteOutcomeUncertain)?;
+                            // Gateway absence cannot settle the writer or retire the claim. The physical fence owns that proof.
+                            Err(EpochFault::DeleteOutcomeUncertain)
+                        }
+                        LifecycleEffectKind::CloseBridge => {
+                            client
+                                .execute_lifecycle_effect(request, None, bridge, None, None, None)
+                                .await
+                        }
+                    }
                 };
                 if request.kind() == LifecycleEffectKind::DeleteSandbox {
                     let sandbox = self
@@ -3034,7 +3149,7 @@ impl EpochCoordinator {
                                 async {
                                     let remaining = operation_deadline
                                         .saturating_duration_since(tokio::time::Instant::now());
-                                    dispatch(Some((sandbox.id.as_str(), remaining))).await
+                                    dispatch(Some((sandbox.id.clone(), remaining))).await
                                 },
                                 crate::resource_summary::observe_before_delete(
                                     self.image_backend.docker_socket(),
@@ -4526,6 +4641,91 @@ mod tests {
         })
     }
 
+    /// A late Ready cannot extend the original call budget; the real retained writer stays held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn c1_create_original_deadline_refuses_late_ready_without_releasing_writer() {
+        use crate::openshell_client::tests::ProviderTlsFixture;
+        let root = std::env::temp_dir().join(format!("c1-deadline-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut coordinator, worktree) = super::EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        std::fs::write(worktree.join("retained"), b"held original").unwrap();
+        let tls = ProviderTlsFixture::new();
+        let mut record = origin_storage_record(
+            coordinator.physical_epoch(),
+            "wst_019af584-1234-7abc-8123-456789abcdef",
+            1,
+        );
+        record["providerGatewayRef"] = tls.gateway_ref.clone().into();
+        record["createPrincipalRef"] = tls.principal_ref.clone().into();
+        let receiver = std::sync::Arc::new(
+            tls.receiver("incarnation-create-deadline", Some(record.clone()))
+                .await,
+        );
+        let mut client = tls.provider("default");
+        tls.connect(&mut client, &receiver).await.unwrap();
+        client.provider_readiness().await.unwrap();
+        coordinator.client = client;
+        receiver.calls.lock().unwrap().clear();
+        receiver.hold_readback();
+        let late = std::sync::Arc::clone(&receiver);
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            late.release_readback();
+        });
+        let original = crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+        let request = LifecycleEffectRequest::new(
+            original.create_operation,
+            original.create_attempt,
+            original.address,
+            LifecycleEffectKind::CreateSandbox,
+        );
+        let result = coordinator.execute_lifecycle_effect(
+            &request,
+            Some(openshell_sdk::SandboxSpec {
+                name: Some(original.address.into()),
+                image: Some("fixture-image".into()),
+                ..Default::default()
+            }),
+            Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
+            Vec::new(),
+            None,
+            (
+                &original,
+                Some(tokio::time::Instant::now() + Duration::from_millis(40)),
+            ),
+        );
+        release.await.unwrap();
+        assert!(
+            result.is_err(),
+            "late Ready must not renew the original Create budget"
+        );
+        assert_eq!(
+            coordinator.inspect_storage("storage-one", 1)["state"],
+            "attached"
+        );
+        assert!(root.join("fence-started").exists());
+        let calls = receiver.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(method, _)| method == "CreateSandbox")
+                .count(),
+            1
+        );
+        assert!(!calls.iter().any(|(method, _)| method == "DeleteSandbox"));
+        drop(calls);
+        receiver.peer.abort();
+        drop(coordinator);
+        let reopened = crate::persistent_volume::tests::test_store(&root.join("volumes"));
+        assert_eq!(reopened.inspect("storage-one", 1)["state"], "attached");
+        assert_eq!(
+            std::fs::read(worktree.join("retained")).unwrap(),
+            b"held original"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The real Host receiver must preserve frozen P while checking the sole physical address before effects.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn c1_create_receiver_checks_original_before_retained_write_or_sdk_contact() {
@@ -4533,6 +4733,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         for change in [
             "valid",
+            "valid UUID",
             "address",
             "payload",
             "epoch",
@@ -4582,6 +4783,9 @@ mod tests {
             record["providerGatewayRef"] = tls.gateway_ref.clone().into();
             record["createPrincipalRef"] = tls.principal_ref.clone().into();
             record["createDeadline"] = "2099-01-01T00:00:00Z".into();
+            if change == "valid UUID" {
+                record["providerRequestUuid"] = "00000000-0000-4000-8000-000000000001".into();
+            }
             let receiver = tls
                 .receiver("incarnation-owned", Some(record.clone()))
                 .await;
@@ -4672,12 +4876,27 @@ mod tests {
                 .iter()
                 .filter(|(method, _)| method == "CreateSandbox")
                 .count();
-            if change == "valid" {
+            if matches!(change, "valid" | "valid UUID") {
                 assert!(
                     result.is_ok(),
                     "valid complete original must reach the actual receiver"
                 );
                 assert_eq!(creates, 1);
+                if change == "valid UUID" {
+                    let uuid = b"00000000-0000-4000-8000-000000000001";
+                    let (_, frame) = calls
+                        .iter()
+                        .find(|(method, _)| method == "CreateSandbox")
+                        .unwrap();
+                    assert_eq!(
+                        frame
+                            .windows(uuid.len())
+                            .filter(|window| *window == uuid)
+                            .count(),
+                        1,
+                        "the original SDK UUID reaches the actual Create once"
+                    );
+                }
                 // The external peer independently checks the exact name, workspace and both labels in Create's protobuf.
                 assert!(calls.iter().any(|(method, _)| method == "GetSandbox"));
             } else {
@@ -6535,6 +6754,17 @@ mod tests {
                                 Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
                                 Vec::new(),
                                 None,
+                                (
+                                    &crate::openshell_address::OriginalPlacement::from_record(
+                                        &origin_storage_record(
+                                            coordinator.physical_epoch(),
+                                            "wst_019af584-1234-7abc-8123-456789abcdef",
+                                            1,
+                                        ),
+                                    )
+                                    .unwrap(),
+                                    Some(tokio::time::Instant::now() + Duration::from_secs(3)),
+                                ),
                             )
                             .unwrap();
                         assert_eq!(original.state, "sandbox-one");
@@ -6559,6 +6789,17 @@ mod tests {
                             None,
                             Vec::new(),
                             None,
+                            (
+                                &crate::openshell_address::OriginalPlacement::from_record(
+                                    &origin_storage_record(
+                                        coordinator.physical_epoch(),
+                                        "wst_019af584-1234-7abc-8123-456789abcdef",
+                                        1,
+                                    ),
+                                )
+                                .unwrap(),
+                                None,
+                            ),
                         );
                         assert_eq!(
                             coordinator.inspect_storage("storage-one", 1)["state"],
@@ -6639,6 +6880,17 @@ mod tests {
                         Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
                         Vec::new(),
                         None,
+                        (
+                            &crate::openshell_address::OriginalPlacement::from_record(
+                                &origin_storage_record(
+                                    original.physical_epoch(),
+                                    "wst_019af584-1234-7abc-8123-456789abcdef",
+                                    1,
+                                ),
+                            )
+                            .unwrap(),
+                            Some(tokio::time::Instant::now() + Duration::from_millis(100)),
+                        ),
                     );
                     assert!(matches!(
                         result,
@@ -8447,7 +8699,7 @@ mod tests {
         }
         let client_bridge_open = client_source
             .split_once(
-                "KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection)) => {",
+                "KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection, workspace)) => {",
             )
             .expect("provider bridge-open owner")
             .1

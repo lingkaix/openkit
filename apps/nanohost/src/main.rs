@@ -489,7 +489,7 @@ fn check_original_create(
     coordinator: &EpochCoordinator,
     command: &PolledEffectCommand,
     original: &openshell_address::OriginalPlacement<'_>,
-) -> Result<(), &'static str> {
+) -> Result<tokio::time::Instant, &'static str> {
     use sha2::{Digest, Sha256};
     let refused = "sandbox original storage binding refused";
     let mut payload = command.input.as_object().ok_or(refused)?.clone();
@@ -552,11 +552,10 @@ fn check_original_create(
     {
         return Err(refused);
     }
-    // #951 C1 recipient handoff: until A5 accepts the original UUID, never silently erase it.
-    if original.request_uuid.is_some() {
+    if tokio::time::Instant::now() >= deadline {
         return Err(refused);
     }
-    Ok(())
+    Ok(deadline)
 }
 
 /// Calls the one existing local owner selected by a fixed effect path.
@@ -631,8 +630,12 @@ fn execute_effect_command(
             let original =
                 crate::openshell_address::OriginalPlacement::from_record(original_record)
                     .map_err(|_| "sandbox original storage binding refused")?;
+            let create_deadline = if command.kind == RuntimeEffectKind::CreateSandbox {
+                Some(check_original_create(coordinator, command, &original)?)
+            } else {
+                None
+            };
             let sandbox_id = if command.kind == RuntimeEffectKind::CreateSandbox {
-                check_original_create(coordinator, command, &original)?;
                 original.address
             } else {
                 string("sandboxId")?
@@ -730,6 +733,7 @@ fn execute_effect_command(
                     create_policy,
                     storage_mounts,
                     None,
+                    (&original, create_deadline),
                 )
                 .map_err(|error| match error {
                     environment_provider::LifecycleEffectError::CreateCleanupProved => {
@@ -771,10 +775,14 @@ fn execute_effect_command(
         RuntimeEffectKind::OpenBridge => {
             let sandbox_integration_binding_ref =
                 string("sandboxIntegrationBindingRef")?.to_string();
-            let sandbox_id = coordinator
-                .current_sandbox_name()
-                .map_err(|_| "bridge.open has no current Sandbox")?
-                .to_string();
+            let original = openshell_address::OriginalPlacement::from_record(
+                command
+                    .input
+                    .get("placement")
+                    .ok_or("sandbox original storage binding refused")?,
+            )
+            .map_err(|_| "sandbox original storage binding refused")?;
+            let sandbox_id = original.address.to_string();
             let request = LifecycleEffectRequest::new(
                 &command.request_id,
                 &sandbox_integration_binding_ref,
@@ -788,7 +796,14 @@ fn execute_effect_command(
                 sandbox_binding_ref: string("sandboxBindingRef")?.to_string(),
             };
             let state = coordinator
-                .execute_lifecycle_effect(&request, None, None, Vec::new(), Some(bootstrap))
+                .execute_lifecycle_effect(
+                    &request,
+                    None,
+                    None,
+                    Vec::new(),
+                    Some(bootstrap),
+                    (&original, None),
+                )
                 .map_err(|_| "bridge.open failed or unknown")?;
             Ok(ExecutedEffectResult::Json(serde_json::json!({
                 "accepted": true,
