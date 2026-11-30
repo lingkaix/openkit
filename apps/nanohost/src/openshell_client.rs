@@ -42,7 +42,9 @@ use crate::epoch_coordinator::{
     MemberFailureSubject, WatchedTask, record_task_abort, record_task_return,
 };
 use crate::nanocore_session::OuterRouteProjection;
-use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
+use crate::openshell_address::{
+    AddressError, BoundAddress, IncarnationRow, OriginalPlacement, ProviderScope,
+};
 use crate::openshell_release;
 use crate::persistent_volume::{PERSISTENT_VOLUME_ROOT, StorageMount};
 use crate::sandbox_bridge::{
@@ -1333,7 +1335,7 @@ impl NanoHostOpenShellClient {
             .map_err(|_| EpochFault::DeleteOutcomeUncertain)
     }
 
-    /// Opens the one stock forward pair for a sandbox's fixed Integration target.
+    /// Opens the one stock forward pair in the supplied explicit workspace for the Sandbox's fixed Integration target.
     ///
     /// The same connected SDK client first issues short-lived target authorization,
     /// then opens exactly one `ForwardTcp` stream. No target input is accepted.
@@ -1349,13 +1351,14 @@ impl NanoHostOpenShellClient {
         sandbox_integration_binding_ref: String,
         sandbox_binding_ref: String,
         route_projection: OuterRouteProjection,
+        workspace: &str,
     ) -> Result<(OpenSandboxBridge, WatchedTask<Result<(), h2::Error>>), EpochFault> {
         let client = self.connected()?;
         let mut grpc = client.raw_grpc();
         let session = grpc
             .create_ssh_session(CreateSshSessionRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
             })
             .await
             .map_err(|_| EpochFault::MemberExited(None))?
@@ -1378,7 +1381,7 @@ impl NanoHostOpenShellClient {
                 .send(TcpForwardFrame {
                     payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
                         sandbox: sandbox_name.to_string(),
-                        workspace: "default".into(),
+                        workspace: workspace.to_owned(),
                         service_id: "openkit-sandbox-integration".to_string(),
                         target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
                             host: host.to_string(),
@@ -1627,7 +1630,12 @@ impl NanoHostOpenShellClient {
                 match self
                     .keep_present(
                         request.request_id(),
-                        KeepPresent::Carry((request.sandbox_id().to_owned(), bootstrap, routes)),
+                        KeepPresent::Carry((
+                            request.sandbox_id().to_owned(),
+                            bootstrap,
+                            routes,
+                            "default".to_owned(),
+                        )),
                     )
                     .await
                 {
@@ -1784,7 +1792,7 @@ impl NanoHostOpenShellClient {
         }
     }
 
-    /// Starts the timeout-zero Harness, accepts its exact entry marker, and retains its monitor.
+    /// Starts the timeout-zero Harness in the supplied explicit workspace, accepts its exact entry marker, and retains its monitor.
     ///
     /// # Errors
     ///
@@ -1794,6 +1802,7 @@ impl NanoHostOpenShellClient {
         &self,
         request: WorkerBootstrapRequest,
         sandbox_name: &str,
+        workspace: &str,
     ) -> Result<WorkerBootstrapMonitor, EpochFault> {
         request.validate()?;
         let WorkerBootstrapRequest {
@@ -1811,7 +1820,7 @@ impl NanoHostOpenShellClient {
             .worker_bootstrap_started
             .lock()
             .map_err(|_| EpochFault::IdentityMismatch)?
-            .insert(("default".to_owned(), sandbox_id))
+            .insert((workspace.to_owned(), sandbox_id))
         {
             return Err(EpochFault::IdentityMismatch);
         }
@@ -1819,7 +1828,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .exec_sandbox(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 command: vec!["/usr/local/bin/openkit-worker-shim".to_string()],
                 workdir: "/workspace".to_string(),
                 environment: HashMap::new(),
@@ -2111,6 +2120,55 @@ impl NanoHostOpenShellClient {
             return Err(AddressError::Conflict);
         }
         self.connected().map_err(|_| AddressError::Unknown)
+    }
+
+    /// Carries only the checked original placement through exact inspection, one fixed Start and its bridge. The caller retains operation/stop authority; this method never selects a current/default Sandbox or creates a claim.
+    pub(crate) async fn carry_incarnation(
+        &self,
+        original: &OriginalPlacement<'_>,
+        worker_bootstrap: WorkerBootstrapRequest,
+        route_projection: OuterRouteProjection,
+    ) -> Result<Present<SandboxRef, OpenSandboxBridge, WorkerBootstrapMonitor>, LifecycleEffectError>
+    {
+        worker_bootstrap.validate()?;
+        let native_id = original
+            .native_id
+            .filter(|id| !id.is_empty())
+            .ok_or(EpochFault::IdentityMismatch)?;
+        if original.release_proof_ref.is_some() || worker_bootstrap.sandbox_id != native_id {
+            return Err(EpochFault::IdentityMismatch.into());
+        }
+        let mut rows = [original.incarnation_row(false)];
+        let bound = BoundAddress::from_rows(original.scope, &mut rows, original.incarnation)
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        if bound.name() != original.address {
+            return Err(EpochFault::IdentityMismatch.into());
+        }
+        let observed = self
+            .inspect_incarnation(&bound)
+            .await
+            .map_err(|error| {
+                if error == AddressError::Conflict {
+                    EpochFault::IdentityMismatch
+                } else {
+                    EpochFault::MemberExited(None)
+                }
+            })?
+            .ok_or(EpochFault::IdentityMismatch)?;
+        if observed.phase != SandboxPhase::Ready {
+            return Err(EpochFault::MemberExited(None).into());
+        }
+        let operation_id = worker_bootstrap.request_id.clone();
+        self.keep_present(
+            &operation_id,
+            KeepPresent::Carry((
+                bound.name().to_owned(),
+                worker_bootstrap,
+                route_projection,
+                original.scope.workspace.to_owned(),
+            )),
+        )
+        .await
     }
 
     /// Reads the original operation address only. A miss leaves delivery unknown.
@@ -2443,7 +2501,8 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
     type Template = SandboxSpec;
     type Envelope = SandboxPolicy;
     type Attachment = Vec<StorageMount>;
-    type CarrierOrder = (String, WorkerBootstrapRequest, OuterRouteProjection);
+    /// Private execution order carries an explicit namespace; checked Carry obtains it only from OriginalPlacement.
+    type CarrierOrder = (String, WorkerBootstrapRequest, OuterRouteProjection, String);
     type Sandbox = SandboxRef;
     type Bridge = OpenSandboxBridge;
     type Monitor = WorkerBootstrapMonitor;
@@ -2462,13 +2521,13 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
                 .create_sandbox(template, envelope, operation_id, &attachment)
                 .await
                 .map(Present::Provisioned),
-            KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection)) => {
+            KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection, workspace)) => {
                 let sandbox_id = worker_bootstrap.sandbox_id.clone();
                 let sandbox_integration_binding_ref =
                     worker_bootstrap.sandbox_integration_binding_ref.clone();
                 let sandbox_binding_ref = worker_bootstrap.sandbox_binding_ref.clone();
                 let mut exec_monitor = self
-                    .exec_sandbox_worker_bootstrap(worker_bootstrap, &sandbox_name)
+                    .exec_sandbox_worker_bootstrap(worker_bootstrap, &sandbox_name, &workspace)
                     .await?;
                 let (bridge, route_monitor) = tokio::select! {
                     bridge = self.open_sandbox_bridge(
@@ -2477,6 +2536,7 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
                         sandbox_integration_binding_ref,
                         sandbox_binding_ref,
                         route_projection,
+                        &workspace,
                     ) => match bridge {
                         Ok(bridge) => bridge,
                         Err(fault) => {
@@ -2606,6 +2666,7 @@ pub(crate) mod tests {
         TypedOpenShellLifecycleClient, WorkerBootstrapMonitor, classify_ready_observation,
         monitor_worker_bootstrap, storage_driver_config,
     };
+    use crate::environment_provider::{LifecycleEffectError, Present};
     use crate::epoch_coordinator::{CreateCertaintyLossPoint, EpochFault, EpochPlan};
     use crate::openshell_release;
     use crate::persistent_volume::StorageMount;
@@ -3192,6 +3253,117 @@ pub(crate) mod tests {
         )
     }
 
+    /// Uses the existing forward byte-stream and outer projection owners to complete a real nested poll through this SDK receiver.
+    async fn fixture_forward_carrier(
+        mut body: h2::RecvStream,
+        mut respond: h2::server::SendResponse<bytes::Bytes>,
+        calls: GatewayCalls,
+        original: serde_json::Value,
+    ) {
+        use openshell_sdk::raw::proto::{TcpForwardFrame, tcp_forward_frame};
+        let mut buffered = Vec::new();
+        let init_length = loop {
+            let chunk = body.data().await.unwrap().unwrap();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            buffered.extend_from_slice(&chunk);
+            if buffered.len() >= 5 {
+                let length = u32::from_be_bytes(buffered[1..5].try_into().unwrap()) as usize + 5;
+                if buffered.len() >= length {
+                    break length;
+                }
+            }
+        };
+        let init_bytes = buffered.drain(..init_length).collect::<Vec<_>>();
+        let init = fixture_proto_values(&init_bytes[5..], 0x0a)[0];
+        assert_eq!(
+            fixture_proto_values(init, 0x0a),
+            [original["providerAddress"].as_str().unwrap().as_bytes()],
+            "Forward must retain the original name"
+        );
+        assert_eq!(
+            fixture_proto_values(init, 0x1a),
+            [original["providerWorkspace"].as_str().unwrap().as_bytes()],
+            "Forward must retain the original explicit workspace"
+        );
+        calls
+            .lock()
+            .unwrap()
+            .push(("ForwardTcp".into(), init_bytes));
+        let mut response = respond
+            .send_response(
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+        let (inbound, incoming) = mpsc::channel(16);
+        let (outbound, mut outgoing) = mpsc::channel::<TcpForwardFrame>(16);
+        let stream = crate::sandbox_bridge::TcpForwardByteStream::new(incoming, outbound);
+        let receive = async move {
+            loop {
+                while buffered.len() >= 5 {
+                    let length =
+                        u32::from_be_bytes(buffered[1..5].try_into().unwrap()) as usize + 5;
+                    if buffered.len() < length {
+                        break;
+                    }
+                    for data in fixture_proto_values(&buffered[5..length], 0x12) {
+                        if inbound
+                            .send(Ok(TcpForwardFrame {
+                                payload: Some(tcp_forward_frame::Payload::Data(data.to_vec())),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    buffered.drain(..length);
+                }
+                let Some(Ok(chunk)) = body.data().await else {
+                    return;
+                };
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+                buffered.extend_from_slice(&chunk);
+            }
+        };
+        let send = async move {
+            while let Some(frame) = outgoing.recv().await {
+                let Some(tcp_forward_frame::Payload::Data(data)) = frame.payload else {
+                    panic!("nested fixture sends DATA only")
+                };
+                let payload = fixture_proto_field(0x12, &data);
+                let mut bytes = vec![0];
+                bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                bytes.extend(payload);
+                if response
+                    .send_data(bytes::Bytes::from(bytes), false)
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        };
+        let poll = async move {
+            let (mut sender, connection) = h2::client::handshake(stream).await.unwrap();
+            let _driver = AbortOnDropJoin::new(tokio::spawn(connection));
+            let request = http::Request::builder()
+                .method("POST")
+                .uri("http://sandbox-integration:80/worker-control/harness/poll")
+                .body(())
+                .unwrap();
+            let (reply, mut body) = sender.send_request(request, false).unwrap();
+            body.send_data(bytes::Bytes::from_static(br#"{"schemaVersion":2}"#), true)
+                .unwrap();
+            assert_eq!(reply.await.unwrap().status(), 204);
+            std::future::pending::<()>().await;
+        };
+        tokio::join!(receive, send, poll);
+    }
+
     /// Allows the same H2 receiver to consume plain or real mTLS fixture streams.
     trait FixtureGatewayIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
     impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> FixtureGatewayIo for T {}
@@ -3264,6 +3436,10 @@ pub(crate) mod tests {
                         let readback = held_readback.clone();
                         handlers.spawn(async move {
                             let mut body = request.into_body();
+                            if method == "ForwardTcp" && case.starts_with("incarnation-carry") {
+                                fixture_forward_carrier(body, respond, observed, original.unwrap()).await;
+                                return;
+                            }
                             let mut bytes = Vec::new();
                             while let Some(chunk) = body.data().await {
                                 let chunk = chunk.unwrap();
@@ -3276,7 +3452,7 @@ pub(crate) mod tests {
                             let workspace = original.as_ref().and_then(|claim| claim["providerWorkspace"].as_str()).unwrap_or("original-workspace");
                             let incarnation_id = original.as_ref().and_then(|claim| claim["sandboxRuntimeId"].as_str()).unwrap_or("sbxi_019af584-1234-7abc-8123-456789abcdef");
                             let epoch_id = original.as_ref().and_then(|claim| claim["originHostEpochId"].as_str()).unwrap_or("hepoch_019af584-1234-7abc-8123-456789abcdef");
-                            if matches!(method.as_str(), "GetSandbox" | "DeleteSandbox") {
+                            if matches!(method.as_str(), "GetSandbox" | "DeleteSandbox" | "CreateSshSession") {
                                 // Check the original native lookup key independently of the adapter.
                                 let (name, workspace): (&[u8], &[u8]) = if incarnation {
                                     (name.as_bytes(), workspace.as_bytes())
@@ -3285,7 +3461,7 @@ pub(crate) mod tests {
                                 };
                                 let payload = [
                                     fixture_proto_field(0x0a, name),
-                                    fixture_proto_field(0x12, &fixture_proto_field(0x0a, workspace)),
+                                    fixture_proto_field(if method == "CreateSshSession" { 0x1a } else { 0x12 }, &fixture_proto_field(0x0a, workspace)),
                                 ].concat();
                                 let mut expected = vec![0];
                                 expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -3323,8 +3499,13 @@ pub(crate) mod tests {
                                 assert_eq!(fixture_proto_values(&bytes[5..], 0x62), [fixture_proto_field(0x0a, b"default").as_slice()]);
                                 assert_eq!(fixture_proto_values(&bytes[5..], 0x12), [b"/usr/local/bin/openkit-worker-shim".as_slice()]);
                             }
+                            if case.starts_with("incarnation-carry") && method == "ExecSandbox" {
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x0a), [name.as_bytes()], "Start must use the original mapped name");
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x62), [fixture_proto_field(0x0a, workspace.as_bytes()).as_slice()], "Start must use the original explicit workspace");
+                            }
                             observed.lock().unwrap().push((method.clone(), bytes));
-                            if case == "same-name-recreate" && method == "ExecSandbox" {
+                            if case == "incarnation-carry-start-held" && method == "ExecSandbox" { std::future::pending::<()>().await; }
+                            if (case == "same-name-recreate" || case.starts_with("incarnation-carry")) && method == "ExecSandbox" {
                                 assert!(!deleted.load(std::sync::atomic::Ordering::SeqCst), "Start must target a present physical object");
                                 let mut stream = respond.send_response(http::Response::builder().status(200)
                                     .header("content-type", "application/grpc").body(()).unwrap(), false).unwrap();
@@ -3350,7 +3531,7 @@ pub(crate) mod tests {
                                 readback.1.notified().await;
                             }
                             let materialization = observation.load(std::sync::atomic::Ordering::SeqCst);
-                            let response_case = if matches!(case, "incarnation-create-held" | "incarnation-delete-held") || rejected_inventory {
+                            let response_case = if matches!(case, "incarnation-create-held" | "incarnation-delete-held") || rejected_inventory || case.starts_with("incarnation-carry") {
                                 match materialization {
                                     2 => "incarnation-foreign-epoch",
                                     3 => "incarnation-foreign-native",
@@ -3366,6 +3547,8 @@ pub(crate) mod tests {
                             }
                             let current_physical_id = if physical_creates.load(std::sync::atomic::Ordering::SeqCst) == 1 { "native-a" } else { "native-b" };
                             let (code, payload) = match method.as_str() {
+                                "CreateSshSession" if case.starts_with("incarnation-carry") => ("0", [fixture_proto_field(0x0a, if case == "incarnation-carry-session-conflict" { b"foreign-native-id" } else { b"native-id" }), fixture_proto_field(0x12, b"fixture-forward-token")].concat()),
+                                "RevokeSshSession" if case.starts_with("incarnation-carry") => ("0", Vec::new()),
                                 "Health" => {
                                     let status = if case == "provider-bootstrap-unhealthy" { 3 } else { 1 };
                                     let version = if case == "provider-bootstrap-wrong-version" { "unsupported".to_owned() } else { openshell_release::version().unwrap() };
@@ -3487,6 +3670,318 @@ pub(crate) mod tests {
             attachment_generation: 7,
             stopped,
         }]
+    }
+
+    /// Reuses the existing decoder vector shape; this is not a reservation or a canonical Native write.
+    fn carry_original_record(tls: &ProviderTlsFixture) -> serde_json::Value {
+        serde_json::json!({
+            "schemaVersion":1, "sandboxRuntimeId":"sbxi_019af584-1234-7abc-8123-456789abcdef",
+            "runtimeTargetId":"original-target", "originHostEpochId":"hepoch_019af584-1234-7abc-8123-456789abcdef",
+            "storageRef":"wst_019af584-1111-7abc-8123-456789abcdef", "writerGeneration":7,
+            "providerGatewayRef":tls.gateway_ref, "providerWorkspace":"original-workspace",
+            "providerAddress":"nh-keplbp5c6sa3ohuf", "providerMappingVersion":1,
+            "createAttemptId":"attempt_019af584-2222-7abc-8123-456789abcdef", "createOperationId":"original-create",
+            "createPayloadDigest":format!("sha256:{}", "a".repeat(64)), "createPrincipalRef":tls.principal_ref,
+            "createDeadline":"2026-11-16T14:30:00Z", "providerRequestUuid":null, "providerNativeId":"native-id", "releaseProofRef":null,
+        })
+    }
+
+    /// The public Carry API checks the original then uses that namespace through Start, authorization and the live bridge.
+    #[test]
+    fn incarnation_carry_preserves_original_scope_and_native_identity() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let tls = ProviderTlsFixture::new();
+                    let record = carry_original_record(&tls);
+                    let original =
+                        crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+                    let receiver = tls
+                        .receiver("incarnation-carry", Some(record.clone()))
+                        .await;
+                    let mut client = tls.provider("changed-current-workspace");
+                    tls.connect(&mut client, &receiver).await.unwrap();
+                    assert_eq!(
+                        client
+                            .provider_readiness()
+                            .await
+                            .unwrap()
+                            .provider_workspace(),
+                        "changed-current-workspace"
+                    );
+                    let bootstrap = || super::WorkerBootstrapRequest {
+                        sandbox_id: "native-id".into(),
+                        request_id: "current-open-not-create".into(),
+                        sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                        sandbox_binding_ref: "fixture-sandbox-binding".into(),
+                    };
+                    let (outer, core) = tokio::io::duplex(64 * 1024);
+                    let core_peer = tokio::spawn(async move {
+                        let mut connection = h2::server::handshake(core).await.unwrap();
+                        let mut handlers = tokio::task::JoinSet::new();
+                        while let Some(Ok((request, mut respond))) = connection.accept().await {
+                            handlers.spawn(async move {
+                                assert_eq!(request.uri().path(), "/worker-control/harness/poll");
+                                assert_eq!(
+                                    request.headers()["x-openkit-sandbox-binding"],
+                                    "fixture-sandbox-binding"
+                                );
+                                let mut body = request.into_body();
+                                let mut bytes = Vec::new();
+                                while let Some(Ok(chunk)) = body.data().await {
+                                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                                    bytes.extend_from_slice(&chunk);
+                                }
+                                assert_eq!(
+                                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                                    serde_json::json!({"schemaVersion":2})
+                                );
+                                respond
+                                    .send_response(
+                                        http::Response::builder().status(204).body(()).unwrap(),
+                                        true,
+                                    )
+                                    .unwrap();
+                            });
+                        }
+                        while let Some(done) = handlers.join_next().await {
+                            done.unwrap();
+                        }
+                    });
+                    let (sender, connection) = h2::client::handshake(outer).await.unwrap();
+                    let outer_peer = tokio::spawn(connection);
+                    let projection = crate::nanocore_session::OuterRouteProjection::new();
+                    projection.bind("http://fixture-core", sender).await;
+                    let carried = timeout(
+                        Duration::from_secs(5),
+                        client.carry_incarnation(&original, bootstrap(), projection.clone()),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "checked Carry must complete; receiver methods: {:?}",
+                            receiver
+                                .calls
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(method, _)| method.clone())
+                                .collect::<Vec<_>>()
+                        )
+                    })
+                    .unwrap();
+                    let Present::Carried { bridge, monitor } = carried else {
+                        panic!("checked Carry must return a live carrier")
+                    };
+                    assert!(bridge.harness_ready() && monitor.is_live());
+                    assert_eq!(
+                        receiver
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(method, _)| method.as_str())
+                            .collect::<Vec<_>>(),
+                        [
+                            "Health",
+                            "GetSandbox",
+                            "ExecSandbox",
+                            "CreateSshSession",
+                            "ForwardTcp"
+                        ]
+                    );
+                    assert!(
+                        matches!(
+                            client
+                                .carry_incarnation(&original, bootstrap(), projection.clone())
+                                .await,
+                            Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                        ),
+                        "a repeated checked Carry cannot Start twice"
+                    );
+                    client.close_sandbox_bridge(bridge).await.unwrap();
+                    drop(monitor);
+                    assert!(
+                        matches!(
+                            client
+                                .carry_incarnation(&original, bootstrap(), projection)
+                                .await,
+                            Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                        ),
+                        "carrier close cannot reset physical Start admission"
+                    );
+                    assert_eq!(
+                        receiver
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(method, _)| method == "ExecSandbox")
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        receiver
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(method, _)| method == "ForwardTcp")
+                            .count(),
+                        1
+                    );
+                    receiver.peer.abort();
+                    core_peer.abort();
+                    outer_peer.abort();
+                })
+        });
+    }
+
+    /// Original native/epoch/Gateway identity is required before Start; a contradictory session receipt never opens ForwardTcp.
+    #[test]
+    fn incarnation_carry_refuses_foreign_or_missing_original_identity() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let tls = ProviderTlsFixture::new();
+                    for fault in [
+                        "foreign-native",
+                        "foreign-epoch",
+                        "unbound",
+                        "released",
+                        "bootstrap-id",
+                        "gateway",
+                        "session-native",
+                    ] {
+                        let mut record = carry_original_record(&tls);
+                        if fault == "unbound" {
+                            record["providerNativeId"] = serde_json::Value::Null;
+                        }
+                        if fault == "released" {
+                            record["releaseProofRef"] = "released-original".into();
+                        }
+                        if fault == "gateway" {
+                            record["providerGatewayRef"] = "another-gateway".into();
+                        }
+                        let original =
+                            crate::openshell_address::OriginalPlacement::from_record(&record)
+                                .unwrap();
+                        let case = if fault == "session-native" {
+                            "incarnation-carry-session-conflict"
+                        } else {
+                            "incarnation-carry"
+                        };
+                        let receiver = tls.receiver(case, Some(record.clone())).await;
+                        if fault == "foreign-native" {
+                            receiver.observe(GatewayObservation::ForeignNative);
+                        }
+                        if fault == "foreign-epoch" {
+                            receiver.observe(GatewayObservation::ForeignEpoch);
+                        }
+                        let mut client = tls.provider("changed-current-workspace");
+                        tls.connect(&mut client, &receiver).await.unwrap();
+                        let bootstrap = || super::WorkerBootstrapRequest {
+                            sandbox_id: if fault == "bootstrap-id" {
+                                "successor-native-id"
+                            } else {
+                                "native-id"
+                            }
+                            .into(),
+                            request_id: "current-open-not-create".into(),
+                            sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                            sandbox_binding_ref: "fixture-sandbox-binding".into(),
+                        };
+                        assert!(
+                            matches!(
+                                client
+                                    .carry_incarnation(
+                                        &original,
+                                        bootstrap(),
+                                        crate::nanocore_session::OuterRouteProjection::new()
+                                    )
+                                    .await,
+                                Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                            ),
+                            "{fault} must refuse rather than adopt a current/default object"
+                        );
+                        let expected = match fault {
+                            "foreign-native" | "foreign-epoch" => vec!["GetSandbox"],
+                            "session-native" => {
+                                vec!["GetSandbox", "ExecSandbox", "CreateSshSession"]
+                            }
+                            _ => vec![],
+                        };
+                        assert_eq!(
+                            receiver
+                                .calls
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(method, _)| method.clone())
+                                .collect::<Vec<_>>(),
+                            expected,
+                            "{fault}: refused scope must not dispatch later stages"
+                        );
+                        if fault == "session-native" {
+                            assert!(
+                                client
+                                    .carry_incarnation(
+                                        &original,
+                                        bootstrap(),
+                                        crate::nanocore_session::OuterRouteProjection::new()
+                                    )
+                                    .await
+                                    .is_err()
+                            );
+                            assert_eq!(
+                                receiver
+                                    .calls
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|(method, _)| method == "ExecSandbox")
+                                    .count(),
+                                1,
+                                "failed bridge establishment cannot reset physical Start admission"
+                            );
+                        }
+                        receiver.peer.abort();
+                    }
+                })
+        });
+    }
+
+    /// Losing the public Carry caller while Start is held cannot create another Start or bridge.
+    #[test]
+    fn incarnation_carry_caller_loss_keeps_original_start_admission() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let tls = ProviderTlsFixture::new();
+            let record = carry_original_record(&tls);
+            let original = crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+            let receiver = tls.receiver("incarnation-carry-start-held", Some(record.clone())).await;
+            let mut client = tls.provider("changed-current-workspace");
+            tls.connect(&mut client, &receiver).await.unwrap();
+            let bootstrap = || super::WorkerBootstrapRequest { sandbox_id:"native-id".into(), request_id:"current-open".into(), sandbox_integration_binding_ref:"fixture-integration-binding".into(), sandbox_binding_ref:"fixture-sandbox-binding".into() };
+            let mut first = Box::pin(client.carry_incarnation(&original, bootstrap(), crate::nanocore_session::OuterRouteProjection::new()));
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! { result = &mut first => panic!("held Start must not complete: {:?}", result.err()), () = tokio::task::yield_now() => {} }
+                    if receiver.calls.lock().unwrap().iter().any(|(method, _)| method == "ExecSandbox") { break; }
+                }
+            }).await.unwrap();
+            drop(first);
+            assert!(matches!(client.carry_incarnation(&original, bootstrap(), crate::nanocore_session::OuterRouteProjection::new()).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))));
+            assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>(), ["GetSandbox", "ExecSandbox", "GetSandbox"]);
+            receiver.peer.abort();
+        })
+        });
     }
 
     /// The public recipient preserves null/nonzero UUIDs and rejects changed or invalid original UUIDs before contact.
@@ -3875,23 +4370,23 @@ pub(crate) mod tests {
                     sandbox_binding_ref: "fixture-sandbox-binding".into(),
                 };
                 let first = client.create_sandbox(spec(), SandboxPolicy::default(), "first-create", &[]).await.unwrap();
-                let first_monitor = client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "first-start"), &first.name).await.unwrap();
+                let first_monitor = client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "first-start"), &first.name, "default").await.unwrap();
                 assert!(first_monitor.is_live());
-                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "duplicate-start"), &first.name).await, Err(EpochFault::IdentityMismatch)));
+                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "duplicate-start"), &first.name, "default").await, Err(EpochFault::IdentityMismatch)));
                 client.delete_sandbox(&first.name, Some(&first.id), Duration::from_secs(5)).await.unwrap();
                 assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["CreateSandbox", "GetSandbox", "ExecSandbox", "DeleteSandbox", "GetSandbox"], "Delete acknowledgement must be followed by the independent exact Get");
                 first_monitor.discard_after_sandbox_deletion();
                 let before_old = receiver.calls.lock().unwrap().len();
-                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "old-object-after-delete"), &first.name).await, Err(EpochFault::IdentityMismatch)), "deletion or monitor cleanup cannot reset the old object's Start admission");
+                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "old-object-after-delete"), &first.name, "default").await, Err(EpochFault::IdentityMismatch)), "deletion or monitor cleanup cannot reset the old object's Start admission");
                 assert_eq!(receiver.calls.lock().unwrap().len(), before_old);
                 let second = client.create_sandbox(spec(), SandboxPolicy::default(), "second-create", &[]).await.unwrap();
                 assert_eq!(second.name, first.name);
                 assert_ne!(second.id, first.id);
-                let second_monitor = client.exec_sandbox_worker_bootstrap(bootstrap(&second.id, "second-start"), &second.name).await;
+                let second_monitor = client.exec_sandbox_worker_bootstrap(bootstrap(&second.id, "second-start"), &second.name, "default").await;
                 assert!(second_monitor.is_ok(), "a new physical Sandbox must get its first Start even when its name is reused");
                 let second_monitor = second_monitor.unwrap();
                 assert!(second_monitor.is_live());
-                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&second.id, "second-duplicate"), &second.name).await, Err(EpochFault::IdentityMismatch)));
+                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&second.id, "second-duplicate"), &second.name, "default").await, Err(EpochFault::IdentityMismatch)));
                 let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
                 assert_eq!(methods, ["CreateSandbox", "GetSandbox", "ExecSandbox", "DeleteSandbox", "GetSandbox", "CreateSandbox", "GetSandbox", "ExecSandbox"]);
                 drop(second_monitor);
@@ -3919,6 +4414,7 @@ pub(crate) mod tests {
                         sandbox_binding_ref: "fixture-sandbox-binding".into(),
                     },
                     crate::nanocore_session::OuterRouteProjection::new(),
+                    "default".to_owned(),
                 ));
                 let mut first = Box::pin(client.keep_present("original-open", order()));
                 timeout(Duration::from_secs(5), async {
@@ -5286,7 +5782,7 @@ pub(crate) mod tests {
         assert!(!handler.contains("exec_sandbox_interactive_worker_bootstrap("));
         let open_bridge = handler
             .split_once(
-                "KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection)) => {",
+                "KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection, workspace)) => {",
             )
             .expect("closed carrier branch")
             .1
