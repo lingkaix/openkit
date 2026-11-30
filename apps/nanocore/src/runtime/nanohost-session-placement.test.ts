@@ -41,6 +41,8 @@ it.each([
   'first',
   'queued',
   'native result',
+  'other result connection',
+  'stale result generation',
   'readback',
   'missing',
   'stale',
@@ -75,12 +77,14 @@ it.each([
       return { state: 'created' };
     },
   });
-  const captured = Promise.withResolvers<object>();
+  let captured = Promise.withResolvers<object>();
   const server = createServer((request, response) => {
     captured.resolve(readNanoHostPhysicalConnectionContext(request)!);
     response.end();
   });
   let client: ReturnType<typeof connect> | undefined;
+  let successorClient: ReturnType<typeof connect> | undefined;
+  let pendingAbort: AbortController | undefined;
   let restoreCensus: (() => void) | undefined;
   try {
     server.listen(0, '127.0.0.1');
@@ -248,17 +252,25 @@ it.each([
       },
       ...(change === 'missing' ? {} : { storageReservation: receipt }),
     };
-    if (change === 'queued' || change === 'native result') {
+    if (
+      change === 'queued' ||
+      change === 'native result' ||
+      change === 'other result connection' ||
+      change === 'stale result generation'
+    ) {
       const abort = new AbortController();
+      pendingAbort = abort;
       let consumed: Readonly<Record<string, unknown>> | undefined;
+      let consumedContext: unknown;
       let consumeCount = 0;
       const pending = dispatch
         .effect({
           ...request,
           signal: abort.signal,
           deliveryDeadlineUnixMs: Date.now() + 10_000,
-          consumeResult: async (result) => {
+          consumeResult: async (result, context) => {
             consumed = result;
+            consumedContext = context;
             consumeCount += 1;
           },
           beforeDelivery: () => () => {
@@ -291,7 +303,7 @@ it.each([
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
       expect(received).toHaveLength(1);
-      if (change === 'native result') {
+      if (change !== 'queued') {
         const result = {
           requestId: prepared.requestId,
           sandboxId: placement!.providerAddress,
@@ -299,6 +311,54 @@ it.each([
           providerNativeId: 'native-id',
           storage,
         };
+        if (change === 'other result connection') {
+          captured = Promise.withResolvers<object>();
+          successorClient = connect(`http://127.0.0.1:${address.port}`);
+          const successorProbe = successorClient.request({ ':path': '/' });
+          successorProbe.resume();
+          successorProbe.end();
+          const successor = await captured.promise;
+          expect(successor).not.toBe(physical);
+          expect(
+            await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation)
+          ).toMatchObject({
+            state: 'ready',
+            value: { connectionGeneration: 2 },
+          });
+          authority.admit({ physicalConnection: successor, identityId, connectionGeneration: 2 });
+          authority.fencePredecessor(identityId, 1);
+          expect(authority.mayCarryWork(successor)).toBe(true);
+          expect(authority.mayCarryWork(physical)).toBe(false);
+          await dispatch.readiness!(
+            successor,
+            Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
+            target
+          );
+          expect(authority.connectionGeneration(successor)).toBe(2);
+          const outcome = await dispatch.result(successor, 'sandbox.create', result).then(
+            () => null,
+            (error: unknown) => error
+          );
+          expect(consumeCount, 'another admitted result connection must not consume Create').toBe(
+            0
+          );
+          expect(outcome).toMatchObject({ status: 409 });
+          return;
+        }
+        if (change === 'stale result generation') {
+          // Separate the authenticated generation check from the unchanged durable target and connection object.
+          const generation = vi.spyOn(authority, 'connectionGeneration').mockReturnValue(2);
+          try {
+            const outcome = await dispatch.result(physical, 'sandbox.create', result).then(
+              () => null,
+              (error: unknown) => error
+            );
+            expect(consumeCount, 'a stale result generation must not consume Create').toBe(0);
+            expect(outcome).toMatchObject({ status: 409 });
+          } finally {
+            generation.mockRestore();
+          }
+        }
         const { providerNativeId: _missing, ...withoutNative } = result;
         await expect(
           dispatch.result(physical, 'sandbox.create', withoutNative)
@@ -317,7 +377,14 @@ it.each([
         const { requestId: _correlation, ...observed } = result;
         expect(await pending).toEqual({ value: observed });
         expect(consumed?.providerNativeId).toBe('native-id');
+        expect(consumedContext, 'matched Create must forward the authenticated generation').toEqual(
+          {
+            connectionGeneration: authority.connectionGeneration(physical),
+          }
+        );
         expect(consumeCount).toBe(1);
+        await dispatch.result(physical, 'sandbox.create', result);
+        expect(consumeCount, 'completed result read-back must not consume again').toBe(1);
         await expect(
           dispatch.result(physical, 'sandbox.create', {
             ...result,
@@ -349,6 +416,8 @@ it.each([
     }
   } finally {
     restoreCensus?.();
+    pendingAbort?.abort();
+    successorClient?.destroy();
     client?.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await shutdownTestStoreWorker(coreDb);

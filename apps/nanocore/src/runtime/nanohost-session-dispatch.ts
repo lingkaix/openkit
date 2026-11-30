@@ -320,9 +320,12 @@ export interface NanoHostSessionEffectRequest {
   readonly beforeDelivery?: (() => (() => void) | Promise<() => void>) | undefined;
   /** Original wall deadline of the producer supplying the bounded wait signal. */
   readonly deliveryDeadlineUnixMs?: number;
-  /** Commits the actual owner's outcome and receipt obligation before receiver acknowledgement. */
+  /** Commits the owner's outcome before acknowledgement; only original live Create success attests a connection generation. */
   readonly consumeResult?:
-    | ((result: Readonly<Record<string, unknown>>) => Promise<void>)
+    | ((
+        result: Readonly<Record<string, unknown>>,
+        context?: Readonly<{ readonly connectionGeneration: number }>
+      ) => Promise<void>)
     | undefined;
   /** Process-private live capture cancellation; never hashed or carried on the wire. */
   readonly signal?: AbortSignal | undefined;
@@ -613,9 +616,7 @@ interface PendingNanoHostEffect {
   /** Dispatcher-owned collection or live capture wait, independent of timer scheduling. */
   readonly deliveryDeadlineMonotonicMs?: number | undefined;
   readonly beforeDelivery?: NanoHostSessionEffectRequest['beforeDelivery'];
-  readonly consumeResult?:
-    | ((result: Readonly<Record<string, unknown>>) => Promise<void>)
-    | undefined;
+  readonly consumeResult?: NanoHostSessionEffectRequest['consumeResult'];
   /** Initiating context captured at enqueue, outside exact command and result identity. */
   readonly telemetryContext?: TelemetryContext | undefined;
   /** Caller has left; accepted file results remain owned solely for verified disposal. */
@@ -1925,6 +1926,7 @@ export function createNanoHostSessionDispatch(
         result,
         telemetryHeaders,
         input.settlePreparedImage,
+        assertCurrentCarriage,
         signal
       );
     },
@@ -2336,6 +2338,7 @@ async function settleNanoHostCorrelatedResult(
   result: Readonly<Record<string, unknown>>,
   telemetryHeaders: Headers | undefined,
   settlePreparedImage: SettleNanoHostPreparedImage | undefined,
+  assertCurrentCarriage: (physical: object, readiness: NanoHostPhysicalReadiness) => void,
   signal?: AbortSignal
 ): Promise<void> {
   requireAuthoritativeSession(sessionAuthority, physicalConnection);
@@ -2523,6 +2526,10 @@ async function settleNanoHostCorrelatedResult(
     }
     throw new Error('NanoHost effect result requestId or operation does not match.');
   }
+  const originalCreate = operation === 'sandbox.create' ? pending.command : undefined;
+  if (originalCreate && pending.acceptedConnection !== physicalConnection) {
+    throw effectTransportError(409, 'NanoHost Create result has a different accepting connection.');
+  }
   // A retained reply can arrive before an effect poll checks the original Epoch.
   if (pending.resultOnlyGroup && pending.originPhysicalEpoch !== undefined) {
     const readiness = readyPhysicalConnections.get(physicalConnection);
@@ -2622,8 +2629,9 @@ async function settleNanoHostCorrelatedResult(
     pending.reject(effectTransportError(500, 'NanoHost effect failed: effect_failed.'));
     return;
   }
-  if (operation === 'sandbox.create' && pending.command) {
-    const placement = WorkerStoragePlacementRecordSchema.parse(pending.command.placement);
+  let createResultContext: Readonly<{ readonly connectionGeneration: number }> | undefined;
+  if (originalCreate) {
+    const placement = WorkerStoragePlacementRecordSchema.parse(originalCreate.placement);
     if (
       resultBody.sandboxId !== placement.providerAddress ||
       typeof resultBody.providerNativeId !== 'string' ||
@@ -2637,6 +2645,13 @@ async function settleNanoHostCorrelatedResult(
         'NanoHost Create result disagrees with its original placement.'
       );
     }
+    const readiness = readyPhysicalConnections.get(physicalConnection);
+    if (!readiness || readiness.physicalEpoch !== placement.originHostEpochId) {
+      throw effectTransportError(409, 'NanoHost Create result has no original Epoch readiness.');
+    }
+    // Attest the delivering session, not the reservation generation or a successor target read.
+    assertCurrentCarriage(physicalConnection, readiness);
+    createResultContext = { connectionGeneration: readiness.connectionGeneration };
   }
   if (
     operation === 'sandbox.delete' &&
@@ -2670,7 +2685,8 @@ async function settleNanoHostCorrelatedResult(
   }
   const callerResult =
     resourceSummary === undefined ? resultBody : { ...resultBody, resourceSummary };
-  await pending.consumeResult?.(callerResult);
+  if (createResultContext) await pending.consumeResult?.(callerResult, createResultContext);
+  else await pending.consumeResult?.(callerResult);
   // A live original keeps its journal consumer. A pinned result-only adopter adds only the Native ACK.
   const adopter = pending.resultOnlyGroup?.expectations.find(
     (expectation) => expectation.kind === operation && expectation.requestId === requestId
