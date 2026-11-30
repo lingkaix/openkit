@@ -148,6 +148,29 @@ const exact = {
   expectedRevision: revision,
   attachmentGeneration: revision,
 };
+/** Result from A2's admitted Create consumer, paired with its original placement and authenticated connection. */
+const originalCreateSuccess = z
+  .object({
+    original: WorkerStoragePlacementRecordSchema.strict(),
+    connectionGeneration: revision.positive(),
+    result: z
+      .object({
+        sandboxId: identity,
+        state: identity,
+        providerNativeId: identity.refine((value) => !/[\r\n\0]/.test(value)),
+        storage: z
+          .object({
+            storageRef: identity,
+            attachmentGeneration: revision.positive(),
+            scopeDigest: digest,
+            layoutDigest: digest,
+            targets: z.array(target.omit({ active: true })),
+          })
+          .strict(),
+      })
+      .strict(),
+  })
+  .strict();
 /** One closed binding lifecycle family; current callbacks are evaluated on Main after native open. */
 export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
   z
@@ -189,6 +212,7 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('activate'),
       sandboxBindingRef: identity,
       targets: z.array(target),
+      createSuccess: originalCreateSuccess.optional(),
     })
     .strict(),
   z
