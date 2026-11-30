@@ -88,7 +88,7 @@ function fixture() {
     now,
     1
   );
-  const storage = owner.sqlite.transaction(() =>
+  const { binding: storage } = owner.sqlite.transaction(() =>
     reserveWorkerStoragePlacement(owner, {
       kind: 'create-and-reserve',
       storageRef,
