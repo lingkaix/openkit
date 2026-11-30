@@ -396,6 +396,15 @@ const NANO_HOST_RUNTIME_ENV_VALUE_MAX_BYTES = 64 * 1024;
 /** Maximum raw value accepted for one runtime credential file. */
 const NANO_HOST_RUNTIME_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** Key-validated local correlation on Sandbox row alias `s`; not a provider selector. */
+const NANO_HOST_SANDBOX_CORRELATION_SQL = `CASE
+  WHEN length(CAST(s.sandbox_compatibility_key AS BLOB)) = 71
+    AND length(s.sandbox_compatibility_key) = 71
+    AND substr(s.sandbox_compatibility_key, 1, 7) = 'sha256:'
+    AND substr(s.sandbox_compatibility_key, 8) NOT GLOB '*[^0-9a-f]*'
+  THEN 'nh-' || substr(s.sandbox_compatibility_key, 8, 16)
+END`;
+
 /** Environment variables used by NanoCore turn executor selection. */
 export interface TurnExecutorFactoryEnv {
   /** Deterministic internal self-check executor switch used by tests and smoke runs. */
@@ -6100,10 +6109,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         expectedRevision: storageBinding.revision,
         attemptId: attemptId,
         originPhysicalEpoch,
-        sandboxId,
+        sandboxId: createPlacement.providerAddress,
         storageRef: storageBinding.storageRef,
       });
-      requireNanoHostResultString(sandboxResult, 'sandboxId');
       this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch);
       const attachedStorage = await activateWorkerStorageAttachment(
         this.coreDb,
@@ -9633,9 +9641,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       operation === 'bridge.close' || operation === 'sandbox.delete'
         ? (this.readNanoHost(({ sqlite }) =>
             sqlite
-              .prepare(`SELECT sandbox_binding_ref AS sandboxBindingRef
-        FROM sandbox_runtime_records WHERE ('nh-' || substr(sandbox_compatibility_key, 8, 16)) = ?
-          AND origin_host_epoch_id = ? AND runtime_target_id = ?`)
+              .prepare(`SELECT s.sandbox_binding_ref AS sandboxBindingRef
+        FROM sandbox_runtime_records s WHERE (${NANO_HOST_SANDBOX_CORRELATION_SQL}) = ?
+          AND s.origin_host_epoch_id = ? AND s.runtime_target_id = ?`)
               .get(input.sandboxId, originPhysicalEpoch, identity.runtimeTargetId)
           ) as { sandboxBindingRef: string } | undefined)
         : undefined;
@@ -9942,7 +9950,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error('NanoHost cleanup result contradicts its original delete command.');
     };
     const consumeResult = async (value: Readonly<Record<string, unknown>>) => {
-      if (value.failureCode !== 'effect_failed') checkDeleteResult(value);
+      if (value.failureCode !== 'effect_failed') {
+        // A mismatched Create result proves neither success nor absence of an effect.
+        if (originalCreate && value.sandboxId !== originalCreate.placement.providerAddress)
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'NanoHost Create result does not match its original placement address.'
+          );
+        checkDeleteResult(value);
+      }
       const { resourceSummary: _diagnostic, stagingPath: _temporary, ...core } = value;
       const actual = commandInputHash(core);
       // The transport has admitted the candidate bytes and digest before this local outcome ACK.
@@ -10127,7 +10143,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
          LEFT JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id
          LEFT JOIN worker_backend_sessions w
            ON w.package_snapshot_id = ? AND w.runtime_target_id = s.runtime_target_id
-         WHERE (('nh-' || substr(s.sandbox_compatibility_key, 8, 16)) = ?
+         WHERE ((${NANO_HOST_SANDBOX_CORRELATION_SQL}) = ?
            OR s.sandbox_binding_ref = w.sandbox_binding_ref
            OR b.agent_session_id = ?)`
         )
