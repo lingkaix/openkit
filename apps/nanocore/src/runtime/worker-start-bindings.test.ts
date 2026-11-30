@@ -9,6 +9,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { openCoreDb } from '../storage/db.js';
+import { ControlHarnessLifecycleInputSchema } from '../storage/harness-lifecycle-codecs.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
@@ -22,6 +23,9 @@ import {
   upsertNanoHostRuntimeTarget,
 } from './nanohost-runtime-target-records.js';
 import {
+  activateWorkerStorageAttachment,
+  admitWorkerStorageContributor,
+  getWorkerStorageBinding,
   getWorkerStoragePlacement,
   prepareWorkerStorageContributor,
   reserveWorkerStoragePlacement,
@@ -158,6 +162,7 @@ function fixture() {
     harnessInstanceId: 'harness',
     operation: 'session.open' as const,
     body,
+    workSlotRef: storage.currentWorkSlotRef!,
     timestamp: now,
   };
   const prepared = prepareNanoHostHarnessOperation(core, input, owner);
@@ -165,6 +170,105 @@ function fixture() {
 }
 
 describe('original Worker start bindings', () => {
+  it('binds the selected second admitted slot on one placement, not the Volume current holder', () => {
+    const { core, owner, input, storage, placement } = fixture();
+    const attached = activateWorkerStorageAttachment(owner, {
+      storageRef: storage.storageRef,
+      expectedRevision: storage.revision,
+      attachmentGeneration: placement.writerGeneration,
+      sandboxBindingRef: 'sandbox-binding',
+      targets: storage.targets
+        .filter(({ active }) => active)
+        .map((target) => ({ ...target, initialized: true })),
+      now,
+    });
+    const threadId = allocateEntityId('th');
+    const agentSessionId = allocateEntityId('as');
+    const shared = admitWorkerStorageContributor(owner, {
+      storageRef: storage.storageRef,
+      workspaceId: storage.workspaceId,
+      expectedRevision: attached.revision,
+      layout: attached.layout,
+      responsibleUserId: attached.contributors[0]!.responsibleUserId,
+      purpose: 'work',
+      threadId,
+      authorizeContributor: () => true,
+      now,
+    });
+    const selected = shared.contributors.find((contributor) => contributor.threadId === threadId)!;
+    expect(shared.currentAgentSessionId).toBe(input.body.agentSessionId);
+    expect(shared.currentWorkSlotRef).toBe(storage.currentWorkSlotRef);
+    expect(selected.workSlotRef).not.toBe(shared.currentWorkSlotRef);
+    expect(selected.attachmentGeneration).toBe(placement.writerGeneration);
+    openNanoHostAgentSessionBinding(owner, {
+      harnessInstanceId: input.harnessInstanceId,
+      agentSessionRuntimeBindingId: 'second-binding',
+      agentSessionId,
+      workspaceId: storage.workspaceId,
+      threadId,
+      agentSessionCompatibilityKey: input.body.agentSessionCompatibilityKey,
+      effectiveSetupGeneration: 1,
+      timestamp: now,
+    });
+    const second = {
+      ...input,
+      workSlotRef: selected.workSlotRef,
+      body: {
+        ...input.body,
+        agentSessionRuntimeBindingId: 'second-binding',
+        agentSessionId,
+        threadId,
+      },
+    };
+    const prepared = prepareNanoHostHarnessOperation(core, second, owner);
+    const originalOrder = prepared.command.operationId;
+    const queued = {
+      harnessInstanceId: second.harnessInstanceId,
+      operation: second.operation,
+      body: second.body,
+      timestamp: second.timestamp,
+      prepared,
+    };
+    // The exact start selection must survive the private Native queue codec, without changing its command body.
+    expect(
+      ControlHarnessLifecycleInputSchema.parse({ ...queued, kind: 'operation.queue' })
+    ).toMatchObject({
+      prepared: { workSlotRef: selected.workSlotRef },
+    });
+    expect(() =>
+      queueNanoHostHarnessOperation(
+        core,
+        {
+          ...queued,
+          prepared: { ...prepared, workSlotRef: shared.currentWorkSlotRef! },
+        },
+        owner
+      )
+    ).toThrow(/admitted work slot/);
+    expect(readNanoHostWorkerStartBinding(core, originalOrder, owner)).toBeNull();
+    expect(queueNanoHostHarnessOperation(core, queued, owner)).toBe(0);
+    expect(readNanoHostWorkerStartBinding(core, originalOrder, owner)).toMatchObject({
+      agentSessionId,
+      workSlotRef: selected.workSlotRef,
+      sandboxRuntimeId: placement.sandboxRuntimeId,
+      placement,
+    });
+    expect(getWorkerStorageBinding(owner, { storageRef: storage.storageRef })).toMatchObject({
+      currentAgentSessionId: input.body.agentSessionId,
+      currentWorkSlotRef: storage.currentWorkSlotRef,
+    });
+    expect(() =>
+      queueNanoHostHarnessOperation(
+        core,
+        {
+          ...queued,
+          prepared: { ...prepared, workSlotRef: storage.currentWorkSlotRef! },
+        },
+        owner
+      )
+    ).toThrow(/original Worker start binding conflicts/);
+  });
+
   it('publishes no start or Worker before commit and rolls both back on queue failure', () => {
     const { core, owner, path, input } = fixture();
     const observer = { sqlite: new Database(path, { readonly: true }) };

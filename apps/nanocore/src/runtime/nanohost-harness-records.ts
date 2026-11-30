@@ -453,12 +453,16 @@ export interface OpenNanoHostAgentSessionBindingInput {
 
 /** Exact durable command identity and its separately retained transient wire body. */
 export interface PreparedNanoHostHarnessOperation {
+  /** Exact start slot from the admitted A6 handoff, outside the unchanged Harness wire body. */
+  readonly workSlotRef?: string | undefined;
   readonly command: NanoHostHarnessCommand;
   readonly wireBody: Readonly<Record<string, unknown>>;
 }
 
 /** Read-only preparation after the existing Harness slot wait, before native child admission. */
 export interface PrepareNanoHostHarnessOperationInput {
+  /** Original admitted start selection; required at first session.open queue publication. */
+  readonly workSlotRef?: string | undefined;
   readonly body: Readonly<Record<string, unknown>>;
   readonly harnessInstanceId: string;
   readonly operation: NanoHostHarnessOperation;
@@ -1308,6 +1312,9 @@ export function prepareNanoHostHarnessOperation(
     canonicalJson(redactHarnessWireBody(input.operation, wireBody))
   );
   return {
+    ...(input.operation === 'session.open' && input.workSlotRef !== undefined
+      ? { workSlotRef: input.workSlotRef }
+      : {}),
     command: {
       body: durableBody,
       harnessInstanceId: harness.harness_instance_id,
@@ -1414,7 +1421,9 @@ export function queueNanoHostHarnessOperation(
       if (original) {
         if (
           original.sandboxRuntimeId !== harness.sandbox_runtime_id ||
-          original.agentSessionId !== body.agentSessionId
+          original.agentSessionId !== body.agentSessionId ||
+          (input.prepared.workSlotRef !== undefined &&
+            original.workSlotRef !== input.prepared.workSlotRef)
         )
           throw new Error('NanoHost original Worker start binding conflicts.');
         // A replay only reads its original identity, even if a later command owns the slot or stop won.
@@ -1465,12 +1474,19 @@ export function queueNanoHostHarnessOperation(
     }
     if (placement) {
       const storage = getWorkerStorageBinding(owner, { storageRef: placement.storageRef });
+      const workSlotRef = input.prepared.workSlotRef;
       if (
-        !storage?.currentWorkSlotRef ||
-        storage.currentAgentSessionId !== body.agentSessionId ||
-        storage.currentThreadId !== body.threadId ||
+        !workSlotRef ||
+        !storage ||
         storage.workspaceId !== body.workspaceId ||
-        storage.attachmentGeneration !== placement.writerGeneration
+        storage.attachmentGeneration !== placement.writerGeneration ||
+        !storage.contributors.some(
+          (contributor) =>
+            contributor.workSlotRef === workSlotRef &&
+            contributor.attachmentGeneration === placement.writerGeneration &&
+            contributor.workspaceId === body.workspaceId &&
+            contributor.threadId === body.threadId
+        )
       )
         throw new Error('NanoHost Worker start conflicts with its admitted work slot.');
       owner.sqlite
@@ -1482,7 +1498,7 @@ export function queueNanoHostHarnessOperation(
           allocateEntityId('wkr'),
           placement.sandboxRuntimeId,
           body.agentSessionId,
-          storage.currentWorkSlotRef
+          workSlotRef
         );
     }
     const update = owner.sqlite
