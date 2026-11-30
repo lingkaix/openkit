@@ -251,7 +251,7 @@ const lease: NanoHostRecoveryLease = {
   },
 };
 
-async function fixture(mode: 'live' | 'queued' = 'live') {
+async function fixture(mode: 'live' | 'queued' = 'live', epoch = physicalEpoch) {
   const owner = openNanoHostTestOwner();
   const target = { targetId, identityId: targetId, deploymentId, observedAt: created };
   await owner.transition({ kind: 'allocate', ...target });
@@ -259,7 +259,7 @@ async function fixture(mode: 'live' | 'queued' = 'live') {
     kind: 'ready',
     ...target,
     connectionGeneration: 1,
-    physicalEpoch,
+    physicalEpoch: epoch,
     freshEmpty: true,
     ready: true,
     predecessorFenced: true,
@@ -285,7 +285,7 @@ async function fixture(mode: 'live' | 'queued' = 'live') {
         created,
         created,
         targetId,
-        physicalEpoch,
+        epoch,
         '{"imageRef":"registry.example/worker"}',
         bindingRef,
         mode === 'queued'
@@ -315,20 +315,20 @@ async function fixture(mode: 'live' | 'queued' = 'live') {
       try {
         const [native, heartbeat, final, harness, db, record, storage, journal, protocol, idle] = await modules;
         const result = sqlite.transaction(() => {
-          if (command.kind === 'storage-purge') {
-            const coreDb = db.openCoreReadDb(command.dataRoot);
+          if (command.kind === 'storage-purge' || command.kind === 'storage-release') {
+            const coreDb = command.kind === 'storage-purge' ? db.openCoreReadDb(command.dataRoot) : null;
             try {
-              return coreDb.sqlite.transaction(() =>
-                storage.applyControlWorkerStorageBinding({ sqlite }, command.input, { coreDb })
-              )();
+              // Both test ports expose the binding-only result, not reservation provenance.
+              const apply = () => storage.applyControlWorkerStorageBinding(
+                { sqlite }, command.input, coreDb ? { coreDb } : undefined
+              ).binding;
+              return coreDb ? coreDb.sqlite.transaction(apply)() : apply();
             } finally {
-              coreDb.sqlite.close();
+              coreDb?.sqlite.close();
             }
           }
           if (command.kind === 'submit')
             return native.applyNanoHostWorkerSubmission(sqlite, command.input);
-          if (command.kind === 'storage-release')
-            return storage.applyControlWorkerStorageBinding({ sqlite }, command.input);
           if (command.kind === 'pinned-recovery') {
             const core = db.openCoreReadDb(command.dataRoot);
             const workspace = command.input.cleanupResult?.kind === 'workspace-cleaned'
@@ -3702,7 +3702,7 @@ it('keeps a physical cleanup receipt fenced until the original Workspace handoff
 });
 
 it('compares the current Core Scheduler rows before purging the exact Native association', async () => {
-  const f = await fixture();
+  const f = await fixture('live', testEntityId('hepoch', 'admitted-native-recovery-purge'));
   const root = mkdtempSync(join(tmpdir(), 'openkit-m2-purge-'));
   const core = openCoreDb(root);
   onTestFinished(() => disposeTestStore(root, core));

@@ -133,7 +133,7 @@ export function stableNanoHostEffectJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
-/** Recovers the embedded physical Sandbox identity from one backend attempt identity. */
+/** Recovers the embedded Core Sandbox correlation from one backend attempt identity, not a provider address. */
 export function nanoHostSandboxIdFromBackendSessionId(backendSessionId: string): string {
   if (!/^nh-[0-9a-f]{16}-[0-9a-f]{16}$/.test(backendSessionId)) {
     throw new Error('NanoHost backend session identity is invalid.');

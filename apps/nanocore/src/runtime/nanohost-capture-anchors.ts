@@ -92,7 +92,9 @@ export function readNanoHostWorkspaceCaptureAnchors(
   );
 }
 
-/** Derives the existing physical Sandbox identity from its reuse key. */
+/** Derives the Core correlation ID from a canonical reuse key, not a provider address. */
 export function nanoHostSandboxId(sandboxCompatibilityKey: string): string {
-  return `nh-${sandboxCompatibilityKey.slice(0, 16)}`;
+  if (!/^sha256:[0-9a-f]{64}$/.test(sandboxCompatibilityKey))
+    throw new Error('NanoHost Sandbox compatibility key is invalid.');
+  return `nh-${sandboxCompatibilityKey.slice(7, 23)}`;
 }
