@@ -1421,7 +1421,7 @@ const nanoHostReady = {
   predecessorFenced: true,
   ready: true,
   freshEmpty: true,
-  physicalEpoch: 'a'.repeat(64),
+  physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
 } as const;
 const nanoHostPlacement = {
   deploymentId: nanoHostTarget.deploymentId,
@@ -1562,7 +1562,7 @@ describe('admitted NanoHost owner worker', () => {
           leaseId: allocateEntityId('attempt'),
           turnSequence: 0,
           runtimeTargetId: nanoHostTarget.targetId,
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
           connectionGeneration: 1,
         },
         referenceId: allocateEntityId('vault'),
@@ -2908,7 +2908,7 @@ describe('admitted NanoHost owner worker', () => {
     const successorReady = await prepareNanoHostTarget(reopened.value, {
       ...nanoHostReady,
       connectionGeneration: 2,
-      physicalEpoch: 'c'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-cccccccccccc',
     });
     await expect(
       reopened.value.transitionRuntimeTarget(kernel, successorReady)

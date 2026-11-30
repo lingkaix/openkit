@@ -904,7 +904,13 @@ async function recordRecoverySiblingBinding(
      cleanup_state, created_at, updated_at)
     VALUES ('sandbox_cost', 'runtime-target-test', ?, 'sandbox-cost', 'integration-cost', ?, ?, 'test',
       2, 2, 1, 'open', 'ready', 'accepting', 'unknown', ?, ?)`)
-      .run('a'.repeat(64), 'a'.repeat(64), 'a'.repeat(64), timestamp, timestamp);
+      .run(
+        'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+        'a'.repeat(64),
+        'a'.repeat(64),
+        timestamp,
+        timestamp
+      );
     sqlite
       .prepare(`INSERT INTO harness_instance_records
     (harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
@@ -2615,7 +2621,13 @@ describe('terminal failed-start product recovery', () => {
          cleanup_state, created_at, updated_at)
         VALUES ('sandbox_contradictory', 'runtime-target-test', ?, 'sandbox-binding-contradictory',
          'integration-binding-contradictory', ?, ?, 'test', 2, 2, 1, 'open', 'ready', 'accepting', 'unknown', ?, ?)`)
-            .run('a'.repeat(64), 'a'.repeat(64), 'a'.repeat(64), f.input.now(), f.input.now());
+            .run(
+              'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+              'a'.repeat(64),
+              'a'.repeat(64),
+              f.input.now(),
+              f.input.now()
+            );
         });
         await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
           sqlite
@@ -3078,7 +3090,7 @@ async function fenceTestRecoveryEpoch(
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
-    physicalEpoch: 'b'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
   });
 }
 
@@ -3943,7 +3955,7 @@ async function createHeldHandoffFixture(
         predecessorFenced: true,
         ready: true,
         observedAt: '2026-07-05T00:01:01.000Z',
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
       });
     if (fenced === true) await finishEpochFence();
   }
@@ -4491,7 +4503,7 @@ describe('scheduler restart recovery', () => {
         freshEmpty: true,
         identityId: 'identity-test',
         observedAt: sameCoordinatorReadyAt,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         predecessorFenced: true,
         ready: true,
         targetId: runtimeTargetId,
@@ -4534,7 +4546,7 @@ describe('scheduler restart recovery', () => {
            WHERE target_id = ?`
           )
           .run(
-            'a'.repeat(64),
+            'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
             new Date(Date.parse(fenceObservedAt) - 1).toISOString(),
             runtimeTargetId
           );
@@ -4572,7 +4584,7 @@ describe('scheduler restart recovery', () => {
           freshEmpty: true,
           identityId: 'identity-test',
           observedAt: successorObservedAt(offsetMs),
-          physicalEpoch: 'b'.repeat(64),
+          physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
           predecessorFenced: true,
           ready: true,
           targetId: runtimeTargetId,
@@ -4605,7 +4617,7 @@ describe('scheduler restart recovery', () => {
               predecessorFenced,
               ready,
               freshEmpty,
-              ready === 1 ? 'b'.repeat(64) : null,
+              ready === 1 ? 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb' : null,
               successorObservedAt(1),
               runtimeTargetId
             );
@@ -4687,7 +4699,7 @@ describe('scheduler restart recovery', () => {
           await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
             sqlite
               .prepare('UPDATE nanohost_runtime_targets SET physical_epoch=?')
-              .run('b'.repeat(64));
+              .run('hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb');
           });
         // Production adopts in the reconnect heartbeat itself (`recordNanoHostRecoveryHeartbeat`).
         const adopt = () =>
@@ -4884,7 +4896,7 @@ describe('scheduler restart recovery', () => {
             targetId: allocated.targetId,
             freshEmpty: true,
             observedAt: '2026-10-08T04:30:38.000Z',
-            physicalEpoch: 'b'.repeat(64),
+            physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
             predecessorFenced: true,
             ready: true,
           });
@@ -5028,7 +5040,7 @@ describe('scheduler restart recovery', () => {
           targetId: allocated.targetId,
           freshEmpty: true,
           observedAt: '2026-10-08T04:30:02.000Z',
-          physicalEpoch: 'b'.repeat(64),
+          physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
           predecessorFenced: true,
           ready: true,
         });
@@ -8170,7 +8182,7 @@ describe('minimal scheduler reconnect contract', () => {
          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
          WHERE s.origin_physical_epoch = ?`
         )
-        .get('a'.repeat(64))
+        .get('hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa')
     ) as {
       readonly adapterId: 'codex';
       readonly adapterVersion: string;
@@ -8320,7 +8332,7 @@ describe('minimal scheduler reconnect contract', () => {
         targetId: differentGeneration.targetId,
         freshEmpty: true,
         observedAt: at('2026-07-05T00:01:03.000Z'),
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
         predecessorFenced: true,
         ready: true,
       });
@@ -8353,7 +8365,7 @@ describe('minimal scheduler reconnect contract', () => {
         targetId: sameGeneration.targetId,
         freshEmpty: true,
         observedAt: at('2026-07-05T00:01:06.000Z'),
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         predecessorFenced: true,
         ready: true,
       });

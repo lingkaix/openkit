@@ -111,7 +111,7 @@ describe('workspace reconciliation records', () => {
             freshEmpty: true,
             ready: true,
             predecessorFenced: true,
-            physicalEpoch: 'a'.repeat(64),
+            physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
           })
         ).resolves.toMatchObject({ state: 'ready' });
         // This fixture seeds the original anchor that the mixed K7 writer still holds.

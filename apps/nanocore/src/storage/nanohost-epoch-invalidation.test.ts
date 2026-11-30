@@ -25,7 +25,7 @@ import { type StorageResult, storageRequestId } from './storage-owner.js';
 
 const target = {
   runtimeTargetId: 'fixture-target',
-  physicalEpoch: 'b'.repeat(64),
+  physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
   holderReceiptIds: ['holder-a', 'holder-b'],
 };
 const generation = '8';
@@ -351,7 +351,7 @@ describe('native no-Turn epoch fence', () => {
           const transition = original => transitionNanoHostRuntimeTarget(store, kernel, original);
           const makeReady = generation => ({
             ...allocation, kind: 'ready', connectionGeneration: generation, predecessorFenced: true,
-            ready: true, freshEmpty: true, physicalEpoch: 'e'.repeat(64),
+            ready: true, freshEmpty: true, physicalEpoch: 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee',
           });
           const reopen = () => {
             db.close();

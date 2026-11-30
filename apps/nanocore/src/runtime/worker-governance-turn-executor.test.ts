@@ -2672,8 +2672,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 proofAgentSessionId: testEntityId('as', 'as_original_proof'),
                 packageSnapshotId: 'snapshot_original_proof',
                 attemptId: 'attempt_00000000-0000-796a-82fb-183d3b0a7399',
-                originPhysicalEpoch: 'a'.repeat(64),
-                attachmentPhysicalEpoch: 'b'.repeat(64),
+                originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+                attachmentPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
               })
             : scenario === 'retained-aep'
               ? new snapshotLedger.AgentEnvironmentSnapshotReadError(
@@ -2774,8 +2774,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 proofAgentSessionId: testEntityId('as', 'as_original_proof'),
                 packageSnapshotId: 'snapshot_original_proof',
                 attemptId: 'attempt_00000000-0000-796a-82fb-183d3b0a7399',
-                originPhysicalEpoch: 'a'.repeat(64),
-                attachmentPhysicalEpoch: 'b'.repeat(64),
+                originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+                attachmentPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
               }
             : {}),
           errorClass:

@@ -47,7 +47,7 @@ const original: WorkerBackendSessionRecord = {
   deploymentId: 'fixture-deployment',
   backendVersion: 'fixture-backend-v1',
   runtimeTargetId: 'fixture-target',
-  originPhysicalEpoch: 'a'.repeat(64),
+  originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
   backendLineage: {
     buildArgumentsDigest: `sha256:${'b'.repeat(64)}`,
     buildContextDigest: `sha256:${'c'.repeat(64)}`,
@@ -293,7 +293,9 @@ it('matches only the original materialized RuntimeTarget generation for a first 
   expect(inspect({ ...grant, bindingRef: sibling.sandboxBindingRef })).toBeNull();
   expect(inspect({ ...grant, turnId: sibling.turnId })).toBeNull();
   expect(inspect(grant, { ...expected, threadId: sibling.threadId })).toBeNull();
-  expect(inspect(grant, { ...expected, physicalEpoch: 'b'.repeat(64) })).toBeNull();
+  expect(
+    inspect(grant, { ...expected, physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb' })
+  ).toBeNull();
 
   const command = {
     harnessInstanceId: 'original-harness',

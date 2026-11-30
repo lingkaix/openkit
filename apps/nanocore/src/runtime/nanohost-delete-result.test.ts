@@ -171,7 +171,9 @@ async function createFixture() {
     listener = getRequestListener(app.fetch);
     client = connectHttp2(origin);
     expect(
-      await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) })
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+      })
     ).toEqual({ status: 204, body: '' });
   };
   await boot();
@@ -563,7 +565,11 @@ describe('cleaned backend delete delivery discard', () => {
     try {
       await fixture.transition('physical-cleaned');
       const pending = fixture.dispatch.expectResultOnly!([
-        { kind: 'sandbox.delete', originPhysicalEpoch: 'a'.repeat(64), requestId },
+        {
+          kind: 'sandbox.delete',
+          originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+          requestId,
+        },
       ]);
       expect(
         await fixture.post(`${deletePath}/result`, { ...retainedResult, extra: true })

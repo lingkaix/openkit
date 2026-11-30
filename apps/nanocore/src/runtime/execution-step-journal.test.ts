@@ -1505,7 +1505,10 @@ describe('persisted execution journal contracts', () => {
       })
     ).toThrow('Original Workspace release step conflicts.');
     expect(
-      decide({ ...input, target: { ...input.target, physicalEpoch: 'f'.repeat(64) } })
+      decide({
+        ...input,
+        target: { ...input.target, physicalEpoch: 'hepoch_019af584-8888-7abc-8123-ffffffffffff' },
+      })
     ).toEqual({ state: 'unknown' });
     expect(readExecutionJournalRoot(f.db, grant.execution)).toEqual(root);
     expect(() => place()).toThrow('Execution placement has an unresolved writer.');
@@ -1593,7 +1596,7 @@ describe('persisted execution journal contracts', () => {
           .prepare(`UPDATE nanohost_runtime_targets
           SET connection_generation=connection_generation+1, physical_epoch=?
           WHERE target_id=?`)
-          .run('f'.repeat(64), `test-target-${turnId}`)
+          .run('hepoch_019af584-8888-7abc-8123-ffffffffffff', `test-target-${turnId}`)
       );
       const target = readAdmittedTestNanoHost(f.db, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, `test-target-${turnId}`)
@@ -1815,7 +1818,7 @@ describe('persisted execution journal contracts', () => {
       runtimeTargetId: 'first-submit-target',
       identityId: 'first-submit-identity',
       deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
       connectionGeneration: 1,
     };
     const target = {
@@ -2027,7 +2030,10 @@ describe('persisted execution journal contracts', () => {
     ).rejects.toMatchObject({ code: 'recovery_required' });
     expect(dispatch).not.toHaveBeenCalled();
     expect(() =>
-      submit({ ...input, placement: { ...placement, physicalEpoch: 'b'.repeat(64) } })
+      submit({
+        ...input,
+        placement: { ...placement, physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb' },
+      })
     ).toThrow('Execution grant conflicts with its original operation.');
     expect(history()).toEqual(retained);
   });
@@ -2043,7 +2049,11 @@ describe('persisted execution journal contracts', () => {
         identityId: 'fixture-selected-target',
         deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
       };
-      const target = { ...identity, connectionGeneration: 1, physicalEpoch: 'c'.repeat(64) };
+      const target = {
+        ...identity,
+        connectionGeneration: 1,
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-cccccccccccc',
+      };
       const admit = async (selectedTarget: typeof target) => {
         const observedAt = new Date().toISOString();
         await expect(
@@ -2816,7 +2826,7 @@ describe('persisted execution journal contracts', () => {
         .prepare(
           'UPDATE sandbox_runtime_records SET sandbox_binding_ref = ?, origin_physical_epoch = ?'
         )
-        .run(sandboxBindingRef, 'b'.repeat(64))
+        .run(sandboxBindingRef, 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb')
     );
     expect(() => reserve(bridge.input)).toThrow(
       'Core idle cleanup resident is stale or has live work.'
@@ -3086,7 +3096,7 @@ describe('persisted execution journal contracts', () => {
       identityId: 'materialization-identity',
       deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
       connectionGeneration: 1,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     };
     const { connectionGeneration: _generation, physicalEpoch: _epoch, ...targetIdentity } = target;
     await native.transition({ ...targetIdentity, kind: 'allocate', observedAt: startedAt });
@@ -3281,7 +3291,7 @@ describe('persisted execution journal contracts', () => {
         targetId: 'original-orphan-target',
         identityId: 'original-orphan-identity',
         deploymentId: 'fixture-deployment',
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
         connectionGeneration: 1,
       },
       observationHash: `sha256:${'d'.repeat(64)}`,

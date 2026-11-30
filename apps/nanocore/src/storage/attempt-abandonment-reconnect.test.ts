@@ -89,7 +89,7 @@ it('replays the original committed abandonment while the next Host generation is
       ready: true,
       freshEmpty: true,
       predecessorFenced: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
       observedAt: new Date().toISOString(),
     });
     if (ready.state !== 'ready' || !ready.value) throw new Error('Target readiness failed.');

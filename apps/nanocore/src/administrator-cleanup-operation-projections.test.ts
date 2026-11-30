@@ -144,7 +144,7 @@ const OPERATION = 'administration.cleanup-read';
 const CREATED = '2026-10-16T00:00:00.000Z';
 const CHANGED = '2026-10-16T00:00:01.000Z';
 const TARGET = 'target_cleanup';
-const EPOCH = 'a'.repeat(64);
+const EPOCH = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
 const PRIVATE = 'private-cleanup-operation-canary';
 const REQUEST = '00000000-0000-4000-8000-000000000226';
 const SOURCES = [
@@ -653,7 +653,7 @@ function recordSandboxHold(
       'sandbox.release-refusal',
       [],
       options.conflictOriginalOrder ? 1 : null,
-      '1'.repeat(64)
+      'hepoch_019af584-8888-7abc-8123-111111111111'
     );
     recordSandboxHandoff(coreDb, predecessor.attemptId, original.executionId);
     const intermediate = (options.intervening ?? []).map((kind, index) => {
@@ -665,7 +665,7 @@ function recordSandboxHold(
         kind === 'automatic' ? 'sandbox.release-refusal' : 'sandbox.release-refusal-hold',
         kind === 'automatic' ? [] : [original.executionId],
         null,
-        '2'.repeat(64)
+        'hepoch_019af584-8888-7abc-8123-222222222222'
       );
       if (kind === 'repaired') recordSandboxRepair(coreDb, order);
       recordSandboxHandoff(coreDb, attempt.attemptId, order.executionId);
@@ -778,7 +778,7 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   const allocated = await transitionTarget(reopened, { kind: 'allocate', ...nextTarget });
   if (!allocated) throw new Error('Expected a replacement RuntimeTarget allocation.');
   expect(allocated.connectionGeneration).toBe(2);
-  const newEpoch = 'c'.repeat(64);
+  const newEpoch = 'hepoch_019af584-8888-7abc-8123-cccccccccccc';
   const ready = await transitionTarget(reopened, {
     kind: 'ready',
     ...nextTarget,
@@ -832,7 +832,7 @@ it.each([
     f.coreDb,
     'sandbox-held',
     'sandbox-binding',
-    'a'.repeat(64),
+    'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     {
       omitOriginalReference: scenario === 'missing reference',
       conflictOriginalOrder: scenario === 'conflicting order',
@@ -943,9 +943,15 @@ it.each(['missing', 'foreign'] as const)(
 
 it.each([1, 2])('recommends repair after %i exact deliberate handoffs', async (count) => {
   const f = await fixture();
-  const { hold } = recordSandboxHold(f.coreDb, 'sandbox-held', 'binding', 'a'.repeat(64), {
-    intervening: Array.from({ length: count }, () => 'repaired' as const),
-  });
+  const { hold } = recordSandboxHold(
+    f.coreDb,
+    'sandbox-held',
+    'binding',
+    'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+    {
+      intervening: Array.from({ length: count }, () => 'repaired' as const),
+    }
+  );
   await expect(
     f.invoke('administration.sandbox-hold-read', {}, { kind: 'public', actor: f.actor })
   ).resolves.toEqual({
@@ -970,7 +976,7 @@ describe.each(['intermediate', 'visible'] as const)('%s Sandbox repair identity'
       f.coreDb,
       'sandbox-held',
       'binding',
-      'a'.repeat(64),
+      'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
       { intervening: position === 'intermediate' ? ['repaired'] : [] }
     );
     const repairedHold = position === 'intermediate' ? intermediate[0]!.order : hold;
@@ -987,8 +993,13 @@ describe.each(['intermediate', 'visible'] as const)('%s Sandbox repair identity'
       'RuntimeTarget ID': { target: { targetId: 'foreign-target' } },
       'RuntimeTarget backend': { target: { backendKind: 'foreign-backend' } },
       'RuntimeTarget allocation': { target: { allocationRef: 'foreign-allocation' } },
-      'origin Epoch': { physicalFenceRefs: ['f'.repeat(64)] },
-      'extra origin Epoch': { physicalFenceRefs: [...control.physicalFenceRefs, 'f'.repeat(64)] },
+      'origin Epoch': { physicalFenceRefs: ['hepoch_019af584-8888-7abc-8123-ffffffffffff'] },
+      'extra origin Epoch': {
+        physicalFenceRefs: [
+          ...control.physicalFenceRefs,
+          'hepoch_019af584-8888-7abc-8123-ffffffffffff',
+        ],
+      },
     }[field];
     recordSandboxRepair(f.coreDb, repairedHold, overrides);
 
@@ -1031,13 +1042,17 @@ it.each([
   const f = await fixture();
   const originalReference =
     scenario === 'foreign original after repair'
-      ? recordSandboxHold(f.coreDb, 'sandbox-foreign', 'foreign', 'b'.repeat(64)).original
-          .executionId
+      ? recordSandboxHold(
+          f.coreDb,
+          'sandbox-foreign',
+          'foreign',
+          'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb'
+        ).original.executionId
       : scenario === 'contradictory original reference'
         ? `sandbox-release-refusal:${commandInputHash([
             CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
             'target_cleanup',
-            'a'.repeat(64),
+            'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
             'binding',
           ])}`
         : undefined;
@@ -1045,7 +1060,7 @@ it.each([
     f.coreDb,
     'sandbox-held',
     'binding',
-    'a'.repeat(64),
+    'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     {
       intervening:
         scenario === 'second automatic order claimed as original'
@@ -1187,7 +1202,7 @@ it.each([
     f.coreDb,
     'sandbox-held',
     'binding',
-    'a'.repeat(64),
+    'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     {
       ...(scenario === 'own fence' ? { ownFenceSequence: 1 } : {}),
       ...(scenario === 'unavailable closed-handoff projection'

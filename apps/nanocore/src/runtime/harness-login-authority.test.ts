@@ -280,7 +280,7 @@ async function fixture(
     createdAt: environmentPackage.createdAt,
   });
 
-  const physicalEpoch = 'e'.repeat(64);
+  const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-eeeeeeeeeeee';
   // The target belongs to this root's deployment (the helper default), so an exact generation change can
   // retire its Vault Epoch through Core; Core refuses a foreign deployment as a conflict.
   const target = await recordTestNativeRuntimeTarget(coreDb, 'login-auth-fixture', {

@@ -1002,7 +1002,7 @@ describe('D0-3 actual next-boot admission', () => {
           { observedAt: now, placementDeploymentId: deploymentId }
         ));
         const runtimeTargetId = 'test-target-' + pkg.scope.turnId;
-        const originPhysicalEpoch = 'a'.repeat(64);
+        const originPhysicalEpoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
         const sandboxBindingRef = 'original-boot-binding';
         const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(pkg);
         const harnessCompatibilityKey = nanoHostHarnessCompatibilityKey(pkg);
@@ -1129,7 +1129,7 @@ describe('D0-3 actual next-boot admission', () => {
                 .prepare(`UPDATE nanohost_runtime_targets SET
                 physical_epoch=?, connection_generation=connection_generation+1,
                 ready=1, fresh_empty=1, predecessor_fenced=0`)
-                .run('b'.repeat(64));
+                .run('hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb');
               fixtureWriter
                 .prepare(
                   'UPDATE worker_backend_sessions SET worker_recovery_json=? WHERE attempt_id=?'

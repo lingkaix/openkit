@@ -57,7 +57,7 @@ import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runt
 const EFFECT_PATH = '/api/nanohost/transport/effects/';
 const READINESS_PATH = '/api/nanohost/transport/session/readiness';
 const PROBE_PATH = '/api/nanohost/transport/fixture';
-const EPOCH = 'a'.repeat(64);
+const EPOCH = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
 const REQUEST_ID = 'b'.repeat(64);
 const NEXT_ID = 'c'.repeat(64);
 const TEST_ALLOWANCE_MS = 10;

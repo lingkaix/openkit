@@ -467,7 +467,7 @@ describe('cancelled-admission Task checkpoint cleanup', () => {
           testEntityId('as', `as_${identity.turnId}`),
           '2026-11-20T00:00:00.000Z',
           '2026-11-20T00:00:01.000Z',
-          'a'.repeat(64),
+          'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
           canonicalJsonText({
             version: 1,
             sessionCompatibilityKey: 'original-session',

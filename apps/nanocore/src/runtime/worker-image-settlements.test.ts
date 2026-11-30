@@ -327,14 +327,18 @@ async function preparationFixture() {
   });
   await dispatch.readiness!(
     physical,
-    Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+    Buffer.from(JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })),
     { coreDb: db, ...target, nativeStorage: storage.value }
   );
   return {
     root,
     physical,
     settlePreparedImage,
-    target: { ...target, connectionGeneration: 1, physicalEpoch: 'a'.repeat(64) },
+    target: {
+      ...target,
+      connectionGeneration: 1,
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+    },
     get db() {
       return db;
     },
@@ -357,7 +361,9 @@ async function preparationFixture() {
       dispatch = composeDispatch();
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({ physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa' })
+        ),
         { coreDb: db, ...target, nativeStorage: storage.value }
       );
     },
