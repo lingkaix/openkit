@@ -2671,13 +2671,25 @@ impl EpochCoordinator {
         if let Some(error) = self.fixture_storage_failure {
             return Err(error);
         }
+        let inspect_image = || self.persistent_volumes.inspect_image(image_digest);
         #[cfg(test)]
-        if let Some(layout) = &self.fixture_storage_layout {
-            let mut mounts = self
-                .persistent_volumes
-                .attach(sandbox_id, request, layout)?;
-            // The fake Gateway has no filesystem. Project only its mount sources
-            // beneath the fixed native root; keep actual attachment bytes in TMPDIR.
+        let inspect_image = || {
+            self.fixture_storage_layout
+                .clone()
+                .map_or_else(inspect_image, Ok)
+        };
+        let layout = inspect_image()?;
+        // Image inspection can outlive a fence on this same Epoch. Order attach admission after the monitor's decision sample.
+        if self.monitor.member_failure_signal.observed_failed() {
+            return Err("sandbox original storage binding refused");
+        }
+        let mounts = self
+            .persistent_volumes
+            .attach(sandbox_id, request, &layout)?;
+        #[cfg(test)]
+        if self.fixture_storage_layout.is_some() {
+            let mut mounts = mounts;
+            // Project fixture mount sources beneath the fixed native root without moving the retained bytes.
             for mount in &mut mounts {
                 mount.source = Path::new(crate::persistent_volume::PERSISTENT_VOLUME_ROOT)
                     .join("create-fixture")
@@ -2690,8 +2702,7 @@ impl EpochCoordinator {
             }
             return Ok(mounts);
         }
-        let layout = self.persistent_volumes.inspect_image(image_digest)?;
-        self.persistent_volumes.attach(sandbox_id, request, &layout)
+        Ok(mounts)
     }
 
     /// Prepares transient credential sources only after retained image seeding.
@@ -5309,6 +5320,68 @@ mod tests {
             std::fs::read(volume.join("sentinel")).unwrap(),
             b"retained worker bytes"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A committed fence on the same Epoch must stop the next retained writer before it changes the association.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn origin_storage_epoch_refuses_same_epoch_after_monitor_fence() {
+        use crate::persistent_volume::{StorageAttachmentRequest, StorageTargetBinding};
+        let root =
+            std::env::temp_dir().join(format!("origin-storage-fenced-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef";
+        let record = origin_storage_record(coordinator.physical_epoch(), storage_ref, 2);
+        let original = crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+        let (association, volume) = crate::persistent_volume::tests::stored_association(
+            &coordinator.persistent_volumes,
+            storage_ref,
+            original.address,
+            1,
+        );
+        let sentinel = volume.join("sentinel");
+        std::fs::write(&sentinel, b"retained worker bytes").unwrap();
+        coordinator
+            .persistent_volumes
+            .release_writer(&super::WriterAbsenceProof::fixture(Some(original.address)))
+            .unwrap();
+        let metadata = association.join("identity.json");
+        let before = std::fs::read(&metadata).unwrap();
+        let layout = crate::persistent_volume::tests::stored_layout();
+        let request = StorageAttachmentRequest {
+            storage_ref: storage_ref.into(),
+            scope_digest: format!("sha256:{}", "b".repeat(64)),
+            attachment_generation: 2,
+            layout_digest: layout.layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: format!("{storage_ref}-volume"),
+            }],
+        };
+        coordinator.fixture_storage_layout = Some(layout);
+        coordinator.monitor.fence(EpochFault::IdentityMismatch);
+        assert!(root.join("fence-started").exists());
+        assert!(coordinator.member_failure_signal().observed_failed());
+        assert_eq!(coordinator.physical_epoch(), original.scope.host_epoch);
+        let outcome = coordinator.prepare_storage(
+            original.address,
+            &format!("sha256:{}", "a".repeat(64)),
+            &request,
+            &original,
+        );
+        assert_eq!(
+            std::fs::read(metadata).unwrap(),
+            before,
+            "same-Epoch fence must leave retained metadata unchanged"
+        );
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"retained worker bytes");
+        assert_eq!(
+            outcome.unwrap_err(),
+            "sandbox original storage binding refused"
+        );
+        drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
     }
 
