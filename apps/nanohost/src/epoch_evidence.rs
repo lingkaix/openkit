@@ -628,7 +628,7 @@ fn read_fence_started(path: &Path) -> io::Result<Option<SystemTime>> {
 /// Owns the rebuild marker shared by startup, readiness and the failure worker.
 ///
 /// The lock orders disk access and tracks the exact value consumed in this process.
-/// After a restart no in-memory consumption proof survives, so any marker still on disk starts the budget.
+/// A surviving marker is a budget candidate after the in-memory consumption proof is lost.
 pub(crate) struct RebuildMarker {
     path: PathBuf,
     consumed: Mutex<Option<SystemTime>>,
@@ -646,11 +646,7 @@ impl RebuildMarker {
     /// Recovers the marker and cleans up abandoned stages after predecessor absence.
     fn observe(&self) -> io::Result<Option<SystemTime>> {
         let _guard = self.consumed.lock().unwrap();
-        let current = read_fence_started(&self.path)?;
-        let recovered = match current {
-            Some(_) => current,
-            None => recover_staged_failure(&self.path)?,
-        };
+        let recovered = recover_fence_started(&self.path)?;
         remove_stale_marker_stages(&self.path)?;
         Ok(recovered)
     }
@@ -662,8 +658,8 @@ impl RebuildMarker {
 
     /// Stages a first failure before the drain and publishes it afterwards.
     ///
-    /// When the final marker is absent, startup can recover this worker's complete
-    /// staged bytes if termination cuts the worker off before publication.
+    /// Startup can recover this worker's complete staged bytes if termination cuts
+    /// the worker off before publication.
     pub(crate) fn record_fence_started_at(
         &self,
         started: SystemTime,
@@ -684,6 +680,12 @@ impl RebuildMarker {
                 uuid::Uuid::from_u128(u128::from(nanos)),
             )?;
             sync_directory(marker_parent(&self.path))?;
+            #[cfg(test)]
+            if replace
+                && std::env::var_os("NANOHOST_FIXTURE_STOP_AFTER_REPLACEMENT_STAGE").is_some()
+            {
+                std::process::exit(81);
+            }
             Ok::<_, io::Error>(Some((staged, replace)))
         })();
         // A marker I/O error does not change which writes the report must wait for.
@@ -723,6 +725,9 @@ impl RebuildMarker {
     ///
     /// When the worker holds the lock, it owns publication of the next timestamp. Leaving
     /// the old value is conservative if that publication is interrupted.
+    ///
+    /// The unlink can remain unsynced. A restart that sees the consumed value uses
+    /// it as a conservative budget candidate, and the worker can stage without waiting for a sync.
     pub(crate) fn remove_consumed(&self, started: SystemTime) -> io::Result<()> {
         let mut consumed = match self.consumed.try_lock() {
             Ok(consumed) => consumed,
@@ -734,7 +739,6 @@ impl RebuildMarker {
         if *consumed == Some(started) && read_fence_started(&self.path)? == Some(started) {
             fs::remove_file(&self.path)?;
             *consumed = None;
-            sync_directory(marker_parent(&self.path))?;
         }
         Ok(())
     }
@@ -879,27 +883,33 @@ fn marker_stages(path: &Path) -> io::Result<Vec<(PathBuf, u128)>> {
     Ok(stages)
 }
 
-/// Recovers the earliest complete first-failure stage when no final marker survived.
+/// Recovers the minimum of the final marker and all complete first-failure stages.
 ///
 /// The high half of a failure identifier is zero. Its low half gives the exact
 /// expected decimal bytes, so a torn decimal prefix and ordinary UUIDv7 stages
 /// cannot become markers.
-fn recover_staged_failure(path: &Path) -> io::Result<Option<SystemTime>> {
+fn recover_fence_started(path: &Path) -> io::Result<Option<SystemTime>> {
+    let current = read_fence_started(path)?;
     let mut stages = marker_stages(path)?;
     stages.sort_unstable_by_key(|(_, id)| *id);
     for (stage, id) in stages {
         let Ok(nanos) = u64::try_from(id) else { break };
+        let started = UNIX_EPOCH + Duration::from_nanos(nanos);
+        if current.is_some_and(|current| current <= started) {
+            // The remaining stages are at least as recent.
+            break;
+        }
         let expected = nanos.to_string();
         if fs::metadata(&stage)?.len() == expected.len() as u64
             && fs::read(&stage)? == expected.as_bytes()
         {
             fs::File::open(&stage)?.sync_all()?;
-            publish_fence_stage(path, &stage, false)?;
+            publish_fence_stage(path, &stage, current.is_some())?;
             sync_directory(marker_parent(path))?;
             return read_fence_started(path);
         }
     }
-    Ok(None)
+    Ok(current)
 }
 
 /// Removes abandoned stages after recovery has selected the surviving marker.

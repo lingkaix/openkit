@@ -4852,6 +4852,30 @@ mod tests {
         std::process::exit(exit_code);
     }
 
+    /// Runs the marker child at a selected readiness or publication boundary.
+    fn run_rebuild_marker_child(
+        root: &std::path::Path,
+        cut: &str,
+        staged_cut: bool,
+    ) -> std::process::Output {
+        let mut command = std::process::Command::new("setsid");
+        command
+            .args(["-w", "nice", "-n", "19"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::rebuild_marker_process_child",
+                "--test-threads=1",
+            ])
+            .env("NANOHOST_FIXTURE_MARKER_ROOT", root)
+            .env("NANOHOST_FIXTURE_MARKER_CUT", cut)
+            .env_remove("NANOHOST_FIXTURE_STOP_AFTER_REPLACEMENT_STAGE");
+        if staged_cut {
+            command.env("NANOHOST_FIXTURE_STOP_AFTER_REPLACEMENT_STAGE", "1");
+        }
+        command.output().unwrap()
+    }
+
     /// Restarts the production rebuild preparation from each child cut and observes the 300 s bound.
     #[tokio::test]
     async fn rebuild_marker_survives_readiness_stops_and_preserves_later_failures() {
@@ -4875,18 +4899,7 @@ mod tests {
             RebuildMarker::new(marker_path.clone())
                 .record_observed_start_at(t0)
                 .unwrap();
-            let output = std::process::Command::new("setsid")
-                .args(["-w", "nice", "-n", "19"])
-                .arg(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tests::rebuild_marker_process_child",
-                    "--test-threads=1",
-                ])
-                .env("NANOHOST_FIXTURE_MARKER_ROOT", &root)
-                .env("NANOHOST_FIXTURE_MARKER_CUT", cut)
-                .output()
-                .unwrap();
+            let output = run_rebuild_marker_child(&root, cut, false);
             assert_eq!(
                 output.status.code(),
                 Some(expected_exit),
@@ -4918,6 +4931,95 @@ mod tests {
                 assert_eq!(reopened, observed);
                 assert!(!custody, "{cut}: the later failure starts a fresh interval");
             }
+        }
+    }
+
+    /// Restarts after a staged replacement and checks the actual expired custody set.
+    #[tokio::test]
+    async fn restart_uses_the_earliest_durable_timestamp_after_a_clock_step() {
+        use crate::epoch_evidence::{EpochEvidenceWriter, RebuildMarker};
+        use std::fs;
+        use std::time::UNIX_EPOCH;
+
+        for (label, backward, staged_cut) in [
+            ("forward clock before rename", false, true),
+            ("backward clock after rename", true, false),
+            ("backward clock before rename", true, true),
+        ] {
+            let root = std::env::temp_dir()
+                .join(format!("nanohost-restart-clock-{}", uuid::Uuid::now_v7()));
+            let state = root.join("state");
+            let run = root.join("run");
+            fs::create_dir_all(state.join("epoch-prior")).unwrap();
+            fs::write(state.join("epoch-prior/probe"), b"keep in custody").unwrap();
+            fs::create_dir(&run).unwrap();
+            let path = root.join("fence-started");
+            let marker = RebuildMarker::new(path.clone());
+            // Model the old clock at startup. The monitor samples the real current clock for T1.
+            let clock_step = Duration::from_secs(120);
+            let t0 = if backward {
+                SystemTime::now() + clock_step
+            } else {
+                SystemTime::now() - clock_step
+            };
+            marker.record_observed_start_at(t0).unwrap();
+            let original = fs::read(&path).unwrap();
+
+            let output = run_rebuild_marker_child(&root, "failure-before-removal", staged_cut);
+            assert_eq!(
+                output.status.code(),
+                Some(if staged_cut { 81 } else { 76 }),
+                "{label}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            let stages = fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("fence-started.staged-")
+                })
+                .collect::<Vec<_>>();
+            let t1_nanos = if staged_cut {
+                assert_eq!(fs::read(&path).unwrap(), original);
+                assert_eq!(stages.len(), 1);
+                let nanos: u64 = fs::read_to_string(&stages[0]).unwrap().parse().unwrap();
+                assert_eq!(
+                    stages[0].file_name().unwrap(),
+                    format!("fence-started.staged-{nanos:032x}").as_str()
+                );
+                nanos
+            } else {
+                assert!(stages.is_empty());
+                fs::read_to_string(&path).unwrap().parse().unwrap()
+            };
+            let t1 = UNIX_EPOCH + Duration::from_nanos(t1_nanos);
+            assert_eq!(t1 < t0, backward);
+            let now = t1 + Duration::from_secs(301);
+            let mut evidence = EpochEvidenceWriter::new(root.join("restart-reports")).unwrap();
+            let (reopened, _) =
+                super::prepare_epoch_rebuild(&state, &run, &marker, &mut evidence, now).unwrap();
+            let earliest_nanos = t0.min(t1).duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let custody = root
+                .join("state-recovery")
+                .join(format!("rebuild-{earliest_nanos}"));
+            let kept = fs::read(custody.join("epoch-prior/probe"))
+                .is_ok_and(|bytes| bytes == b"keep in custody");
+            let leftover = stages.iter().any(|stage| stage.exists());
+            fs::remove_dir_all(&root).unwrap();
+            assert_eq!(
+                reopened,
+                Some(now),
+                "{label}: restart selected a later budget"
+            );
+            assert!(
+                kept,
+                "{label}: restart did not preserve the prior root in the earliest custody set"
+            );
+            assert!(!leftover, "{label}: restart left a processed stage");
         }
     }
 
