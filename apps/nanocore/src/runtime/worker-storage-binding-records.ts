@@ -288,11 +288,8 @@ const placementColumns = `schema_version AS schemaVersion, sandbox_runtime_id AS
   create_deadline AS createDeadline, provider_request_uuid AS providerRequestUuid,
   provider_native_id AS providerNativeId, release_proof_ref AS releaseProofRef`;
 
-/** Decodes the v1 claim and its retained Volume authority before recovery or provider inspection. */
-function placementFromRow(
-  owner: WorkerStorageBindingDb,
-  row: unknown
-): WorkerStoragePlacementRecord {
+/** Decodes one exact claim before treating any of its fields as authority. */
+function decodePlacement(row: unknown): WorkerStoragePlacementRecord {
   const parsed = WorkerStoragePlacementRecordSchema.safeParse(row);
   if (
     !parsed.success ||
@@ -302,21 +299,38 @@ function placementFromRow(
       'storage_fenced',
       'Worker storage placement record is invalid.'
     );
-  const binding = getWorkerStorageBinding(owner, { storageRef: parsed.data.storageRef });
+  return parsed.data;
+}
+
+/** Checks the writer generation on the decoded claim against its exact Volume association. */
+function hasPlacementLineage(
+  owner: WorkerStorageBindingDb,
+  placement: WorkerStoragePlacementRecord
+): boolean {
+  const binding = getWorkerStorageBinding(owner, { storageRef: placement.storageRef });
   // Released history keeps its old generation; a held claim must still name the current writer.
-  if (
-    !binding ||
-    !Number.isSafeInteger(binding.attachmentGeneration) ||
-    binding.attachmentGeneration < parsed.data.writerGeneration ||
-    (parsed.data.releaseProofRef === null &&
-      (binding.attachmentGeneration !== parsed.data.writerGeneration ||
-        !['reserved', 'attached', 'unknown'].includes(binding.state)))
-  )
+  return (
+    binding !== null &&
+    Number.isSafeInteger(binding.attachmentGeneration) &&
+    binding.attachmentGeneration >= placement.writerGeneration &&
+    (placement.releaseProofRef !== null ||
+      (binding.attachmentGeneration === placement.writerGeneration &&
+        ['reserved', 'attached', 'unknown'].includes(binding.state)))
+  );
+}
+
+/** Decodes the v1 claim and its retained Volume authority before recovery or provider inspection. */
+function placementFromRow(
+  owner: WorkerStorageBindingDb,
+  row: unknown
+): WorkerStoragePlacementRecord {
+  const placement = decodePlacement(row);
+  if (!hasPlacementLineage(owner, placement))
     throw new WorkerStorageBindingError(
       'storage_fenced',
       'Worker storage placement lineage is invalid.'
     );
-  return parsed.data;
+  return placement;
 }
 
 /** Reads the original claim by its originating attempt or retained incarnation, never by current readiness or defaults. */
@@ -334,6 +348,49 @@ export function getWorkerStoragePlacement(
     WHERE ${byAttempt ? 'create_attempt_id' : 'sandbox_runtime_id'} = ?`)
     .get(value);
   return row ? placementFromRow(owner, row) : null;
+}
+
+/** Selects an unreleased original within the admitted provider and Epoch, before decoding authority. */
+export function readScopedHeldWorkerStoragePlacement(
+  owner: WorkerStorageBindingDb,
+  scope: Pick<
+    WorkerStoragePlacementRecord,
+    'providerGatewayRef' | 'providerWorkspace' | 'runtimeTargetId' | 'originHostEpochId'
+  > &
+    (
+      | Pick<WorkerStoragePlacementRecord, 'providerAddress'>
+      | Pick<WorkerStoragePlacementRecord, 'createOperationId' | 'createPrincipalRef'>
+    )
+):
+  | { kind: 'found'; placement: WorkerStoragePlacementRecord }
+  | { kind: 'absent' | 'ambiguous' | 'invalidLineage' } {
+  return owner.sqlite
+    .transaction(() => {
+      const byAddress = 'providerAddress' in scope;
+      const rows: unknown[] = owner.sqlite
+        .prepare(`SELECT ${placementColumns}
+      FROM sandbox_runtime_records WHERE provider_gateway_ref = ? AND provider_workspace = ?
+      AND runtime_target_id = ? AND origin_host_epoch_id = ? AND release_proof_ref IS NULL
+      AND ${byAddress ? 'provider_address = ?' : 'create_operation_id = ? AND create_principal_ref = ?'}
+      LIMIT 2`)
+        .all(
+          scope.providerGatewayRef,
+          scope.providerWorkspace,
+          scope.runtimeTargetId,
+          scope.originHostEpochId,
+          ...(byAddress
+            ? [scope.providerAddress]
+            : [scope.createOperationId, scope.createPrincipalRef])
+        );
+      if (rows.length === 0) return { kind: 'absent' } as const;
+      if (rows.length !== 1) return { kind: 'ambiguous' } as const;
+      const placement = decodePlacement(rows[0]);
+      // Decode and query failures propagate. Only a readable mismatch is a lineage decision.
+      return hasPlacementLineage(owner, placement)
+        ? ({ kind: 'found', placement } as const)
+        : ({ kind: 'invalidLineage' } as const);
+    })
+    .deferred();
 }
 
 /** Returns every held claim in the original routed namespace, across epochs and mapping versions. */

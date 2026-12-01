@@ -1,12 +1,16 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { getRequestListener } from '@hono/node-server';
+import { Hono } from 'hono';
+import ts from 'typescript6';
 import { expect, it, vi } from 'vitest';
+import type { AuthVariables } from '../auth/middleware.js';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
@@ -15,7 +19,10 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
@@ -29,7 +36,11 @@ import {
   createNanoHostEffectRequest,
   stableNanoHostEffectJson,
 } from './nanohost-effect-identity.js';
-import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
+import {
+  createNanoHostSessionDispatch,
+  NanoHostEffectNotEnqueuedError,
+  registerNanoHostSessionEffectRoutes,
+} from './nanohost-session-dispatch.js';
 import * as storageRecords from './worker-storage-binding-records.js';
 import {
   getWorkerStoragePlacement,
@@ -96,7 +107,83 @@ vi.mock('node:worker_threads', async (load) => {
   };
 });
 
-/** Actual FULL acknowledgements, not reconstructed binding equality, gate the receiver on this pin. */
+it('keeps NanoHost command retirement, Create consumption and producer exclusion in their owners', () => {
+  const source = ts.createSourceFile(
+    'nanohost-session-dispatch.ts',
+    readFileSync(new URL('./nanohost-session-dispatch.ts', import.meta.url), 'utf8'),
+    ts.ScriptTarget.Latest,
+    true
+  );
+  const slotChanges: string[] = [];
+  const consumerCalls: string[] = [];
+  const producerBarriers: string[] = [];
+  const custodyCalls = new Set([
+    'claimCreateExclusion',
+    'requireAuthoritativeSession',
+    'assertCurrentCarriage',
+    'assertOriginalPlacement',
+    'handler',
+  ]);
+  /** Records each mutation and callback with its owning function. */
+  function visit(node: ts.Node, owner: string) {
+    if (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node))
+      owner = node.name?.getText(source) ?? owner;
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'register')
+      owner = 'register';
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression.getText(source);
+      if (/(?:^|\.)pendingEffects\.(?:set|clear|delete)$/.test(callee))
+        slotChanges.push(`${owner}.${callee.split('.').at(-1)}`);
+      if (callee.endsWith('.consumeResult')) consumerCalls.push(owner);
+      if (owner === 'effect' && custodyCalls.has(callee)) producerBarriers.push(callee);
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.left.getText(source).endsWith('.command') &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      node.right.kind === ts.SyntaxKind.NullKeyword
+    )
+      slotChanges.push(`${owner}.command=null`);
+    node.forEachChild((child) => visit(child, owner));
+  }
+  visit(source, 'module');
+  expect(slotChanges).toEqual([
+    'claimCreateExclusion.set',
+    'effect.set',
+    'effect.set',
+    'register.set',
+    'beginNanoHostWorkspaceCollectionDelivery.command=null',
+    'settleNanoHostWorkspaceCollection.command=null',
+    'settleNanoHostWorkspaceCollection.delete',
+    'retireUnsentEffect.command=null',
+    'removePendingEffectGroupNow.command=null',
+    'removePendingEffectGroupNow.delete',
+    'removePendingEffectGroupNow.delete',
+    'removePendingEffectGroup.command=null',
+  ]);
+  expect(consumerCalls).toEqual([
+    'settleNanoHostWorkspaceCollection',
+    'settleNanoHostFileExport',
+    'settleCreateReceipt',
+    'settleCreateReceipt',
+    'settleNanoHostCorrelatedResult',
+    'settleNanoHostCorrelatedResult',
+    'settleNanoHostCorrelatedResult',
+  ]);
+  expect(producerBarriers).toEqual([
+    'claimCreateExclusion',
+    'requireAuthoritativeSession',
+    'assertCurrentCarriage',
+    'assertOriginalPlacement',
+    'handler',
+    'assertCurrentCarriage',
+    'claimCreateExclusion',
+    'assertCurrentCarriage',
+    'assertOriginalPlacement',
+  ]);
+});
+
+/** Actual FULL acknowledgements gate the receiver on the original placement. */
 it.each([
   'first',
   'queued',
@@ -104,6 +191,29 @@ it.each([
   'poller loses authority',
   'native busy before first write',
   'review busy status',
+  'probe route JSON',
+  'probe route raw',
+  'probe route JSON exposure',
+  'probe route JSON repeated exposure denial',
+  'probe route JSON missing owner proof',
+  'probe route raw exposure',
+  'probe route raw initial source',
+  'probe route JSON unrelated history',
+  'probe exact placement decode unavailable',
+  'probe route raw unrelated history',
+  'probe reentrant direct entry',
+  'probe reentrant queued entry',
+
+  'probe settling same connection poll',
+  'probe same Epoch completion on successor',
+  'probe completed then same',
+  'probe completed while a different Create is pending',
+  'probe completed then failure',
+  'probe failed then success',
+  'probe native ID bound length',
+  'probe cold scoped history',
+  'probe cold placement decode unavailable',
+  'probe Epoch replaces settling Create',
   'review busy beforeDelivery',
   'review busy assertOwner',
   'native result',
@@ -111,6 +221,7 @@ it.each([
   'stale result generation',
   'aborted result producer',
   'expired result producer',
+  'probe live Epoch replacement',
   'review repeated live success',
   'review repeated late success',
   'review repeated failure',
@@ -137,7 +248,9 @@ it.each([
   const coreDb = openCoreDb(root);
   applyMigrations(coreDb);
   placementCommit.enabled =
-    change === 'native busy before first write' || change.startsWith('review busy');
+    change === 'native busy before first write' ||
+    change.startsWith('review busy') ||
+    change.startsWith('probe route');
   new Int32Array(placementCommit.gate).fill(0);
   new Uint8Array(placementCommit.attempt).fill(0);
   const { value: nativeStorage } = await openAdmittedTestNanoHost(coreDb);
@@ -164,9 +277,25 @@ it.each([
     },
   });
   let captured = Promise.withResolvers<object>();
+  const app = new Hono<{ Variables: AuthVariables }>();
+  let exposureFails = false;
+  let exposureDenied = false;
+  registerNanoHostSessionEffectRoutes({
+    app,
+    dispatch,
+    exposureAvailable: () => {
+      if (exposureFails) throw new Error('Temporary read unavailable');
+      return !exposureDenied;
+    },
+  });
+  const listener = getRequestListener(app.fetch);
   const server = createServer((request, response) => {
-    captured.resolve(readNanoHostPhysicalConnectionContext(request)!);
-    response.end();
+    if (request.url === '/') {
+      captured.resolve(readNanoHostPhysicalConnectionContext(request)!);
+      response.end();
+    } else {
+      void listener(request, response);
+    }
   });
   let client: ReturnType<typeof connect> | undefined;
   let successorClient: ReturnType<typeof connect> | undefined;
@@ -315,15 +444,30 @@ it.each([
     if (change === 'stale')
       await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation);
     if (change === 'ambiguous census') {
-      const readActual = storageRecords.listHeldWorkerStoragePlacements;
-      // Duplicate only the real committed row at the read boundary; no provider fact or grant is fabricated.
-      const observation = vi
-        .spyOn(storageRecords, 'listHeldWorkerStoragePlacements')
-        .mockImplementation((owner, scope) => {
-          const actual = readActual(owner, scope);
-          expect(actual).toHaveLength(1);
-          return [...actual, ...actual];
-        });
+      const readActual = nativeStorage.owner.read.bind(nativeStorage.owner);
+      // Duplicate the committed row at the census query boundary.
+      const observation = vi.spyOn(nativeStorage.owner, 'read').mockImplementation((read) =>
+        readActual((sqlite) => {
+          const prepare = sqlite.prepare.bind(sqlite);
+          const census = vi.spyOn(sqlite, 'prepare').mockImplementation((sql) => {
+            const statement = prepare(sql);
+            if (sql.includes('WHERE provider_gateway_ref = ? AND provider_workspace = ?')) {
+              const all = statement.all.bind(statement);
+              vi.spyOn(statement, 'all').mockImplementation((...params) => {
+                const rows = all(...params);
+                expect(rows).toHaveLength(1);
+                return [rows[0], rows[0]];
+              });
+            }
+            return statement;
+          });
+          try {
+            return read(sqlite);
+          } finally {
+            census.mockRestore();
+          }
+        })
+      );
       restoreCensus = () => observation.mockRestore();
     }
     const carried = placement ? { ...placement } : null;
@@ -346,6 +490,16 @@ it.each([
       storage,
     };
     const resultOnlyCreateCase = [
+      'probe settling same connection poll',
+      'probe same Epoch completion on successor',
+      'probe completed then same',
+      'probe completed while a different Create is pending',
+      'probe completed then failure',
+      'probe failed then success',
+      'probe native ID bound length',
+      'probe cold scoped history',
+      'probe cold placement decode unavailable',
+      'probe Epoch replaces settling Create',
       'review consumer retry',
       'review direct exclusion',
       'review queued exclusion',
@@ -358,9 +512,23 @@ it.each([
     if (resultOnlyCreateCase || change === 'non-Create result') {
       const releaseFirstConsumer = Promise.withResolvers<void>();
       const consumeResult = vi.fn(async (..._args: unknown[]) => {
+        if (change === 'probe native ID bound length') {
+          const observed = _args[0] as { providerNativeId: string };
+          await nativeStorage.owner.writeStorageAttachment(
+            {
+              kind: 'bind-placement-native-id',
+              original: placement!,
+              providerNativeId: observed.providerNativeId,
+            },
+            owner
+          );
+        }
         if (change === 'review consumer retry' && consumeResult.mock.calls.length === 1)
           throw new Error('temporary consumer read failure');
         if (
+          change === 'probe Epoch replaces settling Create' ||
+          change === 'probe settling same connection poll' ||
+          change === 'probe same Epoch completion on successor' ||
           change === 'review direct exclusion' ||
           change === 'review queued exclusion' ||
           change === 'result-only contradictory receipts in flight'
@@ -391,6 +559,228 @@ it.each([
           Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
           target
         );
+        if (change === 'probe cold placement decode unavailable') {
+          const setSchemaVersion = (version: number) =>
+            mutateAdmittedTestNanoHost(coreDb, (db) => {
+              db.prepare(
+                'UPDATE sandbox_runtime_records SET schema_version = ? WHERE sandbox_runtime_id = ?'
+              ).run(version, placement!.sandboxRuntimeId);
+            });
+          setSchemaVersion(2);
+          const unavailable = await recoveredDispatch
+            .result(physical, 'sandbox.create', receiptCreateResult)
+            .then(
+              () => 204,
+              (error) => error.status ?? 0
+            );
+          const firstCalls = consumeResult.mock.calls.length;
+          setSchemaVersion(1);
+          await recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult);
+          await wait;
+          expect([unavailable, firstCalls, consumeResult.mock.calls.length]).toEqual([503, 0, 1]);
+          return;
+        }
+        if (change === 'probe completed while a different Create is pending') {
+          await recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult);
+          await wait;
+          const next = {
+            kind: 'sandbox.create' as const,
+            requestId: '8'.repeat(64),
+            originPhysicalEpoch: physicalEpoch,
+            consumeResult: vi.fn(),
+          };
+          void recoveredDispatch.expectResultOnly!([next]).catch(() => undefined);
+          await recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult);
+          expect(consumeResult).toHaveBeenCalledTimes(1);
+          expect(next.consumeResult).not.toHaveBeenCalled();
+          expect(() => recoveredDispatch.expectResultOnly!([next])).toThrow('conflicts');
+          return;
+        }
+        if (change === 'probe cold scoped history') {
+          mutateAdmittedTestNanoHost(coreDb, (db) => {
+            const priorId = testEntityId('sbxi', 'prior-for-same-operation');
+            const other = db
+              .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+              .get(placement!.sandboxRuntimeId) as Record<string, unknown>;
+            Object.assign(other, {
+              sandbox_runtime_id: priorId,
+              provider_address: storageRecords.workerStorageProviderAddress(priorId),
+              provider_workspace: 'other-workspace',
+              create_attempt_id: testEntityId('attempt', 'separate-attempt'),
+              origin_host_epoch_id: testEntityId('hepoch', 'separate-epoch'),
+              release_proof_ref: 'historical-release',
+              sandbox_binding_ref: 'prior-binding',
+              sandbox_integration_binding_ref: 'prior-integration',
+            });
+            db.prepare(
+              'INSERT INTO sandbox_runtime_records (rowid,' +
+                Object.keys(other).join(',') +
+                ') VALUES (-1,' +
+                Object.keys(other)
+                  .map(() => '?')
+                  .join(',') +
+                ')'
+            ).run(...Object.values(other));
+            expect(
+              db
+                .prepare(
+                  'SELECT sandbox_runtime_id FROM sandbox_runtime_records WHERE create_operation_id = ? LIMIT 1'
+                )
+                .get(requestId)
+            ).toEqual({ sandbox_runtime_id: priorId });
+          });
+          const ack = await recoveredDispatch
+            .result(physical, 'sandbox.create', receiptCreateResult)
+            .then(
+              () => 204,
+              (e) => e.status ?? 0
+            );
+          expect([ack, consumeResult.mock.calls.length].join(',')).toBe('204,1');
+          return;
+        }
+        if (change === 'probe native ID bound length') {
+          const invalid = await recoveredDispatch
+            .result(physical, 'sandbox.create', {
+              ...receiptCreateResult,
+              providerNativeId: 'x'.repeat(513),
+            })
+            .then(
+              () => 204,
+              (e) => e.status ?? 0
+            );
+          const firstCalls = consumeResult.mock.calls.length;
+          const valid = await recoveredDispatch
+            .result(physical, 'sandbox.create', receiptCreateResult)
+            .then(
+              () => 204,
+              (e) => e.status ?? 0
+            );
+          expect([invalid, firstCalls, valid, consumeResult.mock.calls.length].join(',')).toBe(
+            '409,0,204,1'
+          );
+          return;
+        }
+        if (change === 'probe settling same connection poll') {
+          const receipt = recoveredDispatch
+            .result(physical, 'sandbox.create', receiptCreateResult)
+            .then(
+              () => 204,
+              (e) => e.status ?? 0
+            );
+          await vi.waitFor(() => expect(consumeResult).toHaveBeenCalledTimes(1));
+          const polled = await recoveredDispatch.poll(physical, 'sandbox.create').then(
+            (x) => (x ? 200 : 204),
+            (e) => e.status ?? 0
+          );
+          releaseFirstConsumer.resolve(undefined);
+          const settled = await receipt;
+          expect([polled, settled, consumeResult.mock.calls.length].join(',')).toBe('204,204,1');
+          return;
+        }
+        if (
+          [
+            'probe completed then same',
+            'probe completed then failure',
+            'probe failed then success',
+          ].includes(change)
+        ) {
+          const failed = { requestId, failureCode: 'effect_failed' };
+          await recoveredDispatch.result(
+            physical,
+            'sandbox.create',
+            change === 'probe failed then success' ? failed : receiptCreateResult
+          );
+          await wait.catch(() => {});
+          expect(consumeResult.mock.calls.length).toBe(1);
+          try {
+            const second = recoveredDispatch.expectResultOnly!([
+              {
+                kind: 'sandbox.create',
+                requestId,
+                originPhysicalEpoch: physicalEpoch,
+                consumeResult,
+              },
+            ]);
+            void second.catch(() => {});
+          } catch {
+            /* an already completed registration may refuse to reopen */
+          }
+          const ack = await recoveredDispatch
+            .result(
+              physical,
+              'sandbox.create',
+              change === 'probe completed then failure' ? failed : receiptCreateResult
+            )
+            .then(
+              () => 204,
+              (e) => e.status ?? 0
+            );
+          expect([ack, consumeResult.mock.calls.length].join(',')).toBe(
+            change === 'probe completed then same' ? '204,1' : '409,1'
+          );
+          return;
+        }
+        if (
+          change === 'probe Epoch replaces settling Create' ||
+          change === 'probe same Epoch completion on successor'
+        ) {
+          const original = recoveredDispatch
+            .result(physical, 'sandbox.create', receiptCreateResult)
+            .catch((error: unknown) => error);
+          await vi.waitFor(() => expect(consumeResult).toHaveBeenCalledTimes(1));
+          try {
+            captured = Promise.withResolvers<object>();
+            successorClient = connect(`http://127.0.0.1:${address.port}`);
+            const successorProbe = successorClient.request({ ':path': '/' });
+            successorProbe.resume();
+            successorProbe.end();
+            const successor = await captured.promise;
+            await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation);
+            authority.admit({ physicalConnection: successor, identityId, connectionGeneration: 2 });
+            authority.fencePredecessor(identityId, 1);
+            const replacementEpoch =
+              change === 'probe same Epoch completion on successor'
+                ? physicalEpoch
+                : testEntityId('hepoch', 'c1-replacement');
+            await recoveredDispatch.readiness!(
+              successor,
+              Buffer.from(JSON.stringify({ physicalEpoch: replacementEpoch, ...provider })),
+              target
+            );
+            if (change === 'probe same Epoch completion on successor') {
+              releaseFirstConsumer.resolve(undefined);
+              await expect(original).resolves.toMatchObject({ status: 409 });
+              const ack = await recoveredDispatch
+                .result(successor, 'sandbox.create', receiptCreateResult)
+                .then(
+                  () => 204,
+                  (e) => e.status ?? 0
+                );
+              expect([ack, consumeResult.mock.calls.length].join(',')).toBe('204,1');
+              return;
+            }
+            expect(await recoveredDispatch.poll(successor, 'sandbox.create')).toBeNull();
+            await expect(wait).rejects.toThrow('origin physical Epoch');
+            const next = {
+              kind: 'sandbox.create' as const,
+              requestId: '8'.repeat(64),
+              originPhysicalEpoch: replacementEpoch,
+              consumeResult: vi.fn(),
+            };
+            const replacement = recoveredDispatch.expectResultOnly!([next]);
+            void replacement.catch(() => undefined);
+            releaseFirstConsumer.resolve(undefined);
+            await expect(original).resolves.toMatchObject({ status: 409 });
+            expect(() => recoveredDispatch.expectResultOnly!([next])).toThrow('conflicts');
+            await expect(
+              recoveredDispatch.result(successor, 'sandbox.create', receiptCreateResult)
+            ).rejects.toMatchObject({ status: 409 });
+            expect(next.consumeResult).not.toHaveBeenCalled();
+            return;
+          } finally {
+            releaseFirstConsumer.resolve(undefined);
+          }
+        }
         if (change === 'review consumer retry') {
           await expect(
             recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult)
@@ -529,6 +919,216 @@ it.each([
         await expect(wait).resolves.toEqual(result);
         expect(consumeResult.mock.calls).toEqual([[result]]);
       }
+      return;
+    }
+    if (change.startsWith('probe reentrant')) {
+      const outerDirect = change === 'probe reentrant direct entry';
+      const abort = new AbortController();
+      const sched = { ...request, signal: abort.signal };
+      const outerOwns = () =>
+        outerDirect ? dispatch.effect(physical, sched) : dispatch.effect(sched);
+      const nestedOwns = () =>
+        outerDirect ? dispatch.effect(sched) : dispatch.effect(physical, sched);
+      const read = nativeStorage.owner.readRuntimeTarget.bind(nativeStorage.owner);
+      let nested: Promise<unknown> | undefined;
+      const spy = vi
+        .spyOn(nativeStorage.owner, 'readRuntimeTarget')
+        .mockImplementationOnce((id) => {
+          const value = read(id);
+          nested = nestedOwns();
+          return value;
+        });
+      try {
+        const first = outerOwns();
+        const classify = (op: Promise<unknown>) =>
+          Promise.race([
+            op.then(
+              () => 1,
+              (e) =>
+                e instanceof NanoHostEffectNotEnqueuedError &&
+                e.operation === 'sandbox.create' &&
+                e.requestId === request.requestId
+                  ? 2
+                  : 3
+            ),
+            new Promise<number>((resolve) => setImmediate(() => resolve(4))),
+          ]);
+        const result = await Promise.all([classify(first), classify(nested!)]);
+        expect(result.join(',')).toBe(outerDirect ? '1,2' : '4,2');
+      } finally {
+        spy.mockRestore();
+        abort.abort();
+      }
+      return;
+    }
+    if (change.startsWith('probe route') || change === 'probe exact placement decode unavailable') {
+      const raw = change.startsWith('probe route raw');
+      const unrelated = change.endsWith('unrelated history');
+      let sourceFails = false;
+      const op = raw ? 'reference.import' : 'sandbox.create';
+      const requestId = prepared.requestId!;
+      const bytes = Buffer.from('fixture bytes');
+      let refuseOwner = false;
+      let commandWrites = 0;
+      const poll = async () => {
+        const stream = client!.request({
+          ':method': 'POST',
+          ':path': `/api/nanohost/transport/effects/${op}`,
+          'content-type': 'application/json',
+        });
+        const reply = once(stream, 'response');
+        stream.end('{}');
+        const [headers] = await reply;
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+        if (headers[':status'] === 200) commandWrites += 1;
+        return { status: headers[':status'], headers, body: Buffer.concat(chunks) };
+      };
+      const consumeResult = vi.fn();
+      const pending = dispatch.effect({
+        ...(raw
+          ? {
+              requestId,
+              kind: 'reference.import',
+              input: {
+                entryKind: 'file',
+                sandboxId: placement!.providerAddress,
+                slot: 'context',
+                relativePath: 'fixture.txt',
+                executable: false,
+                byteLength: bytes.length,
+                sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+                ...(change === 'probe route raw initial source'
+                  ? {
+                      source: {
+                        async *open() {
+                          if (sourceFails) throw new Error('Temporary read unavailable');
+                          yield bytes;
+                        },
+                      },
+                    }
+                  : { body: bytes }),
+              },
+            }
+          : request),
+        beforeDelivery:
+          change === 'probe route JSON missing owner proof'
+            ? undefined
+            : () => {
+                if (refuseOwner) throw new Error('Transient owner read');
+                if (change === 'probe route JSON repeated exposure denial') exposureDenied = true;
+                return () => {};
+              },
+        consumeResult,
+      });
+      if (raw) {
+        const beforeBind = await poll();
+        expect(beforeBind.status).toBe(503);
+        expect(beforeBind.headers['x-openkit-request-id']).toBeUndefined();
+        expect(commandWrites).toBe(0);
+        await nativeStorage.owner.writeStorageAttachment(
+          {
+            kind: 'bind-placement-native-id',
+            original: placement!,
+            providerNativeId: 'native-id',
+          },
+          owner
+        );
+        refuseOwner = change === 'probe route raw';
+      }
+      const gate = new Int32Array(placementCommit.gate);
+      const rewrite =
+        change !== 'probe route JSON'
+          ? undefined
+          : (() => {
+              Buffer.from(attempt.attemptId, 'ascii').copy(Buffer.from(placementCommit.attempt));
+              Atomics.store(gate, 0, 1);
+              return nativeStorage.owner.writeStorageReservation(command, owner);
+            })();
+      if (change === 'probe route JSON')
+        await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), { timeout: 5000 });
+      exposureFails = change.endsWith('exposure');
+      sourceFails = change === 'probe route raw initial source';
+      if (unrelated)
+        mutateAdmittedTestNanoHost(coreDb, (db) => {
+          const other = db
+            .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+            .get(placement!.sandboxRuntimeId) as Record<string, unknown>;
+          const historical = testEntityId('sbxi', 'other-history');
+          Object.assign(other, {
+            sandbox_runtime_id: historical,
+            provider_address: storageRecords.workerStorageProviderAddress(historical),
+            create_attempt_id: testEntityId('attempt', 'other-history'),
+            create_operation_id: '7'.repeat(64),
+            sandbox_binding_ref: 'prior-binding',
+            sandbox_integration_binding_ref: 'prior-integration',
+            release_proof_ref: 'prior-release',
+            schema_version: 2,
+          });
+          db.prepare(
+            'INSERT INTO sandbox_runtime_records (' +
+              Object.keys(other).join(',') +
+              ') VALUES (' +
+              Object.keys(other)
+                .map(() => '?')
+                .join(',') +
+              ')'
+          ).run(...Object.values(other));
+        });
+      const setSchemaVersion = (version: number) =>
+        mutateAdmittedTestNanoHost(coreDb, (db) => {
+          db.prepare(
+            'UPDATE sandbox_runtime_records SET schema_version = ? WHERE sandbox_runtime_id = ?'
+          ).run(version, placement!.sandboxRuntimeId);
+        });
+      const undecodable = change === 'probe exact placement decode unavailable';
+      if (undecodable) setSchemaVersion(2);
+      const retry = await poll();
+      if (undecodable) setSchemaVersion(1);
+      exposureFails = sourceFails = false;
+      if (
+        change === 'probe route JSON repeated exposure denial' ||
+        change === 'probe route JSON missing owner proof'
+      ) {
+        expect(retry.status).toBe(change === 'probe route JSON missing owner proof' ? 409 : 403);
+        expect(commandWrites).toBe(0);
+        expect(consumeResult).not.toHaveBeenCalled();
+        return;
+      }
+      if (unrelated) {
+        expect(retry.status).toBe(200);
+        expect((await poll()).status).toBe(204);
+        expect(commandWrites).toBe(1);
+        return;
+      }
+      expect(retry.status).toBe(503);
+      expect(retry.headers['x-openkit-request-id']).toBeUndefined();
+      expect(commandWrites).toBe(0);
+      expect(consumeResult).not.toHaveBeenCalled();
+      refuseOwner = false;
+      Atomics.store(gate, 2, 1);
+      Atomics.notify(gate, 2);
+      await rewrite;
+      const delivered = await poll();
+      expect(delivered.status).toBe(200);
+      expect(commandWrites).toBe(1);
+      if (raw) {
+        expect(delivered.body).toEqual(bytes);
+        await dispatch.result(physical, op, {
+          requestId,
+          byteLength: bytes.length,
+          reference: `sandbox://${placement!.providerAddress}/context/fixture.txt`,
+        });
+      } else {
+        expect(JSON.parse(delivered.body.toString()).requestId).toBe(requestId);
+        await dispatch.result(physical, op, createResult);
+      }
+      await pending;
+      expect(consumeResult).toHaveBeenCalledTimes(1);
+      expect((await poll()).status).toBe(204);
+      expect(
+        [retry.status, delivered.status, commandWrites, consumeResult.mock.calls.length].join(',')
+      ).toBe('503,200,1,1');
       return;
     }
     if (change === 'native busy before first write' || change.startsWith('review busy')) {
@@ -725,6 +1325,7 @@ it.each([
       return;
     }
     if (
+      change === 'probe live Epoch replacement' ||
       change.startsWith('review repeated') ||
       change === 'queued' ||
       change === 'native result' ||
@@ -752,7 +1353,8 @@ it.each([
             [consumed, consumedContext] = args;
             consumeArity = args.length;
             consumeCount += 1;
-            if (change.startsWith('review repeated')) await release.promise;
+            if (change === 'probe live Epoch replacement' || change.startsWith('review repeated'))
+              await release.promise;
           },
           beforeDelivery: () => () => {
             if (!owner.verifyBeforePost()) throw new Error('Original attempt ended.');
@@ -824,6 +1426,62 @@ it.each([
       expect(received).toHaveLength(1);
       if (change !== 'queued') {
         const result = createResult;
+        if (change === 'probe live Epoch replacement') {
+          const lifecycle = () =>
+            nativeStorage.owner.read((db) =>
+              db
+                .prepare(
+                  'SELECT lifecycle_state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+                )
+                .get(placement!.sandboxRuntimeId)
+            );
+          const before = lifecycle();
+          expect(before.state).toBe('ready');
+          const receipt = dispatch.result(physical, 'sandbox.create', result).then(
+            () => 204,
+            (e) => e.status ?? 0
+          );
+          await vi.waitFor(() => expect(consumeCount).toBe(1));
+          try {
+            captured = Promise.withResolvers<object>();
+            successorClient = connect(`http://127.0.0.1:${address.port}`);
+            const open = successorClient.request({ ':path': '/' });
+            open.resume();
+            open.end();
+            const successor = await captured.promise;
+            await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation);
+            authority.admit({ physicalConnection: successor, identityId, connectionGeneration: 2 });
+            authority.fencePredecessor(identityId, 1);
+            const epoch = testEntityId('hepoch', 'replacement');
+            await dispatch.readiness!(
+              successor,
+              Buffer.from(JSON.stringify({ physicalEpoch: epoch, ...provider })),
+              target
+            );
+            const poll = await dispatch.poll(successor, 'sandbox.create').then(
+              () => 204,
+              (e) => e.status ?? 0
+            );
+            const next = {
+              kind: 'sandbox.create' as const,
+              requestId: '8'.repeat(64),
+              originPhysicalEpoch: epoch,
+              consumeResult: vi.fn(),
+            };
+            const replacement = dispatch.expectResultOnly!([next]);
+            void replacement.catch(() => {});
+            release.resolve(undefined);
+            expect(poll).toBe(409);
+            expect(await receipt).toBe(409);
+            expect(await pending).toHaveProperty('error');
+            expect(() => dispatch.expectResultOnly!([next])).toThrow('conflicts');
+            expect(lifecycle()).toEqual(before);
+            expect(next.consumeResult).not.toHaveBeenCalled();
+          } finally {
+            release.resolve(undefined);
+          }
+          return;
+        }
         if (change.startsWith('review repeated')) {
           if (change === 'review repeated late success') abort.abort();
           const observedReceipt =
