@@ -43,6 +43,11 @@ it.each([
   'native result',
   'other result connection',
   'stale result generation',
+  'aborted result producer',
+  'expired result producer',
+  'Create failure result',
+  'result-only Create',
+  'non-Create result',
   'readback',
   'missing',
   'stale',
@@ -252,25 +257,62 @@ it.each([
       },
       ...(change === 'missing' ? {} : { storageReservation: receipt }),
     };
+    const createResult = {
+      requestId: prepared.requestId!,
+      sandboxId: placement!.providerAddress,
+      state: placement!.providerAddress,
+      providerNativeId: 'native-id',
+      storage,
+    };
+    if (change === 'result-only Create' || change === 'non-Create result') {
+      const consumeResult = vi.fn(async (..._args: unknown[]) => {});
+      const { requestId, ...observed } = createResult;
+      if (change === 'result-only Create') {
+        const wait = dispatch.expectResultOnly!([
+          { kind: 'sandbox.create', requestId, originPhysicalEpoch: physicalEpoch, consumeResult },
+        ]);
+        await dispatch.result(physical, 'sandbox.create', createResult);
+        await expect(wait).resolves.toEqual({ kind: 'sandbox.create', result: observed });
+        expect(consumeResult.mock.calls).toEqual([[observed]]);
+      } else {
+        const wait = dispatch.effect({
+          kind: 'storage.inspect',
+          requestId,
+          input: { storageRef: placement!.storageRef, attachmentGeneration: 1 },
+          consumeResult,
+        });
+        expect(await dispatch.poll(physical, 'storage.inspect')).not.toBeNull();
+        const result = { state: 'absent', capacity: {} };
+        await dispatch.result(physical, 'storage.inspect', { requestId, ...result });
+        await expect(wait).resolves.toEqual(result);
+        expect(consumeResult.mock.calls).toEqual([[result]]);
+      }
+      return;
+    }
     if (
       change === 'queued' ||
       change === 'native result' ||
       change === 'other result connection' ||
-      change === 'stale result generation'
+      change === 'stale result generation' ||
+      change === 'aborted result producer' ||
+      change === 'expired result producer' ||
+      change === 'Create failure result'
     ) {
       const abort = new AbortController();
       pendingAbort = abort;
       let consumed: Readonly<Record<string, unknown>> | undefined;
       let consumedContext: unknown;
       let consumeCount = 0;
+      let consumeArity = 0;
+      const deadline = Date.now() + 10_000;
       const pending = dispatch
         .effect({
           ...request,
           signal: abort.signal,
-          deliveryDeadlineUnixMs: Date.now() + 10_000,
-          consumeResult: async (result, context) => {
-            consumed = result;
-            consumedContext = context;
+          deliveryDeadlineUnixMs: deadline,
+          consumeResult: async (...args) => {
+            [consumed, consumedContext] = args;
+            consumeArity = args.length;
             consumeCount += 1;
           },
           beforeDelivery: () => () => {
@@ -304,13 +346,49 @@ it.each([
       }
       expect(received).toHaveLength(1);
       if (change !== 'queued') {
-        const result = {
-          requestId: prepared.requestId,
-          sandboxId: placement!.providerAddress,
-          state: placement!.providerAddress,
-          providerNativeId: 'native-id',
-          storage,
-        };
+        const result = createResult;
+        if (change === 'Create failure result') {
+          const failure = { failureCode: 'effect_failed' };
+          await dispatch.result(physical, 'sandbox.create', {
+            requestId: result.requestId,
+            ...failure,
+          });
+          expect(await pending).toHaveProperty('error');
+          expect(consumed).toEqual(failure);
+          expect(consumeCount).toBe(1);
+          expect(consumeArity).toBe(1);
+          return;
+        }
+        if (change === 'aborted result producer' || change === 'expired result producer') {
+          if (change === 'aborted result producer') {
+            abort.abort();
+            expect(await pending).toHaveProperty('error');
+          }
+          // Advance only the wall clock after acceptance; the connection and its durable readiness stay live.
+          const clock =
+            change === 'expired result producer'
+              ? vi.spyOn(Date, 'now').mockReturnValue(deadline + 1)
+              : undefined;
+          try {
+            expect(authority.mayCarryWork(physical)).toBe(true);
+            await dispatch.result(physical, 'sandbox.create', result);
+            const { requestId: _correlation, ...observed } = result;
+            expect(
+              consumedContext,
+              `${change} must not receive Create promotion context`
+            ).toBeUndefined();
+            expect(consumeArity).toBe(1);
+            expect(consumed).toEqual(observed);
+            expect(consumeCount).toBe(1);
+            if (change === 'expired result producer')
+              expect(await pending).toEqual({ value: observed });
+            await dispatch.result(physical, 'sandbox.create', result);
+            expect(consumeCount).toBe(1);
+          } finally {
+            clock?.mockRestore();
+          }
+          return;
+        }
         if (change === 'other result connection') {
           captured = Promise.withResolvers<object>();
           successorClient = connect(`http://127.0.0.1:${address.port}`);
@@ -406,7 +484,11 @@ it.each([
       expect(await dispatch.poll(physical, 'sandbox.create')).toBeNull();
       expect(received).toHaveLength(1);
     } else if (change === 'first') {
-      await expect(dispatch.effect(physical, request)).resolves.toEqual({ state: 'created' });
+      const consumeResult = vi.fn(async (..._args: unknown[]) => {});
+      await expect(dispatch.effect(physical, { ...request, consumeResult })).resolves.toEqual({
+        state: 'created',
+      });
+      expect(consumeResult).not.toHaveBeenCalled();
       expect(received).toHaveLength(1);
     } else {
       await expect(dispatch.effect(physical, request)).rejects.toMatchObject({

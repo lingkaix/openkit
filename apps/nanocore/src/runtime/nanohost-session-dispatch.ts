@@ -2685,8 +2685,12 @@ async function settleNanoHostCorrelatedResult(
   }
   const callerResult =
     resourceSummary === undefined ? resultBody : { ...resultBody, resourceSummary };
-  if (createResultContext) await pending.consumeResult?.(callerResult, createResultContext);
-  else await pending.consumeResult?.(callerResult);
+  // A retained result can reconcile after the producer's allowance ends, but cannot promote serving.
+  if (createResultContext && effectAllowanceIsLive(pending)) {
+    await pending.consumeResult?.(callerResult, createResultContext);
+  } else {
+    await pending.consumeResult?.(callerResult);
+  }
   // A live original keeps its journal consumer. A pinned result-only adopter adds only the Native ACK.
   const adopter = pending.resultOnlyGroup?.expectations.find(
     (expectation) => expectation.kind === operation && expectation.requestId === requestId
