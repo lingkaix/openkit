@@ -9009,8 +9009,9 @@ mod tests {
         let all_fences_bounded = [running_fence].into_iter().all(|boundary| {
             let worker = boundary.find("thread::spawn(move || {");
             let worker_body = worker.and_then(|worker| {
+                // Use the spawn closure's closing lines. The marker drain callback also ends with `})`.
                 boundary[worker..]
-                    .split_once("})")
+                    .split_once("\n        })\n    }));")
                     .map(|(worker_body, _)| worker_body)
             });
             // This text check proves only where the export I/O runs. The two-second bound itself, and its independence from thread scheduling, are proved by behaviour in `epoch_write_order_tests.rs` (the `blocked_import_receipt_*` tests) and in `epoch_inventory_tests.rs`.
