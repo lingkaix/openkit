@@ -55,6 +55,7 @@ it.each([
   'wrong address',
   'wrong namespace',
   'ambiguous census',
+  'claim changes after enqueue',
 ] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
   const coreDb = openCoreDb(root);
@@ -296,7 +297,8 @@ it.each([
       change === 'stale result generation' ||
       change === 'aborted result producer' ||
       change === 'expired result producer' ||
-      change === 'Create failure result'
+      change === 'Create failure result' ||
+      change === 'claim changes after enqueue'
     ) {
       const abort = new AbortController();
       pendingAbort = abort;
@@ -323,7 +325,12 @@ it.each([
           (value) => ({ value }),
           (error) => ({ error })
         );
-      for (let poll = 0; poll < 100 && received.length === 0; poll += 1) {
+      let claimChangedAfterEnqueue = false;
+      for (
+        let poll = 0;
+        poll < 100 && received.length === 0 && !claimChangedAfterEnqueue;
+        poll += 1
+      ) {
         await dispatch.poll(
           physical,
           'sandbox.create',
@@ -335,6 +342,33 @@ it.each([
             expect(Object.hasOwn(command, 'sandboxId')).toBe(false);
             expect(Object.hasOwn(command, 'input')).toBe(false);
             expect(Object.hasOwn(command, 'storageReservation')).toBe(false);
+            if (change === 'claim changes after enqueue') {
+              // This send callback is reached only after enqueue accepted the original null native ID.
+              expect(placement!.providerNativeId).toBeNull();
+              await nativeStorage.owner.writeStorageAttachment(
+                {
+                  kind: 'bind-placement-native-id',
+                  original: placement!,
+                  providerNativeId: 'native-id',
+                },
+                owner
+              );
+              expect(
+                nativeStorage.owner.read((sqlite) =>
+                  getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+                )
+              ).toMatchObject({ state: 'ready', value: { providerNativeId: 'native-id' } });
+              claimChangedAfterEnqueue = true;
+              const outcome = await commit(() => {
+                received.push(command);
+              }).then(
+                () => null,
+                (error: unknown) => error
+              );
+              expect(received, 'the changed claim must cause zero physical writes').toHaveLength(0);
+              expect(outcome).toMatchObject({ status: 409 });
+              return;
+            }
             expect(
               await commit(() => {
                 received.push(command);
@@ -343,6 +377,11 @@ it.each([
           }
         );
         await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      if (change === 'claim changes after enqueue') {
+        expect(claimChangedAfterEnqueue).toBe(true);
+        expect(consumeCount).toBe(0);
+        return;
       }
       expect(received).toHaveLength(1);
       if (change !== 'queued') {
