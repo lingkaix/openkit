@@ -6,6 +6,7 @@ import { connect, createServer } from 'node:http2';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { getRequestListener } from '@hono/node-server';
 import { Hono } from 'hono';
 import { expect, it, vi } from 'vitest';
@@ -132,6 +133,7 @@ it.each([
   'r2d cold consumer retry across poll',
   'r2d failed receipt retry across poll',
   'review r2e carriage read outage across poll',
+  'review r2f pending receipt copy',
   'r2d undecodable original across poll',
   'r2d joined receipt across poll',
   'r2d joined receipt changed scope',
@@ -177,6 +179,12 @@ it.each([
   'ambiguous census',
   'review r2e queued input copy',
   'review r2e queued reservation copy',
+  'review r2f external JSON placement',
+  'review r2f external JSON reservation',
+  'review r2f unchanged JSON placement',
+  'review r2f unchanged JSON reservation',
+  'review r2f direct import bytes array',
+  'review r2f direct import bytes buffer',
   'claim changes after enqueue',
 ] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
@@ -207,6 +215,10 @@ it.each([
     coreDb,
     sessionAuthority: authority,
     effectHandler: async (request) => {
+      if (change.startsWith('review r2f direct import bytes')) {
+        await Promise.resolve();
+        return (request.input.body as Uint8Array)[0];
+      }
       received.push(request);
       return { state: 'created' };
     },
@@ -424,14 +436,50 @@ it.each([
       providerNativeId: 'native-id',
       storage,
     };
+    if (change.startsWith('review r2f direct import bytes')) {
+      await nativeStorage.owner.writeStorageAttachment(
+        { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
+        owner
+      );
+      const body = change.endsWith('array') ? new Uint8Array([41]) : Buffer.from([41]);
+      const operation = dispatch.effect(physical, {
+        kind: 'reference.import',
+        requestId: prepared.requestId!,
+        input: {
+          entryKind: 'file',
+          sandboxId: placement!.providerAddress,
+          slot: 'context',
+          relativePath: 'fixture.txt',
+          executable: false,
+          byteLength: body.length,
+          sha256: `sha256:${createHash('sha256').update(body).digest('hex')}`,
+          body,
+        },
+      });
+      body[0] = 42;
+      expect(await operation).toBe(41);
+      return;
+    }
+    const externalPlacement =
+      change === 'review r2f external JSON placement' ||
+      change === 'review r2f unchanged JSON placement';
+    const externalReservation =
+      change === 'review r2f external JSON reservation' ||
+      change === 'review r2f unchanged JSON reservation';
     if (
       change === 'review r2e queued input copy' ||
-      change === 'review r2e queued reservation copy'
+      change === 'review r2e queued reservation copy' ||
+      externalPlacement ||
+      externalReservation
     ) {
-      const copy = { ...placement! };
+      const externalJson = <T>(value: T): T =>
+        runInNewContext('JSON.parse(encoded)', { encoded: JSON.stringify(value) });
+      const copy = externalPlacement ? externalJson(placement!) : { ...placement! };
       const acknowledgement = {
         ...request.storageReservation,
-        binding: { ...request.storageReservation.binding },
+        binding: externalReservation
+          ? externalJson(request.storageReservation.binding)
+          : { ...request.storageReservation.binding },
       };
       const abort = new AbortController();
       const queued = dispatch.effect({
@@ -446,9 +494,16 @@ it.each([
         () => 2
       );
       try {
-        if (change === 'review r2e queued input copy')
+        if (
+          change === 'review r2e queued input copy' ||
+          change === 'review r2f external JSON placement'
+        )
           copy.createDeadline = new Date(Date.parse(copy.createDeadline) + 1).toISOString();
-        else acknowledgement.binding.attachmentGeneration++;
+        if (
+          change === 'review r2e queued reservation copy' ||
+          change === 'review r2f external JSON reservation'
+        )
+          acknowledgement.binding.attachmentGeneration++;
         const cmd = await dispatch.poll(physical, 'sandbox.create');
         const row = nativeStorage.owner.read((db) =>
           getWorkerStoragePlacement({ sqlite: db }, { createAttemptId: attempt.attemptId })
@@ -474,6 +529,7 @@ it.each([
       'r2d cold consumer retry across poll',
       'r2d failed receipt retry across poll',
       'review r2e carriage read outage across poll',
+      'review r2f pending receipt copy',
       'r2d undecodable original across poll',
       'r2d joined receipt across poll',
       'r2d joined receipt changed scope',
@@ -502,7 +558,12 @@ it.each([
       change === 'r2d joined receipt across poll' || change === 'r2d joined receipt changed scope';
     if (resultOnlyCreateCase || change === 'non-Create result') {
       const releaseFirstConsumer = Promise.withResolvers<void>();
+      let consumedGeneration: number | undefined;
       const consumeResult = vi.fn(async (..._args: unknown[]) => {
+        if (change === 'review r2f pending receipt copy') {
+          await releaseFirstConsumer.promise;
+          consumedGeneration = (_args[0] as typeof createResult).storage.attachmentGeneration;
+        }
         if (change === 'probe native ID bound length') {
           const observed = _args[0] as { providerNativeId: string };
           await nativeStorage.owner.writeStorageAttachment(
@@ -653,6 +714,20 @@ it.each([
           expect([invalid, firstCalls, valid, consumeResult.mock.calls.length].join(',')).toBe(
             '409,0,204,1'
           );
+          return;
+        }
+        if (change === 'review r2f pending receipt copy') {
+          const copy = { ...receiptCreateResult, storage: { ...receiptCreateResult.storage } };
+          const completed = recoveredDispatch.result(physical, 'sandbox.create', copy);
+          expect(consumeResult).toHaveBeenCalledTimes(1);
+          copy.storage.attachmentGeneration++;
+          releaseFirstConsumer.resolve();
+          await completed;
+          await expect(
+            recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult)
+          ).resolves.toBeUndefined();
+          expect(consumedGeneration).toBe(receiptCreateResult.storage.attachmentGeneration);
+          expect(consumeResult).toHaveBeenCalledTimes(1);
           return;
         }
         if (change === 'review r2e carriage read outage across poll') {

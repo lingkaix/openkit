@@ -6,7 +6,7 @@ import { validateHeaderName, validateHeaderValue } from 'node:http';
 import { Http2ServerResponse, constants as http2Constants } from 'node:http2';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response';
 import type { ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 import {
@@ -618,13 +618,15 @@ export interface NanoHostSessionDispatch {
   ): Promise<void>;
 }
 
-/** Copies the supported effect data without copying callback or process-authority identities. */
+/** Snapshots effect JSON and byte values across realms while retaining callback and authority identities. */
 function snapshotEffectData<T>(value: T): T {
   if (Buffer.isBuffer(value)) return Buffer.from(value) as T;
+  if (types.isUint8Array(value)) return new Uint8Array(value) as T;
   if (Array.isArray(value)) return Object.freeze(value.map(snapshotEffectData)) as T;
   if (value && typeof value === 'object') {
     const prototype = Object.getPrototypeOf(value);
-    if (prototype === Object.prototype || prototype === null)
+    // A JSON record has no prototype or inherits directly from its realm's root prototype.
+    if (prototype === null || Object.getPrototypeOf(prototype) === null)
       return Object.freeze(
         Object.fromEntries(
           Object.entries(value).map(([key, part]) => [key, snapshotEffectData(part)])
