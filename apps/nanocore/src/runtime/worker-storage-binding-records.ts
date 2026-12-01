@@ -14,6 +14,7 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { presentControlFacts } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
+import type { ControlWorkerStorageInput } from '../storage/worker-storage-binding-codecs.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 
 type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
