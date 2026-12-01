@@ -6,6 +6,7 @@ import { validateHeaderName, validateHeaderValue } from 'node:http';
 import { Http2ServerResponse, constants as http2Constants } from 'node:http2';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response';
 import type { ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 import {
@@ -51,6 +52,11 @@ import {
   recordNanoHostEffectAcceptance,
 } from '../telemetry.js';
 import { publishCoreJournal } from './core-journal-owner.js';
+import {
+  OriginalEffectAuthorityChangedError,
+  type ReadDecision,
+  readEffectFact,
+} from './effect-read-decision.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
@@ -313,10 +319,12 @@ export interface NanoHostSessionEffectRequest {
   readonly imageExecution?: {
     readonly actor: Readonly<ActorRef>;
     readonly workId: string;
-    readonly authorize: () => boolean;
+    readonly authorize: () => ReadDecision<void>;
   };
   /** Prepares the original owner's proof and returns its synchronous first-write recheck. */
-  readonly beforeDelivery?: (() => (() => void) | Promise<() => void>) | undefined;
+  readonly beforeDelivery?:
+    | (() => FirstWritePreparation | Promise<FirstWritePreparation>)
+    | undefined;
   /** Original wall deadline of the producer supplying the bounded wait signal. */
   readonly deliveryDeadlineUnixMs?: number;
   /** Commits the owner's outcome before acknowledgement; only original live Create success attests a connection generation. */
@@ -494,6 +502,12 @@ function sameCleanupTarget(left: NanoHostCleanupTarget, right: NanoHostCleanupTa
   );
 }
 
+/** Synchronous recheck from the original producer. Assertions with no returned value also prove admission. */
+type FirstWriteProof = () => void | ReadDecision<void>;
+
+/** Either an affirmative proof or the typed outcome of preparing it. */
+type FirstWritePreparation = FirstWriteProof | ReadDecision<FirstWriteProof>;
+
 /** Runs the deciding owner reads before latching and writing in the same synchronous turn. */
 type CommitEffectCarriage = (write: () => void) => Promise<boolean>;
 
@@ -604,57 +618,59 @@ export interface NanoHostSessionDispatch {
   ): Promise<void>;
 }
 
-/** One process-local pending effect owned by the dispatcher. */
-interface PendingNanoHostEffect {
-  /** Original call-local receipt retained only until this pending operation settles. */
+/** Immutable view of one original pending slot. Only the store holds its waiter and timers. */
+interface PendingEffectView {
+  readonly token: symbol;
+  readonly state: 'reserving' | 'queued' | 'accepted' | 'resultOnly' | 'retiring';
   readonly storageReservation?: WorkerStorageReservationAcknowledgement;
-  readonly cleanupTarget?: NanoHostCleanupTarget;
-  /** Original allowance, retained to distinguish an ended producer from a live one. */
+  readonly cleanupTarget?: NanoHostCleanupTarget | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly deliveryDeadlineUnixMs?: number | undefined;
-  /** Dispatcher-owned collection or live capture wait, independent of timer scheduling. */
   readonly deliveryDeadlineMonotonicMs?: number | undefined;
   readonly beforeDelivery?: NanoHostSessionEffectRequest['beforeDelivery'];
   readonly consumeResult?: NanoHostSessionEffectRequest['consumeResult'];
-  /** Initiating context captured at enqueue, outside exact command and result identity. */
   readonly telemetryContext?: TelemetryContext | undefined;
-  /** Caller has left; accepted file results remain owned solely for verified disposal. */
-  fileExportAbandoned?: boolean;
-  fileExportWaitCleanup?: () => void;
-  collectionTimeout?: ReturnType<typeof setTimeout>;
-  collectionDeliveryStarted?: boolean;
-  collectionAbort?: AbortController | undefined;
-  imageSettlement?: WorkerImageSettlementIdentity;
-  imageSettlementDeferred?: boolean;
-  /** Selected administrative acquisition only; lifecycle removal cannot erase its uncertain intent. */
-  imageExecution?: {
-    readonly ref: ExecutionStepRef;
-    readonly authorize: () => boolean;
-    readonly abandon: (accepted: boolean) => Promise<void>;
-    /** Process-local wake-up only; never transported or treated as execution authority. */
-    readonly deadlineMonotonicNano: bigint;
-    readonly deadlineUnixNano: bigint;
-    timer?: ReturnType<typeof setTimeout>;
-  };
-  /** Original poll selector, kept even when a successor reports different provider facts. */
+  readonly fileExportAbandoned?: boolean;
+  readonly collectionSignal?: AbortSignal;
+  readonly imageSettlement?: WorkerImageSettlementIdentity | undefined;
+  readonly imageSettlementDeferred?: boolean;
+  readonly imageExecution?: Readonly<{
+    ref: ExecutionStepRef;
+    authorize: () => ReadDecision<void>;
+    abandon: (accepted: boolean) => Promise<void>;
+    deadlineMonotonicNano: bigint;
+    deadlineUnixNano: bigint;
+  }>;
   readonly originReadiness?: NanoHostPhysicalReadiness;
-  /** The first exact Create receipt remains pinned across consumer failures. */
-  createReceipt?: {
-    readonly resultJson: string;
-    settling?: { readonly physicalConnection: object; readonly promise: Promise<void> };
-  };
-  acceptedConnection?: object;
-  command: Readonly<Record<string, unknown>> | null;
-  /** Completes the current waiter; an ended cleanup producer can hand off to result-only inspection. */
-  reject: (error: Error) => void;
+  readonly acceptedConnection?: object;
+  readonly command: Readonly<Record<string, unknown>> | null;
   readonly requestId: string;
-  resolve: (result: unknown) => void;
-  accepted: boolean;
-  imageBuildInputServed?: boolean;
-  /** Physical Epoch current when this command entered the dispatch queue. */
-  originPhysicalEpoch?: string;
-  resultOnlyGroup?: NanoHostResultOnlyGroup;
+  readonly imageBuildInputServed?: boolean;
+  readonly originPhysicalEpoch?: string | undefined;
+  readonly resultOnlyGroup?: NanoHostResultOnlyGroup;
 }
+
+/** One producer or result-only waiter for a private pending slot. */
+interface EffectWaiter {
+  readonly reject: (error: Error) => void;
+  readonly resolve: (value: unknown) => void;
+}
+
+/** Private mutable state owned by PendingEffectStore. */
+interface PendingSlot {
+  view: PendingEffectView;
+  waiter: EffectWaiter | undefined;
+  releaseProducer?: () => void;
+  collection?: AbortController | undefined;
+  collectionTimer?: ReturnType<typeof setTimeout>;
+  imageTimer?: ReturnType<typeof setTimeout>;
+  collectionDeliveryStarted?: boolean;
+}
+
+/** Terminal result or uncertain-outcome refusal for one accepted slot. */
+type EffectOutcome =
+  | { readonly operation: NanoHostEffectOperation; readonly value: unknown }
+  | { readonly error: Error };
 
 /** Process-local correlation shared by one bounded result-only expectation set. */
 interface NanoHostResultOnlyGroup {
@@ -665,12 +681,12 @@ interface NanoHostResultOnlyGroup {
 function canAdoptCleanupResult(
   expectations: readonly NanoHostResultOnlyExpectation[],
   expectation: NanoHostResultOnlyExpectation,
-  pending: PendingNanoHostEffect
+  pending: PendingEffectView
 ): boolean {
   return (
     expectations.length === 1 &&
     (expectation.kind === 'bridge.close' || expectation.kind === 'sandbox.delete') &&
-    pending.accepted &&
+    pending.state === 'accepted' &&
     pending.signal?.aborted === true &&
     pending.resultOnlyGroup === undefined &&
     pending.requestId === expectation.requestId &&
@@ -690,17 +706,20 @@ interface CompletedNanoHostEffect {
   redeliveredConnection?: object;
 }
 
-/** First-write decisions apply only to the exact original pending object. */
-type FirstEffectWrite =
-  | { readonly kind: 'ready' }
-  | { readonly kind: 'pollerLost' }
-  | { readonly kind: 'originalInvalid' | 'unavailable' | 'refused'; readonly error: Error };
+/** Poller-local and exposure refusals never carry an original invalidity fact. */
+type FirstWriteDecision<T> =
+  | ReadDecision<T>
+  | { readonly kind: 'pollerLost' | 'refused'; readonly error: Error };
 
-/** The original events that can retire a command before its first write. */
-type UnsentEffectExit = {
-  readonly kind: 'originalInvalid' | 'producerAbort' | 'deadline' | 'epochReplaced';
-  readonly error: Error;
-};
+/** The deciding fact for original invalidity. Poller scope and unavailable reads never produce this fact. */
+type InvalidFact = Extract<ReadDecision<never>, { kind: 'invalid' }>;
+
+/** Exact original events that can retire a command before its first write. */
+type UnsentExitFact =
+  | { readonly kind: 'originalInvalid'; readonly fact: InvalidFact }
+  | { readonly kind: 'producerAbort'; readonly signal: AbortSignal; readonly error: Error }
+  | { readonly kind: 'deadlineExpired'; readonly error: Error }
+  | { readonly kind: 'epochReplaced'; readonly epoch: string; readonly error: Error };
 
 /** Exact immutable identity of one completely verified raw file result. */
 interface NanoHostFileResultIdentity {
@@ -830,14 +849,17 @@ export function createNanoHostSessionDispatch(
   input: CreateNanoHostSessionDispatchInput,
   holdFirstCarriage = false
 ): NanoHostSessionDispatch {
-  const pendingEffects = new Map<NanoHostEffectOperation, PendingNanoHostEffect>();
+  let currentReadiness: NanoHostPhysicalReadiness | null = null;
+  const currentEpoch = () => currentReadiness?.physicalEpoch;
+  const pendingEffects = new PendingEffectStore(
+    (item) => createReceipts.retireUnsent(item),
+    currentEpoch
+  );
   const completedEffects = new Map<NanoHostEffectOperation, CompletedNanoHostEffect>();
-  // Create completion is independent of the operation slot and lives until confirmed Epoch replacement.
-  const completedCreateReceipts = new Map<string, CompletedNanoHostEffect>();
   const readyPhysicalConnections = new WeakMap<object, NanoHostPhysicalReadiness>();
   // A completed poll distinguishes a live connection from a poll-first successor.
   const completedEffectPollConnections = new WeakSet<object>();
-  let currentReadiness: NanoHostPhysicalReadiness | null = null;
+  const createReceipts = new CreateReceiptStore(pendingEffects, currentEpoch);
   const requireImageDecidingStorage = () => {
     if (!input.settlePreparedImage)
       throw effectTransportError(503, 'NanoHost image deciding storage is unavailable.');
@@ -855,38 +877,41 @@ export function createNanoHostSessionDispatch(
       throw lostEffectPoller('NanoHost admitted Host identity changed.');
   }
 
-  /** Repeats both native session and RuntimeTarget authority on the exact selected connection. */
-  function assertCurrentCarriage(physical: object, readiness: NanoHostPhysicalReadiness): void {
-    if (
-      !input.sessionAuthority.mayCarryWork(physical) ||
-      (physical as { destroyed?: boolean; closed?: boolean }).destroyed === true ||
-      (physical as { closed?: boolean }).closed === true ||
-      readiness.providerConflict ||
-      currentReadiness !== readiness ||
-      readyPhysicalConnections.get(physical) !== readiness ||
-      input.sessionAuthority.connectionGeneration(physical) !== readiness.connectionGeneration
-    ) {
-      throw lostEffectPoller('NanoHost effect connection readiness changed.');
-    }
-    requireBoundIdentity(physical, readiness.runtimeTarget.identityId);
-    requireCurrentReadiness(readiness);
-  }
-
-  /** Marks only a proved invalid original; transient reads and carriage loss keep the item queued. */
-  function definiteOriginalInvalid(status: 400 | 409, message: string): Error {
-    return Object.assign(effectTransportError(status, message), {
-      nanoHostOriginalDefinitelyInvalid: true,
+  /** Reads current physical and durable authority for one exact observed connection. */
+  function readCurrentCarriage(
+    physical: object,
+    readiness: NanoHostPhysicalReadiness
+  ): FirstWriteDecision<void> {
+    return readFirstWriteProof(() => {
+      if (
+        !input.sessionAuthority.mayCarryWork(physical) ||
+        (physical as { destroyed?: boolean; closed?: boolean }).destroyed === true ||
+        (physical as { closed?: boolean }).closed === true ||
+        readiness.providerConflict ||
+        currentReadiness !== readiness ||
+        readyPhysicalConnections.get(physical) !== readiness ||
+        input.sessionAuthority.connectionGeneration(physical) !== readiness.connectionGeneration
+      )
+        throw lostEffectPoller('NanoHost effect connection readiness changed.');
+      requireBoundIdentity(physical, readiness.runtimeTarget.identityId);
+      requireCurrentReadiness(readiness);
     });
   }
 
+  /** Applies the same physical proof to non-poll callers. */
+  function assertCurrentCarriage(physical: object, readiness: NanoHostPhysicalReadiness): void {
+    const decision = readCurrentCarriage(physical, readiness);
+    if (decision.kind !== 'valid') throw firstWriteError(decision);
+  }
+
   /** Repeats the committed original claim and complete Create binding at both delivery barriers. */
-  function assertOriginalPlacement(
+  function readOriginalPlacement(
     readiness: NanoHostPhysicalReadiness,
     operation: NanoHostEffectOperation,
     command: Readonly<Record<string, unknown>>,
     reservation?: WorkerStorageReservationAcknowledgement,
     firstWrite = true
-  ): number | undefined {
+  ): ReadDecision<number | undefined> {
     if (
       ![
         'sandbox.create',
@@ -897,19 +922,19 @@ export function createNanoHostSessionDispatch(
         'file.export',
       ].includes(operation)
     )
-      return;
+      return { kind: 'valid', value: undefined };
     const carried =
       command.placement === undefined
         ? undefined
         : WorkerStoragePlacementRecordSchema.safeParse(command.placement);
     if (carried && !carried.success)
-      throw definiteOriginalInvalid(400, 'NanoHost original placement is invalid.');
+      return invalidPlacement(400, 'NanoHost original placement is invalid.');
     const placement = carried?.data;
     const fileEffect = operation === 'reference.import' || operation === 'file.export';
     const providerAddress =
       placement?.providerAddress ?? (fileEffect ? command.sandboxId : undefined);
     if (typeof providerAddress !== 'string')
-      throw definiteOriginalInvalid(400, 'NanoHost original placement is invalid.');
+      return invalidPlacement(400, 'NanoHost original placement is invalid.');
     const { provider, runtimeTarget, physicalEpoch } = readiness;
     if (
       placement &&
@@ -919,23 +944,30 @@ export function createNanoHostSessionDispatch(
         placement.originHostEpochId !== physicalEpoch ||
         placement.providerGatewayRef !== provider.providerGatewayRef)
     )
-      throw definiteOriginalInvalid(409, 'NanoHost original placement authority changed.');
-    const scoped = readRuntimeTargetOwner(runtimeTarget, (owner) =>
-      readScopedHeldWorkerStoragePlacement(owner, {
-        providerGatewayRef: provider.providerGatewayRef,
-        providerWorkspace: placement?.providerWorkspace ?? provider.providerWorkspace,
-        runtimeTargetId: runtimeTarget.targetId,
-        originHostEpochId: physicalEpoch,
-        providerAddress,
-      })
+      return invalidPlacement(409, 'NanoHost original placement authority changed.');
+    const source = readEffectFact(() =>
+      readRuntimeTargetOwner(runtimeTarget, (owner) =>
+        readScopedHeldWorkerStoragePlacement(owner, {
+          providerGatewayRef: provider.providerGatewayRef,
+          providerWorkspace: placement?.providerWorkspace ?? provider.providerWorkspace,
+          runtimeTargetId: runtimeTarget.targetId,
+          originHostEpochId: physicalEpoch,
+          providerAddress,
+        })
+      )
     );
+    if (source.kind !== 'valid') return source;
+    const scoped = source.value;
     if (scoped.kind !== 'found')
-      throw definiteOriginalInvalid(409, 'NanoHost original placement is absent or invalid.');
+      return invalidPlacement(409, 'NanoHost original placement is absent or invalid.');
     if (fileEffect && firstWrite && scoped.placement.providerNativeId === null)
-      throw effectTransportError(503, 'NanoHost original file placement is awaiting Create.');
-    if (!placement) return;
+      return {
+        kind: 'unknown',
+        cause: new Error('NanoHost original file placement is awaiting Create.'),
+      };
+    if (!placement) return { kind: 'valid', value: undefined };
     if (stableNanoHostEffectJson(scoped.placement) !== stableNanoHostEffectJson(placement))
-      throw definiteOriginalInvalid(409, 'NanoHost original placement authority changed.');
+      return invalidPlacement(409, 'NanoHost original placement authority changed.');
     if (operation === 'sandbox.create') {
       if (
         reservation?.firstCommit !== true ||
@@ -944,14 +976,13 @@ export function createNanoHostSessionDispatch(
         reservation.binding.runtimeTargetId !== placement.runtimeTargetId ||
         reservation.binding.state !== 'reserved'
       )
-        throw definiteOriginalInvalid(
+        return invalidPlacement(
           409,
           'NanoHost first Create requires this reservation first-commit acknowledgement.'
         );
       const { placement: _placement, requestId, ...payload } = command;
       const deadline = Date.parse(placement.createDeadline);
-      const digest =
-        'sha256:' + createHash('sha256').update(stableNanoHostEffectJson(payload)).digest('hex');
+      const digest = `sha256:${createHash('sha256').update(stableNanoHostEffectJson(payload)).digest('hex')}`;
       if (
         requestId !== placement.createOperationId ||
         payload.leaseId !== placement.createAttemptId ||
@@ -960,21 +991,19 @@ export function createNanoHostSessionDispatch(
         placement.providerWorkspace !== readiness.provider.providerWorkspace ||
         deadline <= Date.now()
       )
-        throw definiteOriginalInvalid(409, 'NanoHost original Create binding is invalid.');
+        return invalidPlacement(409, 'NanoHost original Create binding is invalid.');
       const storage = payload.storage as Record<string, unknown> | undefined;
       if (
         !storage ||
         storage.storageRef !== placement.storageRef ||
         storage.attachmentGeneration !== placement.writerGeneration
       )
-        throw definiteOriginalInvalid(409, 'NanoHost original storage binding is invalid.');
-      return deadline;
+        return invalidPlacement(409, 'NanoHost original storage binding is invalid.');
+      return { kind: 'valid', value: deadline };
     }
     if (operation === 'sandbox.delete' && placement.providerNativeId === null)
-      throw definiteOriginalInvalid(
-        409,
-        'NanoHost original Delete has no expected native identity.'
-      );
+      return invalidPlacement(409, 'NanoHost original Delete has no expected native identity.');
+    return { kind: 'valid', value: undefined };
   }
 
   /** Both producer entries check the same pending slot before taking it. */
@@ -991,23 +1020,6 @@ export function createNanoHostSessionDispatch(
         409
       );
     throw new NanoHostEffectNotEnqueuedError(operation, requestId);
-  }
-
-  /** Claims the Create slot before either producer entry can call an external reader. */
-  function claimCreateExclusion(
-    request: NanoHostSessionEffectRequest,
-    requestId: string
-  ): PendingNanoHostEffect {
-    assertEffectSlotFree('sandbox.create', request, requestId);
-    const claim = {
-      accepted: false,
-      command: null,
-      requestId,
-      resolve: () => {},
-      reject: () => {},
-    };
-    pendingEffects.set('sandbox.create', claim);
-    return claim;
   }
 
   return {
@@ -1138,13 +1150,14 @@ export function createNanoHostSessionDispatch(
             carriedOperation === 'sandbox.create' &&
             carriedRequest.storageReservation?.firstCommit !== true
           )
-            throw definiteOriginalInvalid(
+            throw effectTransportError(
               409,
               'NanoHost first Create requires this reservation first-commit acknowledgement.'
             );
+          const createEpoch = readyPhysicalConnections.get(requestOrConnection)?.physicalEpoch;
           const createClaim =
             carriedOperation === 'sandbox.create'
-              ? claimCreateExclusion(carriedRequest, carriedRequestId)
+              ? createReceipts.admitProducer(createEpoch, carriedRequestId)
               : undefined;
           let accepted: NanoHostPhysicalReadiness;
           let handler: NonNullable<CreateNanoHostSessionDispatchInput['effectHandler']>;
@@ -1157,49 +1170,47 @@ export function createNanoHostSessionDispatch(
               throw effectTransportError(409, 'NanoHost direct effect readiness is unavailable.');
             accepted = readiness;
             assertCurrentCarriage(requestOrConnection, accepted);
-            assertOriginalPlacement(
-              accepted,
-              carriedOperation,
-              { ...carriedRequest.input, requestId: carriedRequest.requestId },
-              carriedRequest.storageReservation
+            requireEffectRead(
+              readOriginalPlacement(
+                accepted,
+                carriedOperation,
+                { ...carriedRequest.input, requestId: carriedRequest.requestId },
+                carriedRequest.storageReservation
+              )
             );
             if (!input.effectHandler)
               throw new Error('NanoHost direct effect handler is not configured.');
             handler = input.effectHandler;
           } catch (error) {
-            if (createClaim)
-              removePendingEffectGroupNow(pendingEffects, carriedOperation, createClaim);
+            if (createClaim) createReceipts.rollbackProducer(createEpoch, createClaim);
             throw error;
           }
           if (!createClaim)
             assertEffectSlotFree(carriedOperation, carriedRequest, carriedRequestId);
-          const pending: PendingNanoHostEffect = Object.assign(
-            createClaim ?? {
-              command: null,
-              requestId: carriedRequestId,
-              resolve: () => {},
-              reject: () => {},
-            },
-            {
-              accepted: true,
-              acceptedConnection: requestOrConnection,
-              originPhysicalEpoch: accepted.physicalEpoch,
-            }
+          const pending = pendingEffects.admitDirect(
+            carriedOperation,
+            carriedRequestId,
+            requestOrConnection,
+            accepted.physicalEpoch,
+            createClaim
           );
-          if (!createClaim) {
-            pendingEffects.set(carriedOperation, pending);
-            completedEffects.delete(carriedOperation);
-          }
+          if (!createClaim) completedEffects.delete(carriedOperation);
           try {
             const result = await handler(carriedRequest);
             assertCurrentCarriage(requestOrConnection, accepted);
-            if (pendingEffects.get(carriedOperation) !== pending)
+            if (!pendingEffects.owns(carriedOperation, pending))
               throw effectTransportError(409, 'NanoHost direct effect outcome is unknown.');
-            removePendingEffectGroupNow(pendingEffects, carriedOperation, pending);
+            if (createClaim) createReceipts.finishDirect(accepted.physicalEpoch, pending);
+            pendingEffects.completeNow(carriedOperation, pending, {
+              operation: carriedOperation,
+              value: result,
+            });
             return result;
           } catch (error) {
-            if (pendingEffects.get(carriedOperation) === pending)
+            if (pendingEffects.owns(carriedOperation, pending)) {
+              if (createClaim) createReceipts.fencePending(pending);
               await input.sessionAuthority.closePhysicalConnection(requestOrConnection);
+            }
             throw error;
           }
         }
@@ -1293,8 +1304,11 @@ export function createNanoHostSessionDispatch(
           );
         if (operation === 'sandbox.create' && request.cleanupCarriage)
           throw new NanoHostEffectNotEnqueuedError(operation, requestId);
+        const createEpoch = currentReadiness?.physicalEpoch;
         const createClaim =
-          operation === 'sandbox.create' ? claimCreateExclusion(request, requestId) : undefined;
+          operation === 'sandbox.create'
+            ? createReceipts.admitProducer(createEpoch, requestId)
+            : undefined;
         if (!createClaim) assertEffectSlotFree(operation, request, requestId);
         let readiness: NanoHostPhysicalReadiness;
         let createDeadline: number | undefined;
@@ -1303,26 +1317,22 @@ export function createNanoHostSessionDispatch(
             throw new Error('NanoHost effect dispatch has no current physical Epoch authority.');
           readiness = currentReadiness;
           assertCurrentCarriage(readiness.physicalConnection, readiness);
-          createDeadline = assertOriginalPlacement(
-            readiness,
-            operation,
-            command,
-            request.storageReservation,
-            false
+          createDeadline = requireEffectRead(
+            readOriginalPlacement(readiness, operation, command, request.storageReservation, false)
           );
         } catch (error) {
-          if (createClaim) removePendingEffectGroupNow(pendingEffects, operation, createClaim);
+          if (createClaim) createReceipts.rollbackProducer(createEpoch, createClaim);
           throw error;
         }
         if (createDeadline !== undefined)
           deliveryDeadlineUnixMs = Math.min(deliveryDeadlineUnixMs ?? Infinity, createDeadline);
         const originPhysicalEpoch = readiness.physicalEpoch;
-        let imageExecution: PendingNanoHostEffect['imageExecution'];
+        let imageExecution: PendingEffectView['imageExecution'];
         if (operation === 'image.acquire' && request.imageSettlement) {
           const coreDb = input.coreDb!;
           const provenance = request.imageExecution;
-          if (!provenance || !provenance.authorize())
-            throw new Error('Image execution provenance is unavailable.');
+          if (!provenance) throw new Error('Image execution provenance is unavailable.');
+          requireEffectRead(provenance.authorize());
           const actor = ActorRefSchema.parse(provenance.actor);
           const workId = z.string().min(1).parse(provenance.workId);
           const previous = coreDb.sqlite
@@ -1428,8 +1438,8 @@ export function createNanoHostSessionDispatch(
           const admitted = decodeExecutionJournalInvocation(admittedJson);
           let deliverable: boolean;
           try {
+            requireEffectRead(provenance.authorize());
             deliverable =
-              provenance.authorize() &&
               currentReadiness === readiness &&
               requireCurrentReadiness(readiness) === originPhysicalEpoch &&
               !pendingEffects.has(operation);
@@ -1468,105 +1478,35 @@ export function createNanoHostSessionDispatch(
           completedEffects.delete(operation);
         }
         return new Promise<unknown>((resolve, reject) => {
-          const collectionAbort =
-            operation === 'workspace.collect' ? new AbortController() : undefined;
-          const queued: PendingNanoHostEffect = {
-            ...(request.storageReservation
-              ? { storageReservation: request.storageReservation }
-              : {}),
-            telemetryContext: captureTelemetryContext(),
-            ...(request.cleanupCarriage ? { cleanupTarget: request.cleanupCarriage.target } : {}),
-            ...(collectionAbort ? { collectionAbort } : {}),
-            accepted: false,
-            signal: request.signal,
-            deliveryDeadlineUnixMs,
-            deliveryDeadlineMonotonicMs:
-              operation === 'workspace.collect'
-                ? performance.now() + WORKSPACE_COLLECTION_POLL_MS
-                : liveFileExport
-                  ? performance.now() + LIVE_FILE_EXPORT_WAIT_MS
-                  : undefined,
-            beforeDelivery: request.beforeDelivery,
-            consumeResult: request.consumeResult,
-            ...(request.imageSettlement ? { imageSettlement: request.imageSettlement } : {}),
-            ...(imageExecution ? { imageExecution } : {}),
-            command,
-            originPhysicalEpoch,
-            originReadiness: readiness,
-            reject,
-            requestId,
-            resolve,
-          };
-          if (createClaim) Object.assign(createClaim, queued);
-          else pendingEffects.set(operation, queued);
-          if (liveFileExport) {
-            armLiveFileExportWait(pendingEffects, pendingEffects.get(operation)!, request.signal);
-          } else if (request.signal) {
-            const pending = pendingEffects.get(operation)!;
-            const abandon = () => {
-              if (pendingEffects.get(operation) !== pending) return;
-              pending.collectionAbort?.abort();
-              const finish = async () => {
-                const ended = new Error(
-                  'NanoHost original effect allowance ended; outcome requires inspection.'
-                );
-                if (pending.accepted) pending.reject(ended);
-                else
-                  await retireUnsentEffect(pendingEffects, operation, pending, {
-                    kind: 'producerAbort',
-                    error:
-                      operation === 'image.acquire' || operation === 'image.build'
-                        ? new NanoHostEffectNotEnqueuedError(operation, requestId)
-                        : ended,
-                  });
-              };
-              void finish().catch(() => pending.reject(new WorkerImageSettlementDeferred()));
-            };
-            pending.fileExportWaitCleanup = () =>
-              request.signal?.removeEventListener('abort', abandon);
-            request.signal.addEventListener('abort', abandon, { once: true });
-            if (request.signal.aborted) abandon();
-          }
-          if (imageExecution) {
-            const journal = imageExecution;
-            const pending = pendingEffects.get(operation)!;
-            const wallRemaining = journal.deadlineUnixNano - BigInt(Date.now()) * 1_000_000n;
-            const monotonicRemaining = journal.deadlineMonotonicNano - process.hrtime.bigint();
-            const remaining =
-              wallRemaining < monotonicRemaining ? wallRemaining : monotonicRemaining;
-            journal.timer = setTimeout(
-              async () => {
-                if (pendingEffects.get(operation) !== pending) return;
-                try {
-                  const ended = new Error(
-                    'Image acquisition deadline ended; result-only reconciliation is required.'
-                  );
-                  if (!pending.accepted)
-                    await retireUnsentEffect(pendingEffects, operation, pending, {
-                      kind: 'deadline',
-                      error: ended,
-                    });
-                  else {
-                    await journal.abandon(true);
-                    pending.reject(ended);
-                  }
-                } catch {
-                  // Retain the intent and pending exclusion when its outcome cannot be committed.
-                  pending.reject(new WorkerImageSettlementDeferred());
-                }
-              },
-              Math.max(0, Number(remaining / 1_000_000n))
-            );
-            journal.timer.unref();
-          }
-          if (operation === 'workspace.collect') {
-            // NanoHost owns the scan clock; Core bounds the pre-delivery wait by both fixed phase allowances.
-            armWorkspaceCollectionDeadline(
-              pendingEffects,
-              pendingEffects.get(operation)!,
-              WORKSPACE_COLLECTION_POLL_MS
-            );
-          }
+          pendingEffects.enqueue(
+            operation,
+            {
+              ...(request.storageReservation
+                ? { storageReservation: request.storageReservation }
+                : {}),
+              telemetryContext: captureTelemetryContext(),
+              ...(request.cleanupCarriage ? { cleanupTarget: request.cleanupCarriage.target } : {}),
+              signal: request.signal,
+              deliveryDeadlineUnixMs,
+              deliveryDeadlineMonotonicMs:
+                operation === 'workspace.collect'
+                  ? performance.now() + WORKSPACE_COLLECTION_POLL_MS
+                  : liveFileExport
+                    ? performance.now() + LIVE_FILE_EXPORT_WAIT_MS
+                    : undefined,
+              beforeDelivery: request.beforeDelivery,
+              consumeResult: request.consumeResult,
+              ...(request.imageSettlement ? { imageSettlement: request.imageSettlement } : {}),
+              ...(imageExecution ? { imageExecution: Object.freeze(imageExecution) } : {}),
+              command,
+              originPhysicalEpoch,
+              originReadiness: readiness,
+              requestId,
+            },
+            { resolve, reject },
+            createClaim,
+            liveFileExport
+          );
         });
       })();
       void effectPromise.catch(() => undefined);
@@ -1661,13 +1601,8 @@ export function createNanoHostSessionDispatch(
         const retained = readRetainedResult();
         if (retained) return Promise.resolve(retained);
         for (const expectation of expectations) {
-          if (
-            expectation.kind === 'sandbox.create' &&
-            completedCreateReceipts.has(
-              createReceiptKey(expectation.originPhysicalEpoch!, expectation.requestId)
-            )
-          )
-            throw effectTransportError(409, 'NanoHost Create outcome is already completed.');
+          if (expectation.kind === 'sandbox.create')
+            createReceipts.assertColdAvailable(expectation);
           if (
             pendingEffects.has(expectation.kind) &&
             !canAdoptCleanupResult(expectations, expectation, pendingEffects.get(expectation.kind)!)
@@ -1677,37 +1612,19 @@ export function createNanoHostSessionDispatch(
             );
         }
         const resultPromise = new Promise<NanoHostResultOnlySettlement>((resolve, reject) => {
-          const group: NanoHostResultOnlyGroup = { expectations: [...expectations] };
-          for (const expectation of expectations) {
-            const retained = pendingEffects.get(expectation.kind);
-            if (retained) {
-              // Keep the exact accepted slot, command and original receipt consumer. Its
-              // producer already ended; only its waiter changes, without renewed delivery.
-              retained.reject = reject;
-              retained.resolve = (value) => resolve(value as NanoHostResultOnlySettlement);
-              retained.resultOnlyGroup = group;
-              continue;
-            }
-            pendingEffects.set(expectation.kind, {
-              accepted: false,
-              command: null,
-              ...(expectation.imageSettlement
-                ? { imageSettlement: expectation.imageSettlement }
-                : {}),
-              reject,
-              requestId: expectation.requestId,
-              ...('consumeResult' in expectation
-                ? { consumeResult: expectation.consumeResult }
-                : {}),
-              resolve: (value) => resolve(value as NanoHostResultOnlySettlement),
-              resultOnlyGroup: group,
-              ...(expectation.originPhysicalEpoch !== undefined
-                ? { originPhysicalEpoch: expectation.originPhysicalEpoch }
-                : {}),
-              ...('cleanupTarget' in expectation && expectation.cleanupTarget
-                ? { cleanupTarget: expectation.cleanupTarget }
-                : {}),
-            });
+          const group: NanoHostResultOnlyGroup = Object.freeze({
+            expectations: Object.freeze(
+              expectations.map((expectation) => Object.freeze({ ...expectation }))
+            ),
+          });
+          const waiter = {
+            reject,
+            resolve: (value: unknown) => resolve(value as NanoHostResultOnlySettlement),
+          };
+          for (const expectation of group.expectations) {
+            if (expectation.kind === 'sandbox.create')
+              createReceipts.admitCold(expectation, group, waiter);
+            else pendingEffects.register(expectation, group, waiter);
           }
         });
         void resultPromise.catch(() => undefined);
@@ -1751,15 +1668,12 @@ export function createNanoHostSessionDispatch(
       if (!pollingReadiness) {
         throw new Error('NanoHost physical connection has not completed durable readiness.');
       }
-      const carriage = checkFirstEffectWrite(() => {
-        assertCurrentCarriage(physicalConnection, pollingReadiness);
-        recheckAdmission?.();
-      });
-      if (carriage.kind === 'unavailable' || carriage.kind === 'refused') throw carriage.error;
-      if (carriage.kind === 'pollerLost')
-        throw lostEffectPoller('NanoHost effect poller lost authority.');
+      const carriage = readCurrentCarriage(physicalConnection, pollingReadiness);
+      if (carriage.kind !== 'valid') throw firstWriteError(carriage);
+      const admission = readFirstWriteProof(recheckAdmission);
+      if (admission.kind !== 'valid') throw firstWriteError(admission);
       const pollingPhysicalEpoch = pollingReadiness.physicalEpoch;
-      for (const [candidateOperation, candidate] of pendingEffects) {
+      for (const [candidateOperation, candidate] of pendingEffects.entries()) {
         if (currentReadiness !== pollingReadiness) return null;
         if (
           !candidate.resultOnlyGroup ||
@@ -1768,20 +1682,24 @@ export function createNanoHostSessionDispatch(
         ) {
           continue;
         }
-        await removePendingEffectGroup(pendingEffects, candidateOperation, candidate);
-        candidate.reject(
-          new Error(
+        if (candidateOperation === 'sandbox.create') createReceipts.fencePending(candidate);
+        await pendingEffects.complete(candidateOperation, candidate, {
+          error: new Error(
             'NanoHost cleanup result-only origin physical Epoch is absent from the current coordinator.'
-          )
-        );
+          ),
+        });
       }
-      const priorConnectionEffects = [...pendingEffects.entries()].filter(
-        ([, candidate]) =>
-          (candidate.resultOnlyGroup &&
-            !completedEffectPollConnections.has(physicalConnection) &&
-            candidate.createReceipt?.settling?.physicalConnection !== physicalConnection) ||
-          (candidate.accepted && candidate.acceptedConnection !== physicalConnection)
-      );
+      const priorConnectionEffects = pendingEffects
+        .entries()
+        .filter(([candidateOperation, candidate]) => {
+          const completedPoll = completedEffectPollConnections.has(physicalConnection);
+          if (candidateOperation === 'sandbox.create')
+            return createReceipts.consultCreatePoll(candidate, physicalConnection, completedPoll);
+          return (
+            (candidate.resultOnlyGroup && !completedPoll) ||
+            (candidate.state === 'accepted' && candidate.acceptedConnection !== physicalConnection)
+          );
+        });
       if (priorConnectionEffects.length > 0) {
         const mutatingOutcomeUnknown = priorConnectionEffects.some(
           ([candidateOperation, candidate]) =>
@@ -1796,7 +1714,7 @@ export function createNanoHostSessionDispatch(
         const rejectedResultOnlyGroups = new Set<NanoHostResultOnlyGroup>();
         for (const [candidateOperation, candidate] of priorConnectionEffects) {
           if (currentReadiness !== pollingReadiness) return null;
-          if (pendingEffects.get(candidateOperation) !== candidate) continue;
+          if (!pendingEffects.owns(candidateOperation, candidate)) continue;
           if (
             candidate.resultOnlyGroup &&
             rejectedResultOnlyGroups.has(candidate.resultOnlyGroup)
@@ -1806,27 +1724,35 @@ export function createNanoHostSessionDispatch(
           if (candidate.resultOnlyGroup) {
             rejectedResultOnlyGroups.add(candidate.resultOnlyGroup);
           }
-          await removePendingEffectGroup(pendingEffects, candidateOperation, candidate);
+          if (candidateOperation === 'sandbox.create') createReceipts.fencePending(candidate);
           const original = candidate.resultOnlyGroup?.expectations.find(
             (expectation) =>
               expectation.kind === candidateOperation &&
               expectation.requestId === candidate.requestId
           );
-          if (
+          const consumeUnknown =
             original &&
             'cleanupTarget' in original &&
             original.cleanupTarget &&
             original.consumeUnknown &&
             matchesCleanupTarget(original.cleanupTarget, pollingReadiness)
-          ) {
-            // Revoke physical authority before awaiting the original Native acknowledgement.
-            input.sessionAuthority.fencePredecessor(
-              pollingReadiness.runtimeTarget.identityId,
-              pollingReadiness.connectionGeneration
-            );
-            await original.consumeUnknown().catch(() => undefined);
-          }
-          candidate.reject(unknown);
+              ? original.consumeUnknown
+              : undefined;
+          await pendingEffects.complete(
+            candidateOperation,
+            candidate,
+            { error: unknown },
+            true,
+            consumeUnknown
+              ? async () => {
+                  input.sessionAuthority.fencePredecessor(
+                    pollingReadiness.runtimeTarget.identityId,
+                    pollingReadiness.connectionGeneration
+                  );
+                  await consumeUnknown().catch(() => undefined);
+                }
+              : undefined
+          );
         }
         if (mutatingOutcomeUnknown) {
           await input.sessionAuthority.closePhysicalConnection(physicalConnection);
@@ -1844,115 +1770,146 @@ export function createNanoHostSessionDispatch(
         pending.originPhysicalEpoch !== undefined &&
         pending.originPhysicalEpoch !== pollingPhysicalEpoch
       ) {
-        if (!pending.accepted)
-          await retireUnsentEffect(pendingEffects, operation, pending, {
+        if (pending.state === 'queued')
+          await pendingEffects.retireUnsent(operation, pending, {
             kind: 'epochReplaced',
+            epoch: pollingPhysicalEpoch,
             error: new Error('NanoHost queued effect origin physical Epoch is no longer current.'),
           });
         completedEffectPollConnections.add(physicalConnection);
         return null;
       }
-      if (pending.accepted || !pending.command || holdFirstCarriage) {
+      if (pending.state !== 'queued' || !pending.command || holdFirstCarriage) {
         completedEffectPollConnections.add(physicalConnection);
         return null;
       }
       const originalCommand = pending.command;
-      const requestId = pending.requestId;
       const originalReadiness = pending.originReadiness ?? pollingReadiness;
-      const ownsUnsent = () =>
-        pendingEffects.get(operation) === pending &&
-        !pending.accepted &&
-        !pending.createReceipt?.settling &&
-        pending.command === originalCommand;
-      const preflight = (): FirstEffectWrite => {
-        if (!ownsUnsent()) return { kind: 'pollerLost' };
-        return checkFirstEffectWrite(() => {
-          assertCurrentCarriage(physicalConnection, pollingReadiness);
-          const originalProvider = originalReadiness.provider;
-          const pollingProvider = pollingReadiness.provider;
-          if (
-            pollingReadiness.runtimeTarget.targetId !== originalReadiness.runtimeTarget.targetId ||
-            pollingProvider.providerGatewayRef !== originalProvider.providerGatewayRef ||
-            (['sandbox.create', 'reference.import', 'file.export'].includes(operation) &&
-              pollingProvider.providerWorkspace !== originalProvider.providerWorkspace) ||
-            (operation === 'sandbox.create' &&
-              pollingProvider.createPrincipalRef !== originalProvider.createPrincipalRef) ||
-            (pending.cleanupTarget &&
-              !matchesCleanupTarget(pending.cleanupTarget, pollingReadiness))
-          )
-            throw lostEffectPoller('NanoHost effect poller does not match the original selector.');
-          assertOriginalPlacement(
-            originalReadiness,
-            operation,
-            originalCommand,
-            pending.storageReservation
-          );
-          if (!effectAllowanceIsLive(pending))
-            throw definiteOriginalInvalid(409, 'NanoHost original effect allowance ended.');
-          recheckAdmission?.();
-        });
+      const ownsUnsent = () => {
+        const current = pendingEffects.get(operation);
+        return current?.token === pending.token && current.state === 'queued';
       };
-      const refuseWrite = async (decision: Exclude<FirstEffectWrite, { kind: 'ready' }>) => {
+      const preflight = (): FirstWriteDecision<void> => {
+        if (!ownsUnsent())
+          return { kind: 'pollerLost', error: lostEffectPoller('NanoHost effect slot changed.') };
+        const current = readCurrentCarriage(physicalConnection, pollingReadiness);
+        if (current.kind !== 'valid') return current;
+        const originalProvider = originalReadiness.provider;
+        const pollingProvider = pollingReadiness.provider;
+        if (
+          pollingReadiness.runtimeTarget.targetId !== originalReadiness.runtimeTarget.targetId ||
+          pollingReadiness.runtimeTarget.identityId !==
+            originalReadiness.runtimeTarget.identityId ||
+          pollingReadiness.runtimeTarget.deploymentId !==
+            originalReadiness.runtimeTarget.deploymentId ||
+          pollingProvider.providerGatewayRef !== originalProvider.providerGatewayRef ||
+          (['sandbox.create', 'reference.import', 'file.export'].includes(operation) &&
+            pollingProvider.providerWorkspace !== originalProvider.providerWorkspace) ||
+          (operation === 'sandbox.create' &&
+            pollingProvider.createPrincipalRef !== originalProvider.createPrincipalRef) ||
+          (pending.cleanupTarget && !matchesCleanupTarget(pending.cleanupTarget, pollingReadiness))
+        )
+          return {
+            kind: 'pollerLost',
+            error: lostEffectPoller('NanoHost effect poller does not match the original selector.'),
+          };
+        if (!effectAllowanceIsLive(pending))
+          return {
+            kind: 'invalid',
+            error: effectTransportError(409, 'NanoHost original effect allowance ended.'),
+          };
+        const placement = readOriginalPlacement(
+          originalReadiness,
+          operation,
+          originalCommand,
+          pending.storageReservation
+        );
+        if (placement.kind !== 'valid') return placement;
+        return readFirstWriteProof(recheckAdmission);
+      };
+      const refuseWrite = async (
+        decision: Exclude<FirstWriteDecision<void>, { kind: 'valid' }>
+      ) => {
         if (!ownsUnsent()) return false;
-        if (decision.kind === 'unavailable' || decision.kind === 'refused') throw decision.error;
-        if (decision.kind === 'originalInvalid')
-          await retireUnsentEffect(pendingEffects, operation, pending, {
-            kind: 'originalInvalid',
-            error: decision.error,
-          });
-        return false;
+        switch (decision.kind) {
+          case 'unknown':
+          case 'refused':
+            throw firstWriteError(decision);
+          case 'pollerLost':
+            return false;
+          case 'invalid': {
+            const signal = pending.signal;
+            const exit: UnsentExitFact = signal?.aborted
+              ? { kind: 'producerAbort', signal, error: decision.error }
+              : effectDeadlineExpired(pending)
+                ? { kind: 'deadlineExpired', error: decision.error }
+                : { kind: 'originalInvalid', fact: decision };
+            await pendingEffects.retireUnsent(operation, pending, exit);
+            return false;
+          }
+        }
       };
       const initial = preflight();
-      if (initial.kind !== 'ready') {
+      if (initial.kind !== 'valid') {
         await refuseWrite(initial);
         return null;
       }
       const commit: CommitEffectCarriage = async (write) => {
         if (!ownsUnsent()) return false;
-        let assertOwner: (() => void) | undefined;
         const image = pending.imageExecution;
-        let original: ReturnType<typeof readExecutionJournalInvocation> | undefined;
-        try {
-          if (image)
+        let original:
+          | Awaited<
+              ReturnType<ReturnType<typeof createExecutionStepJournalReader>['readInvocation']>
+            >
+          | undefined;
+        if (image) {
+          try {
             original = await createExecutionStepJournalReader(input.coreDb!, {
               kind: 'server',
             }).readInvocation(image.ref);
-          assertOwner = await pending.beforeDelivery?.();
-        } catch (error) {
-          const current = preflight();
-          if (current.kind !== 'ready') return refuseWrite(current);
-          return refuseWrite(firstEffectWriteFailure(error));
+          } catch (cause) {
+            return refuseWrite({ kind: 'unknown', cause });
+          }
         }
+        const proof = await prepareFirstWriteProof(pending.beforeDelivery);
         const current = preflight();
-        if (current.kind !== 'ready') return refuseWrite(current);
-        if (send && !image && !assertOwner)
+        if (current.kind !== 'valid') return refuseWrite(current);
+        if (proof.kind !== 'valid') return refuseWrite(proof);
+        if (send && !image && !proof.value)
           throw effectTransportError(
             409,
             'NanoHost effect first-write owner proof is unavailable.'
           );
-        const owner = checkFirstEffectWrite(() => {
-          assertOwner?.();
+        const owner = readFirstWriteProof(proof.value);
+        if (owner.kind !== 'valid') return refuseWrite(owner);
+        if (image) {
+          const authority = image.authorize();
+          if (authority.kind !== 'valid') return refuseWrite(authority);
+          const currentIntent = readEffectFact(() =>
+            readExecutionJournalInvocation(input.coreDb!, image.ref)
+          );
+          if (currentIntent.kind !== 'valid') return refuseWrite(currentIntent);
           if (
-            image &&
-            (!image.authorize() ||
-              original?.state !== 'intent' ||
-              original.remainingMs <= 0 ||
-              readExecutionJournalInvocation(input.coreDb!, image.ref).remainingMs <= 0 ||
-              BigInt(Date.now()) * 1_000_000n >= image.deadlineUnixNano ||
-              process.hrtime.bigint() >= image.deadlineMonotonicNano)
+            original?.state !== 'intent' ||
+            original.remainingMs <= 0 ||
+            currentIntent.value.state !== 'intent' ||
+            currentIntent.value.remainingMs <= 0 ||
+            effectDeadlineExpired(pending)
           )
-            throw definiteOriginalInvalid(409, 'Image delivery authority is no longer usable.');
-        });
+            return refuseWrite({
+              kind: 'invalid',
+              error: effectTransportError(409, 'Image delivery authority is no longer usable.'),
+            });
+        }
         const final = preflight();
-        if (final.kind !== 'ready') return refuseWrite(final);
-        if (owner.kind !== 'ready') return refuseWrite(owner);
-        if (!ownsUnsent() || pending.requestId !== requestId) return false;
+        if (final.kind !== 'valid') return refuseWrite(final);
         // Acceptance and the first physical write share one synchronous turn.
-        pending.accepted = true;
-        pending.acceptedConnection = physicalConnection;
-        completedEffectPollConnections.add(physicalConnection);
-        write();
-        return true;
+        return pendingEffects.commitFirstWrite(operation, pending, physicalConnection, () => {
+          if (operation === 'sandbox.create')
+            createReceipts.onCreateAccepted(pending, pollingReadiness);
+          completedEffectPollConnections.add(physicalConnection);
+          write();
+        });
       };
       let command = { ...originalCommand };
       if (telemetryHeaders) injectTelemetryContext(pending.telemetryContext, telemetryHeaders);
@@ -1966,8 +1923,8 @@ export function createNanoHostSessionDispatch(
           : await commit(() => {});
         return accepted ? command : null;
       } catch (error) {
-        if (!(error instanceof NanoHostImportSourceUnavailable) || pending.accepted) throw error;
-        await refuseWrite(firstEffectWriteFailure(error));
+        if (!(error instanceof NanoHostImportSourceUnavailable) || !ownsUnsent()) throw error;
+        await refuseWrite({ kind: 'unknown', cause: error });
         return null;
       }
     },
@@ -1988,7 +1945,7 @@ export function createNanoHostSessionDispatch(
       if (
         !pending ||
         !command ||
-        !pending.accepted ||
+        pending.state !== 'accepted' ||
         pending.acceptedConnection !== physicalConnection ||
         pending.requestId !== requestId ||
         pending.imageBuildInputServed
@@ -2005,18 +1962,19 @@ export function createNanoHostSessionDispatch(
       await send(
         { body, byteLength, requestId, sha256 },
         async (write) => {
-          const assertOwner = await pending.beforeDelivery?.();
-          if (!assertOwner)
+          const proof = await prepareFirstWriteProof(pending.beforeDelivery);
+          if (proof.kind !== 'valid') throw firstWriteError(proof);
+          if (!proof.value)
             throw effectTransportError(
               409,
               'NanoHost image input first-write owner proof is unavailable.'
             );
           assertCurrentCarriage(physicalConnection, readiness);
-          recheckAdmission();
+          requireEffectRead(readFirstWriteProof(recheckAdmission));
           if (
-            pendingEffects.get('image.build') !== pending ||
+            !pendingEffects.owns('image.build', pending) ||
             pending.command !== command ||
-            !pending.accepted ||
+            pending.state !== 'accepted' ||
             pending.acceptedConnection !== physicalConnection ||
             pending.requestId !== requestId ||
             pending.originPhysicalEpoch !== readiness.physicalEpoch ||
@@ -2024,12 +1982,10 @@ export function createNanoHostSessionDispatch(
           ) {
             throw effectTransportError(409, 'NanoHost image build input has no matching request.');
           }
-          assertOwner?.();
+          requireEffectRead(readFirstWriteProof(proof.value));
           if (!effectAllowanceIsLive(pending))
             throw effectTransportError(409, 'NanoHost image build input allowance ended.');
-          pending.imageBuildInputServed = true;
-          write();
-          return true;
+          return pendingEffects.writeBuildInput(pending, physicalConnection, write);
         },
         pending.signal
       );
@@ -2107,8 +2063,7 @@ export function createNanoHostSessionDispatch(
         requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
         requireCurrentReadiness(acceptedReadiness);
       }
-      if (currentReadiness && currentReadiness.physicalEpoch !== physicalEpoch)
-        completedCreateReceipts.clear();
+      createReceipts.evictPriorEpochs(physicalEpoch);
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
       currentReadiness = acceptedReadiness;
     },
@@ -2120,24 +2075,20 @@ export function createNanoHostSessionDispatch(
         readyPhysicalConnections,
         pendingEffects,
         completedEffects,
-        completedCreateReceipts,
-        () => currentReadiness?.physicalEpoch,
+        createReceipts,
         physicalConnection,
         operation,
         result,
         telemetryHeaders,
         input.settlePreparedImage,
-        assertCurrentCarriage,
+        readCurrentCarriage,
         signal
       );
     },
 
     beginWorkspaceCollectionDelivery(physicalConnection) {
-      return beginNanoHostWorkspaceCollectionDelivery(
-        input.sessionAuthority,
-        pendingEffects,
-        physicalConnection
-      );
+      requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
+      return pendingEffects.beginCollection(physicalConnection);
     },
 
     async workspaceCollectResult(physicalConnection, request) {
@@ -2205,45 +2156,23 @@ export function createNanoHostSessionDispatch(
   };
 }
 
-/** Samples original producer and dispatcher bounds after the last deciding read. */
-function effectAllowanceIsLive(pending: PendingNanoHostEffect): boolean {
+/** Samples the original absolute wall, monotonic and journal limits. */
+function effectDeadlineExpired(pending: PendingEffectView): boolean {
+  const image = pending.imageExecution;
   return (
-    !pending.signal?.aborted &&
-    (pending.deliveryDeadlineUnixMs === undefined || Date.now() < pending.deliveryDeadlineUnixMs) &&
-    (pending.deliveryDeadlineMonotonicMs === undefined ||
-      performance.now() < pending.deliveryDeadlineMonotonicMs)
+    (pending.deliveryDeadlineUnixMs !== undefined &&
+      Date.now() >= pending.deliveryDeadlineUnixMs) ||
+    (pending.deliveryDeadlineMonotonicMs !== undefined &&
+      performance.now() >= pending.deliveryDeadlineMonotonicMs) ||
+    (image !== undefined &&
+      (BigInt(Date.now()) * 1_000_000n >= image.deadlineUnixNano ||
+        process.hrtime.bigint() >= image.deadlineMonotonicNano))
   );
 }
 
-/** Starts bounded collection delivery and keeps abandonment bound to its original pending object. */
-function beginNanoHostWorkspaceCollectionDelivery(
-  sessionAuthority: NanoHostTransportSessionAuthority,
-  pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>,
-  physicalConnection: object
-): { abandon: () => void; signal: AbortSignal | undefined } {
-  requireAuthoritativeSession(sessionAuthority, physicalConnection);
-  const pending = pendingEffects.get('workspace.collect');
-  if (pending?.accepted && !pending.collectionDeliveryStarted) {
-    pending.collectionDeliveryStarted = true;
-    armWorkspaceCollectionDeadline(pendingEffects, pending, 120_000);
-  }
-  return {
-    signal: pending?.collectionAbort?.signal,
-    abandon: () => {
-      if (
-        !pending ||
-        pendingEffects.get('workspace.collect') !== pending ||
-        !pending.accepted ||
-        pending.acceptedConnection !== physicalConnection
-      )
-        return;
-      pending.command = null;
-      removePendingEffectGroup(pendingEffects, 'workspace.collect', pending);
-      pending.reject(
-        new Error('Workspace collection delivery is unknown; authorize a new request.')
-      );
-    },
-  };
+/** Samples original producer and dispatcher bounds after the last deciding read. */
+function effectAllowanceIsLive(pending: PendingEffectView): boolean {
+  return !pending.signal?.aborted && !effectDeadlineExpired(pending);
 }
 
 /** Stages and settles one collection candidate through the original physical and consumer checks. */
@@ -2251,13 +2180,13 @@ async function settleNanoHostWorkspaceCollection(
   coreDb: CoreDb | undefined,
   fileAdmission: FileStorageAdmission | undefined,
   sessionAuthority: NanoHostTransportSessionAuthority,
-  pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>,
+  pendingEffects: PendingEffectStore,
   physicalConnection: object,
   request: Request
 ): Promise<void> {
   requireAuthoritativeSession(sessionAuthority, physicalConnection);
   const pending = pendingEffects.get('workspace.collect');
-  if (!pending?.accepted || !pending.command)
+  if (pending?.state !== 'accepted' || !pending.command)
     throw effectTransportError(409, 'Workspace collection has no accepted pending command.');
   const command = WorkspaceCollectCommandSchema.parse(pending.command);
   if (command.mode !== 'capture')
@@ -2299,12 +2228,12 @@ async function settleNanoHostWorkspaceCollection(
     {
       dataRoot: coreDb?.dataRoot,
       admission: fileAdmission,
-      signal: pending.collectionAbort?.signal,
+      signal: pending.collectionSignal,
     }
   );
   try {
     requireAuthoritativeSession(sessionAuthority, physicalConnection);
-    if (pendingEffects.get('workspace.collect') !== pending)
+    if (!pendingEffects.owns('workspace.collect', pending))
       throw effectTransportError(409, 'Workspace collection delivery became unknown.');
   } catch (error) {
     await removePrivateTree(staged.directory);
@@ -2322,16 +2251,16 @@ async function settleNanoHostWorkspaceCollection(
   };
   await pending.consumeResult?.(result);
   requireAuthoritativeSession(sessionAuthority, physicalConnection);
-  if (pendingEffects.get('workspace.collect') !== pending)
+  if (!pendingEffects.owns('workspace.collect', pending))
     throw effectTransportError(
       409,
       'Workspace collection consumer changed during acknowledgement.'
     );
-  clearTimeout(pending.collectionTimeout);
-  pending.command = null;
-  pendingEffects.delete('workspace.collect');
+  pendingEffects.completeNow('workspace.collect', pending, {
+    operation: 'workspace.collect',
+    value: result,
+  });
   recordNanoHostEffectAcceptance(request.headers);
-  pending.resolve(result);
 }
 
 /** Verifies raw file carriage before the original duplicate, disposal and consumer settlement. */
@@ -2339,7 +2268,7 @@ async function settleNanoHostFileExport(
   coreDb: CoreDb | undefined,
   fileAdmission: FileStorageAdmission | undefined,
   sessionAuthority: NanoHostTransportSessionAuthority,
-  pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>,
+  pendingEffects: PendingEffectStore,
   completedEffects: Map<NanoHostEffectOperation, CompletedNanoHostEffect>,
   physicalConnection: object,
   request: Request
@@ -2373,7 +2302,7 @@ async function settleNanoHostFileExport(
     return;
   }
 
-  if (pending.fileExportAbandoned) {
+  if (pendingEffects.get('file.export')?.fileExportAbandoned) {
     // A complete late copy is verified above and disposed before uncertain admission is freed.
     await removePrivateTree(staged.directory);
   }
@@ -2386,9 +2315,9 @@ async function settleNanoHostFileExport(
   };
   await pending.consumeResult?.(result);
   requireAuthoritativeSession(sessionAuthority, physicalConnection);
-  if (pendingEffects.get('file.export') !== pending)
+  if (!pendingEffects.owns('file.export', pending))
     throw effectTransportError(409, 'NanoHost file consumer changed during acknowledgement.');
-  removePendingEffectGroup(pendingEffects, 'file.export', pending);
+  pendingEffects.completeNow('file.export', pending, { operation: 'file.export', value: result });
   completedEffects.set('file.export', {
     fileResult: metadata,
     redeliveredConnection: physicalConnection,
@@ -2396,40 +2325,61 @@ async function settleNanoHostFileExport(
     resultJson: JSON.stringify(metadata),
   });
   recordNanoHostEffectAcceptance(request.headers);
-  if (pending.fileExportAbandoned) return;
-  pending.resolve(result);
 }
 
-/** Marks authority loss established by the reader of the deciding facts. */
+/** Explicit physical refusal from the session or native response owner. */
+class NanoHostPollerLost extends Error {
+  readonly status = 409;
+}
+
+/** Carries proved poller loss without assigning it to the original queued item. */
 function lostEffectPoller(message: string): Error {
-  return Object.assign(effectTransportError(409, message), { nanoHostPollerLost: true });
+  return new NanoHostPollerLost(message);
 }
 
-/** Unknown callback and owner-read failures keep the original queued. */
-function firstEffectWriteFailure(error: unknown): Exclude<FirstEffectWrite, { kind: 'ready' }> {
-  if ((error as { nanoHostPollerLost?: unknown } | null)?.nanoHostPollerLost === true)
-    return { kind: 'pollerLost' };
-  if (error instanceof NanoHostExposureDenied) return { kind: 'refused', error };
-  if (
-    error instanceof Error &&
-    (error as { nanoHostOriginalDefinitelyInvalid?: unknown }).nanoHostOriginalDefinitelyInvalid ===
-      true
-  )
-    return { kind: 'originalInvalid', error };
-  return {
-    kind: 'unavailable',
-    error: effectTransportError(503, 'NanoHost effect first-write authority is unavailable.'),
-  };
+/** Creates a definite refusal only from a successfully read original placement. */
+function invalidPlacement(status: 400 | 409, message: string): ReadDecision<never> {
+  return { kind: 'invalid', error: effectTransportError(status, message) };
 }
 
-/** Normalizes first-write facts without treating a transport refusal as an invalid original. */
-function checkFirstEffectWrite(check: () => void): FirstEffectWrite {
-  try {
-    check();
-    return { kind: 'ready' };
-  } catch (error) {
-    return firstEffectWriteFailure(error);
+/** Separates explicit authority facts from exceptions that cannot decide retirement. */
+function readFirstWriteProof(proof: FirstWriteProof | undefined): FirstWriteDecision<void> {
+  const read = readEffectFact(() => proof?.());
+  if (read.kind === 'unknown') {
+    if (read.cause instanceof NanoHostPollerLost) return { kind: 'pollerLost', error: read.cause };
+    if (read.cause instanceof OriginalEffectAuthorityChangedError)
+      return { kind: 'invalid', error: read.cause };
+    if (read.cause instanceof NanoHostExposureDenied) return { kind: 'refused', error: read.cause };
+    return read;
   }
+  return read.kind === 'valid' && read.value ? read.value : { kind: 'valid', value: undefined };
+}
+
+/** Reads the producer's bounded pre-write proof without changing an unavailable original. */
+async function prepareFirstWriteProof(
+  prepare: NanoHostSessionEffectRequest['beforeDelivery']
+): Promise<ReadDecision<FirstWriteProof | undefined>> {
+  try {
+    const proof = await prepare?.();
+    return typeof proof === 'function' || !proof ? { kind: 'valid', value: proof } : proof;
+  } catch (cause) {
+    if (cause instanceof OriginalEffectAuthorityChangedError)
+      return { kind: 'invalid', error: cause };
+    return { kind: 'unknown', cause };
+  }
+}
+
+/** Projects typed decisions through the private transport without disclosing a reader exception. */
+function firstWriteError(decision: Exclude<FirstWriteDecision<unknown>, { kind: 'valid' }>): Error {
+  return decision.kind === 'unknown'
+    ? effectTransportError(503, 'NanoHost effect first-write authority is unavailable.')
+    : decision.error;
+}
+
+/** Requires a valid read when the caller does not own queue admission. */
+function requireEffectRead<T>(decision: FirstWriteDecision<T>): T {
+  if (decision.kind !== 'valid') throw firstWriteError(decision);
+  return decision.value;
 }
 
 /** Rechecks one process-local readiness observation against its durable current owner. */
@@ -2560,162 +2510,368 @@ function canDiscardCleanedDeleteResult(
   );
 }
 
-/** Correlates Create completion independently from the current operation slot. */
-function createReceiptKey(epoch: string, requestId: string): string {
-  return `${epoch}:${requestId}`;
+/** Original Create scope. An authoritative successor may present another physical generation. */
+interface CreateScope {
+  readonly epoch: string;
+  readonly targetId: string;
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly gateway: string;
+  readonly workspace: string;
+  readonly principal: string;
 }
 
-/** Admits, claims and completes one Create receipt before considering its physical ACK. */
-async function settleCreateReceipt(input: {
-  readonly pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>;
-  readonly completedReceipts: Map<string, CompletedNanoHostEffect>;
-  readonly currentEpoch: () => string | undefined;
-  readonly physicalConnection: object;
-  readonly readiness: NanoHostPhysicalReadiness | undefined;
-  readonly requestId: string;
-  readonly resultBody: Readonly<Record<string, unknown>>;
-  readonly resultJson: string;
-  readonly failed: boolean;
-  readonly telemetryHeaders: Headers | undefined;
-  readonly assertCurrentCarriage: (physical: object, readiness: NanoHostPhysicalReadiness) => void;
-}): Promise<void> {
-  const operation = 'sandbox.create';
-  const { readiness, physicalConnection, requestId, resultBody, resultJson, failed } = input;
-  if (!readiness) throw effectTransportError(409, 'NanoHost Create result has no live connection.');
-  const epoch = readiness.physicalEpoch;
-  const key = createReceiptKey(epoch, requestId);
-  const assertAck = () => {
-    const carriage = checkFirstEffectWrite(() =>
-      input.assertCurrentCarriage(physicalConnection, readiness)
-    );
-    if (carriage.kind === 'pollerLost')
-      throw effectTransportError(409, 'NanoHost Create result connection lost authority.');
-    if (carriage.kind !== 'ready') throw carriage.error;
+/** Private Create receipt state scoped to the original operation slot and one Epoch. */
+interface CreateReceiptRecord {
+  readonly token: symbol;
+  readonly epoch: string;
+  readonly mode: 'live' | 'cold';
+  readonly submitted: WeakSet<object>;
+  readonly failureAcknowledgements: WeakMap<object, 'pending' | 'confirmed'>;
+  state: 'registered' | 'consuming' | 'retryable' | 'completed' | 'used';
+  acceptingConnection?: object;
+  scope?: CreateScope;
+  receipt?: Readonly<{ json: string; failed: boolean }>;
+  claim?: ReturnType<typeof Promise.withResolvers<void>>;
+}
+
+/** Pure projection of the current physical pin used by every receipt admission and ACK. */
+function createScope(readiness: NanoHostPhysicalReadiness): CreateScope {
+  return {
+    epoch: readiness.physicalEpoch,
+    targetId: readiness.runtimeTarget.targetId,
+    identityId: readiness.runtimeTarget.identityId,
+    deploymentId: readiness.runtimeTarget.deploymentId,
+    gateway: readiness.provider.providerGatewayRef,
+    workspace: readiness.provider.providerWorkspace,
+    principal: readiness.provider.createPrincipalRef,
   };
-  const completed = input.completedReceipts.get(key);
-  if (completed) {
-    if (
-      completed.resultJson !== resultJson ||
-      (failed && completed.redeliveredConnection === physicalConnection)
-    )
+}
+
+/** Owns Create production exclusion, submitted connections and claim/ACK transitions. */
+class CreateReceiptStore {
+  readonly #records = new Map<string, CreateReceiptRecord>();
+
+  constructor(
+    private readonly pending: PendingEffectStore,
+    private readonly currentEpoch: () => string | undefined
+  ) {}
+
+  /** Reserves the slot and receipt key in the same synchronous entry. */
+  admitProducer(epoch: string | undefined, requestId: string): PendingEffectView {
+    if (epoch && this.#find(epoch, requestId))
+      throw new NanoHostEffectNotEnqueuedError('sandbox.create', requestId);
+    const item = this.pending.reserveCreate(requestId);
+    if (epoch) this.#register(epoch, item, 'live');
+    return item;
+  }
+
+  rollbackProducer(epoch: string | undefined, item: PendingEffectView): void {
+    this.pending.rollbackCreate(item);
+    if (epoch) this.#dropRegistered(epoch, item);
+  }
+
+  /** Refuses to reopen a cold key before allocating its result-only waiter. */
+  assertColdAvailable(expectation: NanoHostCreateResultOnlyExpectation): void {
+    if (this.#find(expectation.originPhysicalEpoch, expectation.requestId))
       throw effectTransportError(
         409,
-        'NanoHost Create result conflicts with its completed outcome.'
+        'NanoHost result-only expectation conflicts with current effect state.'
       );
-    assertAck();
-    if (failed) completed.redeliveredConnection = physicalConnection;
-    return;
   }
-  const pending = input.pendingEffects.get(operation);
-  if (
-    !pending ||
-    pending.requestId !== requestId ||
-    pending.originPhysicalEpoch !== epoch ||
-    (!pending.resultOnlyGroup &&
-      (!pending.accepted || !pending.command || pending.acceptedConnection !== physicalConnection))
-  )
-    throw effectTransportError(409, 'NanoHost Create result has no matching original command.');
-  if (pending.createReceipt && pending.createReceipt.resultJson !== resultJson)
-    throw effectTransportError(409, 'NanoHost Create result conflicts with its original receipt.');
-  assertAck();
 
-  if (!pending.createReceipt?.settling) {
-    let placement: z.infer<typeof WorkerStoragePlacementRecordSchema> | undefined;
-    if (pending.command) {
-      const original = WorkerStoragePlacementRecordSchema.safeParse(pending.command.placement);
-      if (original.success) placement = original.data;
-    } else {
-      const { runtimeTarget, provider } = readiness;
-      try {
-        const original = readRuntimeTargetOwner(runtimeTarget, (owner) =>
-          readScopedHeldWorkerStoragePlacement(owner, {
-            createOperationId: requestId,
-            createPrincipalRef: provider.createPrincipalRef,
-            originHostEpochId: epoch,
-            runtimeTargetId: runtimeTarget.targetId,
-            providerGatewayRef: provider.providerGatewayRef,
-            providerWorkspace: provider.providerWorkspace,
-          })
+  /** Keeps cold registration possible without current readiness. */
+  admitCold(
+    expectation: NanoHostCreateResultOnlyExpectation,
+    group: NanoHostResultOnlyGroup,
+    waiter: EffectWaiter
+  ): void {
+    this.assertColdAvailable(expectation);
+    const item = this.pending.register(expectation, group, waiter);
+    this.#register(expectation.originPhysicalEpoch, item, 'cold');
+  }
+
+  /** Pins the connection as part of the synchronous first-write transition. */
+  onCreateAccepted(item: PendingEffectView, ready: NanoHostPhysicalReadiness): void {
+    const record = this.#find(ready.physicalEpoch, item.requestId);
+    if (!record || record.token !== item.token || record.state !== 'registered')
+      throw new Error('NanoHost Create acceptance has no exact receipt owner.');
+    record.acceptingConnection = ready.physicalConnection;
+    record.scope = Object.freeze(createScope(item.originReadiness ?? ready));
+  }
+
+  /** Records direct use without exposing an unnormalized handler result for transport readback. */
+  finishDirect(epoch: string, item: PendingEffectView): void {
+    const record = this.#find(epoch, item.requestId);
+    if (record?.token === item.token) record.state = 'used';
+  }
+
+  retireUnsent(item: PendingEffectView): void {
+    if (item.originPhysicalEpoch) this.#dropRegistered(item.originPhysicalEpoch, item);
+  }
+
+  /** Marks definite transport loss of the original as used until its Epoch is replaced. */
+  fencePending(item: PendingEffectView): void {
+    if (!item.originPhysicalEpoch) return;
+    const record = this.#find(item.originPhysicalEpoch, item.requestId);
+    if (record?.token !== item.token) return;
+    record.state = 'used';
+    record.claim?.reject(effectTransportError(409, 'NanoHost Create result outcome is unknown.'));
+    delete record.claim;
+  }
+
+  /** Keeps a submitted receipt through an intervening poll without blocking other operations. */
+  consultCreatePoll(item: PendingEffectView, physical: object, completedPoll: boolean): boolean {
+    if (!item.originPhysicalEpoch || (item.state !== 'accepted' && item.state !== 'resultOnly'))
+      return false;
+    const record = this.#find(item.originPhysicalEpoch, item.requestId);
+    if (record?.token === item.token && record.submitted.has(physical)) return false;
+    return item.state === 'resultOnly' ? !completedPoll : item.acceptedConnection !== physical;
+  }
+
+  /** Evicts only records from another confirmed Epoch. */
+  evictPriorEpochs(epoch: string): void {
+    for (const [key, record] of this.#records) {
+      if (record.epoch !== epoch) {
+        record.claim?.reject(
+          effectTransportError(409, 'NanoHost Create result origin Epoch changed.')
         );
-        if (original.kind === 'found') placement = original.placement;
-      } catch {
-        throw effectTransportError(
-          503,
-          'NanoHost Create result original authority is unavailable.'
-        );
+        this.#records.delete(key);
       }
     }
-    if (!placement)
+  }
+
+  /** Admits and consumes a normalized receipt with one synchronous claim before the consumer. */
+  async settle(input: {
+    readonly physical: object;
+    readonly readiness: NanoHostPhysicalReadiness | undefined;
+    readonly requestId: string;
+    readonly resultBody: Readonly<Record<string, unknown>>;
+    readonly resultJson: string;
+    readonly failed: boolean;
+    readonly telemetryHeaders: Headers | undefined;
+    readonly readCarriage: (
+      physical: object,
+      ready: NanoHostPhysicalReadiness
+    ) => FirstWriteDecision<void>;
+  }): Promise<void> {
+    const operation = 'sandbox.create';
+    const { readiness, physical, requestId, resultBody, resultJson, failed } = input;
+    if (!readiness)
+      throw effectTransportError(409, 'NanoHost Create result has no live connection.');
+    const scope = createScope(readiness);
+    const record = this.#find(scope.epoch, requestId);
+    const matchScope = () => {
+      if (record?.scope && !isDeepStrictEqual(record.scope, scope))
+        throw effectTransportError(
+          409,
+          'NanoHost Create result disagrees with its original scope.'
+        );
+    };
+    const assertCarriage = () => {
+      const decision = input.readCarriage(physical, readiness);
+      if (decision.kind !== 'valid') throw firstWriteError(decision);
+    };
+    const readBack = () => {
+      if (
+        !record ||
+        this.#find(scope.epoch, requestId) !== record ||
+        record.state !== 'completed' ||
+        record.receipt?.json !== resultJson
+      )
+        throw effectTransportError(
+          409,
+          'NanoHost Create result has no matching completed outcome.'
+        );
+      matchScope();
+      if (!failed) {
+        assertCarriage();
+        return;
+      }
+      if (record.failureAcknowledgements.has(physical))
+        throw effectTransportError(
+          409,
+          'NanoHost completed Create failure was already acknowledged.'
+        );
+      record.failureAcknowledgements.set(physical, 'pending');
+      const decision = input.readCarriage(physical, readiness);
+      if (decision.kind === 'unknown') record.failureAcknowledgements.delete(physical);
+      if (decision.kind !== 'valid') throw firstWriteError(decision);
+      record.failureAcknowledgements.set(physical, 'confirmed');
+    };
+    if (record?.state === 'completed') return readBack();
+    const pending = this.pending.get(operation);
+    if (
+      !record ||
+      record.state === 'used' ||
+      !pending ||
+      pending.token !== record.token ||
+      (record.mode === 'live' &&
+        (pending.state !== 'accepted' ||
+          !pending.command ||
+          record.acceptingConnection !== physical))
+    )
+      throw effectTransportError(409, 'NanoHost Create result has no matching original command.');
+    if (record.receipt && record.receipt.json !== resultJson)
       throw effectTransportError(
         409,
-        'NanoHost Create result has no unreleased original placement.'
+        'NanoHost Create result conflicts with its original receipt.'
       );
+    const nativeId = resultBody.providerNativeId;
     if (
       !failed &&
-      (resultBody.sandboxId !== placement.providerAddress ||
-        typeof resultBody.providerNativeId !== 'string' ||
-        resultBody.providerNativeId.length === 0 ||
-        resultBody.providerNativeId.length > 512 ||
-        /[\r\n\0]/.test(resultBody.providerNativeId) ||
-        (placement.providerNativeId !== null &&
-          placement.providerNativeId !== resultBody.providerNativeId))
+      (typeof resultBody.sandboxId !== 'string' ||
+        typeof nativeId !== 'string' ||
+        nativeId.length === 0 ||
+        nativeId.length > 512 ||
+        /[\r\n\0]/.test(nativeId))
     )
       throw effectTransportError(
         409,
         'NanoHost Create result disagrees with its original placement.'
       );
+    matchScope();
+    assertCarriage();
+
+    if (!record.receipt) {
+      const original = pending.command
+        ? WorkerStoragePlacementRecordSchema.safeParse(pending.command.placement)
+        : undefined;
+      const placement = pending.command
+        ? original?.success
+          ? original.data
+          : undefined
+        : requireCreatePlacementDecision(
+            readEffectFact(() =>
+              readRuntimeTargetOwner(readiness.runtimeTarget, (owner) =>
+                readScopedHeldWorkerStoragePlacement(owner, {
+                  createOperationId: requestId,
+                  createPrincipalRef: scope.principal,
+                  originHostEpochId: scope.epoch,
+                  runtimeTargetId: scope.targetId,
+                  providerGatewayRef: scope.gateway,
+                  providerWorkspace: scope.workspace,
+                })
+              )
+            ),
+            () => {
+              if (
+                this.#find(scope.epoch, requestId) === record &&
+                this.pending.owns(operation, pending)
+              )
+                record.submitted.add(physical);
+            }
+          );
+      if (!placement)
+        throw effectTransportError(
+          409,
+          'NanoHost Create result has no unreleased original placement.'
+        );
+      if (
+        !failed &&
+        (resultBody.sandboxId !== placement.providerAddress ||
+          (placement.providerNativeId !== null && placement.providerNativeId !== nativeId))
+      )
+        throw effectTransportError(
+          409,
+          'NanoHost Create result disagrees with its original placement.'
+        );
+    }
+
+    if (this.#find(scope.epoch, requestId) !== record || !this.pending.owns(operation, pending))
+      throw effectTransportError(409, 'NanoHost Create result owner changed during admission.');
+    matchScope();
+    if (record.receipt && record.receipt.json !== resultJson)
+      throw effectTransportError(
+        409,
+        'NanoHost Create result conflicts with its original receipt.'
+      );
+    record.submitted.add(physical);
+    if (record.claim) {
+      await record.claim.promise;
+      return readBack();
+    }
+
+    record.scope ??= Object.freeze(scope);
+    record.receipt ??= Object.freeze({ json: resultJson, failed });
+    const claim = Promise.withResolvers<void>();
+    void claim.promise.catch(() => undefined);
+    record.claim = claim;
+    record.state = 'consuming';
+    try {
+      if (!failed && record.mode === 'live' && effectAllowanceIsLive(pending))
+        await pending.consumeResult?.(resultBody, {
+          connectionGeneration: readiness.connectionGeneration,
+        });
+      else await pending.consumeResult?.(resultBody);
+    } catch (error) {
+      if (record.claim === claim) {
+        delete record.claim;
+        record.state = 'retryable';
+      }
+      claim.reject(error);
+      throw error;
+    }
+
+    if (
+      this.currentEpoch() !== scope.epoch ||
+      this.#find(scope.epoch, requestId) !== record ||
+      !this.pending.owns(operation, pending) ||
+      record.claim !== claim
+    ) {
+      const lost = effectTransportError(
+        409,
+        'NanoHost Create result owner changed during consumption.'
+      );
+      claim.reject(lost);
+      throw lost;
+    }
+    record.state = 'completed';
+    delete record.claim;
+    this.pending.completeNow(
+      operation,
+      pending,
+      failed
+        ? { error: effectTransportError(500, 'NanoHost effect failed: effect_failed.') }
+        : { operation, value: resultBody }
+    );
+    claim.resolve();
+    readBack();
+    recordNanoHostEffectAcceptance(input.telemetryHeaders);
   }
 
-  if (input.pendingEffects.get(operation) !== pending)
-    throw effectTransportError(409, 'NanoHost Create result owner changed during admission.');
-  pending.createReceipt ??= { resultJson };
-  const receipt = pending.createReceipt;
-  if (receipt.resultJson !== resultJson)
-    throw effectTransportError(409, 'NanoHost Create result conflicts with its original receipt.');
-  if (receipt.settling) {
-    await receipt.settling.promise;
-    assertAck();
-    return;
+  #find(epoch: string, requestId: string): CreateReceiptRecord | undefined {
+    return this.#records.get(`${epoch}:${requestId}`);
   }
-  const settlement = Promise.withResolvers<void>();
-  void settlement.promise.catch(() => undefined);
-  const claim = { physicalConnection, promise: settlement.promise };
-  receipt.settling = claim;
-  try {
-    if (!failed && pending.command && effectAllowanceIsLive(pending))
-      await pending.consumeResult?.(resultBody, {
-        connectionGeneration: readiness.connectionGeneration,
-      });
-    else await pending.consumeResult?.(resultBody);
-  } catch (error) {
-    if (receipt.settling === claim) delete receipt.settling;
-    settlement.reject(error);
-    throw error;
+
+  #register(epoch: string, item: PendingEffectView, mode: 'live' | 'cold'): void {
+    this.#records.set(`${epoch}:${item.requestId}`, {
+      token: item.token,
+      epoch,
+      mode,
+      state: 'registered',
+      submitted: new WeakSet(),
+      failureAcknowledgements: new WeakMap(),
+    });
   }
-  if (
-    input.currentEpoch() !== epoch ||
-    input.pendingEffects.get(operation) !== pending ||
-    receipt.settling !== claim
-  ) {
-    const lost = effectTransportError(
-      409,
-      'NanoHost Create result owner changed during consumption.'
-    );
-    settlement.reject(lost);
-    throw lost;
+
+  #dropRegistered(epoch: string, item: PendingEffectView): void {
+    const record = this.#find(epoch, item.requestId);
+    if (record?.token === item.token && record.state === 'registered')
+      this.#records.delete(`${epoch}:${item.requestId}`);
   }
-  input.completedReceipts.set(key, {
-    requestId,
-    resultJson,
-    ...(failed ? { redeliveredConnection: physicalConnection } : {}),
-  });
-  removePendingEffectGroupNow(input.pendingEffects, operation, pending);
-  if (failed) pending.reject(effectTransportError(500, 'NanoHost effect failed: effect_failed.'));
-  else
-    pending.resolve(pending.resultOnlyGroup ? { kind: operation, result: resultBody } : resultBody);
-  settlement.resolve();
-  assertAck();
-  recordNanoHostEffectAcceptance(input.telemetryHeaders);
+}
+
+/** Keeps a cold receipt's submission when its scoped original cannot be read. */
+function requireCreatePlacementDecision(
+  read: ReadDecision<ReturnType<typeof readScopedHeldWorkerStoragePlacement>>,
+  onUnknown: () => void
+): z.infer<typeof WorkerStoragePlacementRecordSchema> | undefined {
+  if (read.kind === 'unknown') {
+    onUnknown();
+    throw effectTransportError(503, 'NanoHost Create result original authority is unavailable.');
+  }
+  return read.kind === 'valid' && read.value.kind === 'found' ? read.value.placement : undefined;
 }
 
 /** Settles one exact correlated result through the original physical and pending-effect owners. */
@@ -2723,19 +2879,22 @@ async function settleNanoHostCorrelatedResult(
   sessionCoreDb: CoreDb | undefined,
   sessionAuthority: NanoHostTransportSessionAuthority,
   readyPhysicalConnections: WeakMap<object, NanoHostPhysicalReadiness>,
-  pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>,
+  pendingEffects: PendingEffectStore,
   completedEffects: Map<NanoHostEffectOperation, CompletedNanoHostEffect>,
-  completedCreateReceipts: Map<string, CompletedNanoHostEffect>,
-  currentEpoch: () => string | undefined,
+  createReceipts: CreateReceiptStore,
   physicalConnection: object,
   operation: NanoHostEffectOperation,
   result: Readonly<Record<string, unknown>>,
   telemetryHeaders: Headers | undefined,
   settlePreparedImage: SettleNanoHostPreparedImage | undefined,
-  assertCurrentCarriage: (physical: object, readiness: NanoHostPhysicalReadiness) => void,
+  readCurrentCarriage: (
+    physical: object,
+    readiness: NanoHostPhysicalReadiness
+  ) => FirstWriteDecision<void>,
   signal?: AbortSignal
 ): Promise<void> {
-  requireAuthoritativeSession(sessionAuthority, physicalConnection);
+  if (operation !== 'sandbox.create')
+    requireAuthoritativeSession(sessionAuthority, physicalConnection);
   const isPreparedImageOperation = operation === 'image.acquire' || operation === 'image.build';
   const imageReadiness = isPreparedImageOperation
     ? readyPhysicalConnections.get(physicalConnection)
@@ -2752,7 +2911,7 @@ async function settleNanoHostCorrelatedResult(
     );
   if (operation === 'workspace.collect') {
     const pending = pendingEffects.get(operation);
-    if (!pending?.accepted || !pending.command)
+    if (pending?.state !== 'accepted' || !pending.command)
       throw effectTransportError(409, 'Workspace collection has no accepted pending command.');
     result = admitWorkspaceCollectJsonResult(
       result,
@@ -2802,18 +2961,15 @@ async function settleNanoHostCorrelatedResult(
       ? stableNanoHostEffectJson(resultBody)
       : JSON.stringify(resultBody);
   if (operation === 'sandbox.create') {
-    await settleCreateReceipt({
-      pendingEffects,
-      completedReceipts: completedCreateReceipts,
-      currentEpoch,
-      physicalConnection,
+    await createReceipts.settle({
+      physical: physicalConnection,
       readiness: readyPhysicalConnections.get(physicalConnection),
       requestId,
       resultBody,
       resultJson,
       failed: isExactEffectFailure,
       telemetryHeaders,
-      assertCurrentCarriage,
+      readCarriage: readCurrentCarriage,
     });
     return;
   }
@@ -2921,14 +3077,16 @@ async function settleNanoHostCorrelatedResult(
       return;
     throw new Error('NanoHost effect result does not match a pending request.');
   }
-  if ((!pending.accepted && !pending.resultOnlyGroup) || pending.requestId !== requestId) {
+  if (
+    (pending.state !== 'accepted' && !pending.resultOnlyGroup) ||
+    pending.requestId !== requestId
+  ) {
     if (pending.resultOnlyGroup) {
       const conflict = effectTransportError(
         409,
         'NanoHost retained effect result conflicts with its result-only expectation.'
       );
-      await removePendingEffectGroup(pendingEffects, operation, pending);
-      pending.reject(conflict);
+      await pendingEffects.complete(operation, pending, { error: conflict });
       await sessionAuthority.closePhysicalConnection(physicalConnection);
     }
     throw new Error('NanoHost effect result requestId or operation does not match.');
@@ -3002,10 +3160,9 @@ async function settleNanoHostCorrelatedResult(
       // The receipt may already exist. Keep its exact waiter for the original carriage retry.
       if (isNativeAcknowledgementUnavailable(error) || signal?.aborted) throw error;
       const deferred = new WorkerImageSettlementDeferred();
-      if (!pending.imageSettlementDeferred) {
-        pending.imageSettlementDeferred = true;
+      if (!pendingEffects.get(operation)?.imageSettlementDeferred) {
+        pendingEffects.deferImage(operation, pending, deferred);
         console.warn('nanohost image settlement deferred');
-        pending.reject(deferred);
       }
       throw deferred;
     }
@@ -3015,21 +3172,25 @@ async function settleNanoHostCorrelatedResult(
   if (isExactEffectFailure) {
     await pending.consumeResult?.(resultBody);
     requireAuthoritativeSession(sessionAuthority, physicalConnection);
-    if (pendingEffects.get(operation) !== pending)
+    if (!pendingEffects.owns(operation, pending))
       throw effectTransportError(409, 'NanoHost effect consumer changed during acknowledgement.');
-    await removePendingEffectGroup(
-      pendingEffects,
+    const settled = await pendingEffects.complete(
       operation,
       pending,
-      pending.imageSettlement === undefined
+      {
+        error: effectTransportError(500, 'NanoHost effect failed: effect_failed.'),
+      },
+      pending.imageSettlement === undefined,
+      () => {
+        completedEffects.set(operation, {
+          redeliveredConnection: physicalConnection,
+          requestId,
+          resultJson,
+        });
+        recordNanoHostEffectAcceptance(telemetryHeaders);
+      }
     );
-    completedEffects.set(operation, {
-      redeliveredConnection: physicalConnection,
-      requestId,
-      resultJson,
-    });
-    recordNanoHostEffectAcceptance(telemetryHeaders);
-    pending.reject(effectTransportError(500, 'NanoHost effect failed: effect_failed.'));
+    if (!settled) throw effectTransportError(409, 'NanoHost effect owner changed during cleanup.');
     return;
   }
   if (
@@ -3066,9 +3227,11 @@ async function settleNanoHostCorrelatedResult(
     resourceSummary === undefined ? resultBody : { ...resultBody, resourceSummary };
   await pending.consumeResult?.(callerResult);
   // A live original keeps its journal consumer. A pinned result-only adopter adds only the Native ACK.
-  const adopter = pending.resultOnlyGroup?.expectations.find(
-    (expectation) => expectation.kind === operation && expectation.requestId === requestId
-  );
+  const adopter = pendingEffects
+    .get(operation)
+    ?.resultOnlyGroup?.expectations.find(
+      (expectation) => expectation.kind === operation && expectation.requestId === requestId
+    );
   if (
     adopter &&
     'cleanupTarget' in adopter &&
@@ -3080,7 +3243,7 @@ async function settleNanoHostCorrelatedResult(
     if (
       !readiness ||
       !matchesCleanupTarget(adopter.cleanupTarget, readiness) ||
-      pendingEffects.get(operation) !== pending
+      !pendingEffects.owns(operation, pending)
     )
       throw effectTransportError(
         409,
@@ -3090,25 +3253,25 @@ async function settleNanoHostCorrelatedResult(
     await adopter.consumeResult?.(callerResult);
   }
   requireAuthoritativeSession(sessionAuthority, physicalConnection);
-  if (pendingEffects.get(operation) !== pending)
+  if (!pendingEffects.owns(operation, pending))
     throw effectTransportError(409, 'NanoHost effect consumer changed during acknowledgement.');
-  await removePendingEffectGroup(
-    pendingEffects,
+  const settled = await pendingEffects.complete(
     operation,
     pending,
-    pending.imageSettlement === undefined
+    { operation, value: callerResult },
+    pending.imageSettlement === undefined,
+    () => {
+      completedEffects.set(operation, {
+        requestId,
+        resultJson,
+        ...(operation === 'bridge.open' || isExactFileAbsence
+          ? { redeliveredConnection: physicalConnection }
+          : {}),
+      });
+      recordNanoHostEffectAcceptance(telemetryHeaders);
+    }
   );
-  completedEffects.set(operation, {
-    requestId,
-    resultJson,
-    ...(operation === 'bridge.open' || isExactFileAbsence
-      ? { redeliveredConnection: physicalConnection }
-      : {}),
-  });
-  recordNanoHostEffectAcceptance(telemetryHeaders);
-  pending.resolve(
-    pending.resultOnlyGroup ? { kind: operation, result: callerResult } : callerResult
-  );
+  if (!settled) throw effectTransportError(409, 'NanoHost effect owner changed during cleanup.');
 }
 
 /** Identifies effects without successor replay; purge remains fenced by its Core purge-pending owner. */
@@ -3121,119 +3284,400 @@ function isConnectionEphemeralEffect(operation: NanoHostEffectOperation): boolea
   );
 }
 
-/** Arms the existing collection cancellation timer; delivery gets one absolute allowance without renewal. */
-function armWorkspaceCollectionDeadline(
-  pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>,
-  pending: PendingNanoHostEffect,
-  milliseconds: number
-): void {
-  clearTimeout(pending.collectionTimeout);
-  pending.collectionTimeout = setTimeout(() => {
-    if (pendingEffects.get('workspace.collect') !== pending) return;
-    const ended = new Error('Workspace collection delivery is unknown.');
-    if (pending.accepted) {
-      removePendingEffectGroup(pendingEffects, 'workspace.collect', pending);
-      pending.reject(ended);
-    } else {
-      void retireUnsentEffect(pendingEffects, 'workspace.collect', pending, {
-        kind: 'deadline',
-        error: ended,
-      });
-    }
-  }, milliseconds);
-  pending.collectionTimeout.unref();
-}
+/** Owns every transition of a dispatcher operation slot. Views are immutable and carry only its token. */
+class PendingEffectStore {
+  readonly #items = new Map<NanoHostEffectOperation, PendingSlot>();
 
-/** Bounds the live caller by NanoHost's existing 300-second file-effect deadline without abandoning accepted effect ownership. */
-function armLiveFileExportWait(
-  pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>,
-  pending: PendingNanoHostEffect,
-  signal?: AbortSignal
-): void {
-  const abandon = () => {
-    if (pendingEffects.get('file.export') !== pending || pending.fileExportAbandoned) return;
-    pending.fileExportAbandoned = true;
-    pending.fileExportWaitCleanup?.();
-    const ended = new OperationError(
-      'recovery_required',
-      'Worker file capture outcome is unknown.',
-      409
+  constructor(
+    private readonly onRetired: (item: PendingEffectView) => void,
+    private readonly currentEpoch: () => string | undefined
+  ) {}
+
+  get(operation: NanoHostEffectOperation): PendingEffectView | undefined {
+    return this.#items.get(operation)?.view;
+  }
+
+  has(operation: NanoHostEffectOperation): boolean {
+    return this.#items.has(operation);
+  }
+
+  entries(): readonly (readonly [NanoHostEffectOperation, PendingEffectView])[] {
+    return Array.from(this.#items, ([operation, slot]) => [operation, slot.view] as const);
+  }
+
+  owns(operation: NanoHostEffectOperation, original: PendingEffectView): boolean {
+    return this.get(operation)?.token === original.token;
+  }
+
+  /** Takes Create exclusion without reading external authority. */
+  reserveCreate(requestId: string): PendingEffectView {
+    return this.#install('sandbox.create', { command: null, requestId, state: 'reserving' });
+  }
+
+  rollbackCreate(original: PendingEffectView): void {
+    if (this.owns('sandbox.create', original) && this.get('sandbox.create')?.state === 'reserving')
+      this.#items.delete('sandbox.create');
+  }
+
+  /** Publishes an admitted direct effect before invoking its handler. */
+  admitDirect(
+    operation: NanoHostEffectOperation,
+    requestId: string,
+    connection: object,
+    epoch: string,
+    reservation?: PendingEffectView
+  ): PendingEffectView {
+    return this.#install(
+      operation,
+      {
+        requestId,
+        command: null,
+        acceptedConnection: connection,
+        originPhysicalEpoch: epoch,
+        state: 'accepted',
+      },
+      undefined,
+      reservation
     );
-    // An accepted command stays busy for late disposal.
-    if (pending.accepted) pending.reject(ended);
-    else
-      void retireUnsentEffect(pendingEffects, 'file.export', pending, {
-        kind: signal?.aborted ? 'producerAbort' : 'deadline',
-        error: ended,
-      });
-  };
-  // Matches ExecSandboxRequest.timeout_seconds in NanoHost openshell_client.rs.
-  const timeout = setTimeout(abandon, LIVE_FILE_EXPORT_WAIT_MS);
-  timeout.unref();
-  pending.fileExportWaitCleanup = () => {
-    clearTimeout(timeout);
-    signal?.removeEventListener('abort', abandon);
-  };
-  signal?.addEventListener('abort', abandon, { once: true });
-  if (signal?.aborted) abandon();
-}
-
-/** Retires only the exact unsent command on proof supplied by its original placement or lifecycle owner. */
-async function retireUnsentEffect(
-  pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>,
-  operation: NanoHostEffectOperation,
-  pending: PendingNanoHostEffect,
-  exit: UnsentEffectExit
-): Promise<void> {
-  if (pendingEffects.get(operation) !== pending || pending.accepted || !pending.command) return;
-  if (exit.kind === 'producerAbort' && !pending.signal?.aborted) return;
-  pending.command = null;
-  await removePendingEffectGroup(pendingEffects, operation, pending);
-  pending.reject(exit.error);
-}
-
-/** Removes one ordinary pending effect or every member of its result-only correlation set. */
-function removePendingEffectGroupNow(
-  pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>,
-  operation: NanoHostEffectOperation,
-  pending: PendingNanoHostEffect
-): void {
-  if (pending.command && !pending.accepted)
-    throw new Error('Unsent NanoHost command requires its original retirement owner.');
-  clearTimeout(pending.imageExecution?.timer);
-  clearTimeout(pending.collectionTimeout);
-  pending.fileExportWaitCleanup?.();
-  if (operation === 'workspace.collect') {
-    pending.command = null;
-    pending.collectionAbort?.abort();
   }
-  if (!pending.resultOnlyGroup) {
-    if (pendingEffects.get(operation) === pending) pendingEffects.delete(operation);
-    return;
+
+  /** Publishes the command and arms the original allowance owners on the same token. */
+  enqueue(
+    operation: NanoHostEffectOperation,
+    input: Omit<PendingEffectView, 'token' | 'state'>,
+    waiter: EffectWaiter,
+    reservation?: PendingEffectView,
+    liveExport = false
+  ): void {
+    const collection = operation === 'workspace.collect' ? new AbortController() : undefined;
+    const view = this.#install(
+      operation,
+      {
+        ...input,
+        command: Object.freeze({ ...input.command }),
+        ...(collection ? { collectionSignal: collection.signal } : {}),
+        state: 'queued',
+      },
+      waiter,
+      reservation
+    );
+    const slot = this.#items.get(operation)!;
+    slot.collection = collection;
+    this.#armProducer(operation, slot, view, liveExport);
+    if (operation === 'workspace.collect' && this.owns(operation, view))
+      this.#armCollection(slot, view, WORKSPACE_COLLECTION_POLL_MS);
   }
-  for (const expectation of pending.resultOnlyGroup.expectations) {
-    if (pendingEffects.get(expectation.kind)?.resultOnlyGroup === pending.resultOnlyGroup) {
-      pendingEffects.delete(expectation.kind);
+
+  /** Registers the original result-only correlation or adopts only the verified cleanup waiter. */
+  register(
+    expectation: NanoHostResultOnlyExpectation,
+    group: NanoHostResultOnlyGroup,
+    waiter: EffectWaiter
+  ): PendingEffectView {
+    const operation = expectation.kind;
+    const slot = this.#items.get(operation);
+    if (slot) {
+      if (!canAdoptCleanupResult(group.expectations, expectation, slot.view))
+        throw new Error('NanoHost result-only expectation conflicts with current effect state.');
+      slot.waiter = waiter;
+      slot.view = Object.freeze({ ...slot.view, resultOnlyGroup: group });
+      return slot.view;
+    }
+    return this.#install(
+      operation,
+      {
+        state: 'resultOnly',
+        command: null,
+        requestId: expectation.requestId,
+        originPhysicalEpoch: expectation.originPhysicalEpoch,
+        imageSettlement: expectation.imageSettlement,
+        consumeResult: 'consumeResult' in expectation ? expectation.consumeResult : undefined,
+        resultOnlyGroup: group,
+        cleanupTarget: 'cleanupTarget' in expectation ? expectation.cleanupTarget : undefined,
+      },
+      waiter
+    );
+  }
+
+  /** Marks possible delivery before the physical write, including when the write throws. */
+  commitFirstWrite(
+    operation: NanoHostEffectOperation,
+    original: PendingEffectView,
+    connection: object,
+    write: () => void
+  ): boolean {
+    const slot = this.#matching(operation, original);
+    if (slot?.view.state !== 'queued') return false;
+    slot.view = Object.freeze({ ...slot.view, state: 'accepted', acceptedConnection: connection });
+    write();
+    return true;
+  }
+
+  /** Marks one accepted build input on the same accepted connection. */
+  writeBuildInput(original: PendingEffectView, connection: object, write: () => void): boolean {
+    const slot = this.#matching('image.build', original);
+    if (
+      slot?.view.state !== 'accepted' ||
+      slot.view.acceptedConnection !== connection ||
+      slot.view.imageBuildInputServed
+    )
+      return false;
+    slot.view = Object.freeze({ ...slot.view, imageBuildInputServed: true });
+    write();
+    return true;
+  }
+
+  /** Starts collection timing only for its exact accepted connection and original slot. */
+  beginCollection(physical: object): { abandon: () => void; signal: AbortSignal | undefined } {
+    const operation = 'workspace.collect';
+    const slot = this.#items.get(operation);
+    const original = slot?.view;
+    if (!slot || original?.state !== 'accepted' || original.acceptedConnection !== physical)
+      return { abandon: () => {}, signal: undefined };
+    if (!slot.collectionDeliveryStarted) {
+      slot.collectionDeliveryStarted = true;
+      this.#armCollection(slot, original, 120_000);
+    }
+    return {
+      signal: original.collectionSignal,
+      abandon: () => {
+        this.completeNow(operation, original, {
+          error: new Error('Workspace collection delivery is unknown; authorize a new request.'),
+        });
+      },
+    };
+  }
+
+  /** Retires an unsent original only when its own deciding fact still applies. */
+  async retireUnsent(
+    operation: NanoHostEffectOperation,
+    original: PendingEffectView,
+    exit: UnsentExitFact
+  ): Promise<boolean> {
+    const slot = this.#matching(operation, original);
+    if (slot?.view.state !== 'queued') return false;
+    const current = slot.view;
+    switch (exit.kind) {
+      case 'producerAbort':
+        if (current.signal !== exit.signal || !exit.signal.aborted) return false;
+        break;
+      case 'deadlineExpired':
+        if (!effectDeadlineExpired(current)) return false;
+        break;
+      case 'epochReplaced':
+        if (
+          exit.epoch !== this.currentEpoch() ||
+          !current.originPhysicalEpoch ||
+          current.originPhysicalEpoch === exit.epoch
+        )
+          return false;
+        break;
+      case 'originalInvalid':
+        break;
+    }
+    slot.view = Object.freeze({ ...current, state: 'retiring' });
+    if (current.imageExecution) {
+      clearTimeout(slot.imageTimer);
+      await current.imageExecution.abandon(false);
+    }
+    if (this.#matching(operation, original) !== slot) return false;
+    this.#remove(operation, slot);
+    this.onRetired(original);
+    slot.waiter?.reject(exit.kind === 'originalInvalid' ? exit.fact.error : exit.error);
+    return true;
+  }
+
+  /** Settles or fences an accepted or result-only token without deleting a queued original. */
+  completeNow(
+    operation: NanoHostEffectOperation,
+    original: PendingEffectView,
+    outcome: EffectOutcome
+  ): boolean {
+    const slot = this.#matching(operation, original);
+    if (!slot || (slot.view.state !== 'accepted' && slot.view.state !== 'resultOnly')) return false;
+    this.#complete(operation, slot, outcome);
+    return true;
+  }
+
+  /** Applies existing journal abandonment before removing an accepted image slot. */
+  async complete(
+    operation: NanoHostEffectOperation,
+    original: PendingEffectView,
+    outcome: EffectOutcome,
+    abandonImage = true,
+    beforeWaiter?: () => void | Promise<void>
+  ): Promise<boolean> {
+    const slot = this.#matching(operation, original);
+    if (!slot || (slot.view.state !== 'accepted' && slot.view.state !== 'resultOnly')) return false;
+    if (slot.view.imageExecution && abandonImage) {
+      const image = slot.view.imageExecution;
+      slot.view = Object.freeze({ ...slot.view, command: null });
+      clearTimeout(slot.imageTimer);
+      await image.abandon(true);
+      if (this.#matching(operation, original) !== slot) return false;
+    }
+    if (!beforeWaiter) this.#complete(operation, slot, outcome);
+    else {
+      this.#remove(operation, slot);
+      await beforeWaiter();
+      this.#notify(slot, outcome);
+    }
+    return true;
+  }
+
+  /** Keeps the accepted image result eligible while detaching the original waiter once. */
+  deferImage(operation: NanoHostEffectOperation, original: PendingEffectView, error: Error): void {
+    const slot = this.#matching(operation, original);
+    if (slot?.view.state !== 'accepted' && slot?.view.state !== 'resultOnly') return;
+    if (slot.view.imageSettlementDeferred) return;
+    slot.view = Object.freeze({ ...slot.view, imageSettlementDeferred: true });
+    slot.waiter?.reject(error);
+  }
+
+  #matching(
+    operation: NanoHostEffectOperation,
+    original: PendingEffectView
+  ): PendingSlot | undefined {
+    const slot = this.#items.get(operation);
+    return slot?.view.token === original.token ? slot : undefined;
+  }
+
+  #install(
+    operation: NanoHostEffectOperation,
+    input: Omit<PendingEffectView, 'token'>,
+    waiter?: EffectWaiter,
+    original?: PendingEffectView
+  ): PendingEffectView {
+    const existing = this.get(operation);
+    if (existing ? existing.token !== original?.token || existing.state !== 'reserving' : original)
+      throw new NanoHostEffectNotEnqueuedError(operation, input.requestId);
+    const view = Object.freeze({ ...input, token: original?.token ?? Symbol(operation) });
+    this.#items.set(operation, { view, waiter });
+    return view;
+  }
+
+  #remove(operation: NanoHostEffectOperation, slot: PendingSlot): void {
+    const group = slot.view.resultOnlyGroup;
+    const keys = group ? group.expectations.map(({ kind }) => kind) : [operation];
+    for (const key of keys) {
+      const current = this.#items.get(key);
+      if (!current || (group ? current.view.resultOnlyGroup !== group : current !== slot)) continue;
+      this.#items.delete(key);
+      clearTimeout(current.imageTimer);
+      clearTimeout(current.collectionTimer);
+      current.releaseProducer?.();
+      current.collection?.abort();
     }
   }
-}
 
-function removePendingEffectGroup(
-  pendingEffects: Map<NanoHostEffectOperation, PendingNanoHostEffect>,
-  operation: NanoHostEffectOperation,
-  pending: PendingNanoHostEffect,
-  abandonImage = true
-): void | Promise<void> {
-  const finish = () => removePendingEffectGroupNow(pendingEffects, operation, pending);
-  if (pending.imageExecution && abandonImage) {
-    if (pending.command && !pending.accepted)
-      throw new Error('Unsent NanoHost command requires its original retirement owner.');
-    // Fence delivery before the native wait; failed/unknown publication retains this exclusion.
-    pending.command = null;
-    clearTimeout(pending.imageExecution.timer);
-    return pending.imageExecution.abandon(pending.accepted).then(finish);
+  #notify(slot: PendingSlot, outcome: EffectOutcome): void {
+    if ('error' in outcome) slot.waiter?.reject(outcome.error);
+    else if (!slot.view.fileExportAbandoned)
+      slot.waiter?.resolve(
+        slot.view.resultOnlyGroup
+          ? { kind: outcome.operation, result: outcome.value }
+          : outcome.value
+      );
   }
-  return finish();
+
+  #complete(operation: NanoHostEffectOperation, slot: PendingSlot, outcome: EffectOutcome): void {
+    this.#remove(operation, slot);
+    this.#notify(slot, outcome);
+  }
+
+  #armProducer(
+    operation: NanoHostEffectOperation,
+    slot: PendingSlot,
+    original: PendingEffectView,
+    liveExport: boolean
+  ): void {
+    const signal = original.signal;
+    let exportTimer: ReturnType<typeof setTimeout> | undefined;
+    const end = (exit: Exclude<UnsentExitFact, { kind: 'originalInvalid' | 'epochReplaced' }>) => {
+      if (this.#matching(operation, original) !== slot) return;
+      slot.collection?.abort();
+      if (slot.view.state === 'queued') {
+        void this.retireUnsent(operation, original, exit).catch(() =>
+          slot.waiter?.reject(new WorkerImageSettlementDeferred())
+        );
+      } else if (slot.view.state === 'accepted') {
+        if (liveExport) {
+          slot.view = Object.freeze({ ...slot.view, fileExportAbandoned: true });
+          slot.releaseProducer?.();
+        }
+        slot.waiter?.reject(exit.error);
+      }
+    };
+    const abort = () => {
+      if (!signal?.aborted) return;
+      const error = liveExport
+        ? new OperationError('recovery_required', 'Worker file capture outcome is unknown.', 409)
+        : slot.view.state === 'queued' &&
+            (operation === 'image.acquire' || operation === 'image.build')
+          ? new NanoHostEffectNotEnqueuedError(operation, original.requestId)
+          : new Error('NanoHost original effect allowance ended; outcome requires inspection.');
+      end({ kind: 'producerAbort', signal, error });
+    };
+    slot.releaseProducer = () => {
+      signal?.removeEventListener('abort', abort);
+      clearTimeout(exportTimer);
+    };
+    if (liveExport) {
+      exportTimer = setTimeout(
+        () =>
+          end({
+            kind: 'deadlineExpired',
+            error: new OperationError(
+              'recovery_required',
+              'Worker file capture outcome is unknown.',
+              409
+            ),
+          }),
+        Math.ceil(Math.max(0, original.deliveryDeadlineMonotonicMs! - performance.now()))
+      );
+      exportTimer.unref();
+    }
+    const image = original.imageExecution;
+    if (image) {
+      const wall = image.deadlineUnixNano - BigInt(Date.now()) * 1_000_000n;
+      const monotonic = image.deadlineMonotonicNano - process.hrtime.bigint();
+      slot.imageTimer = setTimeout(
+        async () => {
+          if (this.#matching(operation, original) !== slot) return;
+          const error = new Error(
+            'Image acquisition deadline ended; result-only reconciliation is required.'
+          );
+          try {
+            if (slot.view.state === 'queued')
+              await this.retireUnsent(operation, original, { kind: 'deadlineExpired', error });
+            else if (slot.view.state === 'accepted') {
+              await image.abandon(true);
+              slot.waiter?.reject(error);
+            }
+          } catch {
+            slot.waiter?.reject(new WorkerImageSettlementDeferred());
+          }
+        },
+        Math.ceil(Math.max(0, Math.min(Number(wall), Number(monotonic)) / 1_000_000))
+      );
+      slot.imageTimer.unref();
+    }
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+  }
+
+  #armCollection(slot: PendingSlot, original: PendingEffectView, milliseconds: number): void {
+    clearTimeout(slot.collectionTimer);
+    slot.collectionTimer = setTimeout(() => {
+      const outcome = { error: new Error('Workspace collection delivery is unknown.') };
+      if (!this.completeNow('workspace.collect', original, outcome))
+        void this.retireUnsent('workspace.collect', original, {
+          kind: 'deadlineExpired',
+          ...outcome,
+        });
+    }, Math.ceil(milliseconds));
+    slot.collectionTimer.unref();
+  }
 }
 
 /**
@@ -4783,10 +5227,14 @@ function readFileDataHeaders(headers: Headers): NanoHostFileResultIdentity & {
  * @throws A 409 or 413 transport error when lineage, proof, or bounds disagree.
  */
 function requirePendingFileExport(
-  pending: PendingNanoHostEffect,
+  pending: PendingEffectView,
   metadata: NanoHostFileResultIdentity & { readonly requestId: string }
 ): void {
-  if (!pending.accepted || pending.requestId !== metadata.requestId || !pending.command) {
+  if (
+    pending.state !== 'accepted' ||
+    pending.requestId !== metadata.requestId ||
+    !pending.command
+  ) {
     throw effectTransportError(409, 'NanoHost file export is not the accepted pending command.');
   }
   if (

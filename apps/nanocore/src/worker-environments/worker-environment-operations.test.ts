@@ -7,6 +7,7 @@ import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import { FsStore } from '../lib/store.js';
+import type { ReadDecision } from '../runtime/effect-read-decision.js';
 import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
@@ -204,7 +205,8 @@ async function createFixture(
   const runtimeEffects: WorkerEnvironmentRuntimeEffects = {
     inspectImage: vi.fn(),
     inspectStorage: async ({ authorize, binding: current }) => {
-      if (!authorize()) throw new Error('Current administrator authority is required.');
+      if (authorize().kind !== 'valid')
+        throw new Error('Current administrator authority is required.');
       return {
         attachment: null,
         capacity: { availableBytes: 512, totalBytes: 1024 },
@@ -648,7 +650,7 @@ describe('Worker environment operations', () => {
   });
 
   it('reports owner-observed unknown storage state and rechecks authority inside the host seam', async () => {
-    let authorizeAtEffect: (() => boolean) | undefined;
+    let authorizeAtEffect: (() => ReadDecision<void>) | undefined;
     const fixture = await createFixture({
       inspectStorage: async ({ authorize, binding }) => {
         authorizeAtEffect = authorize;
@@ -657,7 +659,8 @@ describe('Worker environment operations', () => {
             `UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ? WHERE token_id = ?`
           )
           .run(NOW, 'token_admin_local');
-        if (!authorize()) throw new Error('Current administrator authority is required.');
+        if (authorize().kind !== 'valid')
+          throw new Error('Current administrator authority is required.');
         return {
           attachment: null,
           capacity: { availableBytes: 0, totalBytes: 1024 },
@@ -676,7 +679,7 @@ describe('Worker environment operations', () => {
         { storageRef: fixture.binding.storageRef }
       )
     ).rejects.toThrow('Current administrator authority is required.');
-    expect(authorizeAtEffect?.()).toBe(false);
+    expect(authorizeAtEffect?.().kind).toBe('invalid');
   });
 
   it.each(['dispatch', 'publication'] as const)(
@@ -689,9 +692,9 @@ describe('Worker environment operations', () => {
       const purgeStorage = vi.fn();
       const fixture = await createFixture({
         inspectStorage: async ({ authorize, binding }) => {
-          expect(authorize()).toBe(true);
+          expect(authorize().kind).toBe('valid');
           if (boundary === 'dispatch') await addContributor();
-          authorizedAtDispatch = authorize();
+          authorizedAtDispatch = authorize().kind === 'valid';
           if (!authorizedAtDispatch) {
             changesAfterAdmission = fixture.coreDb.sqlite.prepare('SELECT total_changes()').get();
             throw new Error('Worker environment operation is not authorized.');
@@ -757,7 +760,7 @@ describe('Worker environment operations', () => {
       let changesAfterRevocation: unknown;
       const fixture = await createFixture({
         inspectStorage: async ({ authorize, binding }) => {
-          expect(authorize()).toBe(true);
+          expect(authorize().kind).toBe('valid');
           await Promise.resolve();
           fixture.coreDb.sqlite
             .prepare(
@@ -827,7 +830,7 @@ describe('Worker environment operations', () => {
           )
           .run('removed', NOW, fixture.workspaceId);
         await Promise.resolve();
-        expect(authorize()).toBe(true);
+        expect(authorize().kind).toBe('valid');
         return {
           attachment: { generation: binding.attachmentGeneration, sandboxId: rawSandboxId },
           capacity: { availableBytes: 0, totalBytes: 1024 },
@@ -864,7 +867,8 @@ describe('Worker environment operations', () => {
     const rawSandboxId = 'raw-native-sandbox-sentinel';
     const fixture = await createFixture({
       inspectStorage: async ({ authorize, binding }) => {
-        if (!authorize()) throw new Error('Current administrator authority is required.');
+        if (authorize().kind !== 'valid')
+          throw new Error('Current administrator authority is required.');
         return {
           attachment: { generation: binding.attachmentGeneration, sandboxId: rawSandboxId },
           capacity: { availableBytes: 512, totalBytes: 1024 },
@@ -892,7 +896,8 @@ describe('Worker environment operations', () => {
     const fixture = await createFixture({
       purgeStorage: async ({ authorize, binding }) => {
         purgeCalls += 1;
-        if (!authorize()) throw new Error('Current administrator authority is required.');
+        if (authorize().kind !== 'valid')
+          throw new Error('Current administrator authority is required.');
         return { state: 'purged', storageRef: binding.storageRef };
       },
     });

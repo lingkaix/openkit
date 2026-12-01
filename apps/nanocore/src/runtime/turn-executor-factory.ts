@@ -48,7 +48,7 @@ import { cleanupNanoHostPreparation } from '../bootstrap/nanohost-recovery.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore } from '../lib/store.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
 import {
   requireSchedulerExecutionAttemptAdmissionContext,
@@ -121,6 +121,10 @@ import {
 } from './agent-environment.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import { readSandboxReleaseRefusalFence } from './core-journal-records.js';
+import {
+  OriginalEffectAuthorityChangedError,
+  readEffectAuthority,
+} from './effect-read-decision.js';
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -1362,14 +1366,17 @@ export function prepareRuntimeFileCarriage(
       coreDb,
       environmentPackage,
       () => new Date(Date.now()).toISOString(),
-      declaration
+      declaration,
+      'throw'
     );
     if (
       grant.grantId !== declaration.vaultGrantId ||
       reference.referenceId !== referenceId ||
       reference.currentVersion !== version
     )
-      throw new Error('Credential carriage material generation changed.');
+      throw new OriginalEffectAuthorityChangedError(
+        'Credential carriage material generation changed.'
+      );
     return grant;
   };
   const expiry = readGrant().expiresAt;
@@ -1377,9 +1384,15 @@ export function prepareRuntimeFileCarriage(
     deadlineUnixMs: expiry === null ? undefined : Date.parse(expiry),
     async beforeDelivery() {
       await recheckAuthority();
-      return () => {
-        readGrant();
-      };
+      return () =>
+        readEffectAuthority(
+          () => {
+            readGrant();
+          },
+          (cause): cause is Error =>
+            cause instanceof TurnStartValidationError ||
+            cause instanceof OriginalEffectAuthorityChangedError
+        );
     },
   };
 }
@@ -8143,27 +8156,27 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     validateWorkerArtifactPath(session.environmentPackage, input.path);
     const scope = session.environmentPackage.scope;
     const lineage = { ...scope, packageSnapshotId: input.packageSnapshotId };
-    const requireLive = () =>
-      this.afterWorkerControlAcknowledgement(() => {
-        input.signal?.throwIfAborted();
-        const resolution = this.resolveLiveWorkerBinding({
-          lineage,
-          sandboxBindingRef:
-            listSchedulerExecutionAttemptsForTurn(this.coreDb, scope).find(
-              (lease) => lease.attemptId === session.attemptId
-            )?.bindingRef ?? '',
-        });
-        if (
-          resolution.status !== 'accepted' ||
-          resolution.attempt.attemptId !== session.attemptId ||
-          this.readAcceptedFinal(lineage)
-        )
-          throw new OperationError(
-            'turn_not_active',
-            'The original capture lease no longer admits this Turn.',
-            409
-          );
-      }, input.signal);
+    const assertLive = () => {
+      input.signal?.throwIfAborted();
+      const resolution = this.resolveLiveWorkerBinding({
+        lineage,
+        sandboxBindingRef:
+          listSchedulerExecutionAttemptsForTurn(this.coreDb, scope).find(
+            (lease) => lease.attemptId === session.attemptId
+          )?.bindingRef ?? '',
+      });
+      if (
+        resolution.status !== 'accepted' ||
+        resolution.attempt.attemptId !== session.attemptId ||
+        this.readAcceptedFinal(lineage)
+      )
+        throw new OperationError(
+          'turn_not_active',
+          'The original capture lease no longer admits this Turn.',
+          409
+        );
+    };
+    const requireLive = () => this.afterWorkerControlAcknowledgement(assertLive, input.signal);
     input.signal?.throwIfAborted();
     const readCredentialCheckValues = async (): Promise<WorkerCredentialCheckValues> => {
       try {
@@ -8211,7 +8224,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       undefined,
       input.signal,
       undefined,
-      () => requireLive
+      async () => {
+        await requireLive();
+        return () =>
+          readEffectAuthority(
+            assertLive,
+            (cause): cause is Error =>
+              cause instanceof OperationError && cause.code === 'turn_not_active'
+          );
+      }
     );
     // Always dispose a complete private copy even if cancellation/sealing won while the effect ran.
     if (result.state === 'absent')
@@ -9586,38 +9607,44 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           () => this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch),
           effectSignal
         );
-      return () => {
-        effectSignal.throwIfAborted();
-        cleanupCarriage?.assertCurrent();
-        assertCapture?.();
-        this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch);
-        if (
-          !isDeepStrictEqual(readCleanupTarget(), cleanupTarget) ||
-          (cleanupCarriage && !cleanupTarget && others().length !== 0)
-        )
-          throw new Error('NanoHost fixed-effect cleanup resident changed.');
-        if (cleanupTarget) {
-          if (
-            !isDeepStrictEqual(
-              this.readNanoHost((native) =>
-                readNanoHostWorkspaceCaptureAnchors(native, cleanupTarget.sandboxBindingRef)
-              ),
-              captureAnchors
+      return () =>
+        readEffectAuthority(
+          () => {
+            effectSignal.throwIfAborted();
+            cleanupCarriage?.assertCurrent();
+            assertCapture?.();
+            this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch);
+            if (
+              !isDeepStrictEqual(readCleanupTarget(), cleanupTarget) ||
+              (cleanupCarriage && !cleanupTarget && others().length !== 0)
             )
-          )
-            throw new Error('NanoHost wider cleanup capture ownership changed.');
-          // Core, native-operation and binding facts can change during the journal reads.
-          for (const other of others()) {
-            const anchor = this.readNanoHost((native) =>
-              getWorkerBackendSession(native, other.attemptId)
-            );
-            const sibling = requireSchedulerExecutionAttempt(this.coreDb, other.attemptId);
-            const live = anchor && this.sessions.get(anchor.packageSnapshotId);
-            const binding =
-              anchor &&
-              this.readNanoHost(({ sqlite }) =>
-                sqlite
-                  .prepare(`SELECT 1
+              throw new OriginalEffectAuthorityChangedError(
+                'NanoHost fixed-effect cleanup resident changed.'
+              );
+            if (cleanupTarget) {
+              if (
+                !isDeepStrictEqual(
+                  this.readNanoHost((native) =>
+                    readNanoHostWorkspaceCaptureAnchors(native, cleanupTarget.sandboxBindingRef)
+                  ),
+                  captureAnchors
+                )
+              )
+                throw new OriginalEffectAuthorityChangedError(
+                  'NanoHost wider cleanup capture ownership changed.'
+                );
+              // Core, native-operation and binding facts can change during the journal reads.
+              for (const other of others()) {
+                const anchor = this.readNanoHost((native) =>
+                  getWorkerBackendSession(native, other.attemptId)
+                );
+                const sibling = requireSchedulerExecutionAttempt(this.coreDb, other.attemptId);
+                const live = anchor && this.sessions.get(anchor.packageSnapshotId);
+                const binding =
+                  anchor &&
+                  this.readNanoHost(({ sqlite }) =>
+                    sqlite
+                      .prepare(`SELECT 1
               FROM agent_session_runtime_bindings b JOIN harness_instance_records h
                 ON h.harness_instance_id=b.harness_instance_id
               JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
@@ -9626,86 +9653,107 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 AND s.sandbox_binding_ref=? AND b.lifecycle_state IN ('open','closed')
                 AND b.cleanup_state='clean' AND b.current_turn_id IS NULL
                 AND b.current_attempt_id IS NULL AND h.operation_state IN ('idle','settled')`)
-                  .get(
-                    anchor.agentSessionId,
-                    anchor.workspaceId,
-                    anchor.threadId,
-                    identity.runtimeTargetId,
-                    originPhysicalEpoch,
-                    cleanupTarget.sandboxBindingRef
-                  )
-              );
-            // This exact live owner's map removal follows acknowledged session.close. A missing
-            // SQL row alone supplies no close proof; keep this handle through its release fence.
-            const detached =
-              anchor &&
-              live?.attemptId === other.attemptId &&
-              live.terminalInspectionComplete &&
-              !live.sharedHarness.bindings.has(anchor.agentSessionId);
+                      .get(
+                        anchor.agentSessionId,
+                        anchor.workspaceId,
+                        anchor.threadId,
+                        identity.runtimeTargetId,
+                        originPhysicalEpoch,
+                        cleanupTarget.sandboxBindingRef
+                      )
+                  );
+                // This exact live owner's map removal follows acknowledged session.close. A missing
+                // SQL row alone supplies no close proof; keep this handle through its release fence.
+                const detached =
+                  anchor &&
+                  live?.attemptId === other.attemptId &&
+                  live.terminalInspectionComplete &&
+                  !live.sharedHarness.bindings.has(anchor.agentSessionId);
+                if (
+                  !anchor ||
+                  !isDeepStrictEqual(anchor, collected.get(other.attemptId)) ||
+                  sibling.phase !== 'closing' ||
+                  sibling.inputRef !== anchor.packageSnapshotId ||
+                  sibling.agentSessionId !== anchor.agentSessionId ||
+                  sibling.turnId !== anchor.turnId ||
+                  sibling.workspaceId !== anchor.workspaceId ||
+                  sibling.threadId !== anchor.threadId ||
+                  anchor.state !== 'cleaned' ||
+                  !anchor.physicalCleanedAt ||
+                  anchor.workspaceHandoffState !== 'complete' ||
+                  !isSealedTurnTerminal(store.getTurnById(anchor.turnId).status) ||
+                  (!binding && !detached) ||
+                  live?.pendingHarnessOperation ||
+                  live?.acceptedProofUnrecorded
+                )
+                  throw new OriginalEffectAuthorityChangedError(
+                    'NanoHost wider cleanup requires every sibling handoff to settle.'
+                  );
+              }
+            }
+            if (typeof assertAuthority === 'function') {
+              const current = assertAuthority();
+              if (current?.kind === 'invalid')
+                throw new OriginalEffectAuthorityChangedError(current.error.message, {
+                  cause: current.error,
+                });
+              if (current?.kind === 'unknown') throw current.cause;
+            } else if (assertAuthority?.kind === 'invalid')
+              throw new OriginalEffectAuthorityChangedError(assertAuthority.error.message, {
+                cause: assertAuthority.error,
+              });
+            else if (assertAuthority?.kind === 'unknown') throw assertAuthority.cause;
+            const live = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
             if (
-              !anchor ||
-              !isDeepStrictEqual(anchor, collected.get(other.attemptId)) ||
-              sibling.phase !== 'closing' ||
-              sibling.inputRef !== anchor.packageSnapshotId ||
-              sibling.agentSessionId !== anchor.agentSessionId ||
-              sibling.turnId !== anchor.turnId ||
-              sibling.workspaceId !== anchor.workspaceId ||
-              sibling.threadId !== anchor.threadId ||
-              anchor.state !== 'cleaned' ||
-              !anchor.physicalCleanedAt ||
-              anchor.workspaceHandoffState !== 'complete' ||
-              !isSealedTurnTerminal(store.getTurnById(anchor.turnId).status) ||
-              (!binding && !detached) ||
-              live?.pendingHarnessOperation ||
-              live?.acceptedProofUnrecorded
+              (!cleanup && live.phase !== 'open') ||
+              (workspaceScope
+                ? live.phase === 'closed'
+                : live.phase !== 'closed' && !refusalFence()) ||
+              live.backendId !== attempt.backendId ||
+              live.agentSessionId !== attempt.agentSessionId ||
+              live.workspaceId !== attempt.workspaceId ||
+              live.threadId !== attempt.threadId ||
+              live.turnId !== attempt.turnId ||
+              live.inputRef !== attempt.inputRef ||
+              live.bindingRef !== attempt.bindingRef ||
+              live.deadline !== attempt.deadline
             )
-              throw new Error('NanoHost wider cleanup requires every sibling handoff to settle.');
-          }
-        }
-        if (typeof assertAuthority === 'function') assertAuthority();
-        const live = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
-        if (
-          (!cleanup && live.phase !== 'open') ||
-          (workspaceScope ? live.phase === 'closed' : live.phase !== 'closed' && !refusalFence()) ||
-          live.backendId !== attempt.backendId ||
-          live.agentSessionId !== attempt.agentSessionId ||
-          live.workspaceId !== attempt.workspaceId ||
-          live.threadId !== attempt.threadId ||
-          live.turnId !== attempt.turnId ||
-          live.inputRef !== attempt.inputRef ||
-          live.bindingRef !== attempt.bindingRef ||
-          live.deadline !== attempt.deadline
-        )
-          throw new Error('NanoHost fixed-effect execution lineage changed.');
+              throw new OriginalEffectAuthorityChangedError(
+                'NanoHost fixed-effect execution lineage changed.'
+              );
 
-        const db = workspaceScope
-          ? openAdmittedWorkspaceReadDb(workspaceScope.dataRoot, workspaceScope.workspaceId)
-          : this.coreDb;
-        let current: ExecutionInvocation;
-        try {
-          current = readExecutionJournalInvocation(db, ref);
-        } finally {
-          if (workspaceScope) db.sqlite.close();
-        }
-        // The Workspace writer's ACK attests its boot witness. Across threads, hrtime
-        // uses the same process monotonic clock. The Main read checks the same durable anchor.
-        const expiry = current.control.deadlineUnixNano;
-        const elapsed = process.hrtime.bigint() - current.clock.admittedMonotonicNano;
-        const wall = BigInt(Date.now()) * 1_000_000n;
-        if (
-          acknowledged.remainingMs <= 0 ||
-          current.state !== 'intent' ||
-          !isDeepStrictEqual(current.clock, acknowledged.clock) ||
-          expiry === null ||
-          expiry !== acknowledged.control.deadlineUnixNano ||
-          elapsed < 0n ||
-          wall < current.clock.admittedUnixNano ||
-          wall >= expiry ||
-          current.clock.admittedUnixNano + elapsed >= expiry ||
-          Date.now() >= deadlineUnixMs
-        )
-          throw new Error('NanoHost fixed-effect original native allowance is unavailable.');
-      };
+            const db = workspaceScope
+              ? openAdmittedWorkspaceReadDb(workspaceScope.dataRoot, workspaceScope.workspaceId)
+              : this.coreDb;
+            let current: ExecutionInvocation;
+            try {
+              current = readExecutionJournalInvocation(db, ref);
+            } finally {
+              if (workspaceScope) db.sqlite.close();
+            }
+            // The Workspace writer's ACK attests its boot witness. Across threads, hrtime
+            // uses the same process monotonic clock. The Main read checks the same durable anchor.
+            const expiry = current.control.deadlineUnixNano;
+            const elapsed = process.hrtime.bigint() - current.clock.admittedMonotonicNano;
+            const wall = BigInt(Date.now()) * 1_000_000n;
+            if (
+              acknowledged.remainingMs <= 0 ||
+              current.state !== 'intent' ||
+              !isDeepStrictEqual(current.clock, acknowledged.clock) ||
+              expiry === null ||
+              expiry !== acknowledged.control.deadlineUnixNano ||
+              elapsed < 0n ||
+              wall < current.clock.admittedUnixNano ||
+              wall >= expiry ||
+              current.clock.admittedUnixNano + elapsed >= expiry ||
+              Date.now() >= deadlineUnixMs
+            )
+              throw new OriginalEffectAuthorityChangedError(
+                'NanoHost fixed-effect original native allowance is unavailable.'
+              );
+          },
+          (cause): cause is Error => cause instanceof OriginalEffectAuthorityChangedError
+        );
     };
     let fingerprint: string | undefined;
     let consumption: Promise<void> | undefined;
@@ -9780,7 +9828,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     let result: Record<string, unknown>;
     try {
       const assertBeforeEnqueue = await beforeDelivery();
-      assertBeforeEnqueue();
+      const original = assertBeforeEnqueue();
+      if (original.kind === 'invalid') throw original.error;
+      if (original.kind === 'unknown') throw original.cause;
       result = requireNanoHostResultObject(
         await this.sessionDispatch.effect({
           ...request,
@@ -10114,7 +10164,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       session.originPhysicalEpoch !== current ||
       (expectedOrigin !== undefined && session.originPhysicalEpoch !== expectedOrigin)
     ) {
-      throw new Error('NanoHost backend physical Epoch changed during materialization.');
+      throw new OriginalEffectAuthorityChangedError(
+        'NanoHost backend physical Epoch changed during materialization.'
+      );
     }
     return session.originPhysicalEpoch;
   }

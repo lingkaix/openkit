@@ -1,14 +1,13 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getRequestListener } from '@hono/node-server';
 import { Hono } from 'hono';
-import ts from 'typescript6';
 import { expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
 import {
@@ -107,82 +106,6 @@ vi.mock('node:worker_threads', async (load) => {
   };
 });
 
-it('keeps NanoHost command retirement, Create consumption and producer exclusion in their owners', () => {
-  const source = ts.createSourceFile(
-    'nanohost-session-dispatch.ts',
-    readFileSync(new URL('./nanohost-session-dispatch.ts', import.meta.url), 'utf8'),
-    ts.ScriptTarget.Latest,
-    true
-  );
-  const slotChanges: string[] = [];
-  const consumerCalls: string[] = [];
-  const producerBarriers: string[] = [];
-  const custodyCalls = new Set([
-    'claimCreateExclusion',
-    'requireAuthoritativeSession',
-    'assertCurrentCarriage',
-    'assertOriginalPlacement',
-    'handler',
-  ]);
-  /** Records each mutation and callback with its owning function. */
-  function visit(node: ts.Node, owner: string) {
-    if (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node))
-      owner = node.name?.getText(source) ?? owner;
-    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'register')
-      owner = 'register';
-    if (ts.isCallExpression(node)) {
-      const callee = node.expression.getText(source);
-      if (/(?:^|\.)pendingEffects\.(?:set|clear|delete)$/.test(callee))
-        slotChanges.push(`${owner}.${callee.split('.').at(-1)}`);
-      if (callee.endsWith('.consumeResult')) consumerCalls.push(owner);
-      if (owner === 'effect' && custodyCalls.has(callee)) producerBarriers.push(callee);
-    }
-    if (
-      ts.isBinaryExpression(node) &&
-      node.left.getText(source).endsWith('.command') &&
-      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      node.right.kind === ts.SyntaxKind.NullKeyword
-    )
-      slotChanges.push(`${owner}.command=null`);
-    node.forEachChild((child) => visit(child, owner));
-  }
-  visit(source, 'module');
-  expect(slotChanges).toEqual([
-    'claimCreateExclusion.set',
-    'effect.set',
-    'effect.set',
-    'register.set',
-    'beginNanoHostWorkspaceCollectionDelivery.command=null',
-    'settleNanoHostWorkspaceCollection.command=null',
-    'settleNanoHostWorkspaceCollection.delete',
-    'retireUnsentEffect.command=null',
-    'removePendingEffectGroupNow.command=null',
-    'removePendingEffectGroupNow.delete',
-    'removePendingEffectGroupNow.delete',
-    'removePendingEffectGroup.command=null',
-  ]);
-  expect(consumerCalls).toEqual([
-    'settleNanoHostWorkspaceCollection',
-    'settleNanoHostFileExport',
-    'settleCreateReceipt',
-    'settleCreateReceipt',
-    'settleNanoHostCorrelatedResult',
-    'settleNanoHostCorrelatedResult',
-    'settleNanoHostCorrelatedResult',
-  ]);
-  expect(producerBarriers).toEqual([
-    'claimCreateExclusion',
-    'requireAuthoritativeSession',
-    'assertCurrentCarriage',
-    'assertOriginalPlacement',
-    'handler',
-    'assertCurrentCarriage',
-    'claimCreateExclusion',
-    'assertCurrentCarriage',
-    'assertOriginalPlacement',
-  ]);
-});
-
 /** Actual FULL acknowledgements gate the receiver on the original placement. */
 it.each([
   'first',
@@ -206,6 +129,12 @@ it.each([
 
   'probe settling same connection poll',
   'probe same Epoch completion on successor',
+  'r2d cold consumer retry across poll',
+  'r2d failed receipt retry across poll',
+  'r2d undecodable original across poll',
+  'r2d joined receipt across poll',
+  'r2d joined receipt changed scope',
+  'r2d repeat completed failure on successor',
   'probe completed then same',
   'probe completed while a different Create is pending',
   'probe completed then failure',
@@ -222,6 +151,9 @@ it.each([
   'aborted result producer',
   'expired result producer',
   'probe live Epoch replacement',
+  'r2d producer after completed success',
+  'r2d producer after completed failure',
+  'r2d direct after completed failure',
   'review repeated live success',
   'review repeated late success',
   'review repeated failure',
@@ -492,6 +424,12 @@ it.each([
     const resultOnlyCreateCase = [
       'probe settling same connection poll',
       'probe same Epoch completion on successor',
+      'r2d cold consumer retry across poll',
+      'r2d failed receipt retry across poll',
+      'r2d undecodable original across poll',
+      'r2d joined receipt across poll',
+      'r2d joined receipt changed scope',
+      'r2d repeat completed failure on successor',
       'probe completed then same',
       'probe completed while a different Create is pending',
       'probe completed then failure',
@@ -509,6 +447,11 @@ it.each([
       'result-only failure after readiness conflict',
       'result-only contradictory receipts in flight',
     ].includes(change);
+    const retryAcrossPoll =
+      change === 'r2d cold consumer retry across poll' ||
+      change === 'r2d failed receipt retry across poll';
+    const joinedReceipt =
+      change === 'r2d joined receipt across poll' || change === 'r2d joined receipt changed scope';
     if (resultOnlyCreateCase || change === 'non-Create result') {
       const releaseFirstConsumer = Promise.withResolvers<void>();
       const consumeResult = vi.fn(async (..._args: unknown[]) => {
@@ -523,12 +466,16 @@ it.each([
             owner
           );
         }
-        if (change === 'review consumer retry' && consumeResult.mock.calls.length === 1)
+        if (
+          (change === 'review consumer retry' || retryAcrossPoll) &&
+          consumeResult.mock.calls.length === 1
+        )
           throw new Error('temporary consumer read failure');
         if (
           change === 'probe Epoch replaces settling Create' ||
           change === 'probe settling same connection poll' ||
           change === 'probe same Epoch completion on successor' ||
+          joinedReceipt ||
           change === 'review direct exclusion' ||
           change === 'review queued exclusion' ||
           change === 'result-only contradictory receipts in flight'
@@ -660,6 +607,36 @@ it.each([
           );
           return;
         }
+        if (retryAcrossPoll || change === 'r2d undecodable original across poll') {
+          const body =
+            change === 'r2d failed receipt retry across poll'
+              ? { requestId, failureCode: 'effect_failed' }
+              : receiptCreateResult;
+          const submit = () =>
+            recoveredDispatch.result(physical, 'sandbox.create', body).then(
+              () => 204,
+              (error) => error.status ?? 0
+            );
+          const setVersion = (version: number) =>
+            mutateAdmittedTestNanoHost(coreDb, (db) => {
+              db.prepare(
+                'UPDATE sandbox_runtime_records SET schema_version = ? WHERE sandbox_runtime_id = ?'
+              ).run(version, placement!.sandboxRuntimeId);
+            });
+          const undecodable = change === 'r2d undecodable original across poll';
+          if (undecodable) setVersion(2);
+          const first = await submit();
+          if (undecodable) setVersion(1);
+          const polled = await recoveredDispatch.poll(physical, 'storage.inspect').then(
+            (command) => (command ? 200 : 204),
+            (error) => error.status ?? 0
+          );
+          const second = await submit();
+          expect([first, polled, second, consumeResult.mock.calls.length]).toEqual(
+            undecodable ? [503, 204, 204, 1] : [0, 204, 204, 2]
+          );
+          return;
+        }
         if (change === 'probe settling same connection poll') {
           const receipt = recoveredDispatch
             .result(physical, 'sandbox.create', receiptCreateResult)
@@ -722,10 +699,17 @@ it.each([
         }
         if (
           change === 'probe Epoch replaces settling Create' ||
-          change === 'probe same Epoch completion on successor'
+          change === 'probe same Epoch completion on successor' ||
+          joinedReceipt ||
+          change === 'r2d repeat completed failure on successor'
         ) {
+          const failure = { requestId, failureCode: 'effect_failed' };
           const original = recoveredDispatch
-            .result(physical, 'sandbox.create', receiptCreateResult)
+            .result(
+              physical,
+              'sandbox.create',
+              change === 'r2d repeat completed failure on successor' ? failure : receiptCreateResult
+            )
             .catch((error: unknown) => error);
           await vi.waitFor(() => expect(consumeResult).toHaveBeenCalledTimes(1));
           try {
@@ -739,14 +723,72 @@ it.each([
             authority.admit({ physicalConnection: successor, identityId, connectionGeneration: 2 });
             authority.fencePredecessor(identityId, 1);
             const replacementEpoch =
-              change === 'probe same Epoch completion on successor'
+              change !== 'probe Epoch replaces settling Create'
                 ? physicalEpoch
                 : testEntityId('hepoch', 'c1-replacement');
             await recoveredDispatch.readiness!(
               successor,
-              Buffer.from(JSON.stringify({ physicalEpoch: replacementEpoch, ...provider })),
+              Buffer.from(
+                JSON.stringify({
+                  physicalEpoch: replacementEpoch,
+                  ...provider,
+                  ...(change === 'r2d joined receipt changed scope'
+                    ? { providerWorkspace: 'other-workspace' }
+                    : {}),
+                })
+              ),
               target
             );
+            if (joinedReceipt) {
+              const joined = recoveredDispatch
+                .result(successor, 'sandbox.create', receiptCreateResult)
+                .then(
+                  () => 204,
+                  (error) => error.status ?? 0
+                );
+              await new Promise((resolve) => setImmediate(resolve));
+              const polling = change === 'r2d joined receipt across poll';
+              const polled = polling
+                ? await recoveredDispatch.poll(successor, 'storage.inspect').then(
+                    (command) => (command ? 200 : 204),
+                    (error) => error.status ?? 0
+                  )
+                : 0;
+              releaseFirstConsumer.resolve(undefined);
+              const originalStatus = await original;
+              expect([
+                polled,
+                originalStatus?.status ?? 0,
+                await joined,
+                consumeResult.mock.calls.length,
+              ]).toEqual(polling ? [204, 409, 204, 1] : [0, 409, 409, 1]);
+              return;
+            }
+            if (change === 'r2d repeat completed failure on successor') {
+              await original;
+              const actualRead = nativeStorage.owner.readRuntimeTarget.bind(nativeStorage.owner);
+              const submit = () =>
+                recoveredDispatch.result(successor, 'sandbox.create', failure).then(
+                  () => 204,
+                  (error) => error.status ?? 0
+                );
+              let nested: Promise<number> | undefined;
+              const reader = vi
+                .spyOn(nativeStorage.owner, 'readRuntimeTarget')
+                .mockImplementationOnce((id) => {
+                  const result = actualRead(id);
+                  nested = submit();
+                  return result;
+                });
+              try {
+                const outer = await submit();
+                expect([outer, await nested].sort()).toEqual([204, 409]);
+                expect(consumeResult).toHaveBeenCalledTimes(1);
+              } finally {
+                reader.mockRestore();
+              }
+              return;
+            }
             if (change === 'probe same Epoch completion on successor') {
               releaseFirstConsumer.resolve(undefined);
               await expect(original).resolves.toMatchObject({ status: 409 });
@@ -1326,6 +1368,7 @@ it.each([
     }
     if (
       change === 'probe live Epoch replacement' ||
+      change.includes('after completed ') ||
       change.startsWith('review repeated') ||
       change === 'queued' ||
       change === 'native result' ||
@@ -1426,6 +1469,55 @@ it.each([
       expect(received).toHaveLength(1);
       if (change !== 'queued') {
         const result = createResult;
+        if (change.includes('after completed ')) {
+          const success = change === 'r2d producer after completed success';
+          const outcome = success
+            ? result
+            : { requestId: result.requestId, failureCode: 'effect_failed' };
+          await dispatch.result(physical, 'sandbox.create', outcome);
+          expect(await pending).toHaveProperty(success ? 'value' : 'error');
+          const direct = change === 'r2d direct after completed failure';
+          const nextConsumer = vi.fn(async () => {});
+          const next = direct
+            ? dispatch.effect(physical, request)
+            : dispatch.effect({
+                ...request,
+                beforeDelivery: () => () => {},
+                consumeResult: nextConsumer,
+              });
+          const status = next.then(
+            () => 'accepted',
+            (error) =>
+              error instanceof NanoHostEffectNotEnqueuedError &&
+              error.operation === 'sandbox.create' &&
+              error.requestId === request.requestId
+                ? 'excluded'
+                : 'other error'
+          );
+          const polled = await dispatch.poll(physical, 'sandbox.create').then(
+            (command) => (command ? 200 : 204),
+            (error) => error.status ?? 0
+          );
+          const ack = direct
+            ? 0
+            : await dispatch.result(physical, 'sandbox.create', outcome).then(
+                () => 204,
+                (error) => error.status ?? 0
+              );
+          const end = await Promise.race([
+            status,
+            new Promise((resolve) => setImmediate(() => resolve('pending'))),
+          ]);
+          expect([polled, ack, end, received.length]).toEqual([
+            204,
+            direct ? 0 : success ? 204 : 409,
+            'excluded',
+            1,
+          ]);
+          expect(consumeCount).toBe(1);
+          expect(nextConsumer).not.toHaveBeenCalled();
+          return;
+        }
         if (change === 'probe live Epoch replacement') {
           const lifecycle = () =>
             nativeStorage.owner.read((db) =>

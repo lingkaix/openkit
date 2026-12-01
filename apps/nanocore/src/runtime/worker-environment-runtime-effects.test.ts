@@ -109,7 +109,7 @@ describe('Worker environment runtime effects', () => {
       owner: { kind: 'server' },
       triggerActor: actor,
     });
-    const authorize = () => true;
+    const authorize = () => ({ kind: 'valid', value: undefined }) as const;
     const requests: NanoHostSessionEffectRequest[] = [];
     const expectations: NanoHostResultOnlyExpectation[][] = [];
     const dispatch = createDispatch(
@@ -129,7 +129,10 @@ describe('Worker environment runtime effects', () => {
       effects.prepareImage({
         actor,
         workId: publicationTurn.id,
-        authorize: () => false,
+        authorize: () => ({
+          kind: 'invalid',
+          error: new Error('Worker environment operation is not authorized.'),
+        }),
         candidate: CANDIDATE,
         image: IMAGE,
       })
@@ -223,7 +226,7 @@ describe('Worker environment runtime effects', () => {
       owner: { kind: 'server' },
       triggerActor: actor,
     });
-    const authorize = () => true;
+    const authorize = () => ({ kind: 'valid', value: undefined }) as const;
     const localImage = {
       kind: 'reference',
       pullPolicy: 'never',
@@ -281,7 +284,7 @@ describe('Worker environment runtime effects', () => {
       mismatchedEffects.prepareImage({
         actor,
         workId: publicationTurn.id,
-        authorize: () => true,
+        authorize: () => ({ kind: 'valid', value: undefined }) as const,
         candidate: CANDIDATE,
         image: localImage,
       })
@@ -300,7 +303,7 @@ describe('Worker environment runtime effects', () => {
       failingEffects.prepareImage({
         actor,
         workId: publicationTurn.id,
-        authorize: () => true,
+        authorize: () => ({ kind: 'valid', value: undefined }) as const,
         candidate: CANDIDATE,
         image: localImage,
       })
@@ -361,7 +364,7 @@ describe('Worker environment runtime effects', () => {
 
     await expect(
       effects.inspectStorage({
-        authorize: () => true,
+        authorize: () => ({ kind: 'valid', value: undefined }) as const,
         binding,
         commandRequestId: 'command_status',
       })
@@ -395,7 +398,11 @@ describe('Worker environment runtime effects', () => {
       createDispatch(async () => result),
       TEST_WORKER_RELEASE_IDENTITY
     );
-    const request = { authorize: () => true, binding, commandRequestId: 'purge_test' };
+    const request = {
+      authorize: () => ({ kind: 'valid', value: undefined }) as const,
+      binding,
+      commandRequestId: 'purge_test',
+    };
     await expect(effects.purgeStorage(request)).resolves.toEqual({
       state: 'purged',
       storageRef: binding.storageRef,
@@ -432,7 +439,7 @@ describe('Worker environment runtime effects', () => {
       const prepared = effects.prepareImage({
         actor: { kind: 'user', id: 'fixture' },
         workId: 'fixture',
-        authorize: () => true,
+        authorize: () => ({ kind: 'valid', value: undefined }) as const,
         candidate: CANDIDATE,
         image: IMAGE,
       });
@@ -460,7 +467,11 @@ describe('Worker environment runtime effects', () => {
     );
 
     await expect(
-      effects.purgeStorage({ authorize: () => true, binding, commandRequestId })
+      effects.purgeStorage({
+        authorize: () => ({ kind: 'valid', value: undefined }) as const,
+        binding,
+        commandRequestId,
+      })
     ).rejects.toBe(refusal);
     expect(effect).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ kind: 'storage.purge', requestId })
@@ -494,7 +505,11 @@ describe('Worker environment runtime effects', () => {
         TEST_WORKER_RELEASE_IDENTITY
       );
       await expect(
-        effects.inspectStorage({ authorize: () => true, binding, commandRequestId: 'inspect_test' })
+        effects.inspectStorage({
+          authorize: () => ({ kind: 'valid', value: undefined }) as const,
+          binding,
+          commandRequestId: 'inspect_test',
+        })
       ).rejects.toThrow();
     }
   });
@@ -508,14 +523,20 @@ describe('Worker environment runtime effects', () => {
 
     await expect(
       effects.inspectStorage({
-        authorize: () => false,
+        authorize: () => ({
+          kind: 'invalid',
+          error: new Error('Worker environment operation is not authorized.'),
+        }),
         binding: {} as WorkerStorageBinding,
         commandRequestId: 'command_status',
       })
     ).rejects.toThrow('not authorized');
     await expect(
       effects.purgeStorage({
-        authorize: () => false,
+        authorize: () => ({
+          kind: 'invalid',
+          error: new Error('Worker environment operation is not authorized.'),
+        }),
         binding: {} as WorkerStorageBinding,
         commandRequestId: 'command_purge',
       })

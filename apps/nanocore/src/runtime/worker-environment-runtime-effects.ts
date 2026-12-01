@@ -15,6 +15,7 @@ import {
   NativeEnvironmentValuesSchema,
 } from '@openkit/worker-protocol';
 import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
+import type { ReadDecision } from './effect-read-decision.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
   NanoHostEffectNotEnqueuedError,
@@ -77,13 +78,13 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly actor: Readonly<ActorRef>;
     /** Canonical publication Turn id, never inferred from an input hash or trace. */
     readonly workId: string;
-    readonly authorize: () => boolean;
+    readonly authorize: () => ReadDecision<void>;
     readonly candidate: WorkerEnvironmentCandidateRef;
     readonly image: AgentEnvironmentPackage['runtime']['image'];
   }): Promise<PreparedWorkerEnvironmentImage>;
   /** Re-inspects a confirmed image without acquisition, building or mutable-reference resolution. */
   inspectImage(input: {
-    readonly authorize: () => boolean;
+    readonly authorize: () => ReadDecision<void>;
     readonly imageDigest: string;
     readonly requestId: string;
   }): Promise<PreparedWorkerEnvironmentImage>;
@@ -95,13 +96,13 @@ export interface WorkerEnvironmentRuntimeEffects {
   }): Promise<unknown>;
   /** Inspects one already-authorized exact Core association. */
   inspectStorage(input: {
-    readonly authorize: () => boolean;
+    readonly authorize: () => ReadDecision<void>;
     readonly binding: WorkerStorageBinding;
     readonly commandRequestId: string;
   }): Promise<WorkerEnvironmentStorageInspection>;
   /** Purges one already-marked exact Core association. */
   purgeStorage(input: {
-    readonly authorize: () => boolean;
+    readonly authorize: () => ReadDecision<void>;
     readonly binding: WorkerStorageBinding;
     readonly commandRequestId: string;
   }): Promise<{ readonly state: 'purged' | 'retained' | 'unknown'; readonly storageRef: string }>;
@@ -436,14 +437,19 @@ function requireDigest(value: unknown): string {
   return requiredDigest(record.digest, 'image');
 }
 
-/** Rejects calls that bypass the current operation owner authorization. */
-/** Carries the initiating environment owner's live check into the synchronous first write. */
-function deliveryAuthority(authorize: () => boolean): () => () => void {
-  return () => () => requireAuthorized(authorize);
+/** Carries the initiating environment owner's tri-state read to first write. */
+function deliveryAuthority(authorize: () => ReadDecision<void>): () => () => ReadDecision<void> {
+  return () => authorize;
 }
 
-function requireAuthorized(authorize: () => boolean): void {
-  if (!authorize()) throw new Error('Worker environment operation is not authorized.');
+/** Applies an initial authorization read before any effect can be registered. */
+function requireAuthorized(authorize: () => ReadDecision<void>): void {
+  const decision = authorize();
+  if (decision.kind === 'invalid') throw decision.error;
+  if (decision.kind === 'unknown')
+    throw new Error('Worker environment operation authority is unavailable.', {
+      cause: decision.cause,
+    });
 }
 
 /** Derives one lowercase effect correlation digest. */

@@ -36,10 +36,13 @@ import {
   recordAdministrationAuthorityDecision,
   SECURITY_INVESTIGATION_AGENT_ID,
 } from '../administration/authority-decision.js';
+import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { FsStore } from '../lib/store.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
+import { readEffectAuthority } from '../runtime/effect-read-decision.js';
 import {
   IdempotencyKeyConflictError,
   type InflightIdempotentCommand,
@@ -183,9 +186,17 @@ export function createWorkerEnvironmentPreparation(
   const requirePrivateHome = (
     actor: Actor,
     workspaceId: string,
-    artifact: TurnOutputCandidateArtifact
+    artifact: TurnOutputCandidateArtifact,
+    strict = false
   ): void => {
-    requirePrivateTurn(actor, workspaceId, artifact.origin.threadId, artifact.origin.turnId, true);
+    requirePrivateTurn(
+      actor,
+      workspaceId,
+      artifact.origin.threadId,
+      artifact.origin.turnId,
+      true,
+      strict
+    );
   };
 
   const requirePrivateTurn = (
@@ -193,7 +204,8 @@ export function createWorkerEnvironmentPreparation(
     workspaceId: string,
     threadId: string,
     turnId: string,
-    requireExistingTurn: boolean
+    requireExistingTurn: boolean,
+    strict = false
   ): void => {
     try {
       const workspace = dependencies.store.getWorkspace(workspaceId);
@@ -209,9 +221,10 @@ export function createWorkerEnvironmentPreparation(
           workspaceId,
         })
       ) {
-        throw new Error();
+        throw new StoreRecordNotFoundError('Private administration home changed.');
       }
-    } catch {
+    } catch (error) {
+      if (strict && !(error instanceof StoreRecordNotFoundError)) throw error;
       throw new WorkerEnvironmentOperationError(
         'not_found',
         'Preparation candidate was not found.'
@@ -270,7 +283,8 @@ export function createWorkerEnvironmentPreparation(
     context: WorkerEnvironmentPreparationContext,
     threadId: string,
     workspaceId: string,
-    mode: 'prepare' | 'recover'
+    mode: 'prepare' | 'recover',
+    strict = false
   ) {
     if (!context.administrationTurnId) return;
     const execution = dependencies.store.getTurn(
@@ -295,7 +309,8 @@ export function createWorkerEnvironmentPreparation(
       },
       `worker-environment.${mode}`,
       dependencies.readPolicy(),
-      Date.parse(now())
+      Date.parse(now()),
+      strict ? 'throw' : undefined
     );
   }
 
@@ -612,29 +627,37 @@ export function createWorkerEnvironmentPreparation(
       image = await dependencies.runtimeEffects.prepareImage({
         actor: { kind: 'user', id: context.actor.userId },
         workId: publicationTurn.id,
-        authorize: () => {
-          try {
-            dependencies.requireCurrentAdministrator(context.actor);
-            const policy = readInvestigationPolicy(
-              context,
-              publicationTurn.threadId,
-              workspaceId,
-              'prepare'
-            );
-            if (policy && policy.decision.effect !== 'allow') return false;
-            requirePrivateHome(context.actor, workspaceId, authoredArtifact);
-            requirePrivateTurn(
-              context.actor,
-              workspaceId,
-              publicationTurn.threadId,
-              publicationTurn.id,
-              true
-            );
-            return true;
-          } catch {
-            return false;
-          }
-        },
+        authorize: () =>
+          readEffectAuthority(
+            () => {
+              dependencies.requireCurrentAdministrator(context.actor);
+              const policy = readInvestigationPolicy(
+                context,
+                publicationTurn.threadId,
+                workspaceId,
+                'prepare',
+                true
+              );
+              if (policy && policy.decision.effect !== 'allow')
+                throw new WorkerEnvironmentOperationError(
+                  'workspace_access_denied',
+                  'Worker environment operation is not authorized.'
+                );
+              requirePrivateHome(context.actor, workspaceId, authoredArtifact, true);
+              requirePrivateTurn(
+                context.actor,
+                workspaceId,
+                publicationTurn.threadId,
+                publicationTurn.id,
+                true,
+                true
+              );
+            },
+            (error): error is Error =>
+              error instanceof DeploymentAdminRequiredError ||
+              (error instanceof WorkerEnvironmentOperationError &&
+                (error.code === 'workspace_access_denied' || error.code === 'not_found'))
+          ),
         candidate: authoredRef,
         image: materializeRuntimeImage(authored.declaration),
       });

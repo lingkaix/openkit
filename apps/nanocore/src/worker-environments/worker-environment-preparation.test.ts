@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { getRequestListener } from '@hono/node-server';
 import type {
   PrepareWorkerEnvironmentRequest,
   WorkerEnvironmentImageDeclaration,
@@ -15,13 +18,31 @@ import {
   EMPTY_BUILD_CONTEXT_DIGEST,
   EMPTY_BUILD_CONTEXT_REF,
 } from '@openkit/config-schema';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Hono } from 'hono';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { settlePreparedNanoHostImage } from '../app.js';
 import type { Actor } from '../auth/identity.js';
+import type { AuthVariables } from '../auth/middleware.js';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
 import { FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { commandInputHash, IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
-import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
+import {
+  createNanoHostSessionDispatch,
+  registerNanoHostSessionEffectRoutes,
+} from '../runtime/nanohost-session-dispatch.js';
+import {
+  createWorkerEnvironmentRuntimeEffects,
+  type WorkerEnvironmentRuntimeEffects,
+} from '../runtime/worker-environment-runtime-effects.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
 import { createWorkerEnvironmentOperationImplementations } from './worker-environment-operation-implementations.js';
 import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
@@ -131,7 +152,7 @@ async function createFixture() {
     inspectStorage: vi.fn(),
     prepareImage: vi.fn(async (input) => {
       order.push('prepare');
-      if (!input.authorize()) throw new Error('authorization lost');
+      if (input.authorize().kind !== 'valid') throw new Error('authorization lost');
       return {
         imageDigest,
         environmentDefaults: {
@@ -193,6 +214,7 @@ async function createFixture() {
 
   return {
     configuration,
+    coreDb,
     createService,
     dataRoot,
     order,
@@ -478,7 +500,7 @@ describe('Worker environment preparation', () => {
   it('refuses B publication when administrator or private-home authority is revoked', async () => {
     const fixture = await createFixture();
     vi.mocked(fixture.runtimeEffects.prepareImage).mockImplementationOnce(async (input) => {
-      expect(input.authorize()).toBe(true);
+      expect(input.authorize().kind).toBe('valid');
       fixture.state.administrator = false;
       return {
         imageDigest,
@@ -525,7 +547,7 @@ describe('Worker environment preparation', () => {
       },
     };
     vi.mocked(fixture.runtimeEffects.prepareImage).mockImplementationOnce(async (input) => {
-      expect(input.authorize()).toBe(true);
+      expect(input.authorize().kind).toBe('valid');
       fixture.state.affectedRevision = 8;
       return {
         imageDigest,
@@ -830,3 +852,156 @@ describe('E7 environment refusal native evidence', () => {
     }
   );
 });
+
+it.each(['healthy', 'administrator', 'privateHome'] as const)(
+  'r2d preparation reader outage across image poll: %s',
+  async (failure) => {
+    const original = await createFixture();
+    const { coreDb, dataRoot } = original;
+    const storage = await openAdmittedTestNanoHost(coreDb);
+    const authority = createNanoHostTransportSessionAuthority();
+    const target = {
+      coreDb,
+      deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+      identityId: 'fixture',
+      targetId: 'fixture',
+      nativeStorage: storage.value,
+    };
+    const dispatch = createNanoHostSessionDispatch({
+      coreDb,
+      sessionAuthority: authority,
+      settlePreparedImage: (result) => settlePreparedNanoHostImage(coreDb, storage, result),
+    });
+    const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
+      kind: 'allocate',
+      targetId: target.targetId,
+      identityId: target.identityId,
+      deploymentId: target.deploymentId,
+      observedAt: new Date().toISOString(),
+    });
+    if (allocated.state !== 'ready' || !allocated.value)
+      throw new Error('Fixture RuntimeTarget allocation unavailable.');
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerNanoHostSessionEffectRoutes({ app, dispatch });
+    const listening = getRequestListener(app.fetch);
+    const admitted = Promise.withResolvers<object>();
+    const server = createServer((request, response) => {
+      if (request.url === '/') {
+        admitted.resolve(readNanoHostPhysicalConnectionContext(request)!);
+        response.end();
+      } else {
+        void listening(request, response);
+      }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Fixture failed to listen.');
+    const client = connect(`http://127.0.0.1:${address.port}`);
+    onTestFinished(async () => {
+      client.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const probe = client.request({ ':path': '/' });
+    probe.resume();
+    probe.end();
+    const physical = await admitted.promise;
+    authority.admit({
+      physicalConnection: physical,
+      identityId: target.identityId,
+      connectionGeneration: allocated.value.connectionGeneration,
+    });
+    await dispatch.readiness!(
+      physical,
+      Buffer.from(
+        JSON.stringify({
+          physicalEpoch: testEntityId('hepoch', 'r2d-image'),
+          providerGatewayRef: `sha256:${'a'.repeat(64)}`,
+          providerWorkspace: 'default',
+          providerMappingVersion: 1,
+          createPrincipalRef: `sha256:${'b'.repeat(64)}`,
+        })
+      ),
+      target
+    );
+
+    const effects = createWorkerEnvironmentRuntimeEffects(dispatch, TEST_WORKER_RELEASE_IDENTITY);
+    const afterJournal = Promise.withResolvers<void>();
+    let arm = false;
+    let outages = 0;
+    if (failure !== 'healthy') {
+      Object.defineProperty(original.state, failure, {
+        get() {
+          if (arm) {
+            arm = false;
+            outages += 1;
+            throw new Error('temporary reader failure');
+          }
+          return true;
+        },
+      });
+    }
+    vi.mocked(original.runtimeEffects.prepareImage).mockImplementationOnce((request) => {
+      let reads = 0;
+      return effects.prepareImage({
+        ...request,
+        authorize: () => {
+          const result = request.authorize();
+          if (++reads === 3) afterJournal.resolve();
+          return result;
+        },
+      });
+    });
+    let waiter = 'pending';
+    const result = original
+      .createService()
+      .prepare({ actor }, prepareRequest(original.thread.id, original.configuration))
+      .then(
+        () => {
+          waiter = 'settled';
+        },
+        () => {
+          waiter = 'rejected';
+        }
+      );
+    await Promise.race([
+      afterJournal.promise,
+      result.then(() => {
+        throw new Error('Preparation ended before first carriage.');
+      }),
+    ]);
+    const poll = async () => {
+      const stream = client.request({
+        ':method': 'POST',
+        ':path': '/api/nanohost/transport/effects/image.acquire',
+      });
+      const headers = once(stream, 'response');
+      stream.end('{}');
+      const [response] = await headers;
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      const status = response[':status'];
+      const body = Buffer.concat(chunks);
+      return {
+        status,
+        requestId: status === 200 ? JSON.parse(body.toString()).requestId : undefined,
+      };
+    };
+    arm = failure !== 'healthy';
+    const first = await poll();
+    const second = await poll();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect([
+      first.status,
+      Boolean(first.requestId),
+      second.status,
+      Boolean(second.requestId),
+      waiter,
+      outages,
+    ]).toEqual(
+      failure === 'healthy'
+        ? [200, true, 204, false, 'pending', 0]
+        : [503, false, 200, true, 'pending', 1]
+    );
+  }
+);

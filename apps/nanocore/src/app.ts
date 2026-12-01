@@ -1595,19 +1595,15 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         authorizePrivateHome: ({ actor, workspaceId, threadId, turnId }) => {
           if (workspaceId !== quickChatWorkspaceIdForUser(actor.userId, options.coreDb!.dataRoot))
             return false;
-          try {
-            const thread = sharedStore.getThread(workspaceId, threadId);
-            if (thread.entryPath !== 'administration') return false;
-            const turn = sharedStore
-              .listThreadTurns(workspaceId, threadId)
-              .find((candidate) => candidate.id === turnId);
-            // Preparation authorizes its private home before creating the direct Turn.
-            return (
-              !turn || (turn.triggerActor.kind === 'user' && turn.triggerActor.id === actor.userId)
-            );
-          } catch {
-            return false;
-          }
+          const thread = sharedStore.getThread(workspaceId, threadId);
+          if (thread.entryPath !== 'administration') return false;
+          const turn = sharedStore
+            .listThreadTurns(workspaceId, threadId)
+            .find((candidate) => candidate.id === turnId);
+          // Preparation authorizes its private home before creating the direct Turn.
+          return (
+            !turn || (turn.triggerActor.kind === 'user' && turn.triggerActor.id === actor.userId)
+          );
         },
         deriveAffectedStorage: createWorkerEnvironmentAffectedStorageDeriver({
           coreDb: options.coreDb,
