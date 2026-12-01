@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { getRequestListener } from '@hono/node-server';
 import type {
   PrepareWorkerEnvironmentRequest,
@@ -879,10 +880,21 @@ const imageBoundaryCases = [
   'retirementEarlyTimer',
 ] as const;
 
+const dataRecordCases = [
+  'recordNullControl',
+  'recordPlainControl',
+  'recordForeignControl',
+  'recordDictionary',
+  'recordBorrowedConstructor',
+  'recordClass',
+  'recordNested',
+] as const;
+
 for (const [title, cases] of [
   ['r2d preparation reader outage across image poll', ['healthy', 'administrator', 'privateHome']],
   ['review r2e operational image', operationalImageCases],
   ['review r2i image boundary', imageBoundaryCases],
+  ['review r2k data records', dataRecordCases],
 ] as const) {
   it.each(cases)(`${title}: %s`, async (failure) => {
     const original = await createFixture();
@@ -897,12 +909,13 @@ for (const [title, cases] of [
       nativeStorage: storage.value,
     };
     const shutdown = new AbortController();
+    const effectHandler = vi.fn(async () => ({ digest: imageDigest }));
     const dispatch = createNanoHostSessionDispatch({
       coreDb,
       sessionAuthority: authority,
       settlePreparedImage: (result) => settlePreparedNanoHostImage(coreDb, storage, result),
       shutdownSignal: shutdown.signal,
-      effectHandler: async () => ({ digest: imageDigest }),
+      effectHandler,
     });
     onTestFinished(() => dispatch.close?.());
     const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
@@ -1019,7 +1032,11 @@ for (const [title, cases] of [
       return;
     }
 
-    if (failure.startsWith('queued') || failure.startsWith('retirement')) {
+    if (
+      failure.startsWith('queued') ||
+      failure.startsWith('retirement') ||
+      failure.startsWith('record')
+    ) {
       const publish = journalOwner.publishCoreJournal;
       const actor = { kind: 'user' as const, id: testEntityId('usr', 'r2i-original') };
       let refuse = false;
@@ -1042,6 +1059,87 @@ for (const [title, cases] of [
               : { kind: 'valid' as const, value: undefined },
         },
       };
+      if (failure.startsWith('record')) {
+        const constructorRead = vi.fn(() => Object);
+        const dictionary = Object.create(null);
+        if (failure === 'recordBorrowedConstructor') dictionary.constructor = Object;
+        else Object.defineProperty(dictionary, 'constructor', { get: constructorRead });
+        class Candidate {
+          constructor(data: typeof effect.imageSettlement) {
+            Object.assign(this, data);
+          }
+        }
+        const prepared = effect.imageSettlement;
+        const candidate =
+          failure === 'recordNullControl'
+            ? Object.assign(Object.create(null), prepared)
+            : failure === 'recordPlainControl'
+              ? { ...prepared }
+              : failure === 'recordForeignControl'
+                ? runInNewContext('JSON.parse(value)', { value: JSON.stringify(prepared) })
+                : failure === 'recordClass'
+                  ? new Candidate(prepared)
+                  : Object.assign(Object.create(dictionary), prepared);
+        const testEffect =
+          failure === 'recordNested'
+            ? { ...effect, input: { imageReference: candidate } }
+            : { ...effect, imageSettlement: candidate };
+        const coldId = 'e'.repeat(64);
+        const recover = () =>
+          dispatch.expectResultOnly!([
+            {
+              kind: 'image.build',
+              requestId: coldId,
+              imageSettlement:
+                failure === 'recordNested' ? { ...prepared, inputDigest: candidate } : candidate,
+            },
+          ]);
+        if (failure.endsWith('Control')) {
+          await expect(dispatch.effect(physical, testEffect)).resolves.toEqual({
+            digest: imageDigest,
+          });
+          expect(effectHandler).toHaveBeenCalledTimes(1);
+          const queued = dispatch.effect(testEffect);
+          void queued.catch(() => undefined);
+          await vi.waitFor(async () => expect(await poll()).toEqual({ status: 200, requestId }));
+          await dispatch.result(physical, 'image.acquire', { requestId, digest: imageDigest });
+          await expect(queued).resolves.toMatchObject({ digest: imageDigest });
+          const retained = recover();
+          await dispatch.result(physical, 'image.build', {
+            requestId: coldId,
+            digest: imageDigest,
+          });
+          await expect(retained).resolves.toMatchObject({ result: { digest: imageDigest } });
+        } else {
+          const submit = (call: () => Promise<unknown>) =>
+            Promise.race([
+              Promise.resolve()
+                .then(call)
+                .then(
+                  () => 'accepted',
+                  (error) => error.status
+                ),
+              new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+            ]);
+          const actual = await Promise.all([
+            submit(() => dispatch.effect(physical, testEffect)),
+            submit(() => dispatch.effect(testEffect)),
+            submit(recover),
+          ]);
+          expect(actual).toEqual([400, 400, 400]);
+          expect(effectHandler).toHaveBeenCalledTimes(0);
+          expect(await post('image.acquire')).toEqual({ status: 204, body: Buffer.alloc(0) });
+          expect(
+            coreDb.sqlite
+              .prepare(
+                `SELECT 1 FROM control_execution_steps WHERE json_extract(control_json, '$.workId') = ?`
+              )
+              .get('r2i-work')
+          ).toBeUndefined();
+        }
+        expect(constructorRead).toHaveBeenCalledTimes(0);
+        return;
+      }
       if (failure === 'queuedAndDirectRecordRefusal') {
         const candidate = Object.setPrototypeOf(effect.imageSettlement, { inherited: true });
         const status = async (submit: () => Promise<unknown>) =>

@@ -383,6 +383,11 @@ export type NanoHostResultOnlyExpectation =
   | NanoHostCreateResultOnlyExpectation
   | NanoHostImageResultOnlyExpectation;
 
+/** Captured result-only fields and the original owner of their callbacks. */
+type CapturedResultOnlyExpectation = NanoHostResultOnlyExpectation & {
+  readonly callbackReceiver: NanoHostResultOnlyExpectation;
+};
+
 /** One exact retained result matched to its reconstructed effect identity. */
 export interface NanoHostResultOnlySettlement {
   readonly kind: NanoHostResultOnlyExpectation['kind'];
@@ -624,25 +629,81 @@ export interface NanoHostSessionDispatch {
   ): Promise<void>;
 }
 
+/** Recognizes a non-proxy data record using the realm root's intrinsic Object backlink. */
+function isEffectDataRecord(value: object): boolean {
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype === null || prototype === Object.prototype) return true;
+  if (types.isProxy(prototype) || Object.getPrototypeOf(prototype) !== null) return false;
+  const property = Object.getOwnPropertyDescriptor(prototype, 'constructor');
+  if (!property || !Object.hasOwn(property, 'value')) return false;
+  const rootConstructor: unknown = property.value;
+  if (
+    typeof rootConstructor !== 'function' ||
+    types.isProxy(rootConstructor) ||
+    Function.prototype.toString.call(rootConstructor) !== Function.prototype.toString.call(Object)
+  )
+    return false;
+  const root = Object.getOwnPropertyDescriptor(rootConstructor, 'prototype');
+  return !!root && Object.hasOwn(root, 'value') && root.value === prototype;
+}
+
 /** Snapshots effect JSON and byte values across realms while retaining callback and authority identities. */
 function snapshotEffectData<T>(value: T, source?: unknown): T {
   if (value === source) return value;
-  if (Buffer.isBuffer(value)) return Buffer.from(value) as T;
-  if (types.isUint8Array(value)) return new Uint8Array(value) as T;
-  if (Array.isArray(value))
-    return Object.freeze(value.map((part) => snapshotEffectData(part, source))) as T;
   if (value && typeof value === 'object') {
-    const prototype = Object.getPrototypeOf(value);
-    // A JSON record has no prototype or inherits directly from its realm's root prototype.
-    if (prototype === null || Object.getPrototypeOf(prototype) === null)
-      return Object.freeze(
-        Object.fromEntries(
-          Object.entries(value).map(([key, part]) => [key, snapshotEffectData(part, source)])
-        )
-      ) as T;
+    if (!types.isProxy(value)) {
+      if (types.isUint8Array(value))
+        return (Buffer.isBuffer(value) ? Buffer.from(value) : new Uint8Array(value)) as T;
+      if (Array.isArray(value))
+        return Object.freeze(value.map((part) => snapshotEffectData(part, source))) as T;
+      if (isEffectDataRecord(value))
+        return Object.freeze(
+          Object.fromEntries(
+            Object.entries(value).map(([key, part]) => [key, snapshotEffectData(part, source)])
+          )
+        ) as T;
+    }
     throw effectTransportError(400, 'NanoHost effect data must use plain records.');
   }
   return value;
+}
+
+/** Captures result-only selectors and callbacks while retaining the original receiver. */
+function snapshotResultOnlyExpectation(
+  expectation: NanoHostResultOnlyExpectation
+): CapturedResultOnlyExpectation {
+  const { kind, requestId, originPhysicalEpoch, imageSettlement } = expectation;
+  const cleanup = kind === 'bridge.close' || kind === 'sandbox.delete';
+  if ((kind === 'sandbox.create' || cleanup) !== (originPhysicalEpoch !== undefined))
+    throw new Error('NanoHost result-only physical Epoch origin is invalid.');
+  if (imageSettlement && kind !== 'image.acquire' && kind !== 'image.build')
+    throw new Error('Preparation image settlement recovery is unavailable.');
+  const identity = { requestId, callbackReceiver: expectation };
+  if (kind === 'sandbox.create')
+    return Object.freeze({
+      ...identity,
+      kind,
+      originPhysicalEpoch,
+      consumeResult: expectation.consumeResult,
+    });
+  if (kind === 'bridge.close' || kind === 'sandbox.delete') {
+    const { cleanupTarget, consumeResult, consumeUnknown } = expectation;
+    return Object.freeze({
+      ...identity,
+      kind,
+      originPhysicalEpoch,
+      ...(cleanupTarget !== undefined ? { cleanupTarget: snapshotEffectData(cleanupTarget) } : {}),
+      ...(consumeResult !== undefined ? { consumeResult } : {}),
+      ...(consumeUnknown !== undefined ? { consumeUnknown } : {}),
+    });
+  }
+  return Object.freeze({
+    ...identity,
+    kind,
+    ...(imageSettlement !== undefined
+      ? { imageSettlement: snapshotEffectData(imageSettlement) }
+      : {}),
+  });
 }
 
 /** Captures effect data before authority or journal work can suspend admission. */
@@ -702,8 +763,8 @@ interface PendingEffectView {
   readonly deliveryDeadlineMonotonicMs?: number | undefined;
   readonly beforeDelivery?: NanoHostSessionEffectRequest['beforeDelivery'];
   readonly consumeResult?: NanoHostSessionEffectRequest['consumeResult'];
-  /** Original owner of the queued request methods. */
-  readonly callbackReceiver?: NanoHostSessionEffectRequest;
+  /** Original owner of queued or retained result methods. */
+  readonly callbackReceiver?: NanoHostSessionEffectRequest | NanoHostResultOnlyExpectation;
   readonly telemetryContext?: TelemetryContext | undefined;
   readonly fileExportAbandoned?: boolean;
   readonly collectionSignal?: AbortSignal;
@@ -756,7 +817,7 @@ type EffectOutcome =
 
 /** Process-local correlation shared by one bounded result-only expectation set. */
 interface NanoHostResultOnlyGroup {
-  readonly expectations: readonly NanoHostResultOnlyExpectation[];
+  readonly expectations: readonly CapturedResultOnlyExpectation[];
 }
 
 /** Joins only an exact cleanup slot whose original producer allowance has ended. */
@@ -1628,7 +1689,7 @@ export function createNanoHostSessionDispatch(
 
     expectResultOnly(originalExpectations) {
       pendingEffects.assertOpen();
-      const expectations = snapshotEffectData([...originalExpectations]);
+      const expectations = Object.freeze(originalExpectations.map(snapshotResultOnlyExpectation));
       if (
         expectations.length === 0 ||
         expectations.length > NANO_HOST_EFFECT_OPERATIONS.length ||
@@ -1640,9 +1701,6 @@ export function createNanoHostSessionDispatch(
         const create = expectation.kind === 'sandbox.create';
         const cleanupExpectation =
           expectation.kind === 'bridge.close' || expectation.kind === 'sandbox.delete';
-        if ((create || cleanupExpectation) !== (expectation.originPhysicalEpoch !== undefined)) {
-          throw new Error('NanoHost result-only physical Epoch origin is invalid.');
-        }
         if (
           create &&
           (expectations.length !== 1 || typeof expectation.consumeResult !== 'function')
@@ -1659,7 +1717,7 @@ export function createNanoHostSessionDispatch(
         }
       }
       const cleanupExpectations = expectations.filter(
-        (expectation): expectation is NanoHostCleanupResultOnlyExpectation =>
+        (expectation) =>
           expectation.kind === 'bridge.close' || expectation.kind === 'sandbox.delete'
       );
       if (
@@ -1866,7 +1924,7 @@ export function createNanoHostSessionDispatch(
                     pollingReadiness.runtimeTarget.identityId,
                     pollingReadiness.connectionGeneration
                   );
-                  await consumeUnknown().catch(() => undefined);
+                  await consumeUnknown.call(original?.callbackReceiver).catch(() => undefined);
                 }
               : undefined
           );
@@ -2497,7 +2555,7 @@ function readFirstWriteProof(proof: FirstWriteProof | undefined): FirstWriteDeci
 /** Reads the producer's bounded pre-write proof without changing an unavailable original. */
 async function prepareFirstWriteProof(
   prepare: NanoHostSessionEffectRequest['beforeDelivery'],
-  receiver: NanoHostSessionEffectRequest | undefined
+  receiver: PendingEffectView['callbackReceiver']
 ): Promise<ReadDecision<FirstWriteProof | undefined>> {
   try {
     const proof = await prepare?.call(receiver);
@@ -2722,7 +2780,7 @@ class CreateReceiptStore {
 
   /** Keeps cold registration possible without current readiness. */
   admitCold(
-    expectation: NanoHostCreateResultOnlyExpectation,
+    expectation: Extract<CapturedResultOnlyExpectation, { kind: 'sandbox.create' }>,
     group: NanoHostResultOnlyGroup,
     waiter: EffectWaiter
   ): void {
@@ -3387,7 +3445,7 @@ async function settleNanoHostCorrelatedResult(
         'NanoHost retained cleanup owner changed during consumption.'
       );
     requireCurrentReadiness(readiness);
-    await adopter.consumeResult?.(callerResult);
+    await adopter.consumeResult?.call(adopter.callbackReceiver, callerResult);
   }
   requireAuthoritativeSession(sessionAuthority, physicalConnection);
   if (!pendingEffects.owns(operation, pending))
@@ -3529,7 +3587,7 @@ class PendingEffectStore {
 
   /** Registers the original result-only correlation or adopts only the verified cleanup waiter. */
   register(
-    expectation: NanoHostResultOnlyExpectation,
+    expectation: CapturedResultOnlyExpectation,
     group: NanoHostResultOnlyGroup,
     waiter: EffectWaiter
   ): PendingEffectView {
@@ -3551,6 +3609,7 @@ class PendingEffectStore {
         originPhysicalEpoch: expectation.originPhysicalEpoch,
         imageSettlement: expectation.imageSettlement,
         consumeResult: 'consumeResult' in expectation ? expectation.consumeResult : undefined,
+        callbackReceiver: expectation.callbackReceiver,
         resultOnlyGroup: group,
         cleanupTarget: 'cleanupTarget' in expectation ? expectation.cleanupTarget : undefined,
       },

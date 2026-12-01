@@ -192,6 +192,9 @@ it.each([
   'review r2i cleanup sandbox.delete method',
   'review r2i cleanup bridge.close closure',
   'review r2i cleanup sandbox.delete closure',
+  'review r2k result-only cold receiver',
+  'review r2k result-only adopted receiver',
+  'review r2k result-only poll-first receiver',
   'review r2f direct import bytes array',
   'review r2f direct import bytes buffer',
   'claim changes after enqueue',
@@ -518,6 +521,94 @@ it.each([
       providerNativeId: 'native-id',
       storage,
     };
+    if (change.startsWith('review r2k result-only')) {
+      const requestId = createResult.requestId;
+      if (change.endsWith('cold receiver')) {
+        class CreateExpectation {
+          readonly kind = 'sandbox.create' as const;
+          readonly requestId = requestId;
+          readonly originPhysicalEpoch = physicalEpoch;
+          #receipts: unknown[] = [];
+
+          get receipts() {
+            return this.#receipts;
+          }
+
+          async consumeResult(result: Readonly<Record<string, unknown>>) {
+            this.#receipts.push(result);
+          }
+        }
+        const owner = new CreateExpectation();
+        const settlement = dispatch.expectResultOnly!([owner]);
+        void settlement.catch(() => undefined);
+        await dispatch.result(physical, 'sandbox.create', createResult);
+        await expect(settlement).resolves.toMatchObject({ kind: 'sandbox.create' });
+        expect(owner.receipts).toEqual([
+          expect.objectContaining({
+            sandboxId: createResult.sandboxId,
+            providerNativeId: 'native-id',
+          }),
+        ]);
+        return;
+      }
+
+      const runtime = nativeStorage.owner.readRuntimeTarget(targetId);
+      if (runtime.state !== 'ready' || !runtime.value)
+        throw new Error('Fixture RuntimeTarget is unavailable.');
+      class CleanupExpectation {
+        readonly kind = 'bridge.close' as const;
+        readonly requestId = requestId;
+        readonly originPhysicalEpoch = physicalEpoch;
+        readonly cleanupTarget = { ...runtime.value! };
+        #observations: unknown[] = [];
+
+        get observations() {
+          return this.#observations;
+        }
+
+        async consumeResult(result: Readonly<Record<string, unknown>>) {
+          this.#observations.push(result);
+        }
+
+        async consumeUnknown() {
+          this.#observations.push('unknown');
+        }
+      }
+      const expectation = new CleanupExpectation();
+      if (change.endsWith('poll-first receiver')) {
+        const settlement = dispatch.expectResultOnly!([expectation]).catch(
+          (error: unknown) => error
+        );
+        await expect(dispatch.poll(physical, 'storage.inspect')).rejects.toMatchObject({
+          status: 409,
+        });
+        await expect(settlement).resolves.toMatchObject({ status: 409 });
+        expect(expectation.observations).toEqual(['unknown']);
+        return;
+      }
+
+      const signal = new AbortController();
+      const consumeOriginal = vi.fn(async () => {});
+      const pending = dispatch.effect({
+        kind: 'bridge.close',
+        requestId,
+        input: { sandboxId: createResult.sandboxId, placement },
+        cleanupCarriage: { target: runtime.value, assertCurrent() {}, admit() {} },
+        signal: signal.signal,
+        consumeResult: consumeOriginal,
+      });
+      void pending.catch(() => undefined);
+      expect(await dispatch.poll(physical, 'bridge.close')).toMatchObject({ requestId });
+      signal.abort();
+      const settlement = dispatch.expectResultOnly!([expectation]);
+      void settlement.catch(() => undefined);
+      const result = { sandboxId: createResult.sandboxId, state: 'deleted' };
+      await dispatch.result(physical, 'bridge.close', { requestId, ...result });
+      await expect(settlement).resolves.toEqual({ kind: 'bridge.close', result });
+      expect(consumeOriginal).toHaveBeenCalledExactlyOnceWith(result);
+      expect(expectation.observations).toEqual([result]);
+      return;
+    }
     if (change.startsWith('review r2f direct import bytes')) {
       await nativeStorage.owner.writeStorageAttachment(
         { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
