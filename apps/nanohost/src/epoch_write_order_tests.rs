@@ -20,6 +20,8 @@ use super::{
     RuntimeEffectKind, WriterAbsenceProof,
 };
 use crate::environment_provider::LifecycleEffectError;
+#[cfg(target_os = "linux")]
+use crate::epoch_evidence::EXPORT_TIMEOUT;
 use crate::epoch_evidence::EpochEvidenceWriter;
 use crate::image_acquisition::{
     BuildDefinition, EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF, REGISTRY_BLOB_PAUSE,
@@ -177,6 +179,16 @@ fn install_skewed_monitor(
             }
         }));
     }
+    install_evidence_monitor(coordinator, root, members, evidence);
+}
+
+/// Installs the real monitor with a fixture-configured evidence writer.
+fn install_evidence_monitor(
+    coordinator: &mut EpochCoordinator,
+    root: &Path,
+    members: Vec<Child>,
+    evidence: EpochEvidenceWriter,
+) {
     coordinator.monitor = EpochMemberMonitor::start_with_namespaces(
         members,
         None,
@@ -1874,6 +1886,65 @@ async fn report_published_inside_the_shared_deadline_stays_complete() {
         "a report that was published inside the shared deadline lost its completeness"
     );
     assert_eq!(seen.names, 1, "the publication left its staged file");
+}
+
+/// Holds publication after the staged write, sync, and deadline check. Member termination must finish while publication is still held.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn report_staged_and_synced_inside_budget_stays_complete_after_termination_and_late_publish()
+{
+    let root = fresh_root("publish-after-termination");
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+    let mut evidence = EpochEvidenceWriter::new(root.join("reports")).unwrap();
+    let (staged_tx, staged_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    evidence.schedule_point = Some(Arc::new(move |point| {
+        if point == "before-evidence-publish" {
+            staged_tx.send(Instant::now()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap();
+        }
+    }));
+    let member = Command::new("sleep").arg("600").spawn().unwrap();
+    let process = PathBuf::from(format!("/proc/{}", member.id()));
+    install_evidence_monitor(&mut coordinator, &root, vec![member], evidence);
+    assert!(process.exists(), "the fixture member must be observable");
+    let requested = Instant::now();
+    coordinator
+        .fixture_invalidation_requester()
+        .send(Some(EpochFault::IdentityMismatch))
+        .expect("live monitor");
+    let staged = staged_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("staged and synced report");
+    assert!(staged.duration_since(requested) < EXPORT_TIMEOUT);
+    coordinator
+        .check_member_liveness()
+        .expect_err("the checkpoint must join the fence");
+    assert!(
+        !process.exists(),
+        "member termination must finish before publication"
+    );
+    assert_eq!(report_count(&root), 0, "publication must still be held");
+    // The first failure preceded staging. Holding for the budget from staging puts release past the actual deadline.
+    std::thread::sleep((staged + EXPORT_TIMEOUT).saturating_duration_since(Instant::now()));
+    release_tx.send(()).expect("evidence worker is still held");
+    assert!(
+        wait_until(Duration::from_secs(5), || report_count(&root) == 1),
+        "the released worker must publish one report"
+    );
+    let report = read_reports(&root).remove(0);
+    assert_eq!(
+        report["complete"], true,
+        "publication after the deadline changed staged completeness"
+    );
+    assert_eq!(names_below(&root.join("reports")).len(), 1);
+    drop(coordinator);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

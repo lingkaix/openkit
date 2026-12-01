@@ -1,5 +1,6 @@
 //! Bounded private evidence for Runtime Epoch invalidation and rebuild timing.
 
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
@@ -19,7 +20,9 @@ pub const REBUILD_FENCE_STARTED_PATH: &str = "/var/lib/openkit/nanohost/.rebuild
 /// Maximum encoded size of one report or disposition note.
 pub const MAX_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum time an export attempt may consume before it becomes incomplete.
+/// Budget from the first failure through completion of the staged write and sync.
+///
+/// Publication may finish after this budget and does not extend the fence.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Name suffix of an artifact that is written but not published. A file with this suffix is not a report or a note.
@@ -145,9 +148,9 @@ impl FromStr for AbsentEpochTrigger {
 pub struct EvidenceArtifact {
     /// Exact newly created artifact path inside the configured evidence root.
     pub path: PathBuf,
-    /// Whether export completed without reaching its size or time bound.
+    /// Whether the complete staged content was written and synced within the export bounds.
     ///
-    /// The time bound is read last after the artifact is written and synced, immediately before the one `rename` that publishes it.
+    /// Publication time has no effect on completeness.
     pub complete: bool,
 }
 
@@ -155,6 +158,10 @@ pub struct EvidenceArtifact {
 #[derive(Clone)]
 pub struct EpochEvidenceWriter {
     root: PathBuf,
+    /// Gives fixture writers the same final name to exercise publication collisions.
+    #[cfg(test)]
+    artifact_name_override: Option<String>,
+    /// Holds a fixture's staged export before the final time check.
     #[cfg(test)]
     before_publish: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Pauses only a fixture's measurement between its initial and final image observations.
@@ -179,6 +186,8 @@ impl EpochEvidenceWriter {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         Ok(Self {
             root,
+            #[cfg(test)]
+            artifact_name_override: None,
             #[cfg(test)]
             before_publish: None,
             #[cfg(test)]
@@ -206,7 +215,7 @@ impl EpochEvidenceWriter {
 
     /// Appends one bounded redacted report for a live-NanoHost invalidation.
     ///
-    /// `started` is the instant at which the caller began the export attempt.
+    /// `started` is the first failure instant recorded by the caller.
     ///
     /// # Errors
     ///
@@ -228,7 +237,7 @@ impl EpochEvidenceWriter {
 
     /// Appends one bounded prior-epoch note from observable host state.
     ///
-    /// `started` is the instant at which the caller began the export attempt.
+    /// `started` is the export start for the caller's observation of a prior Epoch's absence.
     ///
     /// # Errors
     ///
@@ -250,9 +259,9 @@ impl EpochEvidenceWriter {
 
     /// Encodes, stages, publishes, and prunes one owned evidence artifact.
     ///
-    /// The artifact is written and synced under a staged name, and one `rename` publishes it. The last read of the time bound is after that I/O and immediately before the `rename`. Thus an artifact whose export passed the bound is published as incomplete, and an artifact is never visible in part.
+    /// The writer checks the time bound after it writes and syncs the staged artifact. If the write or sync runs past the bound, the writer truncates the artifact and marks it incomplete.
     ///
-    /// Between the last read and the `rename` there is no I/O and no wait. A thread that is descheduled there across the bound publishes a complete artifact late, because no check in user space is atomic with a system call. A later read of the time could only correct an artifact that is already published, and the location is append-only.
+    /// One atomic rename publishes the staged bytes. A collision returns an error and preserves the existing artifact. The rename can finish after the fence ends.
     fn export(
         &mut self,
         kind: &str,
@@ -290,6 +299,8 @@ impl EpochEvidenceWriter {
         }
 
         let name = artifact_name(kind);
+        #[cfg(test)]
+        let name = self.artifact_name_override.clone().unwrap_or(name);
         let path = self.root.join(&name);
         let staged = self.root.join(format!("{name}{STAGED_SUFFIX}"));
         let mut file = OpenOptions::new()
@@ -311,7 +322,9 @@ impl EpochEvidenceWriter {
             file.set_len(truncated.len() as u64)?;
             file.sync_all()?;
         }
-        fs::rename(&staged, &path)?;
+        #[cfg(test)]
+        self.reach_schedule_point("before-evidence-publish");
+        publish_staged(&staged, &path)?;
         self.prune()?;
         Ok(EvidenceArtifact { path, complete })
     }
@@ -334,6 +347,31 @@ impl EpochEvidenceWriter {
             fs::remove_file(entry.path())?;
         }
         Ok(())
+    }
+}
+
+/// Gives the staged file its final name atomically and returns an error if that name exists.
+fn publish_staged(staged: &Path, path: &Path) -> io::Result<()> {
+    let staged = CString::new(staged.as_os_str().as_encoded_bytes())?;
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: Both paths are NUL-terminated and remain live for the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            staged.as_ptr(),
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: Both paths are NUL-terminated and remain live for the call.
+    let result = unsafe { libc::renamex_np(staged.as_ptr(), path.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -745,11 +783,55 @@ mod tests {
     use super::{
         AbsentEpochTrigger, EVIDENCE_ROOT, EXPORT_TIMEOUT, EpochEvidenceWriter,
         EpochInvalidationTrigger, MAX_ARTIFACT_BYTES, REBUILD_HARD_LIMIT, REBUILD_TARGET,
-        RETAINED_ARTIFACTS, RebuildMeasurement, artifact_sequence, measure_fence_to_ready,
-        observe_recovery_at, record_fence_started_at,
+        RETAINED_ARTIFACTS, RebuildMeasurement, artifact_name, artifact_sequence,
+        measure_fence_to_ready, observe_recovery_at, record_fence_started_at,
     };
 
     static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn publication_collision_refuses_the_second_writer_and_preserves_first_bytes() {
+        for kind in ["epoch-invalidation", "prior-epoch-disposition"] {
+            let root = std::env::temp_dir().join(format!(
+                "openkit-evidence-collision-{}",
+                uuid::Uuid::now_v7()
+            ));
+            let name = artifact_name(kind);
+            let export = |generation| {
+                let mut writer = EpochEvidenceWriter::new(root.clone()).unwrap();
+                writer.artifact_name_override = Some(name.clone());
+                let fields = &[("generation", generation)];
+                if kind == "epoch-invalidation" {
+                    writer.export_invalidation(
+                        EpochInvalidationTrigger::MemberExit,
+                        fields,
+                        Instant::now(),
+                    )
+                } else {
+                    writer.export_absent_disposition(
+                        AbsentEpochTrigger::NanoHostCrash,
+                        fields,
+                        Instant::now(),
+                    )
+                }
+            };
+            let original = export("1").expect("first publication");
+            assert_eq!(original.path, root.join(&name));
+            let first_bytes = fs::read(&original.path).unwrap();
+            let second = export("2");
+            let published_bytes = fs::read(&original.path).unwrap();
+            fs::remove_dir_all(root).unwrap();
+
+            assert_eq!(
+                published_bytes, first_bytes,
+                "{kind}: replaced earlier evidence"
+            );
+            assert_eq!(
+                second.expect_err("the second publication must fail").kind(),
+                std::io::ErrorKind::AlreadyExists,
+            );
+        }
+    }
 
     #[test]
     fn preserves_first_fence_timestamp_across_repeated_failure() {
