@@ -1,9 +1,24 @@
 import type { CoreClient, WorkspaceRecord } from '@openkit/core-client';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import type { ActorRef } from '@openkit/protocol';
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  type QueryClient,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
+import { useCallback } from 'react';
 import { useCoreClient } from '../../app/core-client';
-import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
+import { accountAdmissionKey } from '../account/session';
+import {
+  chatKeys,
+  useCurrentWorkspaceId,
+  useWorkspaceSummaries,
+  useWorkspaces,
+  type WorkspaceAdmission,
+} from '../chat/data';
+import { useWorkspaceStore } from '../workspace-store';
 import { projectSafeValue } from './secret-safe';
 
 /**
@@ -88,7 +103,7 @@ function wireSelectors(selectors: EvidenceSelectors) {
 }
 
 /** Re-export workspace selection for General settings. */
-export { useCurrentWorkspaceId, useWorkspaces };
+export { useCurrentWorkspaceId, useWorkspaceSummaries, useWorkspaces };
 
 /** Fixed provider-subscription inventory from `operations['provider-subscription.provider-list']`. */
 export type ProviderSubscriptionsPayload = Awaited<
@@ -1259,6 +1274,138 @@ export function useUsageAndAudit(workspaceId: string | null, selectors: Evidence
         }
       : undefined,
   };
+}
+
+/** Exact confirmed Workspace deletion command; `workspaceName` is presentation-only and is not sent. */
+export interface DeleteWorkspaceVariables {
+  workspaceId: string;
+  expectedRegistryRevision: number;
+  confirmation: string;
+  requestId: string;
+  workspaceName: string;
+}
+
+/** Exact original-identity deleted Workspace recovery command. */
+export interface RecoverDeletedWorkspaceVariables {
+  workspaceId: string;
+  deletionRequestId: string;
+  requestId: string;
+}
+
+/** Refreshes admission and detail projections whose registry lifecycle changed but remains active. */
+async function invalidateWorkspaceLifecycleQueries(
+  queryClient: QueryClient,
+  workspaceId: string
+): Promise<void> {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: accountAdmissionKey }),
+    queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }),
+    queryClient.invalidateQueries({ queryKey: settingsKeys.workspace(workspaceId) }),
+  ]);
+}
+
+type WorkspaceListResult = Awaited<ReturnType<CoreClient['operations']['workspace.list']>>;
+
+/** Stops every read whose settled response could republish a Workspace lifecycle transition. */
+async function cancelWorkspaceLifecycleReads(
+  queryClient: QueryClient,
+  workspaceId: string
+): Promise<void> {
+  await Promise.all([
+    queryClient.cancelQueries({ exact: true, queryKey: settingsKeys.workspace(workspaceId) }),
+    queryClient.cancelQueries({ exact: true, queryKey: accountAdmissionKey }),
+    queryClient.cancelQueries({ exact: true, queryKey: chatKeys.workspaces }),
+  ]);
+}
+
+/** Removes one no-longer-active Workspace from admission and both discovery projections. */
+function dropWorkspaceFromDiscovery(queryClient: QueryClient, workspaceId: string): void {
+  queryClient.setQueryData<WorkspaceListResult>(accountAdmissionKey, (current) =>
+    current ? { items: current.items.filter((item) => item.workspace.id !== workspaceId) } : current
+  );
+  queryClient.setQueryData<WorkspaceRecord[]>(chatKeys.workspaces, (current) =>
+    current?.filter((workspace) => workspace.id !== workspaceId)
+  );
+  queryClient.setQueryData<WorkspaceAdmission[]>(chatKeys.workspaceSummaries, (current) =>
+    current?.filter((item) => item.workspace.id !== workspaceId)
+  );
+}
+
+/** Settles a deletion-phase registry transition before discovery is read again. */
+async function settleWorkspaceDeletion(
+  queryClient: QueryClient,
+  workspaceId: string
+): Promise<void> {
+  await cancelWorkspaceLifecycleReads(queryClient, workspaceId);
+  // The detail row is now a tombstone. Remove it without invalidating: invalidation would
+  // immediately send workspace.read for the deleted identity while this screen is mounted.
+  queryClient.removeQueries({ exact: true, queryKey: settingsKeys.workspace(workspaceId) });
+  if (useWorkspaceStore.getState().currentWorkspaceId === workspaceId) {
+    useWorkspaceStore.getState().setCurrentWorkspaceId(null);
+  }
+  dropWorkspaceFromDiscovery(queryClient, workspaceId);
+  await queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
+}
+
+/** Refreshes discovery before the recovered Workspace becomes the explicit selection. */
+async function settleWorkspaceRecovery(
+  queryClient: QueryClient,
+  workspaceId: string
+): Promise<void> {
+  await cancelWorkspaceLifecycleReads(queryClient, workspaceId);
+  await queryClient.invalidateQueries({ exact: true, queryKey: accountAdmissionKey });
+  queryClient.removeQueries({ exact: true, queryKey: settingsKeys.workspace(workspaceId) });
+  await queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
+  useWorkspaceStore.getState().setCurrentWorkspaceId(workspaceId);
+}
+
+/** Refreshes the Workspace discovery read that owns registry revisions for lifecycle confirmation. */
+export function useRefreshWorkspaceDiscovery() {
+  const queryClient = useQueryClient();
+  return useCallback(async () => {
+    await queryClient.cancelQueries({ exact: true, queryKey: chatKeys.workspaces });
+    await queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
+  }, [queryClient]);
+}
+
+/**
+ * Starts or resumes the exact confirmed deletion recorded in the mutation variables.
+ *
+ * Workspace discovery has no tombstone projection, so the outcome stays in this mutation
+ * while discovery refreshes. The Settings surface keeps the deletion request identity from
+ * the same variables for the only Web recovery entry point.
+ */
+export function useDeleteWorkspace() {
+  const client = useCoreClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: ({ workspaceName: _workspaceName, ...request }: DeleteWorkspaceVariables) =>
+      client.operations['workspace.delete'](request),
+    onSuccess: (result, variables) => {
+      if (result.deletion.status === 'active') {
+        void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
+      } else {
+        void settleWorkspaceDeletion(queryClient, variables.workspaceId);
+      }
+    },
+  });
+}
+
+/** Restores the original deleted Workspace through its exact deletion request identity. */
+export function useRecoverDeletedWorkspace() {
+  const client = useCoreClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: (request: RecoverDeletedWorkspaceVariables) =>
+      client.operations['workspace.deleted-recover'](request),
+    onSuccess: (report, variables) => {
+      if (report.disposition === 'restored' && report.nextAction === 'none') {
+        void settleWorkspaceRecovery(queryClient, variables.workspaceId);
+      }
+    },
+  });
 }
 
 /** Update the active workspace display name from General settings. */
