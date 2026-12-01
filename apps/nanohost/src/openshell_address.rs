@@ -51,7 +51,7 @@ pub(crate) struct IncarnationRow<'a> {
 }
 
 /// A borrowed recipient projection of A4's existing placement record, not a new record or grant.
-/// The source shape is WorkerStoragePlacementRecord in NanoCore's worker-storage-binding-codecs.ts.
+/// The source shape is WorkerStoragePlacementRecord in NanoCore's worker-storage-binding-records.ts.
 /// Transport authentication and lifecycle admission remain the carriage owner's responsibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // The product carriage remains staged until the paired A2 input is supplied.

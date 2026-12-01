@@ -623,7 +623,11 @@ impl PersistentVolumeStore {
         };
         // The trailing dot makes private-directory checks inspect the held directory, not the procfs link.
         let association = Self::attachment_root_path(&approved).join(".");
-        self.ensure_attachment_store(&root)?;
+        if existing_association {
+            self.ensure_attachment_store(&root)?;
+        } else {
+            self.ensure_attachment_store_after_mutation(&root)?;
+        }
         if metadata.storage_ref != request.storage_ref
             || metadata.scope_digest != request.scope_digest
             || metadata.uid != layout.uid
@@ -689,7 +693,7 @@ impl PersistentVolumeStore {
                 .targets
                 .sort_by(|left, right| left.target.cmp(&right.target));
             self.write_metadata(&association, &metadata)?;
-            self.ensure_attachment_store(&root)?;
+            self.ensure_attachment_store_after_mutation(&root)?;
             self.seed_target(
                 &association,
                 &public_association,
@@ -735,7 +739,7 @@ impl PersistentVolumeStore {
         self.write_metadata(&association, &metadata)?;
         #[cfg(test)]
         self.swap_attachment_root(AttachSwapPoint::BeforeMountReturn)?;
-        self.ensure_attachment_store(&root)?;
+        self.ensure_attachment_store_after_mutation(&root)?;
         let mounts = request
             .targets
             .iter()
@@ -756,11 +760,11 @@ impl PersistentVolumeStore {
                     return Err("persistent storage target unavailable".into());
                 }
                 let exported = fs::symlink_metadata(&source).map_err(|_| {
-                    StorageAttachError::Refused(StorageAttachRefusal::LookupUnavailable)
+                    StorageAttachError::Storage("persistent storage lookup unavailable")
                 })?;
                 if (expected.dev(), expected.ino()) != (exported.dev(), exported.ino()) {
-                    return Err(StorageAttachError::Refused(
-                        StorageAttachRefusal::LookupUnavailable,
+                    return Err(StorageAttachError::Storage(
+                        "persistent storage lookup unavailable",
                     ));
                 }
                 Ok(StorageMount {
@@ -774,7 +778,7 @@ impl PersistentVolumeStore {
                 })
             })
             .collect::<Result<Vec<_>, StorageAttachError>>()?;
-        self.ensure_attachment_store(&root)?;
+        self.ensure_attachment_store_after_mutation(&root)?;
         Ok(mounts)
     }
 
@@ -1504,6 +1508,20 @@ impl PersistentVolumeStore {
     /// Resolves attachment work paths through the still-open checked directory, never self.root.
     fn attachment_root_path(root: &File) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd()))
+    }
+
+    /// A post-publication identity loss makes the attachment outcome unknown, never a pre-mutation refusal.
+    fn ensure_attachment_store_after_mutation(
+        &self,
+        root: &File,
+    ) -> Result<(), StorageAttachError> {
+        self.ensure_attachment_store(root)
+            .map_err(|error| match error {
+                StorageAttachError::Refused(StorageAttachRefusal::LookupUnavailable) => {
+                    StorageAttachError::Storage("persistent storage lookup unavailable")
+                }
+                other => other,
+            })
     }
 
     /// Refuses fixed-path delivery once it no longer denotes the checked store.
@@ -4417,8 +4435,8 @@ pub(crate) mod tests {
         assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
         assert_eq!(
             outcome,
-            Err(StorageAttachError::Refused(
-                StorageAttachRefusal::LookupUnavailable
+            Err(StorageAttachError::Storage(
+                "persistent storage lookup unavailable"
             ))
         );
         assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 1);

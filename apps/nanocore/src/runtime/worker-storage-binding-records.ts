@@ -1093,7 +1093,6 @@ export function reserveWorkerStorageAttachment(
     }
     const plan = projectWorkerStorageReservation(binding, input.layout);
     const generation = plan.storage.attachmentGeneration;
-    const _workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
     const nextLayout = plan.layout;
     const nextTargets = plan.targets;
     const contributor = prepareWorkerStorageContributor(binding, input, now, generation);

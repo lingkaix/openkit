@@ -97,6 +97,7 @@ fn is_definite_create_failure(command: &PolledEffectCommand, error: &str) -> boo
         && matches!(
             error,
             epoch_coordinator::SANDBOX_CREATE_CLEANUP_PROVED_FAILURE
+                | epoch_coordinator::SANDBOX_CREATE_PRE_MUTATION_STORAGE_REFUSAL
                 | "sandbox original storage binding refused"
         )
 }
@@ -505,8 +506,10 @@ fn check_original_create(
         Sha256::digest(canonical_create_payload(&serde_json::Value::Object(payload))?.as_bytes())
     );
     let storage = command.input.get("storage").ok_or(refused)?;
-    if original.scope.host_epoch != coordinator.physical_epoch()
-        || original.release_proof_ref.is_some()
+    if original.scope.host_epoch != coordinator.physical_epoch() {
+        return Err(crate::epoch_coordinator::STORAGE_WRITE_EPOCH_FENCED);
+    }
+    if original.release_proof_ref.is_some()
         || original.native_id.is_some()
         || original.create_operation != command.request_id
         || request_id.as_ref().and_then(serde_json::Value::as_str)
@@ -2455,6 +2458,212 @@ mod tests {
                     }
                 });
         });
+    }
+
+    #[test]
+    fn epoch_fence_refusal_is_not_a_definite_create_failure() {
+        let command = crate::nanocore_session::PolledEffectCommand {
+            kind: super::RuntimeEffectKind::CreateSandbox,
+            request_id: "a".repeat(64),
+            input: serde_json::json!({}),
+            file_data: None,
+            admission_failure: None,
+            trace_context: opentelemetry::Context::new(),
+        };
+        assert!(!super::is_definite_create_failure(
+            &command,
+            crate::epoch_coordinator::STORAGE_WRITE_EPOCH_FENCED
+        ));
+        assert!(super::is_definite_create_failure(
+            &command,
+            crate::epoch_coordinator::SANDBOX_CREATE_PRE_MUTATION_STORAGE_REFUSAL
+        ));
+    }
+
+    /// A pre-mutation storage refusal is request-local Create failure, not an outer-session failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_mutation_storage_refusal_settles_create_without_session_abort() {
+        use crate::epoch_coordinator::EpochFault;
+        use crate::openshell_client::tests::ProviderTlsFixture;
+        use sha2::{Digest, Sha256};
+        use tokio::net::TcpListener;
+
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-premutation-refusal-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inputs =
+            loopback_session_inputs(&root, &format!("http://{}", listener.local_addr().unwrap()));
+        let (mut coordinator, _) =
+            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
+        let layout = crate::persistent_volume::tests::stored_layout();
+        coordinator.fixture_storage_layout = Some(layout.clone());
+        coordinator.fixture_invalidation_reports(&root);
+        let members = coordinator.fixture_invalidation_requester();
+
+        let tls = ProviderTlsFixture::new();
+        let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef";
+        let operation_id = "a".repeat(64);
+        let attempt_id = "attempt_019af584-1234-7abc-8123-456789abcdef";
+        let address = "nh-keplbp5c6sa3ohuf";
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
+        let mut command = fixture
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "sandbox.create")
+            .unwrap()["command"]
+            .clone();
+        command.as_object_mut().unwrap().remove("sandboxId");
+        command["leaseId"] = attempt_id.into();
+        command["storage"] = serde_json::json!({
+            "storageRef": storage_ref,
+            "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+            "attachmentGeneration": 2,
+            "layoutDigest": layout.layout_digest(),
+            "targets": [{"target": "/workspace", "volumeRef": format!("{storage_ref}-volume")}]
+        });
+        let mut payload = command.as_object().unwrap().clone();
+        payload.remove("requestId");
+        let digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(
+                super::canonical_create_payload(&serde_json::Value::Object(payload))
+                    .unwrap()
+                    .as_bytes()
+            )
+        );
+        let record = serde_json::json!({
+            "schemaVersion": 1,
+            "sandboxRuntimeId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
+            "runtimeTargetId": "original-target",
+            "originHostEpochId": coordinator.physical_epoch(),
+            "storageRef": storage_ref,
+            "writerGeneration": 2,
+            "providerGatewayRef": tls.gateway_ref,
+            "providerWorkspace": "default",
+            "providerAddress": address,
+            "providerMappingVersion": 1,
+            "createAttemptId": attempt_id,
+            "createOperationId": operation_id,
+            "createPayloadDigest": digest,
+            "createPrincipalRef": tls.principal_ref,
+            "createDeadline": "2099-01-01T00:00:00Z",
+            "providerRequestUuid": null,
+            "providerNativeId": null,
+            "releaseProofRef": null,
+        });
+        let receiver = tls
+            .receiver("incarnation-owned", Some(record.clone()))
+            .await;
+        let mut client = tls.provider("default");
+        tls.connect(&mut client, &receiver).await.unwrap();
+        client.provider_readiness().await.unwrap();
+        coordinator.fixture_bound_gateway(client);
+        command["requestId"] = operation_id.clone().into();
+        command["placement"] = record;
+
+        let (continued_tx, continued_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let mut command_issued = false;
+            let mut result_seen = false;
+            let mut continued = Some(continued_tx);
+            while let Some(request) = connection.accept().await {
+                let (request, mut respond) = request.unwrap();
+                let path = request.uri().path().to_string();
+                let mut body = request.into_body();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                    bytes.extend_from_slice(&chunk);
+                }
+                let payload = if path.ends_with("/session/admit") {
+                    Some(serde_json::json!({
+                        "connectionGeneration": 1, "deploymentId": "deployment-main",
+                        "identityId": "host_00000000-0000-7001-8000-000000000001",
+                        "mayCarryWork": true, "role": "authoritative"
+                    }))
+                } else if path.ends_with("/sandbox.create/result") {
+                    assert!(!result_seen, "exactly one failed-create result");
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                        serde_json::json!({"requestId": operation_id, "failureCode": "effect_failed"})
+                    );
+                    result_seen = true;
+                    None
+                } else if path.ends_with("/sandbox.create") && !command_issued {
+                    command_issued = true;
+                    Some(command.clone())
+                } else {
+                    if result_seen
+                        && path.starts_with("/api/nanohost/transport/effects/")
+                        && !path.ends_with("/result")
+                        && let Some(tx) = continued.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    None
+                };
+                let response = http::Response::builder()
+                    .status(if payload.is_some() { 200 } else { 204 })
+                    .header(
+                        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
+                        crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                    )
+                    .body(())
+                    .unwrap();
+                let mut stream = respond.send_response(response, payload.is_none()).unwrap();
+                if let Some(payload) = payload {
+                    stream
+                        .send_data(
+                            bytes::Bytes::from(serde_json::to_vec(&payload).unwrap()),
+                            true,
+                        )
+                        .unwrap();
+                }
+            }
+        });
+
+        let host = super::run_sessions(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(host);
+        tokio::select! {
+            biased;
+            result = &mut host => {
+                let failure = result.unwrap_err();
+                panic!("pre-mutation storage refusal aborted the outer session: {failure}");
+            }
+            continued = tokio::time::timeout(Duration::from_secs(30), continued_rx) => {
+                continued.expect("continued poll deadline").unwrap();
+            }
+        }
+        assert!(!root.join("fence-started").exists());
+        members.send(Some(EpochFault::MemberExited(None))).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), &mut host).await;
+        peer.abort();
+        receiver.peer.abort();
+        match peer.await {
+            Ok(()) => {}
+            Err(error) if error.is_cancelled() => {}
+            Err(error) => panic!("Core peer assertion failed: {error}"),
+        }
+        let failure = outcome.unwrap().unwrap_err();
+        let NanoHostRunFailure::OuterSession(failure) = failure else {
+            panic!("outer failure expected")
+        };
+        assert_eq!(failure.reason(), "nanohost epoch member failed");
+        assert!(root.join("fence-started").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A clean seed refusal settles once and continues; cleanup uncertainty still fences the Host.

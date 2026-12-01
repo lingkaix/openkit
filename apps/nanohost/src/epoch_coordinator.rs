@@ -74,6 +74,13 @@ pub(crate) const REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE: &str =
 pub(crate) const SANDBOX_CREATE_CLEANUP_PROVED_FAILURE: &str =
     "sandbox.create failed after proved Sandbox cleanup";
 
+/// The Create request never entered storage mutation when the volume owner returned its bounded pre-mutation refusal.
+pub(crate) const SANDBOX_CREATE_PRE_MUTATION_STORAGE_REFUSAL: &str =
+    "sandbox create pre-mutation storage refused";
+
+/// A stale, replaced or fenced Epoch cannot prove the original Create outcome.
+pub(crate) const STORAGE_WRITE_EPOCH_FENCED: &str = "storage write epoch fenced";
+
 /// Last successful readiness observation, used only by private forensic reports.
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -2677,7 +2684,7 @@ impl EpochCoordinator {
     /// Proves that this accepted command still belongs to an unfenced Epoch before a retained write.
     fn require_live_epoch_for_storage_write(&self) -> Result<(), &'static str> {
         if self.monitor.member_failure_signal.observed_failed() {
-            return Err("sandbox original storage binding refused");
+            return Err(STORAGE_WRITE_EPOCH_FENCED);
         }
         Ok(())
     }
@@ -2693,8 +2700,10 @@ impl EpochCoordinator {
     ) -> Result<Vec<StorageMount>, &'static str> {
         // Pin the original claim before image inspection, directory creation or retained writes.
         // This check grants no first-materialization or release permission.
-        if original.scope.host_epoch != self.physical_epoch()
-            || original.storage_ref != request.storage_ref
+        if original.scope.host_epoch != self.physical_epoch() {
+            return Err(STORAGE_WRITE_EPOCH_FENCED);
+        }
+        if original.storage_ref != request.storage_ref
             || original.writer_generation != request.attachment_generation
         {
             return Err("sandbox original storage binding refused");
@@ -2716,7 +2725,12 @@ impl EpochCoordinator {
         let mounts = self
             .persistent_volumes
             .attach(sandbox_id, request, &layout, admission)
-            .map_err(crate::persistent_volume::StorageAttachError::message)?;
+            .map_err(|error| match error {
+                crate::persistent_volume::StorageAttachError::Refused(_) => {
+                    SANDBOX_CREATE_PRE_MUTATION_STORAGE_REFUSAL
+                }
+                crate::persistent_volume::StorageAttachError::Storage(_) => error.message(),
+            })?;
         #[cfg(test)]
         if self.fixture_storage_layout.is_some() {
             let mut mounts = mounts;
@@ -5279,10 +5293,7 @@ mod tests {
             before,
             "stale epoch must not create an association or seed directory"
         );
-        assert_eq!(
-            result.unwrap_err(),
-            "sandbox original storage binding refused"
-        );
+        assert_eq!(result.unwrap_err(), super::STORAGE_WRITE_EPOCH_FENCED);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5335,10 +5346,7 @@ mod tests {
             std::fs::read(association.join("identity.json")).unwrap(),
             before
         );
-        assert_eq!(
-            outcome.unwrap_err(),
-            "sandbox original storage binding refused"
-        );
+        assert_eq!(outcome.unwrap_err(), super::STORAGE_WRITE_EPOCH_FENCED);
         let current = record(coordinator.physical_epoch());
         let current = crate::openshell_address::OriginalPlacement::from_record(&current).unwrap();
         assert!(
@@ -5415,10 +5423,7 @@ mod tests {
             "same-Epoch fence must leave retained metadata unchanged"
         );
         assert_eq!(std::fs::read(sentinel).unwrap(), b"retained worker bytes");
-        assert_eq!(
-            outcome.unwrap_err(),
-            "sandbox original storage binding refused"
-        );
+        assert_eq!(outcome.unwrap_err(), super::STORAGE_WRITE_EPOCH_FENCED);
         drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5451,10 +5456,7 @@ mod tests {
         assert!(root.join("fence-started").exists());
         assert!(coordinator.member_failure_signal().observed_failed());
         let outcome = coordinator.purge_storage(storage_ref, 1);
-        assert_eq!(
-            outcome.unwrap_err(),
-            "sandbox original storage binding refused"
-        );
+        assert_eq!(outcome.unwrap_err(), super::STORAGE_WRITE_EPOCH_FENCED);
         assert_eq!(
             std::fs::read(&metadata).unwrap(),
             before,
