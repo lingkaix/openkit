@@ -1415,6 +1415,36 @@ pub(crate) struct MemberFailureSignal {
 /// The budget starts at the first failure and is never restarted. The remaining part stays with the marker and the report.
 const WRITE_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
+/// The first failure of one Epoch: the one time that every step of its fence measures from.
+///
+/// It is taken once, where the failure is decided. The write drain, the marker, the report and the member termination all use it. No later step takes a new start time, so a thread that starts late or resumes late gets only what is left of the one [`EXPORT_TIMEOUT`] budget.
+#[derive(Clone, Copy)]
+struct FirstFailure {
+    /// Wall-clock time that the fence-started marker records.
+    at: SystemTime,
+    /// Monotonic start of the one budget.
+    started: Instant,
+}
+
+impl FirstFailure {
+    fn now() -> Self {
+        Self {
+            at: SystemTime::now(),
+            started: Instant::now(),
+        }
+    }
+
+    /// Absolute end of the write drain: the first [`WRITE_DRAIN_LIMIT`] of the budget.
+    fn drain_deadline(&self) -> Instant {
+        self.started + WRITE_DRAIN_LIMIT
+    }
+
+    /// Time left until the absolute end of the budget, at which the members are terminated.
+    fn left(&self) -> Duration {
+        EXPORT_TIMEOUT.saturating_sub(self.started.elapsed())
+    }
+}
+
 /// One registered Epoch-initiated write that `fail` did not precede.
 ///
 /// The owner operation holds it across all of its writes, child work and failure cleanup, and ends it by drop. An SDK-carried write ends only at its terminal receipt or at the loss of that receipt. A lost receipt leaves the remote result unknown: the holder then enters the fence, which stops the members and never releases the original writer.
@@ -1452,16 +1482,20 @@ impl MemberFailureSignal {
     }
 
     /// Publishes the failure, which closes new write registrations, and wakes the waiters.
-    fn fail(&self) {
-        {
+    ///
+    /// Returns the time of this decision, taken while the gate is held. The caller's fence measures every step from it.
+    fn fail(&self) -> FirstFailure {
+        let first = {
             let _gate = self
                 .commit_gate
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             self.epoch.fetch_add(1, Ordering::Release);
             self.failed.store(true, Ordering::Release);
-        }
+            FirstFailure::now()
+        };
         self.notify.notify_waiters();
+        first
     }
 
     pub(crate) fn is_failed(&self) -> bool {
@@ -1880,7 +1914,9 @@ impl EpochMemberMonitor {
                         .unwrap_or_else(|| invalidation_trigger(fault)),
                 };
                 let fault = observed.fault();
-                worker_signal.fail();
+                let first = worker_signal.fail();
+                #[cfg(test)]
+                evidence.reach_schedule_point("monitor-after-fail");
                 fence_initiated(
                     &evidence,
                     &mut children.children,
@@ -1889,6 +1925,7 @@ impl EpochMemberMonitor {
                     fence_started_path,
                     &observed_readiness,
                     inventory,
+                    first,
                     Some(&worker_signal),
                 );
                 let _ = failure_tx.send(fault);
@@ -2524,7 +2561,7 @@ impl EpochCoordinator {
     ///
     /// # Errors
     ///
-    /// Refuses, with the proof and every writer kept, when this successor Epoch has already failed.
+    /// Refuses, with the proof and every writer kept, when this successor Epoch has already failed. That refusal is not a readiness result: the caller asks the liveness checkpoint, which returns the member fault.
     pub(crate) fn release_renewed_writers(&mut self) -> Result<(), &'static str> {
         if let Some(proof) = &self.renewed_writer_proof {
             // The successor registers in its own Epoch. The renewal proof stays the release authority.
@@ -2776,6 +2813,16 @@ impl EpochCoordinator {
             .member_failure_signal
             .register_write()
             .map_err(|()| "sandbox original storage binding refused")
+    }
+
+    /// Registers one Image Store command of this Epoch, unless its Epoch has already failed.
+    ///
+    /// A successor Epoch reads the Image Store. One registration covers every Store operation of the command: admission, publication of the staged archive, the final archive and the index, removal of content that failed verification, build-parent verification and the final import. The Store's root lock orders Store operations against each other. It does not order them against the fence, so it stays as it is. Administrator Store operations run outside every Epoch and do not register.
+    fn register_image_write(&self, refused: &'static str) -> Result<EpochWrite, &'static str> {
+        self.monitor
+            .member_failure_signal
+            .register_write()
+            .map_err(|()| refused)
     }
 
     /// Verifies the selected image and prepares one exact retained attachment.
@@ -3440,6 +3487,7 @@ impl EpochCoordinator {
     ///
     /// Returns an attempt-local failure without registry fallback for a local
     /// digest or treating validation as successful acquisition evidence.
+    /// Refuses before the first Image Store operation when this Epoch has failed.
     pub fn acquire_image(
         &mut self,
         request_id: &str,
@@ -3447,6 +3495,8 @@ impl EpochCoordinator {
     ) -> Result<ImageEffectEvidence, &'static str> {
         let request = ImageEffectRequest::reference(request_id, reference);
         request.validate().map_err(|_| "image.acquire rejected")?;
+        // The first Store operation can already write: a verifying read removes content that fails its digest.
+        let _write = self.register_image_write("image.acquire refused by failed epoch")?;
         let acquired_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "image.acquire clock unavailable")?
@@ -3489,6 +3539,7 @@ impl EpochCoordinator {
     /// Returns an attempt-local validation, capability, build, store, or import
     /// failure. The fixed registry bootstrap set is not projected into sandbox
     /// or ordinary Dockerfile `RUN` authority.
+    /// Refuses before the build and before the first Image Store operation when this Epoch has failed.
     pub fn execute_image_build(
         &mut self,
         request_id: &str,
@@ -3530,6 +3581,8 @@ impl EpochCoordinator {
             arguments_digest,
         );
         request.validate().map_err(|_| "image.build rejected")?;
+        // Build-parent verification, admission of the result and the final import all operate on the Store.
+        let _write = self.register_image_write("image.build refused by failed epoch")?;
         let registries = BTreeSet::from(["docker.io".to_string(), "ghcr.io".to_string()]);
         let build_root = self
             .run_root
@@ -4050,6 +4103,8 @@ fn fence_startup_failure(
     fence_started_path: PathBuf,
     readiness: &AtomicU8,
 ) {
+    // No failure signal exists before startup completes. This call is the failure decision.
+    let first = FirstFailure::now();
     let inventory = children
         .iter_mut()
         .enumerate()
@@ -4064,6 +4119,7 @@ fn fence_startup_failure(
         fence_started_path,
         readiness,
         inventory,
+        first,
         None,
     );
 }
@@ -4095,7 +4151,9 @@ pub(crate) fn fixture_startup_failure(
 
 /// Starts exactly one bounded invalidation export before fencing owned children.
 ///
-/// `writes` is the failed Epoch's signal. Its registered writes get at most [`WRITE_DRAIN_LIMIT`] to end before the marker and the report. That wait runs inside the one [`EXPORT_TIMEOUT`] budget, which starts once and is not restarted. If the wait reaches its limit, the marker still records the first failure time, the one report is still tried, and the members are terminated at the same hard bound. A write that is still registered then has no proved end.
+/// `first` is the failure decision. It is the only start time of this fence: the one [`EXPORT_TIMEOUT`] budget runs from it and ends at one absolute time. This function and its worker take no other start time, so a late start of either thread shortens its own share and never moves that end.
+///
+/// `writes` is the failed Epoch's signal. Its registered writes get at most the first [`WRITE_DRAIN_LIMIT`] of the budget to end before the marker and the report. If that wait reaches its limit, the marker still records the first failure time, the one report is still tried, and the members are terminated at the same absolute end. A write that is still registered then has no proved end.
 #[allow(clippy::too_many_arguments)] // Each argument is one distinct fact of this single fence owner.
 fn fence_initiated(
     evidence: &EpochEvidenceWriter,
@@ -4105,6 +4163,7 @@ fn fence_initiated(
     fence_started_path: PathBuf,
     readiness: &AtomicU8,
     mut inventory: Vec<MemberInventory>,
+    first: FirstFailure,
     writes: Option<&MemberFailureSignal>,
 ) {
     for (member, child) in inventory.iter_mut().zip(children.iter_mut()) {
@@ -4115,14 +4174,14 @@ fn fence_initiated(
     let readiness = ReadinessProof::report_value(readiness);
     let writes = writes.cloned();
     let (completed_tx, completed_rx) = mpsc::sync_channel(1);
-    let fence_started = SystemTime::now();
     let worker = catch_unwind(AssertUnwindSafe(|| {
         thread::spawn(move || {
-            let started = Instant::now();
+            #[cfg(test)]
+            writer.reach_schedule_point("evidence-worker-start");
             if let Some(writes) = &writes {
-                writes.drain_writes(started + WRITE_DRAIN_LIMIT);
+                writes.drain_writes(first.drain_deadline());
             }
-            let _ = record_fence_started_at(&fence_started_path, fence_started);
+            let _ = record_fence_started_at(&fence_started_path, first.at);
             let mut fields = invalidation_report_fields(&fault);
             fields.push(("readiness", readiness));
             let mut members = Vec::with_capacity(inventory.len());
@@ -4138,12 +4197,12 @@ fn fence_initiated(
                 .iter()
                 .map(|(name, value)| (*name, value.as_str()))
                 .collect::<Vec<_>>();
-            let _ = writer.export_invalidation(trigger, &field_refs, started);
+            let _ = writer.export_invalidation(trigger, &field_refs, first.started);
             let _ = completed_tx.send(());
         })
     }));
     if let Ok(_worker) = worker {
-        let _ = completed_rx.recv_timeout(EXPORT_TIMEOUT);
+        let _ = completed_rx.recv_timeout(first.left());
     }
     terminate_children(children);
 }
@@ -8923,7 +8982,8 @@ mod tests {
                     worker,
                     worker_body.and_then(|body| body.find("record_fence_started(").or_else(|| body.find("record_fence_started_at("))),
                     worker_body.and_then(|body| body.find("export_invalidation(")),
-                    boundary.find("recv_timeout(EXPORT_TIMEOUT)"),
+                    // The hard bound is the time left of the one budget that starts at the first failure.
+                    boundary.find("recv_timeout(first.left())"),
                     boundary.find("terminate_children("),
                 ),
                 (Some(worker), Some(marker), Some(export), Some(hard), Some(fence))
@@ -8941,6 +9001,9 @@ mod tests {
         if !all_fences_bounded {
             correction_gaps
                 .push("export I/O is not isolated behind the hard two-second return bound");
+        }
+        if running_fence.contains("Instant::now()") || running_fence.contains("SystemTime::now()") {
+            correction_gaps.push("the fence or its worker takes a second start time");
         }
         assert!(
             correction_gaps.is_empty(),

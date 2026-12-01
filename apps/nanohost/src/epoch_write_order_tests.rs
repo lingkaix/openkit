@@ -2,9 +2,9 @@
 //!
 //! Every test calls a real owner entry of the coordinator and uses the production member monitor. SDK-carried writes use the real SDK client against the fixture Gateway peer. A fixture owns only paths, child processes and that peer.
 //!
-//! The tests have four groups. The first lets `fail` come first and then tries each registered write; a healthy control must reach the same write. The second holds a registered write in flight and fails the real monitor. The third holds the terminal receipt of an SDK import. The fourth returns a refused Create to the liveness checkpoint while the fence is in progress.
+//! The tests have four groups. The first lets `fail` come first and then tries each registered write; a healthy control must reach the same write. The second holds a registered write in flight and fails the real monitor. The third holds the terminal receipt of an SDK import, also with a late evidence worker and a late monitor. The fourth returns a refused operation to the liveness checkpoint: a Create while the fence is in progress, and a writer release after the readiness acknowledgement.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -21,6 +21,12 @@ use super::{
 };
 use crate::environment_provider::LifecycleEffectError;
 use crate::epoch_evidence::EpochEvidenceWriter;
+use crate::image_acquisition::{
+    BuildDefinition, EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF, REGISTRY_BLOB_PAUSE,
+    REGISTRY_TEST_LOCK, clear_registry_fixture, install_registry_fixture, oci_manifest_digest,
+    test_oci_archive,
+};
+use crate::image_store::StoreLineage;
 use crate::openshell_address::OriginalPlacement;
 use crate::openshell_client::tests::{
     CreateGatewayFixture, ProviderTlsFixture, on_create_fixture_stack,
@@ -36,6 +42,8 @@ use crate::workspace_collect::{WorkspaceCollectDelivery, execute_collect, pause_
 const STORAGE_REF: &str = "wst_019af584-1234-7abc-8123-456789abcdef";
 const ADDRESS: &str = "nh-keplbp5c6sa3ohuf";
 const REFUSED: &str = "sandbox original storage binding refused";
+const IMAGE_ACQUIRE_REFUSED: &str = "image.acquire refused by failed epoch";
+const IMAGE_BUILD_REFUSED: &str = "image.build refused by failed epoch";
 
 /// The stdout acknowledgement of the fixed helper for an empty regular file.
 const EMPTY_FILE_RECEIPT: &[u8] =
@@ -100,6 +108,28 @@ fn read_reports(root: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Every name below `directory`, relative to it. A missing directory has no name.
+fn names_below(directory: &Path) -> BTreeSet<PathBuf> {
+    fn walk(base: &Path, directory: &Path, found: &mut BTreeSet<PathBuf>) {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            found.insert(path.strip_prefix(base).unwrap().to_path_buf());
+            if fs::symlink_metadata(&path).unwrap().is_dir() {
+                walk(base, &path, found);
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    walk(directory, directory, &mut found);
+    found
+}
+
+/// A delay of the fence at one scheduling point: `monitor-after-fail` or `evidence-worker-start`.
+type ScheduleSkew = (&'static str, Duration);
+
 /// Installs the production monitor with fixture-owned paths and members.
 ///
 /// `at_report` runs on the evidence worker after the marker and before the report.
@@ -109,9 +139,27 @@ fn install_monitor(
     members: Vec<Child>,
     at_report: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
+    install_skewed_monitor(coordinator, root, members, at_report, None);
+}
+
+/// As [`install_monitor`]. `skew` also delays the monitor or its evidence worker at one scheduling point.
+fn install_skewed_monitor(
+    coordinator: &mut EpochCoordinator,
+    root: &Path,
+    members: Vec<Child>,
+    at_report: Option<Arc<dyn Fn() + Send + Sync>>,
+    skew: Option<ScheduleSkew>,
+) {
     let mut evidence = EpochEvidenceWriter::new(root.join("reports")).unwrap();
     if let Some(hook) = at_report {
         evidence.before_export(hook);
+    }
+    if let Some((at, delay)) = skew {
+        evidence.schedule_point = Some(Arc::new(move |point| {
+            if point == at {
+                std::thread::sleep(delay);
+            }
+        }));
     }
     coordinator.monitor = EpochMemberMonitor::start_with_namespaces(
         members,
@@ -536,6 +584,73 @@ async fn renewal_release_after_fence_keeps_the_writer_and_healthy_renewal_releas
     }
 }
 
+/// The readiness commit orders the acknowledgement before the writer release. The monitor can fail between the two. The release is then refused, and the session must end with the member failure, not with a readiness reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn renewal_release_refused_after_the_acknowledgement_gets_the_member_fault() {
+    for fenced in [true, false] {
+        let label = "release-renewal-after-ack";
+        let root = fresh_root(label);
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        coordinator.renewed_writer_proof = Some(WriterAbsenceProof::fixture(None));
+        let before = retained_bytes(&root);
+        if fenced {
+            let signal = coordinator.member_failure_signal();
+            let requester = coordinator.fixture_invalidation_requester();
+            // Runs after the acknowledgement is committed and before the release registers.
+            crate::WRITER_RELEASE_PAUSE.set(Some(Box::new(move || {
+                requester
+                    .send(Some(EpochFault::MemberExited(None)))
+                    .expect("live monitor");
+                assert!(wait_until(FLAG_LIMIT, || signal.is_failed()));
+            })));
+        }
+        let committed = crate::commit_acknowledged_readiness(
+            &mut coordinator,
+            &mut None,
+            &mut None,
+            || Ok(()),
+            |_| Ok(()),
+        );
+        assert!(
+            crate::WRITER_RELEASE_PAUSE.take().is_none(),
+            "{label}: the commit did not reach the writer release"
+        );
+        if fenced {
+            assert_eq!(
+                committed.expect_err("fenced release").reason(),
+                "nanohost epoch member failed",
+                "{label}: a release that the failed Epoch refused must end the session with the member failure"
+            );
+            assert!(
+                coordinator.monitor.worker.is_none(),
+                "{label}: the member fault was returned before the fence ended"
+            );
+            assert!(
+                coordinator.renewed_writer_proof.is_some(),
+                "{label}: a refused release must keep its renewal proof"
+            );
+            assert_eq!(
+                coordinator.inspect_storage("storage-one", 1)["state"],
+                "attached"
+            );
+            assert_nothing_written(label, &root, coordinator, &before);
+        } else {
+            assert!(
+                committed.is_ok(),
+                "{label}: the healthy control did not commit"
+            );
+            assert!(coordinator.renewed_writer_proof.is_none());
+            assert_eq!(
+                coordinator.inspect_storage("storage-one", 1)["state"],
+                "available",
+                "{label}: the healthy control did not release the writer"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn paused_registered_purge_ends_before_the_marker_and_the_report() {
     for (label, existing_tomb) in [("purge-rename", false), ("purge-existing-tomb", true)] {
@@ -777,6 +892,383 @@ async fn paused_registered_collect_prunes_before_the_marker_and_the_report() {
     );
     drop(coordinator);
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Runs a baseline collection and then a capture of one changed file, which returns a non-empty candidate.
+fn capture_candidate(coordinator: &EpochCoordinator, worktree: &Path) -> WorkspaceCollectDelivery {
+    fs::write(worktree.join("note.txt"), b"before").unwrap();
+    let (request_id, mut input) = baseline_collection();
+    let base = execute_collect(coordinator, &request_id, &input);
+    let base: serde_json::Value = serde_json::from_slice(&base.body()).unwrap();
+    assert_eq!(base["outcome"], "baseline");
+    fs::write(worktree.join("note.txt"), b"after").unwrap();
+    let request_id = "cd".repeat(32);
+    input["requestId"] = request_id.clone().into();
+    input["mode"] = "capture".into();
+    input["collectionId"] = "capture".into();
+    input["previousHead"] = base["head"].clone();
+    input["acceptedBase"] = base["head"].clone();
+    execute_collect(coordinator, &request_id, &input)
+}
+
+fn candidate_names(store: &Path) -> usize {
+    names_below(store)
+        .iter()
+        .filter(|name| name.to_string_lossy().starts_with("candidate-"))
+        .count()
+}
+
+/// A delivered candidate outlives its collection and can outlive the Epoch. Its drop must not write to the scan store, which a successor Epoch reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn collect_candidate_drop_after_the_report_writes_nothing_to_the_scan_store() {
+    let label = "collect-candidate-drop";
+    let root = fresh_root(label);
+    let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
+    coordinator.fixture_invalidation_reports(&root);
+    let delivery = capture_candidate(&coordinator, &worktree);
+    assert!(
+        matches!(delivery, WorkspaceCollectDelivery::Candidate(_)),
+        "{label}: the capture returned no candidate"
+    );
+    let store = scan_store(coordinator.collection_scan_root());
+    assert_eq!(
+        candidate_names(&store),
+        0,
+        "{label}: the collection ended while its candidate still had a name in the scan store"
+    );
+    fence_first(&mut coordinator, &root);
+    let reports = read_reports(&root);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["complete"], true);
+    // The delivery stays readable after the fence: it needs no name.
+    let body = delivery.body();
+    assert_eq!(body.len() as u64, delivery.body_len());
+    assert!(String::from_utf8_lossy(&body).contains("note.txt"));
+    let before = names_below(&store);
+    drop(delivery);
+    assert_eq!(
+        names_below(&store),
+        before,
+        "{label}: the drop of the delivery changed the scan store after the report"
+    );
+    drop(coordinator);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn paused_registered_collect_unlinks_its_candidate_before_the_marker_and_the_report() {
+    let label = "collect-candidate-in-flight";
+    let root = fresh_root(label);
+    let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
+    let scans = coordinator.collection_scan_root().to_path_buf();
+    let unlinked_at_report = Arc::new(Mutex::new(None));
+    let at_report = {
+        let (unlinked_at_report, scans) = (unlinked_at_report.clone(), scans.clone());
+        Arc::new(move || {
+            *unlinked_at_report.lock().unwrap() = Some(candidate_names(&scan_store(&scans)) == 0)
+        })
+    };
+    install_monitor(&mut coordinator, &root, Vec::new(), Some(at_report));
+    let in_flight = Arc::new(Mutex::new(None));
+    let pause = {
+        let in_flight = in_flight.clone();
+        let signal = coordinator.member_failure_signal();
+        let requester = coordinator.fixture_invalidation_requester();
+        let (root, scans) = (root.clone(), scans.clone());
+        Box::new(move || {
+            let named = candidate_names(&scan_store(&scans));
+            let seen = observe_in_flight(&signal, &requester, &root);
+            *in_flight.lock().unwrap() = Some((named, seen));
+        })
+    };
+    pause_at_boundary("before-candidate-unlink", pause);
+    let delivery = capture_candidate(&coordinator, &worktree);
+    let (named, seen) =
+        in_flight.lock().unwrap().take().unwrap_or_else(|| {
+            panic!("{label}: the collection did not reach its candidate unlink")
+        });
+    assert_eq!(
+        named, 1,
+        "{label}: the candidate had no name at the boundary"
+    );
+    assert_fence_waited(label, &seen);
+    assert!(
+        matches!(delivery, WorkspaceCollectDelivery::Candidate(_)),
+        "{label}: the registered collection did not run to its end"
+    );
+    let report = joined_report(&mut coordinator, &root, label);
+    assert_eq!(
+        report["complete"], true,
+        "{label}: a drained write must leave a normal complete report"
+    );
+    assert_eq!(
+        *unlinked_at_report.lock().unwrap(),
+        Some(true),
+        "{label}: the report was started before the candidate lost its name"
+    );
+    drop(delivery);
+    drop(coordinator);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The content path and the index path of one Image Store entry of the fixture.
+fn image_entry(root: &Path, digest: &str) -> (PathBuf, PathBuf) {
+    let stem = digest.strip_prefix("sha256:").unwrap();
+    (
+        root.join("images/content").join(stem),
+        root.join("images/index").join(format!("{stem}.meta")),
+    )
+}
+
+/// Requires that a refused image command changed no name below the fixture root and that the liveness checkpoint, which precedes every effect result, returns the Epoch fault.
+fn assert_image_command_refused(
+    label: &str,
+    root: &Path,
+    coordinator: &mut EpochCoordinator,
+    before: &BTreeSet<PathBuf>,
+) {
+    assert_eq!(
+        &names_below(root),
+        before,
+        "{label}: an image command wrote after the fence"
+    );
+    assert_eq!(
+        coordinator.check_member_liveness(),
+        Err(EpochFault::IdentityMismatch),
+        "{label}: the refusal would be published as a definite effect failure"
+    );
+}
+
+/// Removes the in-process registry when the test ends.
+struct ClearRegistry;
+
+impl Drop for ClearRegistry {
+    fn drop(&mut self) {
+        clear_registry_fixture();
+    }
+}
+
+/// Installs an in-process registry that serves one image, and returns the digest of its manifest.
+fn install_registry_image() -> String {
+    let digest_of = |bytes: &[u8]| format!("sha256:{:x}", Sha256::digest(bytes));
+    let config = br#"{"architecture":"arm64","os":"linux"}"#.to_vec();
+    let layer = b"layer-bytes".to_vec();
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": digest_of(&config), "size": config.len(),
+        },
+        "layers": [{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "digest": digest_of(&layer), "size": layer.len(),
+        }],
+    }))
+    .unwrap();
+    let digest = digest_of(&manifest);
+    install_registry_fixture(
+        BTreeMap::from([(digest.clone(), manifest)]),
+        BTreeMap::from([(digest_of(&config), config), (digest_of(&layer), layer)]),
+    );
+    digest
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn image_acquire_after_fence_publishes_nothing_and_healthy_acquire_publishes() {
+    let _registry = REGISTRY_TEST_LOCK.lock().await;
+    let label = "image-publish";
+    let _clear = ClearRegistry;
+    let digest = install_registry_image();
+    for fenced in [true, false] {
+        let root = fresh_root(label);
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        let (content, index) = image_entry(&root, &digest);
+        assert!(!content.exists() && !index.exists());
+        if fenced {
+            fence_first(&mut coordinator, &root);
+        }
+        let before = names_below(&root);
+        let outcome =
+            coordinator.acquire_image("request-one", &format!("ghcr.io/openkit/worker@{digest}"));
+        if fenced {
+            assert_image_command_refused(label, &root, &mut coordinator, &before);
+            assert_eq!(outcome.err(), Some(IMAGE_ACQUIRE_REFUSED), "{label}");
+        } else {
+            // The fixture has no private Docker daemon, so the command stops at its import, after the publication.
+            assert_eq!(
+                outcome.err(),
+                Some("image.acquire import failed"),
+                "{label}"
+            );
+            assert!(
+                content.is_file() && index.is_file(),
+                "{label}: the healthy control did not publish the content and the index"
+            );
+        }
+        drop(coordinator);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// An acquisition that registered before the failure is ordered before the fence: the marker and the report wait until it has published and ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn paused_registered_image_acquire_publishes_before_the_marker_and_the_report() {
+    let _registry = REGISTRY_TEST_LOCK.lock().await;
+    let label = "image-publish-in-flight";
+    let _clear = ClearRegistry;
+    let digest = install_registry_image();
+    let root = fresh_root(label);
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+    let (content, index) = image_entry(&root, &digest);
+    let published: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || content.is_file() && index.is_file());
+    let published_at_report = Arc::new(Mutex::new(None));
+    let at_report = {
+        let (published_at_report, published) = (published_at_report.clone(), published.clone());
+        Arc::new(move || *published_at_report.lock().unwrap() = Some(published()))
+    };
+    install_monitor(&mut coordinator, &root, Vec::new(), Some(at_report));
+    let in_flight = Arc::new(Mutex::new(None));
+    let pause = {
+        let in_flight = in_flight.clone();
+        let signal = coordinator.member_failure_signal();
+        let requester = coordinator.fixture_invalidation_requester();
+        let (root, published) = (root.clone(), published.clone());
+        Box::new(move || {
+            let early = published();
+            let seen = observe_in_flight(&signal, &requester, &root);
+            *in_flight.lock().unwrap() = Some((early, seen));
+        })
+    };
+    *REGISTRY_BLOB_PAUSE.lock().unwrap() = Some(pause);
+    let outcome =
+        coordinator.acquire_image("request-one", &format!("ghcr.io/openkit/worker@{digest}"));
+    let (early, seen) =
+        in_flight.lock().unwrap().take().unwrap_or_else(|| {
+            panic!("{label}: the acquisition did not reach its registry download")
+        });
+    assert!(
+        !early,
+        "{label}: the image was published before its download"
+    );
+    assert_fence_waited(label, &seen);
+    // The fixture has no private Docker daemon, so the command stops at its import, after the publication.
+    assert_eq!(
+        outcome.err(),
+        Some("image.acquire import failed"),
+        "{label}: the registered acquisition did not run to its import"
+    );
+    assert!(
+        published(),
+        "{label}: the registered acquisition did not publish"
+    );
+    let report = joined_report(&mut coordinator, &root, label);
+    assert_eq!(
+        report["complete"], true,
+        "{label}: a drained write must leave a normal complete report"
+    );
+    assert_eq!(
+        *published_at_report.lock().unwrap(),
+        Some(true),
+        "{label}: the report was started before the image was published"
+    );
+    drop(coordinator);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn image_acquire_after_fence_keeps_damaged_content_and_healthy_acquire_removes_it() {
+    for fenced in [true, false] {
+        let label = "image-damaged";
+        let root = fresh_root(label);
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        let archive = test_oci_archive(b"fixture");
+        let digest = oci_manifest_digest(&archive).unwrap();
+        let source = root.join("fixture.tar");
+        fs::write(&source, archive).unwrap();
+        coordinator
+            .image_store
+            .admit_oci_file(
+                &digest,
+                fs::File::open(&source).unwrap(),
+                StoreLineage::LocalArchive(digest.clone()),
+                1,
+            )
+            .unwrap();
+        let (content, index) = image_entry(&root, &digest);
+        assert!(content.is_file() && index.is_file());
+        // The stored bytes no longer match the digest that names them. A verifying read removes such an entry.
+        fs::write(&content, b"damaged fixture").unwrap();
+        if fenced {
+            fence_first(&mut coordinator, &root);
+        }
+        let before = names_below(&root);
+        let outcome = coordinator.acquire_image("request-one", &digest);
+        if fenced {
+            assert_image_command_refused(label, &root, &mut coordinator, &before);
+            assert_eq!(fs::read(&content).unwrap(), b"damaged fixture", "{label}");
+            assert_eq!(outcome.err(), Some(IMAGE_ACQUIRE_REFUSED), "{label}");
+        } else {
+            assert_eq!(
+                outcome.err(),
+                Some("image.acquire import failed"),
+                "{label}"
+            );
+            assert!(
+                !content.exists() && !index.exists(),
+                "{label}: the healthy control did not reach the removal of the damaged entry"
+            );
+        }
+        drop(coordinator);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// The fixture has no private Docker daemon, so a healthy build stops at its capability probe, before it reads the Store. The control therefore proves only that the same command starts its build while the Epoch is healthy. The registration is at the command entry and precedes every Store operation of the build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn image_build_after_fence_starts_nothing_and_healthy_build_starts() {
+    for fenced in [true, false] {
+        let label = "image-build";
+        let root = fresh_root(label);
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        let dockerfile = "FROM scratch\n";
+        let definition = BuildDefinition {
+            context_ref: EMPTY_BUILD_CONTEXT_REF.into(),
+            context_digest: EMPTY_BUILD_CONTEXT_DIGEST.into(),
+            dockerfile: dockerfile.into(),
+            arguments: Vec::new(),
+            egress_grants: BTreeSet::from(["registry.npmjs.org".to_string()]),
+            time_limit: Duration::from_secs(600),
+            output_limit_bytes: 1024,
+            layer_limit: 4,
+        };
+        if fenced {
+            fence_first(&mut coordinator, &root);
+        }
+        let before = names_below(&root);
+        let outcome = coordinator.execute_image_build(
+            "request-one",
+            &format!("sha256:{:x}", Sha256::digest(dockerfile.as_bytes())),
+            &format!("sha256:{:x}", Sha256::digest(b"{}")),
+            definition,
+        );
+        if fenced {
+            assert_image_command_refused(label, &root, &mut coordinator, &before);
+            assert_eq!(outcome.err(), Some(IMAGE_BUILD_REFUSED), "{label}");
+        } else {
+            assert_eq!(
+                outcome.err(),
+                Some("image.build failed"),
+                "{label}: the healthy control did not start its build"
+            );
+        }
+        drop(coordinator);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// One retained association held by the original writer, with the real SDK client connected to the fixture Gateway peer.
@@ -1257,19 +1749,45 @@ impl ExportGate {
 
 #[test]
 fn blocked_import_receipt_gets_one_report_attempt_and_the_shared_deadline() {
-    on_create_fixture_stack(|| {
+    assert_blocked_import_receipt_keeps_the_shared_deadline("import-blocked-receipt", None);
+}
+
+/// The evidence worker starts 600 ms after the failure. It must measure from the failure, not from its own start.
+#[test]
+fn blocked_import_receipt_keeps_the_shared_deadline_when_the_evidence_worker_starts_late() {
+    assert_blocked_import_receipt_keeps_the_shared_deadline(
+        "import-blocked-receipt-late-worker",
+        Some(("evidence-worker-start", Duration::from_millis(600))),
+    );
+}
+
+/// The monitor resumes 950 ms after the failure. The marker time and the member termination must still be those of the failure.
+#[test]
+fn blocked_import_receipt_keeps_the_shared_deadline_when_the_monitor_resumes_late() {
+    assert_blocked_import_receipt_keeps_the_shared_deadline(
+        "import-blocked-receipt-late-monitor",
+        Some(("monitor-after-fail", Duration::from_millis(950))),
+    );
+}
+
+/// Holds the terminal receipt of an accepted import past the whole budget and requires one report attempt, an incomplete report, the first failure time in the marker, and member termination at the one deadline that starts at the failure.
+fn assert_blocked_import_receipt_keeps_the_shared_deadline(
+    label: &'static str,
+    skew: Option<ScheduleSkew>,
+) {
+    on_create_fixture_stack(move || {
         sdk_runtime().block_on(async {
-            let label = "import-blocked-receipt";
             let mut original = Original::connect(label, "incarnation-owned").await;
             let gate = Arc::new(ExportGate::default());
             let member = Command::new("sleep").arg("600").spawn().unwrap();
             let pid = member.id();
             let held_export = gate.clone();
-            install_monitor(
+            install_skewed_monitor(
                 &mut original.coordinator,
                 &original.root,
                 vec![member],
                 Some(Arc::new(move || held_export.block())),
+                skew,
             );
             assert!(original.create().is_ok());
             let receiver = original.receiver.clone();

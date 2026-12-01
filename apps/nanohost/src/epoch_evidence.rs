@@ -155,6 +155,9 @@ pub struct EpochEvidenceWriter {
     /// Pauses only a fixture's measurement between its initial and final image observations.
     #[cfg(test)]
     pub(crate) inventory_recheck: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Delays only a fixture's fence at a named scheduling point of the monitor or of its evidence worker.
+    #[cfg(test)]
+    pub(crate) schedule_point: Option<std::sync::Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 impl EpochEvidenceWriter {
@@ -175,7 +178,17 @@ impl EpochEvidenceWriter {
             before_export: None,
             #[cfg(test)]
             inventory_recheck: None,
+            #[cfg(test)]
+            schedule_point: None,
         })
+    }
+
+    /// Runs a fixture's delay when the fence reaches the scheduling point `point`.
+    #[cfg(test)]
+    pub(crate) fn reach_schedule_point(&self, point: &'static str) {
+        if let Some(hook) = &self.schedule_point {
+            hook(point);
+        }
     }
 
     /// Holds only a fixture's evidence worker, so tests can observe the real fence deadline.

@@ -1311,14 +1311,22 @@ fn commit_acknowledged_readiness(
         *fence_started = None;
         *initial_startup_deadline = None;
     }) {
-        Ok(()) => coordinator.release_renewed_writers().map_err(|reason| {
-            OuterSessionFailure::terminal(
-                OuterSessionStage::Readiness,
-                OuterSessionOperation::None,
-                None,
-                reason,
-            )
-        }),
+        Ok(()) => {
+            note_writer_release_boundary();
+            match coordinator.release_renewed_writers() {
+                Ok(()) => Ok(()),
+                // The monitor can fail after the commit above. A release that the failed Epoch then refused is the member failure, not a readiness defect. The checkpoint joins the fence and returns its fault.
+                Err(reason) => Err(match coordinator.check_member_liveness() {
+                    Err(fault) => attach_member_failure(readiness_member_failure(), fault),
+                    Ok(()) => OuterSessionFailure::terminal(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::None,
+                        None,
+                        reason,
+                    ),
+                }),
+            }
+        }
         Err(()) => {
             if let Some(started) = removed {
                 let _ = restore_marker(started);
@@ -1897,6 +1905,19 @@ fn note_outer_session_reconnect_delay() {
 fn note_readiness_commit_boundary() {
     #[cfg(test)]
     tests::run_readiness_commit_hook();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread between the committed readiness acknowledgement and the writer release.
+    pub(crate) static WRITER_RELEASE_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_writer_release_boundary() {
+    #[cfg(test)]
+    if let Some(pause) = WRITER_RELEASE_PAUSE.take() {
+        pause();
+    }
 }
 
 #[cfg(test)]
