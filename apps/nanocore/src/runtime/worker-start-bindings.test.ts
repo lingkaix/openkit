@@ -42,6 +42,7 @@ import {
   getWorkerStoragePlacement,
   prepareWorkerStorageContributor,
   reserveWorkerStoragePlacement,
+  workerStorageProviderAddress,
 } from './worker-storage-binding-records.js';
 
 const now = '2026-11-30T00:00:00.000Z';
@@ -914,6 +915,54 @@ describe('original Worker start bindings', () => {
           },
           (foreignStorage) => withWorkspaceFault({ retainedStorage: foreignStorage })
         );
+
+        withNativeFault(() => {
+          // A released same-target incarnation is readable history, never the resident Harness Sandbox.
+          const source = owner.sqlite
+            .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+            .get(placement.sandboxRuntimeId) as Record<string, unknown>;
+          const historicalRuntimeId = allocateEntityId('sbxi');
+          const historical = {
+            ...source,
+            sandbox_runtime_id: historicalRuntimeId,
+            provider_address: workerStorageProviderAddress(historicalRuntimeId),
+            create_attempt_id: allocateEntityId('attempt'),
+            create_operation_id: 'historical-create',
+            sandbox_binding_ref: 'historical-binding',
+            sandbox_integration_binding_ref: 'historical-integration-binding',
+            release_proof_ref: 'historical-release-proof',
+          };
+          const columns = Object.keys(historical);
+          owner.sqlite
+            .prepare(
+              `INSERT INTO sandbox_runtime_records (${columns.join(',')})
+               VALUES (${columns.map((column) => `@${column}`).join(',')})`
+            )
+            .run(historical);
+          owner.sqlite
+            .prepare(
+              'UPDATE worker_start_bindings SET sandbox_runtime_id = ? WHERE start_operation_id = ?'
+            )
+            .run(historicalRuntimeId, open.operationId);
+          const start = readNanoHostWorkerStartBinding(core, open.operationId, owner);
+          expect(start?.sandboxRuntimeId).toBe(historicalRuntimeId);
+          expect(start?.sandboxRuntimeId).not.toBe(placement.sandboxRuntimeId);
+          expect(start?.placement).toMatchObject({
+            runtimeTargetId: placement.runtimeTargetId,
+            originHostEpochId: placement.originHostEpochId,
+            storageRef: placement.storageRef,
+            writerGeneration: placement.writerGeneration,
+            releaseProofRef: 'historical-release-proof',
+          });
+          expect(
+            owner.sqlite
+              .prepare(
+                'SELECT count(*) FROM sandbox_runtime_records WHERE storage_ref = ? AND release_proof_ref IS NULL'
+              )
+              .pluck()
+              .get(placement.storageRef)
+          ).toBe(1);
+        });
       } finally {
         writer.close();
         reader.sqlite.close();
@@ -926,6 +975,9 @@ describe('original Worker start bindings', () => {
       expect(
         getWorkerStorageParticipant(owner, { admissionAttemptId: placement.createAttemptId })
       ).toMatchObject({
+        storageRef: placement.storageRef,
+        attachmentGeneration: placement.writerGeneration,
+        releaseProofRef: null,
         agentSessionId: first.input.body.agentSessionId,
         workSlotRef: first.input.workSlotRef,
       });
@@ -977,6 +1029,9 @@ describe('original Worker start bindings', () => {
       admissionAttemptId: placement.createAttemptId,
     });
     expect(original).toMatchObject({
+      storageRef: placement.storageRef,
+      attachmentGeneration: placement.writerGeneration,
+      releaseProofRef: null,
       agentSessionId: input.body.agentSessionId,
       workSlotRef: input.prepared.workSlotRef,
     });
