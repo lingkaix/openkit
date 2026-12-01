@@ -1264,13 +1264,13 @@ fn readiness_member_failure() -> OuterSessionFailure {
 /// The last liveness check stays outside the commit gate so that gate is never
 /// held across a monitor join. Marker removal also stays outside the gate: the
 /// permit and the post-removal recheck are the ordering protocol, and a removal
-/// that loses to `fail` restores the marker instead of clearing the local guards.
+/// that loses to `fail` restores the earlier timestamp without clearing the local guards.
 fn commit_acknowledged_readiness(
     coordinator: &mut EpochCoordinator,
     fence_started: &mut Option<SystemTime>,
     initial_startup_deadline: &mut Option<tokio::time::Instant>,
     clear_marker: impl FnOnce() -> std::io::Result<()>,
-    restore_marker: impl FnOnce(SystemTime) -> std::io::Result<()>,
+    marker: &Path,
 ) -> Result<(), OuterSessionFailure> {
     let member_failure = if coordinator.member_failure_signal().is_failed() {
         Some(readiness_member_failure())
@@ -1329,7 +1329,14 @@ fn commit_acknowledged_readiness(
         }
         Err(()) => {
             if let Some(started) = removed {
-                let _ = restore_marker(started);
+                epoch_evidence::restore_fence_started_at(marker, started).map_err(|_| {
+                    OuterSessionFailure::terminal(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::None,
+                        None,
+                        "epoch rebuild marker could not be restored",
+                    )
+                })?;
             }
             Err(readiness_member_failure())
         }
@@ -1493,7 +1500,7 @@ async fn run_sessions(
                     &mut fence_started,
                     &mut initial_startup_deadline,
                     || epoch_evidence::clear_fence_started_at(&session_inputs.rebuild_marker),
-                    |started| epoch_evidence::record_fence_started_at(&session_inputs.rebuild_marker, started),
+                    &session_inputs.rebuild_marker,
                 );
                 let coordinator = &mut coordinator;
                 let pending_result = &mut pending_result;
@@ -4768,7 +4775,7 @@ mod tests {
             &mut fence_started,
             &mut initial_startup_deadline,
             || crate::epoch_evidence::clear_fence_started_at(&marker),
-            |started| crate::epoch_evidence::record_fence_started_at(&marker, started),
+            &marker,
         );
 
         assert_eq!(
@@ -4784,6 +4791,98 @@ mod tests {
         assert!(initial_startup_deadline.is_some());
         drop(coordinator);
         std::fs::remove_dir_all(root).expect("remove temp epoch root");
+    }
+
+    #[tokio::test]
+    async fn failure_after_marker_clear_restores_the_first_failure_on_refused_consumption() {
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-readiness-restore-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        let members = coordinator.fixture_invalidation_requester();
+        let marker = root.join("fence-started");
+        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        crate::epoch_evidence::record_fence_started_at(&marker, started).unwrap();
+        let first_bytes = std::fs::read(&marker).unwrap();
+        let mut fence_started = Some(started);
+        let deadline = tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT;
+        let mut initial_startup_deadline = Some(deadline);
+
+        let committed = super::commit_acknowledged_readiness(
+            &mut coordinator,
+            &mut fence_started,
+            &mut initial_startup_deadline,
+            || {
+                crate::epoch_evidence::clear_fence_started_at(&marker)?;
+                members
+                    .send(Some(super::EpochFault::MemberExited(None)))
+                    .expect("monitor fence request");
+                let timeout = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if let Ok(bytes) = std::fs::read(&marker)
+                        && std::str::from_utf8(&bytes).is_ok_and(|value| {
+                            value.parse::<u64>().is_ok_and(|nanos| {
+                                std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos)
+                                    > started
+                            })
+                        })
+                    {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < timeout,
+                        "monitor must publish T1"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Ok(())
+            },
+            &marker,
+        );
+        drop(coordinator);
+        assert_eq!(
+            committed.unwrap_err().reason(),
+            "nanohost epoch member failed"
+        );
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            first_bytes,
+            "refused consumption kept the later failure time"
+        );
+        assert_eq!(fence_started, Some(started));
+        assert_eq!(initial_startup_deadline, Some(deadline));
+
+        // A subsequent successful commit consumes T0, so its own later failure must persist T1.
+        let successor_root = root.join("successor");
+        std::fs::create_dir(&successor_root).unwrap();
+        let (mut successor, _) = super::EpochCoordinator::collection_fixture(&successor_root);
+        successor.fixture_invalidation_reports(&root);
+        super::commit_acknowledged_readiness(
+            &mut successor,
+            &mut fence_started,
+            &mut initial_startup_deadline,
+            || crate::epoch_evidence::clear_fence_started_at(&marker),
+            &marker,
+        )
+        .unwrap();
+        assert!(!marker.exists());
+        assert!(fence_started.is_none());
+        successor
+            .fixture_invalidation_requester()
+            .send(Some(super::EpochFault::MemberExited(None)))
+            .unwrap();
+        drop(successor);
+        let next = crate::epoch_evidence::observe_recovery_at(&root, &marker)
+            .unwrap()
+            .fence_started;
+        assert!(
+            next.is_some_and(|failure| failure > started),
+            "a failure after successful consumption did not persist a new timestamp"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -4835,7 +4934,7 @@ mod tests {
                 release_rx.recv().expect("marker removal released");
                 crate::epoch_evidence::clear_fence_started_at(&marker)
             },
-            |started| crate::epoch_evidence::record_fence_started_at(&marker, started),
+            &marker,
         );
         observer.join().expect("observer");
         assert_eq!(

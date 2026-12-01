@@ -1,6 +1,6 @@
 //! Bounded private evidence for Runtime Epoch invalidation and rebuild timing.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
@@ -426,10 +426,9 @@ impl RecoveryObservation {
             private_custody_directory(root)?;
             private_custody_directory(&root.join(&name))?;
         }
-        record_fence_started_at(
-            &state_custody.join(&name).join(".rebuild-fence-started"),
-            started,
-        )?;
+        let custody_marker = state_custody.join(&name).join(".rebuild-fence-started");
+        remove_stale_marker_stages(&custody_marker)?;
+        record_fence_started_at(&custody_marker, started)?;
         for epoch in &self.prior_epoch_names {
             let runtime_path = run_root.join(epoch);
             match fs::symlink_metadata(&runtime_path) {
@@ -579,6 +578,7 @@ pub(crate) fn observe_recovery_at(
     state_root: &Path,
     fence_path: &Path,
 ) -> io::Result<RecoveryObservation> {
+    remove_stale_marker_stages(fence_path)?;
     let fence_started = read_fence_started(fence_path)?;
     let mut prior_epochs = Vec::new();
     match fs::read_dir(state_root) {
@@ -623,6 +623,21 @@ fn read_fence_started(path: &Path) -> io::Result<Option<SystemTime>> {
 
 /// Creates one marker atomically and preserves an existing first-fence timestamp.
 pub(crate) fn record_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Result<()> {
+    write_fence_started_at(path, fence_started, false, || Ok(()))
+}
+
+/// Restores the refused readiness commit's timestamp even if the monitor published a later one.
+pub(crate) fn restore_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Result<()> {
+    write_fence_started_at(path, fence_started, true, || Ok(()))
+}
+
+/// Publishes a complete marker, replacing a later value only when the readiness commit was refused.
+fn write_fence_started_at(
+    path: &Path,
+    fence_started: SystemTime,
+    restore: bool,
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let nanos = u64::try_from(
         fence_started
             .duration_since(UNIX_EPOCH)
@@ -630,19 +645,88 @@ pub(crate) fn record_fence_started_at(path: &Path, fence_started: SystemTime) ->
             .as_nanos(),
     )
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fence timestamp overflow"))?;
-    let mut file = match OpenOptions::new()
+    let staged = stage_private_file(path, nanos.to_string().as_bytes())?;
+    before_publish()?;
+    match publish_staged(&staged, path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if restore && read_fence_started(path)?.is_some_and(|current| current > fence_started) {
+                // Only this refused commit can replace a marker. The monitor publishes exclusively.
+                fs::rename(&staged, path)?;
+            } else {
+                return fs::remove_file(staged);
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    sync_directory(marker_parent(path))
+}
+
+/// Creates one complete private startup configuration file before any member can open it.
+pub(crate) fn write_private_epoch_file(
+    path: &Path,
+    contents: &str,
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let staged = stage_private_file(path, contents.as_bytes())?;
+    before_publish()?;
+    publish_staged(&staged, path)
+}
+
+/// Writes private bytes to a unique sibling and syncs them before publication.
+fn stage_private_file(path: &Path, contents: &[u8]) -> io::Result<PathBuf> {
+    let mut name = private_stage_prefix(path)?;
+    name.push(uuid::Uuid::now_v7().simple().to_string());
+    let staged = path.with_file_name(name);
+    let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        .open(&staged)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(staged)
+}
+
+/// Returns the temporary name prefix reserved for this final path.
+fn private_stage_prefix(path: &Path) -> io::Result<OsString> {
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing final filename"))?
+        .to_os_string();
+    name.push(".staged-");
+    Ok(name)
+}
+
+/// Returns the marker's containing directory, including for a bare filename.
+fn marker_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Removes abandoned marker stages after the predecessor failure group is absent.
+fn remove_stale_marker_stages(path: &Path) -> io::Result<()> {
+    let prefix = private_stage_prefix(path)?;
+    let entries = match fs::read_dir(marker_parent(path)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    write!(file, "{nanos}")?;
-    file.sync_all()
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_encoded_bytes())
+            .is_some_and(|suffix| suffix.len() == 32 && suffix.iter().all(u8::is_ascii_hexdigit))
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Removes one consumed marker at an explicit path while preserving removal failures.
@@ -800,6 +884,71 @@ mod tests {
     };
 
     static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn interrupted_marker_publication_leaves_only_absence_or_the_prior_complete_marker() {
+        for existing in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "nanohost-interrupted-marker-{}",
+                uuid::Uuid::now_v7()
+            ));
+            fs::create_dir(&root).unwrap();
+            let marker = root.join("fence-started");
+            let first = UNIX_EPOCH + Duration::from_secs(11);
+            if existing {
+                record_fence_started_at(&marker, first).unwrap();
+            }
+            let result = super::write_fence_started_at(
+                &marker,
+                first + Duration::from_secs(1),
+                false,
+                || Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            );
+            let observed = observe_recovery_at(&root, &marker);
+            let remaining = fs::read_dir(&root).unwrap().count();
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+            assert_eq!(
+                observed
+                    .expect("startup must be able to read the marker state")
+                    .fence_started,
+                existing.then_some(first),
+                "an interrupted writer exposed a new marker"
+            );
+            assert_eq!(
+                remaining,
+                usize::from(existing),
+                "startup left a stale marker staging file"
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_epoch_configuration_stays_outside_the_final_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-interrupted-config-{}",
+            uuid::Uuid::now_v7()
+        ));
+        fs::create_dir(&root).unwrap();
+        for name in ["gateway.toml", "resolv.conf"] {
+            let path = root.join(name);
+            let interrupted = super::write_private_epoch_file(&path, "complete bytes", || {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            });
+            assert_eq!(
+                interrupted.unwrap_err().kind(),
+                std::io::ErrorKind::Interrupted
+            );
+            assert!(!path.exists(), "{name} was visible before publication");
+            super::write_private_epoch_file(&path, "complete bytes", || Ok(())).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"complete bytes");
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn publication_collision_refuses_the_second_writer_and_preserves_first_bytes() {

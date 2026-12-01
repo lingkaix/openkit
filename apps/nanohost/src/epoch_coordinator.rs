@@ -31,7 +31,7 @@ use tokio::time::sleep;
 use crate::environment_provider::{EnvironmentProvider, LifecycleEffectError};
 use crate::epoch_evidence::{
     EXPORT_TIMEOUT, EpochEvidenceWriter, EpochInvalidationTrigger, REBUILD_FENCE_STARTED_PATH,
-    record_fence_started_at,
+    record_fence_started_at, write_private_epoch_file,
 };
 use crate::image_acquisition::{
     AcquisitionTrigger, BuildDefinition, BuildPlan, EMPTY_BUILD_CONTEXT_DIGEST,
@@ -2349,9 +2349,16 @@ impl EpochCoordinator {
                 }
             };
             if !generate_gateway_auth(plan)
-                || write_private_file(&plan.gateway_config_path, plan.gateway_config_contents())
-                    .is_err()
-                || write_private_file(plan.resolver_path(), plan.resolver_contents()).is_err()
+                || write_private_epoch_file(
+                    &plan.gateway_config_path,
+                    plan.gateway_config_contents(),
+                    || Ok(()),
+                )
+                .is_err()
+                || write_private_epoch_file(plan.resolver_path(), plan.resolver_contents(), || {
+                    Ok(())
+                })
+                .is_err()
             {
                 fence_failed_startup(EpochFault::PartialStart, &mut children);
                 return Err(EpochFault::PartialStart);
@@ -4476,12 +4483,6 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     }
     DirBuilder::new().mode(0o700).create(path)?;
     fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-}
-
-/// Writes one private epoch configuration file with mode `0600`.
-fn write_private_file(path: &Path, contents: &str) -> io::Result<()> {
-    fs::write(path, contents)?;
-    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
 }
 
 /// Generates the stock epoch-local TLS and JWT bundle within the startup bound.
@@ -7756,7 +7757,7 @@ mod tests {
                 successor.renewed_writer_proof = Some(super::observe_fresh_writer_renewal(&successor.runtime, &successor.client, &successor.image_backend, deadline()).unwrap());
                 assert_eq!(successor.inspect_storage(storage_ref, 1)["state"], "attached", "empty successor alone cannot release the writer");
                 assert_eq!(successor.inspect_storage(storage_ref, 1)["attachment"], held["attachment"]);
-                crate::commit_acknowledged_readiness(&mut successor, &mut None, &mut Some(deadline()), || Ok(()), |_| Ok(())).unwrap();
+                crate::commit_acknowledged_readiness(&mut successor, &mut None, &mut Some(deadline()), || Ok(()), &root.join("fence-started")).unwrap();
                 let released = successor.inspect_storage(storage_ref, 1); assert_eq!(released["state"], "available"); assert!(released["attachment"].is_null());
                 assert_eq!(fs::read(&retained_bytes).unwrap(), b"original bytes");
                 peer.peer.abort(); assert!(peer.peer.await.unwrap_err().is_cancelled()); drop(successor); fs::remove_dir_all(root).unwrap();

@@ -638,7 +638,7 @@ async fn renewal_release_refused_after_the_acknowledgement_gets_the_member_fault
             &mut None,
             &mut None,
             || Ok(()),
-            |_| Ok(()),
+            &root.join("fence-started"),
         );
         assert!(
             crate::WRITER_RELEASE_PAUSE.take().is_none(),
