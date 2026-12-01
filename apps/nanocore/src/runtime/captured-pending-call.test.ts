@@ -150,6 +150,9 @@ async function fixture(
             ]
           : [],
         pinnedSchemaSnapshotId: schemaPolicy === 'pinned' ? 'schema_captured' : null,
+        componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+        bindingRevision: 1,
+        lineage: { pluginMemberKey: null, pluginVersionDigest: null },
         schemaPolicy,
         timeoutMs: 2000,
         transport: { kind: 'stdio', command: process.execPath, args: [], environment: {} },

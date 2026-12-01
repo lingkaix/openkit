@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalJsonText } from '@openkit/protocol';
 import { z } from 'zod';
+import { McpPluginMemberLineageSchema } from './agent-environment.js';
 import {
   McpHttpEndpointSchema,
   WorkspaceMcpCredentialBindingSchema,
@@ -80,6 +81,9 @@ export const WorkspaceMcpServerSchema = z
     schemaPolicy: z.enum(['pinned', 'tracking']),
     pinnedSchemaSnapshotId: z.string().min(1).nullable().default(null),
     packageRootDigest: z.string().regex(SHA256_DIGEST).nullable().default(null),
+    componentVersionDigest: z.string().regex(SHA256_DIGEST).optional(),
+    bindingRevision: z.number().int().nonnegative().optional(),
+    lineage: McpPluginMemberLineageSchema.optional(),
   })
   .strict()
   .superRefine((server, context) => {
@@ -213,9 +217,13 @@ export function resolveWorkspaceMcpServer(input: {
   const server = input.catalog.servers.find((candidate) => candidate.id === input.serverId);
   if (!server) throw new Error(`Workspace MCP server not found: ${input.serverId}`);
   if (!server.enabled) throw new Error(`Workspace MCP server disabled: ${input.serverId}`);
+  const effective = { ...server };
+  delete effective.componentVersionDigest;
+  delete effective.bindingRevision;
+  delete effective.lineage;
   return {
     ...server,
-    catalogDigest: `sha256:${createHash('sha256').update(canonicalJsonText(server)).digest('hex')}`,
+    catalogDigest: `sha256:${createHash('sha256').update(canonicalJsonText(effective)).digest('hex')}`,
   };
 }
 

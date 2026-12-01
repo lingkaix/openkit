@@ -21,7 +21,6 @@ import type { ActorRef, Item, TurnSchema } from '@openkit/protocol';
 import {
   allocateEntityId,
   canonicalIdentifierName,
-  canonicalJsonText,
   compareCodeUnits,
   deriveEntityId,
   isEntityId,
@@ -1488,7 +1487,15 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
       for (const server of catalog.servers) {
         if (!server.enabled) continue;
         const replacement = activeServers.get(server.id);
-        if (replacement && canonicalJsonText(replacement) === canonicalJsonText(server)) continue;
+        if (replacement?.enabled) {
+          const activeCatalog = activeCatalogs.get(workspaceId)!;
+          if (
+            resolveWorkspaceMcpServer({ catalog: activeCatalog, serverId: replacement.id })
+              .catalogDigest ===
+            resolveWorkspaceMcpServer({ catalog, serverId: server.id }).catalogDigest
+          )
+            continue;
+        }
         const superseded = resolveWorkspaceMcpServer({ catalog, serverId: server.id });
         void workerMcpGateway
           .closeServerIfIdle({ workspaceId, server: superseded }, { exactCatalog: true })

@@ -52,6 +52,9 @@ describe('E8 recorded Issues-only binding', () => {
           allowedTools: ['issue_create'],
           credentialBindings: [],
           pinnedSchemaSnapshotId: null,
+          componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+          bindingRevision: 1,
+          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
           schemaPolicy: 'tracking' as const,
           timeoutMs: 2_000,
           transport: {

@@ -220,6 +220,24 @@ describe('workspace MCP server catalog', () => {
     expect(resolveWorkspaceMcpServer({ catalog: reordered, serverId: 'echo' }).catalogDigest).toBe(
       resolved.catalogDigest
     );
+
+    const withLineage = parseWorkspaceMcpServerCatalog({
+      ...input,
+      servers: [
+        {
+          ...input.servers[0],
+          componentVersionDigest: `sha256:${'2'.repeat(64)}`,
+          bindingRevision: 7,
+          lineage: { pluginMemberKey: 'mcp/echo', pluginVersionDigest: `sha256:${'3'.repeat(64)}` },
+        },
+      ],
+    });
+    expect(resolveWorkspaceMcpServer({ catalog: withLineage, serverId: 'echo' })).toMatchObject({
+      catalogDigest: resolved.catalogDigest,
+      componentVersionDigest: `sha256:${'2'.repeat(64)}`,
+      bindingRevision: 7,
+      lineage: { pluginMemberKey: 'mcp/echo', pluginVersionDigest: `sha256:${'3'.repeat(64)}` },
+    });
   });
 
   it('accepts only transport-matched grant sinks and strict catalog fields', () => {

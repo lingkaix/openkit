@@ -27,6 +27,10 @@ const CATALOG_DIGEST = `sha256:${createHash('sha256').update(JSON.stringify(SECU
 export function createSecurityCanaryMcpSupply(): AgentEnvironmentPackage['supply']['mcpServers'][number] {
   return {
     id: SERVER_ID,
+    bindingRevision: null,
+    bindingScope: null,
+    componentVersionDigest: null,
+    lineage: { pluginMemberKey: null, pluginVersionDigest: null },
     catalogDigest: CATALOG_DIGEST,
     allowedTools: [TOOL_NAME],
     schemaPolicy: 'pinned',

@@ -219,11 +219,13 @@ const finish = z
     now: timestamp,
   })
   .strict();
-const mcpServer = AgentEnvironmentMcpServerSchema.pick({
-  id: true,
-  schemaPolicy: true,
-  pinnedSchemaSnapshotId: true,
-}).strict();
+const mcpServer = z
+  .object({
+    id: AgentEnvironmentMcpServerSchema.shape.id,
+    schemaPolicy: AgentEnvironmentMcpServerSchema.shape.schemaPolicy,
+    pinnedSchemaSnapshotId: AgentEnvironmentMcpServerSchema.shape.pinnedSchemaSnapshotId,
+  })
+  .strict();
 const mcpFrame = z
   .object({
     snapshotId: z.string().min(1),

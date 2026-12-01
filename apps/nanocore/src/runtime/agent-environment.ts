@@ -1431,11 +1431,27 @@ function resolveWorkerMcpServerSupply(
     if (!catalog)
       throw new Error('Workspace MCP server catalog is required by the selected Agent.');
     const entry = resolveWorkspaceMcpServer({ catalog, serverId: mcpServerId });
+    if (
+      entry.componentVersionDigest === undefined ||
+      entry.bindingRevision === undefined ||
+      entry.lineage === undefined
+    ) {
+      throw new Error(
+        `Workspace MCP server lineage is required by the selected Agent: ${mcpServerId}`
+      );
+    }
 
     return {
       allowedTools: [...entry.allowedTools],
+      bindingRevision: entry.bindingRevision,
+      bindingScope: entry.scope === 'server' ? 'server' : 'workspace',
       catalogDigest: entry.catalogDigest,
+      componentVersionDigest: entry.componentVersionDigest,
       id: entry.id,
+      lineage: {
+        pluginMemberKey: entry.lineage.pluginMemberKey,
+        pluginVersionDigest: entry.lineage.pluginVersionDigest,
+      },
       pinnedSchemaSnapshotId: entry.pinnedSchemaSnapshotId,
       schemaPolicy: entry.schemaPolicy,
     };

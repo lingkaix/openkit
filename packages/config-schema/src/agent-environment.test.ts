@@ -7,6 +7,7 @@ import {
   AgentEnvironmentControlAdapterSchema,
   AgentEnvironmentCredentialDeclarationSchema,
   AgentEnvironmentLlmSchema,
+  AgentEnvironmentMcpServerSchema,
   AgentEnvironmentPackageSchema,
   AgentEnvironmentRuntimeCommandSchema,
   AgentEnvironmentRuntimeSchema,
@@ -128,6 +129,13 @@ function openshellPackageFixture(): unknown {
         {
           id: 'github',
           catalogDigest: `sha256:${'a'.repeat(64)}`,
+          componentVersionDigest: `sha256:${'b'.repeat(64)}`,
+          bindingRevision: 1,
+          bindingScope: 'workspace',
+          lineage: {
+            pluginMemberKey: 'mcp/github',
+            pluginVersionDigest: `sha256:${'c'.repeat(64)}`,
+          },
           allowedTools: ['repos.get', 'issues.list'],
           schemaPolicy: 'tracking',
           pinnedSchemaSnapshotId: null,
@@ -2561,5 +2569,29 @@ describe('version 1 explicit Codex harness Login schema', () => {
     expect(AgentEnvironmentLlmSchema.safeParse({ ...gateway.llm, mode: 'harness' }).success).toBe(
       false
     );
+  });
+
+  it.each([
+    ['digest null with revision set', { componentVersionDigest: null }],
+    [
+      'lineage set with digest null',
+      {
+        componentVersionDigest: null,
+        lineage: { pluginMemberKey: 'mcp/x', pluginVersionDigest: null },
+      },
+    ],
+    [
+      'lineage set with every binding fact null',
+      {
+        componentVersionDigest: null,
+        bindingRevision: null,
+        bindingScope: null,
+        lineage: { pluginMemberKey: 'mcp/x', pluginVersionDigest: null },
+      },
+    ],
+    ['scope set with revision null', { bindingRevision: null }],
+  ] as const)('refuses mixed MCP lineage state: %s', (_label, patch) => {
+    const server = { ...openshellPackageFixture().supply.mcpServers[0]!, ...patch };
+    expect(AgentEnvironmentMcpServerSchema.safeParse(server).success).toBe(false);
   });
 });

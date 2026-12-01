@@ -203,6 +203,10 @@ export const OPENKIT_WORK_CATALOG_DIGEST = `sha256:${createHash('sha256').update
 export function createOpenkitWorkMcpSupply(): AgentEnvironmentPackage['supply']['mcpServers'][number] {
   return {
     id: OPENKIT_WORK_MCP_ID,
+    bindingRevision: null,
+    bindingScope: null,
+    componentVersionDigest: null,
+    lineage: { pluginMemberKey: null, pluginVersionDigest: null },
     catalogDigest: OPENKIT_WORK_CATALOG_DIGEST,
     allowedTools: OPENKIT_WORK_TOOLS.map((tool) => tool.name),
     schemaPolicy: 'pinned',

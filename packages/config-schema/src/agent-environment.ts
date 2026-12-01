@@ -505,6 +505,14 @@ export const AgentEnvironmentSkillSchema = z
   })
   .strict();
 
+/** Original Plugin member provenance for one MCP component version. */
+export const McpPluginMemberLineageSchema = z
+  .object({
+    pluginMemberKey: z.string().min(1).nullable(),
+    pluginVersionDigest: z.string().regex(LOWERCASE_SHA256_PATTERN).nullable(),
+  })
+  .strict();
+
 /**
  * Worker MCP server declaration.
  */
@@ -512,11 +520,34 @@ export const AgentEnvironmentMcpServerSchema = z
   .object({
     id: z.string().min(1),
     catalogDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    componentVersionDigest: z.string().regex(LOWERCASE_SHA256_PATTERN).nullable(),
+    bindingRevision: z.number().int().nonnegative().nullable(),
+    bindingScope: z.enum(['workspace', 'server']).nullable(),
+    lineage: McpPluginMemberLineageSchema,
     allowedTools: z.array(z.string().min(1)).default([]),
     schemaPolicy: z.enum(['pinned', 'tracking']),
     pinnedSchemaSnapshotId: z.string().min(1).nullable().default(null),
   })
-  .strict();
+  .strict()
+  .superRefine((server, context) => {
+    const facts = [server.componentVersionDigest, server.bindingRevision, server.bindingScope];
+    if (facts.some((fact) => fact === null) && facts.some((fact) => fact !== null)) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'MCP component version, binding revision, and binding scope must be all null or all set.',
+      });
+    }
+    if (
+      server.componentVersionDigest === null &&
+      (server.lineage.pluginMemberKey !== null || server.lineage.pluginVersionDigest !== null)
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'MCP Plugin-member lineage requires a component version digest.',
+      });
+    }
+  });
 
 /**
  * Worker helper service declaration.
