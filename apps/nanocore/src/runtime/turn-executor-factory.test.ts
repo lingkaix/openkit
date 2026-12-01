@@ -3256,25 +3256,14 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
     .run(f.attemptId);
   const cached = makeReader();
   const cold = makeReader();
-  await mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-    sqlite.prepare(`UPDATE sandbox_runtime_records
-      SET lifecycle_state = 'open', health_state = 'ready', drain_state = 'accepting', cleanup_state = 'clean'
-      WHERE sandbox_runtime_id = ?`).run(input.sandboxRuntimeId);
-    const existing = sqlite
-      .prepare('SELECT COUNT(*) AS count FROM harness_instance_records WHERE harness_instance_id = ?')
-      .get(input.harnessInstanceId) as { count: number };
-    if (existing.count === 0) {
-      sqlite.prepare(`INSERT INTO harness_instance_records (
-        harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
-        runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
-        max_open_sessions, max_active_turns, open_session_count, active_turn_count, lifecycle_state,
-        drain_state, next_sequence, operation_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?, 0, 0, 'open', 'accepting', 0, 'idle', ?, ?)`)
-        .run(input.harnessInstanceId, input.sandboxRuntimeId, input.harnessBindingRef,
-          input.harnessCompatibilityKey, input.adapterId, input.adapterId, input.adapterVersion,
-          Math.max(8, input.maxActiveTurns!), input.maxActiveTurns, input.timestamp, input.timestamp);
-    }
-  });
+  const existing = readAdmittedTestNanoHost(
+    f.coreDb,
+    (sqlite) =>
+      sqlite
+        .prepare('SELECT COUNT(*) AS count FROM harness_instance_records WHERE harness_instance_id = ?')
+        .get(input.harnessInstanceId) as { count: number }
+  );
+  expect(existing.count).toBe(1);
   await expect(cold.inspectMaterializationCapacity!(environmentPackage)).resolves.toBe('available');
   const originalSlot = cached.resolveResidentWorkerStorageWorkSlotRef(environmentPackage);
   expect(originalSlot).toBe(f.original!.binding.contributors[0]!.workSlotRef);

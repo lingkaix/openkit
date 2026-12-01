@@ -2574,12 +2574,26 @@ mod tests {
             let mut result_seen = false;
             let mut continued = Some(continued_tx);
             while let Some(request) = connection.accept().await {
-                let (request, mut respond) = request.unwrap();
+                let accepted = match request {
+                    Ok(accepted) => accepted,
+                    Err(error) if result_seen => {
+                        let _ = error;
+                        break;
+                    }
+                    Err(error) => {
+                        panic!("Core peer connection failed before the Create result: {error}")
+                    }
+                };
+                let (request, mut respond) = accepted;
                 let path = request.uri().path().to_string();
                 let mut body = request.into_body();
                 let mut bytes = Vec::new();
                 while let Some(chunk) = body.data().await {
-                    let chunk = chunk.unwrap();
+                    let chunk = match chunk {
+                        Ok(chunk) => chunk,
+                        Err(_) if !path.ends_with("/sandbox.create/result") => break,
+                        Err(error) => panic!("Core peer result body failed: {error}"),
+                    };
                     body.flow_control().release_capacity(chunk.len()).unwrap();
                     bytes.extend_from_slice(&chunk);
                 }
@@ -2618,7 +2632,16 @@ mod tests {
                     )
                     .body(())
                     .unwrap();
-                let mut stream = respond.send_response(response, payload.is_none()).unwrap();
+                let mut stream = match respond.send_response(response, payload.is_none()) {
+                    Ok(stream) => stream,
+                    Err(error) if result_seen => {
+                        let _ = error;
+                        break;
+                    }
+                    Err(error) => {
+                        panic!("Core peer response failed before the Create result: {error}")
+                    }
+                };
                 if let Some(payload) = payload {
                     stream
                         .send_data(
