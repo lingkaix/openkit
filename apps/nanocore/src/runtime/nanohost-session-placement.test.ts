@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -36,12 +37,72 @@ import {
   projectWorkerStorageReservation,
 } from './worker-storage-binding-records.js';
 
+/** Exact-attempt Native COMMIT barrier; all fields are test-local and non-persistent. */
+const placementCommit = vi.hoisted(() => ({
+  enabled: false,
+  attempt: new SharedArrayBuffer(128),
+  // Armed, COMMIT phase, permit COMMIT.
+  gate: new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT),
+}));
+
+// Keep the admitted host, SQLite and replies real; the barrier selects only the named COMMIT.
+vi.mock('node:worker_threads', async (load) => {
+  const actual = await load<typeof import('node:worker_threads')>();
+  const { pathToFileURL } = await import('node:url');
+  return {
+    ...actual,
+    Worker: class extends actual.Worker {
+      constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        if (!placementCommit.enabled) {
+          super(filename, options);
+          return;
+        }
+        if (options?.eval) throw new Error('Native fixture requires the real module entry.');
+        super(
+          `
+          const {workerData} = require('node:worker_threads');
+          if (workerData.commitEnabled) {
+            const Database = require(workerData.databaseModule);
+            const exec = Database.prototype.exec;
+            const gate = new Int32Array(workerData.commitGate);
+            const attempt = () => Buffer.from(workerData.commitAttempt).toString('ascii').replace(/\\0+$/, '');
+            Database.prototype.exec = function(sql) {
+              const selected = Atomics.load(gate, 0) === 1 && /^COMMIT$/i.test(sql) &&
+                this.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sandbox_runtime_records'").get() &&
+                this.prepare('SELECT 1 FROM sandbox_runtime_records WHERE create_attempt_id = ?').get(attempt());
+              if (selected) {
+                Atomics.store(gate, 1, 1);
+                Atomics.wait(gate, 2, 0);
+              }
+              return exec.call(this, sql);
+            };
+          }
+          import(workerData.entry);
+        `,
+          {
+            ...options,
+            eval: true,
+            workerData: {
+              entry: typeof filename === 'string' ? pathToFileURL(filename).href : filename.href,
+              commitEnabled: placementCommit.enabled,
+              commitGate: placementCommit.gate,
+              commitAttempt: placementCommit.attempt,
+              databaseModule: createRequire(import.meta.url).resolve('better-sqlite3'),
+            },
+          }
+        );
+      }
+    },
+  };
+});
+
 /** Actual FULL acknowledgements, not reconstructed binding equality, gate the receiver on this pin. */
 it.each([
   'first',
   'queued',
   'expired before first write',
   'poller loses authority',
+  'native busy before first write',
   'native result',
   'other result connection',
   'stale result generation',
@@ -49,6 +110,10 @@ it.each([
   'expired result producer',
   'Create failure result',
   'result-only Create',
+  'result-only Create failure result',
+  'result-only failure without placement',
+  'result-only failure after readiness conflict',
+  'result-only contradictory receipts in flight',
   'non-Create result',
   'readback',
   'missing',
@@ -62,6 +127,9 @@ it.each([
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
   const coreDb = openCoreDb(root);
   applyMigrations(coreDb);
+  placementCommit.enabled = change === 'native busy before first write';
+  new Int32Array(placementCommit.gate).fill(0);
+  new Uint8Array(placementCommit.attempt).fill(0);
   const { value: nativeStorage } = await openAdmittedTestNanoHost(coreDb);
   const identityId = 'c1-host';
   const targetId = identityId;
@@ -267,17 +335,36 @@ it.each([
       providerNativeId: 'native-id',
       storage,
     };
-    if (change === 'result-only Create' || change === 'non-Create result') {
-      const consumeResult = vi.fn(async (..._args: unknown[]) => {});
+    const resultOnlyCreateCase = [
+      'result-only Create',
+      'result-only Create failure result',
+      'result-only failure without placement',
+      'result-only failure after readiness conflict',
+      'result-only contradictory receipts in flight',
+    ].includes(change);
+    if (resultOnlyCreateCase || change === 'non-Create result') {
+      const releaseFirstConsumer = Promise.withResolvers<void>();
+      const consumeResult = vi.fn(async (..._args: unknown[]) => {
+        if (change === 'result-only contradictory receipts in flight')
+          await releaseFirstConsumer.promise;
+      });
       const { requestId, ...observed } = createResult;
-      if (change === 'result-only Create') {
+      if (resultOnlyCreateCase) {
+        const expectedRequestId =
+          change === 'result-only failure without placement' ? '8'.repeat(64) : requestId;
+        const receiptCreateResult = { ...createResult, requestId: expectedRequestId };
         const recoveredDispatch = createNanoHostSessionDispatch({
           coreDb,
           sessionAuthority: authority,
           effectHandler: async () => ({ state: 'created' }),
         });
         const wait = recoveredDispatch.expectResultOnly!([
-          { kind: 'sandbox.create', requestId, originPhysicalEpoch: physicalEpoch, consumeResult },
+          {
+            kind: 'sandbox.create',
+            requestId: expectedRequestId,
+            originPhysicalEpoch: physicalEpoch,
+            consumeResult,
+          },
         ]);
         void wait.catch(() => undefined);
         await recoveredDispatch.readiness!(
@@ -285,15 +372,94 @@ it.each([
           Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
           target
         );
+        if (change === 'result-only Create failure result') {
+          const failure = { failureCode: 'effect_failed' };
+          await recoveredDispatch.result(physical, 'sandbox.create', {
+            requestId: expectedRequestId,
+            ...failure,
+          });
+          await expect(wait).rejects.toMatchObject({ status: 500 });
+          expect(consumeResult.mock.calls).toEqual([[failure]]);
+          return;
+        }
+        if (change === 'result-only failure without placement') {
+          await expect(
+            recoveredDispatch.result(physical, 'sandbox.create', {
+              requestId: expectedRequestId,
+              failureCode: 'effect_failed',
+            })
+          ).rejects.toMatchObject({ status: 409 });
+          expect(consumeResult).not.toHaveBeenCalled();
+          return;
+        }
+        if (change === 'result-only failure after readiness conflict') {
+          await expect(
+            recoveredDispatch.readiness!(
+              physical,
+              Buffer.from(
+                JSON.stringify({
+                  physicalEpoch,
+                  ...provider,
+                  providerWorkspace: 'contradictory-workspace',
+                })
+              ),
+              target
+            )
+          ).rejects.toMatchObject({ status: 409 });
+          await expect(
+            recoveredDispatch.result(physical, 'sandbox.create', {
+              requestId: expectedRequestId,
+              failureCode: 'effect_failed',
+            })
+          ).rejects.toMatchObject({ status: 409 });
+          expect(consumeResult).not.toHaveBeenCalled();
+          return;
+        }
+        if (change === 'result-only contradictory receipts in flight') {
+          const firstSettlement = recoveredDispatch
+            .result(physical, 'sandbox.create', receiptCreateResult)
+            .then(
+              () => null,
+              (error: unknown) => error
+            );
+          await vi.waitFor(() => expect(consumeResult).toHaveBeenCalledTimes(1), {
+            timeout: 1000,
+          });
+          const secondSettlement = recoveredDispatch
+            .result(physical, 'sandbox.create', {
+              ...receiptCreateResult,
+              providerNativeId: 'different-native',
+            })
+            .then(
+              () => null,
+              (error: unknown) => error
+            );
+          try {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(consumeResult).toHaveBeenCalledTimes(1);
+          } finally {
+            releaseFirstConsumer.resolve(undefined);
+          }
+          const secondOutcome = await secondSettlement;
+          expect(secondOutcome).toMatchObject({ status: 409 });
+          expect(await firstSettlement).toBeNull();
+          const { requestId: _receiptCorrelation, ...receiptObserved } = receiptCreateResult;
+          await expect(wait).resolves.toEqual({
+            kind: 'sandbox.create',
+            result: receiptObserved,
+          });
+          expect(consumeResult.mock.calls).toEqual([[receiptObserved]]);
+          return;
+        }
         await expect(
           recoveredDispatch.result(physical, 'sandbox.create', {
-            ...createResult,
+            ...receiptCreateResult,
             sandboxId: 'nh-aaaaaaaaaaaaaaaa',
             providerNativeId: '',
           })
         ).rejects.toMatchObject({ status: 409 });
         expect(consumeResult).not.toHaveBeenCalled();
-        await recoveredDispatch.result(physical, 'sandbox.create', createResult);
+        await recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult);
         await expect(wait).resolves.toEqual({ kind: 'sandbox.create', result: observed });
         expect(consumeResult.mock.calls).toEqual([[observed]]);
       } else {
@@ -309,6 +475,69 @@ it.each([
         await expect(wait).resolves.toEqual(result);
         expect(consumeResult.mock.calls).toEqual([[result]]);
       }
+      return;
+    }
+    if (change === 'native busy before first write') {
+      const consumeResult = vi.fn(async (..._args: unknown[]) => {});
+      const pendingCreate = dispatch
+        .effect({
+          ...request,
+          consumeResult,
+          beforeDelivery: () => () => {
+            if (!owner.verifyBeforePost()) throw new Error('Original attempt ended.');
+          },
+        })
+        .then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error })
+        );
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const gate = new Int32Array(placementCommit.gate);
+      Buffer.from(attempt.attemptId, 'ascii').copy(Buffer.from(placementCommit.attempt));
+      Atomics.store(gate, 0, 1);
+      const rewrite = nativeStorage.owner.writeStorageReservation(command, owner).then(
+        (acknowledgement) => ({ acknowledgement, error: undefined }),
+        (error: unknown) => ({ acknowledgement: undefined, error })
+      );
+      await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), { timeout: 5000 });
+      expect(nativeStorage.owner.read(() => null).state).not.toBe('ready');
+      let busyWrites = 0;
+      const busyOutcome = await dispatch.poll(
+        physical,
+        'sandbox.create',
+        undefined,
+        () => {},
+        async (_command, commit) =>
+          commit(() => {
+            busyWrites += 1;
+          })
+      );
+      expect(busyOutcome).toBeNull();
+      expect(busyWrites, 'a busy Native original read must cause zero physical writes').toBe(0);
+      Atomics.store(gate, 2, 1);
+      Atomics.notify(gate, 2);
+      const rewritten = await rewrite;
+      expect(rewritten.error).toBeUndefined();
+      expect(rewritten.acknowledgement?.firstCommit).toBe(false);
+      expect(rewritten.acknowledgement?.binding).toEqual(first.binding);
+      let writes = 0;
+      const outcome = await dispatch.poll(
+        physical,
+        'sandbox.create',
+        undefined,
+        () => {},
+        async (_command, commit) =>
+          commit(() => {
+            writes += 1;
+          })
+      );
+      expect(outcome).not.toBeNull();
+      expect(writes, 'the acknowledged original must be delivered by the next poll').toBe(1);
+      await dispatch.result(physical, 'sandbox.create', createResult);
+      const { requestId: _correlation, ...observed } = createResult;
+      expect(await pendingCreate).toEqual({ value: observed });
+      expect(consumeResult).toHaveBeenCalledTimes(1);
+      expect(consumeResult.mock.calls[0]?.[0]).toEqual(observed);
       return;
     }
     if (change === 'expired before first write') {
@@ -659,12 +888,30 @@ it.each([
         operation: 'sandbox.create',
         requestId: prepared.requestId,
       });
-      await expect(
-        dispatch.effect({ ...request, storageReservation: first })
-      ).rejects.toMatchObject({
-        operation: 'sandbox.create',
-        requestId: prepared.requestId,
-      });
+      let oneArgSettled = false;
+      let oneArgRejection: unknown;
+      void dispatch.effect({ ...request, storageReservation: first }).then(
+        () => {
+          oneArgSettled = true;
+        },
+        (error: unknown) => {
+          oneArgSettled = true;
+          oneArgRejection = error;
+        }
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const oneArgError = oneArgRejection as
+        | { operation?: unknown; requestId?: unknown }
+        | undefined;
+      const oneArgState = !oneArgSettled
+        ? 'pending'
+        : oneArgError?.operation === 'sandbox.create' &&
+            oneArgError.requestId === prepared.requestId
+          ? 'excluded'
+          : 'unexpected';
+      expect(oneArgState, 'one-arg Create exclusion must be visible on the next tick').toBe(
+        'excluded'
+      );
       expect(await dispatch.poll(physical, 'sandbox.create')).toBeNull();
       expect(received).toHaveLength(1);
     } else if (change === 'first') {
@@ -681,6 +928,10 @@ it.each([
       expect(received).toHaveLength(0);
     }
   } finally {
+    const gate = new Int32Array(placementCommit.gate);
+    Atomics.store(gate, 2, 1);
+    Atomics.notify(gate, 2);
+    placementCommit.enabled = false;
     restoreCensus?.();
     pendingAbort?.abort();
     successorClient?.destroy();
