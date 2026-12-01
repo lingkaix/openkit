@@ -20,7 +20,9 @@ use tokio::process::{Child, ChildStdout, Command};
 /// Unknown shim Start must enter the existing Epoch fence without name-delete compensation.
 #[test]
 fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
-    use crate::openshell_client::tests::{create_gateway_fixture, on_create_fixture_stack};
+    use crate::environment_provider::LifecycleEffectError;
+    use crate::openshell_address::OriginalPlacement;
+    use crate::openshell_client::tests::{ProviderTlsFixture, on_create_fixture_stack};
     use crate::openshell_client::{
         LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest,
     };
@@ -37,34 +39,85 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
             )));
                 std::fs::create_dir(&root.0).unwrap();
-                let (sdk, receiver) = create_gateway_fixture("start-unavailable").await;
-                let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root.0);
-                coordinator.fixture_gateway(sdk);
+                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+                // Fixed spec-57 vector, independent of the recipient's address mapper.
+                let address = "nh-keplbp5c6sa3ohuf";
+                let storage_ref = "wst_019af584-1111-7abc-8123-456789abcdef";
+                let create_attempt = "attempt_019af584-2222-7abc-8123-456789abcdef";
+                let native_id = "native-id";
+                let store = crate::persistent_volume::tests::test_store(&root.0.join("volumes"));
+                let (_, volume) = crate::persistent_volume::tests::stored_association(&store, storage_ref, address, 1);
+                let worktree = volume.join("worktrees/slotA");
+                std::fs::create_dir_all(&worktree).unwrap();
+                let retained = worktree.join("retained");
+                std::fs::write(&retained, b"original bytes").unwrap();
+                let held = coordinator.inspect_storage(storage_ref, 1);
+                assert_eq!(held["state"], "attached");
+                assert_eq!(held["attachment"]["sandboxId"], address);
+                assert_eq!(held["attachment"]["generation"], 1);
+                let assert_writer_held = |observed: Value| {
+                    // Live capacity can change independently of this writer's retained attachment.
+                    assert_eq!(observed["state"], held["state"]);
+                    assert_eq!(observed["attachment"], held["attachment"]);
+                };
                 coordinator.fixture_invalidation_reports(&root.0);
-                std::fs::write(worktree.join("retained"), b"original bytes").unwrap();
+                let tls = ProviderTlsFixture::new();
+                let budget = Duration::from_secs(20);
+                let deadline = tokio::time::Instant::now() + budget;
+                let deadline_text = prost_types::Timestamp::from(SystemTime::now() + budget).to_string();
+                let mut record = serde_json::json!({
+                    "schemaVersion": 1,
+                    "sandboxRuntimeId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    "runtimeTargetId": "fixture-original-target",
+                    "originHostEpochId": coordinator.physical_epoch(),
+                    "storageRef": storage_ref,
+                    "writerGeneration": 1,
+                    "providerGatewayRef": tls.gateway_ref,
+                    "providerWorkspace": "original-workspace",
+                    "providerAddress": address,
+                    "providerMappingVersion": 1,
+                    "createAttemptId": create_attempt,
+                    "createOperationId": "original-create",
+                    "createPayloadDigest": format!("sha256:{}", "a".repeat(64)),
+                    "createPrincipalRef": tls.principal_ref,
+                    "createDeadline": deadline_text,
+                    "providerRequestUuid": null,
+                    "providerNativeId": null,
+                    "releaseProofRef": null,
+                });
+                let receiver = tls.receiver("incarnation-carry-start-unavailable", Some(record.clone())).await;
+                let mut client = tls.provider("different-current-workspace");
+                tls.connect(&mut client, &receiver).await.unwrap();
+                client.provider_readiness().await.unwrap();
+                coordinator.fixture_bound_gateway(client);
                 let create = LifecycleEffectRequest::new(
                     "original-create",
-                    "fixture-lease",
-                    "sandbox-one",
+                    create_attempt,
+                    address,
                     LifecycleEffectKind::CreateSandbox,
                 );
-                coordinator
+                let created = coordinator
                     .execute_lifecycle_effect(
                         &create,
                         Some(openshell_sdk::SandboxSpec {
-                            name: Some("sandbox-one".into()),
+                            name: Some(address.into()),
                             image: Some("fixture-image".into()),
                             ..Default::default()
                         }),
                         Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
                         Vec::new(),
                         None,
+                        (&OriginalPlacement::from_record(&record).unwrap(), Some(deadline)),
                     )
                     .unwrap();
+                assert_eq!(created.state, address);
+                // Model the committed binding after exact SDK Create/Get evidence. This fixture does not grant a Core effect or write A4.
+                record["providerNativeId"] = native_id.into();
+                let bound = OriginalPlacement::from_record(&record).unwrap();
                 let open = LifecycleEffectRequest::new(
                     "original-open",
                     "fixture-integration-binding",
-                    "sandbox-one",
+                    address,
                     LifecycleEffectKind::OpenBridge,
                 );
                 let result = coordinator.execute_lifecycle_effect(
@@ -73,18 +126,22 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
                     None,
                     Vec::new(),
                     Some(WorkerBootstrapRequest {
-                        sandbox_id: "sandbox-one".into(),
+                        sandbox_id: native_id.into(),
                         request_id: "original-open".into(),
                         sandbox_integration_binding_ref: "fixture-integration-binding".into(),
                         sandbox_binding_ref: "fixture-sandbox-binding".into(),
                     }),
+                    (&bound, None),
                 );
-                assert!(result.is_err());
-                assert_eq!(
-                    coordinator.inspect_storage("storage-one", 1)["state"],
-                    "attached"
-                );
+                assert!(matches!(result, Err(LifecycleEffectError::Epoch(EpochFault::MemberExited(None)))));
+                assert_writer_held(coordinator.inspect_storage(storage_ref, 1));
                 assert!(root.0.join("fence-started").exists());
+                assert_eq!(std::fs::read(&retained).unwrap(), b"original bytes");
+                drop(coordinator);
+                let reopened = crate::persistent_volume::tests::test_store(&root.0.join("volumes"));
+                assert_writer_held(reopened.inspect(storage_ref, 1));
+                assert_eq!(std::fs::read(&retained).unwrap(), b"original bytes");
+                assert_eq!(receiver.delete_arrivals(), 0, "unknown Start must not send a Delete, even with a rejected selector");
                 let methods: Vec<_> = receiver
                     .calls
                     .lock()
@@ -94,18 +151,13 @@ fn a5_unconfirmed_start_fences_without_delete_or_writer_release() {
                     .collect();
                 assert_eq!(
                     methods,
-                    ["CreateSandbox", "GetSandbox", "ExecSandbox"],
-                    "unknown Start must not authorize a compensating Delete"
+                    ["Health", "CreateSandbox", "GetSandbox", "GetSandbox", "ExecSandbox"],
+                    "unknown Start must follow exact Carry inspection and must not authorize a compensating Delete"
                 );
-                assert_eq!(
-                    std::fs::read(worktree.join("retained")).unwrap(),
-                    b"original bytes"
-                );
-                drop(coordinator);
-                let reopened = crate::persistent_volume::tests::test_store(&root.0.join("volumes"));
-                assert_eq!(reopened.inspect("storage-one", 1)["state"], "attached");
                 receiver.peer.abort();
-                let _ = receiver.peer.await;
+                if let Err(error) = receiver.peer.await {
+                    assert!(error.is_cancelled(), "Gateway peer failed: {error}");
+                }
             });
     });
 }
@@ -367,28 +419,16 @@ await shutdownControlStoreWorkerClient();
 if (coreDb.sqlite.open) coreDb.sqlite.close();
 "###;
 
-/// Borrows only the original admitted reader's real held namespace projection.
+/// Validates A4's complete admitted held record before borrowing its existing adapter projection.
 fn native_claim_rows(snapshot: &Value) -> Vec<crate::openshell_address::IncarnationRow<'_>> {
     snapshot["held"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|claim| crate::openshell_address::IncarnationRow {
-            scope: crate::openshell_address::ProviderScope {
-                gateway: claim["providerGatewayRef"].as_str().unwrap(),
-                workspace: claim["providerWorkspace"].as_str().unwrap(),
-                host_epoch: claim["originHostEpochId"].as_str().unwrap(),
-            },
-            incarnation: claim["sandboxRuntimeId"].as_str().unwrap(),
-            mapping_version: claim["providerMappingVersion"]
-                .as_u64()
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            create_intent: claim["createOperationId"].as_str().unwrap(),
-            native_id: claim["providerNativeId"].as_str(),
-            attachment_generation: claim["writerGeneration"].as_u64().unwrap(),
-            stopped: false,
+        .map(|claim| {
+            crate::openshell_address::OriginalPlacement::from_record(claim)
+                .expect("the admitted A4 reader must supply its complete original record")
+                .incarnation_row(false)
         })
         .collect()
 }
@@ -530,7 +570,7 @@ fn a5_native_collision_reopen_keeps_second_create_from_the_sdk() {
             assert_eq!(bound.name(), original["providerAddress"].as_str().unwrap());
             let mut create = Box::pin(client.create_incarnation(&bound, original["createOperationId"].as_str().unwrap(), openshell_sdk::SandboxSpec {
                 image: Some(initial["template"]["imageDigest"].as_str().unwrap().into()), ..Default::default()
-            }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120)));
+            }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120), None));
             tokio::time::timeout(DEADLINE, async {
                 loop {
                     tokio::select! {
@@ -648,6 +688,7 @@ fn a5_native_bound_projection_validates_paged_inventory_and_exact_inspection() {
                         openshell_sdk::raw::proto::SandboxPolicy::default(),
                         &[],
                         tokio::time::Instant::now() + Duration::from_secs(120),
+                        None,
                     )
                     .await
                     .unwrap();
@@ -801,7 +842,7 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             let policy = || openshell_sdk::raw::proto::SandboxPolicy::default();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             let intent = original["createOperationId"].as_str().unwrap();
-            let mut first = Box::pin(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline));
+            let mut first = Box::pin(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline, None));
             tokio::time::timeout(DEADLINE, async {
                 loop {
                     tokio::select! {
@@ -815,7 +856,7 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             assert_eq!(unknown["original"], *original);
             drop(first);
             receiver.observe(GatewayObservation::Missing);
-            let mut duplicate = Box::pin(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline));
+            let mut duplicate = Box::pin(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline, None));
             tokio::time::timeout(DEADLINE, async {
                 loop {
                     tokio::select! {
@@ -830,19 +871,19 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             wrong_projection[0].attachment_generation += 1;
             let wrong_bound = BoundAddress::from_rows(wrong_projection[0].scope, &mut wrong_projection, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
             let before_generation = receiver.calls.lock().unwrap().len();
-            assert!(matches!(client.create_incarnation(&wrong_bound, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "redelivery must keep the original Native writer generation");
+            assert!(matches!(client.create_incarnation(&wrong_bound, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "redelivery must keep the original Native writer generation");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_generation);
             let mut changed = spec();
             changed.image = Some("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into());
             let before_changed = receiver.calls.lock().unwrap().len();
-            assert!(matches!(client.create_incarnation(&bound, intent, changed, policy(), &[], deadline).await, Err(AddressError::Conflict)), "a changed native payload must be a local conflict");
+            assert!(matches!(client.create_incarnation(&bound, intent, changed, policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "a changed native payload must be a local conflict");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_changed, "changed payload has no provider contact authority");
             receiver.observe(GatewayObservation::ForeignEpoch);
-            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)));
+            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)));
             let unbound = native.native_request(serde_json::json!({"kind":"observe"}), "observed").await;
             assert!(unbound["original"]["providerNativeId"].is_null());
             receiver.observe(GatewayObservation::Original);
-            let recovered = client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline).await.unwrap();
+            let recovered = client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline, None).await.unwrap();
             let lost_binding = native.native_request(serde_json::json!({"kind":"bind-native-lost-result", "original":original, "nativeId":recovered.id}), "binding-result-lost-reopened").await;
             assert_eq!(lost_binding["original"]["providerNativeId"], recovered.id, "independent reopen must see the committed native ID despite the lost caller result");
             assert_eq!(lost_binding["acknowledged"], 1, "result loss must follow the actual Native acknowledgement");
@@ -860,28 +901,28 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             assert!(tokio::time::Instant::now() < deadline, "fresh projection recovery must stay in the original window");
             assert_eq!(client.inspect_incarnation(&reopened).await.unwrap().unwrap().id, recovered.id, "same-row exact Get is the positive control");
             let before_reopened = receiver.calls.lock().unwrap().len();
-            let replay = client.create_incarnation(&reopened, intent, spec(), policy(), &[], deadline).await.map(|sandbox| sandbox.id);
+            let replay = client.create_incarnation(&reopened, intent, spec(), policy(), &[], deadline, None).await.map(|sandbox| sandbox.id);
             assert_eq!(replay, Ok(recovered.id.clone()), "the newly bound Native projection must recover the identical request");
             assert_eq!(receiver.calls.lock().unwrap()[before_reopened..].iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["GetSandbox"], "recognized bound redelivery must only Get the original address");
             let mut changed_reopened = spec();
             changed_reopened.image = Some("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into());
             let before_changed_reopened = receiver.calls.lock().unwrap().len();
-            assert!(matches!(client.create_incarnation(&reopened, "different-intent", spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "bound redelivery still checks the original operation");
-            assert!(matches!(client.create_incarnation(&reopened, intent, changed_reopened, policy(), &[], deadline).await, Err(AddressError::Conflict)), "bound redelivery still checks the original native payload");
+            assert!(matches!(client.create_incarnation(&reopened, "different-intent", spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "bound redelivery still checks the original operation");
+            assert!(matches!(client.create_incarnation(&reopened, intent, changed_reopened, policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "bound redelivery still checks the original native payload");
             let mut wrong_reopened_rows = native_claim_rows(&retained);
             wrong_reopened_rows[0].attachment_generation += 1;
             let wrong_reopened = BoundAddress::from_rows(wrong_reopened_rows[0].scope, &mut wrong_reopened_rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
-            assert!(matches!(client.create_incarnation(&wrong_reopened, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "bound redelivery still checks the original generation");
+            assert!(matches!(client.create_incarnation(&wrong_reopened, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "bound redelivery still checks the original generation");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_changed_reopened);
             let (fresh_sdk, fresh_receiver) = incarnation_gateway_fixture("incarnation-owned", &retained["original"]).await;
             let mut fresh_client = crate::openshell_client::NanoHostOpenShellClient::new("fixture-original-route".into(), PathBuf::new());
             fresh_client.bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap()).unwrap();
             fresh_client.fixture_client(fresh_sdk);
-            assert!(matches!(fresh_client.create_incarnation(&reopened, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "a bound row cannot authorize a fresh mutation without an original admission");
+            assert!(matches!(fresh_client.create_incarnation(&reopened, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "a bound row cannot authorize a fresh mutation without an original admission");
             assert!(fresh_receiver.calls.lock().unwrap().is_empty());
             fresh_receiver.peer.abort(); let _ = fresh_receiver.peer.await;
             receiver.observe(GatewayObservation::ForeignNative);
-            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline).await, Err(AddressError::Conflict)), "matched first native evidence cannot be replaced under an old unbound view");
+            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "matched first native evidence cannot be replaced under an old unbound view");
             let stale_unbound = native_claim_rows(&initial);
             assert!(matches!(client.inventory_incarnations(stale_unbound[0].scope, &stale_unbound, 1).await, Err(AddressError::Conflict)), "inventory must also retain first matched native evidence");
             let unchanged = native.native_request(serde_json::json!({"kind":"observe"}), "observed").await;
@@ -922,7 +963,7 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             receiver.observe(GatewayObservation::Original);
             assert_eq!(client.inspect_incarnation(&bound).await.unwrap().unwrap().id, recovered.id, "the original SDK route must still be live after deadline expiry");
             let before_expired = receiver.calls.lock().unwrap().len();
-            let mut expired = Box::pin(client.create_incarnation(&bound, intent, spec(), policy(), &[], tokio::time::Instant::now() + Duration::from_secs(120)));
+            let mut expired = Box::pin(client.create_incarnation(&bound, intent, spec(), policy(), &[], tokio::time::Instant::now() + Duration::from_secs(120), None));
             let expired_result = loop {
                 tokio::select! {
                     result = &mut expired => break result,
@@ -931,7 +972,7 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             };
             assert!(matches!(expired_result, Err(AddressError::Unknown)), "redelivery cannot extend the original deadline");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_expired, "an expired create has no provider contact authority");
-            assert!(matches!(client.create_incarnation(&reopened, intent, spec(), policy(), &[], tokio::time::Instant::now() + Duration::from_secs(120)).await, Err(AddressError::Unknown)), "the bound projection cannot extend the original deadline either");
+            assert!(matches!(client.create_incarnation(&reopened, intent, spec(), policy(), &[], tokio::time::Instant::now() + Duration::from_secs(120), None).await, Err(AddressError::Unknown)), "the bound projection cannot extend the original deadline either");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_expired);
             tokio::time::resume();
             receiver.peer.abort(); let _ = receiver.peer.await;
@@ -964,7 +1005,7 @@ fn a5_delete_redelivery_joins_original_and_keeps_unknown_caller_loss_held() {
                 let observed = {
                     let mut rows = native_claim_rows(&initial);
                     let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
-                    client.create_incarnation(&bound, original["createOperationId"].as_str().unwrap(), openshell_sdk::SandboxSpec { image: Some(initial["template"]["imageDigest"].as_str().unwrap().into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120)).await.unwrap()
+                    client.create_incarnation(&bound, original["createOperationId"].as_str().unwrap(), openshell_sdk::SandboxSpec { image: Some(initial["template"]["imageDigest"].as_str().unwrap().into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120), None).await.unwrap()
                 };
                 let retained = native.native_request(serde_json::json!({"kind":"bind-native", "nativeId":observed.id}), "bound-reopened").await;
                 let mut rows = native_claim_rows(&retained);
@@ -1077,7 +1118,7 @@ fn a5_delete_result_deadline_guards_original_and_parked_waiter() {
                 let observed = {
                     let mut rows = native_claim_rows(&initial);
                     let bound = BoundAddress::from_rows(rows[0].scope, &mut rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
-                    client.create_incarnation(&bound, original["createOperationId"].as_str().unwrap(), openshell_sdk::SandboxSpec { image: Some(initial["template"]["imageDigest"].as_str().unwrap().into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120)).await.unwrap()
+                    client.create_incarnation(&bound, original["createOperationId"].as_str().unwrap(), openshell_sdk::SandboxSpec { image: Some(initial["template"]["imageDigest"].as_str().unwrap().into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(120), None).await.unwrap()
                 };
                 let retained = native.native_request(serde_json::json!({"kind":"bind-native", "nativeId":observed.id}), "bound-reopened").await;
                 let mut rows = native_claim_rows(&retained);

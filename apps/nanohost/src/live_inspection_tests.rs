@@ -127,6 +127,7 @@ fn native_session(
             &presentation,
             predecessor,
             (
+                crate::nanocore_session::fixture_provider_readiness(),
                 EPOCH,
                 tokio::time::Instant::now() + Duration::from_secs(20),
                 Some(state),

@@ -1,9 +1,9 @@
 import { entityIdPattern } from '@openkit/protocol';
 import { z } from 'zod';
-import type {
-  WorkerStorageCreateSuccess,
-  WorkerStoragePlacementInput,
-  WorkerStoragePlacementRecord,
+import {
+  type WorkerStorageCreateSuccess,
+  WorkerStoragePlacementInputSchema,
+  WorkerStoragePlacementRecordSchema,
 } from '../runtime/worker-storage-binding-records.js';
 
 const identity = z.string().min(1);
@@ -64,65 +64,6 @@ export const ControlWorkerStorageResultSchema = z
   .object({ binding: workerStorageBindingSchema, firstCommit: z.boolean() })
   .strict();
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
-const requestUuid = z
-  .string()
-  .uuid()
-  .refine((value) => value !== '00000000-0000-0000-0000-000000000000');
-/** Exact authorized create handoff; connection authority is checked again inside the Native transaction. */
-const workerStoragePlacementInputSchema = z
-  .object({
-    target: z
-      .object({
-        identityId: identity,
-        deploymentId: identity,
-        connectionGeneration: revision.positive(),
-        originHostEpochId: z.string().regex(entityIdPattern('hepoch')),
-      })
-      .strict(),
-    createAttemptId: z.string().regex(entityIdPattern('attempt')),
-    createOperationId: identity,
-    createPayloadDigest: digest,
-    createPrincipalRef: identity,
-    createDeadline: z.string().datetime({ offset: true }),
-    providerGatewayRef: identity,
-    providerWorkspace: identity,
-    providerMappingVersion: z.literal(1),
-    providerRequestUuid: requestUuid.nullable(),
-    projection: z
-      .object({
-        sandboxBindingRef: identity,
-        sandboxIntegrationBindingRef: identity,
-        sandboxCompatibilityKey: digest,
-        imageDigest: digest,
-        environmentClass: identity,
-        maxOpenSessions: revision.min(2),
-        maxHarnesses: revision.min(2),
-        maxActiveTurns: revision.positive(),
-      })
-      .strict(),
-  })
-  .strict() satisfies z.ZodType<WorkerStoragePlacementInput>;
-/** Original persisted claim. Unknown additive columns have no authority and are ignored on read. */
-const workerStoragePlacementRecordSchema = z.object({
-  schemaVersion: z.literal(1),
-  sandboxRuntimeId: z.string().regex(entityIdPattern('sbxi')),
-  runtimeTargetId: identity,
-  originHostEpochId: z.string().regex(entityIdPattern('hepoch')),
-  storageRef: z.string().regex(entityIdPattern('wst')),
-  writerGeneration: revision.positive(),
-  providerGatewayRef: identity,
-  providerWorkspace: identity,
-  providerAddress: z.string().regex(/^nh-[a-z2-7]{16}$/),
-  providerMappingVersion: z.literal(1),
-  createAttemptId: z.string().regex(entityIdPattern('attempt')),
-  createOperationId: identity,
-  createPayloadDigest: digest,
-  createPrincipalRef: identity,
-  createDeadline: z.string().datetime({ offset: true }),
-  providerRequestUuid: requestUuid.nullable(),
-  providerNativeId: identity.nullable(),
-  releaseProofRef: identity.nullable(),
-}) satisfies z.ZodType<WorkerStoragePlacementRecord>;
 const clock = { now: z.string().optional() };
 const selected = {
   ...clock,
@@ -152,7 +93,7 @@ const exact = {
 /** Result from A2's admitted Create consumer, paired with its original placement and authenticated connection. */
 const originalCreateSuccess = z
   .object({
-    original: workerStoragePlacementRecordSchema.strict(),
+    original: WorkerStoragePlacementRecordSchema.strict(),
     connectionGeneration: revision.positive(),
     result: z
       .object({
@@ -179,7 +120,7 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...selected,
       ...reservation,
       kind: z.literal('create-and-reserve'),
-      placement: workerStoragePlacementInputSchema,
+      placement: WorkerStoragePlacementInputSchema,
       deploymentId: identity,
     })
     .strict(),
@@ -188,13 +129,13 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...selected,
       ...reservation,
       kind: z.literal('reserve-existing'),
-      placement: workerStoragePlacementInputSchema,
+      placement: WorkerStoragePlacementInputSchema,
     })
     .strict(),
   z
     .object({
       kind: z.literal('bind-placement-native-id'),
-      original: workerStoragePlacementRecordSchema.strict(),
+      original: WorkerStoragePlacementRecordSchema.strict(),
       providerNativeId: identity,
     })
     .strict(),

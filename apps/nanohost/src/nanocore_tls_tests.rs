@@ -192,6 +192,7 @@ async fn assert_native_tls_ready(fragment: bool) {
             &presentation,
             None,
             (
+                crate::nanocore_session::fixture_provider_readiness(),
                 "hepoch_019af584-8888-7abc-8123-456789abcdef",
                 startup_deadline,
                 None,
@@ -308,6 +309,7 @@ async fn assert_silent_startup<IO: AsyncRead + AsyncWrite + Unpin + Send + 'stat
             &presentation,
             reconnect_after,
             (
+                crate::nanocore_session::fixture_provider_readiness(),
                 "hepoch_019af584-8888-7abc-8123-456789abcdef",
                 startup_deadline,
                 None,
@@ -384,6 +386,7 @@ async fn ready_session_outlives_startup_deadline() {
         &presentation,
         None,
         (
+            crate::nanocore_session::fixture_provider_readiness(),
             "hepoch_019af584-8888-7abc-8123-456789abcdef",
             startup_deadline,
             None,
@@ -462,7 +465,13 @@ async fn assert_native_tls_verification_rejected(
             &context,
             &presentation,
             None,
-            (&"a".repeat(64), startup_deadline, None, || Ok(None)),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                &"a".repeat(64),
+                startup_deadline,
+                None,
+                || Ok(None),
+            ),
             |_, _| async { panic!("invalid certificate cannot grant readiness") },
         )
         .await

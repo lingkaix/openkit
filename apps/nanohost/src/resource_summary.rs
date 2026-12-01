@@ -95,11 +95,13 @@ pub(crate) async fn observe_before_delete(
     socket: &std::path::Path,
     sandbox_id: &str,
     sandbox_name: &str,
+    workspace: &str,
 ) -> Option<serde_json::Value> {
     observe_from_sources(
         socket,
         sandbox_id,
         sandbox_name,
+        workspace,
         std::path::Path::new("/usr/bin/docker"),
         std::path::Path::new("/proc"),
         std::path::Path::new("/sys/fs/cgroup"),
@@ -112,20 +114,21 @@ pub(crate) async fn observe_from_sources(
     socket: &std::path::Path,
     sandbox_id: &str,
     sandbox_name: &str,
+    workspace: &str,
     docker_binary: &std::path::Path,
     proc_root: &std::path::Path,
     cgroup_root: &std::path::Path,
 ) -> Option<serde_json::Value> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
     tokio::time::timeout_at(deadline, async {
-        let id = exact_container_id(docker_binary, socket, sandbox_id, sandbox_name).await?;
+        let id = exact_container_id(docker_binary, socket, sandbox_id, sandbox_name, workspace).await?;
         let id = id.as_str();
         // Project no environment, logs, arbitrary labels or State.Error into private stdout.
         let args = ["container", "inspect", "--format",
             r#"[{"Id":{{json .Id}},"State":{"Pid":{{json .State.Pid}},"Status":{{json .State.Status}},"OOMKilled":{{json .State.OOMKilled}}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#,
             id];
         let inspect = docker_metadata(docker_binary, socket, &args).await?;
-        let container = exact_container(&inspect, id, sandbox_id, sandbox_name)?;
+        let container = exact_container(&inspect, id, sandbox_id, sandbox_name, workspace)?;
         let pid = container["State"]["Pid"].as_u64().filter(|pid| *pid > 0);
         let cgroup = pid.and_then(|pid| {
             let membership = kernel_metadata(&proc_root.join(format!("{pid}/cgroup")), deadline)?;
@@ -144,7 +147,7 @@ pub(crate) async fn observe_from_sources(
             .map(|file| cgroup.as_ref().and_then(|root| kernel_metadata(&root.join(file), deadline)));
         // A gone or replaced container must not leave a partial stale observation.
         let final_inspect = docker_metadata(docker_binary, socket, &args).await?;
-        let final_container = exact_container(&final_inspect, id, sandbox_id, sandbox_name)?;
+        let final_container = exact_container(&final_inspect, id, sandbox_id, sandbox_name, workspace)?;
         let same_pid = final_container["State"]["Pid"].as_u64() == pid;
         let fields = values.each_ref().map(|value| if same_pid { value.as_deref() } else { None });
         let summary = summary_from_observation(final_inspect.as_bytes(), fields[0], fields[1], fields[2], fields[3]);
@@ -159,6 +162,7 @@ async fn exact_container_id(
     socket: &std::path::Path,
     sandbox_id: &str,
     sandbox_name: &str,
+    workspace: &str,
 ) -> Option<String> {
     let id_filter = format!("label=openshell.ai/sandbox-id={sandbox_id}");
     let name_filter = format!("label=openshell.ai/sandbox-name={sandbox_name}");
@@ -173,7 +177,7 @@ async fn exact_container_id(
             "--filter",
             "label=openshell.ai/managed-by=openshell",
             "--filter",
-            "label=openshell.ai/sandbox-namespace=default",
+            &format!("label=openshell.ai/sandbox-namespace={workspace}"),
             "--filter",
             "label=openshell.ai/isolation-role=sandbox",
             "--filter",
@@ -199,13 +203,14 @@ pub(crate) async fn observe_credential_mounts(
     socket: &std::path::Path,
     sandbox_id: &str,
     sandbox_name: &str,
+    workspace: &str,
 ) -> Option<serde_json::Value> {
     let binary = std::path::Path::new("/usr/bin/docker");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let id = exact_container_id(binary, socket, sandbox_id, sandbox_name).await?;
+        let id = exact_container_id(binary, socket, sandbox_id, sandbox_name, workspace).await?;
         let raw = docker_metadata(binary, socket, &["container", "inspect", "--format",
             r#"[{"Id":{{json .Id}},"Mounts":{{json .Mounts}},"Config":{"Labels":{"openshell.ai/managed-by":{{json (index .Config.Labels "openshell.ai/managed-by")}},"openshell.ai/sandbox-namespace":{{json (index .Config.Labels "openshell.ai/sandbox-namespace")}},"openshell.ai/sandbox-id":{{json (index .Config.Labels "openshell.ai/sandbox-id")}},"openshell.ai/sandbox-name":{{json (index .Config.Labels "openshell.ai/sandbox-name")}}}}}]"#, &id]).await?;
-        let row = exact_container(&raw, &id, sandbox_id, sandbox_name)?;
+        let row = exact_container(&raw, &id, sandbox_id, sandbox_name, workspace)?;
         row.get("Mounts").cloned()
     }).await.ok().flatten()
 }
@@ -246,7 +251,13 @@ async fn docker_metadata(
 }
 
 /// Rejects ambiguous or changed backend identity before reading kernel counters.
-fn exact_container(raw: &str, id: &str, sandbox_id: &str, name: &str) -> Option<serde_json::Value> {
+fn exact_container(
+    raw: &str,
+    id: &str,
+    sandbox_id: &str,
+    name: &str,
+    workspace: &str,
+) -> Option<serde_json::Value> {
     let inspect: serde_json::Value = serde_json::from_str(raw).ok()?;
     let containers = inspect.as_array()?;
     if containers.len() != 1 || containers[0]["Id"].as_str() != Some(id) {
@@ -255,7 +266,7 @@ fn exact_container(raw: &str, id: &str, sandbox_id: &str, name: &str) -> Option<
     let labels = &containers[0]["Config"]["Labels"];
     for (key, expected) in [
         ("openshell.ai/managed-by", "openshell"),
-        ("openshell.ai/sandbox-namespace", "default"),
+        ("openshell.ai/sandbox-namespace", workspace),
         ("openshell.ai/sandbox-id", sandbox_id),
         ("openshell.ai/sandbox-name", name),
     ] {
@@ -344,6 +355,7 @@ pub(crate) mod collector_tests {
                 &self.socket,
                 "sandbox-id",
                 "sandbox-name",
+                "default",
                 &self.binary,
                 &self.proc_root,
                 &self.cgroup_root,

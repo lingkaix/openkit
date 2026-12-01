@@ -361,7 +361,42 @@ const placementRequestUuid = z
   .string()
   .uuid()
   .refine((value) => value !== '00000000-0000-0000-0000-000000000000');
-const workerStoragePlacementRecordSchema = z.object({
+/** Exact authorized create handoff; connection authority is checked again inside the Native transaction. */
+export const WorkerStoragePlacementInputSchema = z
+  .object({
+    target: z
+      .object({
+        identityId: placementIdentity,
+        deploymentId: placementIdentity,
+        connectionGeneration: placementRevision.positive(),
+        originHostEpochId: z.string().regex(entityIdPattern('hepoch')),
+      })
+      .strict(),
+    createAttemptId: z.string().regex(entityIdPattern('attempt')),
+    createOperationId: placementIdentity,
+    createPayloadDigest: placementDigest,
+    createPrincipalRef: placementIdentity,
+    createDeadline: z.string().datetime({ offset: true }),
+    providerGatewayRef: placementIdentity,
+    providerWorkspace: placementIdentity,
+    providerMappingVersion: z.literal(1),
+    providerRequestUuid: placementRequestUuid.nullable(),
+    projection: z
+      .object({
+        sandboxBindingRef: placementIdentity,
+        sandboxIntegrationBindingRef: placementIdentity,
+        sandboxCompatibilityKey: placementDigest,
+        imageDigest: placementDigest,
+        environmentClass: placementIdentity,
+        maxOpenSessions: placementRevision.min(2),
+        maxHarnesses: placementRevision.min(2),
+        maxActiveTurns: placementRevision.positive(),
+      })
+      .strict(),
+  })
+  .strict() satisfies z.ZodType<WorkerStoragePlacementInput>;
+
+export const WorkerStoragePlacementRecordSchema = z.object({
   schemaVersion: z.literal(1),
   sandboxRuntimeId: z.string().regex(entityIdPattern('sbxi')),
   runtimeTargetId: placementIdentity,
@@ -387,7 +422,7 @@ function placementFromRow(
   owner: WorkerStorageBindingDb,
   row: unknown
 ): WorkerStoragePlacementRecord {
-  const parsed = workerStoragePlacementRecordSchema.safeParse(row);
+  const parsed = WorkerStoragePlacementRecordSchema.safeParse(row);
   if (
     !parsed.success ||
     parsed.data.providerAddress !== workerStorageProviderAddress(parsed.data.sandboxRuntimeId)
@@ -1058,6 +1093,7 @@ export function reserveWorkerStorageAttachment(
     }
     const plan = projectWorkerStorageReservation(binding, input.layout);
     const generation = plan.storage.attachmentGeneration;
+    const _workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
     const nextLayout = plan.layout;
     const nextTargets = plan.targets;
     const contributor = prepareWorkerStorageContributor(binding, input, now, generation);

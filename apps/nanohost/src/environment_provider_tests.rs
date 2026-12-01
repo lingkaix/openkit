@@ -330,12 +330,14 @@ struct StockFixture {
 }
 
 impl StockFixture {
-    /// Constructs the stock consumer before transport setup; peer-only tests do not read lab credentials.
-    fn unconnected_provider(lab: &Path) -> NanoHostOpenShellClient {
+    /// Pins the guarded fixture's installed public identities before its sole transport is connected. Peer-only tests write public certificates only and keep their signing keys in memory.
+    fn unconnected_provider(
+        lab: &Path,
+    ) -> Result<NanoHostOpenShellClient, crate::epoch_coordinator::EpochFault> {
         let mut provider =
             NanoHostOpenShellClient::new("https://127.0.0.1:17670".to_owned(), lab.join("auth"));
-        provider.bind_provider_gateway("stock-dev-lab").unwrap();
-        provider
+        provider.fixture_bind_installed_provider("default")?;
+        Ok(provider)
     }
 
     /// Connects the guarded stock consumer through its configured original Gateway.
@@ -366,14 +368,16 @@ impl StockFixture {
         );
         let endpoint = fs::read_to_string(lab.join("endpoint")).unwrap();
         let run_dir = endpoint.lines().nth(2).unwrap();
-        let mut provider = Self::unconnected_provider(lab);
+        let mut provider =
+            Self::unconnected_provider(lab).expect("stock public identity bootstrap");
         let accepted = Mutex::new(provider.fixture_track_accepted_create());
         let namespace = OwnedFd::from(File::open("/proc/self/ns/net").unwrap());
         provider
             .bind_network_namespace(Arc::new(namespace))
             .unwrap();
         timeout(Duration::from_secs(15), async {
-            while provider.connect().await.is_err() {
+            while provider.connect().await.is_err() || provider.provider_readiness().await.is_err()
+            {
                 sleep(Duration::from_millis(100)).await;
             }
         })
@@ -657,28 +661,32 @@ fn v1_address_round_trip_preserves_original_identity() {
 #[test]
 fn stock_consumer_binds_original_gateway_before_connection() {
     use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
-    use crate::openshell_client::tests::{incarnation_gateway_fixture, on_create_fixture_stack};
+    use crate::openshell_client::tests::{ProviderTlsFixture, on_create_fixture_stack};
 
     on_create_fixture_stack(|| {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let tls = ProviderTlsFixture::new();
             let vector = "sbxi_019af584-1234-7abc-8123-456789abcdef";
-            let scope = ProviderScope { gateway: "stock-dev-lab", workspace: "default", host_epoch: "hepoch_019af584-8888-7abc-8123-456789abcdef" };
+            let scope = ProviderScope { gateway: &tls.gateway_ref, workspace: "default", host_epoch: "hepoch_019af584-8888-7abc-8123-456789abcdef" };
             let original = serde_json::json!({ "providerAddress":"nh-keplbp5c6sa3ohuf", "providerWorkspace":scope.workspace, "sandboxRuntimeId":vector, "originHostEpochId":scope.host_epoch, "providerNativeId":"native-id" });
             for reopened in [false, true] {
-                let (sdk, receiver) = incarnation_gateway_fixture("incarnation-owned", &original).await;
-                // Only install the external SDK transport. Use the same stock configuration owner as connect().
-                // No guarded lab, namespace transition, credential files, Docker or stock Gateway is accessed.
-                let mut provider = StockFixture::unconnected_provider(Path::new("fixture-lab-not-read"));
-                provider.fixture_client(sdk);
+                let receiver = tls.receiver("incarnation-owned", Some(original.clone())).await;
+                // Use the stock configuration owner and real production mTLS constructor. Only namespace TCP entry is replaced; no guarded lab, private-key file or Docker is accessed.
+                let mut provider = StockFixture::unconnected_provider(&tls.lab_root()).unwrap();
+                assert!(provider.provider_readiness().await.is_err());
+                assert_eq!(tls.connect(&mut provider, &receiver).await, Ok(()), "stock consumer must pin installed identities before connecting its sole client");
+                let readiness = provider.provider_readiness().await.unwrap();
+                assert_eq!(readiness.provider_gateway_ref(), scope.gateway);
+                assert_eq!(readiness.create_principal_ref(), tls.principal_ref);
                 let mut rows = [IncarnationRow { scope, incarnation:vector, mapping_version:1, create_intent:"first-create", native_id:reopened.then_some("native-id"), attachment_generation:1, stopped:false }];
                 let bound = BoundAddress::from_rows(scope, &mut rows, vector).unwrap();
                 let result = if reopened {
                     provider.inspect_incarnation(&bound).await.map(|observed| observed.unwrap().id)
                 } else {
-                    provider.create_incarnation(&bound, "first-create", SandboxSpec { image:Some("fixture-image".into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], Instant::now() + Duration::from_secs(120)).await.map(|observed| observed.id)
+                    provider.create_incarnation(&bound, "first-create", SandboxSpec { image:Some("fixture-image".into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], Instant::now() + Duration::from_secs(120), None).await.map(|observed| observed.id)
                 };
                 assert_eq!(result, Ok("native-id".into()), "stock consumer must bind its original Gateway before installing or connecting the SDK transport");
-                assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>(), if reopened { vec!["GetSandbox"] } else { vec!["CreateSandbox", "GetSandbox"] });
+                assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>(), if reopened { vec!["Health", "GetSandbox"] } else { vec!["Health", "CreateSandbox", "GetSandbox"] });
                 assert_eq!(provider.bind_provider_gateway("other-gateway"), Err(AddressError::Conflict), "the consumer correction must not permit post-connect relabelling");
                 let foreign_scope = ProviderScope { gateway:"other-gateway", ..scope };
                 let mut foreign_rows = [IncarnationRow { scope:foreign_scope, incarnation:vector, mapping_version:1, create_intent:"first-create", native_id:Some("native-id"), attachment_generation:1, stopped:false }];
@@ -703,9 +711,10 @@ async fn stock_environment_provider_v1_address() {
     let fixture = StockFixture::connect(&lab).await;
     let second = std::env::var("A2H_LAB_SECOND_SBXI").unwrap();
     let vector = "sbxi_019af584-1234-7abc-8123-456789abcdef";
+    let readiness = fixture.provider.provider_readiness().await.unwrap();
     let scope = ProviderScope {
-        gateway: "stock-dev-lab",
-        workspace: "default",
+        gateway: readiness.provider_gateway_ref(),
+        workspace: readiness.provider_workspace(),
         host_epoch: "hepoch_019af584-8888-7abc-8123-456789abcdef",
     };
     let make_row = |incarnation| IncarnationRow {
@@ -734,7 +743,15 @@ async fn stock_environment_provider_v1_address() {
         assert_eq!(bound.name(), "nh-keplbp5c6sa3ohuf");
         let result = fixture
             .provider
-            .create_incarnation(&bound, "first-create", spec(), policy(), &[], deadline())
+            .create_incarnation(
+                &bound,
+                "first-create",
+                spec(),
+                policy(),
+                &[],
+                deadline(),
+                None,
+            )
             .await
             .unwrap();
         // Drop the successful application-side reply before reopening the SDK
@@ -757,7 +774,15 @@ async fn stock_environment_provider_v1_address() {
         let bound = BoundAddress::from_rows(scope, &mut rows, &second).unwrap();
         reopened
             .provider
-            .create_incarnation(&bound, "first-create", spec(), policy(), &[], deadline())
+            .create_incarnation(
+                &bound,
+                "first-create",
+                spec(),
+                policy(),
+                &[],
+                deadline(),
+                None,
+            )
             .await
             .unwrap()
     };
@@ -868,7 +893,12 @@ async fn stock_environment_provider_v1_address() {
     );
     reopened
         .provider
-        .delete_sandbox(&first_name, Some(&foreign.id), Duration::from_secs(45))
+        .delete_sandbox(
+            "default",
+            &first_name,
+            Some(&foreign.id),
+            Duration::from_secs(45),
+        )
         .await
         .unwrap();
     println!("Stale Delete and mismatched stock labels/native ID preserved the foreign occupant.");

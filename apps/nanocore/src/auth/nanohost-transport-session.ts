@@ -96,6 +96,9 @@ export interface NanoHostTransportSessionAuthority {
    */
   connectionGeneration(physicalConnection: object): number | null;
 
+  /** Returns the original admitted Host for this exact connection, not current work permission. */
+  connectionIdentityId(physicalConnection: object): string | null;
+
   /**
    * Records that the predecessor generation is fenced for one identity.
    *
@@ -397,6 +400,10 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
 
     connectionGeneration(physicalConnection) {
       return sessionsByConnection.get(physicalConnection)?.connectionGeneration ?? null;
+    },
+
+    connectionIdentityId(physicalConnection) {
+      return sessionsByConnection.get(physicalConnection)?.identityId ?? null;
     },
 
     fencePredecessor(identityId, predecessorGeneration) {
