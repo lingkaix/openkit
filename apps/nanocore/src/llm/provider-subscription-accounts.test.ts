@@ -5353,6 +5353,12 @@ describe('subscription refresh inference ownership', () => {
         'xAI OAuth token refresh failed (HTTP 503): {"error":"temporarily_unavailable","error_description":"Upstream service access token expired. Retry later."}',
     },
     {
+      errorClass: 'network',
+      needsRelogin: false,
+      upstream:
+        'xAI OAuth token refresh failed (HTTP 400): temporarily_unavailable: Upstream service access token expired. Retry later.',
+    },
+    {
       errorClass: 'unknown',
       needsRelogin: false,
       upstream: 'refresh dependency failed',
@@ -5426,6 +5432,300 @@ describe('subscription refresh inference ownership', () => {
         });
       } else {
         expect(account).not.toHaveProperty('inferenceObservation');
+      }
+    }
+  );
+
+  it.each([
+    {
+      subscriptionProviderId: 'xai',
+      tokenUrl: 'https://auth.x.ai/oauth2/token',
+      body: {
+        error: 'temporarily_unavailable',
+        error_description:
+          'Downstream response: {"error":"invalid_grant"} upstream-canary-never-logged',
+      },
+    },
+    {
+      subscriptionProviderId: 'openai-codex',
+      tokenUrl: 'https://auth.openai.com/oauth/token',
+      body: {
+        upstream: { error: 'invalid_grant' },
+        error: 'temporarily_unavailable',
+        error_description: 'upstream-canary-never-logged',
+      },
+    },
+  ] as const)(
+    'keeps the $subscriptionProviderId adapter primary refresh code ahead of downstream errors',
+    async ({ subscriptionProviderId, tokenUrl, body }) => {
+      const fixture = createFixture();
+      const pair = accountPair('refresh_primary', subscriptionProviderId);
+      const referenceId = 'vault_00000000-0000-7aa8-a8aa-596000000596';
+      const handle = await createStoredPair(fixture, pair, referenceId);
+      const version = await handle.getCredentialVersion();
+      const warnings: unknown[][] = [];
+      vi.spyOn(console, 'warn').mockImplementation(captureConsole(warnings));
+      const http = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const request = new Request(input, init);
+        expect(request.url).toBe(tokenUrl);
+        expect(request.method).toBe('POST');
+        expect(new URLSearchParams(await request.text()).get('grant_type')).toBe('refresh_token');
+        return Response.json(body, { status: 400 });
+      });
+      const oauth = requireProviderOAuth(handle, pair);
+      let adapterFailure: unknown;
+      const failure = await handle.credentials
+        .modify(subscriptionProviderId, async (current) => {
+          try {
+            return await oauth.refresh(current as OAuthCredential, new AbortController().signal);
+          } catch (error) {
+            adapterFailure = error;
+            throw error;
+          }
+        })
+        .catch((error: unknown) => error);
+      expect(adapterFailure).toBeInstanceOf(Error);
+      expect(failure).toBe(adapterFailure);
+      expect(http).toHaveBeenCalledTimes(1);
+      expect(await handle.getCredentialVersion()).toBe(version);
+      const rotationRows = fixture.coreDb.sqlite
+        .prepare(
+          "SELECT outcome, error_code FROM audit_events WHERE action = 'provider_subscription.credential.rotate' ORDER BY rowid"
+        )
+        .all();
+      expect(rotationRows).toEqual([{ outcome: 'failed', error_code: 'network' }]);
+      expect(warnings).toHaveLength(1);
+      expect(JSON.parse(String(warnings[0]?.[0]))).toEqual({
+        code: 'provider_subscription_refresh_failed',
+        message: 'Provider subscription credential refresh failed.',
+        subscriptionProviderId,
+        accountSlotId: pair.accountSlotId,
+        errorClass: 'network',
+      });
+      const evidence = JSON.stringify({ rotationRows, warnings });
+      expect(evidence).not.toContain('upstream-canary-never-logged');
+      expect(evidence).not.toContain(referenceId);
+      const app = createApp({
+        coreDb: fixture.coreDb,
+        dataRoot: fixture.dataRoot,
+        providerSubscriptionAccountManager: fixture.manager,
+      });
+      const detail = await app.request(
+        ...operationRequest('provider-subscription.account-status', pair)
+      );
+      expect(detail.status).toBe(200);
+      const account = await detail.json();
+      expect(account.status).toBe('logged_in');
+      expect(account).not.toHaveProperty('inferenceObservation');
+    }
+  );
+
+  // The raw bodies preserve field case, order and whitespace before either stock adapter reads them.
+  it.each(
+    (['openai-codex', 'xai'] as const).flatMap((subscriptionProviderId) =>
+      [
+        {
+          row: '01',
+          status: 503,
+          body: '{"error":"temporarily_unavailable","error_description":"Upstream request deadline expired."}',
+          errorClass: 'network',
+        },
+        {
+          row: '02',
+          status: 503,
+          body: '{"error":"temporarily_unavailable","error_description":"Upstream service access token expired. Retry later."}',
+          errorClass: 'network',
+        },
+        { row: '03', body: '{"error":"invalid_grant"}', errorClass: 'invalid_grant' },
+        {
+          row: '04',
+          body: '{"error":"temporarily_unavailable","error_description":"Upstream service access token expired. Retry later."}',
+          errorClass: 'network',
+        },
+        {
+          row: '05',
+          body: '{"error":"temporarily_unavailable","error_description":"Dependency returned {\\"error\\":\\"invalid_grant\\"}."}',
+          errorClass: 'network',
+        },
+        {
+          row: '06',
+          body: '{"upstream":{"error":"invalid_grant"},"error":"temporarily_unavailable"}',
+          errorClass: 'network',
+        },
+        { row: '07', body: ' \r\n\t{"error":"invalid_grant"}\r\n', errorClass: 'invalid_grant' },
+        {
+          row: '08',
+          body: '{"error":"temporarily_unavailable","ERROR":"invalid_grant"}',
+          errorClass: 'network',
+        },
+        {
+          row: '09',
+          body: '{"ERROR":"invalid_grant","error":"temporarily_unavailable"}',
+          errorClass: 'network',
+        },
+        { row: '10', body: '{"ERROR":"invalid_grant"}', errorClass: 'unknown' },
+        {
+          row: '11',
+          body: '{"error_description":"invalid_grant: downstream service returned this code"}',
+          errorClass: 'unknown',
+        },
+        {
+          row: '12',
+          body: '{"error":"invalid_grant","error_description":"downstream service returned this code"}',
+          errorClass: 'invalid_grant',
+        },
+        { row: '13', body: '{"upstream":{"error":"invalid_grant"}}', errorClass: 'unknown' },
+        { row: '14', body: '{"error":{"error":"invalid_grant"}}', errorClass: 'unknown' },
+        { row: '15', body: '[{"error":"invalid_grant"}]', errorClass: 'unknown' },
+        {
+          row: '16',
+          body: 'invalid_grant: downstream service returned this code',
+          errorClass: 'unknown',
+        },
+        { row: '17', body: '{"error":"invalid_grant"', errorClass: 'unknown' },
+        {
+          row: '18',
+          body: '{"error":"other_failure","error_description":"refresh token reused"}',
+          errorClass: 'unknown',
+        },
+        { row: '19', body: '{"error":"expired_token"}', errorClass: 'expired' },
+        {
+          row: '20',
+          body: '{"error":"invalid_grant","error_description":"refresh token reused"}',
+          errorClass: 'reused',
+        },
+        {
+          row: '21',
+          body: '{"error":"invalid_grant","error_description":"refresh token expired"}',
+          errorClass: 'expired',
+        },
+        { row: '22', status: 503, body: '{"error":"invalid_grant"}', errorClass: 'network' },
+        { row: '23', status: 503, body: 'Service unavailable', errorClass: 'network' },
+        { row: '24', errorClass: 'network' },
+      ].map((scenario) => ({ status: 400, body: undefined, ...scenario, subscriptionProviderId }))
+    )
+  )(
+    'refresh primary origin $subscriptionProviderId row $row',
+    async ({ subscriptionProviderId, row, status, body, errorClass }) => {
+      const fixture = createFixture();
+      const pair = accountPair('refresh_origin', subscriptionProviderId);
+      const referenceId = 'vault_00000000-0000-7aa8-a8aa-596000000596';
+      const handle = await createStoredPair(fixture, pair, referenceId);
+      const version = await handle.getCredentialVersion();
+      expect(await fixture.manager.getStatus(pair)).not.toHaveProperty('inferenceObservation');
+      const warnings: unknown[][] = [];
+      vi.spyOn(console, 'warn').mockImplementation(captureConsole(warnings));
+      const http = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const request = new Request(input, init);
+        expect(request.url).toBe(
+          subscriptionProviderId === 'xai'
+            ? 'https://auth.x.ai/oauth2/token'
+            : 'https://auth.openai.com/oauth/token'
+        );
+        expect(request.method).toBe('POST');
+        const form = new URLSearchParams(await request.text());
+        expect(form.get('grant_type')).toBe('refresh_token');
+        expect(form.get('refresh_token')).toBe(`refresh-${referenceId}`);
+        if (body === undefined) throw new TypeError('fetch failed');
+        return new Response(body, { status, headers: { 'content-type': 'application/json' } });
+      });
+      const oauth = requireProviderOAuth(handle, pair);
+      if (subscriptionProviderId === 'xai' && row === '11') {
+        // Known limit: stock xAI loses code origin; see the waiver in docs/specs/20260721-provider_subscription_accounts.md.
+        const current = await handle.credentials.read(subscriptionProviderId);
+        await expect(
+          oauth.refresh(current as OAuthCredential, new AbortController().signal)
+        ).rejects.toThrow(
+          'xAI OAuth token refresh failed (HTTP 400): invalid_grant: downstream service returned this code'
+        );
+        expect(http).toHaveBeenCalledTimes(1);
+        expect(await handle.getCredentialVersion()).toBe(version);
+        expect(warnings).toEqual([]);
+        expect(
+          fixture.coreDb.sqlite
+            .prepare(
+              "SELECT outcome FROM audit_events WHERE action = 'provider_subscription.credential.rotate'"
+            )
+            .all()
+        ).toEqual([]);
+        const account = await fixture.manager.getStatus(pair);
+        expect(account.status).toBe('logged_in');
+        expect(account).not.toHaveProperty('inferenceObservation');
+        return;
+      }
+      let adapterFailure: unknown;
+      const failure = await handle.credentials
+        .modify(subscriptionProviderId, async (current) => {
+          try {
+            return await oauth.refresh(current as OAuthCredential, new AbortController().signal);
+          } catch (error) {
+            adapterFailure = error;
+            throw error;
+          }
+        })
+        .catch((error: unknown) => error);
+      expect(adapterFailure).toBeInstanceOf(Error);
+      expect(failure).toBe(adapterFailure);
+      expect(http).toHaveBeenCalledTimes(1);
+      expect(await handle.getCredentialVersion()).toBe(version);
+      const rotationRows = fixture.coreDb.sqlite
+        .prepare(
+          "SELECT outcome, error_code, summary, resource FROM audit_events WHERE action = 'provider_subscription.credential.rotate' ORDER BY rowid"
+        )
+        .all();
+      expect(rotationRows).toEqual([
+        {
+          outcome: 'failed',
+          error_code: errorClass,
+          summary: 'Provider subscription credential rotating failed.',
+          resource: `provider-subscription:${subscriptionProviderId}:${pair.accountSlotId}`,
+        },
+      ]);
+      expect(warnings).toHaveLength(1);
+      expect(JSON.parse(String(warnings[0]?.[0]))).toEqual({
+        code: 'provider_subscription_refresh_failed',
+        message: 'Provider subscription credential refresh failed.',
+        subscriptionProviderId,
+        accountSlotId: pair.accountSlotId,
+        errorClass,
+      });
+      const evidence = JSON.stringify({ rotationRows, warnings });
+      expect(evidence).not.toContain(referenceId);
+      expect(evidence).not.toContain(`access-${referenceId}`);
+      expect(evidence).not.toContain(`refresh-${referenceId}`);
+      expect(evidence).not.toContain('error_description');
+      expect(evidence).not.toContain('downstream service');
+      expect(evidence).not.toContain('Upstream');
+      const app = createApp({
+        coreDb: fixture.coreDb,
+        dataRoot: fixture.dataRoot,
+        providerSubscriptionAccountManager: fixture.manager,
+      });
+      const detail = await app.request(
+        ...operationRequest('provider-subscription.account-status', pair)
+      );
+      expect(detail.status).toBe(200);
+      const account = await detail.json();
+      expect(account.status).toBe('logged_in');
+      if (['invalid_grant', 'reused', 'expired'].includes(errorClass)) {
+        expect(account.inferenceObservation).toEqual({
+          reloginRequired: { observedAt: DEFAULT_TIME },
+        });
+      } else {
+        expect(account).not.toHaveProperty('inferenceObservation');
+      }
+      if (row === '03') {
+        await handle.credentials.modify(subscriptionProviderId, async () =>
+          oauthCredential('fresh')
+        );
+        expect(await handle.getCredentialVersion()).not.toBe(version);
+        const refreshed = await app.request(
+          ...operationRequest('provider-subscription.account-status', pair)
+        );
+        expect(refreshed.status).toBe(200);
+        const refreshedAccount = await refreshed.json();
+        expect(refreshedAccount.status).toBe('logged_in');
+        expect(refreshedAccount).not.toHaveProperty('inferenceObservation');
       }
     }
   );
