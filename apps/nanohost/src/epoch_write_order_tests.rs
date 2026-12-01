@@ -1767,15 +1767,15 @@ impl ExportGate {
 struct HeldReport {
     /// Published reports when the fence ended.
     at_fence_end: usize,
-    /// Time from the observed failure to the end of the hold.
+    /// Time from the first failure, as the marker records it, to the end of the hold.
     resumed_after: Duration,
     report: serde_json::Value,
     /// Names in the report directory after the publication.
     names: usize,
 }
 
-/// Time for which [`fence_with_held_report`] holds the staged report.
-const REPORT_HELD: Duration = Duration::from_millis(1200);
+/// Time for which [`fence_with_held_report`] holds the staged report: more than the second that is left after a full write drain, and less than the whole shared budget.
+const REPORT_HELD: Duration = Duration::from_millis(1500);
 
 /// Fails the real monitor and holds its staged report. With `write_in_flight`, a registered write uses the first second of the shared budget, so the hold ends after the shared deadline.
 fn fence_with_held_report(label: &str, write_in_flight: bool) -> HeldReport {
@@ -1786,7 +1786,7 @@ fn fence_with_held_report(label: &str, write_in_flight: bool) -> HeldReport {
         let resumed = resumed.clone();
         Arc::new(move || {
             std::thread::sleep(REPORT_HELD);
-            *resumed.lock().unwrap() = Some(Instant::now());
+            *resumed.lock().unwrap() = Some(SystemTime::now());
         })
     };
     install_monitor(&mut coordinator, &root, Vec::new(), Some(hold));
@@ -1797,7 +1797,6 @@ fn fence_with_held_report(label: &str, write_in_flight: bool) -> HeldReport {
         .send(Some(EpochFault::MemberExited(None)))
         .expect("live monitor");
     assert!(wait_until(FLAG_LIMIT, || signal.is_failed()));
-    let failed = Instant::now();
     coordinator
         .check_member_liveness()
         .expect_err("the checkpoint must join the fence");
@@ -1807,11 +1806,20 @@ fn fence_with_held_report(label: &str, write_in_flight: bool) -> HeldReport {
         wait_until(Duration::from_secs(5), || report_count(&root) == 1),
         "{label}: the held export published no report"
     );
+    // The marker holds the one time of the first failure, so this time does not depend on when the test thread ran.
+    let first_failure = UNIX_EPOCH
+        + Duration::from_nanos(
+            fs::read_to_string(root.join("fence-started"))
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
     let resumed_after = resumed
         .lock()
         .unwrap()
         .expect("a published report follows the hold")
-        .duration_since(failed);
+        .duration_since(first_failure)
+        .expect("the hold ends after the first failure");
     let seen = HeldReport {
         at_fence_end,
         resumed_after,
@@ -1853,7 +1861,7 @@ async fn report_first_published_after_the_shared_deadline_is_incomplete() {
 async fn report_published_inside_the_shared_deadline_stays_complete() {
     let seen = fence_with_held_report("publication-control", false);
     assert!(
-        seen.resumed_after < Duration::from_millis(1700),
+        seen.resumed_after < Duration::from_secs(2),
         "the hold ended {:?} after the failure: it was not inside the shared budget",
         seen.resumed_after
     );
