@@ -2,7 +2,7 @@
 //!
 //! Every test calls a real owner entry of the coordinator and uses the production member monitor. SDK-carried writes use the real SDK client against the fixture Gateway peer. A fixture owns only paths, child processes and that peer.
 //!
-//! The tests have four groups. The first lets `fail` come first and then tries each registered write; a healthy control must reach the same write. The second holds a registered write in flight and fails the real monitor. The third holds the terminal receipt of an SDK import, also with a late evidence worker and a late monitor. The fourth returns a refused operation to the liveness checkpoint: a Create while the fence is in progress, and a writer release after the readiness acknowledgement.
+//! The tests have five groups. The first lets `fail` come first and then tries each registered write; a healthy control must reach the same write. The second holds a registered write in flight and fails the real monitor. The third holds the terminal receipt of an SDK import, also with a late evidence worker and a late monitor. The fourth returns a refused operation to the liveness checkpoint: a Create while the fence is in progress, and a writer release after the readiness acknowledgement. The fifth holds the staged report of the real monitor: a report whose export ends after the shared deadline must be incomplete, and one that ends inside it stays complete.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -97,14 +97,26 @@ fn retained_bytes(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     found
 }
 
+/// The published reports. A staged file has another extension and is not a report.
+fn report_paths(root: &Path) -> Vec<PathBuf> {
+    fs::read_dir(root.join("reports"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect()
+}
+
 fn report_count(root: &Path) -> usize {
-    fs::read_dir(root.join("reports")).unwrap().count()
+    report_paths(root).len()
 }
 
 fn read_reports(root: &Path) -> Vec<serde_json::Value> {
-    fs::read_dir(root.join("reports"))
-        .unwrap()
-        .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
+    report_paths(root)
+        .iter()
+        .map(|path| serde_json::from_slice(&fs::read(path).unwrap()).unwrap())
         .collect()
 }
 
@@ -134,7 +146,7 @@ type ScheduleSkew = (&'static str, Duration);
 
 /// Installs the production monitor with fixture-owned paths and members.
 ///
-/// `at_report` runs on the evidence worker after the marker and before the report.
+/// `at_report` runs on the evidence worker after the marker, when the report is staged and not yet published.
 fn install_monitor(
     coordinator: &mut EpochCoordinator,
     root: &Path,
@@ -154,7 +166,7 @@ fn install_skewed_monitor(
 ) {
     let mut evidence = EpochEvidenceWriter::new(root.join("reports")).unwrap();
     if let Some(hook) = at_report {
-        evidence.before_export(hook);
+        evidence.before_publish(hook);
     }
     if let Some((at, delay)) = skew {
         // A wait loop reaches its point before every wait. The thread is descheduled one time only.
@@ -1749,6 +1761,111 @@ impl ExportGate {
         *self.released.lock().unwrap() = true;
         self.changed.notify_all();
     }
+}
+
+/// What a test saw of a report that its evidence worker held for [`REPORT_HELD`] before the publication.
+struct HeldReport {
+    /// Published reports when the fence ended.
+    at_fence_end: usize,
+    /// Time from the observed failure to the end of the hold.
+    resumed_after: Duration,
+    report: serde_json::Value,
+    /// Names in the report directory after the publication.
+    names: usize,
+}
+
+/// Time for which [`fence_with_held_report`] holds the staged report.
+const REPORT_HELD: Duration = Duration::from_millis(1200);
+
+/// Fails the real monitor and holds its staged report. With `write_in_flight`, a registered write uses the first second of the shared budget, so the hold ends after the shared deadline.
+fn fence_with_held_report(label: &str, write_in_flight: bool) -> HeldReport {
+    let root = fresh_root(label);
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+    let resumed = Arc::new(Mutex::new(None));
+    let hold = {
+        let resumed = resumed.clone();
+        Arc::new(move || {
+            std::thread::sleep(REPORT_HELD);
+            *resumed.lock().unwrap() = Some(Instant::now());
+        })
+    };
+    install_monitor(&mut coordinator, &root, Vec::new(), Some(hold));
+    let signal = coordinator.member_failure_signal();
+    let write = write_in_flight.then(|| signal.register_write().expect("healthy Epoch"));
+    coordinator
+        .fixture_invalidation_requester()
+        .send(Some(EpochFault::MemberExited(None)))
+        .expect("live monitor");
+    assert!(wait_until(FLAG_LIMIT, || signal.is_failed()));
+    let failed = Instant::now();
+    coordinator
+        .check_member_liveness()
+        .expect_err("the checkpoint must join the fence");
+    let at_fence_end = report_count(&root);
+    drop(write);
+    assert!(
+        wait_until(Duration::from_secs(5), || report_count(&root) == 1),
+        "{label}: the held export published no report"
+    );
+    let resumed_after = resumed
+        .lock()
+        .unwrap()
+        .expect("a published report follows the hold")
+        .duration_since(failed);
+    let seen = HeldReport {
+        at_fence_end,
+        resumed_after,
+        report: read_reports(&root).remove(0),
+        names: names_below(&root.join("reports")).len(),
+    };
+    drop(coordinator);
+    fs::remove_dir_all(root).unwrap();
+    seen
+}
+
+/// The export I/O ends after the shared deadline, because a registered write used the first second. The fence does not wait for it, and the report that comes later must not say that the export was in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn report_first_published_after_the_shared_deadline_is_incomplete() {
+    let seen = fence_with_held_report("late-publication", true);
+    assert!(
+        seen.resumed_after >= Duration::from_secs(2),
+        "the hold ended {:?} after the failure: it did not pass the shared deadline",
+        seen.resumed_after
+    );
+    assert_eq!(
+        seen.at_fence_end, 0,
+        "the fence waited for the report or a report was published before the hold ended"
+    );
+    assert_eq!(
+        seen.report["complete"], false,
+        "a report that was first published after the shared deadline claimed completeness"
+    );
+    assert_eq!(
+        seen.report["fields"],
+        serde_json::json!({}),
+        "an incomplete report kept the fields of the complete one"
+    );
+    assert_eq!(seen.names, 1, "the publication left its staged file");
+}
+
+/// Control for the test above: the same hold with no write in flight ends inside the shared budget, and the report keeps its claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn report_published_inside_the_shared_deadline_stays_complete() {
+    let seen = fence_with_held_report("publication-control", false);
+    assert!(
+        seen.resumed_after < Duration::from_millis(1700),
+        "the hold ended {:?} after the failure: it was not inside the shared budget",
+        seen.resumed_after
+    );
+    assert_eq!(
+        seen.at_fence_end, 1,
+        "the fence ended before a report that was in time"
+    );
+    assert_eq!(
+        seen.report["complete"], true,
+        "a report that was published inside the shared deadline lost its completeness"
+    );
+    assert_eq!(seen.names, 1, "the publication left its staged file");
 }
 
 #[test]

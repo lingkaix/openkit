@@ -2,7 +2,7 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,9 @@ pub const MAX_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum time an export attempt may consume before it becomes incomplete.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Name suffix of an artifact that is written but not published. A file with this suffix is not a report or a note.
+const STAGED_SUFFIX: &str = ".staged";
 
 /// Maximum combined number of reports and notes retained by NanoHost.
 pub const RETAINED_ARTIFACTS: usize = 20;
@@ -143,6 +146,8 @@ pub struct EvidenceArtifact {
     /// Exact newly created artifact path inside the configured evidence root.
     pub path: PathBuf,
     /// Whether export completed without reaching its size or time bound.
+    ///
+    /// The time bound is read last after the artifact is written and synced, immediately before the one `rename` that publishes it.
     pub complete: bool,
 }
 
@@ -151,7 +156,7 @@ pub struct EvidenceArtifact {
 pub struct EpochEvidenceWriter {
     root: PathBuf,
     #[cfg(test)]
-    before_export: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    before_publish: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Pauses only a fixture's measurement between its initial and final image observations.
     #[cfg(test)]
     pub(crate) inventory_recheck: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -175,7 +180,7 @@ impl EpochEvidenceWriter {
         Ok(Self {
             root,
             #[cfg(test)]
-            before_export: None,
+            before_publish: None,
             #[cfg(test)]
             inventory_recheck: None,
             #[cfg(test)]
@@ -192,9 +197,11 @@ impl EpochEvidenceWriter {
     }
 
     /// Holds only a fixture's evidence worker, so tests can observe the real fence deadline.
+    ///
+    /// The hook runs when the artifact is staged, immediately before the last read of the time bound. A hook that returns after the bound thus models an export whose I/O ended late.
     #[cfg(test)]
-    pub(crate) fn before_export(&mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
-        self.before_export = Some(hook);
+    pub(crate) fn before_publish(&mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.before_publish = Some(hook);
     }
 
     /// Appends one bounded redacted report for a live-NanoHost invalidation.
@@ -241,7 +248,11 @@ impl EpochEvidenceWriter {
         )
     }
 
-    /// Encodes, appends, and prunes one owned evidence artifact.
+    /// Encodes, stages, publishes, and prunes one owned evidence artifact.
+    ///
+    /// The artifact is written and synced under a staged name, and one `rename` publishes it. The last read of the time bound is after that I/O and immediately before the `rename`. Thus an artifact whose export passed the bound is published as incomplete, and an artifact is never visible in part.
+    ///
+    /// Between the last read and the `rename` there is no I/O and no wait. A thread that is descheduled there across the bound publishes a complete artifact late, because no check in user space is atomic with a system call. A later read of the time could only correct an artifact that is already published, and the location is append-only.
     fn export(
         &mut self,
         kind: &str,
@@ -250,10 +261,6 @@ impl EpochEvidenceWriter {
         started: Instant,
         absent: bool,
     ) -> io::Result<EvidenceArtifact> {
-        #[cfg(test)]
-        if let Some(hook) = &self.before_export {
-            hook();
-        }
         let mut complete = started.elapsed() < EXPORT_TIMEOUT;
         let mut safe_fields = Map::new();
         if complete {
@@ -279,28 +286,39 @@ impl EpochEvidenceWriter {
         }))?;
         if payload.len() > MAX_ARTIFACT_BYTES || started.elapsed() >= EXPORT_TIMEOUT {
             complete = false;
-            payload = serde_json::to_vec(&json!({
-                "kind": kind,
-                "trigger": trigger,
-                "complete": false,
-                "fields": {},
-            }))?;
+            payload = truncated_payload(kind, trigger)?;
         }
 
-        let path = self.root.join(artifact_name(kind));
+        let name = artifact_name(kind);
+        let path = self.root.join(&name);
+        let staged = self.root.join(format!("{name}{STAGED_SUFFIX}"));
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(&path)?;
+            .open(&staged)?;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&payload)?;
         file.sync_all()?;
+        #[cfg(test)]
+        if let Some(hook) = &self.before_publish {
+            hook();
+        }
+        if complete && started.elapsed() >= EXPORT_TIMEOUT {
+            complete = false;
+            let truncated = truncated_payload(kind, trigger)?;
+            file.write_all_at(&truncated, 0)?;
+            file.set_len(truncated.len() as u64)?;
+            file.sync_all()?;
+        }
+        fs::rename(&staged, &path)?;
         self.prune()?;
         Ok(EvidenceArtifact { path, complete })
     }
 
     /// Removes only older owned report and note files beyond the shared bound.
+    ///
+    /// A staged file counts as its artifact. Thus the bound also removes a staged file that an ended process left. The staged file of an export in progress is among the newest and stays.
     fn prune(&self) -> io::Result<()> {
         let mut artifacts = Vec::new();
         for entry in fs::read_dir(&self.root)? {
@@ -676,6 +694,16 @@ fn redact(value: &str) -> String {
     }
 }
 
+/// Encodes the artifact that replaces one that reached its size or time bound.
+fn truncated_payload(kind: &str, trigger: &str) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&json!({
+        "kind": kind,
+        "trigger": trigger,
+        "complete": false,
+        "fields": {},
+    }))?)
+}
+
 /// Generates one sortable collision-resistant filename without external state.
 fn artifact_name(kind: &str) -> String {
     let timestamp = SystemTime::now()
@@ -686,8 +714,11 @@ fn artifact_name(kind: &str) -> String {
 }
 
 /// Returns the sortable sequence from an artifact format owned by this module.
+///
+/// A staged name has the sequence of its artifact.
 fn artifact_sequence(path: &Path) -> Option<&str> {
     let name = path.file_name().and_then(|name| name.to_str())?;
+    let name = name.strip_suffix(STAGED_SUFFIX).unwrap_or(name);
     let sequence = name
         .strip_prefix("epoch-invalidation-")
         .or_else(|| name.strip_prefix("prior-epoch-disposition-"))
@@ -708,6 +739,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use super::{
@@ -822,6 +854,118 @@ mod tests {
             );
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    /// Every name in one evidence root, sorted.
+    fn names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(root)
+            .expect("evidence inventory")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn artifact_whose_export_ends_after_the_time_bound_is_published_incomplete() {
+        // One second of the time bound is left when each export starts. The hook holds the staged artifact.
+        for (held, complete) in [(Duration::ZERO, true), (Duration::from_millis(1200), false)] {
+            let root = std::env::temp_dir().join(format!(
+                "openkit-epoch-late-publication-{}-{}",
+                std::process::id(),
+                NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut writer = EpochEvidenceWriter::new(root.clone()).expect("private evidence root");
+            let staged = Arc::new(Mutex::new(Vec::new()));
+            let hold = {
+                let (root, staged) = (root.clone(), staged.clone());
+                Arc::new(move || {
+                    *staged.lock().unwrap() = names(&root);
+                    std::thread::sleep(held);
+                })
+            };
+            writer.before_publish(hold);
+
+            let artifact = writer
+                .export_invalidation(
+                    EpochInvalidationTrigger::MemberExit,
+                    &[("epoch", "epoch-one")],
+                    Instant::now() - (EXPORT_TIMEOUT - Duration::from_secs(1)),
+                )
+                .expect("published artifact");
+
+            let staged = staged.lock().unwrap().clone();
+            assert!(
+                staged.len() == 1 && staged[0].ends_with(".json.staged"),
+                "an artifact had a published name before the last read of the time bound: {staged:?}"
+            );
+            assert_eq!(
+                artifact.complete, complete,
+                "an export that was held for {held:?} returned the wrong completeness"
+            );
+            let published: serde_json::Value =
+                serde_json::from_slice(&fs::read(&artifact.path).expect("artifact"))
+                    .expect("one whole artifact");
+            assert_eq!(
+                published["complete"], complete,
+                "an artifact that was held for {held:?} made the wrong completeness claim"
+            );
+            assert_eq!(
+                published["fields"],
+                if complete {
+                    serde_json::json!({"epoch": "epoch-one"})
+                } else {
+                    serde_json::json!({})
+                }
+            );
+            assert_eq!(
+                names(&root),
+                [artifact.path.file_name().unwrap().to_str().unwrap()],
+                "the publication left its staged file"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn retention_bound_removes_a_staged_file_that_an_ended_process_left() {
+        const OLDEST: &str = "000000000000000000000000000000000000001-00000000000000000001";
+        let name = format!("epoch-invalidation-{OLDEST}.json.staged");
+        assert_eq!(
+            artifact_sequence(Path::new(&name)),
+            Some(OLDEST),
+            "a staged file does not have the sequence of its artifact"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "openkit-epoch-staged-retention-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut writer = EpochEvidenceWriter::new(root.clone()).expect("private evidence root");
+        let left = root.join(name);
+        fs::write(&left, b"{}").expect("staged file of an ended process");
+        let mut export = || {
+            writer
+                .export_invalidation(EpochInvalidationTrigger::MemberExit, &[], Instant::now())
+                .expect("retained artifact")
+        };
+        for _ in 1..RETAINED_ARTIFACTS {
+            export();
+        }
+        assert!(left.exists(), "the bound removed a file inside it");
+
+        export();
+
+        assert!(!left.exists(), "a staged file stayed outside the bound");
+        assert_eq!(names(&root).len(), RETAINED_ARTIFACTS);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

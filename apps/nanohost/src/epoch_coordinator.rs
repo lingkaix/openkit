@@ -2185,13 +2185,13 @@ impl InventoryMonitorFixture {
     pub(crate) fn start(
         children: Vec<Child>,
         root: &Path,
-        before_export: Option<Arc<dyn Fn() + Send + Sync>>,
+        before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
         inventory_recheck: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let mut evidence = EpochEvidenceWriter::new(root.join("reports")).unwrap();
         evidence.inventory_recheck = inventory_recheck;
-        if let Some(hook) = before_export {
-            evidence.before_export(hook);
+        if let Some(hook) = before_publish {
+            evidence.before_publish(hook);
         }
         Self(EpochMemberMonitor::start_with_namespaces(
             children,
@@ -4171,15 +4171,15 @@ pub(crate) fn fixture_startup_failure(
     children: Vec<Child>,
     root: &Path,
     fault: EpochFault,
-    before_export: Option<Arc<dyn Fn() + Send + Sync>>,
+    before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let mut children = OwnedEpochChildren {
         children,
         private_namespaces: None,
     };
     let mut evidence = EpochEvidenceWriter::new(root.join("reports")).unwrap();
-    if let Some(hook) = before_export {
-        evidence.before_export(hook);
+    if let Some(hook) = before_publish {
+        evidence.before_publish(hook);
     }
     fence_startup_failure(
         &evidence,
