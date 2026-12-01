@@ -510,6 +510,21 @@ impl CredentialCarrier {
     }
 }
 
+#[cfg(test)]
+impl CredentialCarrier {
+    /// Models an empty carrier only for post-Create mount observation, without mounting or importing credentials.
+    /// The fixture owns no namespace, source bytes or mount handles; missing native proof must still refuse.
+    pub(crate) fn fixture_unmounted_for_observation(run_root: &Path, sandbox_id: &str) -> Self {
+        Self {
+            namespace: None,
+            root: run_root.join("unmounted-carrier-fixture"),
+            sandbox_id: sandbox_id.to_string(),
+            bindings: Vec::new(),
+            mount_points: Vec::new(),
+        }
+    }
+}
+
 /// A bounded dedicated thread changes only its own mount view, then exits.
 /// The namespace is an existing pinned backend descriptor, never a caller path.
 fn in_mount_namespace<T: Send>(

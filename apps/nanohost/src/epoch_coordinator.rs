@@ -2091,6 +2091,8 @@ fn observe_fresh_writer_renewal(
 
 /// Existing lifecycle state with optional delete-only, host-observed diagnostics.
 pub struct LifecycleEffectOutput {
+    /// The matched typed SDK Create observation, never inferred from the public name or retained rows.
+    pub provider_native_id: Option<String>,
     /// Unchanged lifecycle result state.
     pub state: String,
     /// Available exact-container observations, never lifecycle authority.
@@ -2305,6 +2307,11 @@ impl EpochCoordinator {
                 return Err(EpochFault::PartialStart);
             }
 
+            // The stock adapter already sends this concrete selector on its single client.
+            if client.bind_managed_gateway(plan, "default").is_err() {
+                fence_failed_startup(EpochFault::IdentityMismatch, &mut children);
+                return Err(EpochFault::IdentityMismatch);
+            }
             let health = tokio::task::block_in_place(|| {
                 runtime.block_on(async {
                     await_gateway_health(startup_deadline, async {
@@ -2448,6 +2455,20 @@ impl EpochCoordinator {
         self.route_projection.clone()
     }
 
+    /// Reads only the same managed mTLS client's health-gated attestation within the outer deadline.
+    pub(crate) fn provider_readiness(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<crate::environment_provider::ProviderReadiness, EpochFault> {
+        tokio::task::block_in_place(|| {
+            self.runtime.block_on(async {
+                tokio::time::timeout_at(deadline, self.client.provider_readiness())
+                    .await
+                    .map_err(|_| EpochFault::PartialStart)?
+            })
+        })
+    }
+
     /// Returns the exact current ready Sandbox name for static bridge composition.
     pub fn current_sandbox_name(&self) -> Result<&str, EpochFault> {
         #[cfg(test)]
@@ -2544,6 +2565,12 @@ impl EpochCoordinator {
         self.client.fixture_client(client);
     }
 
+    /// Installs the fixture's actual Gateway-bound client without rebuilding or relabelling its SDK connection.
+    #[cfg(test)]
+    pub(crate) fn fixture_bound_gateway(&mut self, client: NanoHostOpenShellClient) {
+        self.client = client;
+    }
+
     /// Uses the production invalidation monitor with only fixture-owned report and marker paths.
     #[cfg(test)]
     pub(crate) fn fixture_invalidation_reports(&mut self, root: &Path) -> PathBuf {
@@ -2630,7 +2657,16 @@ impl EpochCoordinator {
         sandbox_id: &str,
         image_digest: &str,
         request: &StorageAttachmentRequest,
+        original: &crate::openshell_address::OriginalPlacement<'_>,
     ) -> Result<Vec<StorageMount>, &'static str> {
+        // Pin the original claim before image inspection, directory creation or retained writes.
+        // This check grants no first-materialization or release permission.
+        if original.scope.host_epoch != self.physical_epoch()
+            || original.storage_ref != request.storage_ref
+            || original.writer_generation != request.attachment_generation
+        {
+            return Err("sandbox original storage binding refused");
+        }
         #[cfg(test)]
         if let Some(error) = self.fixture_storage_failure {
             return Err(error);
@@ -2913,12 +2949,12 @@ impl EpochCoordinator {
         self.settle_definite_sandbox_deletion(name)
     }
 
-    /// Calls the existing lifecycle owner and retains only the one live bridge.
+    /// Calls the original-bound provider with the received claim and retains only the one live bridge.
+    /// Create preserves its remaining original budget and nullable UUID; Carry and Delete preserve scope and identity.
     ///
     /// # Errors
     ///
-    /// Returns request-local failed creation only after native absence, credential cleanup and attachment release.
-    /// Uncertainty or identity mismatch keeps the existing monitor fence over every member.
+    /// Refuses changed local binding before contact. Unknown Create or Gateway-only Delete absence retains the writer and uses the existing whole-Epoch fence; neither result is a physical release receipt.
     pub fn execute_lifecycle_effect(
         &mut self,
         request: &LifecycleEffectRequest,
@@ -2926,7 +2962,57 @@ impl EpochCoordinator {
         create_policy: Option<SandboxPolicy>,
         storage_mounts: Vec<StorageMount>,
         worker_bootstrap: Option<WorkerBootstrapRequest>,
+        original: (
+            &crate::openshell_address::OriginalPlacement<'_>,
+            Option<tokio::time::Instant>,
+        ),
     ) -> Result<LifecycleEffectOutput, LifecycleEffectError> {
+        let (original, create_deadline) = original;
+        request
+            .validate()
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        if original.scope.host_epoch != self.physical_epoch()
+            || original.release_proof_ref.is_some()
+            || original.address != request.sandbox_id()
+        {
+            return Err(EpochFault::IdentityMismatch.into());
+        }
+        // Only the authenticated admitted Delete command supplies stopped intent; the claim alone cannot.
+        let mut rows =
+            [original.incarnation_row(request.kind() == LifecycleEffectKind::DeleteSandbox)];
+        let bound = crate::openshell_address::BoundAddress::from_rows(
+            original.scope,
+            &mut rows,
+            original.incarnation,
+        )
+        .map_err(|_| EpochFault::IdentityMismatch)?;
+        if request.kind() != LifecycleEffectKind::CreateSandbox {
+            let current = self
+                .current_sandbox
+                .as_ref()
+                .ok_or(EpochFault::IdentityMismatch)?;
+            if original.native_id != Some(current.id.as_str()) {
+                return Err(EpochFault::IdentityMismatch.into());
+            }
+            bound
+                .observe(
+                    &current.workspace,
+                    &current.name,
+                    &current.id,
+                    &current.labels,
+                )
+                .map_err(|_| EpochFault::IdentityMismatch)?;
+            let attachment = self.inspect_storage(original.storage_ref, original.writer_generation);
+            if attachment.get("state").and_then(serde_json::Value::as_str) != Some("attached")
+                || attachment
+                    .get("attachment")
+                    .and_then(|value| value.get("sandboxId"))
+                    .and_then(serde_json::Value::as_str)
+                    != Some(original.address)
+            {
+                return Err(EpochFault::IdentityMismatch.into());
+            }
+        }
         // For OpenBridge the client composes the fixed Harness bootstrap before
         // `open_sandbox_bridge`, then proves the exact private-poll readiness latch.
         if request.kind() == LifecycleEffectKind::OpenBridge
@@ -2949,6 +3035,7 @@ impl EpochCoordinator {
             create.is_some() || worker_bootstrap.is_some(),
         )? {
             return Ok(LifecycleEffectOutput {
+                provider_native_id: None,
                 state: result.to_string(),
                 resource_summary: None,
             });
@@ -2978,22 +3065,87 @@ impl EpochCoordinator {
         } else {
             worker_bootstrap
         };
-        let lifecycle_timeout = Duration::from_secs(120);
+        let operation_deadline = if request.kind() == LifecycleEffectKind::CreateSandbox {
+            create_deadline.ok_or(EpochFault::IdentityMismatch)?
+        } else {
+            tokio::time::Instant::now() + Duration::from_secs(120)
+        };
         let (result, resource_summary) = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                let operation_deadline = tokio::time::Instant::now() + lifecycle_timeout;
                 let client = &self.client;
-                let dispatch = |deletion_target| async move {
-                    client
-                        .execute_lifecycle_effect(
-                            request,
-                            create,
-                            bridge,
-                            worker_bootstrap,
-                            route_projection,
-                            deletion_target,
-                        )
-                        .await
+                let dispatch = |deletion_target: Option<(String, Duration)>| async move {
+                    match request.kind() {
+                        LifecycleEffectKind::CreateSandbox => {
+                            let (mut template, policy, mounts) =
+                                create.ok_or(EpochFault::IdentityMismatch)?;
+                            if template.name.as_deref() != Some(bound.name()) {
+                                return Err(EpochFault::IdentityMismatch);
+                            }
+                            // The adapter alone installs its verified physical name and reverse labels.
+                            template.name = None;
+                            client
+                                .create_incarnation(
+                                    &bound,
+                                    original.create_operation,
+                                    template,
+                                    policy,
+                                    &mounts,
+                                    operation_deadline,
+                                    original.request_uuid,
+                                )
+                                .await
+                                .map(|sandbox| {
+                                    LifecycleEffectResult::SandboxCreated(Box::new(sandbox))
+                                })
+                                .map_err(|error| {
+                                    if error == crate::openshell_address::AddressError::Conflict {
+                                        EpochFault::IdentityMismatch
+                                    } else {
+                                        EpochFault::MemberExited(None)
+                                    }
+                                })
+                        }
+                        LifecycleEffectKind::OpenBridge => {
+                            match client
+                                .carry_incarnation(
+                                    original,
+                                    worker_bootstrap.ok_or(EpochFault::IdentityMismatch)?,
+                                    route_projection.ok_or(EpochFault::IdentityMismatch)?,
+                                )
+                                .await
+                            {
+                                Ok(crate::environment_provider::Present::Carried {
+                                    bridge,
+                                    monitor,
+                                }) => Ok(LifecycleEffectResult::BridgeOpened {
+                                    bridge,
+                                    exec_monitor: monitor,
+                                }),
+                                Err(LifecycleEffectError::Epoch(fault)) => Err(fault),
+                                _ => Err(EpochFault::IdentityMismatch),
+                            }
+                        }
+                        LifecycleEffectKind::DeleteSandbox => {
+                            let (expected_id, _) =
+                                deletion_target.ok_or(EpochFault::IdentityMismatch)?;
+                            client
+                                .delete_incarnation(
+                                    &bound,
+                                    &expected_id,
+                                    original.writer_generation,
+                                    operation_deadline,
+                                )
+                                .await
+                                .map_err(|_| EpochFault::DeleteOutcomeUncertain)?;
+                            // Gateway absence cannot settle the writer or retire the claim. The physical fence owns that proof.
+                            Err(EpochFault::DeleteOutcomeUncertain)
+                        }
+                        LifecycleEffectKind::CloseBridge => {
+                            client
+                                .execute_lifecycle_effect(request, None, bridge, None, None, None)
+                                .await
+                        }
+                    }
                 };
                 if request.kind() == LifecycleEffectKind::DeleteSandbox {
                     let sandbox = self
@@ -3006,7 +3158,7 @@ impl EpochCoordinator {
                                 async {
                                     let remaining = operation_deadline
                                         .saturating_duration_since(tokio::time::Instant::now());
-                                    dispatch(Some((sandbox.id.as_str(), remaining))).await
+                                    dispatch(Some((sandbox.id.clone(), remaining))).await
                                 },
                                 crate::resource_summary::observe_before_delete(
                                     self.image_backend.docker_socket(),
@@ -3037,9 +3189,10 @@ impl EpochCoordinator {
         let result = self.settle(result)?;
         let state = match result {
             LifecycleEffectResult::SandboxCreateFailed => {
-                // Native absence alone cannot release credential sources or retained writers.
-                self.complete_sandbox_cleanup(request.sandbox_id())?;
-                return Err(LifecycleEffectError::CreateCleanupProved);
+                // A legacy failure marker is not physical proof for the original held claim.
+                return self
+                    .settle(Err(EpochFault::IdentityMismatch))
+                    .map_err(Into::into);
             }
             LifecycleEffectResult::SandboxCreated(sandbox) => {
                 let sandbox = *sandbox;
@@ -3061,14 +3214,18 @@ impl EpochCoordinator {
                     .and_then(|rows| carrier.verify_mounts(&rows))
                     .is_err()
                 {
-                    self.delete_sandbox(&sandbox.name, Duration::from_secs(120))?;
-                    return Err(EpochFault::IdentityMismatch.into());
+                    // Unproved mounts cannot authorize cross-domain name-delete compensation or writer release.
+                    return self
+                        .settle(Err(EpochFault::IdentityMismatch))
+                        .map_err(Into::into);
                 }
                 sandbox.name
             }
             LifecycleEffectResult::SandboxDeleteObserved => {
-                self.settle_definite_sandbox_deletion(request.sandbox_id())?;
-                "deleted".to_string()
+                // The original provider reports EpochRenewalOnly, never a physical retirement receipt.
+                return self
+                    .settle(Err(EpochFault::DeleteOutcomeUncertain))
+                    .map_err(Into::into);
             }
             LifecycleEffectResult::BridgeOpened {
                 bridge,
@@ -3108,6 +3265,13 @@ impl EpochCoordinator {
             LifecycleEffectResult::BridgeClosed => "closed".to_string(),
         };
         Ok(LifecycleEffectOutput {
+            provider_native_id: if request.kind() == LifecycleEffectKind::CreateSandbox {
+                self.current_sandbox
+                    .as_ref()
+                    .map(|sandbox| sandbox.id.clone())
+            } else {
+                None
+            },
             state,
             resource_summary,
         })
@@ -4474,6 +4638,680 @@ fn terminate_children(children: &mut [Child]) {
 
 #[cfg(test)]
 mod tests {
+    /// Supplies the owned v1 record, not a first-delivery grant.
+    fn origin_storage_record(epoch: &str, storage_ref: &str, generation: u64) -> serde_json::Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "sandboxRuntimeId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
+            "runtimeTargetId": "original-target",
+            "originHostEpochId": epoch,
+            "storageRef": storage_ref,
+            "writerGeneration": generation,
+            "providerGatewayRef": "fixture-gateway",
+            "providerWorkspace": "default",
+            "providerAddress": "nh-keplbp5c6sa3ohuf",
+            "providerMappingVersion": 1,
+            "createAttemptId": "attempt_019af584-1234-7abc-8123-456789abcdef",
+            "createOperationId": "original-create",
+            "createPayloadDigest": format!("sha256:{}", "a".repeat(64)),
+            "createPrincipalRef": "fixture-principal",
+            "createDeadline": "2026-12-01T00:00:00Z",
+            "providerRequestUuid": null,
+            "providerNativeId": null,
+            "releaseProofRef": null,
+        })
+    }
+
+    /// Disk-free capacity is a live machine projection, not part of this operation's retained binding authority.
+    fn retained_binding_observation(mut inspection: serde_json::Value) -> serde_json::Value {
+        inspection.as_object_mut().unwrap().remove("capacity");
+        inspection
+    }
+
+    /// Actual missing post-Create mount evidence fences without deleting the still-present original or releasing its writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn c1_post_create_mount_evidence_failure_preserves_live_original_and_writer() {
+        use crate::openshell_client::tests::ProviderTlsFixture;
+        let root = std::env::temp_dir().join(format!("c1-mount-evidence-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+        let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef";
+        let address = "nh-keplbp5c6sa3ohuf";
+        let (_, volume) = crate::persistent_volume::tests::stored_association(
+            &coordinator.persistent_volumes,
+            storage_ref,
+            address,
+            1,
+        );
+        let sentinel = volume.join("retained");
+        std::fs::write(&sentinel, b"original retained bytes").unwrap();
+        let held = retained_binding_observation(coordinator.inspect_storage(storage_ref, 1));
+        assert_eq!(held["state"], "attached");
+        coordinator.fixture_invalidation_reports(&root);
+        let tls = ProviderTlsFixture::new();
+        let mut record = origin_storage_record(coordinator.physical_epoch(), storage_ref, 1);
+        record["providerGatewayRef"] = tls.gateway_ref.clone().into();
+        record["createPrincipalRef"] = tls.principal_ref.clone().into();
+        let receiver = tls
+            .receiver("incarnation-owned", Some(record.clone()))
+            .await;
+        let mut client = tls.provider("default");
+        tls.connect(&mut client, &receiver).await.unwrap();
+        client.provider_readiness().await.unwrap();
+        coordinator.fixture_bound_gateway(client);
+        receiver.calls.lock().unwrap().clear();
+        coordinator.credential_carrier = Some(
+            crate::credential_carrier::CredentialCarrier::fixture_unmounted_for_observation(
+                &root.join("epoch"),
+                address,
+            ),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        record["createDeadline"] =
+            prost_types::Timestamp::from(std::time::SystemTime::now() + Duration::from_secs(3))
+                .to_string()
+                .into();
+        let original = crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+        let request = LifecycleEffectRequest::new(
+            original.create_operation,
+            original.create_attempt,
+            original.address,
+            LifecycleEffectKind::CreateSandbox,
+        );
+        let result = coordinator.execute_lifecycle_effect(
+            &request,
+            Some(openshell_sdk::SandboxSpec {
+                name: Some(address.into()),
+                image: Some("fixture-image".into()),
+                ..Default::default()
+            }),
+            Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
+            Vec::new(),
+            None,
+            (&original, Some(deadline)),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(super::LifecycleEffectError::Epoch(
+                    EpochFault::IdentityMismatch
+                ))
+            ),
+            "missing actual mount evidence must refuse publication"
+        );
+        assert!(root.join("fence-started").exists());
+        assert_eq!(
+            receiver.delete_arrivals(),
+            0,
+            "post-Create evidence failure must not send a compensating Delete"
+        );
+        let methods = || {
+            receiver
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(method, _)| method.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(methods(), ["CreateSandbox", "GetSandbox"]);
+        assert_eq!(
+            coordinator.current_sandbox.as_ref().unwrap().id,
+            "native-id"
+        );
+        let mut rows = [original.incarnation_row(false)];
+        let bound = crate::openshell_address::BoundAddress::from_rows(
+            original.scope,
+            &mut rows,
+            original.incarnation,
+        )
+        .unwrap();
+        let live = coordinator
+            .client
+            .inspect_incarnation(&bound)
+            .await
+            .unwrap()
+            .expect("same-channel readback must still see the live original");
+        assert_eq!(live.id, "native-id");
+        assert_eq!(live.name, address);
+        assert_eq!(live.workspace, "default");
+        assert_eq!(
+            live.labels.get("openkit.dev/sbxi").map(String::as_str),
+            Some(original.incarnation)
+        );
+        assert_eq!(
+            live.labels.get("openkit.dev/hepoch").map(String::as_str),
+            Some(original.scope.host_epoch)
+        );
+        assert_eq!(methods(), ["CreateSandbox", "GetSandbox", "GetSandbox"]);
+        assert_eq!(receiver.delete_arrivals(), 0);
+        assert_eq!(
+            retained_binding_observation(coordinator.inspect_storage(storage_ref, 1)),
+            held
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"original retained bytes"
+        );
+        assert!(!root.join("epoch/unmounted-carrier-fixture").exists());
+        drop(coordinator);
+        let reopened = crate::persistent_volume::tests::test_store(&root.join("volumes"));
+        assert_eq!(
+            retained_binding_observation(reopened.inspect(storage_ref, 1)),
+            held
+        );
+        assert_eq!(held["attachment"]["sandboxId"], address);
+        assert_eq!(held["attachment"]["generation"], 1);
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"original retained bytes"
+        );
+        receiver.peer.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A late Ready cannot extend the original call budget; the real retained writer stays held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn c1_create_original_deadline_refuses_late_ready_without_releasing_writer() {
+        use crate::openshell_client::tests::ProviderTlsFixture;
+        let root = std::env::temp_dir().join(format!("c1-deadline-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut coordinator, worktree) = super::EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        std::fs::write(worktree.join("retained"), b"held original").unwrap();
+        let tls = ProviderTlsFixture::new();
+        let mut record = origin_storage_record(
+            coordinator.physical_epoch(),
+            "wst_019af584-1234-7abc-8123-456789abcdef",
+            1,
+        );
+        record["providerGatewayRef"] = tls.gateway_ref.clone().into();
+        record["createPrincipalRef"] = tls.principal_ref.clone().into();
+        let receiver = std::sync::Arc::new(
+            tls.receiver("incarnation-create-deadline", Some(record.clone()))
+                .await,
+        );
+        let mut client = tls.provider("default");
+        tls.connect(&mut client, &receiver).await.unwrap();
+        client.provider_readiness().await.unwrap();
+        coordinator.client = client;
+        receiver.calls.lock().unwrap().clear();
+        receiver.hold_readback();
+        let late = std::sync::Arc::clone(&receiver);
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            late.release_readback();
+        });
+        let original_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        record["createDeadline"] =
+            prost_types::Timestamp::from(std::time::SystemTime::now() + Duration::from_millis(250))
+                .to_string()
+                .into();
+        let original = crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+        let request = LifecycleEffectRequest::new(
+            original.create_operation,
+            original.create_attempt,
+            original.address,
+            LifecycleEffectKind::CreateSandbox,
+        );
+        let result = coordinator.execute_lifecycle_effect(
+            &request,
+            Some(openshell_sdk::SandboxSpec {
+                name: Some(original.address.into()),
+                image: Some("fixture-image".into()),
+                ..Default::default()
+            }),
+            Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
+            Vec::new(),
+            None,
+            (&original, Some(original_deadline)),
+        );
+        release.await.unwrap();
+        assert!(
+            result.is_err(),
+            "late Ready must not renew the original Create budget"
+        );
+        assert_eq!(
+            coordinator.inspect_storage("storage-one", 1)["state"],
+            "attached"
+        );
+        assert!(root.join("fence-started").exists());
+        let calls = receiver.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(method, _)| method == "CreateSandbox")
+                .count(),
+            1
+        );
+        assert!(!calls.iter().any(|(method, _)| method == "DeleteSandbox"));
+        drop(calls);
+        receiver.peer.abort();
+        drop(coordinator);
+        let reopened = crate::persistent_volume::tests::test_store(&root.join("volumes"));
+        assert_eq!(reopened.inspect("storage-one", 1)["state"], "attached");
+        assert_eq!(
+            std::fs::read(worktree.join("retained")).unwrap(),
+            b"held original"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The real Host receiver must preserve frozen P while checking the sole physical address before effects.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn c1_create_receiver_checks_original_before_retained_write_or_sdk_contact() {
+        use crate::openshell_client::tests::ProviderTlsFixture;
+        use sha2::{Digest, Sha256};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        // Observe the actual retained filesystem, including writes that leave equal final bytes.
+        fn retained_write_watch(root: &std::path::Path) -> std::os::fd::OwnedFd {
+            // SAFETY: no pointer arguments; the returned descriptor is immediately owned.
+            let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(raw >= 0, "retained-write observer setup failed");
+            // SAFETY: raw is the new, uniquely owned inotify descriptor.
+            let descriptor = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+            let mut directories = vec![root.to_path_buf()];
+            while let Some(directory) = directories.pop() {
+                let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).unwrap();
+                let mask = libc::IN_CREATE
+                    | libc::IN_MODIFY
+                    | libc::IN_MOVED_FROM
+                    | libc::IN_MOVED_TO
+                    | libc::IN_DELETE
+                    | libc::IN_ATTRIB;
+                // SAFETY: the live descriptor and NUL-terminated path remain valid for the call.
+                assert!(unsafe { libc::inotify_add_watch(raw, path.as_ptr(), mask) } >= 0);
+                for entry in std::fs::read_dir(directory).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        directories.push(entry.path());
+                    }
+                }
+            }
+            descriptor
+        }
+        fn observed_write_bytes(descriptor: &std::os::fd::OwnedFd) -> usize {
+            let mut bytes = [0_u8; 16_384];
+            // SAFETY: the writable buffer has the declared capacity and the descriptor remains owned.
+            let count = unsafe {
+                libc::read(
+                    descriptor.as_raw_fd(),
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len(),
+                )
+            };
+            if count < 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EAGAIN)
+                );
+                0
+            } else {
+                count as usize
+            }
+        }
+        for change in [
+            "valid",
+            "valid UUID",
+            "address",
+            "payload",
+            "epoch",
+            "lease",
+            "expired",
+            "principal",
+            "old name",
+            "bound native",
+            "missing placement",
+            "workspace",
+            "gateway",
+            "writer generation",
+            "operation",
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("c1-create-receiver-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&root).unwrap();
+            let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+            let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef";
+            // Independent spec-57 vector, not the candidate's address mapper.
+            let address = "nh-keplbp5c6sa3ohuf";
+            let (association, volume) = crate::persistent_volume::tests::stored_association(
+                &coordinator.persistent_volumes,
+                storage_ref,
+                address,
+                1,
+            );
+            let sentinel = volume.join("c1-sentinel");
+            std::fs::write(&sentinel, b"original retained bytes").unwrap();
+            let layout = crate::persistent_volume::tests::stored_layout();
+            let p = serde_json::json!({
+                "backendSessionId": "nh-0123456789abcdef-0123456789abcdef",
+                "packageSnapshotId": "original-package",
+                "leaseId": "attempt_019af584-1234-7abc-8123-456789abcdef",
+                "imageDigest": format!("sha256:{}", "a".repeat(64)),
+                "credentialBindings": [], "environment": {},
+                "policyIntent": {"additionalFilesystemGrants": [], "additionalNetworkEndpoints": []},
+                "storage": {
+                    "storageRef": storage_ref, "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+                    "attachmentGeneration": 1, "layoutDigest": layout.layout_digest(),
+                    "targets": [{"target": "/workspace", "volumeRef": format!("{storage_ref}-volume")}],
+                },
+            });
+            // ASCII-key/safe-integer vector: this independent serializer equals the Core helper's closed-P bytes.
+            let frozen_p = serde_json::to_vec(&p).unwrap();
+            let digest = format!("sha256:{:x}", Sha256::digest(&frozen_p));
+            let mut record = origin_storage_record(coordinator.physical_epoch(), storage_ref, 1);
+            record["createPayloadDigest"] = digest.clone().into();
+            let operation_id = "a".repeat(64);
+            record["createOperationId"] = operation_id.clone().into();
+            let tls = ProviderTlsFixture::new();
+            record["providerGatewayRef"] = tls.gateway_ref.clone().into();
+            record["createPrincipalRef"] = tls.principal_ref.clone().into();
+            record["createDeadline"] = "2099-01-01T00:00:00Z".into();
+            if change == "valid UUID" {
+                record["providerRequestUuid"] = "00000000-0000-4000-8000-000000000001".into();
+            }
+            let receiver = tls
+                .receiver("incarnation-owned", Some(record.clone()))
+                .await;
+            let mut client = tls.provider("default");
+            tls.connect(&mut client, &receiver).await.unwrap();
+            client.provider_readiness().await.unwrap();
+            coordinator.client = client;
+            coordinator.fixture_storage_layout = Some(layout);
+            receiver.calls.lock().unwrap().clear();
+            let before = std::fs::read(association.join("identity.json")).unwrap();
+            let write_watch = retained_write_watch(&root.join("volumes"));
+            let mut input = p.clone();
+            input["requestId"] = operation_id.clone().into();
+            input["placement"] = record.clone();
+            if change == "address" {
+                input["placement"]["providerAddress"] = "nh-aaaaaaaaaaaaaaaa".into();
+                assert_eq!(input["placement"]["createPayloadDigest"], digest);
+                let mut unchanged = input.clone();
+                unchanged.as_object_mut().unwrap().remove("requestId");
+                unchanged.as_object_mut().unwrap().remove("placement");
+                assert_eq!(serde_json::to_vec(&unchanged).unwrap(), frozen_p);
+            } else if change == "payload" {
+                input["imageDigest"] = format!("sha256:{}", "c".repeat(64)).into();
+            } else if change == "epoch" {
+                input["placement"]["originHostEpochId"] =
+                    "hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa".into();
+            } else if change == "lease" {
+                input["leaseId"] = "attempt_019af584-8888-7abc-8123-aaaaaaaaaaaa".into();
+            } else if change == "expired" {
+                input["placement"]["createDeadline"] = "2000-01-01T00:00:00Z".into();
+            } else if change == "principal" {
+                input["placement"]["createPrincipalRef"] =
+                    format!("sha256:{}", "f".repeat(64)).into();
+            } else if change == "old name" {
+                input["sandboxId"] = address.into();
+            } else if change == "bound native" {
+                input["placement"]["providerNativeId"] = "prior-native".into();
+            } else if change == "missing placement" {
+                input.as_object_mut().unwrap().remove("placement");
+            } else if change == "workspace" {
+                input["placement"]["providerWorkspace"] = "another-workspace".into();
+            } else if change == "gateway" {
+                input["placement"]["providerGatewayRef"] =
+                    format!("sha256:{}", "f".repeat(64)).into();
+            } else if change == "writer generation" {
+                input["placement"]["writerGeneration"] = 2.into();
+            } else if change == "operation" {
+                input["placement"]["createOperationId"] = "b".repeat(64).into();
+            }
+            let (wire_client, wire_server) = tokio::io::duplex(16_384);
+            let encoded = serde_json::to_vec(&input).unwrap();
+            let wire_peer = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(wire_server).await.unwrap();
+                let (request, mut response) = connection.accept().await.unwrap().unwrap();
+                assert_eq!(
+                    request.uri().path(),
+                    "/api/nanohost/transport/effects/sandbox.create"
+                );
+                let mut output = response
+                    .send_response(
+                        http::Response::builder().status(200).body(()).unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                output.send_data(bytes::Bytes::from(encoded), true).unwrap();
+                while connection.accept().await.is_some() {}
+            });
+            let (mut sender, connection) = h2::client::handshake(wire_client).await.unwrap();
+            let wire_driver = tokio::spawn(connection);
+            let mut cursor = 0;
+            let decoded = crate::nanocore_session::poll_effect_command(
+                "http://core.test",
+                &mut sender,
+                &mut cursor,
+                false,
+                &root,
+            )
+            .await;
+            let mut command = if matches!(change, "address" | "old name" | "missing placement") {
+                assert!(
+                    decoded.is_err(),
+                    "the first closed decoder must reject the old or contradictory address"
+                );
+                // Also exercise the independent main decoder; no SDK or storage work occurred above.
+                crate::nanocore_session::PolledEffectCommand {
+                    kind: super::RuntimeEffectKind::CreateSandbox,
+                    request_id: operation_id.clone(),
+                    input,
+                    file_data: None,
+                    admission_failure: None,
+                    trace_context: opentelemetry::Context::new(),
+                }
+            } else {
+                assert!(decoded.is_ok(), "the authenticated wire shape must decode");
+                decoded.unwrap().unwrap()
+            };
+            let result = crate::execute_effect_command(&mut coordinator, &mut command);
+            let calls = receiver.calls.lock().unwrap();
+            let creates = calls
+                .iter()
+                .filter(|(method, _)| method == "CreateSandbox")
+                .count();
+            if matches!(change, "valid" | "valid UUID") {
+                assert!(
+                    result.is_ok(),
+                    "valid complete original must reach the actual receiver"
+                );
+                assert_eq!(creates, 1);
+                let Ok(crate::ExecutedEffectResult::Json(observed)) = &result else {
+                    panic!("Create must return its authenticated SDK observation")
+                };
+                assert_eq!(observed["sandboxId"], address);
+                assert_eq!(observed["state"], address);
+                assert_eq!(observed["providerNativeId"], "native-id");
+                assert_eq!(observed["storage"]["storageRef"], storage_ref);
+                assert_eq!(observed["storage"]["attachmentGeneration"], 1);
+                if change == "valid UUID" {
+                    let uuid = b"00000000-0000-4000-8000-000000000001";
+                    let (_, frame) = calls
+                        .iter()
+                        .find(|(method, _)| method == "CreateSandbox")
+                        .unwrap();
+                    assert_eq!(
+                        frame
+                            .windows(uuid.len())
+                            .filter(|window| *window == uuid)
+                            .count(),
+                        1,
+                        "the original SDK UUID reaches the actual Create once"
+                    );
+                }
+                // The external peer independently checks the exact name, workspace and both labels in Create's protobuf.
+                assert!(calls.iter().any(|(method, _)| method == "GetSandbox"));
+            } else {
+                assert!(result.is_err(), "a changed original must be refused");
+                assert_eq!(creates, 0);
+                if matches!(change, "principal" | "workspace" | "gateway") {
+                    assert!(
+                        calls.iter().all(|(method, _)| method == "Health"),
+                        "no lifecycle contact under a changed principal"
+                    );
+                } else {
+                    assert!(
+                        calls.is_empty(),
+                        "refusal precedes even a provider health read"
+                    );
+                }
+                assert_eq!(
+                    std::fs::read(association.join("identity.json")).unwrap(),
+                    before
+                );
+                assert_eq!(
+                    observed_write_bytes(&write_watch),
+                    0,
+                    "refusal mutated the actual retained tree"
+                );
+                let probe = root.join("volumes/receiver-observer-probe");
+                std::fs::write(&probe, b"test observer control").unwrap();
+                assert!(
+                    observed_write_bytes(&write_watch) > 0,
+                    "the deciding filesystem observer is not live"
+                );
+                std::fs::remove_file(probe).unwrap();
+            }
+            assert_eq!(
+                std::fs::read(&sentinel).unwrap(),
+                b"original retained bytes"
+            );
+            drop(calls);
+            wire_peer.abort();
+            wire_driver.abort();
+            receiver.peer.abort();
+            drop(coordinator);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// A stale first association must not reach even exclusive directory creation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn origin_storage_epoch_refuses_missing_association_before_creation() {
+        let root =
+            std::env::temp_dir().join(format!("origin-storage-missing-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+        let layout = crate::persistent_volume::tests::stored_layout();
+        let request = crate::persistent_volume::StorageAttachmentRequest {
+            storage_ref: "wst_019af584-1234-7abc-8123-456789abcdef".into(),
+            scope_digest: format!("sha256:{}", "b".repeat(64)),
+            attachment_generation: 1,
+            layout_digest: layout.layout_digest(),
+            targets: vec![crate::persistent_volume::StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: "fresh-volume".into(),
+            }],
+        };
+        coordinator.fixture_storage_layout = Some(layout);
+        let entries = || {
+            let mut entries = std::fs::read_dir(root.join("volumes"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            entries.sort();
+            entries
+        };
+        let before = entries();
+        let record = origin_storage_record(
+            "hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa",
+            &request.storage_ref,
+            1,
+        );
+        let original = crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+        let result = coordinator.prepare_storage(
+            "original-sandbox",
+            &format!("sha256:{}", "a".repeat(64)),
+            &request,
+            &original,
+        );
+        assert_eq!(
+            entries(),
+            before,
+            "stale epoch must not create an association or seed directory"
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "sandbox original storage binding refused"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Uses a real detached retained association to test the receiver before its first write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn origin_storage_epoch_refuses_stale_and_preserves_current_retained_bytes() {
+        use crate::persistent_volume::{StorageAttachmentRequest, StorageTargetBinding};
+        let root =
+            std::env::temp_dir().join(format!("origin-storage-epoch-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
+        let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef";
+        let (association, volume) = crate::persistent_volume::tests::stored_association(
+            &coordinator.persistent_volumes,
+            storage_ref,
+            "original-sandbox",
+            1,
+        );
+        std::fs::write(volume.join("sentinel"), b"retained worker bytes").unwrap();
+        coordinator
+            .persistent_volumes
+            .release_writer(&super::WriterAbsenceProof::fixture(Some(
+                "original-sandbox",
+            )))
+            .unwrap();
+        let layout = crate::persistent_volume::tests::stored_layout();
+        let request = StorageAttachmentRequest {
+            storage_ref: storage_ref.into(),
+            scope_digest: format!("sha256:{}", "b".repeat(64)),
+            attachment_generation: 2,
+            layout_digest: layout.layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: format!("{storage_ref}-volume"),
+            }],
+        };
+        coordinator.fixture_storage_layout = Some(layout);
+        let record = |epoch: &str| origin_storage_record(epoch, storage_ref, 2);
+        let before = std::fs::read(association.join("identity.json")).unwrap();
+        let stale = record("hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa");
+        let stale = crate::openshell_address::OriginalPlacement::from_record(&stale).unwrap();
+        let outcome = coordinator.prepare_storage(
+            "original-sandbox",
+            &format!("sha256:{}", "a".repeat(64)),
+            &request,
+            &stale,
+        );
+        assert_eq!(
+            std::fs::read(association.join("identity.json")).unwrap(),
+            before
+        );
+        assert_eq!(
+            outcome.unwrap_err(),
+            "sandbox original storage binding refused"
+        );
+        let current = record(coordinator.physical_epoch());
+        let current = crate::openshell_address::OriginalPlacement::from_record(&current).unwrap();
+        assert!(
+            !coordinator
+                .prepare_storage(
+                    "original-sandbox",
+                    &format!("sha256:{}", "a".repeat(64)),
+                    &request,
+                    &current
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(volume.join("sentinel")).unwrap(),
+            b"retained worker bytes"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Uses real native H2 carriage and the local storage owner, without a deployed host.
     /// The process-global tracer needs an exact-test child so parallel tests cannot add spans or replace its provider.
     /// Keep the complete span count, including incorrectly unparented delivery spans, rather than filtering traces.
@@ -6136,8 +6974,7 @@ mod tests {
     /// A typed Delete receipt for another native ID cannot settle or release the writer.
     #[test]
     fn foreign_delete_receipt_fences_without_releasing_writer() {
-        use crate::openshell_client::tests::{create_gateway_fixture, on_create_fixture_stack};
-
+        use crate::openshell_client::tests::{ProviderTlsFixture, on_create_fixture_stack};
         on_create_fixture_stack(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -6145,50 +6982,94 @@ mod tests {
                 .build()
                 .unwrap()
                 .block_on(async {
-                    for case in ["foreign-delete-completed", "foreign-delete-accepted"] {
+                    for case in [
+                        "incarnation-foreign-delete-completed",
+                        "incarnation-foreign-delete-accepted",
+                        "incarnation-owned",
+                        "pre-delete-native",
+                        "pre-delete-epoch",
+                        "pre-delete-incarnation",
+                    ] {
                         let root = std::env::temp_dir()
-                            .join(format!("nanohost-{}-{case}", std::process::id()));
+                            .join(format!("foreign-original-delete-{}", uuid::Uuid::now_v7()));
                         fs::create_dir_all(&root).unwrap();
-                        let (gateway, fixture) = create_gateway_fixture(case).await;
-                        let readback = gateway.clone();
-                        let (mut coordinator, worktree) =
+                        let (mut coordinator, _) =
                             super::EpochCoordinator::collection_fixture(&root);
-                        coordinator.fixture_gateway(gateway);
+                        let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef";
+                        let address = "nh-keplbp5c6sa3ohuf";
+                        let (_, volume) = crate::persistent_volume::tests::stored_association(
+                            &coordinator.persistent_volumes,
+                            storage_ref,
+                            address,
+                            1,
+                        );
+                        let sentinel = volume.join("retained");
+                        fs::write(&sentinel, b"original bytes").unwrap();
+                        let held = retained_binding_observation(coordinator.inspect_storage(storage_ref, 1));
+                        assert_eq!(held["state"], "attached");
                         coordinator.fixture_invalidation_reports(&root);
-                        fs::write(worktree.join("retained"), b"original bytes").unwrap();
+                        // A sampled-empty daemon must not conceal the unjoined original SDK work.
+                        coordinator.fixture_image_probe("/usr/bin/true".into());
+                        let tls = ProviderTlsFixture::new();
+                        let mut record =
+                            origin_storage_record(coordinator.physical_epoch(), storage_ref, 1);
+                        record["providerGatewayRef"] = tls.gateway_ref.clone().into();
+                        record["createPrincipalRef"] = tls.principal_ref.clone().into();
+                        record["providerWorkspace"] = "original-workspace".into();
+                        record["createDeadline"] = "2099-01-01T00:00:00Z".into();
+                        let receiver_case = if case.starts_with("pre-delete-") { "incarnation-delete-held" } else { case };
+                        let receiver = tls.receiver(receiver_case, Some(record.clone())).await;
+                        let mut client = tls.provider("different-current-workspace");
+                        tls.connect(&mut client, &receiver).await.unwrap();
+                        client.provider_readiness().await.unwrap();
+                        coordinator.fixture_bound_gateway(client);
+                        let original =
+                            crate::openshell_address::OriginalPlacement::from_record(&record)
+                                .unwrap();
                         let create = LifecycleEffectRequest::new(
-                            "create",
-                            "lease",
-                            "sandbox-one",
+                            original.create_operation,
+                            original.create_attempt,
+                            address,
                             LifecycleEffectKind::CreateSandbox,
                         );
-                        let original = coordinator
+                        let created = coordinator
                             .execute_lifecycle_effect(
                                 &create,
                                 Some(openshell_sdk::SandboxSpec {
-                                    name: Some("sandbox-one".into()),
+                                    name: Some(address.into()),
                                     image: Some("fixture-image".into()),
                                     ..Default::default()
                                 }),
                                 Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
                                 Vec::new(),
                                 None,
+                                (
+                                    &original,
+                                    Some(tokio::time::Instant::now() + Duration::from_secs(3)),
+                                ),
                             )
                             .unwrap();
-                        assert_eq!(original.state, "sandbox-one");
+                        assert_eq!(created.state, address);
                         assert_eq!(
                             coordinator.current_sandbox.as_ref().unwrap().id,
                             "native-id"
                         );
-                        assert_eq!(
-                            coordinator.inspect_storage("storage-one", 1)["state"],
-                            "attached"
-                        );
-
+                        assert_eq!(retained_binding_observation(coordinator.inspect_storage(storage_ref, 1)), held);
+                        record["providerNativeId"] = "native-id".into();
+                        let original =
+                            crate::openshell_address::OriginalPlacement::from_record(&record)
+                                .unwrap();
+                        if case == "pre-delete-native" { receiver.observe(crate::openshell_client::tests::GatewayObservation::ForeignNative); }
+                        if case == "pre-delete-epoch" { receiver.observe(crate::openshell_client::tests::GatewayObservation::ForeignEpoch); }
+                        if case == "pre-delete-incarnation" {
+                            receiver.observe(crate::openshell_client::tests::GatewayObservation::ForeignIncarnation);
+                        }
+                        // Let an unexpected Delete complete, so the matching guard cut is decided by counts, not timeout.
+                        if case.starts_with("pre-delete-") { receiver.release_delete(); }
                         let delete = LifecycleEffectRequest::new(
-                            "delete",
-                            "lease",
-                            "sandbox-one",
+                            "original-stop",
+                            "admitted-stop",
+                            address,
                             LifecycleEffectKind::DeleteSandbox,
                         );
                         let result = coordinator.execute_lifecycle_effect(
@@ -6197,182 +7078,127 @@ mod tests {
                             None,
                             Vec::new(),
                             None,
-                        );
-                        assert_eq!(
-                            coordinator.inspect_storage("storage-one", 1)["state"],
-                            "attached",
-                            "a foreign {case} receipt released the original writer",
+                            (&original, None),
                         );
                         assert!(matches!(
                             result,
                             Err(super::LifecycleEffectError::Epoch(
-                                EpochFault::IdentityMismatch
+                                EpochFault::DeleteOutcomeUncertain
                             ))
                         ));
                         assert!(root.join("fence-started").exists());
-                        assert!(matches!(
-                            readback.get_sandbox("sandbox-one").await,
-                            Err(openshell_sdk::SdkError::NotFound { .. })
-                        ));
                         assert_eq!(
-                            fs::read(worktree.join("retained")).unwrap(),
-                            b"original bytes"
+                            retained_binding_observation(coordinator.inspect_storage(storage_ref, 1)),
+                            held,
+                            "a foreign receipt released the original writer"
                         );
-                        fixture.peer.abort();
-                        assert!(fixture.peer.await.unwrap_err().is_cancelled());
+                        let methods = || receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>();
+                        let expected = if case.starts_with("pre-delete-") {
+                            vec!["Health", "CreateSandbox", "GetSandbox", "GetSandbox"]
+                        } else if case == "incarnation-owned" {
+                            vec!["Health", "CreateSandbox", "GetSandbox", "GetSandbox", "DeleteSandbox", "GetSandbox"]
+                        } else {
+                            vec!["Health", "CreateSandbox", "GetSandbox", "GetSandbox", "DeleteSandbox"]
+                        };
+                        assert_eq!(methods(), expected, "the actual original SDK outcome, not local preflight, must cause the hold");
+                        assert_eq!(receiver.delete_arrivals(), usize::from(!case.starts_with("pre-delete-")), "count every Delete arrival before fixture validation");
+                        let mut rows = [original.incarnation_row(true)];
+                        let bound = crate::openshell_address::BoundAddress::from_rows(original.scope, &mut rows, original.incarnation).unwrap();
+                        // Read the actual cached adapter result, not an inferred result from coordinator fencing.
+                        let cached = coordinator.client.delete_incarnation(&bound, "native-id", 1, tokio::time::Instant::now() + Duration::from_secs(2)).await;
+                        if case == "incarnation-owned" {
+                            assert_eq!(cached, Ok(crate::environment_provider::Absent::AwaitingPhysicalProof));
+                        } else {
+                            assert_eq!(cached, Err(crate::openshell_address::AddressError::Conflict));
+                        }
+                        assert_eq!(methods(), expected, "duplicate outcome joins must not add a mutation or conceal post-receipt readback");
+                        if case.starts_with("pre-delete-") { receiver.observe(crate::openshell_client::tests::GatewayObservation::Original); }
+                        let readback = coordinator.client.inspect_incarnation(&bound).await.unwrap();
+                        if case.starts_with("pre-delete-") {
+                            let live = readback.expect("pre-delete mismatch must preserve the live original object");
+                            assert_eq!(live.id, "native-id"); assert_eq!(live.name, address);
+                            assert_eq!(live.labels.get("openkit.dev/sbxi").map(String::as_str), Some(original.incarnation));
+                            assert_eq!(live.labels.get("openkit.dev/hepoch").map(String::as_str), Some(original.scope.host_epoch));
+                        } else {
+                            assert!(readback.is_none(), "the independent original Get must prove Gateway absence only");
+                        }
+                        let mut after_probe = expected.clone(); after_probe.push("GetSandbox");
+                        assert_eq!(methods(), after_probe);
+                        assert_eq!(fs::read(&sentinel).unwrap(), b"original bytes");
+                        receiver.peer.abort();
                         drop(coordinator);
                         let reopened =
                             crate::persistent_volume::tests::test_store(&root.join("volumes"));
                         assert_eq!(
-                            reopened.inspect("storage-one", 1)["state"],
-                            "attached",
-                            "coordinator drop released a writer after a foreign Delete receipt"
+                            retained_binding_observation(reopened.inspect(storage_ref, 1)),
+                            held,
+                            "coordinator drop released the original writer"
                         );
-                        assert_eq!(
-                            reopened.inspect("storage-one", 1)["attachment"]["sandboxId"],
-                            "sandbox-one"
-                        );
+                        assert_eq!(held["attachment"]["sandboxId"], address);
+                        assert_eq!(held["attachment"]["generation"], 1);
+                        assert_eq!(fs::read(&sentinel).unwrap(), b"original bytes");
                         fs::remove_dir_all(root).unwrap();
                     }
                 });
         });
     }
-
     /// Timeout preserves durable writer identity through shutdown and unacknowledged renewal.
     #[test]
     fn accepted_create_timeout_retains_writer_until_renewal() {
-        use crate::openshell_client::tests::{create_gateway_fixture, on_create_fixture_stack};
-
+        use crate::openshell_client::tests::{
+            ProviderTlsFixture, create_gateway_fixture, on_create_fixture_stack,
+        };
         on_create_fixture_stack(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let root = std::env::temp_dir()
-                        .join(format!("nanohost-accepted-timeout-{}", std::process::id()));
-                    let (mut original, worktree) =
-                        super::EpochCoordinator::collection_fixture(&root);
-                    let (gateway, fixture) = create_gateway_fixture("ready-stalled").await;
-                    original.fixture_gateway(gateway);
-                    original
-                        .client
-                        .fixture_create_ready_timeout(Duration::from_millis(100));
-                    original.fixture_invalidation_reports(&root);
-                    fs::write(worktree.join("retained"), b"original bytes").unwrap();
-                    let request = LifecycleEffectRequest::new(
-                        "create",
-                        "lease",
-                        "sandbox-one",
-                        LifecycleEffectKind::CreateSandbox,
-                    );
-                    let result = original.execute_lifecycle_effect(
-                        &request,
-                        Some(openshell_sdk::SandboxSpec {
-                            name: Some("sandbox-one".into()),
-                            image: Some("fixture-image".into()),
-                            ..Default::default()
-                        }),
-                        Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
-                        Vec::new(),
-                        None,
-                    );
-                    assert!(matches!(
-                        result,
-                        Err(super::LifecycleEffectError::Epoch(
-                            EpochFault::CreateOutcomeUncertain(super::CreateUncertainty {
-                                certainty_loss: CreateCertaintyLossPoint::ReadyTimeout,
-                                ..
-                            })
-                        ))
-                    ));
-                    assert_eq!(
-                        original.inspect_storage("storage-one", 1)["state"],
-                        "attached",
-                        "accepted Create timeout error released the original writer"
-                    );
-                    assert!(root.join("fence-started").exists());
-                    assert!(
-                        !fixture
-                            .calls
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .any(|(method, _)| method == "DeleteSandbox")
-                    );
-                    fixture.peer.abort();
-                    assert!(fixture.peer.await.unwrap_err().is_cancelled());
-                    drop(original);
-
-                    let retained_root = root.join("volumes");
-                    let retained = crate::persistent_volume::tests::test_store(&retained_root);
-                    let held = retained.inspect("storage-one", 1);
-                    assert_eq!(held["state"], "attached");
-                    assert_eq!(held["attachment"]["sandboxId"], "sandbox-one");
-                    assert_eq!(held["attachment"]["generation"], 1);
-
-                    let (mut successor, _) =
-                        super::EpochCoordinator::collection_fixture(&root.join("successor"));
-                    successor.persistent_volumes = retained;
-                    successor.fixture_invalidation_reports(&root.join("successor"));
-                    successor.fixture_image_probe("/usr/bin/true".into());
-                    let deadline = || tokio::time::Instant::now() + Duration::from_secs(3);
-                    let (occupied, peer) = create_gateway_fixture("fresh-present").await;
-                    successor.fixture_gateway(occupied);
-                    assert!(
-                        super::observe_fresh_writer_renewal(
-                            &successor.runtime,
-                            &successor.client,
-                            &successor.image_backend,
-                            deadline(),
-                        )
-                        .is_err()
-                    );
-                    let observed = successor.inspect_storage("storage-one", 1);
-                    assert_eq!(observed["state"], "attached");
-                    assert_eq!(observed["attachment"], held["attachment"]);
-                    peer.peer.abort();
-                    assert!(peer.peer.await.unwrap_err().is_cancelled());
-
-                    let (empty, peer) = create_gateway_fixture("fresh-empty").await;
-                    successor.fixture_gateway(empty);
-                    successor.renewed_writer_proof = Some(
-                        super::observe_fresh_writer_renewal(
-                            &successor.runtime,
-                            &successor.client,
-                            &successor.image_backend,
-                            deadline(),
-                        )
-                        .unwrap(),
-                    );
-                    // An empty local successor alone leaves the old writer held.
-                    let observed = successor.inspect_storage("storage-one", 1);
-                    assert_eq!(observed["state"], "attached");
-                    assert_eq!(observed["attachment"], held["attachment"]);
-                    crate::commit_acknowledged_readiness(
-                        &mut successor,
-                        &mut None,
-                        &mut Some(deadline()),
-                        || Ok(()),
-                        |_| Ok(()),
-                    )
-                    .unwrap();
-                    let released = successor.inspect_storage("storage-one", 1);
-                    assert_eq!(released["state"], "available");
-                    assert!(released["attachment"].is_null());
-                    assert_eq!(
-                        fs::read(worktree.join("retained")).unwrap(),
-                        b"original bytes"
-                    );
-                    peer.peer.abort();
-                    assert!(peer.peer.await.unwrap_err().is_cancelled());
-                    drop(successor);
-                    fs::remove_dir_all(root).unwrap();
-                });
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
+                let root = std::env::temp_dir().join(format!("original-create-timeout-{}", uuid::Uuid::now_v7()));
+                let (mut original, _) = super::EpochCoordinator::collection_fixture(&root);
+                let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef"; let address = "nh-keplbp5c6sa3ohuf";
+                let (_, volume) = crate::persistent_volume::tests::stored_association(&original.persistent_volumes, storage_ref, address, 1);
+                let retained_bytes = volume.join("retained"); fs::write(&retained_bytes, b"original bytes").unwrap();
+                original.fixture_invalidation_reports(&root);
+                let tls = ProviderTlsFixture::new();
+                let mut record = origin_storage_record(original.physical_epoch(), storage_ref, 1);
+                record["providerGatewayRef"] = tls.gateway_ref.clone().into(); record["createPrincipalRef"] = tls.principal_ref.clone().into();
+                let receiver = tls.receiver("incarnation-create-deadline", Some(record.clone())).await;
+                let mut client = tls.provider("different-current-workspace");
+                tls.connect(&mut client, &receiver).await.unwrap(); client.provider_readiness().await.unwrap();
+                original.fixture_bound_gateway(client); receiver.calls.lock().unwrap().clear(); receiver.hold_readback();
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+                record["createDeadline"] = prost_types::Timestamp::from(std::time::SystemTime::now() + Duration::from_millis(400)).to_string().into();
+                let placement = crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+                let request = LifecycleEffectRequest::new(placement.create_operation, placement.create_attempt, address, LifecycleEffectKind::CreateSandbox);
+                let result = original.execute_lifecycle_effect(&request,
+                    Some(openshell_sdk::SandboxSpec { name: Some(address.into()), image: Some("fixture-image".into()), ..Default::default() }),
+                    Some(openshell_sdk::raw::proto::SandboxPolicy::default()), Vec::new(), None, (&placement, Some(deadline)));
+                assert!(matches!(result, Err(super::LifecycleEffectError::Epoch(EpochFault::MemberExited(None)))));
+                let methods = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>();
+                assert_eq!(methods, ["CreateSandbox", "GetSandbox"], "accepted Create must reach held original Get, with zero Delete or repeated Create");
+                assert_eq!(original.inspect_storage(storage_ref, 1)["state"], "attached");
+                assert!(root.join("fence-started").exists());
+                receiver.release_readback(); receiver.peer.abort(); drop(original);
+                let retained = crate::persistent_volume::tests::test_store(&root.join("volumes"));
+                let held = retained.inspect(storage_ref, 1); assert_eq!(held["state"], "attached");
+                assert_eq!(held["attachment"]["sandboxId"], address); assert_eq!(held["attachment"]["generation"], 1);
+                assert_eq!(fs::read(&retained_bytes).unwrap(), b"original bytes");
+                let (mut successor, _) = super::EpochCoordinator::collection_fixture(&root.join("successor"));
+                successor.persistent_volumes = retained; successor.fixture_invalidation_reports(&root.join("successor")); successor.fixture_image_probe("/usr/bin/true".into());
+                let deadline = || tokio::time::Instant::now() + Duration::from_secs(3);
+                let (occupied, peer) = create_gateway_fixture("fresh-present").await; successor.fixture_gateway(occupied);
+                assert!(super::observe_fresh_writer_renewal(&successor.runtime, &successor.client, &successor.image_backend, deadline()).is_err());
+                assert_eq!(successor.inspect_storage(storage_ref, 1)["state"], "attached");
+                assert_eq!(successor.inspect_storage(storage_ref, 1)["attachment"], held["attachment"]);
+                peer.peer.abort(); assert!(peer.peer.await.unwrap_err().is_cancelled());
+                let (empty, peer) = create_gateway_fixture("fresh-empty").await; successor.fixture_gateway(empty);
+                successor.renewed_writer_proof = Some(super::observe_fresh_writer_renewal(&successor.runtime, &successor.client, &successor.image_backend, deadline()).unwrap());
+                assert_eq!(successor.inspect_storage(storage_ref, 1)["state"], "attached", "empty successor alone cannot release the writer");
+                assert_eq!(successor.inspect_storage(storage_ref, 1)["attachment"], held["attachment"]);
+                crate::commit_acknowledged_readiness(&mut successor, &mut None, &mut Some(deadline()), || Ok(()), |_| Ok(())).unwrap();
+                let released = successor.inspect_storage(storage_ref, 1); assert_eq!(released["state"], "available"); assert!(released["attachment"].is_null());
+                assert_eq!(fs::read(&retained_bytes).unwrap(), b"original bytes");
+                peer.peer.abort(); assert!(peer.peer.await.unwrap_err().is_cancelled()); drop(successor); fs::remove_dir_all(root).unwrap();
+            });
         });
     }
-
     #[tokio::test]
     async fn proved_sandbox_deletion_releases_attachment_without_deleting_bytes() {
         let root = std::env::temp_dir().join(format!(
@@ -7891,18 +8717,9 @@ mod tests {
             lifecycle.contains("worker_bootstrap.sandbox_id = sandbox.id.clone()"),
             "bridge bootstrap must carry the stock sandbox object id"
         );
-        assert!(
-            lifecycle.contains("delete_sandbox(&sandbox.name"),
-            "bridge mismatch and failure cleanup must delete by public sandbox name"
-        );
-        let deleted = lifecycle
-            .split_once("LifecycleEffectResult::SandboxDeleteObserved")
-            .expect("sandbox delete result owner")
-            .1
-            .split_once("LifecycleEffectResult::BridgeOpened")
-            .expect("end of sandbox delete result owner")
-            .0;
-        assert!(deleted.contains("request.sandbox_id()"));
+        // The OpenShell Gateway physical-address contract requires held uncertainty, not compensating name-delete.
+        // The independent A5 test-author disposition retires only those two obsolete mechanism projections.
+        // c1_post_create_mount_evidence_failure_preserves_live_original_and_writer and foreign_delete_receipt_fences_without_releasing_writer prove the required holds through the actual SDK.
         let definite_deletion = source
             .split_once("fn settle_definite_sandbox_deletion(")
             .expect("shared definite Sandbox deletion owner")
@@ -8085,7 +8902,7 @@ mod tests {
         }
         let client_bridge_open = client_source
             .split_once(
-                "KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection)) => {",
+                "KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection, workspace)) => {",
             )
             .expect("provider bridge-open owner")
             .1

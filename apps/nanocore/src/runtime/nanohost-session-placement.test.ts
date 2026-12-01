@@ -1,0 +1,509 @@
+// openkit-test-platform: posix
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { connect, createServer } from 'node:http2';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
+import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { shutdownTestStoreWorker } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import {
+  createSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttempt,
+} from './execution-attempt-records.js';
+import {
+  createNanoHostEffectRequest,
+  stableNanoHostEffectJson,
+} from './nanohost-effect-identity.js';
+import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
+import * as storageRecords from './worker-storage-binding-records.js';
+import {
+  getWorkerStoragePlacement,
+  prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+} from './worker-storage-binding-records.js';
+
+/** Actual FULL acknowledgements, not reconstructed binding equality, gate the receiver on this pin. */
+it.each([
+  'first',
+  'queued',
+  'native result',
+  'other result connection',
+  'stale result generation',
+  'aborted result producer',
+  'expired result producer',
+  'Create failure result',
+  'result-only Create',
+  'non-Create result',
+  'readback',
+  'missing',
+  'stale',
+  'missing placement',
+  'wrong address',
+  'wrong namespace',
+  'ambiguous census',
+] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
+  const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
+  const coreDb = openCoreDb(root);
+  applyMigrations(coreDb);
+  const { value: nativeStorage } = await openAdmittedTestNanoHost(coreDb);
+  const identityId = 'c1-host';
+  const targetId = identityId;
+  const deploymentId = readDataRootLayoutMarker(root).deploymentId;
+  const physicalEpoch = testEntityId('hepoch', 'c1-origin');
+  const allocation = {
+    kind: 'allocate' as const,
+    identityId,
+    deploymentId,
+    targetId,
+    observedAt: new Date().toISOString(),
+  };
+  await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation);
+  const authority = createNanoHostTransportSessionAuthority();
+  const received: unknown[] = [];
+  const dispatch = createNanoHostSessionDispatch({
+    coreDb,
+    sessionAuthority: authority,
+    effectHandler: async (request) => {
+      received.push(request);
+      return { state: 'created' };
+    },
+  });
+  let captured = Promise.withResolvers<object>();
+  const server = createServer((request, response) => {
+    captured.resolve(readNanoHostPhysicalConnectionContext(request)!);
+    response.end();
+  });
+  let client: ReturnType<typeof connect> | undefined;
+  let successorClient: ReturnType<typeof connect> | undefined;
+  let pendingAbort: AbortController | undefined;
+  let restoreCensus: (() => void) | undefined;
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('No fixture receiver.');
+    client = connect(`http://127.0.0.1:${address.port}`);
+    const probe = client.request({ ':path': '/' });
+    probe.resume();
+    probe.end();
+    const physical = await captured.promise;
+    authority.admit({ physicalConnection: physical, identityId, connectionGeneration: 1 });
+    const provider = {
+      providerGatewayRef: `sha256:${'a'.repeat(64)}`,
+      providerWorkspace: 'default',
+      providerMappingVersion: 1 as const,
+      createPrincipalRef: `sha256:${'b'.repeat(64)}`,
+    };
+    const target = { coreDb, nativeStorage, identityId, deploymentId, targetId };
+    await dispatch.readiness!(
+      physical,
+      Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
+      target
+    );
+    const workspaceId = testEntityId('ws', 'c1-workspace');
+    const userId = ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
+    const workspace = openWorkspaceDb(root, workspaceId);
+    applyScopedMigrations(workspace);
+    workspace.sqlite.close();
+    const entry = await createTestQueueEntry(coreDb, {
+      workspaceId,
+      threadId: testEntityId('th', 'c1-thread'),
+      backendId: 'nanohost',
+      queueEntryId: 'queue-c1',
+      requestedAgentId: 'agent_worker',
+      text: 'Admit the original C1 Create.',
+      triggerActor: { kind: 'user', id: userId },
+      turnId: testEntityId('tu', 'c1-turn'),
+    });
+    const attempt = createSchedulerExecutionAttempt(coreDb, {
+      entry,
+      preparationInput: { admission: entry },
+    });
+    const facts = {
+      kind: 'create-and-reserve' as const,
+      agentSessionId: testEntityId('as', 'c1-session'),
+      deploymentId,
+      expectedRevision: 1,
+      runtimeTargetId: targetId,
+      storageRef: testEntityId('wst', 'c1-volume'),
+      workspaceId,
+      threadId: entry.threadId,
+      responsibleUserId: userId,
+      purpose: 'work' as const,
+      now: new Date().toISOString(),
+      layout: {
+        family: 'openkit-worker',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+      },
+    };
+    const storage = projectWorkerStorageReservation(
+      { storageRef: facts.storageRef, workspaceId, attachmentGeneration: 0, targets: [] },
+      facts.layout
+    ).storage;
+    const prepared = createNanoHostEffectRequest(
+      {
+        backendSessionId: 'nh-0123456789abcdef-0123456789abcdef',
+        packageSnapshotId: 'original-package',
+      },
+      attempt.attemptId,
+      'sandbox.create',
+      {
+        credentialBindings: [],
+        environment: {},
+        imageDigest: `sha256:${'c'.repeat(64)}`,
+        policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+        storage,
+      }
+    );
+    const contributor = prepareWorkerStorageContributor(
+      { storageRef: facts.storageRef, workspaceId, contributors: [] },
+      { ...facts, authorizeContributor: () => true },
+      facts.now,
+      1
+    );
+    const command = {
+      ...facts,
+      authorizedContributorRefs: [contributor.contributorRef],
+      placement: {
+        target: {
+          identityId,
+          deploymentId,
+          connectionGeneration: 1,
+          originHostEpochId: physicalEpoch,
+        },
+        createAttemptId: attempt.attemptId,
+        createOperationId: prepared.requestId!,
+        createPayloadDigest: `sha256:${createHash('sha256').update(stableNanoHostEffectJson(prepared.input)).digest('hex')}`,
+        ...provider,
+        createDeadline: '2099-01-01T00:00:00.000Z',
+        providerRequestUuid: null,
+        projection: {
+          sandboxBindingRef: 'original-sandbox-binding',
+          sandboxIntegrationBindingRef: 'original-integration-binding',
+          sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
+          imageDigest: `sha256:${'c'.repeat(64)}`,
+          environmentClass: 'shared-worker',
+          maxOpenSessions: 64,
+          maxHarnesses: 8,
+          maxActiveTurns: 1,
+        },
+      },
+    };
+    const owner = {
+      attemptId: attempt.attemptId,
+      verifyBeforePost: () =>
+        requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+    };
+    const first = await nativeStorage.owner.writeStorageReservation(command, owner);
+    expect(first.firstCommit).toBe(true);
+    const read = nativeStorage.owner.read((sqlite) =>
+      getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+    );
+    expect(read.state).toBe('ready');
+    if (read.state !== 'ready') throw new Error('Original placement read unavailable.');
+    const placement = read.value;
+    expect(placement).not.toBeNull();
+    const receipt =
+      change === 'readback'
+        ? await nativeStorage.owner.writeStorageReservation(command, owner)
+        : first;
+    if (change === 'readback') {
+      expect(receipt.binding).toEqual(first.binding);
+      expect(receipt.firstCommit).toBe(false);
+    }
+    if (change === 'stale')
+      await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation);
+    if (change === 'ambiguous census') {
+      const readActual = storageRecords.listHeldWorkerStoragePlacements;
+      // Duplicate only the real committed row at the read boundary; no provider fact or grant is fabricated.
+      const observation = vi
+        .spyOn(storageRecords, 'listHeldWorkerStoragePlacements')
+        .mockImplementation((owner, scope) => {
+          const actual = readActual(owner, scope);
+          expect(actual).toHaveLength(1);
+          return [...actual, ...actual];
+        });
+      restoreCensus = () => observation.mockRestore();
+    }
+    const carried = placement ? { ...placement } : null;
+    if (carried && change === 'wrong address') carried.providerAddress = 'nh-aaaaaaaaaaaaaaaa';
+    if (carried && change === 'wrong namespace')
+      carried.providerWorkspace = 'replacement-workspace';
+    const request = {
+      ...prepared,
+      input: {
+        ...prepared.input,
+        ...(change === 'missing placement' ? {} : { placement: carried }),
+      },
+      ...(change === 'missing' ? {} : { storageReservation: receipt }),
+    };
+    const createResult = {
+      requestId: prepared.requestId!,
+      sandboxId: placement!.providerAddress,
+      state: placement!.providerAddress,
+      providerNativeId: 'native-id',
+      storage,
+    };
+    if (change === 'result-only Create' || change === 'non-Create result') {
+      const consumeResult = vi.fn(async (..._args: unknown[]) => {});
+      const { requestId, ...observed } = createResult;
+      if (change === 'result-only Create') {
+        const wait = dispatch.expectResultOnly!([
+          { kind: 'sandbox.create', requestId, originPhysicalEpoch: physicalEpoch, consumeResult },
+        ]);
+        await dispatch.result(physical, 'sandbox.create', createResult);
+        await expect(wait).resolves.toEqual({ kind: 'sandbox.create', result: observed });
+        expect(consumeResult.mock.calls).toEqual([[observed]]);
+      } else {
+        const wait = dispatch.effect({
+          kind: 'storage.inspect',
+          requestId,
+          input: { storageRef: placement!.storageRef, attachmentGeneration: 1 },
+          consumeResult,
+        });
+        expect(await dispatch.poll(physical, 'storage.inspect')).not.toBeNull();
+        const result = { state: 'absent', capacity: {} };
+        await dispatch.result(physical, 'storage.inspect', { requestId, ...result });
+        await expect(wait).resolves.toEqual(result);
+        expect(consumeResult.mock.calls).toEqual([[result]]);
+      }
+      return;
+    }
+    if (
+      change === 'queued' ||
+      change === 'native result' ||
+      change === 'other result connection' ||
+      change === 'stale result generation' ||
+      change === 'aborted result producer' ||
+      change === 'expired result producer' ||
+      change === 'Create failure result'
+    ) {
+      const abort = new AbortController();
+      pendingAbort = abort;
+      let consumed: Readonly<Record<string, unknown>> | undefined;
+      let consumedContext: unknown;
+      let consumeCount = 0;
+      let consumeArity = 0;
+      const deadline = Date.now() + 10_000;
+      const pending = dispatch
+        .effect({
+          ...request,
+          signal: abort.signal,
+          deliveryDeadlineUnixMs: deadline,
+          consumeResult: async (...args) => {
+            [consumed, consumedContext] = args;
+            consumeArity = args.length;
+            consumeCount += 1;
+          },
+          beforeDelivery: () => () => {
+            if (!owner.verifyBeforePost()) throw new Error('Original attempt ended.');
+          },
+        })
+        .then(
+          (value) => ({ value }),
+          (error) => ({ error })
+        );
+      for (let poll = 0; poll < 100 && received.length === 0; poll += 1) {
+        await dispatch.poll(
+          physical,
+          'sandbox.create',
+          undefined,
+          () => {},
+          async (command, commit) => {
+            expect(command.placement).toEqual(placement);
+            expect(command.requestId).toBe(prepared.requestId);
+            expect(Object.hasOwn(command, 'sandboxId')).toBe(false);
+            expect(Object.hasOwn(command, 'input')).toBe(false);
+            expect(Object.hasOwn(command, 'storageReservation')).toBe(false);
+            expect(
+              await commit(() => {
+                received.push(command);
+              })
+            ).toBe(true);
+          }
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      expect(received).toHaveLength(1);
+      if (change !== 'queued') {
+        const result = createResult;
+        if (change === 'Create failure result') {
+          const failure = { failureCode: 'effect_failed' };
+          await dispatch.result(physical, 'sandbox.create', {
+            requestId: result.requestId,
+            ...failure,
+          });
+          expect(await pending).toHaveProperty('error');
+          expect(consumed).toEqual(failure);
+          expect(consumeCount).toBe(1);
+          expect(consumeArity).toBe(1);
+          return;
+        }
+        if (change === 'aborted result producer' || change === 'expired result producer') {
+          if (change === 'aborted result producer') {
+            abort.abort();
+            expect(await pending).toHaveProperty('error');
+          }
+          // Advance only the wall clock after acceptance; the connection and its durable readiness stay live.
+          const clock =
+            change === 'expired result producer'
+              ? vi.spyOn(Date, 'now').mockReturnValue(deadline + 1)
+              : undefined;
+          try {
+            expect(authority.mayCarryWork(physical)).toBe(true);
+            await dispatch.result(physical, 'sandbox.create', result);
+            const { requestId: _correlation, ...observed } = result;
+            expect(
+              consumedContext,
+              `${change} must not receive Create promotion context`
+            ).toBeUndefined();
+            expect(consumeArity).toBe(1);
+            expect(consumed).toEqual(observed);
+            expect(consumeCount).toBe(1);
+            if (change === 'expired result producer')
+              expect(await pending).toEqual({ value: observed });
+            await dispatch.result(physical, 'sandbox.create', result);
+            expect(consumeCount).toBe(1);
+          } finally {
+            clock?.mockRestore();
+          }
+          return;
+        }
+        if (change === 'other result connection') {
+          captured = Promise.withResolvers<object>();
+          successorClient = connect(`http://127.0.0.1:${address.port}`);
+          const successorProbe = successorClient.request({ ':path': '/' });
+          successorProbe.resume();
+          successorProbe.end();
+          const successor = await captured.promise;
+          expect(successor).not.toBe(physical);
+          expect(
+            await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation)
+          ).toMatchObject({
+            state: 'ready',
+            value: { connectionGeneration: 2 },
+          });
+          authority.admit({ physicalConnection: successor, identityId, connectionGeneration: 2 });
+          authority.fencePredecessor(identityId, 1);
+          expect(authority.mayCarryWork(successor)).toBe(true);
+          expect(authority.mayCarryWork(physical)).toBe(false);
+          await dispatch.readiness!(
+            successor,
+            Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
+            target
+          );
+          expect(authority.connectionGeneration(successor)).toBe(2);
+          const outcome = await dispatch.result(successor, 'sandbox.create', result).then(
+            () => null,
+            (error: unknown) => error
+          );
+          expect(consumeCount, 'another admitted result connection must not consume Create').toBe(
+            0
+          );
+          expect(outcome).toMatchObject({ status: 409 });
+          return;
+        }
+        if (change === 'stale result generation') {
+          // Separate the authenticated generation check from the unchanged durable target and connection object.
+          const generation = vi.spyOn(authority, 'connectionGeneration').mockReturnValue(2);
+          try {
+            const outcome = await dispatch.result(physical, 'sandbox.create', result).then(
+              () => null,
+              (error: unknown) => error
+            );
+            expect(consumeCount, 'a stale result generation must not consume Create').toBe(0);
+            expect(outcome).toMatchObject({ status: 409 });
+          } finally {
+            generation.mockRestore();
+          }
+        }
+        const { providerNativeId: _missing, ...withoutNative } = result;
+        await expect(
+          dispatch.result(physical, 'sandbox.create', withoutNative)
+        ).rejects.toMatchObject({ status: 409 });
+        await expect(
+          dispatch.result(physical, 'sandbox.create', {
+            ...result,
+            sandboxId: 'nh-aaaaaaaaaaaaaaaa',
+          })
+        ).rejects.toMatchObject({ status: 409 });
+        await expect(
+          dispatch.result(physical, 'sandbox.create', { ...result, providerNativeId: '' })
+        ).rejects.toMatchObject({ status: 409 });
+        expect(consumed).toBeUndefined();
+        await dispatch.result(physical, 'sandbox.create', result);
+        const { requestId: _correlation, ...observed } = result;
+        expect(await pending).toEqual({ value: observed });
+        expect(consumed?.providerNativeId).toBe('native-id');
+        expect(consumedContext, 'matched Create must forward the authenticated generation').toEqual(
+          {
+            connectionGeneration: authority.connectionGeneration(physical),
+          }
+        );
+        expect(consumeCount).toBe(1);
+        await dispatch.result(physical, 'sandbox.create', result);
+        expect(consumeCount, 'completed result read-back must not consume again').toBe(1);
+        await expect(
+          dispatch.result(physical, 'sandbox.create', {
+            ...result,
+            providerNativeId: 'different-native',
+          })
+        ).rejects.toMatchObject({ status: 409 });
+        expect(consumeCount).toBe(1);
+        return;
+      }
+      // No invented native success: a lost post-write result stays held and cannot authorize another send.
+      abort.abort();
+      expect(await pending).toHaveProperty('error');
+      const historical = await nativeStorage.owner.writeStorageReservation(command, owner);
+      expect(historical.firstCommit).toBe(false);
+      expect(historical.binding).toEqual(first.binding);
+      await expect(
+        dispatch.effect(physical, { ...request, storageReservation: historical })
+      ).rejects.toMatchObject({ status: 409 });
+      expect(await dispatch.poll(physical, 'sandbox.create')).toBeNull();
+      expect(received).toHaveLength(1);
+    } else if (change === 'first') {
+      const consumeResult = vi.fn(async (..._args: unknown[]) => {});
+      await expect(dispatch.effect(physical, { ...request, consumeResult })).resolves.toEqual({
+        state: 'created',
+      });
+      expect(consumeResult).not.toHaveBeenCalled();
+      expect(received).toHaveLength(1);
+    } else {
+      await expect(dispatch.effect(physical, request)).rejects.toMatchObject({
+        status: change === 'missing placement' ? 400 : 409,
+      });
+      expect(received).toHaveLength(0);
+    }
+  } finally {
+    restoreCensus?.();
+    pendingAbort?.abort();
+    successorClient?.destroy();
+    client?.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await shutdownTestStoreWorker(coreDb);
+    coreDb.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

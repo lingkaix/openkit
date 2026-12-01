@@ -101,6 +101,51 @@ describe('nanohost-transport-session authority', () => {
   });
 });
 
+it('reads the original admitted Host independently of equal generations and later fencing', async () => {
+  const authority = createNanoHostTransportSessionAuthority();
+  const first = Promise.withResolvers<object>();
+  const second = Promise.withResolvers<object>();
+  const server = createServer((request, response) => {
+    const physical = readNanoHostPhysicalConnectionContext(request)!;
+    const isFirst = request.url === '/first';
+    authority.admit({
+      physicalConnection: physical,
+      identityId: isFirst ? 'first-host' : 'second-host',
+      connectionGeneration: 1,
+    });
+    (isFirst ? first : second).resolve(physical);
+    response.end();
+  });
+  const clients: ReturnType<typeof connect>[] = [];
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture listener.');
+    for (const path of ['/first', '/second']) {
+      const client = connect(`http://127.0.0.1:${address.port}`);
+      clients.push(client);
+      const request = client.request({ ':path': path });
+      request.resume();
+      request.end();
+    }
+    const a = await first.promise;
+    const b = await second.promise;
+    expect(authority.connectionGeneration(a)).toBe(1);
+    expect(authority.connectionGeneration(b)).toBe(1);
+    expect(authority.connectionIdentityId(a)).toBe('first-host');
+    expect(authority.connectionIdentityId(b)).toBe('second-host');
+    expect(authority.connectionIdentityId({})).toBeNull();
+    authority.fenceAuthoritative('first-host');
+    expect(authority.mayCarryWork(a)).toBe(false);
+    expect(authority.connectionIdentityId(a)).toBe('first-host');
+    expect(authority.mayCarryWork(b)).toBe(true);
+  } finally {
+    for (const client of clients) client.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 it('contains a failed physical-close event and retains the same failure for explicit owner joins', async () => {
   const authority = createNanoHostTransportSessionAuthority();
   let capture!: (physical: import('node:http2').Http2Session) => void;

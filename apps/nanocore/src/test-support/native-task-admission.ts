@@ -189,6 +189,11 @@ export async function createNativeTaskAdmissionFixture(
   const unsupported = () => Promise.reject(new Error('Native peer operation is not admitted.'));
   // Only placement effects are modeled. Supplied private routing and physical checks remain real.
   const peerDispatch: NanoHostSessionDispatch = {
+    readAcceptedProviderReadiness() {
+      throw Object.assign(new Error('Native peer has no authenticated provider readiness.'), {
+        status: 503,
+      });
+    },
     async effect(requestOrConnection: object, carried?: NanoHostSessionEffectRequest) {
       if (stopped) throw new Error('Native peer is stopped.');
       const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
