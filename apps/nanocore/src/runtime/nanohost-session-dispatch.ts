@@ -143,6 +143,7 @@ const FILE_DATA_CHUNK_BYTES = 64 * 1024;
 /** Sole media type accepted on the two raw file-data directions. */
 const FILE_DATA_CONTENT_TYPE = 'application/octet-stream';
 const WORKSPACE_COLLECTION_POLL_MS = 240_000;
+const IMAGE_RETIREMENT_RETRY_MS = 100;
 const LIVE_FILE_EXPORT_WAIT_MS = 300_000;
 /** Exact fixed metadata header names shared by import and export. */
 const FILE_DATA_HEADERS = {
@@ -619,21 +620,45 @@ export interface NanoHostSessionDispatch {
 }
 
 /** Snapshots effect JSON and byte values across realms while retaining callback and authority identities. */
-function snapshotEffectData<T>(value: T): T {
+function snapshotEffectData<T>(value: T, dataOnly?: { readonly source?: unknown }): T {
+  if (dataOnly && value === dataOnly.source) return value;
   if (Buffer.isBuffer(value)) return Buffer.from(value) as T;
   if (types.isUint8Array(value)) return new Uint8Array(value) as T;
-  if (Array.isArray(value)) return Object.freeze(value.map(snapshotEffectData)) as T;
+  if (Array.isArray(value))
+    return Object.freeze(value.map((part) => snapshotEffectData(part, dataOnly))) as T;
   if (value && typeof value === 'object') {
     const prototype = Object.getPrototypeOf(value);
     // A JSON record has no prototype or inherits directly from its realm's root prototype.
     if (prototype === null || Object.getPrototypeOf(prototype) === null)
       return Object.freeze(
         Object.fromEntries(
-          Object.entries(value).map(([key, part]) => [key, snapshotEffectData(part)])
+          Object.entries(value).map(([key, part]) => [key, snapshotEffectData(part, dataOnly)])
         )
       ) as T;
+    if (dataOnly) throw effectTransportError(400, 'NanoHost effect data must use plain records.');
   }
   return value;
+}
+
+/** Captures queued data before either authority or the image journal can suspend admission. */
+function snapshotQueuedEffect(request: NanoHostSessionEffectRequest): NanoHostSessionEffectRequest {
+  const { cleanupCarriage, signal, ...data } = request;
+  // A raw source is a capability. The store binds its opener when it publishes the command.
+  const source = request.kind === 'reference.import' ? request.input.source : undefined;
+  return {
+    ...snapshotEffectData(data, { source }),
+    signal,
+    ...(cleanupCarriage
+      ? {
+          cleanupCarriage: {
+            ...cleanupCarriage,
+            target: snapshotEffectData(cleanupCarriage.target, {}),
+            admit: cleanupCarriage.admit,
+            assertCurrent: cleanupCarriage.assertCurrent,
+          },
+        }
+      : {}),
+  };
 }
 
 /** Immutable view of one original pending slot. Only the store holds its waiter and timers. */
@@ -1197,6 +1222,8 @@ export function createNanoHostSessionDispatch(
           let handler: NonNullable<CreateNanoHostSessionDispatchInput['effectHandler']>;
           try {
             requireAuthoritativeSession(input.sessionAuthority, requestOrConnection);
+            const retirement = pendingEffects.retryRetiring(carriedOperation);
+            if (retirement) await retirement;
             if (!createClaim)
               assertEffectSlotFree(carriedOperation, carriedRequest, carriedRequestId);
             const readiness = readyPhysicalConnections.get(requestOrConnection);
@@ -1249,7 +1276,7 @@ export function createNanoHostSessionDispatch(
           }
         }
 
-        const request = { ...(requestOrConnection as NanoHostSessionEffectRequest) };
+        const request = snapshotQueuedEffect(requestOrConnection as NanoHostSessionEffectRequest);
         const { operation, requestId } = requireEffectRequest(request);
         if (request.imageSettlement) {
           WorkerImageSettlementIdentitySchema.parse(request.imageSettlement);
@@ -1338,6 +1365,8 @@ export function createNanoHostSessionDispatch(
           );
         if (operation === 'sandbox.create' && request.cleanupCarriage)
           throw new NanoHostEffectNotEnqueuedError(operation, requestId);
+        const retirement = pendingEffects.retryRetiring(operation);
+        if (retirement) await retirement;
         const createEpoch = currentReadiness?.physicalEpoch;
         const createClaim =
           operation === 'sandbox.create'
@@ -1472,6 +1501,8 @@ export function createNanoHostSessionDispatch(
           const admitted = decodeExecutionJournalInvocation(admittedJson);
           let deliverable: boolean;
           try {
+            const retirement = pendingEffects.retryRetiring(operation);
+            if (retirement) await retirement;
             requireEffectRead(readFirstWriteProof(provenance.authorize));
             deliverable =
               currentReadiness === readiness &&
@@ -1622,30 +1653,34 @@ export function createNanoHostSessionDispatch(
             'sandbox.create',
             'sandbox.delete',
           ].includes(expectation.kind) ||
-          !/^[0-9a-f]{64}$/.test(expectation.requestId) ||
-          (pendingEffects.has(expectation.kind) &&
-            !canAdoptCleanupResult(
-              expectations,
-              expectation,
-              pendingEffects.get(expectation.kind)!
-            ))
+          !/^[0-9a-f]{64}$/.test(expectation.requestId)
         ) {
           throw new Error('NanoHost result-only expectation conflicts with current effect state.');
         }
       }
-      const register = () => {
-        const retained = readRetainedResult();
-        if (retained) return Promise.resolve(retained);
+      const checkOccupancy = () => {
         for (const expectation of expectations) {
-          if (expectation.kind === 'sandbox.create')
-            createReceipts.assertColdAvailable(expectation);
-          if (
-            pendingEffects.has(expectation.kind) &&
-            !canAdoptCleanupResult(expectations, expectation, pendingEffects.get(expectation.kind)!)
-          )
+          const pending = pendingEffects.get(expectation.kind);
+          if (pending && !canAdoptCleanupResult(expectations, expectation, pending))
             throw new Error(
               'NanoHost result-only expectation conflicts with current effect state.'
             );
+        }
+      };
+      const afterRetirement = (next: () => Promise<NanoHostResultOnlySettlement>) => {
+        const retirements = expectations.flatMap(({ kind }) => {
+          const retry = pendingEffects.retryRetiring(kind);
+          return retry ? [retry] : [];
+        });
+        return retirements.length ? Promise.all(retirements).then(next) : next();
+      };
+      const register = () => {
+        const retained = readRetainedResult();
+        if (retained) return Promise.resolve(retained);
+        checkOccupancy();
+        for (const expectation of expectations) {
+          if (expectation.kind === 'sandbox.create')
+            createReceipts.assertColdAvailable(expectation);
         }
         const resultPromise = new Promise<NanoHostResultOnlySettlement>((resolve, reject) => {
           const group: NanoHostResultOnlyGroup = Object.freeze({ expectations });
@@ -1662,15 +1697,17 @@ export function createNanoHostSessionDispatch(
         void resultPromise.catch(() => undefined);
         return resultPromise;
       };
-      if (
-        input.coreDb &&
-        expectations.some((value) => value.kind === 'image.acquire' && value.imageSettlement)
-      ) {
-        return (async () => {
-          if (input.coreDb) {
+      return afterRetirement(() => {
+        const coreDb = input.coreDb;
+        if (
+          coreDb &&
+          expectations.some((value) => value.kind === 'image.acquire' && value.imageSettlement)
+        ) {
+          checkOccupancy();
+          return (async () => {
             for (const expectation of expectations) {
               if (expectation.kind !== 'image.acquire' || !expectation.imageSettlement) continue;
-              const rows = input.coreDb.sqlite
+              const rows = coreDb.sqlite
                 .prepare(`SELECT execution_id, step_id FROM control_execution_steps
             WHERE json_extract(invocation_json, '$.carriage.operation') = 'image.acquire'
             AND json_extract(invocation_json, '$.carriage.requestId') = ?
@@ -1679,7 +1716,7 @@ export function createNanoHostSessionDispatch(
               if (rows.length > 1) throw new WorkerImageSettlementConflict();
               if (rows[0])
                 await abandonImageExecution(
-                  input.coreDb,
+                  coreDb,
                   {
                     execution: { owner: { kind: 'server' }, executionId: rows[0].execution_id },
                     stepId: rows[0].step_id,
@@ -1687,12 +1724,11 @@ export function createNanoHostSessionDispatch(
                   true
                 );
             }
-          }
-
-          return register();
-        })();
-      }
-      return register();
+            return afterRetirement(register);
+          })();
+        }
+        return register();
+      });
     },
 
     async poll(physicalConnection, operation, telemetryHeaders, recheckAdmission, send) {
@@ -1974,6 +2010,7 @@ export function createNanoHostSessionDispatch(
           'NanoHost physical connection has not completed durable readiness.'
         );
       assertCurrentCarriage(physicalConnection, readiness);
+      requireEffectRead(readFirstWriteProof(recheckAdmission));
       const requestId = await readImageBuildInputRequest(request);
       const pending = pendingEffects.get('image.build');
       const command = pending?.command;
@@ -3400,17 +3437,12 @@ class PendingEffectStore {
       operation,
       {
         ...input,
-        command: snapshotEffectData({
+        command: Object.freeze({
           ...input.command,
-          ...(importSource ? { source: { open: importSource.open.bind(importSource) } } : {}),
+          ...(importSource
+            ? { source: Object.freeze({ open: importSource.open.bind(importSource) }) }
+            : {}),
         }),
-        ...(input.storageReservation
-          ? { storageReservation: snapshotEffectData(input.storageReservation) }
-          : {}),
-        ...(input.cleanupTarget ? { cleanupTarget: snapshotEffectData(input.cleanupTarget) } : {}),
-        ...(input.imageSettlement
-          ? { imageSettlement: snapshotEffectData(input.imageSettlement) }
-          : {}),
         ...(collection ? { collectionSignal: collection.signal } : {}),
         state: 'queued',
       },
@@ -3579,6 +3611,12 @@ class PendingEffectStore {
     return true;
   }
 
+  /** Joins an unfinished retirement before a producer tries to claim that operation. */
+  retryRetiring(operation: NanoHostEffectOperation): Promise<boolean> | undefined {
+    const pending = this.get(operation);
+    if (pending?.state === 'retiring') return this.continueRetirement(operation, pending);
+  }
+
   /** Settles or fences an accepted or result-only token without deleting a queued original. */
   completeNow(
     operation: NanoHostEffectOperation,
@@ -3732,27 +3770,29 @@ class PendingEffectStore {
     if (image) {
       const wall = image.deadlineUnixNano - BigInt(Date.now()) * 1_000_000n;
       const monotonic = image.deadlineMonotonicNano - process.hrtime.bigint();
-      slot.imageTimer = setTimeout(
-        async () => {
-          if (this.#matching(operation, original) !== slot) return;
-          const error = new Error(
-            'Image acquisition deadline ended; result-only reconciliation is required.'
-          );
-          try {
-            if (slot.view.state === 'queued' || slot.view.state === 'retiring')
-              await this.retireUnsent(operation, original, { kind: 'deadlineExpired', error });
-            else if (slot.view.state === 'accepted') {
-              await image.abandon(true);
-              slot.waiter?.reject(error);
-            }
-          } catch {
-            if (slot.view.state !== 'retiring')
-              slot.waiter?.reject(new WorkerImageSettlementDeferred());
+      const onDeadline = async () => {
+        if (this.#matching(operation, original) !== slot) return;
+        const error = new Error(
+          'Image acquisition deadline ended; result-only reconciliation is required.'
+        );
+        try {
+          if (slot.view.state === 'queued' || slot.view.state === 'retiring')
+            await this.retireUnsent(operation, original, { kind: 'deadlineExpired', error });
+          else if (slot.view.state === 'accepted') {
+            await image.abandon(true);
+            slot.waiter?.reject(error);
           }
-        },
-        Math.ceil(Math.max(0, Math.min(Number(wall), Number(monotonic)) / 1_000_000))
-      );
-      slot.imageTimer.unref();
+        } catch {
+          if (this.#matching(operation, original) !== slot) return;
+          if (slot.view.state === 'retiring') armImageTimer(IMAGE_RETIREMENT_RETRY_MS);
+          else slot.waiter?.reject(new WorkerImageSettlementDeferred());
+        }
+      };
+      const armImageTimer = (delay: number) => {
+        slot.imageTimer = setTimeout(onDeadline, delay);
+        slot.imageTimer.unref();
+      };
+      armImageTimer(Math.ceil(Math.max(0, Math.min(Number(wall), Number(monotonic)) / 1_000_000)));
     }
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
@@ -4403,7 +4443,6 @@ export function registerNanoHostSessionEffectRoutes(
         assertExposureAvailable(`POST ${path}`);
         assertNativeEffectWritable(native);
       };
-      recheckAdmission();
       await input.dispatch.imageBuildInput(
         requirePhysicalConnection(context.env),
         context.req.raw,
