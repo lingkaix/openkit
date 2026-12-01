@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
@@ -411,7 +412,12 @@ impl RecoveryObservation {
     ///
     /// Returns an error for an unproved timestamp, changed root, mount cleanup failure,
     /// conflicting destination, or failed durable rename. The caller must keep the marker.
-    pub fn custody_prior_epoch_roots(&self, state_root: &Path, run_root: &Path) -> io::Result<()> {
+    pub fn custody_prior_epoch_roots(
+        &self,
+        marker: &RebuildMarker,
+        state_root: &Path,
+        run_root: &Path,
+    ) -> io::Result<()> {
         let started = self
             .fence_started
             .ok_or_else(|| io::Error::other("custody fence missing"))?;
@@ -427,8 +433,7 @@ impl RecoveryObservation {
             private_custody_directory(&root.join(&name))?;
         }
         let custody_marker = state_custody.join(&name).join(".rebuild-fence-started");
-        remove_stale_marker_stages(&custody_marker)?;
-        record_fence_started_at(&custody_marker, started)?;
+        marker.copy_to_custody(&custody_marker, started)?;
         for epoch in &self.prior_epoch_names {
             let runtime_path = run_root.join(epoch);
             match fs::symlink_metadata(&runtime_path) {
@@ -576,10 +581,9 @@ fn prune_custody(root: &Path, current: &str) -> io::Result<()> {
 /// Returns an I/O or invalid-data error when observable recovery state cannot be read safely.
 pub(crate) fn observe_recovery_at(
     state_root: &Path,
-    fence_path: &Path,
+    marker: &RebuildMarker,
 ) -> io::Result<RecoveryObservation> {
-    remove_stale_marker_stages(fence_path)?;
-    let fence_started = read_fence_started(fence_path)?;
+    let fence_started = marker.observe()?;
     let mut prior_epochs = Vec::new();
     match fs::read_dir(state_root) {
         Ok(entries) => {
@@ -621,21 +625,110 @@ fn read_fence_started(path: &Path) -> io::Result<Option<SystemTime>> {
     }
 }
 
-/// Creates one marker atomically and preserves an existing first-fence timestamp.
-pub(crate) fn record_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Result<()> {
-    write_fence_started_at(path, fence_started, false, || Ok(()))
+/// Owns the rebuild marker shared by startup, readiness and the failure worker.
+///
+/// The lock orders disk access and tracks the exact value consumed in this process.
+/// After a restart no in-memory consumption proof survives, so any marker still on disk starts the budget.
+pub(crate) struct RebuildMarker {
+    path: PathBuf,
+    consumed: Mutex<Option<SystemTime>>,
 }
 
-/// Restores the refused readiness commit's timestamp even if the monitor published a later one.
-pub(crate) fn restore_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Result<()> {
-    write_fence_started_at(path, fence_started, true, || Ok(()))
+impl RebuildMarker {
+    /// Opens an owner for the given name without touching the filesystem.
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            consumed: Mutex::new(None),
+        }
+    }
+
+    /// Cleans up abandoned staging files and reads the marker after predecessor absence.
+    fn observe(&self) -> io::Result<Option<SystemTime>> {
+        let _guard = self.consumed.lock().unwrap();
+        remove_stale_marker_stages(&self.path)?;
+        read_fence_started(&self.path)
+    }
+
+    /// Records the first failure or replaces a marker already consumed by this process.
+    pub(crate) fn record_fence_started_at(&self, started: SystemTime) -> io::Result<()> {
+        self.record_with(started, || Ok(()))
+    }
+
+    /// Exposes the staged write boundary to the interruption witness.
+    fn record_with(
+        &self,
+        started: SystemTime,
+        before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut consumed = self.consumed.lock().unwrap();
+        let replace = consumed.is_some() && read_fence_started(&self.path)? == *consumed;
+        // The failure now owns the marker. If publication fails, keep the old budget start.
+        *consumed = None;
+        write_fence_started_at(&self.path, started, replace, before_publish)
+    }
+
+    /// Commits consumption in memory while excluding a concurrent marker record.
+    ///
+    /// The decision callback runs under the separate failure gate and performs no I/O.
+    /// In the live Epoch, a competing marker record belongs to a monitor that has already failed.
+    pub(crate) fn commit_consumption(
+        &self,
+        started: Option<SystemTime>,
+        commit: impl FnOnce() -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        let mut consumed = self.consumed.try_lock().map_err(|_| ())?;
+        commit()?;
+        *consumed = started;
+        Ok(())
+    }
+
+    /// Removes the exact consumed value, preserving a failure recorded after the commit.
+    ///
+    /// When the worker holds the lock, it owns publication of the next timestamp. Leaving
+    /// the old value is conservative if that publication is interrupted.
+    pub(crate) fn remove_consumed(&self, started: SystemTime) -> io::Result<()> {
+        let mut consumed = match self.consumed.try_lock() {
+            Ok(consumed) => consumed,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(io::Error::other("rebuild marker lock poisoned"));
+            }
+        };
+        if *consumed == Some(started) && read_fence_started(&self.path)? == Some(started) {
+            fs::remove_file(&self.path)?;
+            *consumed = None;
+            sync_directory(marker_parent(&self.path))?;
+        }
+        Ok(())
+    }
+
+    /// Copies the old measurement into the proved recovery custody set.
+    fn copy_to_custody(&self, path: &Path, started: SystemTime) -> io::Result<()> {
+        let _guard = self.consumed.lock().unwrap();
+        remove_stale_marker_stages(path)?;
+        write_fence_started_at(path, started, false, || Ok(()))
+    }
+
+    /// Renews the expired interval after its timestamp and roots are in durable custody.
+    pub(crate) fn renew_expired_interval(
+        &self,
+        expired: SystemTime,
+        now: SystemTime,
+    ) -> io::Result<()> {
+        let _guard = self.consumed.lock().unwrap();
+        if read_fence_started(&self.path)? != Some(expired) {
+            return Err(io::Error::other("expired rebuild marker changed"));
+        }
+        write_fence_started_at(&self.path, now, true, || Ok(()))
+    }
 }
 
-/// Publishes a complete marker, replacing a later value only when the readiness commit was refused.
+/// Publishes a complete marker under the owner's lock.
 fn write_fence_started_at(
     path: &Path,
     fence_started: SystemTime,
-    restore: bool,
+    replace: bool,
     before_publish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let nanos = u64::try_from(
@@ -647,17 +740,16 @@ fn write_fence_started_at(
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fence timestamp overflow"))?;
     let staged = stage_private_file(path, nanos.to_string().as_bytes())?;
     before_publish()?;
-    match publish_staged(&staged, path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if restore && read_fence_started(path)?.is_some_and(|current| current > fence_started) {
-                // Only this refused commit can replace a marker. The monitor publishes exclusively.
-                fs::rename(&staged, path)?;
-            } else {
+    if replace {
+        fs::rename(&staged, path)?;
+    } else {
+        match publish_staged(&staged, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return fs::remove_file(staged);
             }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
     }
     sync_directory(marker_parent(path))
 }
@@ -727,15 +819,6 @@ fn remove_stale_marker_stages(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Removes one consumed marker at an explicit path while preserving removal failures.
-pub(crate) fn clear_fence_started_at(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 /// Result of one temporary fence-to-ready measurement.
@@ -879,11 +962,48 @@ mod tests {
     use super::{
         AbsentEpochTrigger, EVIDENCE_ROOT, EXPORT_TIMEOUT, EpochEvidenceWriter,
         EpochInvalidationTrigger, MAX_ARTIFACT_BYTES, REBUILD_HARD_LIMIT, REBUILD_TARGET,
-        RETAINED_ARTIFACTS, RebuildMeasurement, artifact_name, artifact_sequence,
-        measure_fence_to_ready, observe_recovery_at, record_fence_started_at,
+        RETAINED_ARTIFACTS, RebuildMarker, RebuildMeasurement, artifact_name, artifact_sequence,
+        measure_fence_to_ready, observe_recovery_at,
     };
 
     static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    /// Keeps the removal path responsive while the worker owns publication.
+    #[test]
+    fn marker_removal_does_not_wait_for_an_in_progress_record() {
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-marker-publish-hold-{}",
+            uuid::Uuid::now_v7()
+        ));
+        fs::create_dir(&root).unwrap();
+        let marker = Arc::new(RebuildMarker::new(root.join("fence-started")));
+        let first = UNIX_EPOCH + Duration::from_secs(11);
+        let later = first + Duration::from_secs(1);
+        marker.record_fence_started_at(first).unwrap();
+        marker.commit_consumption(Some(first), || Ok(())).unwrap();
+        let (staged_tx, staged_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_marker = Arc::clone(&marker);
+        let worker = std::thread::spawn(move || {
+            worker_marker.record_with(later, || {
+                staged_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(std::io::Error::other)
+            })
+        });
+        staged_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        marker.remove_consumed(first).unwrap();
+        release_tx
+            .send(())
+            .expect("removal must return before publication is released");
+        worker.join().unwrap().unwrap();
+        assert_eq!(
+            observe_recovery_at(&root, &marker).unwrap().fence_started,
+            Some(later)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn interrupted_marker_publication_leaves_only_absence_or_the_prior_complete_marker() {
@@ -893,17 +1013,14 @@ mod tests {
                 uuid::Uuid::now_v7()
             ));
             fs::create_dir(&root).unwrap();
-            let marker = root.join("fence-started");
+            let marker = RebuildMarker::new(root.join("fence-started"));
             let first = UNIX_EPOCH + Duration::from_secs(11);
             if existing {
-                record_fence_started_at(&marker, first).unwrap();
+                marker.record_fence_started_at(first).unwrap();
             }
-            let result = super::write_fence_started_at(
-                &marker,
-                first + Duration::from_secs(1),
-                false,
-                || Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
-            );
+            let result = marker.record_with(first + Duration::from_secs(1), || {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            });
             let observed = observe_recovery_at(&root, &marker);
             let remaining = fs::read_dir(&root).unwrap().count();
             fs::remove_dir_all(root).unwrap();
@@ -1011,13 +1128,18 @@ mod tests {
         ));
         fs::create_dir(&root).expect("marker root");
         let marker = root.join("fence-started");
+        let owner = RebuildMarker::new(marker.clone());
         let first = UNIX_EPOCH + Duration::from_secs(1);
         let later = UNIX_EPOCH + Duration::from_secs(2);
 
-        record_fence_started_at(&marker, first).expect("first fence marker");
+        owner
+            .record_fence_started_at(first)
+            .expect("first fence marker");
         let first_bytes = fs::read(&marker).expect("first marker bytes");
         let first_metadata = fs::metadata(&marker).expect("first marker metadata");
-        record_fence_started_at(&marker, later).expect("repeated fence marker");
+        owner
+            .record_fence_started_at(later)
+            .expect("repeated fence marker");
         let final_metadata = fs::metadata(&marker).expect("final marker metadata");
 
         assert_eq!(fs::read(&marker).expect("final marker bytes"), first_bytes);
@@ -1025,7 +1147,7 @@ mod tests {
         assert_eq!(final_metadata.mtime(), first_metadata.mtime());
         assert_eq!(final_metadata.mtime_nsec(), first_metadata.mtime_nsec());
         assert_eq!(
-            observe_recovery_at(&root.join("state"), &marker)
+            observe_recovery_at(&root.join("state"), &owner)
                 .expect("recovery observation")
                 .fence_started,
             Some(first)
@@ -1043,8 +1165,9 @@ mod tests {
         fs::create_dir(&root).expect("recovery root");
         let state = root.join("state");
         fs::create_dir(&state).expect("state root");
-        let marker = root.join("fence-started");
-        record_fence_started_at(&marker, UNIX_EPOCH + Duration::from_secs(1))
+        let marker = RebuildMarker::new(root.join("fence-started"));
+        marker
+            .record_fence_started_at(UNIX_EPOCH + Duration::from_secs(1))
             .expect("fence marker");
 
         let recovery = observe_recovery_at(&state, &marker).expect("recovery observation");
@@ -1239,7 +1362,7 @@ mod tests {
         fs::create_dir_all(state_root.join("preserved")).expect("unrelated state root");
         fs::create_dir_all(run_root.join("preserved")).expect("unrelated run root");
 
-        let marker = root.join("fence-started");
+        let marker = RebuildMarker::new(root.join("fence-started"));
         let recovery = observe_recovery_at(&state_root, &marker).expect("prior epoch observation");
         assert_eq!(recovery.residual_roots, 1);
         recovery

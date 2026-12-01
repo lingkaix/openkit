@@ -14,7 +14,7 @@ use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,7 +31,7 @@ use tokio::time::sleep;
 use crate::environment_provider::{EnvironmentProvider, LifecycleEffectError};
 use crate::epoch_evidence::{
     EXPORT_TIMEOUT, EpochEvidenceWriter, EpochInvalidationTrigger, REBUILD_FENCE_STARTED_PATH,
-    record_fence_started_at, write_private_epoch_file,
+    RebuildMarker, write_private_epoch_file,
 };
 use crate::image_acquisition::{
     AcquisitionTrigger, BuildDefinition, BuildPlan, EMPTY_BUILD_CONTEXT_DIGEST,
@@ -533,11 +533,11 @@ impl EpochPlan {
 
 /// Counts only issuance at the production start entry for serial acceptance tests.
 #[cfg(test)]
-static EPOCH_ISSUANCES: AtomicU64 = AtomicU64::new(0);
+static EPOCH_ISSUANCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Counts completed production starts, not fixture construction or session admission.
 #[cfg(test)]
-static RUNTIME_STARTS: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Returns completed runtime starts and actual epoch issuances for serial acceptance tests.
 #[cfg(test)]
@@ -1397,13 +1397,12 @@ pub struct EpochCoordinator {
 
 /// Wakes the outer session when the member monitor has decided to fence.
 ///
-/// `commit_gate` covers only the failure flag, the consumption epoch and the count of registered writes. Marker removal stays outside it: a stalled unlink must not delay `fail` or the export-before-fence that follows. A consumption that began on an older epoch is discarded after the unlink, and the caller restores the marker.
+/// The readiness decision and failure publication share `commit_gate`. The marker owner performs filesystem work outside that gate.
 ///
 /// The same gate orders `fail` against every Epoch-initiated persistent write and every delivery of write authority. [`Self::register_write`] and `fail` decide which came first. If `fail` came first, the write does not start. If the write came first, the monitor waits for its end before the fence-started marker and the report. Only memory changes while the gate is held; the writes and the wait for them run outside it.
 #[derive(Clone)]
 pub(crate) struct MemberFailureSignal {
     failed: Arc<AtomicBool>,
-    epoch: Arc<AtomicU64>,
     notify: Arc<tokio::sync::Notify>,
     /// Guards the number of registered writes that have not ended.
     commit_gate: Arc<Mutex<usize>>,
@@ -1490,7 +1489,6 @@ impl MemberFailureSignal {
     fn new() -> Self {
         Self {
             failed: Arc::new(AtomicBool::new(false)),
-            epoch: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
             commit_gate: Arc::new(Mutex::new(0)),
             writes_ended: Arc::new(Condvar::new()),
@@ -1527,7 +1525,6 @@ impl MemberFailureSignal {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let first = FirstFailure::now();
-            self.epoch.fetch_add(1, Ordering::Release);
             self.failed.store(true, Ordering::Release);
             first
         };
@@ -1541,7 +1538,7 @@ impl MemberFailureSignal {
         self.failed.load(Ordering::Acquire)
     }
 
-    /// Reads the failure flag in the same order as a readiness consumption permit.
+    /// Reads the failure flag in the same order as the readiness commit.
     ///
     /// The gate is released before the caller performs network I/O.
     pub(crate) fn observed_failed(&self) -> bool {
@@ -1552,11 +1549,10 @@ impl MemberFailureSignal {
         self.is_failed()
     }
 
-    /// Permits marker removal only while the monitor has not published failure.
+    /// Commits readiness only if the monitor has not published failure.
     ///
-    /// The returned epoch is the value [`Self::finish_consumption`] must still
-    /// observe. The gate is not held after this returns.
-    pub(crate) fn begin_consumption(&self) -> Result<u64, ()> {
+    /// The commit changes in-memory state. The marker owner removes the file after this returns.
+    pub(crate) fn commit_readiness(&self, commit: impl FnOnce()) -> Result<(), ()> {
         let _gate = self
             .commit_gate
             .lock()
@@ -1564,26 +1560,8 @@ impl MemberFailureSignal {
         if self.is_failed() {
             return Err(());
         }
-        Ok(self.epoch.load(Ordering::Acquire))
-    }
-
-    /// Applies `commit` only when `epoch` is still the current healthy epoch.
-    ///
-    /// `commit` must not perform filesystem or network I/O. `Err(())` means the
-    /// monitor published failure after the permit and `commit` did not run.
-    pub(crate) fn finish_consumption<T>(
-        &self,
-        epoch: u64,
-        commit: impl FnOnce() -> T,
-    ) -> Result<T, ()> {
-        let _gate = self
-            .commit_gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if self.is_failed() || self.epoch.load(Ordering::Acquire) != epoch {
-            return Err(());
-        }
-        Ok(commit())
+        commit();
+        Ok(())
     }
 
     /// Admits one Epoch-initiated persistent write, or one delivery of write authority, only while the monitor has not published failure.
@@ -1649,6 +1627,7 @@ struct EpochMemberMonitor {
     readiness: Arc<AtomicU8>,
     inspection: Option<Arc<crate::live_inspection::InspectionState>>,
     member_failure_signal: MemberFailureSignal,
+    rebuild_marker: Arc<RebuildMarker>,
     requested_trigger: Arc<Mutex<Option<EpochInvalidationTrigger>>>,
 }
 
@@ -1901,7 +1880,9 @@ impl EpochMemberMonitor {
             children,
             None,
             evidence,
-            PathBuf::from(REBUILD_FENCE_STARTED_PATH),
+            Arc::new(RebuildMarker::new(PathBuf::from(
+                REBUILD_FENCE_STARTED_PATH,
+            ))),
             Arc::new(AtomicU8::new(ReadinessProof::Unavailable as u8)),
             None,
         )
@@ -1912,7 +1893,7 @@ impl EpochMemberMonitor {
         mut children: Vec<Child>,
         private_namespaces: Option<PrivateNamespaceDescriptors>,
         evidence: EpochEvidenceWriter,
-        fence_started_path: PathBuf,
+        rebuild_marker: Arc<RebuildMarker>,
         readiness: Arc<AtomicU8>,
         inspection: Option<Arc<crate::live_inspection::InspectionState>>,
     ) -> Self {
@@ -1937,6 +1918,7 @@ impl EpochMemberMonitor {
         let worker_signal = member_failure_signal.clone();
         let requested_trigger = Arc::new(Mutex::new(None));
         let worker_trigger = Arc::clone(&requested_trigger);
+        let worker_marker = Arc::clone(&rebuild_marker);
         let worker = thread::spawn(move || {
             let mut children = OwnedEpochChildren {
                 children,
@@ -1963,7 +1945,7 @@ impl EpochMemberMonitor {
                     &mut children.children,
                     &fault,
                     trigger,
-                    fence_started_path,
+                    worker_marker,
                     &observed_readiness,
                     inventory,
                     first,
@@ -1981,6 +1963,7 @@ impl EpochMemberMonitor {
             readiness,
             inspection,
             member_failure_signal,
+            rebuild_marker,
             requested_trigger,
         }
     }
@@ -2197,7 +2180,7 @@ impl InventoryMonitorFixture {
             children,
             None,
             evidence,
-            root.join("fence-started"),
+            Arc::new(RebuildMarker::new(root.join("fence-started"))),
             Arc::new(AtomicU8::new(ReadinessProof::Unavailable as u8)),
             None,
         ))
@@ -2291,10 +2274,12 @@ impl EpochCoordinator {
     ///
     /// Returns [`EpochFault::PartialStart`] after stopping every child already
     /// started when setup or member start fails.
+    #[allow(clippy::too_many_arguments)] // These are the existing startup owners and the shared rebuild marker.
     pub fn start(
         plan: &EpochPlan,
         mut client: NanoHostOpenShellClient,
         evidence: EpochEvidenceWriter,
+        rebuild_marker: Arc<RebuildMarker>,
         image_store: &mut Option<ImageStore>,
         image_backend: &mut Option<DockerImageBackend>,
         persistent_volumes: &mut Option<PersistentVolumeStore>,
@@ -2307,12 +2292,6 @@ impl EpochCoordinator {
             None,
         );
         let _active = startup.context().attach();
-        // Keep the fence beside the plan's epochs, including isolated runtime tests.
-        let fence_started_path = plan
-            .epoch_root()
-            .parent()
-            .ok_or(EpochFault::PartialStart)?
-            .join(".rebuild-fence-started");
         // Runtime identity belongs to this start, not to the filesystem plan or connection.
         let physical_epoch = format!("hepoch_{}", uuid::Uuid::now_v7());
         #[cfg(test)]
@@ -2328,7 +2307,7 @@ impl EpochCoordinator {
                     &evidence,
                     children,
                     &fault,
-                    fence_started_path.clone(),
+                    Arc::clone(&rebuild_marker),
                     &readiness,
                 );
             };
@@ -2522,7 +2501,7 @@ impl EpochCoordinator {
                         &evidence,
                         &mut children,
                         &EpochFault::PartialStart,
-                        fence_started_path.clone(),
+                        Arc::clone(&rebuild_marker),
                         &readiness,
                     );
                     return Err(EpochFault::PartialStart);
@@ -2546,7 +2525,7 @@ impl EpochCoordinator {
                 children,
                 Some(private_namespaces),
                 evidence,
-                fence_started_path,
+                rebuild_marker,
                 readiness,
                 inspection,
             ),
@@ -2596,6 +2575,11 @@ impl EpochCoordinator {
     /// Shares only the ephemeral operator observation with native connection carriage.
     pub(crate) fn inspection_state(&self) -> Option<Arc<crate::live_inspection::InspectionState>> {
         self.monitor.inspection.clone()
+    }
+
+    /// Shares the same marker owner as startup and the failure worker.
+    pub(crate) fn rebuild_marker(&self) -> Arc<RebuildMarker> {
+        Arc::clone(&self.monitor.rebuild_marker)
     }
 
     /// Records a completed Core acknowledgement for reports, never as readiness authority.
@@ -2692,6 +2676,7 @@ impl EpochCoordinator {
                     readiness: Arc::new(AtomicU8::new(ReadinessProof::Unavailable as u8)),
                     inspection: None,
                     member_failure_signal: MemberFailureSignal::new(),
+                    rebuild_marker: Arc::new(RebuildMarker::new(root.join("fence-started"))),
                     requested_trigger: Arc::new(Mutex::new(None)),
                 },
                 inspection_server: None,
@@ -2755,7 +2740,7 @@ impl EpochCoordinator {
             Vec::new(),
             None,
             evidence,
-            root.join("fence-started"),
+            Arc::new(RebuildMarker::new(root.join("fence-started"))),
             Arc::clone(&self.monitor.readiness),
             self.monitor.inspection.clone(),
         );
@@ -4148,7 +4133,7 @@ fn fence_startup_failure(
     evidence: &EpochEvidenceWriter,
     children: &mut [Child],
     fault: &EpochFault,
-    fence_started_path: PathBuf,
+    rebuild_marker: Arc<RebuildMarker>,
     readiness: &AtomicU8,
 ) {
     // No failure signal exists before startup completes. This call is the failure decision.
@@ -4164,7 +4149,7 @@ fn fence_startup_failure(
         children,
         fault,
         invalidation_trigger(fault),
-        fence_started_path,
+        rebuild_marker,
         readiness,
         inventory,
         first,
@@ -4192,7 +4177,7 @@ pub(crate) fn fixture_startup_failure(
         &evidence,
         &mut children.children,
         &fault,
-        root.join("fence-started"),
+        Arc::new(RebuildMarker::new(root.join("fence-started"))),
         &AtomicU8::new(ReadinessProof::Unavailable as u8),
     );
 }
@@ -4208,7 +4193,7 @@ fn fence_initiated(
     children: &mut [Child],
     fault: &EpochFault,
     trigger: EpochInvalidationTrigger,
-    fence_started_path: PathBuf,
+    rebuild_marker: Arc<RebuildMarker>,
     readiness: &AtomicU8,
     mut inventory: Vec<MemberInventory>,
     first: FirstFailure,
@@ -4229,7 +4214,7 @@ fn fence_initiated(
             if let Some(writes) = &writes {
                 writes.drain_writes(first.drain_deadline());
             }
-            let _ = record_fence_started_at(&fence_started_path, first.at);
+            let _ = rebuild_marker.record_fence_started_at(first.at);
             let mut fields = invalidation_report_fields(&fault);
             fields.push(("readiness", readiness));
             let mut members = Vec::with_capacity(inventory.len());
@@ -6026,6 +6011,7 @@ mod tests {
             )),
             inspection: None,
             member_failure_signal: super::MemberFailureSignal::new(),
+            rebuild_marker: Arc::new(super::RebuildMarker::new(std::path::PathBuf::new())),
             requested_trigger: Arc::new(Mutex::new(None)),
         }
     }
@@ -6387,7 +6373,7 @@ mod tests {
             Vec::new(),
             None,
             EpochEvidenceWriter::new(reports.clone()).unwrap(),
-            root.join("fence-started"),
+            Arc::new(super::RebuildMarker::new(root.join("fence-started"))),
             readiness,
             None,
         );
@@ -7757,7 +7743,7 @@ mod tests {
                 successor.renewed_writer_proof = Some(super::observe_fresh_writer_renewal(&successor.runtime, &successor.client, &successor.image_backend, deadline()).unwrap());
                 assert_eq!(successor.inspect_storage(storage_ref, 1)["state"], "attached", "empty successor alone cannot release the writer");
                 assert_eq!(successor.inspect_storage(storage_ref, 1)["attachment"], held["attachment"]);
-                crate::commit_acknowledged_readiness(&mut successor, &mut None, &mut Some(deadline()), || Ok(()), &root.join("fence-started")).unwrap();
+                crate::commit_acknowledged_readiness(&mut successor, &mut None, &mut Some(deadline())).unwrap();
                 let released = successor.inspect_storage(storage_ref, 1); assert_eq!(released["state"], "available"); assert!(released["attachment"].is_null());
                 assert_eq!(fs::read(&retained_bytes).unwrap(), b"original bytes");
                 peer.peer.abort(); assert!(peer.peer.await.unwrap_err().is_cancelled()); drop(successor); fs::remove_dir_all(root).unwrap();

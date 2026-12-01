@@ -22,7 +22,7 @@ use super::{
 use crate::environment_provider::LifecycleEffectError;
 #[cfg(target_os = "linux")]
 use crate::epoch_evidence::EXPORT_TIMEOUT;
-use crate::epoch_evidence::EpochEvidenceWriter;
+use crate::epoch_evidence::{EpochEvidenceWriter, RebuildMarker};
 use crate::image_acquisition::{
     BuildDefinition, EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF, REGISTRY_BLOB_PAUSE,
     REGISTRY_TEST_LOCK, clear_registry_fixture, install_registry_fixture, oci_manifest_digest,
@@ -193,7 +193,7 @@ fn install_evidence_monitor(
         members,
         None,
         evidence,
-        root.join("fence-started"),
+        Arc::new(RebuildMarker::new(root.join("fence-started"))),
         Arc::clone(&coordinator.monitor.readiness),
         coordinator.monitor.inspection.clone(),
     );
@@ -633,13 +633,8 @@ async fn renewal_release_refused_after_the_acknowledgement_gets_the_member_fault
                 assert!(wait_until(FLAG_LIMIT, || signal.is_failed()));
             })));
         }
-        let committed = crate::commit_acknowledged_readiness(
-            &mut coordinator,
-            &mut None,
-            &mut None,
-            || Ok(()),
-            &root.join("fence-started"),
-        );
+        let committed =
+            crate::commit_acknowledged_readiness(&mut coordinator, &mut None, &mut None);
         assert!(
             crate::WRITER_RELEASE_PAUSE.take().is_none(),
             "{label}: the commit did not reach the writer release"
