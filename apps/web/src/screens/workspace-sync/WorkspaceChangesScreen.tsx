@@ -1,7 +1,7 @@
 import { workspaceSyncReviewPatchBytes } from '@openkit/app-api-schemas';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { useConnection } from '../../app/core-client';
+import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   Badge,
   Button,
@@ -19,6 +19,7 @@ import {
   StatusLight,
   type StatusTone,
 } from '../../primitives';
+import { InlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import { useArtifact } from '../goal/data';
 import {
   isWorkspaceSyncEligible,
@@ -210,6 +211,7 @@ function WorkspaceSyncSections({
   onRetryReview: () => void;
   onRetryRecovery: () => void;
 }) {
+  const client = useCoreClient();
   const recoveryFocus = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!recoveryId || !data.recovery.some((record) => record.id === recoveryId)) return;
@@ -264,11 +266,23 @@ function WorkspaceSyncSections({
                         {item.patchPayload?.text ? (
                           <details>
                             <summary className="cursor-pointer text-sm text-fg">View diff</summary>
-                            <pre className="mt-2 whitespace-pre-wrap font-mono text-xs text-fg-muted">
-                              {new TextDecoder().decode(
-                                workspaceSyncReviewPatchBytes(item.patchPayload)
-                              )}
-                            </pre>
+                            <InlineOutput
+                              byteLength={
+                                workspaceSyncReviewPatchBytes(item.patchPayload).byteLength
+                              }
+                              // NanoCore publishes each whole review artifact once as immutable version 1.
+                              href={client.artifactFiles.browserDownloadUrl({
+                                workspaceId: item.review.workspaceId,
+                                artifactId: item.artifactId,
+                                artifactVersion: 1,
+                              })}
+                            >
+                              <pre className="mt-2 whitespace-pre-wrap font-mono text-xs text-fg-muted">
+                                {new TextDecoder().decode(
+                                  workspaceSyncReviewPatchBytes(item.patchPayload)
+                                )}
+                              </pre>
+                            </InlineOutput>
                           </details>
                         ) : (
                           <p className="text-sm text-fg">No text diff was recorded.</p>
@@ -669,6 +683,7 @@ function ChangedPathPreview({ path }: { path: ChangedPath }) {
  * @param props Artifact id from the pending review row.
  */
 function InspectedWorkspaceArtifact({ artifactId }: { artifactId: string }) {
+  const client = useCoreClient();
   const workspaceId = useCurrentWorkspaceId();
   const artifact = useArtifact(workspaceId, artifactId);
   if (artifact.isLoading && artifact.data === undefined) {
@@ -689,7 +704,16 @@ function InspectedWorkspaceArtifact({ artifactId }: { artifactId: string }) {
           its original bytes.
         </p>
       ) : (
-        <pre className="whitespace-pre-wrap text-sm text-fg">{artifact.data.content.body}</pre>
+        <InlineOutput
+          byteLength={utf8ByteLength(artifact.data.content.body)}
+          href={client.artifactFiles.browserDownloadUrl({
+            workspaceId: artifact.data.workspaceId,
+            artifactId: artifact.data.id,
+            artifactVersion: artifact.data.version,
+          })}
+        >
+          <pre className="whitespace-pre-wrap text-sm text-fg">{artifact.data.content.body}</pre>
+        </InlineOutput>
       )}
     </div>
   );

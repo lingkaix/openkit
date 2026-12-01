@@ -631,6 +631,9 @@ function makeClient(
       ...overrides.core,
     },
     app: { ...overrides.app },
+    artifactFiles: {
+      browserDownloadUrl: () => '/artifact-download',
+    },
     operations: {
       'worker.list': vi
         .fn()
@@ -1144,6 +1147,33 @@ describe('Needs you (board 07)', () => {
     );
     expect(await screen.findByText('{"recipient":"late complete argument"}')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Allow' })).toBeEnabled();
+  });
+
+  it('withholds an over-cap exact effect and disables inline approval on Needs-you', async () => {
+    const large = 'x'.repeat(1_000_001);
+    const client = makeClient({
+      operations: {
+        'attention.list': vi.fn().mockResolvedValue({ items: [APPROVAL_ROW] }),
+        'thread.dashboard': vi.fn().mockResolvedValue({
+          pendingRequests: [
+            {
+              requestId: 'ap1',
+              state: 'pending',
+              canRespond: true,
+              approvalEffect: { status: 'available', summary: 'Summary', detail: large },
+            },
+          ],
+        }),
+      },
+    });
+    renderApp('/needs-you', client);
+    expect(
+      await screen.findByText('Scout asks to sign in to the vendor portal')
+    ).toBeInTheDocument();
+    expect(screen.queryByText(large)).not.toBeInTheDocument();
+    expect(screen.getByText(/Exact effect unavailable; approval disabled/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled();
   });
 
   it('keeps authorized denial available when attention detail is unavailable', async () => {

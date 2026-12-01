@@ -401,4 +401,20 @@ describe('GenerativePresentationView', () => {
     );
     expect(await screen.findByText('CRM mapping view')).toBeInTheDocument();
   });
+
+  it('withholds an over-1 MB plain fallback instead of rendering it inline', async () => {
+    const large = 'x'.repeat(1_000_001);
+    const client = {
+      operations: {
+        'generative-ui.get': vi.fn().mockRejectedValue(new Error('unavailable')),
+      },
+    } as unknown as CoreClient;
+    render(
+      <Providers client={client}>
+        <GenerativePresentationView item={{ ...ITEM, fallbackText: large }} />
+      </Providers>
+    );
+    expect(await screen.findByText('This output is over 1 MB.')).toBeInTheDocument();
+    expect(screen.queryByText(large)).not.toBeInTheDocument();
+  });
 });

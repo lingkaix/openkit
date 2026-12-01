@@ -1,5 +1,7 @@
 import type { GetArtifactResponse } from '@openkit/core-client';
+import { useCoreClient } from '../../app/core-client';
 import { Card, Eyebrow, InlineAlert, Skeleton } from '../../primitives';
+import { InlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import type { ArtifactReview } from '../goal/data';
 import {
   useMaterialProposalText,
@@ -26,6 +28,7 @@ export function ProposalReview({
   conflict: boolean;
   onRefresh: () => void;
 }) {
+  const client = useCoreClient();
   const proposal = review.materialProposal;
   const material = useWorkspaceMaterial(
     workspaceId,
@@ -43,6 +46,11 @@ export function ProposalReview({
   );
   const fileProposal = Boolean(proposal && artifact?.content.format === 'file');
   const proposalText = useMaterialProposalText(workspaceId, fileProposal ? artifact : null);
+  const proposalHref = client.artifactFiles.browserDownloadUrl({
+    workspaceId,
+    artifactId: review.artifactId,
+    artifactVersion: review.artifactVersion,
+  });
   const proposalBody = fileProposal
     ? (proposalText.data ?? null)
     : artifact
@@ -75,9 +83,11 @@ export function ProposalReview({
             onRetry={() => void proposalText.refetch()}
           />
         ) : proposalBody ? (
-          <pre className="mt-3 whitespace-pre-wrap font-sans text-sm leading-relaxed text-fg">
-            {proposalBody}
-          </pre>
+          <InlineOutput byteLength={utf8ByteLength(proposalBody)} href={proposalHref}>
+            <pre className="mt-3 whitespace-pre-wrap font-sans text-sm leading-relaxed text-fg">
+              {proposalBody}
+            </pre>
+          </InlineOutput>
         ) : (
           <p className="mt-3 text-sm text-fg-muted">
             The reviewed version body is unavailable. Decision evidence remains below.
@@ -93,9 +103,11 @@ export function ProposalReview({
               <p className="mt-2 font-mono text-xs text-fg-muted">
                 {baseRevision.data.revision.revisionId} · {baseRevision.data.revision.contentDigest}
               </p>
-              <pre className="mt-3 whitespace-pre-wrap font-sans text-sm leading-relaxed text-fg">
-                {baseRevision.data.revision.content}
-              </pre>
+              <InlineOutput byteLength={utf8ByteLength(baseRevision.data.revision.content)}>
+                <pre className="mt-3 whitespace-pre-wrap font-sans text-sm leading-relaxed text-fg">
+                  {baseRevision.data.revision.content}
+                </pre>
+              </InlineOutput>
             </>
           ) : (
             <p className="mt-2 text-sm text-negative-fg">
@@ -126,9 +138,11 @@ export function ProposalReview({
               {currentRevision.data.revision.revisionId} ·{' '}
               {currentRevision.data.revision.contentDigest}
             </p>
-            <pre className="mt-3 whitespace-pre-wrap font-sans text-sm leading-relaxed text-fg">
-              {currentRevision.data.revision.content}
-            </pre>
+            <InlineOutput byteLength={utf8ByteLength(currentRevision.data.revision.content)}>
+              <pre className="mt-3 whitespace-pre-wrap font-sans text-sm leading-relaxed text-fg">
+                {currentRevision.data.revision.content}
+              </pre>
+            </InlineOutput>
           </section>
         </>
       ) : null}

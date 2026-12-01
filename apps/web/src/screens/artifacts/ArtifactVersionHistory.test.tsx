@@ -364,4 +364,41 @@ describe('Artifact version history', () => {
     expect(screen.queryByText('# Exact second version')).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Download original' })).not.toBeInTheDocument();
   });
+
+  it('withholds inline text over 1 MB and keeps the exact download action', async () => {
+    const large = 'x'.repeat(1_000_001);
+    mount(
+      ArtifactSchema.parse({
+        ...current,
+        content: { format: 'markdown', body: large },
+      })
+    );
+    expect(await screen.findByRole('link', { name: 'Open output' })).toHaveAttribute(
+      'href',
+      `/download/${current.id}/2`
+    );
+    expect(screen.queryByText(large)).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Download original' })).toHaveAttribute(
+      'href',
+      `/download/${current.id}/2`
+    );
+  });
+
+  it('withholds an image over 1 MB and keeps the exact download action', async () => {
+    mount(
+      ArtifactSchema.parse({
+        ...current,
+        content: { format: 'file', mediaType: 'image/png', byteLength: 1_000_001 },
+      })
+    );
+    expect(await screen.findByRole('link', { name: 'Open output' })).toHaveAttribute(
+      'href',
+      `/download/${current.id}/2`
+    );
+    expect(screen.queryByRole('img', { name: current.title })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Download original' })).toHaveAttribute(
+      'href',
+      `/download/${current.id}/2`
+    );
+  });
 });

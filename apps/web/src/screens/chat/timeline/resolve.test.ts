@@ -270,9 +270,13 @@ describe('timeline object resolver', () => {
       resolve({ kind: 'knowledge', workspaceId: WS, pageId: 'page_1', revision: '9' })
     ).toMatchObject({
       path: '/knowledge',
-      search: '',
-      notice: timelineNotices.opensKnowledge,
+      search: `workspace=${WS}&revision=9`,
+      focus: null,
+      notice: null,
     });
+    expect(
+      hrefOf(resolve({ kind: 'knowledge', workspaceId: WS, pageId: 'page_1', revision: '9' }))
+    ).toBe(`/knowledge?workspace=${WS}&revision=9`);
   });
 
   it('opens a material and a goal card on the minimal anchors', () => {

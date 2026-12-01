@@ -31,7 +31,7 @@ const PAGE = knowledgeNotebookPageFixture({
 const queryClients: QueryClient[] = [];
 
 /** Renders the Knowledge screen with only the HTTP responses replaced. */
-function renderKnowledgeScreen() {
+function renderKnowledgeScreen(page = PAGE) {
   const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
     const path = new URL(String(input)).pathname;
     let body: unknown;
@@ -67,7 +67,7 @@ function renderKnowledgeScreen() {
           body = {
             knowledgeBaseId: KNOWLEDGE_BASE_ID,
             notebookRevision: 'notebook-fixture-revision',
-            pages: [PAGE],
+            pages: [page],
           };
           break;
         case operationHttpPath('knowledge.indexes'):
@@ -222,6 +222,30 @@ describe('Knowledge primary rows', () => {
 
     expect(row).toHaveTextContent(PAGE.contentDigest);
   });
+});
+
+it('withholds an over-1 MB notebook page body in Details', async () => {
+  const large = 'x'.repeat(1_000_001);
+  const largePage = knowledgeNotebookPageFixture({
+    ...PAGE,
+    workspaceId: WORKSPACE_ID,
+    timestamp: TIMESTAMP,
+    body: large,
+    contentDigest: `sha256:${'c'.repeat(64)}`,
+  });
+  renderKnowledgeScreen(largePage);
+  const pages = await screen.findByRole('list', { name: 'Pages' });
+  const row = requireElement(
+    within(pages)
+      .getAllByRole('listitem')
+      .find((item) => within(item).queryByRole('button', { name: PAGE.title })),
+    `Expected a Pages listitem for ${PAGE.title}`
+  );
+  await userEvent
+    .setup()
+    .click(within(row).getByRole('button', { name: `Details for ${PAGE.title}` }));
+  expect(within(row).getByText('This output is over 1 MB.')).toBeInTheDocument();
+  expect(row).not.toHaveTextContent(large);
 });
 
 function register_knowledge_citations_test_tsx_1() {

@@ -18,6 +18,8 @@ export async function parseJsonResponse<TSchema extends z.ZodType>(
   const body = await parseResponseBody(response);
 
   if (!response.ok) {
+    const retryAfter = response.headers.get('Retry-After') ?? undefined;
+    const retryAfterField = retryAfter === undefined ? {} : { retryAfter };
     const parsedError = ApiErrorSchema.safeParse(body);
 
     if (parsedError.success) {
@@ -28,10 +30,15 @@ export async function parseJsonResponse<TSchema extends z.ZodType>(
         ...(parsedError.data.requestId === undefined
           ? {}
           : { requestId: parsedError.data.requestId }),
+        ...retryAfterField,
       });
     }
 
-    throw new ApiCallError(response.status, fallbackHttpErrorMessage(response, body));
+    throw new ApiCallError(
+      response.status,
+      fallbackHttpErrorMessage(response, body),
+      retryAfterField
+    );
   }
 
   const parsed = schema.safeParse(body);

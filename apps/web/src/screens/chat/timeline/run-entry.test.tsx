@@ -161,6 +161,30 @@ describe('run entry presentation', () => {
     expect(screen.queryByRole('button', { name: 'Show the full text' })).toBeNull();
   });
 
+  it('withholds an over-1 MB narrative preview inline', () => {
+    const large = 'x'.repeat(1_000_001);
+    const fixture = longRunFixture();
+    const decision = fixture.items.find((item) => item.type === 'approval-request');
+    if (!decision) throw new Error('The fixture is missing a decision.');
+    renderFixture(
+      'work',
+      {
+        previews: [
+          {
+            id: 'large-preview',
+            afterItemId: decision.id,
+            text: large,
+            truncated: false,
+            placement: 'narrative',
+          },
+        ],
+      },
+      fixture
+    );
+    expect(screen.getByText('This output is over 1 MB.')).toBeInTheDocument();
+    expect(screen.queryByText(large)).not.toBeInTheDocument();
+  });
+
   it('does not search the loaded window for a request address', () => {
     const previous = window.location.href;
     window.history.replaceState(null, '', '?request=apr-long');

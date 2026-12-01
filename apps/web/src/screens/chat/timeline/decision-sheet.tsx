@@ -1,5 +1,10 @@
 import { useState } from 'react';
 import { Button, TextField } from '../../../primitives';
+import {
+  capInlineOutput,
+  outputExceedsInlineOutputCap,
+  utf8ByteLength,
+} from '../../../primitives/inline-output';
 import type { ThreadItem } from '../data';
 import { fillCopy, timelineCopy } from './copy';
 import { attentionRunClock } from './needs-you';
@@ -48,7 +53,9 @@ export function DecisionSheet({
 }) {
   const question = item.type === 'user-input-request';
   const secret = question && item.questions.some((entry) => entry.isSecret);
-  const missing = !question && !effectText;
+  const effectOversized =
+    !question && effectText !== null && outputExceedsInlineOutputCap(utf8ByteLength(effectText));
+  const missing = !question && (!effectText || effectOversized);
   const held = Boolean(holdReason);
   const approveId = `sheet-approve-${item.id}`;
   const denyId = `sheet-deny-${item.id}`;
@@ -136,7 +143,10 @@ export function DecisionSheet({
         </p>
         {!question && effectText ? (
           <section aria-label="Complete exact effect">
-            <pre className="overflow-auto whitespace-pre-wrap break-all">{effectText}</pre>
+            {capInlineOutput(
+              utf8ByteLength(effectText),
+              <pre className="overflow-auto whitespace-pre-wrap break-all">{effectText}</pre>
+            )}
           </section>
         ) : null}
         {!question && !effectText ? <p>{timelineCopy.exactEffectMissing}</p> : null}

@@ -6,6 +6,7 @@ import { AccountBoundary, AccountScreen } from '../screens/account';
 import { ArtifactsScreen } from '../screens/artifacts';
 import { AutomationsScreen } from '../screens/automations';
 import { ChatStarter } from '../screens/chat';
+import { Issue791FixtureScreen } from '../screens/chat/timeline/Issue791FixtureScreen';
 import { SteerFixtureScreen } from '../screens/chat/timeline/SteerFixtureScreen';
 import { TimelineFixtureScreen } from '../screens/chat/timeline/TimelineFixtureScreen';
 import { GenerativeScreen } from '../screens/generative';
@@ -174,6 +175,9 @@ export function AppRoutes() {
         ) : null}
         {import.meta.env.DEV ? (
           <Route path="/__steer-fixture" element={<SteerFixtureScreen />} />
+        ) : null}
+        {import.meta.env.DEV ? (
+          <Route path="/__issue-791-fixture" element={<Issue791FixtureScreen />} />
         ) : null}
         <Route element={<AppShell />}>
           <Route element={<AssistantHome />}>

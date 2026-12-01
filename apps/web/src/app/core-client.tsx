@@ -1,4 +1,4 @@
-import { ApiCallError, type CoreClient, createCoreClient } from '@openkit/core-client';
+import { type CoreClient, createCoreClient } from '@openkit/core-client';
 import { useQuery } from '@tanstack/react-query';
 import {
   createContext,
@@ -14,6 +14,7 @@ import {
   type ConnectionPosture,
   isBusyStatus,
   readRetryAfterSeconds,
+  retryAfterDelayMs,
 } from '../screens/chat/timeline/degraded';
 
 /**
@@ -176,7 +177,14 @@ export function useConnection(): Connection {
     queryKey: ['core', 'meta'],
     queryFn: () => client.core.meta(),
     retry: 1,
-    refetchInterval: 15_000,
+    retryDelay: (failureCount, error) =>
+      isBusyStatus(error)
+        ? retryAfterDelayMs(readRetryAfterSeconds(error))
+        : Math.min(1000 * 2 ** failureCount, 30_000),
+    refetchInterval: (query) =>
+      isBusyStatus(query.state.error)
+        ? Math.max(1_000, retryAfterDelayMs(readRetryAfterSeconds(query.state.error)))
+        : 15_000,
     staleTime: 10_000,
   });
   if (query.isSuccess && query.dataUpdatedAt > 0) loadedAt.current = query.dataUpdatedAt;
@@ -190,11 +198,10 @@ export function useConnection(): Connection {
   else if (query.isError) posture = 'unreachable';
   else if (streamKind === 'reconnecting') posture = 'reconnecting';
   else if (checking) posture = 'checking';
-  const queryStatus = query.error instanceof ApiCallError ? query.error.status : null;
   const retryAfterSeconds =
     posture === 'busy'
       ? (stream.failure?.retryAfterSeconds ??
-        (queryStatus === 429 || queryStatus === 503 ? readRetryAfterSeconds(query.error) : 20))
+        (isBusyStatus(query.error) ? readRetryAfterSeconds(query.error) : 20))
       : null;
   const actionsPaused =
     posture === 'offline' ||

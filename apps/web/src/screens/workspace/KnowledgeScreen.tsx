@@ -22,6 +22,7 @@ import {
   Skeleton,
   TextField,
 } from '../../primitives';
+import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import { selectAgentProfile } from '../chat/timeline/profiles';
 import {
   type AnswerKnowledgeManagerCommand,
@@ -621,7 +622,9 @@ export function KnowledgeScreen() {
                   const detailsOpen = detailsPageId === page.id;
                   return (
                     <div>
-                      <p className="mt-1 text-sm text-fg">{display.body}</p>
+                      <p className="mt-1 text-sm text-fg">
+                        {capInlineOutput(utf8ByteLength(display.body), display.body)}
+                      </p>
                       <p className="mt-1 text-xs text-fg-muted">
                         State: {display.state ?? 'unstated'}
                       </p>

@@ -14,6 +14,7 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
+import { InlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import { classifiedThreadPath, threadPath, useConversationNavigation } from '../chat/data';
 import { useThreads } from './data';
 import {
@@ -378,9 +379,18 @@ export function ArtifactCandidateSets(props: {
                             {record.artifact.content.byteLength.toLocaleString()} bytes
                           </p>
                         ) : (
-                          <pre className="whitespace-pre-wrap break-words text-sm text-fg">
-                            {record.artifact.content.body}
-                          </pre>
+                          <InlineOutput
+                            byteLength={utf8ByteLength(record.artifact.content.body)}
+                            href={client.artifactFiles.browserDownloadUrl({
+                              workspaceId,
+                              artifactId: record.artifact.id,
+                              artifactVersion: record.artifact.version,
+                            })}
+                          >
+                            <pre className="whitespace-pre-wrap break-words text-sm text-fg">
+                              {record.artifact.content.body}
+                            </pre>
+                          </InlineOutput>
                         )}
                         <AriaLink
                           className="text-sm text-accent underline"

@@ -17,6 +17,7 @@ import {
   Skeleton,
   StatusLight,
 } from '../../primitives';
+import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 import {
   threadPath,
   threadRouteState,
@@ -231,13 +232,18 @@ function AttentionListRow({
     (candidate) => candidate.requestId === approval?.approvalRequestId
   );
   const effect = dashboard.isSuccess && !dashboard.isError ? request?.approvalEffect : undefined;
+  const effectOversized =
+    effect?.status === 'available' &&
+    (outputExceedsInlineOutputCap(utf8ByteLength(effect.summary)) ||
+      outputExceedsInlineOutputCap(utf8ByteLength(effect.detail)));
   const decidable = row.actions.filter(
     (action) =>
       canDecideInline(row, action) &&
       (!approval ||
         (request?.state === 'pending' &&
           request.canRespond === true &&
-          (action.kind !== 'grant_approval' || effect?.status === 'available')))
+          (action.kind !== 'grant_approval' ||
+            (effect?.status === 'available' && !effectOversized))))
   );
   const showOpen =
     openHref &&
@@ -261,16 +267,18 @@ function AttentionListRow({
           {row.summary ? ` · ${row.summary}` : ''}
         </p>
         {approval &&
-          (effect?.status === 'available' ? (
+          (effect?.status === 'available' && !effectOversized ? (
             <section aria-label="Complete exact effect">
               <pre className="overflow-auto whitespace-pre-wrap break-all">{effect.detail}</pre>
             </section>
           ) : (
             <p>
               Exact effect unavailable; approval disabled
-              {effect?.status === 'unavailable'
-                ? `: ${effect.reason}`
-                : ': Complete detail has not been loaded.'}
+              {effectOversized
+                ? ': The complete effect is over 1 MB.'
+                : effect?.status === 'unavailable'
+                  ? `: ${effect.reason}`
+                  : ': Complete detail has not been loaded.'}
             </p>
           ))}
       </div>

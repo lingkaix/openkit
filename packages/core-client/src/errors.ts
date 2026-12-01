@@ -41,6 +41,8 @@ export class ApiCallError extends Error {
   readonly path: ReadonlyArray<string> | undefined;
   /** Optional server request correlation id. */
   readonly requestId: string | undefined;
+  /** Retry-After header from this exact failed response, when the server sent one. */
+  readonly retryAfter: string | undefined;
 
   /**
    * Creates an API call error from HTTP status and optional API error details.
@@ -58,6 +60,7 @@ export class ApiCallError extends Error {
       details?: unknown;
       path?: ReadonlyArray<string>;
       requestId?: string;
+      retryAfter?: string;
     }
   ) {
     super(message, { cause: opts?.cause });
@@ -67,5 +70,6 @@ export class ApiCallError extends Error {
     this.details = opts?.details;
     this.path = opts?.path;
     this.requestId = opts?.requestId;
+    this.retryAfter = opts?.retryAfter;
   }
 }

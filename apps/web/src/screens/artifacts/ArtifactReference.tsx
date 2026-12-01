@@ -14,6 +14,7 @@ import {
   Modal,
   Skeleton,
 } from '../../primitives';
+import { capInlineOutput, InlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import { fillCopy } from '../chat/timeline/copy';
 import { timelineNotices } from '../chat/timeline/notices';
 import { useArtifactVersion } from './data';
@@ -48,7 +49,11 @@ export function ArtifactReference({ item }: { item: ArtifactReferenceItem }) {
         </Modal>
       }
     >
-      {item.summary ? <p className="text-xs text-fg-muted">{item.summary}</p> : null}
+      {item.summary ? (
+        <p className="text-xs text-fg-muted">
+          {capInlineOutput(utf8ByteLength(item.summary), item.summary)}
+        </p>
+      ) : null}
     </ItemCard>
   );
 }
@@ -91,6 +96,11 @@ function ArtifactContent({ item }: { item: ArtifactReferenceItem }) {
   }
   const artifact = exact.data.artifact;
   const { content } = artifact;
+  const openParams = new URLSearchParams();
+  openParams.set('workspaceId', itemWorkspaceId);
+  openParams.set('artifact', item.artifactId);
+  openParams.set('version', String(item.artifactVersion));
+  const openHref = `/artifacts?${openParams.toString()}`;
   let review = null;
   if (artifact.kind === 'diff' && content.format === 'json') {
     try {
@@ -147,19 +157,28 @@ function ArtifactContent({ item }: { item: ArtifactReferenceItem }) {
             ))}
           </ul>
           {review.patchPayload ? (
-            <pre className="overflow-x-auto whitespace-pre text-xs">
-              {new TextDecoder().decode(workspaceSyncReviewPatchBytes(review.patchPayload))}
-            </pre>
+            <InlineOutput
+              byteLength={workspaceSyncReviewPatchBytes(review.patchPayload).byteLength}
+              href={openHref}
+            >
+              <pre className="overflow-x-auto whitespace-pre text-xs">
+                {new TextDecoder().decode(workspaceSyncReviewPatchBytes(review.patchPayload))}
+              </pre>
+            </InlineOutput>
           ) : (
             <p>No text diff was recorded.</p>
           )}
           <details>
             <summary className="cursor-pointer">Full recorded content</summary>
-            <pre className="whitespace-pre-wrap text-xs">{content.body}</pre>
+            <InlineOutput byteLength={utf8ByteLength(content.body)} href={openHref}>
+              <pre className="whitespace-pre-wrap text-xs">{content.body}</pre>
+            </InlineOutput>
           </details>
         </>
       ) : (
-        <pre className="whitespace-pre-wrap text-xs">{content.body}</pre>
+        <InlineOutput byteLength={utf8ByteLength(content.body)} href={openHref}>
+          <pre className="whitespace-pre-wrap text-xs">{content.body}</pre>
+        </InlineOutput>
       )}
     </div>
   );

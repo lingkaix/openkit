@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { ButtonGroup } from './Button';
 import { Icon, type IconName } from './Icon';
+import { capInlineOutput, utf8ByteLength } from './inline-output';
 
 /** Item kinds map to the four glyph tones (DESIGN.md §9.1). */
 export type ItemKind = 'informative' | 'notice' | 'positive' | 'neutral';
@@ -65,7 +66,11 @@ export function ItemCard({
         <Icon name={KIND_ICON[kind]} className={`mt-px shrink-0 ${KIND_INK[kind]}`} />
         <div className="min-w-0 flex-1">
           <p className="text-sm font-bold text-fg-strong">{title}</p>
-          {meta ? <p className="mt-0.5 text-xs text-fg-muted">{meta}</p> : null}
+          {meta ? (
+            <p className="mt-0.5 text-xs text-fg-muted">
+              {capInlineOutput(utf8ByteLength(meta), meta)}
+            </p>
+          ) : null}
           {children ? <div className="mt-2 text-sm text-fg">{children}</div> : null}
         </div>
       </div>

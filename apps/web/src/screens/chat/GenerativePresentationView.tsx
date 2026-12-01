@@ -9,6 +9,7 @@ import { useCoreClient } from '../../app/core-client';
 import { nativeGenerativeCatalog } from '../../generative/native-catalog';
 import type { GenerativeTextSource } from '../../generative/source-groups';
 import { Card, InlineAlert, ItemCard } from '../../primitives';
+import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import type { ThreadItem } from './data';
 
 /** Thread Item that references one retained native presentation. */
@@ -203,14 +204,15 @@ export function GenerativePresentationView({
     return <ItemCard kind="neutral" title={item.title} meta="Loading generated view" />;
   }
   if (query.isError || !query.data || !surface) {
+    const plain = source
+      ? source.type === 'assistant-message'
+        ? source.text
+        : (source.result ?? '')
+      : item.fallbackText;
     return (
       <ItemCard kind="notice" title={item.title} meta="Plain-content fallback">
         <p className="whitespace-pre-wrap text-sm text-fg">
-          {source
-            ? source.type === 'assistant-message'
-              ? source.text
-              : source.result
-            : item.fallbackText}
+          {capInlineOutput(utf8ByteLength(plain), plain)}
         </p>
       </ItemCard>
     );
@@ -238,7 +240,12 @@ export function GenerativePresentationView({
               {source.type === 'tool-call' ? ` · ${source.tool}` : ' · Generated answer'}
             </summary>
             <p className="whitespace-pre-wrap">
-              {source.type === 'assistant-message' ? source.text : source.result}
+              {capInlineOutput(
+                utf8ByteLength(
+                  source.type === 'assistant-message' ? source.text : (source.result ?? '')
+                ),
+                source.type === 'assistant-message' ? source.text : (source.result ?? '')
+              )}
             </p>
           </details>
         ) : null}

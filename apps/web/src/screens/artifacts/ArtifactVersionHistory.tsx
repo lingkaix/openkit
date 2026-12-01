@@ -20,6 +20,7 @@ import {
   TextField,
   ToggleButton,
 } from '../../primitives';
+import { InlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import { useThreadAudience } from '../chat/timeline/audience';
 import { BackLink } from '../chat/timeline/BackLink';
 import { hrefOf, isUnavailable, resolve } from '../chat/timeline/resolve';
@@ -114,10 +115,14 @@ function OpenedArtifact(props: {
         <p className="text-sm text-fg">{file.byteLength.toLocaleString()} bytes</p>
       ) : null}
       {file?.mediaType.startsWith('image/') ? (
-        <img alt={artifact.title} className="max-w-full" src={downloadUrl} />
+        <InlineOutput byteLength={file.byteLength} href={downloadUrl}>
+          <img alt={artifact.title} className="max-w-full" src={downloadUrl} />
+        </InlineOutput>
       ) : null}
       {artifact.content.format !== 'file' ? (
-        <pre className="whitespace-pre-wrap text-sm text-fg">{artifact.content.body}</pre>
+        <InlineOutput byteLength={utf8ByteLength(artifact.content.body)} href={downloadUrl}>
+          <pre className="whitespace-pre-wrap text-sm text-fg">{artifact.content.body}</pre>
+        </InlineOutput>
       ) : null}
       {zip && file ? (
         <ZipFolderPanel

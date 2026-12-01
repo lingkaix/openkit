@@ -42,6 +42,7 @@ import {
 import { ThreadStream } from './ThreadStream';
 import { timelineCopy } from './timeline/copy';
 import { classifySendFailure } from './timeline/degraded';
+import { composerDraftKey, seededComposerDraft } from './timeline/draft-undo';
 import { readStoredLens, writeStoredLens } from './timeline/lens-store';
 import { contentAdmitted, historyModeForHref, turnIdFromSearch } from './timeline/navigation-state';
 import { OwnerRunError } from './timeline/owner-error';
@@ -89,6 +90,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const workspaces = useWorkspaces();
   const workspaceId = useCurrentWorkspaceId(routeWorkspaceId);
   const thread = useThread(workspaceId, threadId);
+  const draftKey = composerDraftKey(workspaceId ?? '', threadId);
   const dashboard = useThreadDashboard(workspaceId, threadId, true, true);
   const admissionMount = useRef<{ id: string; at: number; admitted: boolean } | null>(null);
   let admission = admissionMount.current;
@@ -767,6 +769,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     workspaces.data?.find((workspace) => workspace.id === workspaceId)?.name
                   }
                   key={JSON.stringify([workspaceId, threadId])}
+                  draftKey={draftKey}
                   initialDraft={
                     submission?.status === 'success'
                       ? {
@@ -774,7 +777,8 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                           logicalModelId: submission.variables?.draft.logicalModelId,
                           ...candidateDraft,
                         }
-                      : (submission?.variables?.draft ?? candidateDraft)
+                      : (seededComposerDraft(submission?.variables?.draft, draftKey) ??
+                        candidateDraft)
                   }
                   isSubmitting={submission?.status === 'pending'}
                   lastAdmittedEffort={
