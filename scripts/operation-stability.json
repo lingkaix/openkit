@@ -151,7 +151,7 @@
     "artifact.review.select": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:52eaf39a263b6cf21a8c0784b8a9f33a749a015baf996f905348c71540726ae6"
+      "digest": "sha256:8c20d63b1e0b8447e0bf2e2eca48219bc639bffde5f595310fe810b87735701a"
     },
     "artifact.version-commit": {
       "stability": "settled",
@@ -778,7 +778,7 @@
     "material.revision-read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:4364433117ddf8cc9f0cb4f292f0306d961932907b060c9beee44963d8405044"
+      "digest": "sha256:19ea99f87aaf7c4059ed16f16e78c07859b8132df6ac051d1653b9351bda0569"
     },
     "material.revision-save": {
       "stability": "settled",

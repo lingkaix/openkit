@@ -3,6 +3,8 @@ import { z } from 'zod';
 import {
   CandidateSetJudgementTargetSchema,
   CandidateSetRecordSchema,
+  EVALUATION_CANDIDATE_SET_MAX_CANDIDATES,
+  EVALUATION_CANDIDATE_SET_MAX_JUDGEMENTS,
   EvaluationCandidateSchema,
   JudgementRecordSchema,
   MaterialJudgementTargetSchema,
@@ -44,11 +46,11 @@ const judgementReader = z.discriminatedUnion('kind', [
 /** Checks the shared marker before interpreting any retained judgement. */
 export const JudgementRecordReaderSchema = z.preprocess(retainedV1Input, judgementReader);
 
-/** Retained membership reads use the same coherence predicates without applying strict command admission to descriptions. */
+/** Retained membership reads use the same coherence, count, note, and extensions bounds while allowing descriptive additions. */
 const candidateSetReader = CandidateSetRecordSchema.safeExtend({
   createdBy: actor,
-  candidates: z.array(candidate).min(2),
-  judgements: z.array(judgementReader),
+  candidates: z.array(candidate).min(2).max(EVALUATION_CANDIDATE_SET_MAX_CANDIDATES),
+  judgements: z.array(judgementReader).max(EVALUATION_CANDIDATE_SET_MAX_JUDGEMENTS),
 });
 
 /** Checks the shared marker before reading immutable membership and nested judgements. */

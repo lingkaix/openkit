@@ -395,6 +395,73 @@ describe('Artifact definition projections', () => {
     }
   });
 
+  it('bounds a candidate choice reason before Review or receipt access', async () => {
+    const f = await fixture();
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const artifactId = 'ar_00000000-0000-7b5d-82ba-fa20d4518e2f';
+    const correctDigest = digest('Exact reviewed output.\n');
+    try {
+      const send = (body: Record<string, unknown>) =>
+        f.app.request('/api/app/operations/artifact.review.select', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-openkit-request-id': String(body.requestId),
+          },
+          body: JSON.stringify(body),
+        });
+      const authorityBytes = () => {
+        const db = openWorkspaceDb(f.dataRoot, workspaceId);
+        try {
+          return JSON.stringify({
+            review: db.sqlite
+              .prepare(
+                'SELECT * FROM artifact_reviews WHERE artifact_id = ? AND artifact_version = ?'
+              )
+              .get(artifactId, 1),
+            receipts: f.store.listCommandRequests(workspaceId),
+          });
+        } finally {
+          db.sqlite.close();
+        }
+      };
+      const before = authorityBytes();
+      const overBound = await send({
+        workspaceId,
+        artifactId,
+        artifactVersion: 1,
+        contentDigest: digest('a different exact candidate'),
+        requestId: 'choose-overflow-reason',
+        reason: 'x'.repeat(4097),
+      });
+      expect(overBound.status).toBe(400);
+      expect(await overBound.json()).toMatchObject({ code: 'invalid_request' });
+      expect(authorityBytes()).toBe(before);
+
+      const exactReason = 'é'.repeat(2048);
+      expect(new TextEncoder().encode(exactReason).byteLength).toBe(4096);
+      const exact = await send({
+        workspaceId,
+        artifactId,
+        artifactVersion: 1,
+        contentDigest: correctDigest,
+        requestId: 'choose-exact-reason',
+        reason: exactReason,
+      });
+      expect(exact.status).toBe(200);
+      expect((await exact.json()).review.candidateSelections).toEqual([
+        {
+          actorId: 'usr_00000000-0000-7000-8000-000000000001',
+          requestId: 'choose-exact-reason',
+          reason: exactReason,
+          selectedAt: expect.any(String),
+        },
+      ]);
+    } finally {
+      await f.close();
+    }
+  });
+
   it.each([false, true])(
     'persists exact original UTF-16 feedback or refuses changed base (%s)',
     async (changedBase) => {

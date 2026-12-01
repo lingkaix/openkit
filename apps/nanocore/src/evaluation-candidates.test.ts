@@ -766,4 +766,168 @@ describe('Workspace candidate set authority', () => {
       )
     ).rejects.toMatchObject({ code: 'workspace_access_denied' });
   });
+
+  it('refuses oversize caller input before reading a candidate-set row', async () => {
+    const state = await fixture();
+    const missingCandidates = Array.from({ length: 33 }, (_, index) => ({
+      artifactId: allocateEntityId('ar'),
+      artifactVersion: index + 1,
+      contentDigest: `sha256:${'0'.repeat(64)}`,
+    }));
+    await expect(
+      createCandidateSet(state.access, {
+        workspaceId: state.workspace.id,
+        requestId: 'oversize-membership',
+        candidates: missingCandidates,
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(
+      selectCandidateSet(state.access, {
+        workspaceId: state.workspace.id,
+        candidateSetId: 'missing-candidate-set',
+        requestId: 'oversize-note',
+        choice: state.candidates[0]!,
+        note: `${'é'.repeat(2048)}x`,
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    const operations = createEvaluationJudgementOperationImplementations(dependencies(state));
+    await expect(
+      operations['evaluation.judgement-add'](
+        {
+          workspaceId: state.workspace.id,
+          requestId: 'oversize-extensions',
+          judgement: {
+            kind: 'accept',
+            target: {
+              kind: 'candidate-set',
+              candidateSetId: 'missing-candidate-set',
+            },
+            choice: null,
+            note: null,
+            extensions: { k: 'x'.repeat(4089) },
+          },
+        },
+        publicContext(state)
+      )
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+  });
+
+  it('accepts exact input bounds and returns a bounded row after a small update', async () => {
+    const state = await fixture();
+    const created = await createCandidateSet(state.access, {
+      workspaceId: state.workspace.id,
+      requestId: 'bounded-create',
+      candidates: state.candidates,
+    });
+    const boundedNote = 'é'.repeat(2048);
+    const boundedExtensions = { k: 'x'.repeat(4088) };
+    expect(new TextEncoder().encode(boundedNote).byteLength).toBe(4096);
+    expect(new TextEncoder().encode(JSON.stringify(boundedExtensions)).byteLength).toBe(4096);
+    await selectCandidateSet(state.access, {
+      workspaceId: state.workspace.id,
+      candidateSetId: created.candidateSetId,
+      requestId: 'bounded-select-note',
+      choice: state.candidates[0]!,
+      note: boundedNote,
+    });
+    const operations = createEvaluationJudgementOperationImplementations(dependencies(state));
+    const context = publicContext(state);
+    await operations['evaluation.judgement-add'](
+      {
+        workspaceId: state.workspace.id,
+        requestId: 'bounded-extension-assessment',
+        judgement: {
+          kind: 'accept',
+          target: { kind: 'candidate-set', candidateSetId: created.candidateSetId },
+          choice: null,
+          note: null,
+          extensions: boundedExtensions,
+        },
+      },
+      context
+    );
+    await operations['evaluation.judgement-add'](
+      {
+        workspaceId: state.workspace.id,
+        requestId: 'small-bounded-update',
+        judgement: {
+          kind: 'rate',
+          target: { kind: 'candidate-set', candidateSetId: created.candidateSetId },
+          choice: { value: 5, lowerBound: 0, upperBound: 5 },
+        },
+      },
+      context
+    );
+    const record = await readCandidateSet(state.access, created.candidateSetId);
+    expect(record.candidates.length).toBeLessThanOrEqual(32);
+    expect(record.judgements.length).toBeLessThanOrEqual(128);
+    expect(
+      record.judgements.every(
+        (judgement) =>
+          judgement.note === null || new TextEncoder().encode(judgement.note).byteLength <= 4096
+      )
+    ).toBe(true);
+    expect(
+      record.judgements.every(
+        (judgement) =>
+          new TextEncoder().encode(JSON.stringify(judgement.extensions)).byteLength <= 4096
+      )
+    ).toBe(true);
+    expect(new TextEncoder().encode(JSON.stringify(record)).byteLength).toBeLessThan(1024 * 1024);
+  });
+
+  it('refuses history past the retained count without rewriting the row or receipt', async () => {
+    const state = await fixture();
+    const created = await createCandidateSet(state.access, {
+      workspaceId: state.workspace.id,
+      requestId: 'history-cap-create',
+      candidates: state.candidates,
+    });
+    await selectCandidateSet(state.access, {
+      workspaceId: state.workspace.id,
+      candidateSetId: created.candidateSetId,
+      requestId: 'history-cap-first',
+      choice: state.candidates[0]!,
+    });
+    const row = state.workspaceDb.sqlite
+      .prepare(
+        'SELECT payload_json AS payloadJson FROM evaluation_candidate_sets WHERE candidate_set_id = ?'
+      )
+      .get(created.candidateSetId) as { payloadJson: string };
+    const payload = JSON.parse(row.payloadJson) as {
+      judgements: Array<Record<string, unknown> & { requestId: string }>;
+    };
+    while (payload.judgements.length < 128) {
+      payload.judgements.push({
+        ...payload.judgements[0]!,
+        requestId: `history-cap-seed-${payload.judgements.length}`,
+      });
+    }
+    const beforePayload = JSON.stringify(payload);
+    state.workspaceDb.sqlite
+      .prepare('UPDATE evaluation_candidate_sets SET payload_json = ? WHERE candidate_set_id = ?')
+      .run(beforePayload, created.candidateSetId);
+    const beforeReceipts = state.workspaceDb.sqlite
+      .prepare('SELECT * FROM idempotency_requests ORDER BY request_key')
+      .all();
+    await expect(
+      selectCandidateSet(state.access, {
+        workspaceId: state.workspace.id,
+        candidateSetId: created.candidateSetId,
+        requestId: 'history-cap-overflow',
+        choice: state.candidates[1]!,
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    const after = state.workspaceDb.sqlite
+      .prepare(
+        'SELECT payload_json AS payloadJson FROM evaluation_candidate_sets WHERE candidate_set_id = ?'
+      )
+      .get(created.candidateSetId) as { payloadJson: string };
+    expect(after.payloadJson).toBe(beforePayload);
+    expect(
+      state.workspaceDb.sqlite
+        .prepare('SELECT * FROM idempotency_requests ORDER BY request_key')
+        .all()
+    ).toEqual(beforeReceipts);
+  });
 });

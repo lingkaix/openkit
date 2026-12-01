@@ -52,3 +52,37 @@ it('keeps caller assessment separate from trusted attribution and applied revisi
     }).success
   ).toBe(false);
 });
+
+it('bounds caller-authored judgement notes and descriptive extension bytes', () => {
+  const boundedNote = 'é'.repeat(2048);
+  const boundedExtensions = { k: 'x'.repeat(4088) };
+  const input = {
+    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    requestId: 'human-assessment',
+    judgement: {
+      kind: 'accept',
+      target: {
+        kind: 'artifact-version',
+        artifactId: 'ar_00000000-0000-7000-8000-000000000001',
+        artifactVersion: 1,
+        contentDigest: `sha256:${'a'.repeat(64)}`,
+      },
+      choice: null,
+      note: boundedNote,
+      extensions: boundedExtensions,
+    },
+  } as const;
+  expect(RecordEvaluationJudgementRequestSchema.safeParse(input).success).toBe(true);
+  expect(
+    RecordEvaluationJudgementRequestSchema.safeParse({
+      ...input,
+      judgement: { ...input.judgement, note: `${boundedNote}x` },
+    }).success
+  ).toBe(false);
+  expect(
+    RecordEvaluationJudgementRequestSchema.safeParse({
+      ...input,
+      judgement: { ...input.judgement, extensions: { k: 'x'.repeat(4089) } },
+    }).success
+  ).toBe(false);
+});

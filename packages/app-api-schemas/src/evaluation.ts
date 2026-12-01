@@ -11,7 +11,37 @@ import { ConversationArtifactReferenceSchema } from './chat-mode.js';
 import { ArtifactReviewRangeFeedbackSchema } from './material-range.js';
 
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-const descriptiveExtensions = z.record(z.string(), z.json());
+
+/** Maximum candidates in one human-reviewable comparison set. */
+export const EVALUATION_CANDIDATE_SET_MAX_CANDIDATES = 32;
+/** Maximum immutable judgements retained in one candidate-set history. */
+export const EVALUATION_CANDIDATE_SET_MAX_JUDGEMENTS = 128;
+/** Maximum UTF-8 bytes in one caller-authored judgement note. */
+export const EVALUATION_NOTE_MAX_UTF8_BYTES = 4096;
+/** Maximum UTF-8 bytes in the JSON serialization of one descriptive extension object. */
+export const EVALUATION_EXTENSIONS_MAX_UTF8_BYTES = 4096;
+
+const utf8Bytes = (value: string) => new TextEncoder().encode(value).byteLength;
+
+/** Human note text bounded by retained UTF-8 bytes rather than display width. */
+export const EvaluationNoteSchema = z
+  .string()
+  .min(1)
+  .refine((value) => utf8Bytes(value) <= EVALUATION_NOTE_MAX_UTF8_BYTES, {
+    message: `A note must contain at most ${EVALUATION_NOTE_MAX_UTF8_BYTES} UTF-8 bytes.`,
+  })
+  .describe(`A note contains at most ${EVALUATION_NOTE_MAX_UTF8_BYTES} UTF-8 bytes.`);
+
+/** Descriptive JSON extensions bounded by their exact serialized UTF-8 representation. */
+export const EvaluationExtensionsSchema = z
+  .record(z.string(), z.json())
+  .refine((value) => utf8Bytes(JSON.stringify(value)) <= EVALUATION_EXTENSIONS_MAX_UTF8_BYTES, {
+    message: `Descriptive extensions must serialize to at most ${EVALUATION_EXTENSIONS_MAX_UTF8_BYTES} UTF-8 bytes.`,
+  })
+  .describe(
+    `The JSON serialization contains at most ${EVALUATION_EXTENSIONS_MAX_UTF8_BYTES} UTF-8 bytes.`
+  );
+const descriptiveExtensions = EvaluationExtensionsSchema;
 
 /** Exact candidate identity reuses the ordinary conversation pin with its retained byte digest. */
 export const EvaluationCandidateSchema = ConversationArtifactReferenceSchema.extend({
@@ -42,7 +72,7 @@ const judgementFields = {
   requestId: z.string().min(1),
   actor: UserActorRefSchema,
   recordedAt: TimestampSchema,
-  note: z.string().min(1).nullable(),
+  note: EvaluationNoteSchema.nullable(),
   extensions: descriptiveExtensions,
 };
 
@@ -136,8 +166,11 @@ export const CandidateSetRecordSchema = z
     candidateSetId: z.string().min(1),
     createdBy: UserActorRefSchema,
     createdAt: TimestampSchema,
-    candidates: z.array(EvaluationCandidateSchema).min(2),
-    judgements: z.array(JudgementRecordSchema),
+    candidates: z
+      .array(EvaluationCandidateSchema)
+      .min(2)
+      .max(EVALUATION_CANDIDATE_SET_MAX_CANDIDATES),
+    judgements: z.array(JudgementRecordSchema).max(EVALUATION_CANDIDATE_SET_MAX_JUDGEMENTS),
     extensions: descriptiveExtensions,
   })
   .superRefine((set, context) => {

@@ -1,6 +1,11 @@
 import { WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import { CandidateSetRecordSchema, EvaluationCandidateSchema } from './evaluation.js';
+import {
+  CandidateSetRecordSchema,
+  EVALUATION_CANDIDATE_SET_MAX_CANDIDATES,
+  EvaluationCandidateSchema,
+  EvaluationNoteSchema,
+} from './evaluation.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 const credentials = [
@@ -23,7 +28,10 @@ export const CreateCandidateSetRequestSchema = z
   .object({
     ...workspace,
     requestId,
-    candidates: z.array(EvaluationCandidateSchema.strict()).min(2),
+    candidates: z
+      .array(EvaluationCandidateSchema.strict())
+      .min(2)
+      .max(EVALUATION_CANDIDATE_SET_MAX_CANDIDATES),
   })
   .strict();
 
@@ -33,7 +41,7 @@ export const SelectCandidateSetRequestSchema = z
     ...set,
     requestId,
     choice: EvaluationCandidateSchema.strict(),
-    note: z.string().min(1).optional(),
+    note: EvaluationNoteSchema.optional(),
   })
   .strict();
 

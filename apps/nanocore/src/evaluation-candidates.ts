@@ -4,11 +4,15 @@ import {
   CandidateSetRecordReaderSchema,
   CandidateSetRecordSchema,
   type CreateCandidateSetRequest,
+  CreateCandidateSetRequestSchema,
   EVALUATION_OPERATION_DEFINITIONS,
   type EvaluationCandidate,
+  EvaluationExtensionsSchema,
+  EvaluationNoteSchema,
   type JudgementRecord,
   JudgementRecordSchema,
   type SelectCandidateSetRequest,
+  SelectCandidateSetRequestSchema,
 } from '@openkit/app-api-schemas';
 import { UserActorRefSchema, writeRetainedV1 } from '@openkit/protocol';
 import { ArtifactAuthorityError } from './artifact-authority.js';
@@ -62,6 +66,31 @@ export type CandidateSetJudgementInput = {
 
 type OperationId = keyof typeof EVALUATION_OPERATION_DEFINITIONS;
 type Row = { readonly candidateSetId: string; readonly payloadJson: string };
+
+/** Existing public input refusal for an invalid or oversize candidate-set command. */
+function invalidInput(): OperationError {
+  return new OperationError(
+    'invalid_request',
+    'Candidate-set input is invalid or exceeds its declared count or byte bounds.',
+    400
+  );
+}
+
+/** Validates caller-controlled note and extension bytes before any target-owner row is inspected. */
+export function assertEvaluationJudgementInputBounds(input: {
+  readonly note?: unknown;
+  readonly extensions?: unknown;
+}): void {
+  if (
+    !EvaluationNoteSchema.nullable().safeParse(input.note ?? null).success ||
+    !EvaluationExtensionsSchema.safeParse(input.extensions ?? {}).success
+  )
+    throw new OperationError(
+      'invalid_request',
+      'Judgement input exceeds its declared note or extension byte bounds.',
+      400
+    );
+}
 
 /** Requires current native Workspace authority and derives the authenticated human actor. */
 function admit(access: CandidateSetAccess, operation: OperationId) {
@@ -195,6 +224,7 @@ export async function createCandidateSet(
   access: CandidateSetCommands,
   input: CreateCandidateSetRequest
 ): Promise<CandidateSetRecord> {
+  if (!CreateCandidateSetRequestSchema.safeParse(input).success) throw invalidInput();
   const actor = admit(access, 'evaluation.candidate-set-create');
   if (input.workspaceId !== access.workspaceDb.workspaceId) throw missing();
   admitCandidates(access, input.candidates);
@@ -254,6 +284,7 @@ export async function appendCandidateSetJudgement(
   input: CandidateSetJudgementInput,
   receipt: IdempotentCommandReceipt
 ): Promise<CandidateSetRecord> {
+  assertEvaluationJudgementInputBounds(input);
   const { client, database } = await openCandidateWriter(access);
   await access.recheckAdmission?.();
   const actor = admit(access, 'evaluation.candidate-set-select');
@@ -284,6 +315,7 @@ export async function selectCandidateSet(
   access: CandidateSetCommands,
   input: SelectCandidateSetRequest
 ): Promise<CandidateSetRecord> {
+  if (!SelectCandidateSetRequestSchema.safeParse(input).success) throw invalidInput();
   const actor = admit(access, 'evaluation.candidate-set-select');
   if (input.workspaceId !== access.workspaceDb.workspaceId) throw missing();
   readCandidateSet(access, input.candidateSetId);

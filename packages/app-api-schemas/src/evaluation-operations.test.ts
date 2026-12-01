@@ -54,4 +54,30 @@ describe('candidate-set ordinary operation contracts', () => {
       }).success
     ).toBe(false);
   });
+
+  it('bounds public create and select inputs at the retained count and note-byte limits', () => {
+    const create = EVALUATION_OPERATION_DEFINITIONS['evaluation.candidate-set-create'].inputSchema;
+    const candidates = Array.from({ length: 32 }, (_, index) => ({
+      ...candidate,
+      artifactVersion: index + 1,
+    }));
+    const input = { workspaceId, requestId: 'ordered-set', candidates };
+    expect(create.safeParse(input).success).toBe(true);
+    expect(
+      create.safeParse({
+        ...input,
+        candidates: [...candidates, { ...candidate, artifactVersion: 33 }],
+      }).success
+    ).toBe(false);
+    const select = EVALUATION_OPERATION_DEFINITIONS['evaluation.candidate-set-select'].inputSchema;
+    const boundedNote = 'é'.repeat(2048);
+    const base = {
+      workspaceId,
+      candidateSetId: 'ordered-set',
+      requestId: 'choose-one',
+      choice: candidate,
+    };
+    expect(select.safeParse({ ...base, note: boundedNote }).success).toBe(true);
+    expect(select.safeParse({ ...base, note: `${boundedNote}x` }).success).toBe(false);
+  });
 });

@@ -1,6 +1,11 @@
 import { WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import { JudgementRecordSchema, MaterialJudgementTargetSchema } from './evaluation.js';
+import {
+  EvaluationExtensionsSchema,
+  EvaluationNoteSchema,
+  JudgementRecordSchema,
+  MaterialJudgementTargetSchema,
+} from './evaluation.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 const [accept, reject, , , rate] = JudgementRecordSchema.options;
@@ -12,8 +17,8 @@ const serverFields = {
   requestId: true,
 } as const;
 const optionalDescriptions = {
-  note: z.string().min(1).nullable().default(null),
-  extensions: z.record(z.string(), z.json()).default({}),
+  note: EvaluationNoteSchema.nullable().default(null),
+  extensions: EvaluationExtensionsSchema.default({}),
 };
 
 /** A human assessment carries no caller-selected actor, time or content effect. */

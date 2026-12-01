@@ -104567,7 +104567,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -104581,7 +104582,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -104742,7 +104744,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -104756,7 +104759,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -104917,7 +104921,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -104931,7 +104936,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -105104,7 +105110,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -105118,7 +105125,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -105255,7 +105263,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -105269,7 +105278,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -105519,7 +105529,8 @@
           },
           "reason": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "A note contains at most 4096 UTF-8 bytes."
           },
           "workspaceId": {
             "type": "string",
@@ -105805,7 +105816,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -105819,7 +105831,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -105980,7 +105993,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -105994,7 +106008,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -106155,7 +106170,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -106169,7 +106185,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -106342,7 +106359,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -106356,7 +106374,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -106493,7 +106512,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -106507,7 +106527,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -151900,7 +151921,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -151914,7 +151936,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -152075,7 +152098,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -152089,7 +152113,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -152250,7 +152275,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -152264,7 +152290,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -152437,7 +152464,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -152451,7 +152479,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -152588,7 +152617,8 @@
                           "anyOf": [
                             {
                               "type": "string",
-                              "minLength": 1
+                              "minLength": 1,
+                              "description": "A note contains at most 4096 UTF-8 bytes."
                             },
                             {
                               "type": "null"
@@ -152602,7 +152632,8 @@
                           },
                           "additionalProperties": {
                             "$ref": "#/$defs/__schema0"
-                          }
+                          },
+                          "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                         },
                         "kind": {
                           "type": "string",
@@ -153262,6 +153293,7 @@
           },
           "candidates": {
             "minItems": 2,
+            "maxItems": 32,
             "type": "array",
             "items": {
               "type": "object",
@@ -153335,6 +153367,7 @@
           },
           "candidates": {
             "minItems": 2,
+            "maxItems": 32,
             "type": "array",
             "items": {
               "type": "object",
@@ -153362,6 +153395,7 @@
             }
           },
           "judgements": {
+            "maxItems": 128,
             "type": "array",
             "items": {
               "oneOf": [
@@ -153406,7 +153440,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -153420,7 +153455,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -153581,7 +153617,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -153595,7 +153632,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -153756,7 +153794,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -153770,7 +153809,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -153943,7 +153983,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -153957,7 +153998,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -154094,7 +154136,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -154108,7 +154151,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -154255,7 +154299,8 @@
             },
             "additionalProperties": {
               "$ref": "#/$defs/__schema0"
-            }
+            },
+            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
           }
         },
         "required": [
@@ -154362,6 +154407,7 @@
                 },
                 "candidates": {
                   "minItems": 2,
+                  "maxItems": 32,
                   "type": "array",
                   "items": {
                     "type": "object",
@@ -154389,6 +154435,7 @@
                   }
                 },
                 "judgements": {
+                  "maxItems": 128,
                   "type": "array",
                   "items": {
                     "oneOf": [
@@ -154433,7 +154480,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -154447,7 +154495,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -154608,7 +154657,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -154622,7 +154672,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -154783,7 +154834,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -154797,7 +154849,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -154970,7 +155023,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -154984,7 +155038,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -155121,7 +155176,8 @@
                             "anyOf": [
                               {
                                 "type": "string",
-                                "minLength": 1
+                                "minLength": 1,
+                                "description": "A note contains at most 4096 UTF-8 bytes."
                               },
                               {
                                 "type": "null"
@@ -155135,7 +155191,8 @@
                             },
                             "additionalProperties": {
                               "$ref": "#/$defs/__schema0"
-                            }
+                            },
+                            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                           },
                           "kind": {
                             "type": "string",
@@ -155282,7 +155339,8 @@
                   },
                   "additionalProperties": {
                     "$ref": "#/$defs/__schema0"
-                  }
+                  },
+                  "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                 }
               },
               "required": [
@@ -155396,6 +155454,7 @@
           },
           "candidates": {
             "minItems": 2,
+            "maxItems": 32,
             "type": "array",
             "items": {
               "type": "object",
@@ -155423,6 +155482,7 @@
             }
           },
           "judgements": {
+            "maxItems": 128,
             "type": "array",
             "items": {
               "oneOf": [
@@ -155467,7 +155527,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -155481,7 +155542,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -155642,7 +155704,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -155656,7 +155719,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -155817,7 +155881,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -155831,7 +155896,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -156004,7 +156070,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -156018,7 +156085,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -156155,7 +156223,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -156169,7 +156238,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -156316,7 +156386,8 @@
             },
             "additionalProperties": {
               "$ref": "#/$defs/__schema0"
-            }
+            },
+            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
           }
         },
         "required": [
@@ -156402,7 +156473,8 @@
           },
           "note": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "A note contains at most 4096 UTF-8 bytes."
           }
         },
         "required": [
@@ -156452,6 +156524,7 @@
           },
           "candidates": {
             "minItems": 2,
+            "maxItems": 32,
             "type": "array",
             "items": {
               "type": "object",
@@ -156479,6 +156552,7 @@
             }
           },
           "judgements": {
+            "maxItems": 128,
             "type": "array",
             "items": {
               "oneOf": [
@@ -156523,7 +156597,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -156537,7 +156612,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -156698,7 +156774,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -156712,7 +156789,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -156873,7 +156951,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -156887,7 +156966,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -157060,7 +157140,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -157074,7 +157155,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -157211,7 +157293,8 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "minLength": 1,
+                          "description": "A note contains at most 4096 UTF-8 bytes."
                         },
                         {
                           "type": "null"
@@ -157225,7 +157308,8 @@
                       },
                       "additionalProperties": {
                         "$ref": "#/$defs/__schema0"
-                      }
+                      },
+                      "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                     },
                     "kind": {
                       "type": "string",
@@ -157372,7 +157456,8 @@
             },
             "additionalProperties": {
               "$ref": "#/$defs/__schema0"
-            }
+            },
+            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
           }
         },
         "required": [
@@ -157438,7 +157523,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -157453,7 +157539,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -157576,7 +157663,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -157591,7 +157679,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -157714,7 +157803,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -157729,7 +157819,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -157950,7 +158041,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -157964,7 +158056,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -158125,7 +158218,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -158139,7 +158233,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -158300,7 +158395,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -158314,7 +158410,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -158487,7 +158584,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -158501,7 +158599,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -158638,7 +158737,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -158652,7 +158752,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -158898,7 +158999,8 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "description": "A note contains at most 4096 UTF-8 bytes."
               },
               {
                 "type": "null"
@@ -158913,7 +159015,8 @@
             },
             "additionalProperties": {
               "$ref": "#/$defs/__schema0"
-            }
+            },
+            "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
           }
         },
         "required": [
@@ -159006,7 +159109,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -159020,7 +159124,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -159181,7 +159286,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -159195,7 +159301,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -159356,7 +159463,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -159370,7 +159478,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -159543,7 +159652,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -159557,7 +159667,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -159694,7 +159805,8 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "description": "A note contains at most 4096 UTF-8 bytes."
                       },
                       {
                         "type": "null"
@@ -159708,7 +159820,8 @@
                     },
                     "additionalProperties": {
                       "$ref": "#/$defs/__schema0"
-                    }
+                    },
+                    "description": "The JSON serialization contains at most 4096 UTF-8 bytes."
                   },
                   "kind": {
                     "type": "string",
@@ -184123,5 +184236,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:f3c7646daad080b5b7969730a9501de845e93c6e621c136f2a1108ea7a26c617"
+  "x-openkit-source-digest": "sha256:594069a350049b56cb335cae0f120544ce85f1551ea1ee5552daec7e85c144d5"
 }
