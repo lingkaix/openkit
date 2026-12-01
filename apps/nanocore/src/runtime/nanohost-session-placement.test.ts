@@ -40,6 +40,7 @@ import {
 it.each([
   'first',
   'queued',
+  'expired before first write',
   'native result',
   'other result connection',
   'stale result generation',
@@ -272,6 +273,15 @@ it.each([
         const wait = dispatch.expectResultOnly!([
           { kind: 'sandbox.create', requestId, originPhysicalEpoch: physicalEpoch, consumeResult },
         ]);
+        void wait.catch(() => undefined);
+        await expect(
+          dispatch.result(physical, 'sandbox.create', {
+            ...createResult,
+            sandboxId: 'nh-aaaaaaaaaaaaaaaa',
+            providerNativeId: '',
+          })
+        ).rejects.toMatchObject({ status: 409 });
+        expect(consumeResult).not.toHaveBeenCalled();
         await dispatch.result(physical, 'sandbox.create', createResult);
         await expect(wait).resolves.toEqual({ kind: 'sandbox.create', result: observed });
         expect(consumeResult.mock.calls).toEqual([[observed]]);
@@ -288,6 +298,52 @@ it.each([
         await expect(wait).resolves.toEqual(result);
         expect(consumeResult.mock.calls).toEqual([[result]]);
       }
+      return;
+    }
+    if (change === 'expired before first write') {
+      const deliveryOwner = () => () => {
+        if (!owner.verifyBeforePost()) throw new Error('Original attempt ended.');
+      };
+      const firstPending = dispatch.effect({ ...request, beforeDelivery: deliveryOwner }).then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error })
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const clock = vi
+        .spyOn(Date, 'now')
+        .mockReturnValue(Date.parse(placement!.createDeadline) + 1);
+      let writes = 0;
+      try {
+        const delivered = await dispatch.poll(
+          physical,
+          'sandbox.create',
+          undefined,
+          () => {},
+          async (_command, commit) =>
+            commit(() => {
+              writes += 1;
+            })
+        );
+        expect(delivered).toBeNull();
+      } finally {
+        clock.mockRestore();
+      }
+      expect(writes, 'expired original Create must cause zero physical writes').toBe(0);
+      expect(await firstPending).toHaveProperty('error');
+      const retry = dispatch.effect({ ...request, beforeDelivery: deliveryOwner });
+      void retry.catch(() => undefined);
+      const redelivered = await dispatch.poll(
+        physical,
+        'sandbox.create',
+        undefined,
+        () => {},
+        async (_command, commit) =>
+          commit(() => {
+            writes += 1;
+          })
+      );
+      expect(redelivered).not.toBeNull();
+      expect(writes, 'expiry must free the operation queue slot for one retry').toBe(1);
       return;
     }
     if (
@@ -366,7 +422,7 @@ it.each([
                 (error: unknown) => error
               );
               expect(received, 'the changed claim must cause zero physical writes').toHaveLength(0);
-              expect(outcome).toMatchObject({ status: 409 });
+              expect(outcome).toBeNull();
               return;
             }
             expect(
@@ -380,6 +436,7 @@ it.each([
       }
       if (change === 'claim changes after enqueue') {
         expect(claimChangedAfterEnqueue).toBe(true);
+        expect(await pending).toHaveProperty('error');
         expect(consumeCount).toBe(0);
         return;
       }
@@ -520,6 +577,12 @@ it.each([
       await expect(
         dispatch.effect(physical, { ...request, storageReservation: historical })
       ).rejects.toMatchObject({ status: 409 });
+      await expect(
+        dispatch.effect(physical, { ...request, storageReservation: first })
+      ).rejects.toMatchObject({
+        operation: 'sandbox.create',
+        requestId: prepared.requestId,
+      });
       expect(await dispatch.poll(physical, 'sandbox.create')).toBeNull();
       expect(received).toHaveLength(1);
     } else if (change === 'first') {

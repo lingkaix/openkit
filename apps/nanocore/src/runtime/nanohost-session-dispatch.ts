@@ -114,6 +114,7 @@ import {
 import {
   getWorkerStoragePlacement,
   listHeldWorkerStoragePlacements,
+  type WorkerStoragePlacementRecord,
   type WorkerStorageReservationAcknowledgement,
   workerStorageProviderAddress,
 } from './worker-storage-binding-records.js';
@@ -647,6 +648,8 @@ interface PendingNanoHostEffect {
   imageBuildInputServed?: boolean;
   /** Physical Epoch current when this command entered the dispatch queue. */
   originPhysicalEpoch?: string;
+  /** Committed Create placement recovered for a result-only expectation with no replayable command. */
+  originalCreatePlacement?: WorkerStoragePlacementRecord;
   resultOnlyGroup?: NanoHostResultOnlyGroup;
 }
 
@@ -864,12 +867,44 @@ export function createNanoHostSessionDispatch(
     command: Readonly<Record<string, unknown>>,
     reservation?: WorkerStorageReservationAcknowledgement
   ): void {
-    if (!['sandbox.create', 'sandbox.delete', 'bridge.open', 'bridge.close'].includes(operation))
+    if (
+      ![
+        'sandbox.create',
+        'sandbox.delete',
+        'bridge.open',
+        'bridge.close',
+        'reference.import',
+        'file.export',
+      ].includes(operation)
+    )
       return;
     assertCurrentCarriage(readiness.physicalConnection, readiness);
-    const parsed = WorkerStoragePlacementRecordSchema.safeParse(command.placement);
-    if (!parsed.success) throw effectTransportError(400, 'NanoHost original placement is invalid.');
-    const placement = parsed.data;
+    let placement: z.infer<typeof WorkerStoragePlacementRecordSchema> | undefined;
+    if (command.placement !== undefined) {
+      const parsed = WorkerStoragePlacementRecordSchema.safeParse(command.placement);
+      if (!parsed.success)
+        throw effectTransportError(400, 'NanoHost original placement is invalid.');
+      placement = parsed.data;
+    } else if (operation === 'reference.import' || operation === 'file.export') {
+      if (typeof command.sandboxId !== 'string')
+        throw effectTransportError(400, 'NanoHost original placement is invalid.');
+      placement = readRuntimeTargetOwner(readiness.runtimeTarget, (owner) => {
+        const row = owner.sqlite
+          .prepare(
+            `SELECT sandbox_runtime_id AS sandboxRuntimeId FROM sandbox_runtime_records
+             WHERE provider_address = ? AND release_proof_ref IS NULL`
+          )
+          .get(command.sandboxId) as { sandboxRuntimeId?: unknown } | undefined;
+        return typeof row?.sandboxRuntimeId === 'string'
+          ? (getWorkerStoragePlacement(owner, { sandboxRuntimeId: row.sandboxRuntimeId }) ??
+              undefined)
+          : undefined;
+      });
+      if (!placement)
+        throw effectTransportError(409, 'NanoHost original placement authority changed.');
+    } else {
+      throw effectTransportError(400, 'NanoHost original placement is invalid.');
+    }
     if (placement.providerAddress !== workerStorageProviderAddress(placement.sandboxRuntimeId))
       throw effectTransportError(409, 'NanoHost original address does not match its incarnation.');
     const { original, held } = readRuntimeTargetOwner(readiness.runtimeTarget, (owner) =>
@@ -1055,7 +1090,8 @@ export function createNanoHostSessionDispatch(
           if (carriedRequest.cleanupCarriage)
             throw new Error('NanoHost recovery cleanup requires the queued dispatcher.');
           requireAuthoritativeSession(input.sessionAuthority, requestOrConnection);
-          const { operation: carriedOperation } = requireEffectRequest(carriedRequest);
+          const { operation: carriedOperation, requestId: carriedRequestId } =
+            requireEffectRequest(carriedRequest);
           const accepted = readyPhysicalConnections.get(requestOrConnection);
           if (!accepted)
             throw effectTransportError(409, 'NanoHost direct effect readiness is unavailable.');
@@ -1068,6 +1104,8 @@ export function createNanoHostSessionDispatch(
             },
             carriedRequest.storageReservation
           );
+          if (pendingEffects.has(carriedOperation))
+            throw new NanoHostEffectNotEnqueuedError(carriedOperation, carriedRequestId);
           if (!input.effectHandler) {
             throw new Error('NanoHost direct effect handler is not configured.');
           }
@@ -1530,9 +1568,33 @@ export function createNanoHostSessionDispatch(
               retained.resultOnlyGroup = group;
               continue;
             }
+            const originalCreatePlacement =
+              expectation.kind === 'sandbox.create'
+                ? (() => {
+                    const readiness = currentReadiness;
+                    if (!readiness?.runtimeTarget.nativeStorage)
+                      throw new Error('NanoHost Create recovery placement is unavailable.');
+                    return readRuntimeTargetOwner(readiness.runtimeTarget, (owner) => {
+                      const row = owner.sqlite
+                        .prepare(
+                          `SELECT sandbox_runtime_id AS sandboxRuntimeId FROM sandbox_runtime_records
+                           WHERE create_operation_id = ?`
+                        )
+                        .get(expectation.requestId) as { sandboxRuntimeId?: unknown } | undefined;
+                      return typeof row?.sandboxRuntimeId === 'string'
+                        ? getWorkerStoragePlacement(owner, {
+                            sandboxRuntimeId: row.sandboxRuntimeId,
+                          })
+                        : null;
+                    });
+                  })()
+                : null;
+            if (expectation.kind === 'sandbox.create' && !originalCreatePlacement)
+              throw new Error('NanoHost Create recovery placement is unavailable.');
             pendingEffects.set(expectation.kind, {
               accepted: false,
               command: null,
+              ...(originalCreatePlacement ? { originalCreatePlacement } : {}),
               ...(expectation.imageSettlement
                 ? { imageSettlement: expectation.imageSettlement }
                 : {}),
@@ -1722,13 +1784,23 @@ export function createNanoHostSessionDispatch(
           pending.command !== originalCommand
         )
           return false;
-        assertCurrentCarriage(physicalConnection, pollingReadiness);
-        assertOriginalPlacement(
-          pollingReadiness,
-          operation,
-          originalCommand,
-          pending.storageReservation
-        );
+        try {
+          assertCurrentCarriage(physicalConnection, pollingReadiness);
+          assertOriginalPlacement(
+            pollingReadiness,
+            operation,
+            originalCommand,
+            pending.storageReservation
+          );
+        } catch (cause) {
+          await removePendingEffectGroup(pendingEffects, operation, pending);
+          pending.reject(
+            cause instanceof Error
+              ? cause
+              : new Error('NanoHost effect original authority is unavailable.')
+          );
+          return false;
+        }
         recheckAdmission?.();
         try {
           if (
@@ -2526,8 +2598,8 @@ async function settleNanoHostCorrelatedResult(
     }
     throw new Error('NanoHost effect result requestId or operation does not match.');
   }
-  const originalCreate = operation === 'sandbox.create' ? pending.command : undefined;
-  if (originalCreate && pending.acceptedConnection !== physicalConnection) {
+  const originalCreateCommand = operation === 'sandbox.create' ? pending.command : undefined;
+  if (originalCreateCommand && pending.acceptedConnection !== physicalConnection) {
     throw effectTransportError(409, 'NanoHost Create result has a different accepting connection.');
   }
   // A retained reply can arrive before an effect poll checks the original Epoch.
@@ -2630,8 +2702,14 @@ async function settleNanoHostCorrelatedResult(
     return;
   }
   let createResultContext: Readonly<{ readonly connectionGeneration: number }> | undefined;
-  if (originalCreate) {
-    const placement = WorkerStoragePlacementRecordSchema.parse(originalCreate.placement);
+  const originalCreatePlacement =
+    operation === 'sandbox.create'
+      ? originalCreateCommand?.placement
+        ? WorkerStoragePlacementRecordSchema.parse(originalCreateCommand.placement)
+        : pending.originalCreatePlacement
+      : undefined;
+  if (originalCreatePlacement) {
+    const placement = originalCreatePlacement;
     if (
       resultBody.sandboxId !== placement.providerAddress ||
       typeof resultBody.providerNativeId !== 'string' ||
@@ -2651,7 +2729,8 @@ async function settleNanoHostCorrelatedResult(
     }
     // Attest the delivering session, not the reservation generation or a successor target read.
     assertCurrentCarriage(physicalConnection, readiness);
-    createResultContext = { connectionGeneration: readiness.connectionGeneration };
+    if (originalCreateCommand)
+      createResultContext = { connectionGeneration: readiness.connectionGeneration };
   }
   if (
     operation === 'sandbox.delete' &&

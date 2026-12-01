@@ -892,7 +892,12 @@ async fn stock_environment_provider_v1_address() {
     );
     reopened
         .provider
-        .delete_sandbox(&first_name, Some(&foreign.id), Duration::from_secs(45))
+        .delete_sandbox(
+            "default",
+            &first_name,
+            Some(&foreign.id),
+            Duration::from_secs(45),
+        )
         .await
         .unwrap();
     println!("Stale Delete and mismatched stock labels/native ID preserved the foreign occupant.");

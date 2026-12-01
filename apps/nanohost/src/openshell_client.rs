@@ -1017,6 +1017,7 @@ impl NanoHostOpenShellClient {
         let completion = self
             .exec_sandbox_interactive(
                 &sandbox.name,
+                &sandbox.workspace,
                 &["/usr/bin/printenv".into(), key.into()],
                 &mut io::empty(),
                 0,
@@ -1201,7 +1202,7 @@ impl NanoHostOpenShellClient {
         let deadline = tokio::time::Instant::now() + READY_POLL_TIMEOUT;
         match tokio::time::timeout_at(
             deadline,
-            self.delete_sandbox(name, None, READY_POLL_TIMEOUT),
+            self.delete_sandbox("default", name, None, READY_POLL_TIMEOUT),
         )
         .await
         {
@@ -1291,12 +1292,18 @@ impl NanoHostOpenShellClient {
     /// is followed by a separate terminal-absence proof through the typed SDK.
     pub async fn delete_sandbox(
         &self,
+        workspace: &str,
         name: &str,
         expected_native_id: Option<&str>,
         timeout: Duration,
     ) -> Result<(), EpochFault> {
+        if workspace.is_empty() || workspace.len() > 512 || workspace.chars().any(char::is_control)
+        {
+            return Err(EpochFault::IdentityMismatch);
+        }
         match self
             .connected()?
+            .workspace(workspace)
             .delete_sandbox(name, DeleteOptions::default())
             .await
         {
@@ -1667,9 +1674,11 @@ impl NanoHostOpenShellClient {
     /// terminal event, a missing or duplicate exit status, an exit other than
     /// the file-helper success statuses zero and two, or an unclean RPC end.
     /// The caller interprets status two only for an optional export.
+    #[allow(clippy::too_many_arguments)] // Keep the exact original target and bounded stream shape explicit at the wire boundary.
     pub async fn exec_sandbox_interactive(
         &self,
         sandbox_name: &str,
+        workspace: &str,
         command: &[String],
         stdin: &mut dyn Read,
         stdin_length: usize,
@@ -1677,6 +1686,9 @@ impl NanoHostOpenShellClient {
         output_limit: usize,
     ) -> Result<ExecSandboxInteractiveResult, EpochFault> {
         if sandbox_name.is_empty()
+            || workspace.is_empty()
+            || workspace.len() > 512
+            || workspace.chars().any(char::is_control)
             || command.is_empty()
             || stdin_length > FILE_EFFECT_MAX_BYTES
             || output_limit > FILE_EFFECT_MAX_BYTES
@@ -1690,7 +1702,7 @@ impl NanoHostOpenShellClient {
         let start = ExecSandboxInput {
             payload: Some(exec_sandbox_input::Payload::Start(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 command: command.to_vec(),
                 workdir: String::new(),
                 environment: Default::default(),
@@ -2571,7 +2583,7 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
                 expected_native_id,
                 timeout,
             } => {
-                self.delete_sandbox(name, Some(expected_native_id), timeout)
+                self.delete_sandbox("default", name, Some(expected_native_id), timeout)
                     .await?;
                 Ok(Absent::AwaitingPhysicalProof)
             }
@@ -2979,10 +2991,7 @@ pub(crate) mod tests {
             let root = std::env::temp_dir().join(format!(
                 "nanohost-provider-public-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                uuid::Uuid::now_v7()
             ));
             fs::create_dir(&root).unwrap();
             let plan = EpochPlan::fresh(
@@ -4394,7 +4403,7 @@ pub(crate) mod tests {
                 let first_monitor = client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "first-start"), &first.name, "default").await.unwrap();
                 assert!(first_monitor.is_live());
                 assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "duplicate-start"), &first.name, "default").await, Err(EpochFault::IdentityMismatch)));
-                client.delete_sandbox(&first.name, Some(&first.id), Duration::from_secs(5)).await.unwrap();
+                client.delete_sandbox("default", &first.name, Some(&first.id), Duration::from_secs(5)).await.unwrap();
                 assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["CreateSandbox", "GetSandbox", "ExecSandbox", "DeleteSandbox", "GetSandbox"], "Delete acknowledgement must be followed by the independent exact Get");
                 first_monitor.discard_after_sandbox_deletion();
                 let before_old = receiver.calls.lock().unwrap().len();

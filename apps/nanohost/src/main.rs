@@ -1037,7 +1037,7 @@ fn execute_effect_command(
                 .filter(|generation| *generation > 0 && *generation <= 9_007_199_254_740_991)
                 .ok_or("storage.purge attachment generation invalid")?;
             Ok(ExecutedEffectResult::Json(
-                coordinator.purge_storage(string("storageRef")?, generation),
+                coordinator.purge_storage(string("storageRef")?, generation)?,
             ))
         }
         RuntimeEffectKind::CollectWorkspace => {
