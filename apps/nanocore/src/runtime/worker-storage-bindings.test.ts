@@ -1287,7 +1287,9 @@ describe('Worker storage bindings', () => {
         runtimeTargetId: 'target_1',
       };
       const successor = await admitAttachmentFixture(coreDb, successorInput, 'sandbox_successor');
-      await expect(successor.reserve(successorInput)).rejects.toThrow('already has an attachment');
+      await expect(successor.reserve(successorInput)).rejects.toThrow(
+        'Worker storage placement is already held'
+      );
       expect(
         getWorkerStoragePlacement(bindingDb(coreDb), { createAttemptId: successor.owner.attemptId })
       ).toBeNull();
