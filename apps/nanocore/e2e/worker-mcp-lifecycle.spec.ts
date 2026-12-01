@@ -592,7 +592,7 @@ async function runPublicWorkerMcpTurn(input: {
         });
       } else if (metadata.slot === 'context') {
         assert.ok(environmentPackage, 'NanoHost imported Context before the canonical AEP.');
-        const contextPrefix = `${environmentPackage.scope.agentSessionId}/context/`;
+        const contextPrefix: string = `${environmentPackage.scope.agentSessionId}/context/`;
         assert.ok(metadata.relativePath.startsWith(contextPrefix));
         contextFiles.set(metadata.relativePath.slice(contextPrefix.length), imported.bodyBytes);
       } else {

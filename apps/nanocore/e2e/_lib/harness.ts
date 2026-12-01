@@ -1,9 +1,10 @@
-import { type ChildProcess, type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, rmSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import type { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { onTestFailed } from 'vitest';
 import { redactDiagnosticOutput } from '../../../../packages/worker-shim/src/turn.js';
@@ -459,6 +460,12 @@ async function postJson(
   return (await response.json()) as Record<string, unknown>;
 }
 
+/** Child process whose stdout and stderr pipes are present for bounded capture. */
+type ChildProcessWithOutputStreams = ChildProcess & {
+  stdout: Readable;
+  stderr: Readable;
+};
+
 interface CapturedProcessOutput {
   stderr(): string;
   stdout(): string;
@@ -482,7 +489,7 @@ function stderrFingerprint(window: string): string {
 /**
  * Captures bounded child output for startup and request diagnostics.
  */
-function captureProcessOutput(process: ChildProcessWithoutNullStreams): CapturedProcessOutput {
+function captureProcessOutput(process: ChildProcessWithOutputStreams): CapturedProcessOutput {
   const stdout: string[] = [];
   const stderr: string[] = [];
   let stderrEnd = 0;
@@ -518,7 +525,7 @@ function captureProcessOutput(process: ChildProcessWithoutNullStreams): Captured
 
 /** Writes one harness run's bounded server diagnostics after its owning test fails. */
 function registerFailureEvidence(
-  child: ChildProcessWithoutNullStreams,
+  child: ChildProcess,
   output: CapturedProcessOutput,
   secrets: readonly string[]
 ): void {
@@ -575,7 +582,7 @@ function evidenceSlug(name: string): string {
  */
 async function waitForHealth(
   baseUrl: string,
-  process: ChildProcessWithoutNullStreams,
+  process: ChildProcess,
   output: CapturedProcessOutput
 ): Promise<void> {
   const deadline = Date.now() + 20_000;
@@ -628,7 +635,7 @@ async function stopProcess(process: ChildProcess): Promise<void> {
 }
 
 /** Immediately kills a spawned NanoCore process and waits for exit within an explicit deadline. */
-async function killProcess(process: ChildProcessWithoutNullStreams): Promise<void> {
+async function killProcess(process: ChildProcess): Promise<void> {
   await terminateProcessWithSignals(process, ['SIGKILL']);
 }
 
