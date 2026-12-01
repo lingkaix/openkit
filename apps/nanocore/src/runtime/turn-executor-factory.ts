@@ -6156,7 +6156,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         });
       } catch (error) {
         // Refusal or an unknown ACK gives no live-partial cleanup authority. Keep the original held.
-        const observed = attachedStorage ?? storageBinding;
+        if (attachedStorage) throw error;
+        const observed = storageBinding;
         try {
           await markWorkerStorageAttachmentUnknown(
             this.coreDb,
