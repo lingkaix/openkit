@@ -183,6 +183,11 @@ it.each([
   'review r2f external JSON reservation',
   'review r2f unchanged JSON placement',
   'review r2f unchanged JSON reservation',
+  'review r2g raw local body',
+  'review r2g raw foreign body',
+  'review r2g raw local source',
+  'review r2g raw foreign source',
+  'review r2g raw direct foreign',
   'review r2f direct import bytes array',
   'review r2f direct import bytes buffer',
   'claim changes after enqueue',
@@ -458,6 +463,85 @@ it.each([
       });
       body[0] = 42;
       expect(await operation).toBe(41);
+      return;
+    }
+    if (change.startsWith('review r2g raw')) {
+      await nativeStorage.owner.writeStorageAttachment(
+        { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
+        owner
+      );
+      const expected = Buffer.from([41]);
+      const view: Uint8Array = change.includes('foreign')
+        ? runInNewContext('new Uint8Array([0, 41, 0]).subarray(1, 2)')
+        : new Uint8Array([0, 41, 0]).subarray(1, 2);
+      const isSource = change.endsWith('source');
+      const open = vi.fn(async function* () {
+        yield view;
+      });
+      const abort = new AbortController();
+      const beforeDelivery = () => () => {};
+      const requestId = prepared.requestId!;
+      const request = {
+        kind: 'reference.import' as const,
+        requestId,
+        signal: abort.signal,
+        beforeDelivery,
+        input: {
+          entryKind: 'file',
+          sandboxId: placement!.providerAddress,
+          slot: 'context',
+          relativePath: 'fixture.txt',
+          executable: false,
+          byteLength: expected.byteLength,
+          sha256: `sha256:${createHash('sha256').update(expected).digest('hex')}`,
+          ...(isSource ? { source: { open } } : { body: view }),
+        },
+      };
+      if (change === 'review r2g raw direct foreign') {
+        await dispatch.effect(physical, request);
+        const delivered = received[0] as typeof request;
+        view[0] = 42;
+        expect(delivered.input.body?.[0]).toBe(41);
+        expect(delivered.signal).toBe(abort.signal);
+        expect(delivered.beforeDelivery).toBe(beforeDelivery);
+        return;
+      }
+      const outcome = dispatch.effect(request).then(
+        () => 'resolved',
+        (error) => error.status ?? 'rejected'
+      );
+      const poll = async () => {
+        const stream = client!.request({
+          ':method': 'POST',
+          ':path': '/api/nanohost/transport/effects/reference.import',
+        });
+        const reply = once(stream, 'response');
+        stream.end('{}');
+        const [headers] = await reply;
+        const chunks: Buffer[] = [];
+        for await (const part of stream) chunks.push(Buffer.from(part));
+        return {
+          status: Number(headers[':status']),
+          requestId: headers['x-openkit-request-id'],
+          bytes: Buffer.concat(chunks),
+        };
+      };
+      try {
+        const first = await poll();
+        const second = await poll();
+        const state = await Promise.race([
+          outcome,
+          new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+        ]);
+        expect({ first, second: second.status, state, opens: open.mock.calls.length }).toEqual({
+          first: { status: 200, requestId, bytes: expected },
+          second: 204,
+          state: 'pending',
+          opens: Number(isSource),
+        });
+      } finally {
+        abort.abort();
+      }
       return;
     }
     const externalPlacement =

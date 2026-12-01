@@ -5093,7 +5093,7 @@ async function* verifiedImportChunks(
   for await (const chunk of readImportSource(source, signal)) {
     signal.throwIfAborted();
     if (
-      !(chunk instanceof Uint8Array) ||
+      !types.isUint8Array(chunk) ||
       !chunk.byteLength ||
       chunk.byteLength > FILE_DATA_CHUNK_BYTES ||
       received + chunk.byteLength > byteLength
@@ -5210,7 +5210,7 @@ function requireReferenceImportCommand(
   const bodyValue = value.body;
   const body = Buffer.isBuffer(bodyValue)
     ? bodyValue
-    : bodyValue instanceof Uint8Array
+    : types.isUint8Array(bodyValue)
       ? Buffer.from(bodyValue)
       : null;
   const byteLength = readCanonicalByteLength(value.byteLength);
