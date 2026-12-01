@@ -405,6 +405,20 @@ fn unit_properties(pid: u32) -> String {
         .collect()
 }
 
+/// Removes exactly one complete property line from fixture systemctl output.
+fn without_unit_line(text: &str, key: &str) -> String {
+    let prefix = format!("{key}=");
+    let mut retained = String::new();
+    for line in text.lines() {
+        if !line.starts_with(&prefix) {
+            retained.push_str(line);
+            retained.push('\n');
+        }
+    }
+    assert_eq!(retained.lines().count() + 1, text.lines().count());
+    retained
+}
+
 /// Opens the same abstract Unix entry used by the real client, without a parser.
 fn raw_connection(endpoint: &[u8]) -> tokio::net::UnixStream {
     let address = SocketAddr::from_abstract_name(endpoint).unwrap();
@@ -647,6 +661,32 @@ async fn live_inspection_invalidates_in_measurement_unit_process_and_connection_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_inspection_accepts_systemd_empty_property_omissions() {
+    let mut digests = Vec::new();
+    for omit_empty in [false, true] {
+        let host = LocalHost::new();
+        if omit_empty {
+            let mut text = host.unit.lock().unwrap();
+            let omitted = without_unit_line(text.as_str(), "ExecStop");
+            let omitted = without_unit_line(&omitted, "DeviceAllow");
+            assert_eq!(omitted.lines().count(), 42);
+            *text = omitted;
+        }
+        let _server = InspectionServer::start_fixture(host.state(), host.fixture()).unwrap();
+        let observed = inspect_at(NONCE, &host.endpoint, uid()).await.unwrap();
+        assert_eq!(observed["outcome"], "observed", "{observed}");
+        digests.push(
+            observed["unit"]["effectiveStateDigest"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(digests[0], digests[1]);
+    assert_eq!(digests[0], EFFECTIVE_DIGEST);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_inspection_fails_closed_for_unavailable_and_unsafe_observations() {
     for fault in [
         "machine-missing",
@@ -657,6 +697,9 @@ async fn live_inspection_fails_closed_for_unavailable_and_unsafe_observations() 
         "unit-observer",
         "unit-duplicate",
         "unit-missing-property",
+        "unit-missing-exec-start",
+        "unit-missing-main-pid",
+        "unit-missing-protect-system",
         "unit-main-pid",
         "unit-reload",
         "unit-secret-removal",
@@ -687,6 +730,18 @@ async fn live_inspection_fails_closed_for_unavailable_and_unsafe_observations() 
             "unit-missing-property" => {
                 let mut text = host.unit.lock().unwrap();
                 *text = text.replace("DynamicUser=\n", "");
+            }
+            "unit-missing-exec-start" => {
+                let mut text = host.unit.lock().unwrap();
+                *text = without_unit_line(text.as_str(), "ExecStart");
+            }
+            "unit-missing-main-pid" => {
+                let mut text = host.unit.lock().unwrap();
+                *text = without_unit_line(text.as_str(), "MainPID");
+            }
+            "unit-missing-protect-system" => {
+                let mut text = host.unit.lock().unwrap();
+                *text = without_unit_line(text.as_str(), "ProtectSystem");
             }
             "unit-main-pid" => {
                 let mut text = host.unit.lock().unwrap();
