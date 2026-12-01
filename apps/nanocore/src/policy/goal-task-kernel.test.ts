@@ -1,4 +1,9 @@
-import { PolicyDelegationV1Schema, type PolicySubjectV1Schema } from '@openkit/protocol';
+import {
+  PolicyDelegationV1Schema,
+  PolicyPermissionV1Schema,
+  type PolicySubjectV1Schema,
+} from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -150,6 +155,45 @@ describe('Goal Task native Kernel projection', () => {
       'goal-task',
     ]);
     expect(result.inGoalEnvelope).toBe(true);
+  });
+  it('keeps a zero-prohibition authorization revision in its prior input shape', () => {
+    const value = input();
+    const result = evaluateGoalTaskAccess(value);
+    expect(result.kernel.effect).toBe('allow');
+    expect(result.authorizationRevision).toBe(
+      policyDigest({
+        domain: value.domain ? { id: value.domain.id, digest: policyDigest(value.domain) } : null,
+        subject: value.subject,
+        responsibleHumanId: value.responsibleHumanId,
+        goalRequired: true,
+        resources: value.resources,
+        permission: null,
+        operation: value.operation,
+        resource: value.resource,
+        humanKernel: value.humanKernel,
+      })
+    );
+  });
+  it('enforces a delegated prohibition inside the Goal envelope', () => {
+    const prohibition = PolicyPermissionV1Schema.parse({
+      id: 'task-prohibition',
+      kind: 'permission',
+      state: 'active',
+      effect: 'prohibit',
+      grant: { kind: 'ordinary' },
+      author: domain.delegate,
+      authority: { kind: 'delegation', statement: { id: domain.id, digest: policyDigest(domain) } },
+      authoredAt: '2026-10-18T00:00:00Z',
+      scope: domain.scope,
+      lifetime: domain.lifetime,
+    });
+    const baseline = evaluateGoalTaskAccess(input());
+    const result = evaluateGoalTaskAccess(input({ permissions: [prohibition] }));
+    expect(result.kernel.effect).toBe('deny');
+    expect(result.kernel.reasons).toEqual([{ code: 'restriction', prohibitionId: prohibition.id }]);
+    expect(result.kernel.trace.matchedProhibitions).toContain(prohibition.id);
+    expect(result.escalation).toBeUndefined();
+    expect(result.authorizationRevision).not.toBe(baseline.authorizationRevision);
   });
   it('preserves the Goal human separately from a different approving administrator', () => {
     const approver = testEntityId('usr', 'approving-administrator');

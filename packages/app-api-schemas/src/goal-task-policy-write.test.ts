@@ -12,6 +12,7 @@ const taskThreadId = allocateEntityId('th');
 const digest = `sha256:${'a'.repeat(64)}`;
 const grant = {
   id: 'bounded-task-read',
+  effect: 'allow' as const,
   scope: {
     subjects: [{ kind: 'agent', id: 'issue-worker' }],
     actions: ['tool.use'],
@@ -75,9 +76,11 @@ describe('native policy.write bounded Coordinator variant', () => {
     ).toBe(false);
   });
 
-  it('accepts only the bounded Task selector, expected revision and typed grant', () => {
+  it('accepts only the bounded Task selector, expected revision and typed exception effect', () => {
     expect(OPERATION_REGISTRY['policy.write'].inputSchema.safeParse(bounded).success).toBe(true);
     expect(OPERATION_REGISTRY['policy.write'].inputSchema.parse(bounded)).toEqual(bounded);
+    const prohibition = { ...bounded, grant: { ...grant, effect: 'prohibit' } };
+    expect(OPERATION_REGISTRY['policy.write'].inputSchema.parse(prohibition)).toEqual(prohibition);
   });
 
   it('returns the existing permission and current Policy revision without a human outcome wrapper', () => {
@@ -100,7 +103,7 @@ describe('native policy.write bounded Coordinator variant', () => {
         })
       ),
       { ...bounded, grant: { ...grant, author: { kind: 'agent', id: 'other-worker' } } },
-      { ...bounded, grant: { ...grant, effect: 'allow' } },
+      { ...bounded, grant: { ...grant, effect: 'require_approval' } },
       { ...bounded, grant: { ...grant, scope: { ...grant.scope, resources: [] } } },
       { ...bounded, grant: { ...grant, scope: { ...grant.scope, resources: ['issues/read'] } } },
       { ...bounded, grant: { ...grant, lifetime: { ...grant.lifetime, uses: 0 } } },

@@ -481,6 +481,7 @@ async function fixture() {
     expectedPolicyRevision: services.goalDomain.currentRevision(),
     grant: {
       id: 'selected-task-read',
+      effect: 'allow' as const,
       scope: {
         subjects: [{ kind: 'agent' as const, id: 'issue-worker' }],
         actions: ['tool.use'],
@@ -597,6 +598,10 @@ describe('Goal Coordinator native Task Policy administration', () => {
       'grant',
       'taskThreadId',
     ]);
+    expect(tool.inputSchema.properties?.grant).toMatchObject({
+      required: expect.arrayContaining(['id', 'effect', 'scope', 'lifetime', 'rationale']),
+      properties: { effect: { enum: ['allow', 'prohibit'] } },
+    });
     expect(f.toolsFor().filter((entry) => entry.name === 'policy.write')).toHaveLength(1);
   });
 

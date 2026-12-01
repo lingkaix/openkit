@@ -488,14 +488,13 @@ Each migrated specialized row retains its original regression/mandatory checks; 
 - Authorized author may narrow directly without a new human apply - not met on main - #627
 - General delegated supervisor may widen inside envelope; outside-envelope/envelope changes and ordinary agent activation require owning human; observe/advice may widen disclosure - not met on main - #280
 - General agent creation/domain administration supports accountable agent-creator/current-human propagation and explicit human reassignment under finite acyclic current chain; broken chain suspends grants without inheriting human rights or rewriting history - not met on main; also #664 - #152
-- Coordinator can record narrowing by exception - not met on main - #628
 - Accepted integrity.workspace.check uses audit.read and currently usable administrator; refuse ordinary nonadmin member/other callers before effect; integrity owner owns the unimplemented operation, #229 - not met on main - #229
 - Complete native-fact/common-pipeline migration and future producer coverage beyond current MCP/Vault/primary subsets - not met on main - #373
 - Universal immutable worker-policy snapshot of common-revision permission, binding, and delegation statements, scope and lifetime, Kernel version, assignments, associations, access-right mappings, Server and Workspace Policy, applicable User restrictions, and request-time restrictions, with file-backed inspectability and replay - not implemented; no snapshot file, store, format, migration, or replay - #807
 - Full dynamic-change/stale/successor/interrupt policy across worker sessions; in-Sandbox Tool changes alone not interrupt; only newly denied high-risk ongoing external effect can require recycle - not met on main - #807
 - Other resource administration, universal future AEP/session binding and complete backend compilation stay separate unimplemented integration, not invented current stores - not met on main - #807
 - General impact/review reuse, external adapter and substantive-denial-circuit work remains later; retained formats do not activate it. Narrow assessment cache already exists; boot/resolver exclusions are intentional - not met on main - #412
-- Full transform/advice safe-output pipeline and automatic review/delegated general narrowing acceptance cannot be claimed from native pilot tests - not met on main; also #627 and #628 - #373
+- Full transform/advice safe-output pipeline and automatic review/delegated general narrowing acceptance cannot be claimed from native pilot tests - not met on main; also #627 - #373
 - General external agent/model/third-party participants need admitted call/Pending contract and cannot write Core storage; current native seam not proof all adapters exist - not met on main; also #305 - #279
 - Each active/migrated transform must retain and resolve exact safe original and replacement owner-version references, not just hashes/body in Audit; absent safe evidence blocks release and cannot justify secret retention - not met on main - #373
 - Separate Turn circuit counts only substantive denials and has no current implementation/required deadline - not met on main - #807
