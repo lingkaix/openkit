@@ -1775,7 +1775,7 @@ impl ExportGate {
     }
 }
 
-/// What a test saw of a report that its evidence worker held for [`REPORT_HELD`] before the publication.
+/// What a test saw of a report that its evidence worker held for [`REPORT_HELD`] before the staged write and sync were judged against the budget.
 struct HeldReport {
     /// Published reports when the fence ended.
     at_fence_end: usize,
@@ -1843,7 +1843,7 @@ fn fence_with_held_report(label: &str, write_in_flight: bool) -> HeldReport {
     seen
 }
 
-/// The export I/O ends after the shared deadline, because a registered write used the first second. The fence does not wait for it, and the report that comes later must not say that the export was in time.
+/// The staged write and sync finish after the shared deadline, because a registered write used the first second. The fence does not wait for that finish, and the report must not claim that the staged write and sync finished inside the budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn report_first_published_after_the_shared_deadline_is_incomplete() {
     let seen = fence_with_held_report("late-publication", true);
@@ -1858,7 +1858,7 @@ async fn report_first_published_after_the_shared_deadline_is_incomplete() {
     );
     assert_eq!(
         seen.report["complete"], false,
-        "a report that was first published after the shared deadline claimed completeness"
+        "a report whose staged write and sync finished after the shared deadline claimed completeness"
     );
     assert_eq!(
         seen.report["fields"],
@@ -1868,7 +1868,7 @@ async fn report_first_published_after_the_shared_deadline_is_incomplete() {
     assert_eq!(seen.names, 1, "the publication left its staged file");
 }
 
-/// Control for the test above: the same hold with no write in flight ends inside the shared budget, and the report keeps its claim.
+/// Control for the test above: the same hold with no write in flight ends inside the shared budget, so the staged write and sync finish inside the budget and the report keeps its claim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn report_published_inside_the_shared_deadline_stays_complete() {
     let seen = fence_with_held_report("publication-control", false);
@@ -1883,7 +1883,7 @@ async fn report_published_inside_the_shared_deadline_stays_complete() {
     );
     assert_eq!(
         seen.report["complete"], true,
-        "a report that was published inside the shared deadline lost its completeness"
+        "a report whose staged write and sync finished inside the budget lost its completeness"
     );
     assert_eq!(seen.names, 1, "the publication left its staged file");
 }

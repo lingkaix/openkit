@@ -23,6 +23,7 @@ pub const MAX_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 /// Budget from the first failure through completion of the staged write and sync.
 ///
 /// Publication may finish after this budget and does not extend the fence.
+/// The publish rename has no time bound and can first become visible after the fence ends.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Name suffix of an artifact that is written but not published. A file with this suffix is not a report or a note.
@@ -261,7 +262,7 @@ impl EpochEvidenceWriter {
     ///
     /// The writer checks the time bound after it writes and syncs the staged artifact. If the write or sync runs past the bound, the writer truncates the artifact and marks it incomplete.
     ///
-    /// One atomic rename publishes the staged bytes. A collision returns an error and preserves the existing artifact. The rename can finish after the fence ends.
+    /// One atomic rename publishes the staged bytes. A collision returns an error and preserves the existing artifact. The publish rename has no time bound and can first become visible after the fence ends.
     fn export(
         &mut self,
         kind: &str,
@@ -324,7 +325,16 @@ impl EpochEvidenceWriter {
         }
         #[cfg(test)]
         self.reach_schedule_point("before-evidence-publish");
-        publish_staged(&staged, &path)?;
+        if let Err(error) = publish_staged(&staged, &path) {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                match fs::remove_file(&staged) {
+                    Ok(()) => {}
+                    Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {}
+                    Err(remove_error) => return Err(remove_error),
+                }
+            }
+            return Err(error);
+        }
         self.prune()?;
         Ok(EvidenceArtifact { path, complete })
     }
@@ -351,6 +361,8 @@ impl EpochEvidenceWriter {
 }
 
 /// Gives the staged file its final name atomically and returns an error if that name exists.
+///
+/// The evidence directory needs a filesystem with exclusive rename (Linux `RENAME_NOREPLACE`, macOS `RENAME_EXCL`); on other filesystems the export fails with the OS error and never replaces a file.
 fn publish_staged(staged: &Path, path: &Path) -> io::Result<()> {
     let staged = CString::new(staged.as_os_str().as_encoded_bytes())?;
     let path = CString::new(path.as_os_str().as_encoded_bytes())?;
@@ -820,8 +832,16 @@ mod tests {
             let first_bytes = fs::read(&original.path).unwrap();
             let second = export("2");
             let published_bytes = fs::read(&original.path).unwrap();
+            let staged_left = fs::read_dir(&root).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".staged")
+            });
             fs::remove_dir_all(root).unwrap();
 
+            assert!(!staged_left, "{kind}: collision left a staged file");
             assert_eq!(
                 published_bytes, first_bytes,
                 "{kind}: replaced earlier evidence"
