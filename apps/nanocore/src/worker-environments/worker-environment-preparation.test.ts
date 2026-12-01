@@ -872,6 +872,11 @@ const imageBoundaryCases = [
   'queuedSnapshot',
   'queuedSnapshotControl',
   'queuedCustomRecord',
+  'queuedCallbackReceivers',
+  'queuedAndDirectRecordRefusal',
+  'retirementPollRetry',
+  'retirementClose',
+  'retirementEarlyTimer',
 ] as const;
 
 for (const [title, cases] of [
@@ -891,11 +896,15 @@ for (const [title, cases] of [
       targetId: 'fixture',
       nativeStorage: storage.value,
     };
+    const shutdown = new AbortController();
     const dispatch = createNanoHostSessionDispatch({
       coreDb,
       sessionAuthority: authority,
       settlePreparedImage: (result) => settlePreparedNanoHostImage(coreDb, storage, result),
+      shutdownSignal: shutdown.signal,
+      effectHandler: async () => ({ digest: imageDigest }),
     });
+    onTestFinished(() => dispatch.close?.());
     const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
       kind: 'allocate',
       targetId: target.targetId,
@@ -1013,6 +1022,7 @@ for (const [title, cases] of [
     if (failure.startsWith('queued') || failure.startsWith('retirement')) {
       const publish = journalOwner.publishCoreJournal;
       const actor = { kind: 'user' as const, id: testEntityId('usr', 'r2i-original') };
+      let refuse = false;
       const effect = {
         kind: 'image.acquire' as const,
         requestId,
@@ -1026,9 +1036,72 @@ for (const [title, cases] of [
         imageExecution: {
           actor,
           workId: 'r2i-work',
-          authorize: () => ({ kind: 'valid' as const, value: undefined }),
+          authorize: () =>
+            refuse
+              ? { kind: 'invalid' as const, error: new Error('Original image authority ended.') }
+              : { kind: 'valid' as const, value: undefined },
         },
       };
+      if (failure === 'queuedAndDirectRecordRefusal') {
+        const candidate = Object.setPrototypeOf(effect.imageSettlement, { inherited: true });
+        const status = async (submit: () => Promise<unknown>) =>
+          Promise.race([
+            Promise.resolve()
+              .then(submit)
+              .then(
+                () => 200,
+                (error) => error.status
+              ),
+            new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+          ]);
+        const readiness = await Promise.all([
+          status(() => dispatch.effect(physical, effect)),
+          status(() => dispatch.effect(effect)),
+          status(() =>
+            dispatch.expectResultOnly!([
+              { kind: 'image.acquire', requestId, imageSettlement: candidate },
+            ])
+          ),
+        ]);
+        expect(readiness).toEqual([400, 400, 400]);
+        expect(await post('image.acquire')).toEqual({ status: 204, body: Buffer.alloc(0) });
+        return;
+      }
+      if (failure === 'queuedCallbackReceivers') {
+        const provenance = {
+          ...effect.imageExecution,
+          checks: 0,
+          authorize() {
+            expect(this).toBe(provenance);
+            this.checks++;
+            return { kind: 'valid' as const, value: undefined };
+          },
+        };
+        const request = {
+          ...effect,
+          imageExecution: provenance,
+          preparations: 0,
+          results: [] as unknown[],
+          beforeDelivery() {
+            expect(this).toBe(request);
+            this.preparations++;
+            return () => {};
+          },
+          async consumeResult(result: Readonly<Record<string, unknown>>) {
+            expect(this).toBe(request);
+            this.results.push(result);
+          },
+        };
+        const result = dispatch.effect(request);
+        void result.catch(() => undefined);
+        await vi.waitFor(async () => expect(await poll()).toEqual({ status: 200, requestId }));
+        await dispatch.result(physical, 'image.acquire', { requestId, digest: imageDigest });
+        await expect(result).resolves.toMatchObject({ digest: imageDigest });
+        expect(provenance.checks).toBe(3);
+        expect(request.preparations).toBe(1);
+        expect(request.results).toEqual([{ digest: imageDigest }]);
+        return;
+      }
       if (failure === 'queuedCustomRecord') {
         Object.setPrototypeOf(effect.input, { inherited: true });
         const disposition = await Promise.race([
@@ -1090,7 +1163,8 @@ for (const [title, cases] of [
           if (
             args[1].kind === 'image-abandon' &&
             ++abandonWrites === 1 &&
-            failure !== 'retirementClean'
+            failure !== 'retirementClean' &&
+            failure !== 'retirementEarlyTimer'
           ) {
             firstFailure.resolve();
             throw new Error('Temporary journal failure.');
@@ -1099,6 +1173,8 @@ for (const [title, cases] of [
         });
       onTestFinished(() => writer.mockRestore());
       const scheduled = Promise.withResolvers<() => void>();
+      const rescheduled = Promise.withResolvers<{ delay: number; fire: () => void }>();
+      let captureReschedule = false;
       const schedule = globalThis.setTimeout;
       const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
         callback,
@@ -1106,26 +1182,68 @@ for (const [title, cases] of [
         ...args
       ) => {
         const timer = schedule(callback, delay, ...args);
-        if (delay && delay > 850_000 && delay <= 900_000) {
-          scheduled.resolve(() => {
-            clearTimeout(timer);
-            callback(...args);
-          });
+        const fire = () => {
+          clearTimeout(timer);
+          callback(...args);
+        };
+        if (captureReschedule && delay !== undefined) {
+          rescheduled.resolve({ delay, fire });
+        } else if (delay && delay > 850_000 && delay <= 900_000) {
+          scheduled.resolve(fire);
         }
         return timer;
       }) as typeof setTimeout);
       onTestFinished(() => timers.mockRestore());
       let originalRejected = false;
+      const pollRetirement = failure === 'retirementPollRetry' || failure === 'retirementClose';
       const originalWaiter = dispatch.effect(effect).catch(() => {
         originalRejected = true;
       });
       const deadline = await scheduled.promise;
-      timers.mockRestore();
-      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 900_001);
-      try {
-        deadline();
-      } finally {
-        clock.mockRestore();
+      if (pollRetirement) {
+        timers.mockRestore();
+        refuse = true;
+        expect((await poll()).status).toBe(503);
+        expect(abandonWrites).toBe(1);
+        if (failure === 'retirementClose') {
+          shutdown.abort();
+          await originalWaiter;
+          await new Promise<void>((resolve) => schedule(resolve, 250));
+          expect(abandonWrites).toBe(1);
+          expect((await post('image.acquire')).status).toBe(503);
+          return;
+        }
+      } else if (failure === 'retirementEarlyTimer') {
+        const row = coreDb.sqlite
+          .prepare(
+            `SELECT json_extract(control_json, '$.deadlineUnixNano') AS deadline FROM control_execution_steps WHERE json_extract(control_json, '$.workId') = ?`
+          )
+          .get('r2i-work') as { deadline: string };
+        const expiry = Number(BigInt(row.deadline) / 1_000_000n);
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(expiry - 1);
+        try {
+          captureReschedule = true;
+          deadline();
+          const retry = await Promise.race([
+            rescheduled.promise,
+            new Promise<null>((resolve) => setImmediate(() => resolve(null))),
+          ]);
+          expect(retry?.delay).toBe(1);
+          expect(abandonWrites).toBe(0);
+          timers.mockRestore();
+          clock.mockReturnValue(expiry);
+          retry!.fire();
+        } finally {
+          clock.mockRestore();
+        }
+      } else {
+        timers.mockRestore();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 900_001);
+        try {
+          deadline();
+        } finally {
+          clock.mockRestore();
+        }
       }
       const nextRequest = 'd'.repeat(64);
       const nextEffect = () =>
@@ -1157,7 +1275,9 @@ for (const [title, cases] of [
       } else {
         await vi.waitFor(() => expect(originalRejected).toBe(true), { timeout: 1_500 });
         await originalWaiter;
-        expect(abandonWrites).toBe(failure === 'retirementClean' ? 1 : 2);
+        expect(abandonWrites).toBe(
+          failure === 'retirementClean' || failure === 'retirementEarlyTimer' ? 1 : 2
+        );
         void nextEffect().catch(() => undefined);
       }
       expect(await poll()).toEqual({ status: 200, requestId: nextRequest });

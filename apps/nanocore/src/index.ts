@@ -226,6 +226,7 @@ const fileAdmission = new FileStorageAdmission(dataRoot, () => BigInt(readFileRe
 getControlStoreWorkerClient().setFileStorageAdmission(dataRoot, fileAdmission);
 const nanoHostSessionDispatch = createProductionNanoHostSessionDispatch({
   fileAdmission,
+  shutdownSignal: processShutdownAbort.signal,
   get coreDb() {
     return coreDb;
   },

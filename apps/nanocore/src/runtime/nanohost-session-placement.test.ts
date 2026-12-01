@@ -188,6 +188,10 @@ it.each([
   'review r2g raw local source',
   'review r2g raw foreign source',
   'review r2g raw direct foreign',
+  'review r2i cleanup bridge.close method',
+  'review r2i cleanup sandbox.delete method',
+  'review r2i cleanup bridge.close closure',
+  'review r2i cleanup sandbox.delete closure',
   'review r2f direct import bytes array',
   'review r2f direct import bytes buffer',
   'claim changes after enqueue',
@@ -434,6 +438,79 @@ it.each([
       },
       ...(change === 'missing' ? {} : { storageReservation: receipt }),
     };
+    if (change.startsWith('review r2i cleanup')) {
+      const runtime = nativeStorage.owner.readRuntimeTarget(targetId);
+      if (runtime.state !== 'ready' || !runtime.value)
+        throw new Error('Fixture RuntimeTarget is unavailable.');
+      const operation = change.includes('bridge.close') ? 'bridge.close' : 'sandbox.delete';
+      if (operation === 'sandbox.delete') {
+        await nativeStorage.owner.writeStorageAttachment(
+          { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
+          owner
+        );
+      }
+      const registered = nativeStorage.owner.read((db) =>
+        getWorkerStoragePlacement({ sqlite: db }, { createAttemptId: attempt.attemptId })
+      );
+      if (registered.state !== 'ready' || !registered.value)
+        throw new Error('Fixture placement is unavailable.');
+      const carriage = {
+        target: { ...runtime.value },
+        checks: 0,
+        admissions: [] as { kind: typeof operation; requestId: string }[],
+        assertCurrent() {
+          this.checks++;
+        },
+        admit(command: { kind: typeof operation; requestId: string }) {
+          this.admissions = [...this.admissions, command];
+        },
+      };
+      if (change.endsWith('closure')) {
+        carriage.assertCurrent = () => {
+          carriage.checks++;
+        };
+        carriage.admit = (command) => {
+          carriage.admissions.push(command);
+        };
+      }
+      const abort = new AbortController();
+      const requestId = prepared.requestId!;
+      const outcome = dispatch
+        .effect({
+          kind: operation,
+          requestId,
+          input: { placement: registered.value, sandboxId: registered.value.providerAddress },
+          cleanupCarriage: carriage,
+          signal: abort.signal,
+          beforeDelivery: () => () => {},
+        })
+        .then(
+          () => 'resolved',
+          () => 'rejected'
+        );
+      try {
+        carriage.target.targetId = 'replacement-target';
+        const command = await dispatch.poll(physical, operation);
+        const state = await Promise.race([
+          outcome,
+          new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+        ]);
+        expect({
+          commandId: command?.requestId,
+          checks: carriage.checks,
+          admissions: carriage.admissions,
+          state,
+        }).toEqual({
+          commandId: requestId,
+          checks: 1,
+          admissions: [{ kind: operation, requestId }],
+          state: 'pending',
+        });
+      } finally {
+        abort.abort();
+      }
+      return;
+    }
     const createResult = {
       requestId: prepared.requestId!,
       sandboxId: placement!.providerAddress,
