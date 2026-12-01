@@ -14,6 +14,7 @@ import {
 import { openUserDb } from './db.js';
 import { userDbPath } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
+import { readThreadReadReceiptByteSize } from './thread-read-membership-native.js';
 import { advanceThreadReadReceipt, readThreadReadReceipt } from './thread-read-receipts.js';
 
 const userId = 'usr_019a0000-0000-7000-8000-000000000001';
@@ -21,20 +22,46 @@ const workspaceId = 'ws_019a0000-0000-7000-8000-000000000002';
 const threadId = 'th_019a0000-0000-7000-8000-000000000003';
 const earlierItemId = 'it_019a0000-0000-5000-8000-000000000004';
 const laterItemId = 'it_019a0000-0000-5000-8000-000000000005';
+const otherItemId = 'it_019a0000-0000-5000-8000-000000000006';
+
+function receiptRows(userDb: ReturnType<typeof openUserDb>) {
+  return userDb.sqlite
+    .prepare(
+      `SELECT rowid AS rowid, workspace_id AS workspaceId, thread_id AS threadId,
+         item_id AS itemId, schema_version AS schemaVersion
+       FROM thread_read_receipts ORDER BY workspace_id, thread_id, item_id`
+    )
+    .all() as Array<{
+    rowid: number;
+    workspaceId: string;
+    threadId: string;
+    itemId: string;
+    schemaVersion: number;
+  }>;
+}
 
 describe('User-owned Thread read receipts', () => {
-  it('reads without advancing and retains the native union across devices and reopen', async () => {
+  it('stores indexed rows and returns a bounded empty acknowledgement across devices and reopen', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-thread-read-'));
     const firstDevice = openUserDb(dataRoot, userId);
     applyScopedMigrations(firstDevice);
     const secondDevice = openUserDb(dataRoot, userId);
+    const tableSql = firstDevice.sqlite
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'thread_read_receipts'"
+      )
+      .pluck()
+      .get() as string;
+    expect(tableSql).toContain('`item_id` text NOT NULL');
+    expect(tableSql).toContain('PRIMARY KEY (`workspace_id`, `thread_id`, `item_id`)');
+    expect(tableSql).not.toContain('item_ids_json');
 
     try {
       try {
         expect(readThreadReadReceipt(firstDevice, workspaceId, threadId)).toEqual([]);
         await expect(
           Promise.resolve(advanceThreadReadReceipt(firstDevice, workspaceId, threadId, []))
-        ).resolves.toEqual([]);
+        ).resolves.toBeUndefined();
         expect(firstDevice.sqlite.prepare('SELECT * FROM thread_read_receipts').all()).toEqual([]);
         const database = `user:${userDbPath(dataRoot, userId)}`;
         const content = new TextEncoder().encode(JSON.stringify([laterItemId]))
@@ -65,15 +92,10 @@ describe('User-owned Thread read receipts', () => {
           id: 0,
           status: 'ok' as const,
           operation: 'thread-read-membership' as const,
-          itemIds: [earlierItemId, laterItemId],
         };
         expect(isControlWorkerReply(nativeReply)).toBe(true);
-        expect(isControlWorkerReply({ ...nativeReply, itemIds: [laterItemId, laterItemId] })).toBe(
-          false
-        );
-        expect(
-          isControlWorkerReply({ ...nativeReply, itemIds: [laterItemId, earlierItemId] })
-        ).toBe(false);
+        expect(isControlWorkerReply({ ...nativeReply, itemIds: [] })).toBe(false);
+        expect(isControlWorkerReply({ ...nativeReply, itemIds: [laterItemId] })).toBe(false);
         const resumeNativeWrites =
           await getControlStoreWorkerClient().pauseForDataRootBackup(database);
         let settled = false;
@@ -92,18 +114,18 @@ describe('User-owned Thread read receipts', () => {
         } finally {
           resumeNativeWrites();
         }
-        await expect(firstAdvance).resolves.toEqual([laterItemId]);
+        await expect(firstAdvance).resolves.toBeUndefined();
         expect(readThreadReadReceipt(secondDevice, workspaceId, threadId)).toEqual([laterItemId]);
         await expect(
           Promise.resolve(
             advanceThreadReadReceipt(secondDevice, workspaceId, threadId, [earlierItemId])
           )
-        ).resolves.toEqual([earlierItemId, laterItemId]);
+        ).resolves.toBeUndefined();
         await expect(
           Promise.resolve(
             advanceThreadReadReceipt(firstDevice, workspaceId, threadId, [laterItemId])
           )
-        ).resolves.toEqual([earlierItemId, laterItemId]);
+        ).resolves.toBeUndefined();
         expect(
           readThreadReadReceipt(firstDevice, workspaceId, 'th_019a0000-0000-7000-8000-000000000006')
         ).toEqual([]);
@@ -125,10 +147,21 @@ describe('User-owned Thread read receipts', () => {
         ]);
         await expect(
           Promise.resolve(advanceThreadReadReceipt(reopened, workspaceId, threadId, []))
-        ).resolves.toEqual([earlierItemId, laterItemId]);
-        expect(
-          reopened.sqlite.prepare('SELECT count(*) AS count FROM thread_read_receipts').get()
-        ).toEqual({ count: 1 });
+        ).resolves.toBeUndefined();
+        expect(receiptRows(reopened)).toEqual([
+          expect.objectContaining({
+            workspaceId,
+            threadId,
+            itemId: earlierItemId,
+            schemaVersion: 1,
+          }),
+          expect.objectContaining({
+            workspaceId,
+            threadId,
+            itemId: laterItemId,
+            schemaVersion: 1,
+          }),
+        ]);
       } finally {
         await shutdownControlStoreWorkerClient();
         reopened.sqlite.close();
@@ -138,8 +171,8 @@ describe('User-owned Thread read receipts', () => {
     }
   });
 
-  it('writes v1 membership and reads it without changing the User database', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-thread-read-v1-'));
+  it('inserts selected identities idempotently without rewriting existing rows', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-thread-read-idempotent-'));
     const userDb = openUserDb(dataRoot, userId);
     try {
       applyScopedMigrations(userDb);
@@ -151,24 +184,18 @@ describe('User-owned Thread read receipts', () => {
             laterItemId,
           ])
         )
-      ).resolves.toEqual([earlierItemId, laterItemId]);
-      expect(
-        userDb.sqlite
-          .prepare(
-            'SELECT schema_version AS schemaVersion, item_ids_json FROM thread_read_receipts'
-          )
-          .get()
-      ).toEqual({
-        schemaVersion: 1,
-        item_ids_json: JSON.stringify([earlierItemId, laterItemId]),
-      });
-      const changes = userDb.sqlite.prepare('SELECT total_changes() AS count').get();
+      ).resolves.toBeUndefined();
+      const before = receiptRows(userDb);
+      expect(before).toHaveLength(2);
+      expect(before.map((row) => row.itemId)).toEqual([earlierItemId, laterItemId]);
 
-      expect(readThreadReadReceipt(userDb, workspaceId, threadId)).toEqual([
-        earlierItemId,
-        laterItemId,
-      ]);
-      expect(userDb.sqlite.prepare('SELECT total_changes() AS count').get()).toEqual(changes);
+      await expect(
+        Promise.resolve(advanceThreadReadReceipt(userDb, workspaceId, threadId, [laterItemId]))
+      ).resolves.toBeUndefined();
+      expect(receiptRows(userDb)).toEqual(before);
+      expect(readThreadReadReceiptByteSize(userDb, workspaceId, threadId)).toBe(
+        Buffer.byteLength(earlierItemId) + Buffer.byteLength(laterItemId)
+      );
     } finally {
       await shutdownControlStoreWorkerClient();
       userDb.sqlite.close();
@@ -176,20 +203,62 @@ describe('User-owned Thread read receipts', () => {
     }
   });
 
-  it('refuses an unknown version before decoding malformed membership without repair', async () => {
+  it('reads full Thread rows beyond one spread argument batch', () => {
+    const rowCount = 130000;
+    const rows = Array.from({ length: rowCount }, (_, index) => {
+      const first = index.toString(16).padStart(8, '0');
+      const last = index.toString(16).padStart(12, '0');
+      return { schemaVersion: 1, itemId: `it_${first}-0000-7000-8000-${last}` };
+    });
+    const userDb = {
+      sqlite: { prepare: () => ({ all: () => rows }) },
+    } as unknown as ReturnType<typeof openUserDb>;
+
+    const membership = readThreadReadReceipt(userDb, workspaceId, threadId);
+    expect(membership).toHaveLength(rowCount);
+    expect(membership[0]).toBe(rows[0]!.itemId);
+    expect(membership.at(-1)).toBe(rows.at(-1)!.itemId);
+  });
+
+  it('point-queries selected membership without decoding unrelated rows', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-thread-read-point-'));
+    const userDb = openUserDb(dataRoot, userId);
+    try {
+      applyScopedMigrations(userDb);
+      await advanceThreadReadReceipt(userDb, workspaceId, threadId, [earlierItemId, laterItemId]);
+      userDb.sqlite
+        .prepare(
+          'UPDATE thread_read_receipts SET schema_version = 2 WHERE workspace_id = ? AND thread_id = ? AND item_id = ?'
+        )
+        .run(workspaceId, threadId, laterItemId);
+
+      expect(readThreadReadReceipt(userDb, workspaceId, threadId, [earlierItemId])).toEqual([
+        earlierItemId,
+      ]);
+      expect(readThreadReadReceipt(userDb, workspaceId, threadId, [otherItemId])).toEqual([]);
+      expect(() => readThreadReadReceipt(userDb, workspaceId, threadId)).toThrow(
+        'Thread read receipt storage content is invalid'
+      );
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      userDb.sqlite.close();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses an unknown selected row version without repair', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-thread-read-version-'));
     const userDb = openUserDb(dataRoot, userId);
     try {
       applyScopedMigrations(userDb);
       await advanceThreadReadReceipt(userDb, workspaceId, threadId, [earlierItemId]);
-      expect(readThreadReadReceipt(userDb, workspaceId, threadId)).toEqual([earlierItemId]);
       userDb.sqlite
-        .prepare('UPDATE thread_read_receipts SET schema_version = 2, item_ids_json = ?')
-        .run('{');
+        .prepare('UPDATE thread_read_receipts SET schema_version = 2 WHERE item_id = ?')
+        .run(earlierItemId);
 
       let failure: unknown;
       try {
-        readThreadReadReceipt(userDb, workspaceId, threadId);
+        readThreadReadReceipt(userDb, workspaceId, threadId, [earlierItemId]);
       } catch (error) {
         failure = error;
       }
@@ -200,16 +269,12 @@ describe('User-owned Thread read receipts', () => {
       });
       await expect(
         Promise.resolve().then(() =>
-          advanceThreadReadReceipt(userDb, workspaceId, threadId, [laterItemId])
+          advanceThreadReadReceipt(userDb, workspaceId, threadId, [earlierItemId])
         )
       ).rejects.toThrow('Thread read receipt storage content is invalid');
-      expect(
-        userDb.sqlite
-          .prepare(
-            'SELECT schema_version AS schemaVersion, item_ids_json FROM thread_read_receipts'
-          )
-          .get()
-      ).toEqual({ schemaVersion: 2, item_ids_json: '{' });
+      expect(receiptRows(userDb)).toEqual([
+        expect.objectContaining({ itemId: earlierItemId, schemaVersion: 2 }),
+      ]);
     } finally {
       await shutdownControlStoreWorkerClient();
       userDb.sqlite.close();
@@ -217,7 +282,7 @@ describe('User-owned Thread read receipts', () => {
     }
   });
 
-  it('refuses invalid required content without repairing or replacing it', async () => {
+  it('refuses invalid required row content without repairing or replacing it', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-thread-read-invalid-'));
     const userDb = openUserDb(dataRoot, userId);
     applyScopedMigrations(userDb);
@@ -230,27 +295,18 @@ describe('User-owned Thread read receipts', () => {
       ).rejects.toThrow();
       expect(readThreadReadReceipt(userDb, workspaceId, threadId)).toEqual([earlierItemId]);
 
-      for (const invalidContent of [
-        '{',
-        '{}',
-        '[""]',
-        JSON.stringify([earlierItemId, earlierItemId]),
-      ]) {
-        userDb.sqlite
-          .prepare('UPDATE thread_read_receipts SET item_ids_json = ?')
-          .run(invalidContent);
-        expect(() => readThreadReadReceipt(userDb, workspaceId, threadId)).toThrow(
-          'Thread read receipt storage content is invalid'
-        );
-        await expect(
-          Promise.resolve().then(() =>
-            advanceThreadReadReceipt(userDb, workspaceId, threadId, [laterItemId])
-          )
-        ).rejects.toThrow('Thread read receipt storage content is invalid');
-        expect(
-          userDb.sqlite.prepare('SELECT item_ids_json FROM thread_read_receipts').get()
-        ).toEqual({ item_ids_json: invalidContent });
-      }
+      userDb.sqlite
+        .prepare(
+          'INSERT INTO thread_read_receipts (workspace_id, thread_id, item_id, schema_version) VALUES (?, ?, ?, ?)'
+        )
+        .run(workspaceId, threadId, 'not-an-item', 1);
+      expect(() => readThreadReadReceipt(userDb, workspaceId, threadId)).toThrow(
+        'Thread read receipt storage content is invalid'
+      );
+      expect(receiptRows(userDb)).toEqual([
+        expect.objectContaining({ itemId: earlierItemId, schemaVersion: 1 }),
+        expect.objectContaining({ itemId: 'not-an-item', schemaVersion: 1 }),
+      ]);
     } finally {
       await shutdownControlStoreWorkerClient();
       userDb.sqlite.close();

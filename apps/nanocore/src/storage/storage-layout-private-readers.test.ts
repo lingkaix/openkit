@@ -89,7 +89,7 @@ function facts(sqlite: Database.Database) {
       .all(),
     tables: sqlite.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").all(),
     receipts: sqlite
-      .prepare('SELECT * FROM thread_read_receipts ORDER BY workspace_id,thread_id')
+      .prepare('SELECT * FROM thread_read_receipts ORDER BY workspace_id,thread_id,item_id')
       .all(),
   };
 }
@@ -236,7 +236,7 @@ vi.mock('better-sqlite3', async (load) => {
           try {
             this.exec('SAVEPOINT layout_report_probe');
             try {
-              this.prepare("UPDATE thread_read_receipts SET item_ids_json='[]'").run();
+              this.prepare('UPDATE thread_read_receipts SET schema_version=schema_version').run();
             } catch (error) {
               row.dmlCode =
                 typeof error === 'object' && error !== null && 'code' in error
@@ -412,7 +412,7 @@ async function prepare() {
     expect.objectContaining({
       workspace_id: workspace.id,
       thread_id: thread.id,
-      item_ids_json: JSON.stringify([item.id]),
+      item_id: item.id,
     }),
   ]);
   await getControlStoreWorkerClient().close(database);
@@ -697,9 +697,9 @@ it('reports exact genuine committed User WAL through its private cut without cha
   } finally {
     reader.sqlite.close();
   }
-  expect(exact.receipts).toEqual([
-    expect.objectContaining({ item_ids_json: JSON.stringify([f.item.id, item.id].sort()) }),
-  ]);
+  expect(exact.receipts).toEqual(
+    [f.item.id, item.id].sort().map((itemId) => expect.objectContaining({ item_id: itemId }))
+  );
   const before = retainedFiles(f.path);
   arm(f);
   const response = await report(f);
@@ -806,7 +806,7 @@ it('acquires the actual report hold only after an original User ACK and releases
         (row) => row.userId === f.userId
       )?.userDb.appliedMigrations
     ).toEqual(f.migrations);
-    expect(await later).toEqual([f.item.id, item.id].sort());
+    expect(await later).toBeUndefined();
     expect(released).toBe(true);
     expect(observation.sourceConstructors).toEqual([]);
     expect(observation.handles).toHaveLength(1);
@@ -817,9 +817,9 @@ it('acquires the actual report hold only after an original User ACK and releases
       dmlCode: 'SQLITE_READONLY',
     });
     expect(observation.handles[0]!.facts).toMatchObject({
-      receipts: [
-        expect.objectContaining({ item_ids_json: JSON.stringify([f.item.id, item.id].sort()) }),
-      ],
+      receipts: [f.item.id, item.id]
+        .sort()
+        .map((itemId) => expect.objectContaining({ item_id: itemId })),
     });
     await finalShutdown();
     expect(existsSync(`${f.path}-wal`)).toBe(false);

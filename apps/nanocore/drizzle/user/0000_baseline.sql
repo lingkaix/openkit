@@ -17,9 +17,9 @@ CREATE TABLE `idempotency_requests` (
 CREATE TABLE `thread_read_receipts` (
   `workspace_id` text NOT NULL,
   `thread_id` text NOT NULL,
-  `item_ids_json` text NOT NULL,
+  `item_id` text NOT NULL,
   `schema_version` integer DEFAULT 1 NOT NULL,
-  PRIMARY KEY (`workspace_id`, `thread_id`)
+  PRIMARY KEY (`workspace_id`, `thread_id`, `item_id`)
 );
 
 --> statement-breakpoint

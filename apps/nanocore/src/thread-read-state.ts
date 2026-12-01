@@ -79,7 +79,7 @@ export async function readThreadReadState(owner: ThreadReadOwner & { itemIds: re
     const currentEligible = await selectedMessageItemIds(owner, selected, false);
     const state = projectReadState(
       currentEligible,
-      readThreadReadReceipt(db, owner.workspaceId, owner.threadId)
+      readThreadReadReceipt(db, owner.workspaceId, owner.threadId, currentEligible)
     );
     return { scope: 'window' as const, ...state };
   } finally {
@@ -150,8 +150,7 @@ export async function markThreadRead(
   );
   try {
     await revalidate();
-    // The existing native owner still returns the full retained union internally.
-    // Empty selections are reads there and never publish a membership row.
+    // The native acknowledgement covers only this bounded selection; empty selections publish no rows.
     await advanceThreadReadReceipt(db, owner.workspaceId, owner.threadId, selected, revalidate);
     return explicit
       ? { scope: 'window' as const, acknowledgedItemIds: selected }

@@ -411,7 +411,7 @@ function metadata(id: string): ControlSqlStatement[] {
   return [
     {
       mode: 'run',
-      sql: "INSERT INTO thread_read_receipts (workspace_id, thread_id, item_ids_json) VALUES ('fixture', ?, '[]')",
+      sql: "INSERT INTO thread_read_receipts (workspace_id, thread_id, item_id) VALUES ('fixture', ?, 'it_019a0000-0000-5000-8000-000000000099')",
       parameters: [id],
       expectChanges: 1,
     },
@@ -5125,7 +5125,7 @@ describe('typed global capture cut across native physical owners', () => {
         expect(queue.kind).toBe('queue');
         if (queue.kind !== 'queue')
           throw new Error('Core typed admission did not retain its queue entry.');
-        expect(await initialUser).toEqual([eligible[0]!.id]);
+        expect(await initialUser).toBeUndefined();
         expect(await initialWorkspace).toEqual(workspaceItems[0]);
         expect(
           requireSchedulerAdmissionEntry(f.coreDb, coreCommands[0]!.entry.queueEntryId)
@@ -5235,7 +5235,7 @@ describe('typed global capture cut across native physical owners', () => {
         expect(laterQueue.kind).toBe('queue');
         if (laterQueue.kind !== 'queue')
           throw new Error('Later Core admission failed after capture release.');
-        expect(await laterUser).toEqual(eligible.map((item) => item.id).sort());
+        expect(await laterUser).toBeUndefined();
         expect(await laterWorkspace).toEqual(workspaceItems[1]);
         expect(laterAcknowledged).toBe(3);
         expect(frames).toHaveLength(6);
@@ -5370,7 +5370,7 @@ describe('typed global capture cut across native physical owners', () => {
           (entry) => entry.path === `users/${f.userId}/db/user.sqlite`
         )
       ).toBe(false);
-      expect(await firstUser).toEqual([item.id]);
+      expect(await firstUser).toBeUndefined();
       expect(acknowledged).toBe(true);
       expect(
         posted.mock.calls.filter(

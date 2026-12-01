@@ -4885,13 +4885,12 @@ function flush(owner: OwnedDatabase): void {
             const userDb = nativeUserDb(owner, userId);
             const itemIds = request.preparedThreadReadItemIds;
             if (!itemIds) throw new ControlProductPreconditionError();
-            const stored = applyControlThreadReadReceipt(userDb, workspaceId, threadId, itemIds);
+            applyControlThreadReadReceipt(userDb, workspaceId, threadId, itemIds);
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,
               status: 'ok',
               operation: 'thread-read-membership',
-              itemIds: stored,
             };
           } else if (request.operation === 'vault') {
             if (

@@ -248,7 +248,7 @@ describe('bounded receipt public operation contract', () => {
     expect(await full()).toEqual(before);
   });
 
-  it('returns a bounded deduplicated display ACK, preserving native union across delayed devices', async () => {
+  it('returns a bounded deduplicated display ACK, preserving retained membership across delayed devices', async () => {
     const first = [eligible[12]!, eligible[10]!, eligible[12]!];
     const scans = observeHistory();
     expect(await body('thread.mark-read', first)).toEqual({

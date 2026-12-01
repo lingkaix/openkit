@@ -294,7 +294,7 @@ describe('shipped native worker bundle', () => {
     const statements: readonly ControlSqlStatement[] = [
       {
         mode: 'run',
-        sql: "INSERT INTO thread_read_receipts (workspace_id, thread_id, item_ids_json) VALUES ('fixture', 'bundled', '[]')",
+        sql: "INSERT INTO thread_read_receipts (workspace_id, thread_id, item_id) VALUES ('fixture', 'bundled', 'it_019a0000-0000-5000-8000-000000000099')",
         parameters: [],
         expectChanges: 1,
       },

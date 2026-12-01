@@ -10,6 +10,23 @@ import type { UserDb } from './db.js';
 import { THREAD_READ_RECEIPT_INVALID } from './thread-read-membership-codecs.js';
 
 const itemIdsSchema = ItemIdSchema.array();
+const selectedChunkSize = 200;
+
+type ReceiptRow = { schemaVersion: unknown; itemId: unknown };
+
+/** Decodes one exact retained membership row after its closed format marker. */
+function decodeReceiptRow(row: ReceiptRow): string {
+  return readRetainedV1(row, () => ItemIdSchema.parse(row.itemId));
+}
+
+/** Decodes rows in deterministic identity order and keeps malformed required content fail-closed. */
+function decodeReceiptRows(rows: readonly ReceiptRow[]): string[] {
+  try {
+    return rows.map((row) => decodeReceiptRow(row)).sort();
+  } catch (cause) {
+    throw new Error(THREAD_READ_RECEIPT_INVALID, { cause });
+  }
+}
 
 /** Metadata-only receipt preflight. The caller retains the same User transaction through decoding. */
 export function readThreadReadReceiptByteSize(
@@ -21,59 +38,81 @@ export function readThreadReadReceiptByteSize(
   ThreadIdSchema.parse(threadId);
   const row = userDb.sqlite
     .prepare(
-      'SELECT octet_length(item_ids_json) AS bytes FROM thread_read_receipts WHERE workspace_id=? AND thread_id=?'
+      `SELECT coalesce(sum(octet_length(item_id)), 0) AS bytes
+       FROM (
+         SELECT item_id FROM thread_read_receipts
+         WHERE workspace_id=? AND thread_id=? LIMIT 65538
+       )`
     )
     .get(workspaceId, threadId) as { bytes: number } | undefined;
   return row?.bytes ?? 0;
 }
 
 /**
- * Reads the User-owned set of recorded read message identities without advancing it.
- * Callers enforce current Workspace/Thread access and message eligibility.
+ * Reads the User-owned recorded read message identities without advancing them.
+ * A selection uses indexed point lookups for those exact Items; omitting it reads the Thread
+ * membership for callers whose contract requires that history. Callers enforce current
+ * Workspace/Thread access and message eligibility.
  *
  * @param userDb Existing database of the authenticated User.
  * @param workspaceId Workspace that contains the Thread.
  * @param threadId Thread whose read receipt is requested.
+ * @param itemIds Optional exact Item selection to point-query.
  * @returns Recorded Item membership in deterministic serialization order, or an empty set.
  * @throws When required receipt content is invalid or SQLite cannot read it.
  */
 export function readThreadReadReceipt(
   userDb: UserDb,
   workspaceId: string,
-  threadId: string
+  threadId: string,
+  itemIds?: readonly string[]
 ): string[] {
   WorkspaceIdSchema.parse(workspaceId);
   ThreadIdSchema.parse(threadId);
-  const row = userDb.sqlite
-    .prepare(
-      'SELECT schema_version AS schemaVersion, item_ids_json FROM thread_read_receipts WHERE workspace_id = ? AND thread_id = ?'
-    )
-    .get(workspaceId, threadId) as { schemaVersion: unknown; item_ids_json: string } | undefined;
-  if (!row) return [];
+  const selected =
+    itemIds === undefined ? undefined : [...new Set(itemIdsSchema.parse(itemIds))].sort();
+  if (selected?.length === 0) return [];
 
-  try {
-    return readRetainedV1(row, () => {
-      const itemIds = itemIdsSchema.parse(JSON.parse(row.item_ids_json));
-      if (new Set(itemIds).size !== itemIds.length) {
-        throw new Error('Receipt membership must be a set.');
-      }
-      return itemIds.sort();
-    });
-  } catch (cause) {
-    throw new Error(THREAD_READ_RECEIPT_INVALID, { cause });
+  if (selected === undefined)
+    return decodeReceiptRows(
+      userDb.sqlite
+        .prepare(
+          `SELECT schema_version AS schemaVersion, item_id AS itemId
+           FROM thread_read_receipts
+           WHERE workspace_id = ? AND thread_id = ?
+           ORDER BY item_id`
+        )
+        .all(workspaceId, threadId) as ReceiptRow[]
+    );
+
+  let rows: ReceiptRow[] = [];
+  for (let offset = 0; offset < selected.length; offset += selectedChunkSize) {
+    const chunk = selected.slice(offset, offset + selectedChunkSize);
+    rows = rows.concat(
+      userDb.sqlite
+        .prepare(
+          `SELECT schema_version AS schemaVersion, item_id AS itemId
+           FROM thread_read_receipts
+           WHERE workspace_id = ? AND thread_id = ?
+             AND item_id IN (${chunk.map(() => '?').join(',')})
+           ORDER BY item_id`
+        )
+        .all(workspaceId, threadId, ...chunk) as ReceiptRow[]
+    );
   }
+  return decodeReceiptRows(rows);
 }
 
 /**
- * Unions admitted read Item identities with the User-owned Thread receipt.
- * The native savepoint serializes devices before reading existing membership.
- * Identifier order is serialization only and has no chronological meaning.
+ * Inserts admitted read Item identities idempotently under the User-owned native transaction.
+ * The bridge acknowledges commit without returning membership. Identifier order is storage
+ * only and has no chronological meaning.
  *
  * @param userDb Existing database of the authenticated User.
  * @param workspaceId Workspace that contains the Thread.
  * @param threadId Thread whose receipt advances.
  * @param itemIds Eligible completed message identities validated by the caller.
- * @returns Stored union in deterministic serialization order.
+ * @returns Nothing; the FULL acknowledgement is the commit proof.
  * @throws When identifiers or required stored content are invalid, or SQLite fails.
  */
 export function applyControlThreadReadReceipt(
@@ -81,23 +120,24 @@ export function applyControlThreadReadReceipt(
   workspaceId: string,
   threadId: string,
   itemIds: readonly string[]
-): string[] {
+): void {
   assertControlProductWriter(userDb.sqlite);
-  const observedItemIds = itemIdsSchema.parse(itemIds);
-  if (observedItemIds.length === 0) {
-    return readThreadReadReceipt(userDb, workspaceId, threadId);
-  }
+  WorkspaceIdSchema.parse(workspaceId);
+  ThreadIdSchema.parse(threadId);
+  const selected = [...new Set(itemIdsSchema.parse(itemIds))].sort();
+  if (selected.length === 0) return;
 
-  const previous = readThreadReadReceipt(userDb, workspaceId, threadId);
-  const union = [...new Set([...previous, ...observedItemIds])].sort();
-  if (union.length !== previous.length) {
-    userDb.sqlite
-      .prepare(
-        `INSERT INTO thread_read_receipts (workspace_id, thread_id, schema_version, item_ids_json)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT (workspace_id, thread_id) DO UPDATE SET schema_version = excluded.schema_version, item_ids_json = excluded.item_ids_json`
-      )
-      .run(workspaceId, threadId, writeRetainedV1({}).schemaVersion, JSON.stringify(union));
-  }
-  return union;
+  const insert = userDb.sqlite.prepare(
+    `INSERT OR IGNORE INTO thread_read_receipts (workspace_id, thread_id, item_id, schema_version)
+     VALUES (?, ?, ?, ?)`
+  );
+  const schemaVersion = writeRetainedV1({}).schemaVersion;
+  for (const itemId of selected) insert.run(workspaceId, threadId, itemId, schemaVersion);
+
+  const stored = readThreadReadReceipt(userDb, workspaceId, threadId, selected);
+  if (
+    stored.length !== selected.length ||
+    stored.some((itemId, index) => itemId !== selected[index])
+  )
+    throw new Error(THREAD_READ_RECEIPT_INVALID);
 }

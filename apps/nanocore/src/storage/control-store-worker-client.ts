@@ -6690,11 +6690,8 @@ class ControlStoreWorkerClient {
     return (reply as Extract<Success, { operation: 'project-cleanup' }>).result;
   }
 
-  /** Returns the exact native User-owned union only after its covering FULL commit. */
-  async threadReadMembership(
-    database: string,
-    input: ControlThreadReadMembership
-  ): Promise<string[]> {
+  /** Acknowledges the User-owned selection only after its covering FULL commit. */
+  async threadReadMembership(database: string, input: ControlThreadReadMembership): Promise<void> {
     return this.runOperation(
       async () => {
         const json = JSON.stringify(input.itemIds);
@@ -6705,11 +6702,10 @@ class ControlStoreWorkerClient {
           byteLength: Buffer.byteLength(json),
         };
         try {
-          const reply = await this.request(
-            { operation: 'thread-read-membership', database, input: wire },
-            [json]
-          );
-          return (reply as Extract<Success, { operation: 'thread-read-membership' }>).itemIds;
+          await this.request({ operation: 'thread-read-membership', database, input: wire }, [
+            json,
+          ]);
+          return undefined;
         } catch (error) {
           if (
             error instanceof ControlStoreWorkerError &&

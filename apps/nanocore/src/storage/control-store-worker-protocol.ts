@@ -341,7 +341,6 @@ import {
   type ControlThreadReadMembershipWire,
   ControlThreadReadMembershipWireSchema,
   THREAD_READ_RECEIPT_INVALID,
-  ThreadReadMembershipResultSchema,
 } from './thread-read-membership-codecs.js';
 import {
   type ControlVaultInput,
@@ -2385,11 +2384,7 @@ export type ControlWorkerReply = {
       readonly operation: 'provenance';
       readonly result: z.infer<typeof ControlProvenanceResultSchema>;
     }
-  | {
-      readonly status: 'ok';
-      readonly operation: 'thread-read-membership';
-      readonly itemIds: string[];
-    }
+  | { readonly status: 'ok'; readonly operation: 'thread-read-membership' }
   | {
       readonly status: 'ok';
       readonly operation: 'evaluation-candidate';
@@ -2973,7 +2968,7 @@ export function isControlWorkerReply(value: unknown): value is ControlWorkerRepl
       ControlAppResultSchema.safeParse(reply.result).success
     );
   if (reply.operation === 'thread-read-membership')
-    return ThreadReadMembershipResultSchema.safeParse(reply.itemIds).success;
+    return exactFields(reply, ['version', 'id', 'status', 'operation']);
   if (reply.operation === 'generative-presentation')
     return typeof reply.presentationId === 'string';
   if (reply.operation === 'provenance')
