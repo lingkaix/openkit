@@ -131,6 +131,7 @@ it.each([
   'probe same Epoch completion on successor',
   'r2d cold consumer retry across poll',
   'r2d failed receipt retry across poll',
+  'review r2e carriage read outage across poll',
   'r2d undecodable original across poll',
   'r2d joined receipt across poll',
   'r2d joined receipt changed scope',
@@ -174,6 +175,8 @@ it.each([
   'wrong address',
   'wrong namespace',
   'ambiguous census',
+  'review r2e queued input copy',
+  'review r2e queued reservation copy',
   'claim changes after enqueue',
 ] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
@@ -421,11 +424,56 @@ it.each([
       providerNativeId: 'native-id',
       storage,
     };
+    if (
+      change === 'review r2e queued input copy' ||
+      change === 'review r2e queued reservation copy'
+    ) {
+      const copy = { ...placement! };
+      const acknowledgement = {
+        ...request.storageReservation,
+        binding: { ...request.storageReservation.binding },
+      };
+      const abort = new AbortController();
+      const queued = dispatch.effect({
+        ...request,
+        input: { ...request.input, placement: copy },
+        storageReservation: acknowledgement,
+        signal: abort.signal,
+        beforeDelivery: () => () => {},
+      });
+      const ended = queued.then(
+        () => 1,
+        () => 2
+      );
+      try {
+        if (change === 'review r2e queued input copy')
+          copy.createDeadline = new Date(Date.parse(copy.createDeadline) + 1).toISOString();
+        else acknowledgement.binding.attachmentGeneration++;
+        const cmd = await dispatch.poll(physical, 'sandbox.create');
+        const row = nativeStorage.owner.read((db) =>
+          getWorkerStoragePlacement({ sqlite: db }, { createAttemptId: attempt.attemptId })
+        );
+        const original = Number(
+          row.state === 'ready' &&
+            row.value?.createDeadline === placement!.createDeadline &&
+            row.value?.writerGeneration === placement!.writerGeneration
+        );
+        const state = await Promise.race([
+          ended,
+          new Promise<number>((r) => setImmediate(() => r(0))),
+        ]);
+        expect([Number(cmd !== null), original, state].join(',')).toBe('1,1,0');
+      } finally {
+        abort.abort();
+      }
+      return;
+    }
     const resultOnlyCreateCase = [
       'probe settling same connection poll',
       'probe same Epoch completion on successor',
       'r2d cold consumer retry across poll',
       'r2d failed receipt retry across poll',
+      'review r2e carriage read outage across poll',
       'r2d undecodable original across poll',
       'r2d joined receipt across poll',
       'r2d joined receipt changed scope',
@@ -604,6 +652,29 @@ it.each([
             );
           expect([invalid, firstCalls, valid, consumeResult.mock.calls.length].join(',')).toBe(
             '409,0,204,1'
+          );
+          return;
+        }
+        if (change === 'review r2e carriage read outage across poll') {
+          const submit = () =>
+            recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult).then(
+              () => 204,
+              (e) => e.status ?? 0
+            );
+          const outage = vi
+            .spyOn(nativeStorage.owner, 'readRuntimeTarget')
+            .mockImplementationOnce(() => {
+              throw new Error('temporary storage read outage');
+            });
+          const first = await submit();
+          outage.mockRestore();
+          const polled = await recoveredDispatch.poll(physical, 'storage.inspect').then(
+            (cmd) => (cmd ? 200 : 204),
+            (e) => e.status ?? 0
+          );
+          const second = await submit();
+          expect([first, polled, second, consumeResult.mock.calls.length].join(',')).toBe(
+            '503,204,204,1'
           );
           return;
         }

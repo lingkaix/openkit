@@ -28,6 +28,8 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import { FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
+import * as journalOwner from '../runtime/core-journal-owner.js';
+import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
 import { commandInputHash, IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
 import {
   createNanoHostSessionDispatch,
@@ -853,9 +855,19 @@ describe('E7 environment refusal native evidence', () => {
   );
 });
 
-it.each(['healthy', 'administrator', 'privateHome'] as const)(
-  'r2d preparation reader outage across image poll: %s',
-  async (failure) => {
+const operationalImageCases = [
+  'healthy',
+  'callbackException',
+  'journalRecovery',
+  'journalRetry',
+  'journalCleanControl',
+] as const;
+
+for (const [title, cases] of [
+  ['r2d preparation reader outage across image poll', ['healthy', 'administrator', 'privateHome']],
+  ['review r2e operational image', operationalImageCases],
+] as const) {
+  it.each(cases)(`${title}: %s`, async (failure) => {
     const original = await createFixture();
     const { coreDb, dataRoot } = original;
     const storage = await openAdmittedTestNanoHost(coreDb);
@@ -929,7 +941,7 @@ it.each(['healthy', 'administrator', 'privateHome'] as const)(
     const afterJournal = Promise.withResolvers<void>();
     let arm = false;
     let outages = 0;
-    if (failure !== 'healthy') {
+    if (failure === 'administrator' || failure === 'privateHome') {
       Object.defineProperty(original.state, failure, {
         get() {
           if (arm) {
@@ -941,11 +953,41 @@ it.each(['healthy', 'administrator', 'privateHome'] as const)(
         },
       });
     }
+    const retire =
+      failure === 'journalRecovery' ||
+      failure === 'journalRetry' ||
+      failure === 'journalCleanControl';
+    const publish = journalOwner.publishCoreJournal;
+    type Abandon = Extract<Parameters<typeof publish>[1], { kind: 'image-abandon' }>;
+    let refusedCleanup: Abandon | undefined;
+    let journalWrites = 0;
+    if (retire) {
+      const writer = vi
+        .spyOn(journalOwner, 'publishCoreJournal')
+        .mockImplementation(async (...args) => {
+          const input = args[1];
+          if (input.kind === 'image-abandon') {
+            journalWrites += 1;
+            if (failure !== 'journalCleanControl' && !refusedCleanup) {
+              refusedCleanup = input;
+              throw Object.assign(new Error('journal unavailable'), { status: 503 });
+            }
+          }
+          return publish(...args);
+        });
+      onTestFinished(() => writer.mockRestore());
+    }
     vi.mocked(original.runtimeEffects.prepareImage).mockImplementationOnce((request) => {
       let reads = 0;
       return effects.prepareImage({
         ...request,
         authorize: () => {
+          if (arm && (failure === 'callbackException' || retire)) {
+            arm = false;
+            outages += 1;
+            if (failure === 'callbackException') throw new Error('temporary reader failure');
+            original.state.privateHome = false;
+          }
           const result = request.authorize();
           if (++reads === 3) afterJournal.resolve();
           return result;
@@ -989,6 +1031,51 @@ it.each(['healthy', 'administrator', 'privateHome'] as const)(
     };
     arm = failure !== 'healthy';
     const first = await poll();
+    if (retire) {
+      if (failure === 'journalRecovery') {
+        expect(refusedCleanup?.accepted).toBe(false);
+        await publish(coreDb, refusedCleanup!);
+        expect(readExecutionJournalInvocation(coreDb, refusedCleanup!.ref).state).not.toBe(
+          'intent'
+        );
+      }
+      const recovered = await poll();
+      const nextRequest = 'c'.repeat(64);
+      const nextWaiter = dispatch.effect({
+        kind: 'image.acquire',
+        input: { imageReference: 'example:latest' },
+        requestId: nextRequest,
+        beforeDelivery: () => () => {},
+      });
+      const nextState = nextWaiter.then(
+        () => 'settled',
+        () => 'rejected'
+      );
+      const next = await poll();
+      const nextDisposition = await Promise.race([
+        nextState,
+        new Promise((resolve) => setImmediate(() => resolve('pending'))),
+      ]);
+      await Promise.race([result, new Promise((resolve) => setTimeout(resolve, 250))]);
+      expect([
+        first.status,
+        recovered.status,
+        next.status,
+        next.requestId,
+        nextDisposition,
+        waiter,
+        journalWrites,
+      ]).toEqual([
+        failure === 'journalCleanControl' ? 204 : 503,
+        204,
+        200,
+        nextRequest,
+        'pending',
+        'rejected',
+        failure === 'journalRetry' ? 2 : 1,
+      ]);
+      return;
+    }
     const second = await poll();
     await new Promise((resolve) => setImmediate(resolve));
     expect([
@@ -1003,5 +1090,5 @@ it.each(['healthy', 'administrator', 'privateHome'] as const)(
         ? [200, true, 204, false, 'pending', 0]
         : [503, false, 200, true, 'pending', 1]
     );
-  }
-);
+  });
+}
