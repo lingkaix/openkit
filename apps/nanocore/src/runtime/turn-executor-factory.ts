@@ -323,7 +323,6 @@ import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
   authorizeAttachedWorkerStorageReplacement,
-  bindWorkerStoragePlacementNativeId,
   createAndReserveWorkerStorageAttachment,
   getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
@@ -1407,18 +1406,10 @@ export function prepareRuntimeFileCarriage(
   };
 }
 
-/** Types the exact A2 C1 read until its paired exports arrive (#951); replace on pairing. This supplies no implementation or fallback. */
-type FirstCreateProviderDispatch = NanoHostSessionDispatch & {
-  readAcceptedProviderReadiness(
-    target: Pick<
-      AdmittedWorkerStorageAttachment['target'],
-      'identityId' | 'deploymentId' | 'targetId' | 'connectionGeneration'
-    > & { readonly physicalEpoch: string }
-  ): Pick<
-    NonNullable<AdmittedWorkerStorageAttachment['placement']>,
-    'providerGatewayRef' | 'providerWorkspace' | 'providerMappingVersion' | 'createPrincipalRef'
-  > & { readonly assertCurrent: () => void };
-};
+/** The existing Native activation input owns the exact successful Create evidence shape. */
+type WorkerStorageCreateSuccess = NonNullable<
+  Parameters<typeof activateWorkerStorageAttachment>[1]['createSuccess']
+>;
 
 /** NanoHost-backed effect boundary used by the sole production turn executor. */
 class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
@@ -5924,7 +5915,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           originPhysicalEpoch,
           authorizeContributor
         );
-        const dispatch = this.sessionDispatch as FirstCreateProviderDispatch | undefined;
+        const dispatch = this.sessionDispatch;
         if (!attachment || typeof dispatch?.readAcceptedProviderReadiness !== 'function')
           this.unavailableNanoHostRuntime();
         const acceptedProvider = dispatch.readAcceptedProviderReadiness({
@@ -6153,54 +6144,68 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const assertCurrent = preparedCreate.assertCurrent;
       if (!request?.input || !facts || !assertCurrent || !createPlacement || !attachment)
         this.unavailableNanoHostRuntime();
+      const placement = createPlacement;
+      const storageOwner = attachment;
       let sandboxResult: Record<string, unknown>;
-      let attachmentTargets: WorkerStorageTarget[];
+      let attachedStorage: WorkerStorageBinding | undefined;
       try {
         assertCurrent();
         sandboxResult = await this.effect(identity, attemptId, 'sandbox.create', request.input, {
-          placement: createPlacement,
+          placement,
           storageReservation: preparedCreate.storageReservation,
-          owner: attachment,
           assertCurrent,
-        });
-        attachmentTargets = requireNanoHostSandboxStorageProof(
-          sandboxResult,
-          request.input.storage as WorkerStorageReservationProjection
-        );
-      } catch (error) {
-        await markWorkerStorageAttachmentUnknown(
-          this.coreDb,
-          {
-            attachmentGeneration: storageBinding.attachmentGeneration,
-            expectedRevision: storageBinding.revision,
-            storageRef: storageBinding.storageRef,
+          activate: async (createSuccess, targets) => {
+            this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch);
+            attachedStorage = await activateWorkerStorageAttachment(
+              this.coreDb,
+              {
+                attachmentGeneration: storageBinding.attachmentGeneration,
+                expectedRevision: storageBinding.revision,
+                // FULL committed this exact original reference; activation cannot recompute one.
+                sandboxBindingRef: facts.projection.sandboxBindingRef,
+                storageRef: storageBinding.storageRef,
+                targets,
+                createSuccess,
+              },
+              storageOwner
+            );
           },
-          this.storageTransitionWriter()
-        );
+        });
+      } catch (error) {
+        // Refusal or an unknown ACK gives no live-partial cleanup authority. Keep the original held.
+        if (attachedStorage) throw error;
+        const observed = storageBinding;
+        try {
+          await markWorkerStorageAttachmentUnknown(
+            this.coreDb,
+            {
+              attachmentGeneration: observed.attachmentGeneration,
+              expectedRevision: observed.revision,
+              storageRef: observed.storageRef,
+            },
+            this.storageTransitionWriter()
+          );
+        } catch (fenceError) {
+          // An unacknowledged activation may already have changed the revision. Do not retry on readback.
+          throw new AggregateError(
+            [error, fenceError],
+            'Original Create attachment could not be fenced.',
+            { cause: error }
+          );
+        }
         throw error;
       }
+      if (!attachedStorage) this.unavailableNanoHostRuntime();
       this.livePartialMaterializations.set(identity.packageSnapshotId, {
         attachmentGeneration: storageBinding.attachmentGeneration,
         deleteDispatched: false,
         expectedRevision: storageBinding.revision,
-        attemptId: attemptId,
+        attemptId,
         originPhysicalEpoch,
-        sandboxId: createPlacement.providerAddress,
+        sandboxId: placement.providerAddress,
         storageRef: storageBinding.storageRef,
       });
       this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch);
-      const attachedStorage = await activateWorkerStorageAttachment(
-        this.coreDb,
-        {
-          attachmentGeneration: storageBinding.attachmentGeneration,
-          expectedRevision: storageBinding.revision,
-          // FULL committed this exact original reference; activation must not allocate or recompute one.
-          sandboxBindingRef: facts.projection.sandboxBindingRef,
-          storageRef: storageBinding.storageRef,
-          targets: attachmentTargets,
-        },
-        attachment
-      );
       sharedSandbox = {
         bridgeOpen: false,
         providerComparisonValues: {},
@@ -9638,8 +9643,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       | {
           readonly placement: WorkerStoragePlacementRecord;
           readonly storageReservation: WorkerStorageReservationAcknowledgement | undefined;
-          readonly owner: AdmittedWorkerStorageAttachment;
           readonly assertCurrent: () => void;
+          readonly activate: (
+            success: WorkerStorageCreateSuccess,
+            targets: readonly WorkerStorageTarget[]
+          ) => Promise<void>;
         },
     signal?: AbortSignal,
     predecessor?: ExecutionCandidate,
@@ -9729,6 +9737,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           operationId: request.requestId!,
         })
       : null;
+    const acceptRecordedEffect = async () => {
+      if (recorded)
+        await acceptSchedulerExecutionObservation(this.coreDb, {
+          ...schedulerExecutionCorrelation(recorded),
+          disposition: 'accepted',
+          execution: 'pending',
+          fenceRef: null,
+          outcomeRef: null,
+        });
+    };
     assertCreateCurrent();
     const readCleanupTarget = () =>
       operation === 'bridge.close' || operation === 'sandbox.delete'
@@ -10033,7 +10051,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     };
     let fingerprint: string | undefined;
     let consumption: Promise<void> | undefined;
-    let nativeIdBinding: Promise<WorkerStoragePlacementRecord> | undefined;
+    let createActivation: { connectionGeneration: number; acknowledged: Promise<void> } | undefined;
     let consumeIntent: ExecutionJournalIntent | undefined;
     const checkDeleteResult = (value: Readonly<Record<string, unknown>>) => {
       if (
@@ -10043,7 +10061,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         throw new Error('NanoHost cleanup result contradicts its original delete command.');
     };
-    const consumeResult = async (value: Readonly<Record<string, unknown>>) => {
+    const consumeResult: NonNullable<NanoHostSessionEffectRequest['consumeResult']> = async (
+      value,
+      context
+    ) => {
+      let targets: readonly WorkerStorageTarget[] | undefined;
       if (value.failureCode !== 'effect_failed') {
         // A mismatched Create result proves neither success nor absence of an effect.
         if (originalCreate) {
@@ -10052,7 +10074,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               'storage_fenced',
               'NanoHost Create result does not match its original placement address.'
             );
-          requireNanoHostSandboxStorageProof(
+          targets = requireNanoHostSandboxStorageProof(
             value,
             input.storage as WorkerStorageReservationProjection
           );
@@ -10086,16 +10108,45 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const outputRefs = [actual, ...(candidateDigest === undefined ? [] : [candidateDigest])];
       if (fingerprint !== undefined && fingerprint !== actual)
         throw new Error('NanoHost fixed-effect result replay conflicts with its original receipt.');
-      fingerprint = actual;
-      // The retained result can repeat even if a later journal ACK fails. Bind the original only once.
-      if (originalCreate && typeof providerNativeId === 'string') {
-        nativeIdBinding ??= bindWorkerStoragePlacementNativeId(
-          this.coreDb,
-          { original: originalCreate.placement, providerNativeId },
-          originalCreate.owner
-        );
-        await nativeIdBinding;
+      if (originalCreate && targets && typeof providerNativeId === 'string') {
+        if (!createActivation) {
+          if (!context)
+            throw new WorkerStorageBindingError(
+              'storage_fenced',
+              'Original Create activation requires its authenticated result connection.'
+            );
+          const { connectionGeneration } = context;
+          const result = {
+            sandboxId: requireNanoHostResultString(value, 'sandboxId'),
+            state: requireNanoHostResultString(value, 'state'),
+            providerNativeId,
+            storage: value.storage as WorkerStorageCreateSuccess['result']['storage'],
+          };
+          createActivation = {
+            connectionGeneration,
+            acknowledged: (async () => {
+              // The authenticated callback proves dispatch acceptance, not activation or Turn success.
+              // Leave the original attempt's current audience check in place for the Native writer.
+              await acceptRecordedEffect();
+              await originalCreate.activate(
+                { original: originalCreate.placement, connectionGeneration, result },
+                targets
+              );
+            })(),
+          };
+        } else if (
+          context &&
+          context.connectionGeneration !== createActivation.connectionGeneration
+        ) {
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'Original Create result replay changed its authenticated connection.'
+          );
+        }
       }
+      fingerprint = actual;
+      // Only the authenticated callback can begin activation. An identical return or replay joins its FULL ACK.
+      if (createActivation) await createActivation.acknowledged;
       consumption ??= (async () => {
         const outcome = value.failureCode === 'effect_failed' ? 'failed' : 'completed';
         if (!workspaceScope) {
@@ -10202,14 +10253,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         sandboxBindingRef: cleanupTarget.sandboxBindingRef,
         originPhysicalEpoch,
       });
-    if (recorded)
-      await acceptSchedulerExecutionObservation(this.coreDb, {
-        ...schedulerExecutionCorrelation(recorded),
-        disposition: 'accepted',
-        execution: 'pending',
-        fenceRef: null,
-        outcomeRef: null,
-      });
+    if (!createActivation) await acceptRecordedEffect();
     return result;
   }
 

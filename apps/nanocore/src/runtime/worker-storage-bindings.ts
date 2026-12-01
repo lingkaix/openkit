@@ -494,6 +494,10 @@ export async function activateWorkerStorageAttachment(
   coreDb: CoreDb,
   input: {
     readonly attachmentGeneration: number;
+    /** Only the original Create consumer supplies this evidence; Native decides whether to promote. */
+    readonly createSuccess?: NonNullable<
+      Extract<WorkerStorageAttachmentCommand, { kind: 'activate' }>['createSuccess']
+    >;
     readonly expectedRevision: number;
     readonly now?: string;
     readonly sandboxBindingRef: string;
