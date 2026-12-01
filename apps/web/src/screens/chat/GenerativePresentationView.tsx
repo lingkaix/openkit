@@ -3,12 +3,19 @@ import { A2uiSurface } from '@a2ui/react/v0_9';
 import { MessageProcessor } from '@a2ui/web_core/v0_9';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { workspaceIdForOwner } from '@openkit/protocol';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { nativeGenerativeCatalog } from '../../generative/native-catalog';
 import type { GenerativeTextSource } from '../../generative/source-groups';
-import { Card, InlineAlert, ItemCard } from '../../primitives';
+import {
+  Card,
+  InlineAlert,
+  ItemCard,
+  isObservedAccessDenied,
+  ObservedState,
+  useObservedQuery,
+} from '../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import type { ThreadItem } from './data';
 
@@ -19,13 +26,6 @@ type GenerativeUiReferenceItem = Extract<ThreadItem, { type: 'generative-ui-refe
 type NativeSurface = NonNullable<
   ReturnType<MessageProcessor<ReactComponentImplementation>['model']['getSurface']>
 >;
-
-interface LiveObservation {
-  messages: unknown[];
-  observedAt: string;
-  historical: boolean;
-  refreshUnavailable?: boolean;
-}
 
 /**
  * Renders one published native A2UI presentation inside a Thread.
@@ -41,25 +41,36 @@ export function GenerativePresentationView({
   source?: GenerativeTextSource;
 }) {
   const client = useCoreClient();
+  const queryClient = useQueryClient();
   const itemWorkspaceId = item.owner.kind === 'workspace' ? item.owner.workspaceId : null;
-  const query = useQuery({
-    queryKey: ['generative-presentation', itemWorkspaceId, item.presentationId],
-    enabled: itemWorkspaceId !== null,
-    queryFn: () =>
-      client.operations['generative-ui.get']({
-        workspaceId: itemWorkspaceId as string,
-        presentationId: item.presentationId,
-      }),
-  });
-  const [observation, setObservation] = useState<LiveObservation | null>(null);
+  const presentationKey = ['generative-presentation', itemWorkspaceId, item.presentationId];
+  const [refreshed, setRefreshed] = useState(false);
+  const [refreshError, setRefreshError] = useState<Error | null>(null);
+  const [submitDenial, setSubmitDenial] = useState<Error | null>(null);
+  const query = useObservedQuery(
+    {
+      queryKey: presentationKey,
+      enabled: itemWorkspaceId !== null,
+      queryFn: () =>
+        client.operations['generative-ui.get']({
+          workspaceId: itemWorkspaceId as string,
+          presentationId: item.presentationId,
+        }),
+      retry: false,
+    },
+    {
+      staleAfterMs: 60_000,
+      observedAt: (presentation) => presentation.observedAt,
+      externalError: submitDenial ?? refreshError,
+    }
+  );
   const [conflict, setConflict] = useState<string | null>(null);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
   const submitRequestId = useRef<string | null>(null);
   const draft = useRef<Record<string, string | boolean>>({});
   const [hasDraft, setHasDraft] = useState(false);
-  const messages = observation?.messages ?? query.data?.messages ?? [];
-  const observedAt = observation?.observedAt ?? query.data?.observedAt;
-  const historical = observation?.historical ?? true;
+  const presentation = query.kind === 'observed' ? query.data : undefined;
+  const messages = presentation?.messages ?? [];
+  const historical = !refreshed;
 
   const refresh = useMutation({
     mutationFn: async (event: { name: string; surfaceId: string; sourceComponentId: string }) =>
@@ -72,15 +83,19 @@ export function GenerativePresentationView({
     onSuccess: (result) => {
       draft.current = readDraft(surface, messages);
       setRefreshError(null);
-      setObservation({
-        messages: [...messages.slice(0, 2), ...result.messages],
-        observedAt: result.observedAt,
-        historical: false,
-        refreshUnavailable: result.refreshUnavailable,
-      });
+      setRefreshed(true);
+      if (presentation) {
+        queryClient.setQueryData(presentationKey, {
+          ...presentation,
+          messages: [...messages.slice(0, 2), ...result.messages],
+          observedAt: result.observedAt,
+        });
+      }
     },
     onError: (error) => {
-      setRefreshError(error instanceof Error ? error.message : 'The view could not be refreshed.');
+      setRefreshError(
+        error instanceof Error ? error : new Error('The view could not be refreshed.')
+      );
     },
   });
   const submit = useMutation({
@@ -108,18 +123,24 @@ export function GenerativePresentationView({
     onSuccess: (result, submitted) => {
       draft.current = readDraft(surface, messages, submitted.context.values);
       setConflict(null);
+      setSubmitDenial(null);
       submitRequestId.current = null;
-      setObservation({
-        messages: [...messages.slice(0, 2), ...result.messages],
-        observedAt: result.observedAt,
-        historical: false,
-        refreshUnavailable: result.refreshUnavailable,
-      });
+      setRefreshed(true);
+      if (presentation) {
+        queryClient.setQueryData(presentationKey, {
+          ...presentation,
+          messages: [...messages.slice(0, 2), ...result.messages],
+          observedAt: result.observedAt,
+        });
+      }
     },
     onError: (error) => {
       if (error instanceof ApiCallError && error.code !== null) {
         submitRequestId.current = null;
       }
+      setSubmitDenial(
+        error instanceof ApiCallError && isObservedAccessDenied(error) ? error : null
+      );
       setConflict(error instanceof Error ? error.message : 'The record could not be updated.');
     },
   });
@@ -138,7 +159,7 @@ export function GenerativePresentationView({
     if (!surfaceId) {
       return;
     }
-    const admitted = query.data?.actions.find((candidate) => candidate.name === action.name);
+    const admitted = presentation?.actions.find((candidate) => candidate.name === action.name);
     if (!admitted) {
       return;
     }
@@ -189,21 +210,10 @@ export function GenerativePresentationView({
     return () => subscription.unsubscribe();
   }, [surface, messages]);
 
-  useEffect(() => {
-    if (!query.data || observation) {
-      return;
-    }
-    setObservation({
-      messages: query.data.messages,
-      observedAt: query.data.observedAt,
-      historical: true,
-    });
-  }, [observation, query.data]);
-
-  if (query.isPending) {
+  if (query.kind === 'loading') {
     return <ItemCard kind="neutral" title={item.title} meta="Loading generated view" />;
   }
-  if (query.isError || !query.data || !surface) {
+  if (query.kind !== 'observed' || !presentation || !surface) {
     const plain = source
       ? source.type === 'assistant-message'
         ? source.text
@@ -224,13 +234,16 @@ export function GenerativePresentationView({
         Generated view
       </div>
       <div className="flex flex-col gap-3 p-4">
-        <p className="text-xs text-fg-muted">
-          {historical ? 'Historical' : 'Current'}
-          {observedAt ? ` · ${observedAt}` : ''}
-          {observation?.refreshUnavailable ? ' · source unavailable' : ''}
-        </p>
+        <div className="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
+          <span>{historical ? 'Historical' : 'Refreshed'}</span>
+          <ObservedState
+            observedAt={query.observedAt}
+            retained={query.retained}
+            staleAfterMs={60_000}
+          />
+        </div>
         {hasDraft ? <p className="text-xs text-fg-muted">Unsaved changes</p> : null}
-        {refreshError ? <InlineAlert message={refreshError} /> : null}
+        {refreshError ? <InlineAlert message="The view could not be refreshed." /> : null}
         {conflict ? <InlineAlert message={conflict} /> : null}
         <A2uiSurface surface={surface} />
         {source ? (

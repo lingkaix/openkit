@@ -1,10 +1,20 @@
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { useQuery } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { useCoreClient } from '../../app/core-client';
-import { Button, Card, EmptyState, InlineAlert, Skeleton, StatusLight } from '../../primitives';
+import {
+  Button,
+  Card,
+  EmptyState,
+  InlineAlert,
+  ObservedState,
+  Skeleton,
+  StatusLight,
+  useObservedQuery,
+} from '../../primitives';
 import { projectSafeValue } from './secret-safe';
+
+const SERVER_HEALTH_STALE_AFTER_MS = 60_000;
 
 const SUBSYSTEMS = {
   config: 'Configuration',
@@ -75,17 +85,6 @@ function projectHealth(value: Awaited<ReturnType<CoreClient['operations']['diagn
   };
 }
 
-/** A local date and timezone with the exact server instant in semantic markup. */
-function ObservationTime({ value }: { value: string | null }) {
-  return value ? (
-    <time dateTime={value}>
-      {new Date(value).toLocaleString(undefined, { timeZoneName: 'short' })}
-    </time>
-  ) : (
-    <>Unavailable</>
-  );
-}
-
 /** An existing boot state never implies that every product operation is admitted. */
 function bootTone(state: BootReadinessSnapshot['overall']) {
   return state === 'ready' ? 'positive' : state === 'failed' ? 'negative' : 'notice';
@@ -104,61 +103,75 @@ function HealthSection({ title, children }: { title: string; children: ReactNode
 /** Current administrator-authorized health, configuration and readiness observations. */
 export function ServerHealthPanel() {
   const client = useCoreClient();
-  const health = useQuery({
-    queryKey: ['settings', 'server-operations', 'health'],
-    queryFn: async ({ signal }) => {
-      try {
-        const response = await client.operations['diagnostics.app']({});
-        // Discard a pending response when this mount loses its query observation.
-        signal.throwIfAborted();
-        return projectHealth(response);
-      } catch (error) {
-        if (error instanceof ApiCallError && (error.status === 401 || error.status === 403)) {
-          throw new ApiCallError(error.status, 'Administrator access required.');
+  const health = useObservedQuery(
+    {
+      queryKey: ['settings', 'server-operations', 'health'],
+      queryFn: async ({ signal }) => {
+        try {
+          const response = await client.operations['diagnostics.app']({});
+          // Discard a pending response when this mount loses its query observation.
+          signal.throwIfAborted();
+          return projectHealth(response);
+        } catch (error) {
+          if (error instanceof ApiCallError && (error.status === 401 || error.status === 403)) {
+            throw new ApiCallError(error.status, 'Administrator access required.');
+          }
+          throw new Error('Server health unavailable.');
         }
-        throw new Error('Server health unavailable.');
-      }
+      },
+      retry: false,
+      staleTime: 0,
+      refetchOnMount: 'always',
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
     },
-    retry: false,
-    staleTime: 0,
-    refetchOnMount: 'always',
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-  });
-  const denied =
-    health.error instanceof ApiCallError &&
-    (health.error.status === 401 || health.error.status === 403);
-  const current = health.data;
+    { staleAfterMs: SERVER_HEALTH_STALE_AFTER_MS }
+  );
+  const current =
+    health.kind === 'observed' && (health.isFetchedAfterMount || !health.isFetching)
+      ? health.data
+      : undefined;
+  const retained = health.kind === 'observed' && health.retained;
   return (
     <section className="flex flex-col gap-4" aria-labelledby="server-health">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 id="server-health" className="text-lg font-heading text-fg-strong">
           Server health
         </h2>
-        <Button
-          variant="secondary"
-          isDisabled={health.isFetching}
-          onPress={() => void health.refetch()}
-        >
-          Refresh health
-        </Button>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {health.kind === 'observed' && health.isFetchedAfterMount ? (
+            <ObservedState
+              observedAt={health.observedAt}
+              retained={health.retained}
+              staleAfterMs={SERVER_HEALTH_STALE_AFTER_MS}
+            />
+          ) : null}
+          <Button
+            variant="secondary"
+            isDisabled={health.isFetching}
+            onPress={() => void health.refetch()}
+          >
+            Refresh health
+          </Button>
+        </div>
       </div>
-      {!health.isFetchedAfterMount || health.isFetching ? (
+      {retained ? (
+        <InlineAlert
+          message="Couldn't refresh server health. Retained values stay visible below."
+          onRetry={() => void health.refetch()}
+        />
+      ) : null}
+      {health.kind === 'loading' || (health.kind === 'observed' && !current) ? (
         <Skeleton lines={8} />
-      ) : health.isError ? (
-        denied ? (
-          <EmptyState
-            icon="key"
-            title="Access denied"
-            hint="Server health requires current server-admin authority on the signed-in session."
-            action={<Button onPress={() => void health.refetch()}>Retry</Button>}
-          />
-        ) : (
-          <InlineAlert
-            message="Couldn't load server health."
-            onRetry={() => void health.refetch()}
-          />
-        )
+      ) : health.kind === 'denied' ? (
+        <EmptyState
+          icon="key"
+          title="Access denied"
+          hint="Server health requires current server-admin authority on the signed-in session."
+          action={<Button onPress={() => void health.refetch()}>Retry</Button>}
+        />
+      ) : health.kind === 'failed' ? (
+        <InlineAlert message="Couldn't load server health." onRetry={() => void health.refetch()} />
       ) : !current ? (
         <Skeleton lines={8} />
       ) : (
@@ -217,15 +230,19 @@ export function ServerHealthPanel() {
                     : 'Update helper unconfigured'}
                 </p>
                 <p>Maintenance {current.readiness.maintenance}</p>
-                <p className="text-sm text-fg-muted">
-                  Maintenance observed:{' '}
-                  <ObservationTime value={current.readiness.maintenanceObservedAt} />
-                </p>
+                <ObservedState
+                  observedAt={current.readiness.maintenanceObservedAt}
+                  retained={retained}
+                  staleAfterMs={SERVER_HEALTH_STALE_AFTER_MS}
+                  label="Maintenance observed"
+                />
                 <p>Stored execution-host observation: {current.readiness.executionHost.state}</p>
-                <p className="text-sm text-fg-muted">
-                  Host observed:{' '}
-                  <ObservationTime value={current.readiness.executionHost.observedAt} />
-                </p>
+                <ObservedState
+                  observedAt={current.readiness.executionHost.observedAt}
+                  retained={retained}
+                  staleAfterMs={SERVER_HEALTH_STALE_AFTER_MS}
+                  label="Host observed"
+                />
                 <p className="text-sm text-fg-muted">
                   Observation age:{' '}
                   {current.readiness.executionHost.observationAgeMs === null
@@ -246,9 +263,12 @@ export function ServerHealthPanel() {
             )}
           </HealthSection>
           <HealthSection title="Process and Telemetry">
-            <p className="text-sm text-fg-muted">
-              Sampled: <ObservationTime value={current.process.observedAt} />
-            </p>
+            <ObservedState
+              observedAt={current.process.observedAt}
+              retained={retained}
+              staleAfterMs={SERVER_HEALTH_STALE_AFTER_MS}
+              label="Sampled"
+            />
             <dl className="grid grid-cols-2 gap-2 text-sm">
               <dt>Node version</dt>
               <dd>{current.process.nodeVersion}</dd>

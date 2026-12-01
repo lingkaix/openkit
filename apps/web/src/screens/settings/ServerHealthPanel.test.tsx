@@ -100,6 +100,14 @@ function renderPanel(
   };
 }
 
+function observationState(root: HTMLElement, label: string) {
+  const node = within(root)
+    .getByText(new RegExp(`^${label}`))
+    .closest('[data-observed-state]');
+  expect(node).not.toBeNull();
+  return node as HTMLElement;
+}
+
 describe('Server health', () => {
   it('keeps service, product, maintenance, update and stored host observations distinct', async () => {
     const { read } = renderPanel();
@@ -121,6 +129,12 @@ describe('Server health', () => {
     expect(screen.getByText('1,234 bytes')).toBeInTheDocument();
     expect(screen.getByText('v0.1.0-rc.8')).toBeInTheDocument();
     expect(screen.getByText('Configuration version: 3')).toBeInTheDocument();
+    const health = screen.getByRole('region', { name: 'Server health' });
+    expect(observationState(health, 'Observed')).toHaveAttribute('data-observed-state', 'fresh');
+    expect(observationState(health, 'Maintenance observed')).toHaveAttribute(
+      'data-observed-state',
+      'stale'
+    );
   });
 
   it('reports absent optional readiness and build identity as unavailable', async () => {
@@ -180,7 +194,7 @@ describe('Server health', () => {
     }
   );
 
-  it('hides stale observations on a transport failure and offers a safe read retry', async () => {
+  it('retains marked observations on a transport failure and offers a safe read retry', async () => {
     const user = userEvent.setup();
     const read = vi
       .fn()
@@ -189,10 +203,15 @@ describe('Server health', () => {
     const { queryClient } = renderPanel(read);
     expect(await screen.findByText('v0.1.0-rc.8')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Refresh health' }));
-    expect(await screen.findByText("Couldn't load server health.")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Couldn't refresh server health. Retained values stay visible below.")
+    ).toBeInTheDocument();
     const error = queryClient.getQueryCache().getAll()[0]!.state.error;
     expect(error?.message).toBe('Server health unavailable.');
-    expect(screen.queryByText('v0.1.0-rc.8')).not.toBeInTheDocument();
+    expect(screen.getByText('v0.1.0-rc.8')).toBeInTheDocument();
+    expect(
+      observationState(screen.getByRole('region', { name: 'Server health' }), 'Observed')
+    ).toHaveAttribute('data-observed-state', 'retained');
     expect(screen.queryByText('raw private error')).not.toBeInTheDocument();
   });
 

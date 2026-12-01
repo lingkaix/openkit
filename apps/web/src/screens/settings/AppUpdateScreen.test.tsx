@@ -1,6 +1,6 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
@@ -462,6 +462,44 @@ describe('App update administration', () => {
     expect(screen.getByText('Readiness verified: Yes')).toBeInTheDocument();
   });
 
+  it.each([401, 403])(
+    'hides update observations after start HTTP %s and Retry refetches both owners',
+    async (statusCode) => {
+      const user = userEvent.setup();
+      const client = makeClient({
+        'app-update.start': vi
+          .fn()
+          .mockRejectedValue(new ApiCallError(statusCode, 'private-start-denial')),
+      });
+      const { container } = renderScreen(client);
+      await fillPublishedSource(user);
+      await user.click(screen.getByRole('button', { name: 'Prepare' }));
+      await screen.findByText(REQUEST_ID);
+      expect(screen.getByText(/Service availability:/)).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+      await screen.findByText('launching');
+
+      await user.click(screen.getByRole('switch'));
+      await user.click(screen.getByRole('button', { name: 'Start update' }));
+      expect(await screen.findByText('Access denied')).toBeInTheDocument();
+      expect(screen.queryByText(/Service availability:/)).not.toBeInTheDocument();
+      expect(screen.queryByText('launching')).not.toBeInTheDocument();
+      expect(within(container).queryByText('Fresh')).not.toBeInTheDocument();
+      expect(within(container).queryByText('Retained')).not.toBeInTheDocument();
+      expect(screen.queryByText(/private-start-denial/)).not.toBeInTheDocument();
+
+      vi.mocked(client.operations['credential.list']).mockClear();
+      vi.mocked(client.operations['diagnostics.app']).mockClear();
+      vi.mocked(client.operations['app-update.status']).mockClear();
+      await user.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText(/Service availability:/)).toBeInTheDocument();
+      expect(await screen.findByText('launching')).toBeInTheDocument();
+      expect(client.operations['credential.list']).toHaveBeenCalledTimes(1);
+      expect(client.operations['diagnostics.app']).toHaveBeenCalled();
+      expect(client.operations['app-update.status']).toHaveBeenCalled();
+    }
+  );
+
   it('inspects the same request after an uncertain start without replaying the effect', async () => {
     const user = userEvent.setup();
     const privateDetail = 'private-update-detail';
@@ -583,3 +621,56 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+it('retains marked diagnostics and update receipts with their original fetch times after refresh failure', async () => {
+  const user = userEvent.setup();
+  const client = makeClient();
+  const diagnostics = vi.mocked(client.operations['diagnostics.app']);
+  const { container, queryClient } = renderScreen(client);
+  await screen.findByText('Service availability: available');
+  const first = Array.from(container.querySelectorAll('time'))
+    .map((node) => node.getAttribute('dateTime'))
+    .find(Boolean);
+  expect(first).toBeTruthy();
+  const diagnosticsCard = screen
+    .getByRole('heading', { name: 'Operational diagnostics' })
+    .closest('.ok-card') as HTMLElement;
+  expect(within(diagnosticsCard).getByText('Fresh')).toBeInTheDocument();
+
+  diagnostics.mockRejectedValueOnce(new ApiCallError(500, 'private'));
+  await act(async () => {
+    await queryClient.invalidateQueries({ queryKey: ['settings', 'app-update', 'diagnostics'] });
+  });
+  expect(
+    await screen.findByText("Couldn't refresh operational diagnostics.", { exact: false })
+  ).toBeInTheDocument();
+  expect(within(diagnosticsCard).getByText('Service availability: available')).toBeInTheDocument();
+  expect(within(diagnosticsCard).getByText('Retained')).toBeInTheDocument();
+  expect(
+    Array.from(container.querySelectorAll('time')).some(
+      (node) => node.getAttribute('dateTime') === first
+    )
+  ).toBe(true);
+
+  await user.type(screen.getByLabelText('Request ID'), REQUEST_ID);
+  await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+  await screen.findByText('launching');
+  const receiptTime = Array.from(container.querySelectorAll('time'))
+    .map((node) => node.getAttribute('dateTime'))
+    .at(-1);
+  vi.mocked(client.operations['app-update.status']).mockRejectedValueOnce(
+    new ApiCallError(500, 'private')
+  );
+  await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+  expect(
+    await screen.findByText('App update request failed.', { exact: false })
+  ).toBeInTheDocument();
+  const statusCard = screen.getByText('launching').closest('.ok-card') as HTMLElement;
+  expect(within(statusCard).getByText('launching')).toBeInTheDocument();
+  expect(within(statusCard).getByText('Retained')).toBeInTheDocument();
+  expect(
+    Array.from(container.querySelectorAll('time')).some(
+      (node) => node.getAttribute('dateTime') === receiptTime
+    )
+  ).toBe(true);
+});

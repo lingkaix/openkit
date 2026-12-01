@@ -33,12 +33,14 @@ import {
   InlineAlert,
   ListRow,
   Modal,
+  ObservedState,
   Page,
   PageHeader,
   Picker,
   Skeleton,
   StatusLight,
   type StatusTone,
+  useObservedQuery,
 } from '../../primitives';
 import {
   callerQuickChatWorkspace,
@@ -490,31 +492,65 @@ function WorkerEnvironmentSection({
         },
       }),
     onSuccess: (response) => {
-      if (response.outcome === 'purged') status.reset();
-      void queryClient.invalidateQueries({
-        queryKey: administrationKeys.environments(workspaceId ?? ''),
-      });
-    },
-  });
-  const status = useMutation({
-    mutationFn: (storageRef: string) =>
-      client.operations['worker-environment.status']({
-        workspaceId: workspaceId as string,
-        storageRef: storageRef,
-      }),
-    onSuccess: (response, storageRef) => {
-      void queryClient.invalidateQueries({
-        queryKey: administrationKeys.environments(workspaceId ?? ''),
-      });
-      if (
-        response.storage.state !== 'unknown' &&
-        purge.data?.outcome === 'unknown' &&
-        purge.data.storageRef === storageRef
-      ) {
-        purge.reset();
+      if (response.outcome === 'purged') {
+        queryClient.removeQueries({
+          queryKey: [
+            'settings',
+            'administration',
+            'worker-environment-status',
+            inspectedStorageRef,
+          ],
+          exact: true,
+        });
+        setInspectedStorageRef(null);
       }
+      void queryClient.invalidateQueries({
+        queryKey: administrationKeys.environments(workspaceId ?? ''),
+      });
     },
   });
+  const [inspectedStorageRef, setInspectedStorageRef] = useState<string | null>(null);
+  const status = useObservedQuery(
+    {
+      queryKey: ['settings', 'administration', 'worker-environment-status', inspectedStorageRef],
+      queryFn: () =>
+        client.operations['worker-environment.status']({
+          workspaceId: workspaceId as string,
+          storageRef: inspectedStorageRef as string,
+        }),
+      enabled: Boolean(workspaceId && inspectedStorageRef),
+      retry: false,
+    },
+    { staleAfterMs: 5 * 60_000 }
+  );
+  const statusRetained = status.kind === 'observed' && status.retained;
+  const shownStatus = status.kind === 'observed' ? status.data : undefined;
+  const shownStatusObservedAt = status.kind === 'observed' ? status.observedAt : null;
+  const resetPurge = purge.reset;
+  const purgeOutcome = purge.data?.outcome;
+  const purgeStorageRef = purge.data?.storageRef;
+  useEffect(() => {
+    if (!shownStatus || statusRetained || !inspectedStorageRef) return;
+    void queryClient.invalidateQueries({
+      queryKey: administrationKeys.environments(workspaceId ?? ''),
+    });
+    if (
+      shownStatus.storage.state !== 'unknown' &&
+      purgeOutcome === 'unknown' &&
+      purgeStorageRef === inspectedStorageRef
+    ) {
+      resetPurge();
+    }
+  }, [
+    shownStatus,
+    statusRetained,
+    inspectedStorageRef,
+    queryClient,
+    workspaceId,
+    purgeOutcome,
+    purgeStorageRef,
+    resetPurge,
+  ]);
   const purgeHistory = useMutationState({
     filters: {
       exact: true,
@@ -580,26 +616,29 @@ function WorkerEnvironmentSection({
                     key={environment.storageRef}
                     environment={environment}
                     pending={
-                      (status.isPending && status.variables === environment.storageRef) ||
+                      (status.isFetching && inspectedStorageRef === environment.storageRef) ||
                       (purge.isPending &&
                         purge.variables?.environment.storageRef === environment.storageRef)
                     }
                     purgeBlocked={
                       environment.state !== 'idle' ||
-                      (status.data?.storage.state === 'unknown' &&
-                        status.variables === environment.storageRef) ||
+                      (shownStatus?.storage.state === 'unknown' &&
+                        inspectedStorageRef === environment.storageRef) ||
                       (purgeHistory.findLast(
                         (entry) =>
                           entry.variables?.environment.storageRef === environment.storageRef
                       )?.data?.outcome === 'unknown' &&
                         !(
-                          status.data !== undefined &&
-                          status.variables === environment.storageRef &&
-                          status.data?.storage.state !== 'unknown'
+                          shownStatus !== undefined &&
+                          inspectedStorageRef === environment.storageRef &&
+                          shownStatus?.storage.state !== 'unknown'
                         ))
                     }
                     onInspect={() => {
-                      if (administrationVisible) status.mutate(environment.storageRef);
+                      if (administrationVisible) {
+                        if (inspectedStorageRef === environment.storageRef) void status.refetch();
+                        else setInspectedStorageRef(environment.storageRef);
+                      }
                     }}
                     onPurge={() => {
                       if (administrationVisible)
@@ -621,10 +660,21 @@ function WorkerEnvironmentSection({
               hint="New Worker work creates retained storage when no environment is selected."
             />
           )}
-          {status.isError ? <InlineAlert message="Couldn't inspect that environment." /> : null}
+          {status.kind === 'failed' || statusRetained ? (
+            <InlineAlert message="Couldn't inspect that environment." />
+          ) : null}
+          {status.kind === 'denied' ? (
+            <InlineAlert message="Access denied. Sandbox status stays hidden until authority is restored." />
+          ) : null}
           {purge.isError ? <InlineAlert message="Couldn't delete that environment." /> : null}
           {purge.data ? <PurgeResult outcome={purge.data.outcome} /> : null}
-          {status.data ? <EnvironmentStatus status={status.data} /> : null}
+          {shownStatus ? (
+            <EnvironmentStatus
+              status={shownStatus}
+              observedAt={shownStatusObservedAt}
+              retained={Boolean(statusRetained)}
+            />
+          ) : null}
         </>
       ) : null}
     </section>
@@ -1356,7 +1406,15 @@ function PurgeResult({ outcome }: { outcome: 'purged' | 'retained' | 'unknown' }
   );
 }
 
-function EnvironmentStatus({ status }: { status: GetWorkerEnvironmentStatusResponse }) {
+function EnvironmentStatus({
+  status,
+  observedAt,
+  retained = false,
+}: {
+  status: GetWorkerEnvironmentStatusResponse;
+  observedAt: string | null;
+  retained?: boolean;
+}) {
   return (
     <Card className="flex flex-col gap-2">
       <h3 className="font-bold text-fg-strong">
@@ -1384,6 +1442,7 @@ function EnvironmentStatus({ status }: { status: GetWorkerEnvironmentStatusRespo
         Available capacity {formatBytes(status.storage.capacity.availableBytes)} of{' '}
         {formatBytes(status.storage.capacity.totalBytes)}.
       </p>
+      <ObservedState observedAt={observedAt} retained={retained} staleAfterMs={5 * 60_000} />
       <p className="text-xs text-fg-muted">Host availability alone does not authorize reuse.</p>
       {status.storage.state === 'unknown' ? (
         <p className="text-sm font-bold text-negative-fg">

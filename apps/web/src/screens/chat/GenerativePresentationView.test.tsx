@@ -1,7 +1,7 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { GenerativeUiReferenceItemSchema, ToolCallItemSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { type ReactNode, StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
@@ -269,7 +269,7 @@ describe('GenerativePresentationView', () => {
         'generative-ui.action': action,
       },
     } as unknown as CoreClient;
-    render(
+    const rendered = render(
       <Providers client={client}>
         <GenerativePresentationView item={ITEM} />
       </Providers>
@@ -283,6 +283,15 @@ describe('GenerativePresentationView', () => {
     expect(action.mock.calls[0][0].requestId).toBeTruthy();
     expect(action.mock.calls[1][0].requestId).toBeTruthy();
     expect(action.mock.calls[1][0].requestId).not.toBe(action.mock.calls[0][0].requestId);
+
+    action.mockRejectedValueOnce(new ApiCallError(403, 'private submit denial'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('textbox', { name: 'Draft note' })).not.toBeInTheDocument()
+    );
+    expect(within(rendered.container).queryByText('Fresh')).not.toBeInTheDocument();
+    expect(within(rendered.container).queryByText('Retained')).not.toBeInTheDocument();
+    expect(within(rendered.container).queryByText(/private submit denial/)).not.toBeInTheDocument();
   });
 
   it('reuses the same request id after a network failure and a user retry', async () => {
@@ -386,6 +395,73 @@ describe('GenerativePresentationView', () => {
     );
     expect(await screen.findByText('Exact retained Tool observation.')).toBeInTheDocument();
     expect(screen.queryByText(ITEM.fallbackText)).not.toBeInTheDocument();
+  });
+
+  it('retains a failed refresh observation, then clears it after authority denial', async () => {
+    const modelMessage = {
+      version: 'v0.9',
+      updateDataModel: { surfaceId: 'surface', path: '/', value: { records: [] } },
+    };
+    const refresh = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(500, 'private refresh failure'))
+      .mockRejectedValueOnce(new ApiCallError(403, 'private refresh denial'));
+    const client = {
+      operations: {
+        'generative-ui.get': vi.fn().mockResolvedValue({
+          messages: [
+            {
+              version: 'v0.9',
+              createSurface: {
+                surfaceId: 'surface',
+                catalogId: 'urn:openkit:a2ui:catalog:native:v1',
+                sendDataModel: false,
+              },
+            },
+            {
+              version: 'v0.9',
+              updateComponents: {
+                surfaceId: 'surface',
+                components: [
+                  { id: 'root', component: 'Column', children: ['text', 'refresh'] },
+                  { id: 'text', component: 'Text', text: 'Observed generated value' },
+                  {
+                    id: 'refresh',
+                    component: 'Button',
+                    child: 'refresh-label',
+                    action: { event: { name: 'refresh' } },
+                  },
+                  { id: 'refresh-label', component: 'Text', text: 'Refresh generated view' },
+                ],
+              },
+            },
+            modelMessage,
+          ],
+          actions: [{ name: 'refresh', componentId: 'refresh', kind: 'refresh' }],
+          observedAt: '2026-10-03T00:00:00.000Z',
+        }),
+        'generative-ui.refresh': refresh,
+      },
+    } as unknown as CoreClient;
+    render(
+      <Providers client={client}>
+        <GenerativePresentationView item={ITEM} />
+      </Providers>
+    );
+    await screen.findByText('Observed generated value');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh generated view' }));
+    expect(await screen.findByText('The view could not be refreshed.')).toBeInTheDocument();
+    expect(screen.getByText('Observed generated value')).toBeInTheDocument();
+    expect(screen.getByText('Retained')).toBeInTheDocument();
+    expect(screen.queryByText(/Current/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh generated view' }));
+    await waitFor(() =>
+      expect(screen.queryByText('Observed generated value')).not.toBeInTheDocument()
+    );
+    expect(screen.queryByText('Retained')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Observed at/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/private refresh/)).not.toBeInTheDocument();
   });
 
   it('falls back to plain content when the presentation cannot load', async () => {

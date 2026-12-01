@@ -363,6 +363,14 @@ function makeConnectedClient(overrides: Parameters<typeof makeClient>[0] = {}): 
   });
 }
 
+function observationState(root: HTMLElement, label: string) {
+  const node = within(root)
+    .getByText(new RegExp(`^${label}`))
+    .closest('[data-observed-state]');
+  expect(node).not.toBeNull();
+  return node as HTMLElement;
+}
+
 function renderScreen(
   client: CoreClient,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -842,6 +850,28 @@ describe('Gateway deployment-admin workflow', () => {
     expect(await screen.findByText('Account settings')).toBeInTheDocument();
   });
 
+  it.each([401, 403])(
+    'closes account controls after a login-status refresh returns HTTP %s',
+    async (status) => {
+      const user = userEvent.setup();
+      const getAccountStatus = vi
+        .fn()
+        .mockResolvedValueOnce(CODEX_ACCOUNT)
+        .mockRejectedValue(new ApiCallError(status, 'private-status-denial'));
+      renderScreen(
+        makeClient({ operations: { 'provider-subscription.account-status': getAccountStatus } })
+      );
+      const codex = await screen.findByRole('region', { name: 'OpenAI Codex' });
+      await within(codex).findByRole('time');
+      expect(within(codex).getByText('Account settings')).toBeInTheDocument();
+      await user.click(within(codex).getByRole('button', { name: 'Refresh quota' }));
+      expect(await screen.findByText('Access denied')).toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: 'OpenAI Codex' })).not.toBeInTheDocument();
+      expect(screen.queryByText('Account settings')).not.toBeInTheDocument();
+      expect(screen.queryByText(/private-status-denial/)).not.toBeInTheDocument();
+    }
+  );
+
   it('shows access denied with retry and never asks for a server-admin token', async () => {
     const user = userEvent.setup();
     const listProviders = vi.fn().mockRejectedValue(
@@ -1103,6 +1133,86 @@ describe('Gateway deployment-admin workflow', () => {
     expect(screen.getByText(/Provider is ready\./)).toBeInTheDocument();
     expect(client.operations['runtime.file-update']).not.toHaveBeenCalled();
     expect(client.operations['runtime.reload']).not.toHaveBeenCalled();
+  });
+
+  it('retains marked Local speech state after refresh failure and hides it after action denial', async () => {
+    const user = userEvent.setup();
+    const client = makeClient({ operations: { 'local-ai.enable': vi.fn() } });
+    const localStatus = vi.mocked(client.operations['local-ai.status']);
+    const { queryClient } = renderScreen(client);
+    await screen.findByText('Local speech');
+    const card = screen.getByText('Local speech').parentElement as HTMLElement;
+    await within(card).findByText(/disabled/);
+    const first = card.querySelector('time')?.getAttribute('dateTime');
+    expect(first).toBeTruthy();
+    expect(within(card).getByText('Fresh')).toBeInTheDocument();
+
+    localStatus.mockRejectedValueOnce(new ApiCallError(500, 'private'));
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'local-ai'] });
+    });
+    expect(await within(card).findByText('Retained')).toBeInTheDocument();
+    expect(within(card).queryByText('Fresh')).not.toBeInTheDocument();
+    expect(card.querySelector('time')?.getAttribute('dateTime')).toBe(first);
+
+    vi.mocked(client.operations['local-ai.enable']).mockRejectedValueOnce(
+      new ApiCallError(403, 'denied')
+    );
+    await user.click(within(card).getByRole('switch', { name: 'I accept the model license' }));
+    await user.click(within(card).getByRole('button', { name: 'Enable local speech' }));
+    await waitFor(() => expect(card.querySelector('time')).not.toBeInTheDocument());
+    expect(within(card).queryByText('Retained')).not.toBeInTheDocument();
+    expect(within(card).queryByText('Fresh')).not.toBeInTheDocument();
+
+    const statusAlert = within(card)
+      .getByText('Access denied: Local speech status', { exact: false })
+      .closest('[role="alert"]') as HTMLElement;
+    await user.click(within(statusAlert).getByRole('button', { name: 'Try again' }));
+    expect(await within(card).findByText(/disabled/)).toBeInTheDocument();
+    expect(within(card).getByText('Fresh')).toBeInTheDocument();
+    expect(within(card).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('hides observed Local Small LLM state after disable denial and retries the status read', async () => {
+    const user = userEvent.setup();
+    const client = makeClient({
+      operations: {
+        'local-ai.status': vi.fn().mockResolvedValue({
+          backends: [
+            {
+              backendId: 'llama-cpp',
+              enabled: true,
+              selectedModelId: 'qwen3-4b-instruct',
+              phase: 'ready',
+              bytesReceived: 0,
+              bytesTotal: null,
+              license: 'Apache-2.0',
+              downloadBytes: 2_500_000_000,
+            },
+          ],
+        }),
+        'local-ai.disable': vi.fn().mockRejectedValue(new ApiCallError(403, 'private llm denial')),
+      },
+    });
+    renderScreen(client);
+    await screen.findByText('Local Small LLM');
+    const card = screen.getByText('Local Small LLM').parentElement as HTMLElement;
+    expect(await within(card).findByText(/ready/)).toBeInTheDocument();
+    expect(within(card).getByText('Fresh')).toBeInTheDocument();
+    await user.click(within(card).getByRole('button', { name: 'Disable local LLM' }));
+    await waitFor(() => expect(card.querySelector('time')).not.toBeInTheDocument());
+    expect(within(card).queryByText(/ready/)).not.toBeInTheDocument();
+    expect(within(card).queryByText('Fresh')).not.toBeInTheDocument();
+    expect(within(card).queryByText('Retained')).not.toBeInTheDocument();
+    expect(within(card).queryByText(/private llm denial/)).not.toBeInTheDocument();
+
+    const statusAlert = within(card)
+      .getByText('Access denied: Local Small LLM status', { exact: false })
+      .closest('[role="alert"]') as HTMLElement;
+    await user.click(within(statusAlert).getByRole('button', { name: 'Try again' }));
+    expect(await within(card).findByText(/ready/)).toBeInTheDocument();
+    expect(within(card).getByText('Fresh')).toBeInTheDocument();
+    expect(within(card).queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('creates an oauth provider profile bound to an existing subscription account slot', async () => {
@@ -1566,7 +1676,7 @@ describe('Gateway deployment-admin workflow', () => {
     expect(within(codex).queryByText(/Banked resets 0/)).not.toBeInTheDocument();
   });
 
-  it('loads auto-top-up only from costs expand and clears stale usage after a failed refresh', async () => {
+  it('loads auto-top-up only from costs expand and retains marked quota and auto-top-up observations after failed refreshes', async () => {
     const user = userEvent.setup();
     // The provider-subscription spec requires explicit USD zero; normalize Intl spaces for text queries.
     const prepaidZero = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' })
@@ -1578,6 +1688,8 @@ describe('Gateway deployment-admin workflow', () => {
       observedAt: TIMESTAMP,
       availability: 'available',
       currency: 'USD',
+      enabled: true,
+      thresholdCents: 100,
     };
     // Billing is already visible when the separate lazy auto-top-up read is still pending.
     let finishAutoTopup = () => {};
@@ -1649,6 +1761,8 @@ describe('Gateway deployment-admin workflow', () => {
     expect(within(xai).getByText('Build subscription eligibility: eligible')).toBeInTheDocument();
     expect(within(xai).getByText(/Shared allowance/)).toBeInTheDocument();
     expect(within(xai).getByText('Included 100% remaining')).toBeInTheDocument();
+    expect(await within(xai).findByText('Fresh')).toBeInTheDocument();
+    expect(observationState(xai, 'Last checked')).toHaveAttribute('data-observed-state', 'stale');
     expect(within(xai).queryByText('0% used')).not.toBeInTheDocument();
     expect(getAccountAutoTopup).not.toHaveBeenCalled();
     expect(getAccountQuota).toHaveBeenCalledTimes(2);
@@ -1666,7 +1780,8 @@ describe('Gateway deployment-admin workflow', () => {
       accountSlotId: 'primary',
     });
     finishAutoTopup();
-    expect(await within(xai).findByText('Auto top-up not reported')).toBeInTheDocument();
+    expect(await within(xai).findByText('Auto top-up enabled')).toBeInTheDocument();
+    expect(within(xai).getByText(/Top-up threshold/)).toBeInTheDocument();
     expect(within(xai).queryByText('Checking auto top-up…')).not.toBeInTheDocument();
 
     getAccountQuota.mockImplementation(
@@ -1676,9 +1791,13 @@ describe('Gateway deployment-admin workflow', () => {
           : Promise.resolve(CODEX_QUOTA)
     );
     await user.click(within(xai).getByRole('button', { name: 'Refresh quota' }));
-    expect(await within(xai).findByText('Quota query failed')).toBeInTheDocument();
-    expect(within(xai).queryByText('Included 100% remaining')).not.toBeInTheDocument();
-    expect(within(xai).queryByRole('meter')).not.toBeInTheDocument();
+    expect(await within(xai).findByText("Couldn't refresh quota.")).toBeInTheDocument();
+    expect(within(xai).getByText('Included 100% remaining')).toBeInTheDocument();
+    expect(within(xai).getByRole('meter')).toBeInTheDocument();
+    expect(observationState(xai, 'Last checked')).toHaveAttribute(
+      'data-observed-state',
+      'retained'
+    );
     expect(within(xai).queryByText(/private-refresh-canary/)).not.toBeInTheDocument();
     await waitFor(() => expect(getAccountAutoTopup).toHaveBeenCalledTimes(2));
     expect(
@@ -1688,10 +1807,29 @@ describe('Gateway deployment-admin workflow', () => {
     ).toHaveLength(1);
     expect(screen.getByRole('meter', { name: 'Primary remaining 59.6%' })).toBeInTheDocument();
 
+    getAccountAutoTopup.mockResolvedValueOnce({
+      subscriptionProviderId: 'xai',
+      accountSlotId: 'primary',
+      observedAt: TIMESTAMP,
+      availability: 'temporarily_unavailable',
+    });
+    await user.click(within(xai).getByRole('button', { name: 'Refresh quota' }));
+    expect(await within(xai).findByText('Auto top-up query failed.')).toBeInTheDocument();
+    expect(within(xai).getByText('Auto top-up enabled')).toBeInTheDocument();
+    expect(within(xai).getByText(/Top-up threshold/)).toBeInTheDocument();
+    expect(observationState(xai, 'Auto top-up checked')).toHaveAttribute(
+      'data-observed-state',
+      'retained'
+    );
+
     getAccountAutoTopup.mockRejectedValue(new ApiCallError(500, 'private-rule-canary'));
     await user.click(within(xai).getByRole('button', { name: 'Refresh quota' }));
     expect(await within(xai).findByText('Auto top-up query failed.')).toBeInTheDocument();
-    expect(within(xai).queryByText('Auto top-up not reported')).not.toBeInTheDocument();
+    expect(within(xai).getByText('Auto top-up enabled')).toBeInTheDocument();
+    expect(observationState(xai, 'Auto top-up checked')).toHaveAttribute(
+      'data-observed-state',
+      'retained'
+    );
     expect(within(xai).queryByText(/private-rule-canary/)).not.toBeInTheDocument();
   });
 });

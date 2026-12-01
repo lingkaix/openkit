@@ -5,7 +5,7 @@ import type {
   PrepareAppUpdateResponse,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import {
@@ -13,6 +13,8 @@ import {
   Card,
   EmptyState,
   InlineAlert,
+  isObservedAccessDenied,
+  ObservedState,
   Page,
   PageHeader,
   Skeleton,
@@ -20,11 +22,13 @@ import {
   type StatusTone,
   Switch,
   TextField,
+  useObservedQuery,
 } from '../../primitives';
 
 /** Deployment-admin App update: prepare a source, then start with maintenance consent. */
 export function AppUpdateScreen() {
   const client = useCoreClient();
+  const queryClient = useQueryClient();
   const [tag, setTag] = useState('');
   const [sourceCommit, setSourceCommit] = useState('');
   const [appDigest, setAppDigest] = useState('');
@@ -32,8 +36,8 @@ export function AppUpdateScreen() {
   const [knownRequestId, setKnownRequestId] = useState('');
   const [maintenanceConsent, setMaintenanceConsent] = useState(false);
   const [review, setReview] = useState<PrepareAppUpdateResponse | null>(null);
-  const [status, setStatus] = useState<AppUpdateStatusResponse | null>(null);
   const [diagnosticsDenied, setDiagnosticsDenied] = useState(false);
+  const [actionError, setActionError] = useState<Error | null>(null);
 
   const adminAccess = useQuery({
     queryKey: ['settings', 'app-update', 'admin-access'],
@@ -57,42 +61,42 @@ export function AppUpdateScreen() {
   });
   const admitted =
     adminAccess.isFetchedAfterMount && adminAccess.isSuccess && adminAccess.fetchStatus === 'idle';
-  const diagnostics = useQuery({
-    queryKey: ['settings', 'app-update', 'diagnostics'],
-    queryFn: async ({ signal }) => {
-      try {
-        const response = await client.operations['diagnostics.app']({});
-        signal.throwIfAborted();
-        return response;
-      } catch (error) {
-        signal.throwIfAborted();
-        throw safeUpdateError(error);
-      }
+  const externalDenial = [actionError, adminAccess.error].find(isObservedAccessDenied) ?? null;
+  const diagnostics = useObservedQuery(
+    {
+      queryKey: ['settings', 'app-update', 'diagnostics'],
+      queryFn: async ({ signal }) => {
+        try {
+          const response = await client.operations['diagnostics.app']({});
+          signal.throwIfAborted();
+          return response;
+        } catch (error) {
+          signal.throwIfAborted();
+          throw safeUpdateError(error);
+        }
+      },
+      enabled: admitted,
+      retry: false,
+      // This query first enables after admission, which must also refresh a fresh cache.
+      staleTime: 0,
+      refetchOnMount: 'always',
     },
-    enabled: admitted,
-    retry: false,
-    // This query first enables after admission, which must also refresh a fresh cache.
-    staleTime: 0,
-    refetchOnMount: 'always',
-  });
+    { staleAfterMs: 60_000, externalError: externalDenial }
+  );
   useEffect(() => {
     // A transient error clear or a later 500 cannot revoke prior denial evidence.
-    if (isAccessDenied(diagnostics.error)) {
+    if (diagnostics.kind === 'denied') {
       setDiagnosticsDenied(true);
     } else if (
-      diagnostics.isFetchedAfterMount &&
-      diagnostics.isSuccess &&
+      diagnostics.kind === 'observed' &&
+      !diagnostics.retained &&
       diagnostics.fetchStatus === 'idle'
     ) {
       setDiagnosticsDenied(false);
     }
-  }, [
-    diagnostics.error,
-    diagnostics.isFetchedAfterMount,
-    diagnostics.isSuccess,
-    diagnostics.fetchStatus,
-  ]);
+  }, [diagnostics]);
   const prepare = useMutation({
+    onError: setActionError,
     mutationFn: async () => {
       try {
         return await client.operations['app-update.prepare']({
@@ -109,12 +113,16 @@ export function AppUpdateScreen() {
     },
     onSuccess: (prepared) => {
       setReview(prepared);
-      setStatus(null);
+      queryClient.removeQueries({
+        queryKey: ['settings', 'app-update', 'status', prepared.requestId],
+        exact: true,
+      });
       setKnownRequestId(prepared.requestId);
       setMaintenanceConsent(false);
     },
   });
   const start = useMutation({
+    onError: setActionError,
     mutationFn: async (requestId: string) => {
       try {
         return await client.operations['app-update.start']({ maintenanceConsent: true, requestId });
@@ -123,35 +131,46 @@ export function AppUpdateScreen() {
       }
     },
     onSuccess: (started) => {
-      setStatus(started);
+      queryClient.setQueryData(['settings', 'app-update', 'status', started.requestId], started);
       setKnownRequestId(started.requestId);
     },
   });
-  const refresh = useMutation({
-    mutationFn: async (requestId: string) => {
-      try {
-        return await client.operations['app-update.status']({ requestId });
-      } catch (error) {
-        throw safeUpdateError(error);
-      }
+  const requestId = knownRequestId.trim();
+  const refresh = useObservedQuery(
+    {
+      queryKey: ['settings', 'app-update', 'status', requestId],
+      queryFn: async ({ signal }) => {
+        try {
+          const response = await client.operations['app-update.status']({ requestId });
+          signal.throwIfAborted();
+          return response;
+        } catch (error) {
+          signal.throwIfAborted();
+          throw safeUpdateError(error);
+        }
+      },
+      enabled: false,
+      retry: false,
     },
-    onSuccess: (current) => {
-      setStatus(current);
-      setKnownRequestId(current.requestId);
-    },
-  });
+    { staleAfterMs: 30_000, externalError: externalDenial }
+  );
 
   const canPrepare = Boolean(
     expectedCurrentImageId.trim() && sourceCommit.trim() && tag.trim() && appDigest.trim()
   );
-  const requestId = knownRequestId.trim();
+  const status = refresh.kind === 'observed' ? refresh.data : null;
+  const refreshError =
+    refresh.kind === 'failed' || refresh.kind === 'denied'
+      ? refresh.error
+      : refresh.kind === 'observed'
+        ? refresh.refreshError
+        : null;
   const binding = reviewBinding(review, status, requestId);
-  const error = prepare.error ?? start.error ?? refresh.error;
+  const error = prepare.error ?? start.error ?? refreshError;
   const denied =
     diagnosticsDenied ||
-    [adminAccess.error, diagnostics.error, prepare.error, start.error, refresh.error].some(
-      isAccessDenied
-    );
+    refresh.kind === 'denied' ||
+    [adminAccess.error, prepare.error, start.error].some(isAccessDenied);
   const unconfigured = isUnconfigured(error);
   const blocked = denied || unconfigured;
 
@@ -181,11 +200,12 @@ export function AppUpdateScreen() {
               onPress={() => {
                 prepare.reset();
                 start.reset();
-                refresh.reset();
                 setMaintenanceConsent(false);
+                setActionError(null);
                 void adminAccess.refetch().then((current) => {
                   if (current.isSuccess) {
                     void diagnostics.refetch({ cancelRefetch: false });
+                    if (requestId) void refresh.refetch({ cancelRefetch: false });
                   }
                 });
               }}
@@ -204,34 +224,46 @@ export function AppUpdateScreen() {
           {error ? <InlineAlert message={errorMessage(error)} /> : null}
           <Card className="flex flex-col gap-2">
             <h2 className="text-sm font-bold text-fg-strong">Operational diagnostics</h2>
-            {!diagnostics.isFetchedAfterMount || diagnostics.fetchStatus !== 'idle' ? (
+            {diagnostics.kind === 'loading' ||
+            (diagnostics.isFetching && !diagnostics.isFetchedAfterMount) ? (
               <Skeleton lines={4} />
-            ) : diagnostics.isError ? (
+            ) : diagnostics.kind === 'failed' ? (
               <InlineAlert
                 message="Operational diagnostics unavailable."
                 onRetry={() => void diagnostics.refetch()}
               />
-            ) : (
+            ) : diagnostics.kind === 'denied' ? null : (
               <div className="text-xs text-fg-muted">
+                {diagnostics.retained ? (
+                  <InlineAlert
+                    message="Couldn't refresh operational diagnostics. Retained values stay visible below."
+                    onRetry={() => void diagnostics.refetch()}
+                  />
+                ) : null}
+                <ObservedState
+                  observedAt={diagnostics.observedAt}
+                  retained={diagnostics.retained}
+                  staleAfterMs={60_000}
+                />
                 <p>
                   Service availability:{' '}
-                  {diagnostics.data?.readiness?.serviceAvailability ?? 'unknown'}
+                  {diagnostics.data.readiness?.serviceAvailability ?? 'unknown'}
                 </p>
                 <p>
-                  Product-work readiness: {diagnostics.data?.readiness?.productWork ?? 'unknown'}
+                  Product-work readiness: {diagnostics.data.readiness?.productWork ?? 'unknown'}
                 </p>
                 <p>
-                  Update readiness: {diagnostics.data?.readiness?.update.state ?? 'unknown'} —
+                  Update readiness: {diagnostics.data.readiness?.update.state ?? 'unknown'} —
                   prepare required
                 </p>
                 <p>
                   Maintenance safety:{' '}
-                  {diagnostics.data?.readiness?.maintenanceSafety.state ?? 'unknown'}
+                  {diagnostics.data.readiness?.maintenanceSafety.state ?? 'unknown'}
                 </p>
                 <p>
                   Execution-host readiness:{' '}
-                  {diagnostics.data?.readiness?.executionHost.state ?? 'unknown'}; observation age{' '}
-                  {diagnostics.data?.readiness?.executionHost.observationAgeMs ?? 'unknown'} ms; not
+                  {diagnostics.data.readiness?.executionHost.state ?? 'unknown'}; observation age{' '}
+                  {diagnostics.data.readiness?.executionHost.observationAgeMs ?? 'unknown'} ms; not
                   a live probe
                 </p>
                 <p>freshEmpty does not establish deployment-wide idleness.</p>
@@ -274,9 +306,9 @@ export function AppUpdateScreen() {
             />
             <Button
               variant="secondary"
-              isDisabled={!requestId || refresh.isPending}
+              isDisabled={!requestId || refresh.isFetching}
               onPress={() => {
-                refresh.mutate(requestId);
+                void refresh.refetch();
               }}
             >
               Refresh status
@@ -336,7 +368,13 @@ export function AppUpdateScreen() {
               </Button>
             </Card>
           ) : null}
-          {status ? <StatusCard status={status} /> : null}
+          {status ? (
+            <StatusCard
+              status={status}
+              observedAt={refresh.kind === 'observed' ? refresh.observedAt : null}
+              retained={refresh.kind === 'observed' && refresh.retained}
+            />
+          ) : null}
         </>
       )}
     </Page>
@@ -392,7 +430,15 @@ function ReviewLines({
   );
 }
 
-function StatusCard({ status }: { status: AppUpdateStatusResponse }) {
+function StatusCard({
+  status,
+  observedAt,
+  retained = false,
+}: {
+  status: AppUpdateStatusResponse;
+  observedAt: string | null;
+  retained?: boolean;
+}) {
   const bootId = status.candidateBoot?.bootId ?? null;
   return (
     <Card className="flex flex-col gap-2">
@@ -400,6 +446,7 @@ function StatusCard({ status }: { status: AppUpdateStatusResponse }) {
         <StatusLight tone={statusTone(status.stage)}>{status.stage}</StatusLight>
         <span className="text-sm text-fg-muted">{status.outcome}</span>
       </div>
+      <ObservedState observedAt={observedAt} retained={retained} staleAfterMs={30_000} />
       {status.jobId ? <p className="text-xs text-fg-muted">Job {status.jobId}</p> : null}
       {bootId ? <p className="text-xs text-fg-muted">Boot {bootId}</p> : null}
       {status.predicates ? (

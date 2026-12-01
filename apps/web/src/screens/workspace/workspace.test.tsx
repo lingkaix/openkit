@@ -2890,8 +2890,137 @@ describe('Agents roster continued', () => {
       }
     );
     expect(screen.queryByText('Setup outdated')).not.toBeInTheDocument();
-    expect(screen.queryByText('Stale')).not.toBeInTheDocument();
+    const workersRegion = screen.getByRole('region', { name: 'Workers' });
+    const agentsRegion = screen.getByRole('region', { name: 'Configured agents' });
+    expect(
+      within(workersRegion)
+        .getByText(/Workers observed/)
+        .closest('[data-observed-state]')
+    ).toHaveAttribute('data-observed-state', 'fresh');
+    expect(
+      within(agentsRegion)
+        .getByText(/Agents observed/)
+        .closest('[data-observed-state]')
+    ).toHaveAttribute('data-observed-state', 'fresh');
   });
+
+  it('retains marked worker rows after a failed worker refresh', async () => {
+    const user = userEvent.setup();
+    const listWorkers = vi
+      .fn()
+      .mockResolvedValueOnce({
+        workspaceId: WORKSPACE_A.id,
+        items: [workspaceWorker({ stale: false })],
+      })
+      .mockRejectedValueOnce(new ApiCallError(500, 'private-worker-canary'));
+    renderApp(
+      '/agents',
+      makeClient({
+        operations: {
+          'worker.list': listWorkers,
+          'agent.list': vi.fn().mockResolvedValue({ items: [AGENT_READY] }),
+        },
+      })
+    );
+
+    expect(await screen.findByText('Implement inventory')).toBeInTheDocument();
+    const workersRegion = screen.getByRole('region', { name: 'Workers' });
+    expect(
+      within(workersRegion)
+        .getByText(/Workers observed/)
+        .closest('[data-observed-state]')
+    ).toHaveAttribute('data-observed-state', 'fresh');
+    await user.click(screen.getByRole('button', { name: 'Refresh workers' }));
+
+    expect(await screen.findByText(/Couldn't refresh workers/)).toBeInTheDocument();
+    expect(screen.getByText('Implement inventory')).toBeInTheDocument();
+    expect(
+      within(workersRegion)
+        .getByText(/Workers observed/)
+        .closest('[data-observed-state]')
+    ).toHaveAttribute('data-observed-state', 'retained');
+    expect(screen.queryByText(/private-worker-canary/)).not.toBeInTheDocument();
+  });
+
+  it('retains marked readiness after a failed health refresh', async () => {
+    const user = userEvent.setup();
+    const refreshHealth = vi.fn().mockRejectedValue(new ApiCallError(500, 'private-health-canary'));
+    renderApp(
+      '/agents',
+      makeClient({
+        operations: {
+          'agent.list': vi.fn().mockResolvedValue({ items: [AGENT_READY] }),
+          'agent.health-refresh': refreshHealth,
+        },
+      })
+    );
+
+    expect(await screen.findByText('Ledger')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /refresh health/i }));
+
+    expect(await screen.findByText("Couldn't refresh agent health.")).toBeInTheDocument();
+    const agentsRegion = screen.getByRole('region', { name: 'Configured agents' });
+    expect(within(agentsRegion).getByText('Ledger')).toBeInTheDocument();
+    expect(
+      within(agentsRegion)
+        .getByText(/Agents observed/)
+        .closest('[data-observed-state]')
+    ).toHaveAttribute('data-observed-state', 'retained');
+    expect(screen.queryByText(/private-health-canary/)).not.toBeInTheDocument();
+  });
+
+  it.each([401, 403])(
+    'hides retained Workers and agents after a %s read denial',
+    async (status) => {
+      const listWorkers = vi
+        .fn()
+        .mockResolvedValueOnce({
+          workspaceId: WORKSPACE_A.id,
+          items: [workspaceWorker({ stale: false })],
+        })
+        .mockRejectedValueOnce(new ApiCallError(status, 'private-worker-denial'));
+      const getWorkspaceResources = vi
+        .fn()
+        .mockResolvedValueOnce({ knowledge: [], skills: [], agents: [AGENT_READY], models: [] })
+        .mockRejectedValueOnce(new ApiCallError(status, 'private-agent-denial'));
+      const queryClient = renderApp(
+        '/agents',
+        makeClient({
+          operations: {
+            'worker.list': listWorkers,
+            'workspace.resources': getWorkspaceResources,
+          },
+        })
+      );
+      const workers = await screen.findByRole('region', { name: 'Workers' });
+      const catalog = screen.getByRole('region', { name: 'Configured agents' });
+      expect(await within(workers).findByText('Implement inventory')).toBeInTheDocument();
+      expect(await within(catalog).findByText('Ledger')).toBeInTheDocument();
+
+      await act(async () => {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: workspaceKeys.workers(WORKSPACE_A.id),
+            exact: true,
+          }),
+          queryClient.invalidateQueries({
+            queryKey: workspaceKeys.agents(WORKSPACE_A.id),
+            exact: true,
+          }),
+        ]);
+      });
+
+      expect(await within(workers).findByText(/Access denied/)).toBeInTheDocument();
+      expect(await within(catalog).findByText(/Access denied/)).toBeInTheDocument();
+      expect(within(workers).queryByText('Implement inventory')).not.toBeInTheDocument();
+      expect(within(catalog).queryByText('Ledger')).not.toBeInTheDocument();
+      expect(within(workers).queryByText(/Observed at/)).not.toBeInTheDocument();
+      expect(within(catalog).queryByText(/Observed at/)).not.toBeInTheDocument();
+      expect(
+        screen.queryByText(/private-worker-denial|private-agent-denial/)
+      ).not.toBeInTheDocument();
+    }
+  );
 
   it('refreshes health for the selected Workspace then refetches authoritative agents', async () => {
     const user = userEvent.setup();

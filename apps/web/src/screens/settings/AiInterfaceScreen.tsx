@@ -5,7 +5,7 @@ import {
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
-import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
@@ -14,6 +14,7 @@ import {
   Card,
   EmptyState,
   InlineAlert,
+  ObservedState,
   Page,
   PageHeader,
   Picker,
@@ -21,6 +22,8 @@ import {
   StatusLight,
   Switch,
   TextField,
+  useObservedQueries,
+  useObservedQuery,
 } from '../../primitives';
 import {
   type ConnectedAppCodexHeldReason,
@@ -67,6 +70,7 @@ const OAUTH_VENDORS: Record<SubscriptionProviderId, string> = {
 
 const PROVIDER_KINDS = ['direct', 'llm-gateway', 'local', 'oauth', 'custom'] as const;
 const STATUS_POLL_MS = 2_000;
+const PROVIDER_OBSERVATION_STALE_AFTER_MS = 5 * 60_000;
 
 /** Checks whether a failed list read is a typed access denial. */
 function isAdminDenied(error: unknown): boolean {
@@ -96,14 +100,18 @@ export function AiInterfaceScreen() {
   const accountsKey = [...settingsKeys.aiInterface, 'accounts'] as const;
   const diagnosticsKey = [...settingsKeys.aiInterface, 'diagnostics'] as const;
 
-  const inventory = useQuery({
-    queryKey: [...settingsKeys.aiInterface, 'inventory'],
-    queryFn: () => client.operations['provider-subscription.provider-list']({}),
-    gcTime: 0,
-    retry: false,
-  });
-  const accountLists = useQueries({
-    queries: (inventory.data?.providers ?? []).map((provider) => ({
+  const inventory = useObservedQuery(
+    {
+      queryKey: [...settingsKeys.aiInterface, 'inventory'],
+      queryFn: () => client.operations['provider-subscription.provider-list']({}),
+      gcTime: 0,
+      retry: false,
+    },
+    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+  );
+  const inventoryData = inventory.kind === 'observed' ? inventory.data : undefined;
+  const accountLists = useObservedQueries(
+    (inventoryData?.providers ?? []).map((provider) => ({
       queryKey: [...accountsKey, provider.subscriptionProviderId],
       queryFn: async () => {
         const listed = await client.operations['provider-subscription.account-list']({
@@ -118,11 +126,14 @@ export function AiInterfaceScreen() {
       gcTime: 0,
       retry: false,
     })),
-  });
-  const listedAccounts = accountLists.flatMap((query) => (query.data ? [query.data] : []));
+    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+  );
+  const listedAccounts = accountLists.flatMap((query) =>
+    query.kind === 'observed' ? [query.data] : []
+  );
   const lockedProviders = accountLists.flatMap((query, index) =>
-    query.isError && isProviderVaultLocked(query.error)
-      ? [inventory.data?.providers[index]?.displayName ?? '']
+    (query.kind === 'failed' || query.kind === 'denied') && isProviderVaultLocked(query.error)
+      ? [inventoryData?.providers[index]?.displayName ?? '']
       : []
   );
   const quotaPairs = listedAccounts.flatMap((provider) =>
@@ -130,8 +141,8 @@ export function AiInterfaceScreen() {
       (account) => `${provider.subscriptionProviderId}/${account.accountSlotId}`
     )
   );
-  const quotaQueries = useQueries({
-    queries: listedAccounts.flatMap((provider) =>
+  const quotaQueries = useObservedQueries(
+    listedAccounts.flatMap((provider) =>
       provider.accounts.map((account) => ({
         queryKey: [
           ...settingsKeys.aiInterface,
@@ -148,30 +159,34 @@ export function AiInterfaceScreen() {
         refetchOnReconnect: false,
       }))
     ),
-  });
+    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+  );
   const accounts = quotaQueries.reduce(
     (rows, query) =>
-      query.data && !query.isError ? overlayConnectedAppQuota(rows, query.data) : rows,
+      query.kind === 'observed' ? overlayConnectedAppQuota(rows, query.data) : rows,
     listedAccounts
   );
   const accountsReady =
-    accountLists.every((query) => !query.isPending) &&
-    quotaQueries.every((query) => !query.isPending);
-  const diagnostics = useQuery({
-    queryKey: diagnosticsKey,
-    queryFn: async () =>
-      projectSafeValue(await client.operations['diagnostics.app']({})) as Awaited<
-        ReturnType<CoreClient['operations']['diagnostics.app']>
-      >,
-    enabled: inventory.isSuccess,
-    gcTime: 0,
-    retry: false,
-  });
+    accountLists.every((query) => query.kind !== 'loading') &&
+    quotaQueries.every((query) => query.kind !== 'loading');
+  const diagnostics = useObservedQuery(
+    {
+      queryKey: diagnosticsKey,
+      queryFn: async () =>
+        projectSafeValue(await client.operations['diagnostics.app']({})) as Awaited<
+          ReturnType<CoreClient['operations']['diagnostics.app']>
+        >,
+      enabled: inventoryData !== undefined,
+      gcTime: 0,
+      retry: false,
+    },
+    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+  );
+  const diagnosticsData = diagnostics.kind === 'observed' ? diagnostics.data : undefined;
 
   useEffect(() => {
-    if (inventory.isSuccess && accountsReady && diagnostics.isSuccess)
-      setInitialAccountsObserved(true);
-  }, [inventory.isSuccess, accountsReady, diagnostics.isSuccess]);
+    if (inventoryData && accountsReady && diagnosticsData) setInitialAccountsObserved(true);
+  }, [inventoryData, accountsReady, diagnosticsData]);
 
   function retry() {
     if (quotaAccessDenied) {
@@ -186,20 +201,18 @@ export function AiInterfaceScreen() {
         .catch(() => undefined);
     }
     setQuotaAccessDenied(null);
-    queryClient.removeQueries({
-      queryKey: [...settingsKeys.aiInterface, 'status'],
-    });
+    void queryClient.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'status'] });
     void inventory.refetch();
     for (const query of accountLists) void query.refetch();
-    for (const query of quotaQueries) if (query.isError) void query.refetch();
+    for (const query of quotaQueries) if (query.kind === 'failed') void query.refetch();
     void diagnostics.refetch();
   }
 
   const adminDenied =
     quotaAccessDenied !== null ||
-    isAdminDenied(inventory.error) ||
-    accountLists.some((query) => isAdminDenied(query.error)) ||
-    quotaQueries.some((query) => isAdminDenied(query.error));
+    inventory.kind === 'denied' ||
+    accountLists.some((query) => query.kind === 'denied') ||
+    quotaQueries.some((query) => query.kind === 'denied');
   const onAccountsChanged = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'status'] });
     void queryClient.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] });
@@ -226,10 +239,14 @@ export function AiInterfaceScreen() {
       ])
     )
   );
-  const pilesReady = Boolean(diagnostics.data && (initialAccountsObserved || accountsReady));
+  const pilesReady = Boolean(diagnosticsData && (initialAccountsObserved || accountsReady));
   const showPiles =
-    !adminDenied && !inventory.isLoading && !inventory.isError && pilesReady && diagnostics.data;
+    !adminDenied && inventory.kind !== 'loading' && inventoryData && pilesReady && diagnosticsData;
   const showNotSetUp = initialAccountsObserved || Boolean(showPiles);
+  const diagnosticsFailure =
+    diagnostics.kind === 'failed' || diagnostics.kind === 'denied' ? diagnostics : null;
+  const diagnosticsLoading =
+    diagnostics.kind !== 'failed' && diagnostics.kind !== 'denied' && !pilesReady;
 
   return (
     <Page>
@@ -237,22 +254,34 @@ export function AiInterfaceScreen() {
         title="Models and providers"
         subtitle="Deployment administration. Manage Providers, effective model metadata, and model routing for this deployment."
         actions={
-          <Button
-            variant="secondary"
-            isDisabled={
-              disconnected ||
-              inventory.isFetching ||
-              accountLists.some((query) => query.isFetching) ||
-              adminDenied
-            }
-            onPress={retry}
-          >
-            Refresh status
-          </Button>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {diagnosticsData &&
+            !adminDenied &&
+            inventory.kind !== 'failed' &&
+            diagnostics.isFetchedAfterMount ? (
+              <ObservedState
+                observedAt={diagnostics.kind === 'observed' ? diagnostics.observedAt : null}
+                retained={diagnostics.kind === 'observed' && diagnostics.retained}
+                staleAfterMs={PROVIDER_OBSERVATION_STALE_AFTER_MS}
+              />
+            ) : null}
+            <Button
+              variant="secondary"
+              isDisabled={
+                disconnected ||
+                inventory.isFetching ||
+                accountLists.some((query) => query.isFetching) ||
+                adminDenied
+              }
+              onPress={retry}
+            >
+              Refresh status
+            </Button>
+          </div>
         }
       />
 
-      {inventory.isLoading ? (
+      {inventory.kind === 'loading' ? (
         <Skeleton lines={6} />
       ) : adminDenied ? (
         <EmptyState
@@ -264,24 +293,24 @@ export function AiInterfaceScreen() {
               <Button variant="secondary" onPress={retry}>
                 Retry
               </Button>
-              {isAdminDenied(inventory.error) ? (
+              {inventory.kind === 'denied' ? (
                 <Button variant="secondary" onPress={() => void inventory.refetch()}>
                   Retry subscription inventory
                 </Button>
               ) : null}
               {accountLists.map((query, index) =>
-                isAdminDenied(query.error) ? (
+                query.kind === 'denied' ? (
                   <Button
-                    key={inventory.data!.providers[index]!.subscriptionProviderId}
+                    key={inventoryData!.providers[index]!.subscriptionProviderId}
                     variant="secondary"
                     onPress={() => void query.refetch()}
                   >
-                    Retry {inventory.data!.providers[index]!.displayName} account slots
+                    Retry {inventoryData!.providers[index]!.displayName} account slots
                   </Button>
                 ) : null
               )}
               {quotaQueries.map((query, index) =>
-                isAdminDenied(query.error) ? (
+                query.kind === 'denied' ? (
                   <Button
                     key={quotaPairs[index]}
                     variant="secondary"
@@ -307,13 +336,19 @@ export function AiInterfaceScreen() {
             </div>
           }
         />
-      ) : inventory.isError ? (
+      ) : inventory.kind === 'failed' ? (
         <InlineAlert
           message="Couldn't load Gateway subscription inventory."
           onRetry={() => void inventory.refetch()}
         />
       ) : (
         <>
+          {inventory.kind === 'observed' && inventory.retained ? (
+            <InlineAlert
+              message="Couldn't refresh Gateway subscription inventory. Retained values stay visible below."
+              onRetry={() => void inventory.refetch()}
+            />
+          ) : null}
           {/* F28: one Vault alert for every locked provider, not one card per provider. */}
           {lockedProviders.length > 0 ? (
             <InlineAlert
@@ -331,30 +366,35 @@ export function AiInterfaceScreen() {
             />
           ) : null}
           {accountLists.map((query, index) =>
-            query.isError ? (
-              isProviderVaultLocked(query.error) ? null : (
+            query.kind === 'failed' ||
+            query.kind === 'denied' ||
+            (query.kind === 'observed' && query.retained) ? (
+              query.kind !== 'observed' && isProviderVaultLocked(query.error) ? null : (
                 <InlineAlert
-                  key={inventory.data!.providers[index]!.subscriptionProviderId}
+                  key={inventoryData!.providers[index]!.subscriptionProviderId}
                   message={dependencyMessage(
-                    query.error,
-                    `${inventory.data!.providers[index]!.displayName} account slots`
+                    query.kind === 'observed' ? query.refreshError : query.error,
+                    `${inventoryData!.providers[index]!.displayName} account slots`
                   )}
                   onRetry={() => void query.refetch()}
                 />
               )
-            ) : query.isLoading ? (
-              <Skeleton key={inventory.data!.providers[index]!.subscriptionProviderId} lines={3} />
+            ) : query.kind === 'loading' ? (
+              <Skeleton key={inventoryData!.providers[index]!.subscriptionProviderId} lines={3} />
             ) : null
           )}
-          {diagnostics.isError ? (
+          {diagnosticsFailure ? (
             <InlineAlert
-              message={dependencyMessage(diagnostics.error, 'Gateway diagnostics')}
+              message={dependencyMessage(diagnosticsFailure.error, 'Gateway diagnostics')}
+              onRetry={() => void diagnostics.refetch()}
+            />
+          ) : diagnostics.kind === 'observed' && diagnostics.retained ? (
+            <InlineAlert
+              message={dependencyMessage(diagnostics.refreshError, 'Gateway diagnostics')}
               onRetry={() => void diagnostics.refetch()}
             />
           ) : null}
-          {diagnostics.isError &&
-          !diagnostics.data &&
-          (initialAccountsObserved || accountsReady) ? (
+          {diagnostics.kind === 'failed' && (initialAccountsObserved || accountsReady) ? (
             <SubscriptionAccounts
               client={client}
               disconnected={disconnected}
@@ -363,14 +403,15 @@ export function AiInterfaceScreen() {
               onAccessDenied={(providerId, slot) => setQuotaAccessDenied({ providerId, slot })}
             />
           ) : null}
-          {!diagnostics.isError && !pilesReady ? <Skeleton lines={4} /> : null}
-          {showPiles && diagnostics.data ? (
+          {diagnosticsLoading ? <Skeleton lines={4} /> : null}
+          {showPiles && diagnosticsData ? (
             <GatewayPiles
               client={client}
               disconnected={disconnected}
-              diagnostics={diagnostics.data}
+              diagnostics={diagnosticsData}
               accounts={accounts}
               slotNames={slotNames}
+              diagnosticsRetained={diagnostics.kind === 'observed' && diagnostics.retained}
               onProfilesChanged={onProfilesChanged}
               onAccountsChanged={onAccountsChanged}
               onAccessDenied={(providerId, slot) => setQuotaAccessDenied({ providerId, slot })}
@@ -382,23 +423,27 @@ export function AiInterfaceScreen() {
         <GatewayNotSetUp
           client={client}
           disconnected={disconnected}
-          diagnostics={diagnostics.data}
+          diagnostics={diagnosticsData}
           accounts={accounts}
           showDetails={Boolean(showPiles)}
           showSetup={initialAccountsObserved}
           setupDisconnected={
-            disconnected || adminDenied || !inventory.isSuccess || !diagnostics.isSuccess
+            disconnected ||
+            adminDenied ||
+            inventory.kind !== 'observed' ||
+            diagnostics.kind !== 'observed' ||
+            diagnostics.retained
           }
           onProfilesChanged={onProfilesChanged}
           onAccountsChanged={onAccountsChanged}
           onAccessDenied={(providerId, slot) => setQuotaAccessDenied({ providerId, slot })}
         />
       ) : null}
-      {showPiles && diagnostics.data ? (
+      {showPiles && diagnosticsData ? (
         <GatewayActivation
           client={client}
           disconnected={disconnected}
-          diagnostics={diagnostics.data}
+          diagnostics={diagnosticsData}
           onChanged={onProfilesChanged}
         />
       ) : null}
@@ -413,6 +458,7 @@ function GatewayPiles({
   diagnostics,
   accounts,
   slotNames,
+  diagnosticsRetained,
   onProfilesChanged,
   onAccountsChanged,
   onAccessDenied,
@@ -422,6 +468,7 @@ function GatewayPiles({
   diagnostics: Awaited<ReturnType<CoreClient['operations']['diagnostics.app']>>;
   accounts: ConnectedAppProviderRow[];
   slotNames: Readonly<Record<string, string>>;
+  diagnosticsRetained: boolean;
   onProfilesChanged: () => void;
   onAccountsChanged: () => void;
   onAccessDenied: (providerId: SubscriptionProviderId, slot: string) => void;
@@ -443,6 +490,7 @@ function GatewayPiles({
         diagnostics={diagnostics.providers.diagnostics}
         accounts={accounts}
         gateway={diagnostics.gateway}
+        diagnosticsRetained={diagnosticsRetained}
         onProfilesChanged={onProfilesChanged}
         onAccountsChanged={onAccountsChanged}
         onAccessDenied={onAccessDenied}
@@ -738,6 +786,7 @@ function AccountControls({
   onAccessDenied,
   profile,
   affected = [],
+  diagnosticsRetained = false,
 }: {
   account: ConnectedAppRow;
   profile?: ProviderRegistryEntry;
@@ -747,50 +796,62 @@ function AccountControls({
   providerId: SubscriptionProviderId;
   onAccountsChanged: () => void;
   onAccessDenied: (providerId: SubscriptionProviderId, slot: string) => void;
+  diagnosticsRetained?: boolean;
 }) {
   const queryClient = useQueryClient();
   const [displayName, setDisplayName] = useState(account.displayName);
   const [costsOpen, setCostsOpen] = useState(false);
-  const [snapshot, setSnapshot] = useState<ProviderSubscriptionAccount | undefined>(undefined);
   const statusKey = [
     ...settingsKeys.aiInterface,
     'status',
     providerId,
     account.accountSlotId,
   ] as const;
-  const cachedStatus = queryClient.getQueryData<ProviderSubscriptionAccount>(statusKey);
-  const overlay = overlayConnectedAppAccount(account, snapshot ?? cachedStatus);
-  const shouldPoll = overlay.status === 'pending';
-  const status = useQuery({
-    queryKey: statusKey,
-    queryFn: () =>
-      client.operations['provider-subscription.account-status']({
-        subscriptionProviderId: providerId,
-        accountSlotId: account.accountSlotId,
-      }),
-    enabled: true,
-    refetchInterval: shouldPoll ? STATUS_POLL_MS : false,
-    gcTime: 0,
-    retry: false,
-  });
+  const status = useObservedQuery(
+    {
+      queryKey: statusKey,
+      queryFn: () =>
+        client.operations['provider-subscription.account-status']({
+          subscriptionProviderId: providerId,
+          accountSlotId: account.accountSlotId,
+        }),
+      enabled: true,
+      refetchInterval: (query) => (query.state.data?.status === 'pending' ? STATUS_POLL_MS : false),
+      gcTime: 0,
+      retry: false,
+    },
+    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+  );
+  const statusData = status.kind === 'observed' ? status.data : undefined;
   const quotaKey = [...settingsKeys.aiInterface, 'quota', providerId, account.accountSlotId];
-  const quotaRead = useQuery({
-    queryKey: quotaKey,
-    queryFn: () => readAccountQuota(client, providerId, account.accountSlotId),
-    gcTime: 0,
-    retry: false,
-    enabled: false,
-  });
+  const quotaRead = useObservedQuery(
+    {
+      queryKey: quotaKey,
+      queryFn: () => readAccountQuota(client, providerId, account.accountSlotId),
+      gcTime: 0,
+      retry: false,
+      enabled: false,
+    },
+    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+  );
+  const quotaData = quotaRead.kind === 'observed' ? quotaRead.data : undefined;
   const quotaAccount = overlayConnectedAppQuota(
     [{ subscriptionProviderId: providerId, displayName: '', accounts: [account] }],
-    quotaRead.isError || !quotaRead.data
+    !quotaData
       ? { subscriptionProviderId: providerId, accountSlotId: account.accountSlotId }
-      : quotaRead.data
+      : quotaData
   )[0]!.accounts[0]!;
-  const live = overlayConnectedAppAccount(quotaAccount, snapshot ?? status.data ?? cachedStatus);
+  const live = overlayConnectedAppAccount(quotaAccount, statusData);
+  const establishedStatusObserved = useRef(false);
   useEffect(() => {
-    if (isAdminDenied(quotaRead.error)) onAccessDenied(providerId, account.accountSlotId);
-  }, [quotaRead.error, onAccessDenied, providerId, account.accountSlotId]);
+    if (status.kind === 'observed' && status.data.status !== 'pending')
+      establishedStatusObserved.current = true;
+    if (
+      (status.kind === 'denied' && establishedStatusObserved.current) ||
+      quotaRead.kind === 'denied'
+    )
+      onAccessDenied(providerId, account.accountSlotId);
+  }, [status, quotaRead.kind, onAccessDenied, providerId, account.accountSlotId]);
   const rejectedLogin =
     (live.status === 'logged_in' && live.quotaAvailability === 'authentication_required') ||
     Boolean(live.inferenceObservation?.accessRejected);
@@ -799,17 +860,6 @@ function AccountControls({
     : live.status === 'logged_in' && live.quotaAvailability !== 'available'
       ? { label: 'Login saved', tone: 'neutral' as const }
       : providerSubscriptionAccountStatusLabel(live.status);
-
-  useEffect(() => {
-    if (!status.data) return;
-    setSnapshot(status.data);
-  }, [status.data]);
-
-  useEffect(() => {
-    if (account.updatedAt) {
-      setSnapshot(undefined);
-    }
-  }, [account.updatedAt]);
 
   const previousStatus = useRef(live.status);
   useEffect(() => {
@@ -849,7 +899,6 @@ function AccountControls({
         queryClient.getQueryCache().find({ queryKey: statusKey, exact: true }) === origin
       )
         queryClient.setQueryData(statusKey, next);
-      setSnapshot(next);
       onAccountsChanged();
     },
   });
@@ -867,7 +916,6 @@ function AccountControls({
         queryClient.getQueryCache().find({ queryKey: statusKey, exact: true }) === origin
       )
         queryClient.setQueryData(statusKey, next);
-      setSnapshot(next);
       onAccountsChanged();
     },
   });
@@ -884,7 +932,11 @@ function AccountControls({
         queryClient.getQueryCache().find({ queryKey: statusKey, exact: true }) === origin
       )
         queryClient.setQueryData(statusKey, next);
-      setSnapshot(next);
+      queryClient.removeQueries({
+        queryKey: [...settingsKeys.aiInterface, 'auto-topup', providerId, account.accountSlotId],
+        exact: true,
+      });
+      queryClient.removeQueries({ queryKey: quotaKey, exact: true });
       onAccountsChanged();
     },
   });
@@ -899,27 +951,54 @@ function AccountControls({
     },
   });
 
-  const autoTopup = useMutation({
-    mutationFn: async () => {
-      const result = await client.operations['provider-subscription.account-auto-topup']({
-        subscriptionProviderId: providerId,
-        accountSlotId: account.accountSlotId,
-      });
-      if (
-        result.subscriptionProviderId !== providerId ||
-        result.accountSlotId !== account.accountSlotId
-      ) {
-        throw new Error('Provider subscription projection failed.');
-      }
-      return result;
+  const autoTopup = useObservedQuery(
+    {
+      queryKey: [...settingsKeys.aiInterface, 'auto-topup', providerId, account.accountSlotId],
+      queryFn: async () => {
+        const result = await client.operations['provider-subscription.account-auto-topup']({
+          subscriptionProviderId: providerId,
+          accountSlotId: account.accountSlotId,
+        });
+        if (
+          result.subscriptionProviderId !== providerId ||
+          result.accountSlotId !== account.accountSlotId
+        ) {
+          throw new Error('Provider subscription projection failed.');
+        }
+        if (result.availability === 'temporarily_unavailable') {
+          throw new Error('Auto top-up temporarily unavailable.');
+        }
+        return result;
+      },
+      enabled: false,
+      gcTime: 0,
+      retry: false,
     },
-  });
-  const rule =
-    !autoTopup.isError && autoTopup.data?.availability === 'available' ? autoTopup.data : null;
+    {
+      staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS,
+      observedAt: (observation) => observation.observedAt,
+    }
+  );
+  useEffect(() => {
+    if (autoTopup.kind === 'denied') onAccessDenied(providerId, account.accountSlotId);
+  }, [autoTopup.kind, onAccessDenied, providerId, account.accountSlotId]);
+  useEffect(() => {
+    if (costsOpen && autoTopup.kind === 'loading' && !autoTopup.isFetching && !disconnected) {
+      void autoTopup.refetch();
+    }
+  }, [costsOpen, autoTopup.kind, autoTopup.isFetching, autoTopup.refetch, disconnected]);
+  const autoTopupError =
+    autoTopup.kind === 'failed' || autoTopup.kind === 'denied'
+      ? autoTopup.error
+      : autoTopup.kind === 'observed'
+        ? autoTopup.refreshError
+        : null;
+  const shownAutoTopup = autoTopup.kind === 'observed' ? autoTopup.data : null;
+  const rule = shownAutoTopup?.availability === 'available' ? shownAutoTopup : null;
   const refresh = () => {
     void status.refetch();
     quota.mutate();
-    if (costsOpen) autoTopup.mutate();
+    if (costsOpen) void autoTopup.refetch();
   };
 
   return (
@@ -927,7 +1006,7 @@ function AccountControls({
       <section className="flex min-w-0 w-full flex-col gap-3" aria-label={profile?.displayName}>
         {profile ? (
           <>
-            <ProviderHeader profile={profile} />
+            <ProviderHeader profile={profile} retained={diagnosticsRetained} />
             <p className="text-sm text-fg">Used by: {affected.join(', ') || 'None'}</p>
             <ProfileRemoval
               client={client}
@@ -949,7 +1028,20 @@ function AccountControls({
             {disconnected ? `${statusLabel.label} · may be stale` : statusLabel.label}
           </StatusLight>
         </div>
-        <QuotaStatus account={live} providerId={providerId} />
+        <div className="flex min-w-0 w-full flex-col gap-1">
+          {status.kind === 'observed' ? (
+            <ObservedState
+              observedAt={status.observedAt}
+              retained={status.retained}
+              staleAfterMs={PROVIDER_OBSERVATION_STALE_AFTER_MS}
+            />
+          ) : null}
+        </div>
+        <QuotaStatus
+          account={live}
+          providerId={providerId}
+          retained={quotaRead.kind === 'observed' && quotaRead.retained}
+        />
         {providerId === 'openai-codex' ? (
           <CodexSubscriptionControls
             account={live}
@@ -957,7 +1049,7 @@ function AccountControls({
             disconnected={disconnected}
             providerId={providerId}
             statusKey={statusKey}
-            onAccountSnapshot={(next) => setSnapshot(next)}
+            onAccountSnapshot={(next) => queryClient.setQueryData(statusKey, next)}
             onAccountsChanged={onAccountsChanged}
             onQuotaRefresh={() => quota.mutate()}
             onStatusRefresh={() => void status.refetch()}
@@ -1004,7 +1096,7 @@ function AccountControls({
             and enter <code>{live.userCode}</code>
           </p>
         ) : null}
-        {quotaRead.isError && !quota.isError ? (
+        {(quotaRead.kind === 'failed' || quotaRead.kind === 'denied') && !quota.isError ? (
           <InlineAlert
             message={dependencyMessage(quotaRead.error, 'account quota')}
             onRetry={() => void quotaRead.refetch()}
@@ -1028,9 +1120,18 @@ function AccountControls({
             onRetry={refresh}
           />
         ) : null}
-        {status.isError ? (
+        {status.kind === 'denied' ||
+        status.kind === 'failed' ||
+        (status.kind === 'observed' && status.retained) ? (
           <InlineAlert
-            message={dependencyMessage(status.error, "Couldn't refresh login status.")}
+            message={dependencyMessage(
+              status.kind === 'denied' || status.kind === 'failed'
+                ? status.error
+                : status.kind === 'observed'
+                  ? status.refreshError
+                  : null,
+              "Couldn't refresh login status."
+            )}
             onRetry={() => void status.refetch()}
           />
         ) : null}
@@ -1064,16 +1165,7 @@ function AccountControls({
           <details
             className="min-w-0 w-full border-t border-border pt-3"
             onToggle={(event) => {
-              const open = event.currentTarget.open;
-              setCostsOpen(open);
-              if (
-                open &&
-                !autoTopup.data &&
-                !autoTopup.isPending &&
-                !autoTopup.isError &&
-                !disconnected
-              )
-                autoTopup.mutate();
+              setCostsOpen(event.currentTarget.open);
             }}
           >
             <summary className="cursor-pointer text-sm font-medium text-fg">
@@ -1083,19 +1175,20 @@ function AccountControls({
               <BillingAmount label="Prepaid" cents={live.quotaBilling?.prepaidBalanceCents} />
               <BillingAmount label="Extra spend" cents={live.quotaBilling?.onDemandUsedCents} />
               <BillingAmount label="Spend cap" cents={live.quotaBilling?.onDemandCapCents} />
-              {autoTopup.isPending ? (
+              {autoTopup.isFetching ? (
                 <p className="text-xs text-fg-muted">Checking auto top-up…</p>
-              ) : autoTopup.isError ||
-                autoTopup.data?.availability === 'temporarily_unavailable' ? (
+              ) : null}
+              {autoTopupError ? (
                 <InlineAlert
                   message={
-                    isAdminDenied(autoTopup.error)
+                    autoTopup.kind === 'denied'
                       ? dependencyMessage(autoTopup.error, 'auto top-up')
                       : 'Auto top-up query failed.'
                   }
-                  onRetry={() => autoTopup.mutate()}
+                  onRetry={() => void autoTopup.refetch()}
                 />
-              ) : (
+              ) : null}
+              {shownAutoTopup ? (
                 <>
                   <p className="text-xs text-fg">
                     Auto top-up{' '}
@@ -1114,10 +1207,13 @@ function AccountControls({
                   {rule?.monthlyCapCents !== undefined ? (
                     <BillingAmount label="Monthly top-up cap" cents={rule.monthlyCapCents} />
                   ) : null}
+                  <ObservedState
+                    observedAt={shownAutoTopup.observedAt}
+                    retained={autoTopup.kind === 'observed' && autoTopup.retained}
+                    staleAfterMs={PROVIDER_OBSERVATION_STALE_AFTER_MS}
+                    label="Auto top-up checked"
+                  />
                 </>
-              )}
-              {autoTopup.data && !autoTopup.isError ? (
-                <QuotaInstant label="Auto top-up checked" value={autoTopup.data.observedAt} />
               ) : null}
             </div>
           </details>
@@ -1524,14 +1620,23 @@ function CodexSubscriptionControls({
 function QuotaStatus({
   account,
   providerId,
+  retained = false,
 }: {
   account: ConnectedAppRow;
   providerId: SubscriptionProviderId;
+  retained?: boolean;
 }) {
   if (account.quotaAvailability === null) {
     return <p className="text-wrap text-xs text-fg-muted">Quota query failed</p>;
   }
-  const lastChecked = <QuotaInstant label="Last checked" value={account.quotaObservedAt} />;
+  const lastChecked = (
+    <ObservedState
+      observedAt={account.quotaObservedAt}
+      retained={retained}
+      staleAfterMs={PROVIDER_OBSERVATION_STALE_AFTER_MS}
+      label="Last checked"
+    />
+  );
   if (account.quotaAvailability === 'authentication_required') {
     return (
       <div className="flex min-w-0 w-full flex-col gap-1">
@@ -1580,6 +1685,7 @@ function ProviderProfiles({
   diagnostics,
   accounts,
   gateway,
+  diagnosticsRetained,
   onProfilesChanged,
   onAccountsChanged,
   onAccessDenied,
@@ -1590,6 +1696,7 @@ function ProviderProfiles({
   diagnostics: ProviderDiagnostic[];
   accounts: ConnectedAppProviderRow[];
   gateway: GatewayDiagnostics | null;
+  diagnosticsRetained: boolean;
   onProfilesChanged: () => void;
   onAccountsChanged: () => void;
   onAccessDenied: (providerId: SubscriptionProviderId, slot: string) => void;
@@ -1626,11 +1733,12 @@ function ProviderProfiles({
               disconnected={disconnected}
               onAccountsChanged={onAccountsChanged}
               onAccessDenied={onAccessDenied}
+              diagnosticsRetained={diagnosticsRetained}
             />
           ) : pair ? (
             <Card key={profile.id}>
               <section aria-label={profile.displayName} className="flex flex-col gap-3">
-                <ProviderHeader profile={profile} />
+                <ProviderHeader profile={profile} retained={diagnosticsRetained} />
                 <p className="text-xs text-fg-muted">
                   Account slot {pair.subscriptionProviderId} / {pair.accountSlotId} is missing or
                   unavailable.
@@ -1655,6 +1763,7 @@ function ProviderProfiles({
               affected={affected}
               disconnected={disconnected}
               onChanged={onProfilesChanged}
+              retained={diagnosticsRetained}
             />
           );
         })

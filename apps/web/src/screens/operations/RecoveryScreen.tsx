@@ -5,6 +5,7 @@ import {
   Button,
   Eyebrow,
   InlineAlert,
+  ObservedState,
   Page,
   PageHeader,
   Skeleton,
@@ -73,6 +74,16 @@ export function RecoveryScreen() {
   const workspaceId = useCurrentWorkspaceId();
   const workersQuery = useInterruptedWorkers(workspaceId);
   const admissionsQuery = useSchedulerAdmissions(workspaceId);
+  const workersSuccess = workersQuery.kind === 'observed' && !workersQuery.retained;
+  const workersError =
+    workersQuery.kind === 'failed' ||
+    workersQuery.kind === 'denied' ||
+    (workersQuery.kind === 'observed' && workersQuery.retained);
+  const admissionsSuccess = admissionsQuery.kind === 'observed' && !admissionsQuery.retained;
+  const admissionsError =
+    admissionsQuery.kind === 'failed' ||
+    admissionsQuery.kind === 'denied' ||
+    (admissionsQuery.kind === 'observed' && admissionsQuery.retained);
   const retryWorker = useRetryInterruptedWorker();
   const retryAdmission = useRetrySchedulerAdmission();
   const cancelAdmission = useCancelSchedulerAdmission();
@@ -134,29 +145,29 @@ export function RecoveryScreen() {
 
   useEffect(() => {
     if (!workspaces.isSuccess) return;
-    if (!workspaceId || workersQuery.isSuccess || workersQuery.isError) {
+    if (!workspaceId || workersSuccess || workersError) {
       setWorkersSeen(true);
     }
-  }, [workspaces.isSuccess, workersQuery.isError, workersQuery.isSuccess, workspaceId]);
+  }, [workspaces.isSuccess, workersError, workersSuccess, workspaceId]);
 
   useEffect(() => {
     if (!workspaces.isSuccess) return;
-    if (!workspaceId || admissionsQuery.isSuccess || admissionsQuery.isError) {
+    if (!workspaceId || admissionsSuccess || admissionsError) {
       setAdmissionsSeen(true);
     }
-  }, [admissionsQuery.isError, admissionsQuery.isSuccess, workspaceId, workspaces.isSuccess]);
+  }, [admissionsError, admissionsSuccess, workspaceId, workspaces.isSuccess]);
 
   useEffect(() => {
-    if (workersQuery.isFetchedAfterMount && workersQuery.isSuccess && !workersQuery.isFetching) {
+    if (workersQuery.isFetchedAfterMount && workersSuccess && !workersQuery.isFetching) {
       setWorkersVerified(true);
     }
-  }, [workersQuery.isFetchedAfterMount, workersQuery.isFetching, workersQuery.isSuccess]);
+  }, [workersQuery.isFetchedAfterMount, workersQuery.isFetching, workersSuccess]);
 
   useEffect(() => {
     if (
       workspaceId &&
       admissionsQuery.isFetchedAfterMount &&
-      admissionsQuery.isSuccess &&
+      admissionsSuccess &&
       !admissionsQuery.isFetching
     ) {
       setVerifiedAdmissionWorkspaces((current) => {
@@ -169,16 +180,15 @@ export function RecoveryScreen() {
   }, [
     admissionsQuery.isFetchedAfterMount,
     admissionsQuery.isFetching,
-    admissionsQuery.isSuccess,
+    admissionsSuccess,
     workspaceId,
   ]);
 
-  const workers = workersQuery.data ?? [];
-  const admissions = admissionsQuery.data ?? [];
-  const workersLoading =
-    Boolean(workspaceId) && workersQuery.data === undefined && !workersQuery.isError;
+  const workers = workersQuery.kind === 'observed' ? workersQuery.data : [];
+  const admissions = admissionsQuery.kind === 'observed' ? admissionsQuery.data : [];
+  const workersLoading = Boolean(workspaceId) && workersQuery.kind !== 'observed' && !workersError;
   const admissionsLoading =
-    Boolean(workspaceId) && admissionsQuery.data === undefined && !admissionsQuery.isError;
+    Boolean(workspaceId) && admissionsQuery.kind !== 'observed' && !admissionsError;
 
   function matchesWorkerOrigin(originWorkspaceId: string, checkpointId: string) {
     return workerOwnersRef.current.get(originWorkspaceId)?.lock.checkpointId === checkpointId;
@@ -200,6 +210,9 @@ export function RecoveryScreen() {
     });
     const release = observer.subscribe(() => {});
     try {
+      // A read that started before the command result cannot prove that result. Cancel it even
+      // when denial clearing removed prior data; TanStack otherwise reuses it as the same query.
+      await query.cancel({ silent: true });
       await observer.refetch();
       // Cancellation can restore cached success; only this retained query's completed new read settles.
       return (
@@ -262,7 +275,7 @@ export function RecoveryScreen() {
   }
 
   const workersReadAvailable =
-    workersVerified && workersQuery.isSuccess && workersQuery.fetchStatus === 'idle';
+    workersVerified && workersSuccess && workersQuery.fetchStatus === 'idle';
 
   function workerReleaseLocked() {
     if (disconnected || !workersReadAvailable) return true;
@@ -278,7 +291,7 @@ export function RecoveryScreen() {
     disconnected ||
     !workspaceId ||
     !verifiedAdmissionWorkspaces.has(workspaceId) ||
-    !admissionsQuery.isSuccess ||
+    !admissionsSuccess ||
     admissionsQuery.fetchStatus !== 'idle' ||
     Boolean(
       workspaceId &&
@@ -454,7 +467,7 @@ export function RecoveryScreen() {
     void admissionsQuery.refetch();
   }
 
-  const workerQueryErrorVisible = workersQuery.isError && workspaceId !== null;
+  const workerQueryErrorVisible = workersError && workspaceId !== null;
 
   const workersAlert = workerQueryErrorVisible
     ? {
@@ -480,7 +493,7 @@ export function RecoveryScreen() {
           }
         : null;
 
-  const schedulerAlert = admissionsQuery.isError
+  const schedulerAlert = admissionsError
     ? {
         message: "Couldn't load scheduler admissions.",
         onRetry: retryAdmissionSettlement,
@@ -498,11 +511,20 @@ export function RecoveryScreen() {
 
       {workersSeen ? (
         <section className="flex flex-col gap-3" aria-label="Interrupted workers">
-          <Eyebrow>Interrupted workers</Eyebrow>
+          <div className="flex flex-wrap items-center gap-2">
+            <Eyebrow>Interrupted workers</Eyebrow>
+            {workersQuery.kind === 'observed' ? (
+              <ObservedState
+                observedAt={workersQuery.observedAt}
+                retained={workersQuery.retained}
+                staleAfterMs={60_000}
+              />
+            ) : null}
+          </div>
           {workersAlert ? (
             <InlineAlert message={workersAlert.message} onRetry={workersAlert.onRetry} />
           ) : null}
-          {!workersQuery.isError &&
+          {!workersError &&
           workersQuery.fetchStatus === 'idle' &&
           !workersLoading &&
           workers.length === 0 ? (
@@ -576,12 +598,21 @@ export function RecoveryScreen() {
 
       {admissionsSeen ? (
         <section className="flex flex-col gap-3" aria-label="Scheduler admissions">
-          <Eyebrow>Scheduler admissions</Eyebrow>
+          <div className="flex flex-wrap items-center gap-2">
+            <Eyebrow>Scheduler admissions</Eyebrow>
+            {admissionsQuery.kind === 'observed' ? (
+              <ObservedState
+                observedAt={admissionsQuery.observedAt}
+                retained={admissionsQuery.retained}
+                staleAfterMs={60_000}
+              />
+            ) : null}
+          </div>
           {schedulerAlert ? (
             <InlineAlert message={schedulerAlert.message} onRetry={schedulerAlert.onRetry} />
           ) : null}
           {admissionsLoading ? <Skeleton lines={2} /> : null}
-          {!admissionsQuery.isError &&
+          {!admissionsError &&
           admissionsQuery.fetchStatus === 'idle' &&
           !admissionsLoading &&
           admissions.length === 0 ? (
