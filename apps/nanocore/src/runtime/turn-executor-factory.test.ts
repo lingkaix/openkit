@@ -2245,19 +2245,6 @@ it.each(['first-commit', 'historical-readback', 'unverified-ack'] as const)(
   }
 );
 
-// Stand-in for the SERVING-PROMOTE producer; use the real producer when it lands.
-function startFromServingSandbox(coreDb: ReturnType<typeof openCoreDb>, sandboxRuntimeId: string) {
-  const change = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    sqlite
-      .prepare(`UPDATE sandbox_runtime_records
-      SET lifecycle_state = 'open', health_state = 'ready', drain_state = 'accepting', cleanup_state = 'clean'
-      WHERE sandbox_runtime_id = ? AND lifecycle_state = 'open' AND health_state = 'unknown'
-        AND drain_state = 'draining' AND cleanup_state = 'unknown' AND release_proof_ref IS NULL`)
-      .run(sandboxRuntimeId)
-  );
-  expect(change.changes).toBe(1);
-}
-
 /** Observes Core allocation through real Native owners; the controlled Create result is not SDK evidence. */
 async function observeOriginalCreateReservation(
   mode:
@@ -2277,7 +2264,9 @@ async function observeOriginalCreateReservation(
     | 'context-conflict'
     | 'reservation-receipt-missing'
     | 'native-id-missing'
-    | 'native-id-replay',
+    | 'native-id-replay'
+    | 'serving-context-missing'
+    | 'serving-attempt-closing',
   original = mode as string
 ) {
   const badKeyCorrelation = mode === 'bad-key-correlation';
@@ -2289,7 +2278,10 @@ async function observeOriginalCreateReservation(
   const missingReceipt = mode === 'reservation-receipt-missing';
   const missingNativeId = mode === 'native-id-missing';
   const replayNativeId = mode === 'native-id-replay';
+  const missingResultContext = mode === 'serving-context-missing';
+  const closesBeforeActivation = mode === 'serving-attempt-closing';
   const nativeId = 'original-native-create-object';
+  const harnessBoundary = 'Controlled boundary after first real Harness publication.';
   const canActivate = mode === 'harness-allocation' || omittedContextRef || replayNativeId;
   const coreDb = await createFactoryCoreDb();
   const ownerUserId = ensureLocalUser(coreDb);
@@ -2376,6 +2368,10 @@ async function observeOriginalCreateReservation(
   const bindNativeId = vi.spyOn(attachmentModule, 'bindWorkerStoragePlacementNativeId');
   const activate = attachmentModule.activateWorkerStorageAttachment;
   const activations: Parameters<typeof activate>[1][] = [];
+  const activationBarrier =
+    mode === 'harness-allocation'
+      ? { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() }
+      : undefined;
   const activationPort = vi
     .spyOn(attachmentModule, 'activateWorkerStorageAttachment')
     .mockImplementation(async (...args) => {
@@ -2386,15 +2382,43 @@ async function observeOriginalCreateReservation(
             { createAttemptId: args[2]!.attemptId }
           )
         );
-        expect(placement?.providerNativeId).toBe(nativeId);
+        // The Native activation must bind the ID itself; a separate Factory bind is not serving proof.
+        expect(placement?.providerNativeId).toBeNull();
+      }
+      if (closesBeforeActivation) {
+        // A2 has supplied context, but the original attempt can close before the admitted Native post.
+        const attemptId = args[2]!.attemptId;
+        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).disposition).toBe(
+          'accepted'
+        );
+        const closing = await nativeAttemptOwners.markSchedulerExecutionAttemptClosing(coreDb, {
+          attemptId,
+          cause: 'fixture-close-before-activation',
+          requireUnsubmitted: true,
+        });
+        expect(closing.phase).toBe('closing');
+      }
+      if (activationBarrier) {
+        // Hold the actual Native post so neither an eager journal nor a receiver ACK can race it.
+        activationBarrier.entered.resolve();
+        await activationBarrier.release.promise;
       }
       const result = await activate(...args);
       activations.push(structuredClone(args[1]));
       return result;
     });
+  const harnessModule = await import('./nanohost-harness.js');
+  const publishHarness = harnessModule.createNanoHostHarnessRuntime;
   const harnessPublisher =
-    mode === 'harness-allocation'
-      ? vi.spyOn(await import('./nanohost-harness.js'), 'createNanoHostHarnessRuntime')
+    canActivate || missingResultContext || closesBeforeActivation
+      ? vi
+          .spyOn(harnessModule, 'createNanoHostHarnessRuntime')
+          .mockImplementation(async (...args) => {
+            expect(activations).toHaveLength(1);
+            await publishHarness(...args);
+            // The separate bridge/import pairing is not part of this Factory result witness.
+            throw new Error(harnessBoundary);
+          })
       : undefined;
   const readOriginal = attachmentModule.readOriginalWorkerStorageAttachment;
   const originalReader = vi
@@ -2473,10 +2497,7 @@ async function observeOriginalCreateReservation(
       const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
       if (request.kind === 'sandbox.create') {
         proposedCreate = request;
-        const original = request.input!.placement as {
-          sandboxRuntimeId: string;
-          providerAddress: string;
-        };
+        const original = request.input!.placement as storageOwners.WorkerStoragePlacementRecord;
         const { workerStorageProviderAddress } = await import(
           './worker-storage-binding-records.js'
         );
@@ -2493,7 +2514,14 @@ async function observeOriginalCreateReservation(
           // Changing the caller copy after FULL must not change the exact ref used for activation.
           Object.assign(callerContext!, { sandboxBindingRef: foreignRef });
         }
-        if (canActivate || resultMismatch || missingNativeId || invalidStorageProof) {
+        if (
+          canActivate ||
+          resultMismatch ||
+          missingNativeId ||
+          invalidStorageProof ||
+          missingResultContext ||
+          closesBeforeActivation
+        ) {
           // The controlled result exercises Core consumption; it is not physical SDK evidence.
           const storage = request.input!
             .storage as storageOwners.WorkerStorageReservationProjection;
@@ -2518,6 +2546,7 @@ async function observeOriginalCreateReservation(
             sandboxId: resultMismatch
               ? `nh-${address[3] === 'a' ? 'b' : 'a'}${address.slice(4)}`
               : address,
+            state: address,
             ...(missingNativeId ? {} : { providerNativeId: nativeId }),
             ...(mode === 'result-storage-missing'
               ? {}
@@ -2528,14 +2557,56 @@ async function observeOriginalCreateReservation(
                   },
                 }),
           };
-          if (replayNativeId) {
-            // An authenticated consumer may see the same result while its first write is pending.
-            await Promise.all([request.consumeResult!(result), request.consumeResult!(result)]);
-            await expect(
-              request.consumeResult!({ ...result, providerNativeId: 'different-native-object' })
-            ).rejects.toThrow(
-              'NanoHost fixed-effect result replay conflicts with its original receipt.'
-            );
+          if (canActivate || closesBeforeActivation) {
+            const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId)
+            )!;
+            const resultContext = { connectionGeneration: target.connectionGeneration };
+            // Model only A2's private callback. The real Native writer must finish before this callback returns.
+            const acknowledged = request.consumeResult!(result, resultContext);
+            if (activationBarrier) {
+              let observationTimer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                await Promise.race([activationBarrier.entered.promise, acknowledged]);
+                const earlyAck = await Promise.race([
+                  acknowledged.then(() => true),
+                  new Promise<boolean>((resolve) => {
+                    observationTimer = setTimeout(() => resolve(false), 800);
+                  }),
+                ]);
+                expect(
+                  earlyAck,
+                  'Create callback returned while the Native activation was held'
+                ).toBe(false);
+                expect(harnessPublisher).not.toHaveBeenCalled();
+              } finally {
+                clearTimeout(observationTimer);
+                activationBarrier.release.resolve();
+              }
+            }
+            await (replayNativeId
+              ? Promise.all([acknowledged, request.consumeResult!(result, resultContext)])
+              : acknowledged);
+            expect(activationPort).toHaveBeenCalledTimes(1);
+            expect(activations[0]?.createSuccess).toEqual({ original, ...resultContext, result });
+            expect(harnessPublisher).not.toHaveBeenCalled();
+            if (replayNativeId) {
+              await expect(
+                request.consumeResult!(
+                  { ...result, providerNativeId: 'different-native-object' },
+                  resultContext
+                )
+              ).rejects.toThrow(
+                'NanoHost fixed-effect result replay conflicts with its original receipt.'
+              );
+              await expect(
+                request.consumeResult!(result, {
+                  connectionGeneration: target.connectionGeneration + 1,
+                })
+              ).rejects.toThrow(
+                'Original Create result replay changed its authenticated connection.'
+              );
+            }
           }
           return result;
         }
@@ -2588,7 +2659,9 @@ async function observeOriginalCreateReservation(
     invalidStorageProof ||
     conflictingContextRef ||
     missingReceipt ||
-    missingNativeId
+    missingNativeId ||
+    missingResultContext ||
+    closesBeforeActivation
       ? await admission.then(
           () => null,
           (error: unknown) => error
@@ -2601,11 +2674,22 @@ async function observeOriginalCreateReservation(
       'Original Create requires its Native first-commit acknowledgement.'
     );
   }
-  if (missingNativeId) {
+  if (missingNativeId || missingResultContext) {
     expect(activationPort).not.toHaveBeenCalled();
+    expect(harnessPublisher?.mock.calls ?? []).toEqual([]);
     expect(String(postRefusal)).toContain(
-      'Original Create result requires its provider native ID.'
+      missingResultContext
+        ? 'Original Create activation requires its authenticated result connection.'
+        : 'Original Create result requires its provider native ID.'
     );
+  }
+  if (closesBeforeActivation) {
+    expect(activationPort).toHaveBeenCalledTimes(1);
+    expect(activations).toHaveLength(0);
+    expect(harnessPublisher).not.toHaveBeenCalled();
+    expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closing');
+    const primary = postRefusal instanceof AggregateError ? postRefusal.errors[0] : postRefusal;
+    expect(primary).toMatchObject({ code: 'precondition', commit: 'not-committed' });
   }
   if (mode === 'name-mismatch') {
     expect(outgoingNames.some((name) => name.matchesCorrelation)).toBe(false);
@@ -2615,7 +2699,7 @@ async function observeOriginalCreateReservation(
       'Sandbox Create requires only its original incarnation-bound placement address.'
     );
   }
-  if (resultMismatch || invalidStorageProof) {
+  if (resultMismatch || invalidStorageProof || missingResultContext) {
     const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, DEMO_WORKSPACE_ID);
     try {
       expect(
@@ -2636,7 +2720,9 @@ async function observeOriginalCreateReservation(
       code: 'storage_fenced',
       message: resultMismatch
         ? 'NanoHost Create result does not match its original placement address.'
-        : 'NanoHost Sandbox storage proof does not match its original Create command.',
+        : missingResultContext
+          ? 'Original Create activation requires its authenticated result connection.'
+          : 'NanoHost Sandbox storage proof does not match its original Create command.',
     });
   }
   if (mode === 'unverified-ack' || fullMismatch) {
@@ -2656,12 +2742,10 @@ async function observeOriginalCreateReservation(
   }
   if (mode === 'matching' || canActivate)
     await expect(admission).rejects.toThrow(
-      canActivate
-        ? 'NanoHost retained Sandbox is not admitting a new Harness.'
-        : 'Controlled paired Create receiver boundary.'
+      canActivate ? harnessBoundary : 'Controlled paired Create receiver boundary.'
     );
   if (materializationPort) expect(materializationPort).toHaveBeenCalledTimes(1);
-  expect(bindNativeId).toHaveBeenCalledTimes(canActivate ? 1 : 0);
+  expect(bindNativeId).not.toHaveBeenCalled();
   if (conflictingContextRef) {
     expect(reservationWrites).toBe(0);
     expect(proposedCreate).toBeUndefined();
@@ -2800,7 +2884,9 @@ async function observeOriginalCreateReservation(
             resultMismatch ||
             invalidStorageProof ||
             missingReceipt ||
-            missingNativeId
+            missingNativeId ||
+            missingResultContext ||
+            closesBeforeActivation
             ? 'unknown'
             : 'reserved'
         );
@@ -2849,7 +2935,9 @@ async function observeOriginalCreateReservation(
         canActivate ||
         resultMismatch ||
         invalidStorageProof ||
-        missingNativeId
+        missingNativeId ||
+        missingResultContext ||
+        closesBeforeActivation
       ) {
         expect(proposedCreate).toBeDefined();
         expect(nativeReceipt?.firstCommit).toBe(true);
@@ -2877,9 +2965,9 @@ async function observeOriginalCreateReservation(
         expect(ordinary).not.toHaveProperty('storageReservation');
         expect(placement).toEqual({ ...original!.placement, providerNativeId: null });
         if (canActivate) {
-          expect(bindNativeId.mock.calls[0]?.[1]).toEqual({
+          expect(activations[0]?.createSuccess).toMatchObject({
             original: placement,
-            providerNativeId: nativeId,
+            result: { providerNativeId: nativeId, sandboxId: original!.placement.providerAddress },
           });
         }
         expect(ordinary.storage).toEqual(preparations[0]!.storage);
@@ -2899,11 +2987,25 @@ async function observeOriginalCreateReservation(
         );
       } else expect(proposedCreate).toBeUndefined();
     }
+    if (missingResultContext || closesBeforeActivation) {
+      expect(
+        reader
+          .prepare(`SELECT lifecycle_state, health_state, drain_state, cleanup_state
+          FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+          .get(original!.placement.sandboxRuntimeId)
+      ).toEqual({
+        lifecycle_state: 'open',
+        health_state: 'unknown',
+        drain_state: 'draining',
+        cleanup_state: 'unknown',
+      });
+    }
     if (harnessPublisher) {
-      expect(harnessPublisher).toHaveBeenCalledTimes(1);
+      const expected = canActivate ? 1 : 0;
+      expect(harnessPublisher).toHaveBeenCalledTimes(expected);
       expect(
         reader.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: expected });
     }
     return {
       attemptId,
@@ -2935,6 +3037,8 @@ it.each([
   'reservation-receipt-missing',
   'native-id-missing',
   'native-id-replay',
+  'serving-context-missing',
+  'serving-attempt-closing',
 ] as const)(
   'prepares original Create before real Native reservation and holds on %s',
   async (mode) => {
@@ -2997,23 +3101,30 @@ async function createHeldFactoryRouteFixture(label: string) {
   const target = await recordTestNativeRuntimeTarget(coreDb);
   const effects: NanoHostSessionEffectRequest[] = [];
   const sessionDispatch = createFactoryNanoHostDispatch(effects);
-  const options = {
-    releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-    coreDb,
-    env: {},
-    nanoHostSessionDispatch: sessionDispatch,
-    workerControlGateway: new WorkerControlGateway(),
-  };
-  // Exercise the public continuity fallback separately from admitted whole-Sandbox retirement.
-  const runtime =
-    label === 'continuity_replacement'
-      ? createWorkerLifecycleOwner(options)
-      : createConfiguredWorkerLifecycleRuntime(options);
-  const backend = (runtime.turnExecutor as unknown as {
-    backend: WorkerGovernanceBackend & {
-      resolveResidentWorkerStorageWorkSlotRef(packagePreview: AgentEnvironmentPackage): string | null;
+  const openBackend = () => {
+    const options = {
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      coreDb,
+      env: {},
+      nanoHostSessionDispatch: sessionDispatch,
+      workerControlGateway: new WorkerControlGateway(),
     };
-  }).backend;
+    // Exercise the public continuity fallback separately from admitted whole-Sandbox retirement.
+    const runtime =
+      label === 'continuity_replacement'
+        ? createWorkerLifecycleOwner(options)
+        : createConfiguredWorkerLifecycleRuntime(options);
+    return (
+      runtime.turnExecutor as unknown as {
+        backend: WorkerGovernanceBackend & {
+          resolveResidentWorkerStorageWorkSlotRef(
+            packagePreview: AgentEnvironmentPackage
+          ): string | null;
+        };
+      }
+    ).backend;
+  };
+  let backend = openBackend();
   const scope = {
     workspaceId: testEntityId('ws', `held_routes_${label}`),
     threadId: testEntityId('th', `held_routes_${label}`),
@@ -3103,6 +3214,11 @@ async function createHeldFactoryRouteFixture(label: string) {
   expect(firstReservation).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ firstCommit: true })
   );
+  const reservedPlacement = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+  )!;
+  const { projectWorkerStorageResult } = await import('./worker-storage-binding-records.js');
+  const storageProof = projectWorkerStorageResult(reserved);
   const storage = await activateWorkerStorageAttachment(
     coreDb,
     {
@@ -3111,15 +3227,35 @@ async function createHeldFactoryRouteFixture(label: string) {
       expectedRevision: reserved.revision,
       sandboxBindingRef,
       targets: reserved.targets.map((item) => ({ ...item, initialized: true })),
+      // Model the successful Create consumer at the Native boundary, not Host readiness.
+      createSuccess: {
+        original: reservedPlacement,
+        connectionGeneration: admittedTarget.value.connectionGeneration,
+        result: {
+          sandboxId: reservedPlacement.providerAddress,
+          state: reservedPlacement.providerAddress,
+          providerNativeId: 'held-factory-fixture-native-id',
+          storage: {
+            ...storageProof,
+            targets: storageProof.targets.map((item) => ({ ...item, initialized: true })),
+          },
+        },
+      },
     },
     storageOwner
   );
   expect(storage.state).toBe('attached');
+  if (label === 'existing_binding_restore') {
+    // The real publisher below must see durable serving in a new Native opening.
+    await shutdownControlStoreWorkerClient();
+    await openAdmittedTestNanoHost(coreDb);
+    await reopenAdmittedTestNanoHost(factoryCoreDb);
+    backend = openBackend();
+  }
   const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
     storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
   )!;
   expect(original.releaseProofRef).toBeNull();
-  startFromServingSandbox(coreDb, original.sandboxRuntimeId);
   const harnessCompatibilityKey = nanoHostHarnessCompatibilityKey(environmentPackage);
   const harnessIdentity = createHash('sha256')
     .update(`${original.sandboxRuntimeId}\0${harnessCompatibilityKey}`)
