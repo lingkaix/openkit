@@ -222,6 +222,26 @@ it.each([
   'review r2l data array subclass',
   'review r2l data bytes with Proxy prototype',
   'review r2l expectation list constructor accessor',
+  'review r2m direct requestId',
+  'review r2m direct input',
+  'review r2m direct kind',
+  'review r2m queued requestId',
+  'review r2m queued input',
+  'review r2m queued deliveryDeadlineUnixMs',
+  'review r2m queued storageReservation',
+  'review r2m queued imageSettlement',
+  'review r2m queued imageExecution',
+  'review r2m queued imageExecution.actor',
+  'review r2m queued imageExecution.workId',
+  'review r2m queued cleanupCarriage',
+  'review r2m queued cleanupCarriage.target',
+  'review r2m result-only kind',
+  'review r2m result-only requestId',
+  'review r2m result-only originPhysicalEpoch',
+  'review r2m result-only cleanupTarget',
+  'review r2m result-only imageSettlement',
+  'review r2m inherited requestId',
+  'review r2m sparse array',
   'review r2f direct import bytes array',
   'review r2f direct import bytes buffer',
   'claim changes after enqueue',
@@ -253,6 +273,13 @@ it.each([
   const dispatch = createNanoHostSessionDispatch({
     coreDb,
     sessionAuthority: authority,
+    ...(change.startsWith('review r2m queued')
+      ? {
+          settlePreparedImage: async () => {
+            throw new Error('Fixture does not submit an image result.');
+          },
+        }
+      : {}),
     effectHandler: async (request) => {
       if (change.startsWith('review r2f direct import bytes')) {
         await Promise.resolve();
@@ -548,6 +575,157 @@ it.each([
       providerNativeId: 'native-id',
       storage,
     };
+    if (change === 'review r2m sparse array') {
+      const sparse = new Array(0xffffffff);
+      sparse[0] = 41;
+      const effect = {
+        kind: 'image.acquire',
+        requestId: createResult.requestId,
+        input: { imageReference: sparse },
+      };
+      const start = performance.now();
+      await expect(dispatch.effect(physical, effect)).rejects.toMatchObject({ status: 400 });
+      const elapsedMs = performance.now() - start;
+      expect(elapsedMs).toBeLessThan(5_000);
+      console.info(`Sparse array refusal completed in ${elapsedMs.toFixed(2)} ms.`);
+      expect(received).toHaveLength(0);
+      await expect(
+        dispatch.effect(physical, { ...effect, input: { imageReference: [41] } })
+      ).resolves.toEqual({ state: 'created' });
+      expect(received).toHaveLength(1);
+      return;
+    }
+    if (change === 'review r2m inherited requestId') {
+      const inherited = vi.fn(() => 'f'.repeat(64));
+      const prototype = Object.defineProperty({}, 'requestId', { get: inherited });
+      const effect = Object.assign(Object.create(prototype), {
+        kind: 'image.acquire',
+        input: { imageReference: 'example:own-field', requestId: createResult.requestId },
+      });
+      await expect(dispatch.effect(physical, effect)).resolves.toEqual({ state: 'created' });
+      expect(inherited).not.toHaveBeenCalled();
+      expect(received).toHaveLength(1);
+      expect(received[0]).not.toHaveProperty('requestId');
+      return;
+    }
+    if (change.startsWith('review r2m')) {
+      const [, , entry, path] = change.split(' ');
+      const runtime = nativeStorage.owner.readRuntimeTarget(targetId);
+      if (runtime.state !== 'ready' || !runtime.value)
+        throw new Error('Fixture target is unavailable.');
+      const abort = new AbortController();
+      const requestId = createResult.requestId;
+      const target = runtime.value;
+      const journal = () => coreDb.sqlite.prepare('SELECT * FROM control_execution_steps').all();
+      const before = journal();
+      const digest = `sha256:${'a'.repeat(64)}`;
+      const storageCase = path === 'storageReservation';
+      const cleanupCase = path!.startsWith('cleanupCarriage');
+      const operation = storageCase
+        ? 'sandbox.create'
+        : cleanupCase
+          ? 'bridge.close'
+          : 'image.acquire';
+      const image = {
+        imageSettlement: {
+          authoredArtifactId: testEntityId('ar', 'r2m-field'),
+          authoredArtifactVersion: 1 as const,
+          authoredContentDigest: digest,
+          inputDigest: digest,
+        },
+        imageExecution: {
+          actor: { kind: 'user' as const, id: userId },
+          workId: 'r2m-field',
+          authorize: () => ({ kind: 'valid' as const, value: undefined }),
+        },
+      };
+      const effect = {
+        ...(storageCase ? request : {}),
+        kind: operation,
+        requestId,
+        input: storageCase
+          ? request.input
+          : cleanupCase
+            ? { sandboxId: createResult.sandboxId, placement }
+            : { imageReference: 'example:own-field' },
+        deliveryDeadlineUnixMs: Date.now() + 60_000,
+        signal: abort.signal,
+        ...(cleanupCase ? { cleanupCarriage: { target, assertCurrent() {}, admit() {} } } : {}),
+        ...(operation === 'image.acquire' && entry === 'queued' ? image : {}),
+      };
+      class CleanupExpectation {
+        readonly kind = 'bridge.close' as const;
+        readonly requestId = requestId;
+        readonly originPhysicalEpoch = physicalEpoch;
+        readonly cleanupTarget = target;
+        readonly imageSettlement = undefined;
+        #results: unknown[] = [];
+
+        get results() {
+          return this.#results;
+        }
+
+        async consumeResult(result: Readonly<Record<string, unknown>>) {
+          this.#results.push(result);
+        }
+      }
+      const expectation = new CleanupExpectation();
+      const field = path!.split('.').at(-1)!;
+      const carrier =
+        path === 'cleanupCarriage.target'
+          ? effect.cleanupCarriage!
+          : path!.startsWith('imageExecution.')
+            ? effect.imageExecution!
+            : entry === 'result-only'
+              ? expectation
+              : effect;
+      const descriptor = Object.getOwnPropertyDescriptor(carrier, field)!;
+      expect(descriptor).toHaveProperty('value');
+      const getter = vi.fn(() => descriptor.value);
+      Object.defineProperty(carrier, field, { configurable: true, get: getter });
+      const submit = () =>
+        entry === 'result-only'
+          ? dispatch.expectResultOnly!([expectation])
+          : entry === 'direct'
+            ? dispatch.effect(physical, effect)
+            : dispatch.effect(effect);
+      const result = { sandboxId: createResult.sandboxId, state: 'deleted' };
+      try {
+        await expect(
+          Promise.race([
+            Promise.resolve().then(submit),
+            new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+          ])
+        ).rejects.toMatchObject({ status: 400 });
+        expect(getter).not.toHaveBeenCalled();
+        expect(received).toHaveLength(0);
+        expect(await dispatch.poll(physical, operation)).toBeNull();
+        await expect(
+          dispatch.result(physical, 'bridge.close', { requestId, ...result })
+        ).rejects.toThrow('does not match a pending request');
+        expect(expectation.results).toEqual([]);
+        expect(journal()).toEqual(before);
+
+        Object.defineProperty(carrier, field, descriptor);
+        const control = submit();
+        void control.catch(() => undefined);
+        if (entry === 'result-only') {
+          await dispatch.result(physical, 'bridge.close', { requestId, ...result });
+          await expect(control).resolves.toEqual({ kind: 'bridge.close', result });
+          expect(expectation.results).toEqual([result]);
+        } else if (entry === 'queued') {
+          await vi.waitFor(async () =>
+            expect(await dispatch.poll(physical, operation)).toMatchObject({ requestId })
+          );
+        } else {
+          await expect(control).resolves.toEqual({ state: 'created' });
+          expect(received).toHaveLength(1);
+        }
+      } finally {
+        abort.abort();
+      }
+      return;
+    }
     if (change.startsWith('review r2l owner')) {
       const operation = change.includes('bridge.close') ? 'bridge.close' : 'sandbox.delete';
       if (operation === 'sandbox.delete') {

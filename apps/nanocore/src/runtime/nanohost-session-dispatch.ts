@@ -651,6 +651,18 @@ function invalidEffectData(): Error {
   return effectTransportError(400, 'NanoHost effect data must use plain records, arrays or bytes.');
 }
 
+/** Reads only an own data field from a caller's request or expectation. */
+function readOwnEffectField<T extends object, K extends keyof T>(
+  owner: T,
+  key: K
+): T[K] | undefined {
+  if (types.isProxy(owner)) throw invalidEffectData();
+  const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+  if (!descriptor) return undefined;
+  if (!Object.hasOwn(descriptor, 'value')) throw invalidEffectData();
+  return descriptor.value;
+}
+
 /** Recognizes one of the two admitted array prototype identities. */
 function isEffectArrayPrototype(prototype: object | null): boolean {
   return prototype === arrayPrototype || prototype === nodeArrayPrototype;
@@ -678,14 +690,22 @@ function defineEffectData(target: object, key: PropertyKey, value: unknown): voi
   Object.defineProperty(target, key, descriptor);
 }
 
-/** Copies present array elements without reading inherited indices, constructors or species. */
+/** Rejects holes before allocation and copies dense arrays without constructor or species reads. */
 function snapshotEffectArray<T, U>(value: readonly T[], copyPart: (part: T) => U): readonly U[] {
   const descriptors = effectDataDescriptors(value);
   const length: number = descriptors.length!.value;
+  const keys = Object.keys(descriptors);
+  let indexCount = 0;
+  for (let offset = 0; offset < keys.length; offset++) {
+    const key = keys[offset]!;
+    const index = Number(key);
+    if (Number.isInteger(index) && index >= 0 && index < length && String(index) === key)
+      indexCount++;
+  }
+  if (indexCount !== length) throw invalidEffectData();
   const copy = new Array<U>(length);
   for (let index = 0; index < length; index++) {
-    if (Object.hasOwn(descriptors, index))
-      defineEffectData(copy, index, copyPart(descriptors[index]!.value));
+    defineEffectData(copy, index, copyPart(descriptors[index]!.value));
   }
   return Object.freeze(copy);
 }
@@ -734,7 +754,11 @@ function snapshotEffectData<T>(value: T, preserveSource = false): T {
 function snapshotResultOnlyExpectation(
   expectation: NanoHostResultOnlyExpectation
 ): CapturedResultOnlyExpectation {
-  const { kind, requestId, originPhysicalEpoch, imageSettlement } = expectation;
+  const kind = readOwnEffectField(expectation, 'kind');
+  const requestId = readOwnEffectField(expectation, 'requestId');
+  const originPhysicalEpoch = readOwnEffectField(expectation, 'originPhysicalEpoch');
+  const imageSettlement = readOwnEffectField(expectation, 'imageSettlement');
+  if (kind === undefined || requestId === undefined) throw invalidEffectData();
   const cleanup = kind === 'bridge.close' || kind === 'sandbox.delete';
   if ((kind === 'sandbox.create' || cleanup) !== (originPhysicalEpoch !== undefined))
     throw new Error('NanoHost result-only physical Epoch origin is invalid.');
@@ -745,16 +769,18 @@ function snapshotResultOnlyExpectation(
     return Object.freeze({
       ...identity,
       kind,
-      originPhysicalEpoch,
-      consumeResult: expectation.consumeResult,
+      originPhysicalEpoch: originPhysicalEpoch!,
+      consumeResult: (expectation as NanoHostCreateResultOnlyExpectation).consumeResult,
     });
-  if (kind === 'bridge.close' || kind === 'sandbox.delete') {
-    const { cleanupTarget, consumeResult, consumeUnknown } = expectation;
+  if (cleanup) {
+    const owner = expectation as NanoHostCleanupResultOnlyExpectation;
+    const cleanupTarget = snapshotEffectData(readOwnEffectField(owner, 'cleanupTarget'));
+    const { consumeResult, consumeUnknown } = owner;
     return Object.freeze({
       ...identity,
       kind,
-      originPhysicalEpoch,
-      ...(cleanupTarget !== undefined ? { cleanupTarget: snapshotEffectData(cleanupTarget) } : {}),
+      originPhysicalEpoch: originPhysicalEpoch!,
+      ...(cleanupTarget !== undefined ? { cleanupTarget } : {}),
       ...(consumeResult !== undefined ? { consumeResult } : {}),
       ...(consumeUnknown !== undefined ? { consumeUnknown } : {}),
     });
@@ -772,44 +798,46 @@ function snapshotResultOnlyExpectation(
 function snapshotEffectRequest(
   request: NanoHostSessionEffectRequest
 ): NanoHostSessionEffectRequest & { readonly cleanupTarget?: NanoHostCleanupTarget } {
-  const {
-    cleanupCarriage,
-    imageExecution,
-    imageSettlement,
-    storageReservation,
-    requestId,
-    deliveryDeadlineUnixMs,
-  } = request;
+  const kind = readOwnEffectField(request, 'kind');
   // A raw source is a capability. The store binds its opener when it publishes the command.
+  const input = snapshotEffectData(
+    readOwnEffectField(request, 'input'),
+    kind === 'reference.import'
+  );
+  if (kind === undefined || input === undefined) throw invalidEffectData();
+  const requestId = readOwnEffectField(request, 'requestId');
+  const deliveryDeadlineUnixMs = readOwnEffectField(request, 'deliveryDeadlineUnixMs');
+  const storageReservation = snapshotEffectData(readOwnEffectField(request, 'storageReservation'));
+  const imageSettlement = snapshotEffectData(readOwnEffectField(request, 'imageSettlement'));
+  const cleanupCarriage = readOwnEffectField(request, 'cleanupCarriage');
+  const cleanupTarget = cleanupCarriage
+    ? snapshotEffectData(readOwnEffectField(cleanupCarriage, 'target'))
+    : undefined;
+  const originalImageExecution = readOwnEffectField(request, 'imageExecution');
+  let imageExecution: NanoHostSessionEffectRequest['imageExecution'];
+  if (originalImageExecution) {
+    const actor = snapshotEffectData(readOwnEffectField(originalImageExecution, 'actor'));
+    const workId = readOwnEffectField(originalImageExecution, 'workId');
+    if (actor === undefined || workId === undefined) throw invalidEffectData();
+    imageExecution = {
+      actor,
+      workId,
+      authorize: originalImageExecution.authorize.bind(originalImageExecution),
+    };
+  }
   return {
-    kind: request.kind,
-    input: snapshotEffectData(request.input, request.kind === 'reference.import'),
+    kind,
+    input,
     signal: request.signal,
     beforeDelivery: request.beforeDelivery,
     consumeResult: request.consumeResult,
     ...(deliveryDeadlineUnixMs !== undefined ? { deliveryDeadlineUnixMs } : {}),
     ...(requestId !== undefined ? { requestId } : {}),
-    ...(storageReservation !== undefined
-      ? { storageReservation: snapshotEffectData(storageReservation) }
-      : {}),
-    ...(imageSettlement !== undefined
-      ? { imageSettlement: snapshotEffectData(imageSettlement) }
-      : {}),
-    ...(cleanupCarriage
-      ? {
-          cleanupCarriage,
-          cleanupTarget: snapshotEffectData(cleanupCarriage.target),
-        }
-      : {}),
-    ...(imageExecution
-      ? {
-          imageExecution: {
-            actor: snapshotEffectData(imageExecution.actor),
-            workId: imageExecution.workId,
-            authorize: imageExecution.authorize.bind(imageExecution),
-          },
-        }
-      : {}),
+    ...(storageReservation !== undefined ? { storageReservation } : {}),
+    ...(imageSettlement !== undefined ? { imageSettlement } : {}),
+    ...(cleanupCarriage ? { cleanupCarriage } : {}),
+    ...(cleanupTarget !== undefined ? { cleanupTarget } : {}),
+    ...(imageExecution ? { imageExecution } : {}),
   };
 }
 
@@ -1363,9 +1391,9 @@ export function createNanoHostSessionDispatch(
       const effectPromise = (async () => {
         pendingEffects.assertOpen();
         if (carrier) {
-          if (carrier.cleanupCarriage)
-            throw new Error('NanoHost recovery cleanup requires the queued dispatcher.');
           const carriedRequest = snapshotEffectRequest(carrier);
+          if (carriedRequest.cleanupCarriage)
+            throw new Error('NanoHost recovery cleanup requires the queued dispatcher.');
           const { operation: carriedOperation, requestId: carriedRequestId } =
             requireEffectRequest(carriedRequest);
           if (
