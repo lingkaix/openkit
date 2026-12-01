@@ -1,6 +1,7 @@
 import { entityIdPattern } from '@openkit/protocol';
 import { z } from 'zod';
 import type {
+  WorkerStorageCreateSuccess,
   WorkerStoragePlacementInput,
   WorkerStoragePlacementRecord,
 } from '../runtime/worker-storage-binding-records.js';
@@ -170,7 +171,7 @@ const originalCreateSuccess = z
       })
       .strict(),
   })
-  .strict();
+  .strict() satisfies z.ZodType<WorkerStorageCreateSuccess>;
 /** One closed binding lifecycle family; current callbacks are evaluated on Main after native open. */
 export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
   z

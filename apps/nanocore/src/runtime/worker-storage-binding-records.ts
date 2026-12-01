@@ -14,7 +14,6 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { presentControlFacts } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
-import type { ControlWorkerStorageInput } from '../storage/worker-storage-binding-codecs.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 
 type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
@@ -91,6 +90,28 @@ export interface WorkerStoragePlacementRecord {
   readonly providerRequestUuid: string | null;
   readonly providerNativeId: string | null;
   readonly releaseProofRef: string | null;
+}
+
+/** Admitted Create result paired with its original placement and authenticated connection. */
+export interface WorkerStorageCreateSuccess {
+  readonly original: WorkerStoragePlacementRecord;
+  readonly connectionGeneration: number;
+  readonly result: {
+    readonly sandboxId: string;
+    readonly state: string;
+    readonly providerNativeId: string;
+    readonly storage: {
+      readonly storageRef: string;
+      readonly attachmentGeneration: number;
+      readonly scopeDigest: string;
+      readonly layoutDigest: string;
+      readonly targets: readonly {
+        readonly initialized: boolean;
+        readonly target: string;
+        readonly volumeRef: string;
+      }[];
+    };
+  };
 }
 
 /** Pure storage command members frozen before reservation; not a retained row or authority. */
@@ -1181,10 +1202,7 @@ interface WorkerStorageActivation {
   readonly sandboxBindingRef: string;
   readonly storageRef: string;
   readonly targets: readonly WorkerStorageTarget[];
-  readonly createSuccess?: Extract<
-    ControlWorkerStorageInput,
-    { kind: 'activate' }
-  >['createSuccess'];
+  readonly createSuccess?: WorkerStorageCreateSuccess;
 }
 
 /** Binds the observed object, activates the writer, and promotes the Sandbox in one Native savepoint. */
