@@ -4186,7 +4186,7 @@ pub(crate) fn fixture_startup_failure(
 ///
 /// `first` is the failure decision. It is the only start time of this fence: the one [`EXPORT_TIMEOUT`] budget runs from it and ends at one absolute time. This function and its worker take no other start time, and both of their waits end at an absolute time and block in slices of at most [`DEADLINE_WAIT_SLICE`]. Thus a late start or a late resumption of either thread shortens its own share and moves that end by less than one slice.
 ///
-/// `writes` is the failed Epoch's signal. Its registered writes get at most the first [`WRITE_DRAIN_LIMIT`] of the budget to end before the marker and the report. If that wait reaches its limit, the marker still records the first failure time, the one report is still tried, and the members are terminated at the same absolute end. A write that is still registered then has no proved end.
+/// `writes` is the failed Epoch's signal. The worker stages the first-failure marker before the drain. Registered writes get at most the first [`WRITE_DRAIN_LIMIT`] before marker publication and report export. Member termination uses the same absolute end even if the worker has not published. An outstanding write then has no proved end.
 #[allow(clippy::too_many_arguments)] // Each argument is one distinct fact of this single fence owner.
 fn fence_initiated(
     evidence: &EpochEvidenceWriter,
@@ -4211,10 +4211,11 @@ fn fence_initiated(
         thread::spawn(move || {
             #[cfg(test)]
             writer.reach_schedule_point("evidence-worker-start");
-            if let Some(writes) = &writes {
-                writes.drain_writes(first.drain_deadline());
-            }
-            let _ = rebuild_marker.record_fence_started_at(first.at);
+            let _ = rebuild_marker.record_fence_started_at(first.at, || {
+                if let Some(writes) = &writes {
+                    writes.drain_writes(first.drain_deadline());
+                }
+            });
             let mut fields = invalidation_report_fields(&fault);
             fields.push(("readiness", readiness));
             let mut members = Vec::with_capacity(inventory.len());

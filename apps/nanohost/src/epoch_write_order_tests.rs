@@ -1883,6 +1883,76 @@ async fn report_published_inside_the_shared_deadline_stays_complete() {
     assert_eq!(seen.names, 1, "the publication left its staged file");
 }
 
+/// Exits at the fence deadline with the failure worker held in its write drain.
+#[tokio::test]
+async fn first_fence_stage_process_child() {
+    let Some(root) = std::env::var_os("NANOHOST_FIXTURE_SLOW_DRAIN_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+    install_skewed_monitor(
+        &mut coordinator,
+        &root,
+        Vec::new(),
+        None,
+        Some(("drain-wait-armed", Duration::from_secs(4))),
+    );
+    let signal = coordinator.member_failure_signal();
+    let _write = signal.register_write().expect("healthy Epoch");
+    let before = Instant::now();
+    coordinator.monitor.fence(EpochFault::IdentityMismatch);
+    assert!(before.elapsed() >= crate::epoch_evidence::EXPORT_TIMEOUT);
+    std::process::exit(79);
+}
+
+/// Recovers the first-failure timestamp after the process stops before the drain returns.
+#[tokio::test]
+async fn restart_recovers_first_failure_staged_before_a_drain_that_outlasts_the_fence() {
+    let root = fresh_root("restart-after-slow-drain");
+    let state = root.join("state");
+    let run = root.join("run");
+    fs::create_dir_all(state.join("epoch-prior")).unwrap();
+    fs::create_dir(&run).unwrap();
+    let before = SystemTime::now();
+    let output = Command::new("setsid")
+        .args(["-w", "nice", "-n", "19"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "epoch_coordinator::write_order_tests::first_fence_stage_process_child",
+            "--test-threads=1",
+        ])
+        .env("NANOHOST_FIXTURE_SLOW_DRAIN_ROOT", &root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(79),
+        "child: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let marker_path = root.join("fence-started");
+    assert!(
+        !marker_path.exists(),
+        "the worker must still be in its drain at exit"
+    );
+    let marker = RebuildMarker::new(marker_path);
+    let first = crate::epoch_evidence::observe_recovery_at(&state, &marker)
+        .unwrap()
+        .fence_started
+        .expect("restart lost the staged first failure");
+    assert!(first >= before && first < SystemTime::now());
+    let now = first + Duration::from_secs(301);
+    let mut evidence = EpochEvidenceWriter::new(root.join("restart-reports")).unwrap();
+    let (reopened, _) =
+        crate::prepare_epoch_rebuild(&state, &run, &marker, &mut evidence, now).unwrap();
+    assert_eq!(reopened, Some(now));
+    assert!(root.join("state-recovery").is_dir());
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Holds publication after the staged write, sync, and deadline check. Member termination must finish while publication is still held.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

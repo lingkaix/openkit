@@ -1096,7 +1096,7 @@ fn prepare_epoch_rebuild(
     if let Some(prior_epochs) = prior_epochs {
         if fence_started.is_none() {
             marker
-                .record_fence_started_at(now)
+                .record_observed_start_at(now)
                 .map_err(|_| "nanohost recovery measurement unavailable")?;
             fence_started = Some(now);
         }
@@ -1139,7 +1139,10 @@ fn prepare_epoch_rebuild(
             .fence_started
             .expect("expired interval has a marker");
         marker
-            .renew_expired_interval(expired_at, now)
+            .renew_expired_interval(expired_at, now, || {
+                note_rebuild_marker_boundary(RebuildMarkerBoundary::BeforeRenewalPublish);
+                Ok(())
+            })
             .map_err(|_| "nanohost recovery measurement unavailable")?;
         fence_started = Some(now);
     } else {
@@ -1289,7 +1292,7 @@ fn commit_acknowledged_readiness(
     let marker = coordinator.rebuild_marker();
     let started = *fence_started;
     let signal = coordinator.member_failure_signal();
-    note_readiness_commit_boundary(ReadinessCommitBoundary::BeforeCommit);
+    note_rebuild_marker_boundary(RebuildMarkerBoundary::BeforeCommit);
     marker
         .commit_consumption(started, || {
             let decision = signal.commit_readiness(|| {
@@ -1297,12 +1300,12 @@ fn commit_acknowledged_readiness(
                 *fence_started = None;
                 *initial_startup_deadline = None;
             });
-            note_readiness_commit_boundary(ReadinessCommitBoundary::DecisionMade);
+            note_rebuild_marker_boundary(RebuildMarkerBoundary::DecisionMade);
             decision
         })
         .map_err(|()| readiness_member_failure())?;
     if let Some(started) = started {
-        note_readiness_commit_boundary(ReadinessCommitBoundary::BeforeRemoval);
+        note_rebuild_marker_boundary(RebuildMarkerBoundary::BeforeRemoval);
         marker.remove_consumed(started).map_err(|_| {
             if signal.observed_failed() {
                 readiness_member_failure()
@@ -1896,17 +1899,18 @@ fn note_outer_session_reconnect_delay() {
     tests::note_outer_session_reconnect_delay();
 }
 
-/// Test cuts on each side of the readiness decision and marker removal.
+/// Test cuts around readiness consumption and expired marker publication.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadinessCommitBoundary {
+enum RebuildMarkerBoundary {
     BeforeCommit,
     DecisionMade,
     BeforeRemoval,
+    BeforeRenewalPublish,
 }
 
-fn note_readiness_commit_boundary(_boundary: ReadinessCommitBoundary) {
+fn note_rebuild_marker_boundary(_boundary: RebuildMarkerBoundary) {
     #[cfg(test)]
-    tests::run_readiness_commit_hook(_boundary);
+    tests::run_rebuild_marker_hook(_boundary);
 }
 
 #[cfg(test)]
@@ -1946,19 +1950,19 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     pub(super) static OUTER_SESSION_RECONNECT_DELAYS: AtomicU64 = AtomicU64::new(0);
-    type ReadinessPause = (super::ReadinessCommitBoundary, Box<dyn FnOnce()>);
+    type MarkerPause = (super::RebuildMarkerBoundary, Box<dyn FnOnce()>);
 
     thread_local! {
-        static READINESS_COMMIT_HOOK: RefCell<Option<ReadinessPause>> = const { RefCell::new(None) };
+        static REBUILD_MARKER_HOOK: RefCell<Option<MarkerPause>> = const { RefCell::new(None) };
     }
 
     pub(super) fn note_outer_session_reconnect_delay() {
         OUTER_SESSION_RECONNECT_DELAYS.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn run_readiness_commit_hook(boundary: super::ReadinessCommitBoundary) {
+    pub(super) fn run_rebuild_marker_hook(boundary: super::RebuildMarkerBoundary) {
         let hook =
-            READINESS_COMMIT_HOOK.with_borrow_mut(|hook| hook.take_if(|(at, _)| *at == boundary));
+            REBUILD_MARKER_HOOK.with_borrow_mut(|hook| hook.take_if(|(at, _)| *at == boundary));
         if let Some((_, hook)) = hook {
             hook();
         }
@@ -4738,6 +4742,33 @@ mod tests {
         };
         let root = std::path::PathBuf::from(root);
         let cut = std::env::var("NANOHOST_FIXTURE_MARKER_CUT").unwrap();
+        use super::RebuildMarkerBoundary::{
+            BeforeCommit, BeforeRemoval, BeforeRenewalPublish, DecisionMade,
+        };
+        if cut == "expired-renewal" {
+            let marker = super::RebuildMarker::new(root.join("fence-started"));
+            let state = root.join("state");
+            let first = crate::epoch_evidence::observe_recovery_at(&state, &marker)
+                .unwrap()
+                .fence_started
+                .unwrap();
+            REBUILD_MARKER_HOOK.set(Some((
+                BeforeRenewalPublish,
+                Box::new(|| std::process::exit(78)),
+            )));
+            let mut evidence =
+                crate::epoch_evidence::EpochEvidenceWriter::new(root.join("expiry-reports"))
+                    .unwrap();
+            super::prepare_epoch_rebuild(
+                &state,
+                &root.join("run"),
+                &marker,
+                &mut evidence,
+                first + Duration::from_secs(301),
+            )
+            .unwrap();
+            panic!("the child did not exit before expired marker publication");
+        }
         let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
         let reports = coordinator.fixture_invalidation_reports(&root);
         let initial = crate::epoch_evidence::observe_recovery_at(
@@ -4757,10 +4788,9 @@ mod tests {
                 .unwrap();
             wait_for_marker_fence(&reports);
         };
-        use super::ReadinessCommitBoundary::{BeforeCommit, BeforeRemoval, DecisionMade};
         let exit_code = match cut.as_str() {
             "refused" => {
-                READINESS_COMMIT_HOOK.set(Some((BeforeCommit, Box::new(fail))));
+                REBUILD_MARKER_HOOK.set(Some((BeforeCommit, Box::new(fail))));
                 let refusal = super::commit_acknowledged_readiness(
                     &mut coordinator,
                     &mut fence_started,
@@ -4773,8 +4803,7 @@ mod tests {
                 73
             }
             "decision" => {
-                READINESS_COMMIT_HOOK
-                    .set(Some((DecisionMade, Box::new(|| std::process::exit(74)))));
+                REBUILD_MARKER_HOOK.set(Some((DecisionMade, Box::new(|| std::process::exit(74)))));
                 super::commit_acknowledged_readiness(
                     &mut coordinator,
                     &mut fence_started,
@@ -4784,8 +4813,7 @@ mod tests {
                 panic!("the child did not exit at the decision");
             }
             "committed" => {
-                READINESS_COMMIT_HOOK
-                    .set(Some((BeforeRemoval, Box::new(|| std::process::exit(75)))));
+                REBUILD_MARKER_HOOK.set(Some((BeforeRemoval, Box::new(|| std::process::exit(75)))));
                 super::commit_acknowledged_readiness(
                     &mut coordinator,
                     &mut fence_started,
@@ -4795,7 +4823,7 @@ mod tests {
                 panic!("the child did not exit before removal");
             }
             "failure-before-removal" => {
-                READINESS_COMMIT_HOOK.set(Some((BeforeRemoval, Box::new(fail))));
+                REBUILD_MARKER_HOOK.set(Some((BeforeRemoval, Box::new(fail))));
                 super::commit_acknowledged_readiness(
                     &mut coordinator,
                     &mut fence_started,
@@ -4834,6 +4862,7 @@ mod tests {
             ("committed", 75, true),
             ("failure-before-removal", 76, false),
             ("failure-after-removal", 77, false),
+            ("expired-renewal", 78, true),
         ] {
             let root = std::env::temp_dir()
                 .join(format!("nanohost-marker-restart-{}", uuid::Uuid::now_v7()));
@@ -4844,7 +4873,7 @@ mod tests {
             let marker_path = root.join("fence-started");
             let t0 = SystemTime::now() - Duration::from_secs(240);
             RebuildMarker::new(marker_path.clone())
-                .record_fence_started_at(t0)
+                .record_observed_start_at(t0)
                 .unwrap();
             let output = std::process::Command::new("setsid")
                 .args(["-w", "nice", "-n", "19"])
@@ -4865,6 +4894,10 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            if cut == "expired-renewal" {
+                assert!(root.join("state-recovery").is_dir());
+                assert!(!state.join("epoch-prior").exists());
+            }
             let marker = RebuildMarker::new(marker_path);
             let observed = observe_recovery_at(&state, &marker).unwrap().fence_started;
             let now = t0 + Duration::from_secs(301);

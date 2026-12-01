@@ -643,29 +643,65 @@ impl RebuildMarker {
         }
     }
 
-    /// Cleans up abandoned staging files and reads the marker after predecessor absence.
+    /// Recovers the marker and cleans up abandoned stages after predecessor absence.
     fn observe(&self) -> io::Result<Option<SystemTime>> {
         let _guard = self.consumed.lock().unwrap();
+        let current = read_fence_started(&self.path)?;
+        let recovered = match current {
+            Some(_) => current,
+            None => recover_staged_failure(&self.path)?,
+        };
         remove_stale_marker_stages(&self.path)?;
-        read_fence_started(&self.path)
+        Ok(recovered)
     }
 
-    /// Records the first failure or replaces a marker already consumed by this process.
-    pub(crate) fn record_fence_started_at(&self, started: SystemTime) -> io::Result<()> {
-        self.record_with(started, || Ok(()))
+    /// Records an observed startup boundary when no prior marker survived.
+    pub(crate) fn record_observed_start_at(&self, started: SystemTime) -> io::Result<()> {
+        self.record_observed_start_with(started, || Ok(()))
+    }
+
+    /// Stages a first failure before the drain and publishes it afterwards.
+    ///
+    /// When the final marker is absent, startup can recover this worker's complete
+    /// staged bytes if termination cuts the worker off before publication.
+    pub(crate) fn record_fence_started_at(
+        &self,
+        started: SystemTime,
+        drain: impl FnOnce(),
+    ) -> io::Result<()> {
+        let mut consumed = self.consumed.lock().unwrap();
+        let staged = (|| {
+            let current = read_fence_started(&self.path)?;
+            let replace = current.is_some() && current == *consumed;
+            *consumed = None;
+            if current.is_some() && !replace {
+                return Ok(None);
+            }
+            let nanos = fence_nanos(started)?;
+            let staged = stage_private_file_with_id(
+                &self.path,
+                nanos.to_string().as_bytes(),
+                uuid::Uuid::from_u128(u128::from(nanos)),
+            )?;
+            sync_directory(marker_parent(&self.path))?;
+            Ok::<_, io::Error>(Some((staged, replace)))
+        })();
+        // A marker I/O error does not change which writes the report must wait for.
+        drain();
+        if let Some((staged, replace)) = staged? {
+            publish_fence_stage(&self.path, &staged, replace)?;
+        }
+        Ok(())
     }
 
     /// Exposes the staged write boundary to the interruption witness.
-    fn record_with(
+    fn record_observed_start_with(
         &self,
         started: SystemTime,
         before_publish: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut consumed = self.consumed.lock().unwrap();
-        let replace = consumed.is_some() && read_fence_started(&self.path)? == *consumed;
-        // The failure now owns the marker. If publication fails, keep the old budget start.
-        *consumed = None;
-        write_fence_started_at(&self.path, started, replace, before_publish)
+        let _guard = self.consumed.lock().unwrap();
+        write_fence_started_at(&self.path, started, false, before_publish)
     }
 
     /// Commits consumption in memory while excluding a concurrent marker record.
@@ -715,12 +751,13 @@ impl RebuildMarker {
         &self,
         expired: SystemTime,
         now: SystemTime,
+        before_publish: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let _guard = self.consumed.lock().unwrap();
         if read_fence_started(&self.path)? != Some(expired) {
             return Err(io::Error::other("expired rebuild marker changed"));
         }
-        write_fence_started_at(&self.path, now, true, || Ok(()))
+        write_fence_started_at(&self.path, now, true, before_publish)
     }
 }
 
@@ -731,19 +768,30 @@ fn write_fence_started_at(
     replace: bool,
     before_publish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let nanos = u64::try_from(
-        fence_started
+    let nanos = fence_nanos(fence_started)?;
+    let staged = stage_private_file(path, nanos.to_string().as_bytes())?;
+    before_publish()?;
+    publish_fence_stage(path, &staged, replace)?;
+    sync_directory(marker_parent(path))
+}
+
+/// Encodes one marker timestamp in the existing unsigned nanosecond range.
+fn fence_nanos(started: SystemTime) -> io::Result<u64> {
+    u64::try_from(
+        started
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos(),
     )
-    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fence timestamp overflow"))?;
-    let staged = stage_private_file(path, nanos.to_string().as_bytes())?;
-    before_publish()?;
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fence timestamp overflow"))
+}
+
+/// Gives the synced stage its final name.
+fn publish_fence_stage(path: &Path, staged: &Path, replace: bool) -> io::Result<()> {
     if replace {
-        fs::rename(&staged, path)?;
+        fs::rename(staged, path)?;
     } else {
-        match publish_staged(&staged, path) {
+        match publish_staged(staged, path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return fs::remove_file(staged);
@@ -751,7 +799,7 @@ fn write_fence_started_at(
             Err(error) => return Err(error),
         }
     }
-    sync_directory(marker_parent(path))
+    Ok(())
 }
 
 /// Creates one complete private startup configuration file before any member can open it.
@@ -767,8 +815,13 @@ pub(crate) fn write_private_epoch_file(
 
 /// Writes private bytes to a unique sibling and syncs them before publication.
 fn stage_private_file(path: &Path, contents: &[u8]) -> io::Result<PathBuf> {
+    stage_private_file_with_id(path, contents, uuid::Uuid::now_v7())
+}
+
+/// Stages bytes under the existing filename format with an explicit identifier.
+fn stage_private_file_with_id(path: &Path, contents: &[u8], id: uuid::Uuid) -> io::Result<PathBuf> {
     let mut name = private_stage_prefix(path)?;
-    name.push(uuid::Uuid::now_v7().simple().to_string());
+    name.push(id.simple().to_string());
     let staged = path.with_file_name(name);
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -798,25 +851,61 @@ fn marker_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// Removes abandoned marker stages after the predecessor failure group is absent.
-fn remove_stale_marker_stages(path: &Path) -> io::Result<()> {
+/// Lists owned marker stages after the predecessor failure group is absent.
+fn marker_stages(path: &Path) -> io::Result<Vec<(PathBuf, u128)>> {
     let prefix = private_stage_prefix(path)?;
     let entries = match fs::read_dir(marker_parent(path)) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
+    let mut stages = Vec::new();
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
-        if name
+        let id = name
             .as_encoded_bytes()
             .strip_prefix(prefix.as_encoded_bytes())
-            .is_some_and(|suffix| suffix.len() == 32 && suffix.iter().all(u8::is_ascii_hexdigit))
+            .filter(|suffix| suffix.len() == 32)
+            .and_then(|suffix| std::str::from_utf8(suffix).ok())
+            .filter(|suffix| suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|suffix| u128::from_str_radix(suffix, 16).ok());
+        if let Some(id) = id
             && entry.file_type()?.is_file()
         {
-            fs::remove_file(entry.path())?;
+            stages.push((entry.path(), id));
         }
+    }
+    Ok(stages)
+}
+
+/// Recovers the earliest complete first-failure stage when no final marker survived.
+///
+/// The high half of a failure identifier is zero. Its low half gives the exact
+/// expected decimal bytes, so a torn decimal prefix and ordinary UUIDv7 stages
+/// cannot become markers.
+fn recover_staged_failure(path: &Path) -> io::Result<Option<SystemTime>> {
+    let mut stages = marker_stages(path)?;
+    stages.sort_unstable_by_key(|(_, id)| *id);
+    for (stage, id) in stages {
+        let Ok(nanos) = u64::try_from(id) else { break };
+        let expected = nanos.to_string();
+        if fs::metadata(&stage)?.len() == expected.len() as u64
+            && fs::read(&stage)? == expected.as_bytes()
+        {
+            fs::File::open(&stage)?.sync_all()?;
+            publish_fence_stage(path, &stage, false)?;
+            sync_directory(marker_parent(path))?;
+            return read_fence_started(path);
+        }
+    }
+    Ok(None)
+}
+
+/// Removes abandoned stages after recovery has selected the surviving marker.
+fn remove_stale_marker_stages(path: &Path) -> io::Result<()> {
+    for (stage, _) in marker_stages(path)? {
+        fs::remove_file(stage)?;
     }
     Ok(())
 }
@@ -979,17 +1068,17 @@ mod tests {
         let marker = Arc::new(RebuildMarker::new(root.join("fence-started")));
         let first = UNIX_EPOCH + Duration::from_secs(11);
         let later = first + Duration::from_secs(1);
-        marker.record_fence_started_at(first).unwrap();
+        marker.record_observed_start_at(first).unwrap();
         marker.commit_consumption(Some(first), || Ok(())).unwrap();
         let (staged_tx, staged_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let worker_marker = Arc::clone(&marker);
         let worker = std::thread::spawn(move || {
-            worker_marker.record_with(later, || {
+            worker_marker.record_fence_started_at(later, || {
                 staged_tx.send(()).unwrap();
                 release_rx
                     .recv_timeout(Duration::from_secs(5))
-                    .map_err(std::io::Error::other)
+                    .expect("removal must return before publication is released");
             })
         });
         staged_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1006,6 +1095,31 @@ mod tests {
     }
 
     #[test]
+    fn recovery_ignores_a_torn_decimal_prefix_and_selects_the_earliest_complete_failure_stage() {
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-torn-marker-stage-{}",
+            uuid::Uuid::now_v7()
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("fence-started");
+        for (nanos, bytes) in [(120_u64, b"12".as_slice()), (240, b"240"), (180, b"180")] {
+            super::stage_private_file_with_id(
+                &path,
+                bytes,
+                uuid::Uuid::from_u128(u128::from(nanos)),
+            )
+            .unwrap();
+        }
+        let observed = observe_recovery_at(&root, &RebuildMarker::new(path.clone()))
+            .unwrap()
+            .fence_started;
+        assert_eq!(observed, Some(UNIX_EPOCH + Duration::from_nanos(180)));
+        assert_eq!(fs::read(path).unwrap(), b"180");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn interrupted_marker_publication_leaves_only_absence_or_the_prior_complete_marker() {
         for existing in [false, true] {
             let root = std::env::temp_dir().join(format!(
@@ -1016,9 +1130,9 @@ mod tests {
             let marker = RebuildMarker::new(root.join("fence-started"));
             let first = UNIX_EPOCH + Duration::from_secs(11);
             if existing {
-                marker.record_fence_started_at(first).unwrap();
+                marker.record_observed_start_at(first).unwrap();
             }
-            let result = marker.record_with(first + Duration::from_secs(1), || {
+            let result = marker.record_observed_start_with(first + Duration::from_secs(1), || {
                 Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
             });
             let observed = observe_recovery_at(&root, &marker);
@@ -1133,12 +1247,12 @@ mod tests {
         let later = UNIX_EPOCH + Duration::from_secs(2);
 
         owner
-            .record_fence_started_at(first)
+            .record_observed_start_at(first)
             .expect("first fence marker");
         let first_bytes = fs::read(&marker).expect("first marker bytes");
         let first_metadata = fs::metadata(&marker).expect("first marker metadata");
         owner
-            .record_fence_started_at(later)
+            .record_observed_start_at(later)
             .expect("repeated fence marker");
         let final_metadata = fs::metadata(&marker).expect("final marker metadata");
 
@@ -1167,7 +1281,7 @@ mod tests {
         fs::create_dir(&state).expect("state root");
         let marker = RebuildMarker::new(root.join("fence-started"));
         marker
-            .record_fence_started_at(UNIX_EPOCH + Duration::from_secs(1))
+            .record_observed_start_at(UNIX_EPOCH + Duration::from_secs(1))
             .expect("fence marker");
 
         let recovery = observe_recovery_at(&state, &marker).expect("recovery observation");
