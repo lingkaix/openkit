@@ -7,6 +7,7 @@ import { Http2ServerResponse, constants as http2Constants } from 'node:http2';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { isDeepStrictEqual, types } from 'node:util';
+import { deserialize, serialize } from 'node:v8';
 import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response';
 import type { ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 import {
@@ -629,43 +630,104 @@ export interface NanoHostSessionDispatch {
   ): Promise<void>;
 }
 
-/** Recognizes a non-proxy data record using the realm root's intrinsic Object backlink. */
-function isEffectDataRecord(value: object): boolean {
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype === null || prototype === Object.prototype) return true;
-  if (types.isProxy(prototype) || Object.getPrototypeOf(prototype) !== null) return false;
-  const property = Object.getOwnPropertyDescriptor(prototype, 'constructor');
-  if (!property || !Object.hasOwn(property, 'value')) return false;
-  const rootConstructor: unknown = property.value;
-  if (
-    typeof rootConstructor !== 'function' ||
-    types.isProxy(rootConstructor) ||
-    Function.prototype.toString.call(rootConstructor) !== Function.prototype.toString.call(Object)
-  )
-    return false;
-  const root = Object.getOwnPropertyDescriptor(rootConstructor, 'prototype');
-  return !!root && Object.hasOwn(root, 'value') && root.value === prototype;
+// V8 deserialization creates data in the Node built-in realm. Under tests it can differ from this module's realm.
+const nodeEffectData = deserialize(serialize({ array: [], bytes: new Uint8Array() }));
+const recordPrototype = Object.prototype;
+const nodeRecordPrototype: object = Object.getPrototypeOf(nodeEffectData);
+const arrayPrototype = Array.prototype;
+const nodeArrayPrototype: object = Object.getPrototypeOf(nodeEffectData.array);
+const bytePrototype = Uint8Array.prototype;
+const nodeBytePrototype: object = Object.getPrototypeOf(nodeEffectData.bytes);
+const bufferPrototype = Buffer.prototype;
+
+/** Reads the immediate prototype only after ruling out a proxy trap. */
+function effectDataPrototype(value: object): object | null {
+  if (types.isProxy(value)) throw invalidEffectData();
+  return Object.getPrototypeOf(value);
 }
 
-/** Snapshots effect JSON and byte values across realms while retaining callback and authority identities. */
-function snapshotEffectData<T>(value: T, source?: unknown): T {
-  if (value === source) return value;
-  if (value && typeof value === 'object') {
-    if (!types.isProxy(value)) {
-      if (types.isUint8Array(value))
-        return (Buffer.isBuffer(value) ? Buffer.from(value) : new Uint8Array(value)) as T;
-      if (Array.isArray(value))
-        return Object.freeze(value.map((part) => snapshotEffectData(part, source))) as T;
-      if (isEffectDataRecord(value))
-        return Object.freeze(
-          Object.fromEntries(
-            Object.entries(value).map(([key, part]) => [key, snapshotEffectData(part, source)])
-          )
-        ) as T;
-    }
-    throw effectTransportError(400, 'NanoHost effect data must use plain records.');
+/** Reports unsupported snapshot data before effect admission. */
+function invalidEffectData(): Error {
+  return effectTransportError(400, 'NanoHost effect data must use plain records, arrays or bytes.');
+}
+
+/** Recognizes one of the two admitted array prototype identities. */
+function isEffectArrayPrototype(prototype: object | null): boolean {
+  return prototype === arrayPrototype || prototype === nodeArrayPrototype;
+}
+
+/** Collects own descriptors and rejects accessors before reading their values. */
+function effectDataDescriptors(value: object): Record<PropertyKey, PropertyDescriptor> {
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  const keys = Reflect.ownKeys(descriptors);
+  for (let index = 0; index < keys.length; index++) {
+    if (!Object.hasOwn(Reflect.get(descriptors, keys[index]!), 'value')) throw invalidEffectData();
   }
-  return value;
+  return descriptors;
+}
+
+/** Writes an own data property without consulting inherited setters or descriptor fields. */
+function defineEffectData(target: object, key: PropertyKey, value: unknown): void {
+  const descriptor = {
+    __proto__: null,
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  };
+  Object.defineProperty(target, key, descriptor);
+}
+
+/** Copies present array elements without reading inherited indices, constructors or species. */
+function snapshotEffectArray<T, U>(value: readonly T[], copyPart: (part: T) => U): readonly U[] {
+  const descriptors = effectDataDescriptors(value);
+  const length: number = descriptors.length!.value;
+  const copy = new Array<U>(length);
+  for (let index = 0; index < length; index++) {
+    if (Object.hasOwn(descriptors, index))
+      defineEffectData(copy, index, copyPart(descriptors[index]!.value));
+  }
+  return Object.freeze(copy);
+}
+
+/** Snapshots admitted effect data and retains only the raw import source as a capability. */
+function snapshotEffectData<T>(value: T, preserveSource = false): T {
+  if (typeof value === 'function') throw invalidEffectData();
+  if (value === null || typeof value !== 'object') return value;
+  const prototype = effectDataPrototype(value);
+  if (types.isUint8Array(value)) {
+    if (
+      prototype !== bufferPrototype &&
+      prototype !== bytePrototype &&
+      prototype !== nodeBytePrototype
+    )
+      throw invalidEffectData();
+    // Copy from the typed array's internal slots and restore Buffer behavior on the new view.
+    const bytes = new Uint8Array(value);
+    return (
+      prototype === bufferPrototype ? Object.setPrototypeOf(bytes, bufferPrototype) : bytes
+    ) as T;
+  }
+  if (Array.isArray(value)) {
+    if (!isEffectArrayPrototype(prototype)) throw invalidEffectData();
+    return snapshotEffectArray(value, (part) => snapshotEffectData(part)) as T;
+  }
+  if (prototype !== null && prototype !== recordPrototype && prototype !== nodeRecordPrototype)
+    throw invalidEffectData();
+  const descriptors = effectDataDescriptors(value);
+  const record = {};
+  const keys = Object.keys(descriptors);
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]!;
+    const { enumerable, value: part } = descriptors[key]!;
+    if (enumerable)
+      defineEffectData(
+        record,
+        key,
+        preserveSource && key === 'source' ? part : snapshotEffectData(part)
+      );
+  }
+  return Object.freeze(record) as T;
 }
 
 /** Captures result-only selectors and callbacks while retaining the original receiver. */
@@ -719,10 +781,9 @@ function snapshotEffectRequest(
     deliveryDeadlineUnixMs,
   } = request;
   // A raw source is a capability. The store binds its opener when it publishes the command.
-  const source = request.kind === 'reference.import' ? request.input.source : undefined;
   return {
     kind: request.kind,
-    input: snapshotEffectData(request.input, source),
+    input: snapshotEffectData(request.input, request.kind === 'reference.import'),
     signal: request.signal,
     beforeDelivery: request.beforeDelivery,
     consumeResult: request.consumeResult,
@@ -1689,7 +1750,10 @@ export function createNanoHostSessionDispatch(
 
     expectResultOnly(originalExpectations) {
       pendingEffects.assertOpen();
-      const expectations = Object.freeze(originalExpectations.map(snapshotResultOnlyExpectation));
+      const prototype = effectDataPrototype(originalExpectations);
+      if (!isEffectArrayPrototype(prototype) || !Array.isArray(originalExpectations))
+        throw invalidEffectData();
+      const expectations = snapshotEffectArray(originalExpectations, snapshotResultOnlyExpectation);
       if (
         expectations.length === 0 ||
         expectations.length > NANO_HOST_EFFECT_OPERATIONS.length ||
@@ -2094,7 +2158,7 @@ export function createNanoHostSessionDispatch(
           write();
         });
       };
-      let command = { ...snapshotEffectData(originalCommand) };
+      let command = { ...snapshotEffectData(originalCommand, operation === 'reference.import') };
       if (operation === 'image.build') {
         const { dockerfile: _dockerfile, ...metadata } = command;
         command = metadata;
@@ -3431,7 +3495,8 @@ async function settleNanoHostCorrelatedResult(
     adopter &&
     'cleanupTarget' in adopter &&
     adopter.cleanupTarget &&
-    adopter.consumeResult !== pending.consumeResult
+    (adopter.consumeResult !== pending.consumeResult ||
+      adopter.callbackReceiver !== pending.callbackReceiver)
   ) {
     requireAuthoritativeSession(sessionAuthority, physicalConnection);
     const readiness = readyPhysicalConnections.get(physicalConnection);

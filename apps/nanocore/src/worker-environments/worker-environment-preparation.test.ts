@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deserialize, serialize } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { getRequestListener } from '@hono/node-server';
 import type {
@@ -884,6 +885,7 @@ const dataRecordCases = [
   'recordNullControl',
   'recordPlainControl',
   'recordForeignControl',
+  'recordNodeControl',
   'recordDictionary',
   'recordBorrowedConstructor',
   'recordClass',
@@ -1077,9 +1079,11 @@ for (const [title, cases] of [
               ? { ...prepared }
               : failure === 'recordForeignControl'
                 ? runInNewContext('JSON.parse(value)', { value: JSON.stringify(prepared) })
-                : failure === 'recordClass'
-                  ? new Candidate(prepared)
-                  : Object.assign(Object.create(dictionary), prepared);
+                : failure === 'recordNodeControl'
+                  ? deserialize(serialize(prepared))
+                  : failure === 'recordClass'
+                    ? new Candidate(prepared)
+                    : Object.assign(Object.create(dictionary), prepared);
         const testEffect =
           failure === 'recordNested'
             ? { ...effect, input: { imageReference: candidate } }
@@ -1094,7 +1098,7 @@ for (const [title, cases] of [
                 failure === 'recordNested' ? { ...prepared, inputDigest: candidate } : candidate,
             },
           ]);
-        if (failure.endsWith('Control')) {
+        if (failure.endsWith('Control') && failure !== 'recordForeignControl') {
           await expect(dispatch.effect(physical, testEffect)).resolves.toEqual({
             digest: imageDigest,
           });

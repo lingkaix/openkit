@@ -6,6 +6,7 @@ import { connect, createServer } from 'node:http2';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deserialize, serialize } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { getRequestListener } from '@hono/node-server';
 import { Hono } from 'hono';
@@ -183,11 +184,15 @@ it.each([
   'review r2f external JSON reservation',
   'review r2f unchanged JSON placement',
   'review r2f unchanged JSON reservation',
+  'review r2l Node JSON placement copy',
+  'review r2l Node JSON reservation copy',
   'review r2g raw local body',
   'review r2g raw foreign body',
   'review r2g raw local source',
   'review r2g raw foreign source',
   'review r2g raw direct foreign',
+  'review r2l raw Node body',
+  'review r2l raw direct Node',
   'review r2i cleanup bridge.close method',
   'review r2i cleanup sandbox.delete method',
   'review r2i cleanup bridge.close closure',
@@ -195,6 +200,28 @@ it.each([
   'review r2k result-only cold receiver',
   'review r2k result-only adopted receiver',
   'review r2k result-only poll-first receiver',
+  'review r2l owner bridge.close distinct',
+  'review r2l owner bridge.close same',
+  'review r2l owner bridge.close separate callable',
+  'review r2l owner sandbox.delete distinct',
+  'review r2l owner sandbox.delete same',
+  'review r2l owner sandbox.delete separate callable',
+  'review r2l data null prototype',
+  'review r2l data plain record',
+  'review r2l data Node record',
+  'review r2l data array',
+  'review r2l data Node array',
+  'review r2l data Uint8Array',
+  'review r2l data Node Uint8Array',
+  'review r2l data Buffer',
+  'review r2l data VM record',
+  'review r2l data dictionary child',
+  'review r2l data class instance',
+  'review r2l data record accessor',
+  'review r2l data array constructor accessor',
+  'review r2l data array subclass',
+  'review r2l data bytes with Proxy prototype',
+  'review r2l expectation list constructor accessor',
   'review r2f direct import bytes array',
   'review r2f direct import bytes buffer',
   'claim changes after enqueue',
@@ -521,6 +548,198 @@ it.each([
       providerNativeId: 'native-id',
       storage,
     };
+    if (change.startsWith('review r2l owner')) {
+      const operation = change.includes('bridge.close') ? 'bridge.close' : 'sandbox.delete';
+      if (operation === 'sandbox.delete') {
+        await nativeStorage.owner.writeStorageAttachment(
+          { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
+          owner
+        );
+      }
+      const runtime = nativeStorage.owner.readRuntimeTarget(targetId);
+      const registered = nativeStorage.owner.read((sqlite) =>
+        getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+      );
+      if (
+        runtime.state !== 'ready' ||
+        !runtime.value ||
+        registered.state !== 'ready' ||
+        !registered.value
+      )
+        throw new Error('Fixture cleanup target is unavailable.');
+      const row = registered.value;
+      const abort = new AbortController();
+      class CleanupOwner {
+        readonly kind = operation;
+        readonly requestId = createResult.requestId;
+        readonly originPhysicalEpoch = physicalEpoch;
+        readonly input = { sandboxId: row.providerAddress, placement: row };
+        readonly cleanupTarget = runtime.value!;
+        readonly cleanupCarriage = { target: this.cleanupTarget, assertCurrent() {}, admit() {} };
+        readonly signal = abort.signal;
+        #calls = 0;
+
+        get calls() {
+          return this.#calls;
+        }
+
+        async consumeResult() {
+          this.#calls++;
+        }
+      }
+      const producer = new CleanupOwner();
+      const adopter = change.endsWith('distinct') ? new CleanupOwner() : producer;
+      const live = dispatch.effect(producer);
+      void live.catch(() => undefined);
+      expect(await dispatch.poll(physical, operation)).toMatchObject({
+        requestId: producer.requestId,
+      });
+      abort.abort();
+      const replacement = vi.fn(async function (this: CleanupOwner) {
+        expect(this).toBe(adopter);
+      });
+      if (change.endsWith('separate callable')) adopter.consumeResult = replacement;
+      const settled = dispatch.expectResultOnly!([adopter]);
+      void settled.catch(() => undefined);
+      const result = { sandboxId: row.providerAddress, state: 'deleted' };
+      await dispatch.result(physical, operation, { requestId: producer.requestId, ...result });
+      await expect(settled).resolves.toEqual({ kind: operation, result });
+      expect(producer.calls).toBe(1);
+      expect(adopter.calls).toBe(1);
+      expect(replacement).toHaveBeenCalledTimes(Number(change.endsWith('separate callable')));
+      return;
+    }
+    if (
+      change.startsWith('review r2l data') ||
+      change === 'review r2l expectation list constructor accessor'
+    ) {
+      const runtime = nativeStorage.owner.readRuntimeTarget(targetId);
+      if (runtime.state !== 'ready' || !runtime.value)
+        throw new Error('Fixture RuntimeTarget is unavailable.');
+      const readAccessor = vi.fn(() => Array);
+      const enterPrototype = vi.fn((target: object) => Object.getPrototypeOf(target));
+      class RecordCandidate {
+        readonly data = 41;
+      }
+      class ArrayCandidate extends Array<number> {}
+      const plain = { data: 41 };
+      const controls = new Map<string, unknown>([
+        ['null prototype', Object.assign(Object.create(null), plain)],
+        ['plain record', plain],
+        ['Node record', deserialize(serialize(plain))],
+        ['array', [41]],
+        ['Node array', deserialize(serialize([41]))],
+        ['Uint8Array', Uint8Array.of(41)],
+        ['Node Uint8Array', deserialize(serialize(Uint8Array.of(41)))],
+        ['Buffer', Buffer.from([41])],
+      ]);
+      const refused = new Map<string, unknown>([
+        ['VM record', runInNewContext('({ data: 41 })')],
+        ['dictionary child', Object.assign(Object.create(Object.create(null)), plain)],
+        ['class instance', new RecordCandidate()],
+        [
+          'record accessor',
+          Object.defineProperty({}, 'data', { enumerable: true, get: readAccessor }),
+        ],
+        [
+          'array constructor accessor',
+          Object.defineProperty([41], 'constructor', { get: readAccessor }),
+        ],
+        ['array subclass', ArrayCandidate.of(41)],
+        [
+          'bytes with Proxy prototype',
+          Object.setPrototypeOf(
+            Uint8Array.of(41),
+            new Proxy(Uint8Array.prototype, { getPrototypeOf: enterPrototype })
+          ),
+        ],
+      ]);
+      const name = change.replace('review r2l data ', '');
+      const listTest = change === 'review r2l expectation list constructor accessor';
+      const accepted = controls.has(name);
+      const value = accepted ? controls.get(name) : refused.get(name);
+      const consumeResult = vi.fn(async () => {});
+      const expectation = {
+        kind: 'bridge.close' as const,
+        requestId: createResult.requestId,
+        originPhysicalEpoch: physicalEpoch,
+        cleanupTarget: { ...runtime.value, data: value },
+        consumeResult,
+      };
+      const result = { sandboxId: createResult.sandboxId, state: 'deleted' };
+      if (listTest) {
+        const list = Object.defineProperty([expectation], 'constructor', { get: readAccessor });
+        expect(() => dispatch.expectResultOnly!(list)).toThrow(
+          expect.objectContaining({ status: 400 })
+        );
+        expect(readAccessor).not.toHaveBeenCalled();
+        await expect(
+          dispatch.result(physical, 'bridge.close', { requestId: expectation.requestId, ...result })
+        ).rejects.toThrow('does not match a pending request');
+        return;
+      }
+      expect(accepted || refused.has(name)).toBe(true);
+      const abort = new AbortController();
+      const effect = {
+        kind: 'image.acquire' as const,
+        requestId: createResult.requestId,
+        input: { imageReference: value },
+        signal: abort.signal,
+      };
+      try {
+        if (accepted) {
+          await expect(dispatch.effect(physical, effect)).resolves.toEqual({ state: 'created' });
+          expect(received).toEqual([expect.objectContaining({ input: { imageReference: value } })]);
+          const queued = dispatch.effect(effect);
+          void queued.catch(() => undefined);
+          expect(await dispatch.poll(physical, 'image.acquire')).toMatchObject({
+            imageReference: value,
+          });
+          const retained = dispatch.expectResultOnly!([expectation]);
+          await dispatch.result(physical, 'bridge.close', {
+            requestId: expectation.requestId,
+            ...result,
+          });
+          await expect(retained).resolves.toEqual({ kind: 'bridge.close', result });
+          expect(consumeResult).toHaveBeenCalledExactlyOnceWith(result);
+        } else {
+          const journal = () =>
+            coreDb.sqlite.prepare('SELECT * FROM control_execution_steps').all();
+          const before = journal();
+          const direct = dispatch.effect(physical, effect);
+          const queued = dispatch.effect(effect);
+          void direct.catch(() => undefined);
+          void queued.catch(() => undefined);
+          const retained = Promise.resolve().then(() => dispatch.expectResultOnly!([expectation]));
+          void retained.catch(() => undefined);
+          const status = (entry: Promise<unknown>) =>
+            Promise.race([
+              entry.then(
+                () => 'accepted',
+                (error) => error.status
+              ),
+              new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+            ]);
+          const statuses = await Promise.all([status(direct), status(queued), status(retained)]);
+          expect(readAccessor).not.toHaveBeenCalled();
+          expect(enterPrototype).not.toHaveBeenCalled();
+          expect(statuses).toEqual([400, 400, 400]);
+          expect(received).toHaveLength(0);
+          expect(await dispatch.poll(physical, 'image.acquire')).toBeNull();
+          await expect(
+            dispatch.result(physical, 'bridge.close', {
+              requestId: expectation.requestId,
+              ...result,
+            })
+          ).rejects.toThrow('does not match a pending request');
+          expect(consumeResult).not.toHaveBeenCalled();
+          expect(journal()).toEqual(before);
+        }
+      } finally {
+        abort.abort();
+      }
+      return;
+    }
     if (change.startsWith('review r2k result-only')) {
       const requestId = createResult.requestId;
       if (change.endsWith('cold receiver')) {
@@ -633,15 +852,19 @@ it.each([
       expect(await operation).toBe(41);
       return;
     }
-    if (change.startsWith('review r2g raw')) {
+    if (change.startsWith('review r2g raw') || change.startsWith('review r2l raw')) {
       await nativeStorage.owner.writeStorageAttachment(
         { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
         owner
       );
       const expected = Buffer.from([41]);
-      const view: Uint8Array = change.includes('foreign')
+      const vmValue = change.includes('foreign');
+      const nodeValue = change.includes('Node');
+      const view: Uint8Array = vmValue
         ? runInNewContext('new Uint8Array([0, 41, 0]).subarray(1, 2)')
-        : new Uint8Array([0, 41, 0]).subarray(1, 2);
+        : nodeValue
+          ? deserialize(serialize(Uint8Array.of(0, 41, 0).subarray(1, 2)))
+          : Uint8Array.of(0, 41, 0).subarray(1, 2);
       const isSource = change.endsWith('source');
       const open = vi.fn(async function* () {
         yield view;
@@ -665,7 +888,12 @@ it.each([
           ...(isSource ? { source: { open } } : { body: view }),
         },
       };
-      if (change === 'review r2g raw direct foreign') {
+      if (change.includes('raw direct')) {
+        if (vmValue) {
+          await expect(dispatch.effect(physical, request)).rejects.toMatchObject({ status: 400 });
+          expect(received).toHaveLength(0);
+          return;
+        }
         await dispatch.effect(physical, request);
         const delivered = received[0] as typeof request;
         view[0] = 42;
@@ -696,6 +924,12 @@ it.each([
       };
       try {
         const first = await poll();
+        if (vmValue && !isSource) {
+          expect(first.status).toBe(204);
+          expect(await outcome).toBe(400);
+          expect(open).not.toHaveBeenCalled();
+          return;
+        }
         const second = await poll();
         const state = await Promise.race([
           outcome,
@@ -714,18 +948,23 @@ it.each([
     }
     const externalPlacement =
       change === 'review r2f external JSON placement' ||
-      change === 'review r2f unchanged JSON placement';
+      change === 'review r2f unchanged JSON placement' ||
+      change === 'review r2l Node JSON placement copy';
     const externalReservation =
       change === 'review r2f external JSON reservation' ||
-      change === 'review r2f unchanged JSON reservation';
+      change === 'review r2f unchanged JSON reservation' ||
+      change === 'review r2l Node JSON reservation copy';
     if (
       change === 'review r2e queued input copy' ||
       change === 'review r2e queued reservation copy' ||
       externalPlacement ||
       externalReservation
     ) {
+      const nodeValue = change.startsWith('review r2l Node JSON');
       const externalJson = <T>(value: T): T =>
-        runInNewContext('JSON.parse(encoded)', { encoded: JSON.stringify(value) });
+        nodeValue
+          ? deserialize(serialize(value))
+          : runInNewContext('JSON.parse(encoded)', { encoded: JSON.stringify(value) });
       const copy = externalPlacement ? externalJson(placement!) : { ...placement! };
       const acknowledgement = {
         ...request.storageReservation,
@@ -746,14 +985,24 @@ it.each([
         () => 2
       );
       try {
+        if ((externalPlacement || externalReservation) && !nodeValue) {
+          await expect(
+            Promise.race([
+              queued,
+              new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+            ])
+          ).rejects.toMatchObject({ status: 400 });
+          expect(await dispatch.poll(physical, 'sandbox.create')).toBeNull();
+          return;
+        }
         if (
           change === 'review r2e queued input copy' ||
-          change === 'review r2f external JSON placement'
+          change === 'review r2l Node JSON placement copy'
         )
           copy.createDeadline = new Date(Date.parse(copy.createDeadline) + 1).toISOString();
         if (
           change === 'review r2e queued reservation copy' ||
-          change === 'review r2f external JSON reservation'
+          change === 'review r2l Node JSON reservation copy'
         )
           acknowledgement.binding.attachmentGeneration++;
         const cmd = await dispatch.poll(physical, 'sandbox.create');
