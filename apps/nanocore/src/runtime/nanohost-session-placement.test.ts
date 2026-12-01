@@ -103,12 +103,21 @@ it.each([
   'expired before first write',
   'poller loses authority',
   'native busy before first write',
+  'review busy status',
+  'review busy beforeDelivery',
+  'review busy assertOwner',
   'native result',
   'other result connection',
   'stale result generation',
   'aborted result producer',
   'expired result producer',
+  'review repeated live success',
+  'review repeated late success',
+  'review repeated failure',
   'Create failure result',
+  'review consumer retry',
+  'review direct exclusion',
+  'review queued exclusion',
   'result-only Create',
   'result-only Create failure result',
   'result-only failure without placement',
@@ -127,7 +136,8 @@ it.each([
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
   const coreDb = openCoreDb(root);
   applyMigrations(coreDb);
-  placementCommit.enabled = change === 'native busy before first write';
+  placementCommit.enabled =
+    change === 'native busy before first write' || change.startsWith('review busy');
   new Int32Array(placementCommit.gate).fill(0);
   new Uint8Array(placementCommit.attempt).fill(0);
   const { value: nativeStorage } = await openAdmittedTestNanoHost(coreDb);
@@ -336,6 +346,9 @@ it.each([
       storage,
     };
     const resultOnlyCreateCase = [
+      'review consumer retry',
+      'review direct exclusion',
+      'review queued exclusion',
       'result-only Create',
       'result-only Create failure result',
       'result-only failure without placement',
@@ -345,7 +358,13 @@ it.each([
     if (resultOnlyCreateCase || change === 'non-Create result') {
       const releaseFirstConsumer = Promise.withResolvers<void>();
       const consumeResult = vi.fn(async (..._args: unknown[]) => {
-        if (change === 'result-only contradictory receipts in flight')
+        if (change === 'review consumer retry' && consumeResult.mock.calls.length === 1)
+          throw new Error('temporary consumer read failure');
+        if (
+          change === 'review direct exclusion' ||
+          change === 'review queued exclusion' ||
+          change === 'result-only contradictory receipts in flight'
+        )
           await releaseFirstConsumer.promise;
       });
       const { requestId, ...observed } = createResult;
@@ -372,6 +391,41 @@ it.each([
           Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
           target
         );
+        if (change === 'review consumer retry') {
+          await expect(
+            recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult)
+          ).rejects.toBeInstanceOf(Error);
+          expect(consumeResult).toHaveBeenCalledTimes(1);
+          await recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult);
+          expect(consumeResult).toHaveBeenCalledTimes(2);
+          await expect(wait).resolves.toEqual({ kind: 'sandbox.create', result: observed });
+          return;
+        }
+        if (change === 'review direct exclusion' || change === 'review queued exclusion') {
+          const result = recoveredDispatch.result(physical, 'sandbox.create', receiptCreateResult);
+          await vi.waitFor(() => expect(consumeResult).toHaveBeenCalledTimes(1));
+          let next = 'pending';
+          const call =
+            change === 'review direct exclusion'
+              ? recoveredDispatch.effect(physical, request)
+              : recoveredDispatch.effect(request);
+          void call.then(
+            () => {
+              next = 'accepted';
+            },
+            (err) => {
+              next =
+                err.operation === 'sandbox.create' && err.requestId === expectedRequestId
+                  ? 'excluded'
+                  : 'other';
+            }
+          );
+          await new Promise((resolve) => setImmediate(resolve));
+          releaseFirstConsumer.resolve(undefined);
+          await result;
+          expect(next).toBe('excluded');
+          return;
+        }
         if (change === 'result-only Create failure result') {
           const failure = { failureCode: 'effect_failed' };
           await recoveredDispatch.result(physical, 'sandbox.create', {
@@ -477,14 +531,30 @@ it.each([
       }
       return;
     }
-    if (change === 'native busy before first write') {
+    if (change === 'native busy before first write' || change.startsWith('review busy')) {
       const consumeResult = vi.fn(async (..._args: unknown[]) => {});
-      const pendingCreate = dispatch
+      function readOwner() {
+        if (nativeStorage.owner.read(() => true).state !== 'ready')
+          throw Object.assign(new Error('Native owner busy'), { status: 503 });
+      }
+      const inspect = change === 'review busy assertOwner';
+      const op = inspect ? 'storage.inspect' : 'sandbox.create';
+      const pendingEffect = dispatch
         .effect({
-          ...request,
+          ...(inspect
+            ? {
+                kind: 'storage.inspect',
+                requestId: prepared.requestId!,
+                input: { storageRef: placement!.storageRef, attachmentGeneration: 1 },
+              }
+            : request),
           consumeResult,
-          beforeDelivery: () => () => {
-            if (!owner.verifyBeforePost()) throw new Error('Original attempt ended.');
+          beforeDelivery: () => {
+            if (change === 'review busy beforeDelivery') readOwner();
+            return () => {
+              if (change === 'review busy assertOwner') readOwner();
+              if (!owner.verifyBeforePost()) throw new Error('Original attempt ended.');
+            };
           },
         })
         .then(
@@ -502,17 +572,18 @@ it.each([
       await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(1), { timeout: 5000 });
       expect(nativeStorage.owner.read(() => null).state).not.toBe('ready');
       let busyWrites = 0;
-      const busyOutcome = await dispatch.poll(
-        physical,
-        'sandbox.create',
-        undefined,
-        () => {},
-        async (_command, commit) =>
-          commit(() => {
-            busyWrites += 1;
-          })
-      );
-      expect(busyOutcome).toBeNull();
+      const busyOutcome = await dispatch
+        .poll(
+          physical,
+          op,
+          undefined,
+          () => {},
+          async (_command, commit) =>
+            commit(() => {
+              busyWrites += 1;
+            })
+        )
+        .catch((error: unknown) => error);
       expect(busyWrites, 'a busy Native original read must cause zero physical writes').toBe(0);
       Atomics.store(gate, 2, 1);
       Atomics.notify(gate, 2);
@@ -520,10 +591,11 @@ it.each([
       expect(rewritten.error).toBeUndefined();
       expect(rewritten.acknowledgement?.firstCommit).toBe(false);
       expect(rewritten.acknowledgement?.binding).toEqual(first.binding);
+      expect(busyOutcome).toMatchObject({ status: 503 });
       let writes = 0;
       const outcome = await dispatch.poll(
         physical,
-        'sandbox.create',
+        op,
         undefined,
         () => {},
         async (_command, commit) =>
@@ -533,9 +605,10 @@ it.each([
       );
       expect(outcome).not.toBeNull();
       expect(writes, 'the acknowledged original must be delivered by the next poll').toBe(1);
-      await dispatch.result(physical, 'sandbox.create', createResult);
-      const { requestId: _correlation, ...observed } = createResult;
-      expect(await pendingCreate).toEqual({ value: observed });
+      const { requestId, ...createFields } = createResult;
+      const observed = inspect ? { state: 'absent', capacity: {} } : createFields;
+      await dispatch.result(physical, op, { requestId, ...observed });
+      expect(await pendingEffect).toEqual({ value: observed });
       expect(consumeResult).toHaveBeenCalledTimes(1);
       expect(consumeResult.mock.calls[0]?.[0]).toEqual(observed);
       return;
@@ -652,6 +725,7 @@ it.each([
       return;
     }
     if (
+      change.startsWith('review repeated') ||
       change === 'queued' ||
       change === 'native result' ||
       change === 'other result connection' ||
@@ -667,6 +741,7 @@ it.each([
       let consumedContext: unknown;
       let consumeCount = 0;
       let consumeArity = 0;
+      const release = Promise.withResolvers<void>();
       const deadline = Date.now() + 10_000;
       const pending = dispatch
         .effect({
@@ -677,6 +752,7 @@ it.each([
             [consumed, consumedContext] = args;
             consumeArity = args.length;
             consumeCount += 1;
+            if (change.startsWith('review repeated')) await release.promise;
           },
           beforeDelivery: () => () => {
             if (!owner.verifyBeforePost()) throw new Error('Original attempt ended.');
@@ -748,6 +824,37 @@ it.each([
       expect(received).toHaveLength(1);
       if (change !== 'queued') {
         const result = createResult;
+        if (change.startsWith('review repeated')) {
+          if (change === 'review repeated late success') abort.abort();
+          const observedReceipt =
+            change === 'review repeated failure'
+              ? { requestId: result.requestId, failureCode: 'effect_failed' }
+              : result;
+          const firstReceipt = dispatch.result(physical, 'sandbox.create', observedReceipt);
+          void firstReceipt.catch(() => undefined);
+          await vi.waitFor(() => expect(consumeCount).toBe(1));
+          let repeatAcknowledged = false;
+          const repeatReceipt = dispatch.result(physical, 'sandbox.create', observedReceipt).then(
+            () => {
+              repeatAcknowledged = true;
+              return undefined;
+            },
+            (error: unknown) => error
+          );
+          await new Promise((resolve) => setImmediate(resolve));
+          const callsBeforeAck = consumeCount;
+          const earlyAck = repeatAcknowledged;
+          release.resolve(undefined);
+          const repeatError = await repeatReceipt;
+          expect(callsBeforeAck, 'consumer calls before ACK, callback arity ' + consumeArity).toBe(
+            1
+          );
+          expect(earlyAck, 'a repeat cannot ACK before its consumer').toBe(false);
+          if (!repeatAcknowledged) expect(repeatError).toMatchObject({ status: 409 });
+          await firstReceipt;
+          expect(consumeArity).toBe(change === 'review repeated live success' ? 2 : 1);
+          return;
+        }
         if (change === 'Create failure result') {
           const failure = { failureCode: 'effect_failed' };
           await dispatch.result(physical, 'sandbox.create', {
