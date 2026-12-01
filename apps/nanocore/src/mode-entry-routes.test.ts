@@ -12,7 +12,9 @@ import { deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createDefaultWorkerControlGateway } from './app.js';
+import { prepareAuditEvent } from './audit-events.js';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
+import { finishCapabilityCall, startCapabilityCall } from './capability/usage-ledger.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
   createRuntimeConfigManager,
@@ -35,6 +37,7 @@ import {
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from './runtime/execution-attempts.js';
+import { runIdempotentCommand } from './runtime/idempotent-command.js';
 import { NanoHostEffectNotEnqueuedError } from './runtime/nanohost-session-dispatch.js';
 import * as productTurnOwners from './runtime/product-turn-start.js';
 import { getSchedulerPreparationClaims } from './runtime/scheduler-dispatch-loop.js';
@@ -518,6 +521,184 @@ function expectedArtifactReferenceItem(input: {
     type: 'artifact-reference',
   };
 }
+
+describe('conversation.submit legacy Knowledge Manager replay', () => {
+  it('returns the stored no-citation explanation from a same-Thread receipt', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-legacy-knowledge-replay-'));
+    const coreDb = openCoreDb(dataRoot);
+    try {
+      applyMigrations(coreDb);
+      const userId = ensureLocalUser(coreDb);
+      const store = await createDemoStore({ dataRoot });
+      const workspaceId = DEMO_WORKSPACE_ID;
+      const threadId = DEMO_THREAD_ID;
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId });
+      const actor = { kind: 'user' as const, id: userId };
+      const requestId = '0190f4c8-0000-7000-8000-000000000864';
+      const input = 'What does the notebook say?';
+      const targetRef = 'internal-role:knowledge-manager';
+      const turnId = deriveEntityId('tu', {
+        command: 'conversation.submit',
+        actor,
+        workspaceId,
+        threadId,
+        requestId,
+      });
+      const answerText = 'No supported evidence was found.';
+      const knowledgeAnswer = {
+        threadId: testEntityId('th', 'legacy-knowledge-manager-run'),
+        turnId: testEntityId('tu', 'legacy-knowledge-manager-run'),
+        answer: answerText,
+        citations: [],
+        uncertainty: 'The notebook has no matching evidence.',
+      };
+      await runIdempotentCommand({
+        store,
+        command: 'conversation.submit',
+        requestId,
+        scope: { actorId: userId, workspaceId, threadId },
+        input: {
+          artifactRefs: [],
+          input,
+          logicalModelId: null,
+          targetRef,
+          workerStorageChoice: undefined,
+        },
+        responseKind: 'turn',
+        responseId: () => turnId,
+        inflightCommands: new WeakMap(),
+        replay: () => {
+          throw new Error('The historical fixture must be fresh.');
+        },
+        execute: async (receipt) => {
+          const turn = await store.createTurn(workspaceId, threadId, input, actor, null, {
+            turnId,
+            agentId: 'knowledge-manager',
+          });
+          const at = turn.startedAt!;
+          await store.createItem({
+            id: deriveEntityId('it', ['chat-user', turn.id]),
+            owner: turn.owner,
+            threadId,
+            turnId,
+            type: 'user-message',
+            status: 'completed',
+            actor,
+            text: input,
+            createdAt: at,
+            completedAt: at,
+          });
+          const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
+          try {
+            const call = await startCapabilityCall({
+              workspaceDb,
+              workspaceId,
+              authorityActor: actor,
+              family: 'knowledge',
+              operation: 'knowledge.ask',
+              capabilityId: 'knowledge.ask',
+              requestId: null,
+              providerRef: null,
+              serviceRef: 'knowledge-manager',
+              redactionClass: 'metadata-only',
+              summary: 'Knowledge question.',
+              threadId,
+              turnId,
+            });
+            await finishCapabilityCall({
+              workspaceDb,
+              callId: call.id,
+              status: 'succeeded',
+              deliveredKnowledgeAnswer: JSON.stringify(knowledgeAnswer),
+            });
+          } finally {
+            workspaceDb.sqlite.close();
+          }
+          const answer = {
+            id: deriveEntityId('it', ['chat-answer', turn.id]),
+            owner: turn.owner,
+            threadId,
+            turnId,
+            type: 'assistant-message' as const,
+            status: 'completed' as const,
+            text: answerText,
+            createdAt: at,
+            completedAt: at,
+          };
+          const { responseKind: _, ...original } = receipt;
+          return store.completeTurn(
+            turnId,
+            { status: 'completed', completedAt: at },
+            {
+              items: [answer],
+              requestId,
+              command: {
+                audit: prepareAuditEvent({
+                  workspaceId,
+                  threadId,
+                  turnId,
+                  requestId,
+                  actor,
+                  category: 'command',
+                  action: 'conversation.submit',
+                  resource: `turn:${turnId}`,
+                  outcome: 'succeeded',
+                  summary: 'Historical conversation result published.',
+                  now: new Date(receipt.createdAt),
+                }),
+                receipt: {
+                  ...original,
+                  response: {
+                    kind: 'turn',
+                    id: turnId,
+                    conversationMetadata: {
+                      targetRef,
+                      logicalModelId: 'test-default',
+                      receivingWorkspaceId: workspaceId,
+                      receivingThreadId: threadId,
+                      resultKind: 'knowledge-answer',
+                      status: 200,
+                      downstream: null,
+                    },
+                  },
+                },
+              },
+            }
+          );
+        },
+      });
+
+      const app = createAppWithWorkspaceAuthority({ coreDb, dataRoot, store });
+      const replay = await app.request(
+        ...operationRequest(
+          'conversation.submit',
+          { workspaceId, threadId },
+          {
+            body: conversationBody({ input, requestId, targetRef }),
+            headers: { 'content-type': 'application/json' },
+            method: 'POST',
+          }
+        )
+      );
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      expect(SubmitConversationResponseSchema.parse(await replay.json())).toMatchObject({
+        outcome: 'answered',
+        explanation: 'The Knowledge Manager found insufficient Workspace evidence.',
+        turn: { id: turnId, threadId },
+        item: {
+          id: deriveEntityId('it', ['chat-answer', turnId]),
+          threadId,
+          turnId,
+          text: answerText,
+        },
+      });
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      coreDb.sqlite.close();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('conversation.submit worker storage choice', () => {
   it('rejects oversized objectives before worker effects and starts the exact 2000-character boundary', async () => {

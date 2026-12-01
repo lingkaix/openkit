@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
   ConversationTargetCatalogSchema,
+  KnowledgeAskResponseSchema,
   type StartTaskModeRequestSchema,
   type StartTaskModeResponse,
   StartTaskModeResponseSchema,
@@ -42,6 +43,7 @@ import {
   bootWorkspaceWrite,
   withinBootWorkspaceBoundary,
 } from './bootstrap/boot-workspace-walk.js';
+import { listWorkspaceTurnCapabilityCalls } from './capability/usage-ledger.js';
 import {
   findWorkspaceConfig,
   type RuntimeConfigManager,
@@ -342,6 +344,57 @@ async function persistConversationWorkerResultItem(
     title: presentation.title,
     summary: presentation.summary,
   });
+}
+
+/**
+ * Rebuilds the original legacy same-Thread Knowledge Manager explanation from delivered-answer evidence.
+ *
+ * @param repositoryWorkspaceDb Opens the Workspace database that owns the CapabilityCall ledger.
+ * @param workspaceId Workspace that owns the original Chat Turn.
+ * @param threadId Chat Thread that received the legacy answer projection.
+ * @param turnId Chat Turn that received the legacy answer projection.
+ * @param answerText Retained assistant answer Item text.
+ * @returns Original citation-dependent explanation.
+ * @throws Error when the retained CapabilityCall and Item owners are missing or contradictory.
+ */
+function legacyKnowledgeAnswerExplanation(
+  repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb,
+  workspaceId: string,
+  threadId: string,
+  turnId: string,
+  answerText: string
+): string {
+  const workspaceDb = repositoryWorkspaceDb(workspaceId);
+  try {
+    const calls = listWorkspaceTurnCapabilityCalls(workspaceDb, {
+      workspaceId,
+      threadId,
+      turnId,
+      family: 'knowledge',
+    }).filter(
+      (call) =>
+        call.operation === 'knowledge.ask' &&
+        call.capabilityId === 'knowledge.ask' &&
+        call.status === 'succeeded'
+    );
+    if (calls.length !== 1)
+      throw new Error('Legacy Knowledge Manager answer evidence is contradictory.');
+    const deliveredAnswer = calls[0]!.extensions?.['openkit.knowledge/delivery']?.answer;
+    if (!deliveredAnswer)
+      throw new Error('Legacy Knowledge Manager answer evidence is incomplete.');
+    const delivered = KnowledgeAskResponseSchema.parse(JSON.parse(deliveredAnswer));
+    const sourceTitles = delivered.citations.map((citation) => citation.reference).join(', ');
+    const projectedText = sourceTitles
+      ? `${delivered.answer}\n\nSources: ${sourceTitles}`
+      : delivered.answer;
+    if (projectedText !== answerText)
+      throw new Error('Legacy Knowledge Manager answer evidence is contradictory.');
+    return delivered.citations.length > 0
+      ? 'The Knowledge Manager answered from Workspace Knowledge.'
+      : 'The Knowledge Manager found insufficient Workspace evidence.';
+  } finally {
+    workspaceDb.sqlite.close();
+  }
 }
 
 /**
@@ -763,7 +816,13 @@ function replayConversationCommand(
         metadata.resultKind === 'knowledge-answer'
           ? knowledgeReceivingThread
             ? 'The Knowledge Manager answered the Workspace Knowledge query.'
-            : 'The Knowledge Manager answered from Workspace Knowledge.'
+            : legacyKnowledgeAnswerExplanation(
+                repositoryWorkspaceDb,
+                workspaceId,
+                currentTurn.threadId,
+                currentTurn.id,
+                resultItem.text
+              )
           : 'The Assistant answered directly.';
     } else if (metadata.resultKind === 'task-handoff') {
       if (

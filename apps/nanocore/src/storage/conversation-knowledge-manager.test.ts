@@ -13,6 +13,7 @@ import Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import { prepareAuditEvent } from '../audit-events.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
+import { finishCapabilityCall, startCapabilityCall } from '../capability/usage-ledger.js';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '../conversation-file-body.js';
 import * as knowledgeAgent from '../knowledge/knowledge-agent.js';
 import { FsStore } from '../lib/store.js';
@@ -24,7 +25,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openCoreDb } from './db.js';
+import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 import { nativeProductScope, turnFilePayloadPath } from './workspace-file-records.js';
 
@@ -413,6 +414,48 @@ it('preserves an earlier Knowledge Manager Chat receipt without relabeling its h
         completedAt: time,
       };
       await f.store.createItem(user);
+      const answerText = 'Historical supported answer.';
+      const contentDigest = `sha256:${'a'.repeat(64)}`;
+      const citationReference = `openkit:page/workspace/${f.workspaceId}/kb_00000000-0000-7000-8000-000000000001/historical-page@${contentDigest}`;
+      const workspaceDb = openWorkspaceDb(f.dataRoot, f.workspaceId);
+      try {
+        const call = await startCapabilityCall({
+          workspaceDb,
+          workspaceId: f.workspaceId,
+          authorityActor: actor,
+          family: 'knowledge',
+          operation: 'knowledge.ask',
+          capabilityId: 'knowledge.ask',
+          requestId: null,
+          providerRef: null,
+          serviceRef: 'knowledge-manager',
+          redactionClass: 'metadata-only',
+          summary: 'Knowledge question.',
+          threadId: f.thread.id,
+          turnId,
+        });
+        await finishCapabilityCall({
+          workspaceDb,
+          callId: call.id,
+          status: 'succeeded',
+          deliveredKnowledgeAnswer: JSON.stringify({
+            threadId: allocateEntityId('th'),
+            turnId: allocateEntityId('tu'),
+            answer: answerText,
+            citations: [
+              {
+                reference: citationReference,
+                revision: 'revision-1',
+                contentDigest,
+                sourceReferences: [],
+              },
+            ],
+            uncertainty: null,
+          }),
+        });
+      } finally {
+        workspaceDb.sqlite.close();
+      }
       const answer: Item = {
         id: deriveEntityId('it', ['chat-answer', turn.id]),
         owner: turn.owner,
@@ -420,7 +463,7 @@ it('preserves an earlier Knowledge Manager Chat receipt without relabeling its h
         turnId,
         type: 'assistant-message',
         status: 'completed',
-        text: 'Historical supported answer.',
+        text: `${answerText}\n\nSources: ${citationReference}`,
         createdAt: time,
         completedAt: time,
       };
