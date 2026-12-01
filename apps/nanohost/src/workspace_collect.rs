@@ -455,6 +455,8 @@ fn validate_collect_value(value: &serde_json::Value) -> Result<CollectCommand, &
 ///
 /// Failures, including a missing worktree or an unavailable Git binary, become
 /// the two-member `effect_failed` result. The scan does not start for an invalid command.
+///
+/// The scan store outlives the Epoch, so this collection is a registered Epoch write. After the Epoch has failed it writes nothing to the scan store. Its `effect_failed` value is then not a result: the caller's liveness checkpoint returns the member fault first.
 pub fn execute_collect(
     coordinator: &crate::epoch_coordinator::EpochCoordinator,
     request_id: &str,
@@ -476,6 +478,10 @@ pub fn execute_collect(
     let git_bin = match pinned_git() {
         Ok(path) => path,
         Err(()) => return effect_failed(request_id),
+    };
+    // A successor Epoch reads this store's one protection ref, and this collection moves that ref and prunes every object that it does not protect. Register before the first write to the store. The registration covers the layout, the publications, the prune and the failure cleanup.
+    let Ok(_write) = coordinator.member_failure_signal().register_write() else {
+        return effect_failed(request_id);
     };
     let store = store_directory(
         coordinator.collection_scan_root(),
@@ -766,16 +772,31 @@ struct CollectHooks {
     attempt_objects: Vec<(String, &'static str)>,
 }
 
+/// A boundary label and the pause that runs there.
+#[cfg(test)]
+type BoundaryPause = (&'static str, Box<dyn FnOnce()>);
+
 #[cfg(test)]
 thread_local! {
     static FS_FAIL: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static FS_CRASH: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static FS_PAUSE: std::cell::RefCell<Option<BoundaryPause>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `pause` once when a collection on this thread reaches the boundary `label`.
+#[cfg(test)]
+pub(crate) fn pause_at_boundary(label: &'static str, pause: Box<dyn FnOnce()>) {
+    FS_PAUSE.set(Some((label, pause)));
 }
 
 #[cfg(test)]
 fn test_boundary(label: &'static str) -> Result<(), ScanFault> {
     if FS_CRASH.get() == Some(label) {
         unsafe { libc::_exit(86) };
+    }
+    let pause = FS_PAUSE.with_borrow_mut(|pause| pause.take_if(|(at, _)| *at == label));
+    if let Some((_, pause)) = pause {
+        pause();
     }
     if FS_FAIL.get() == Some(label) {
         return Err(ScanFault::Failed);

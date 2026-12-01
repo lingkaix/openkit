@@ -1,0 +1,1535 @@
+//! Deciding witnesses for the order of Epoch-initiated writes against the member-failure fence.
+//!
+//! Every test calls a real owner entry of the coordinator and uses the production member monitor. SDK-carried writes use the real SDK client against the fixture Gateway peer. A fixture owns only paths, child processes and that peer.
+//!
+//! The tests have four groups. The first lets `fail` come first and then tries each registered write; a healthy control must reach the same write. The second holds a registered write in flight and fails the real monitor. The third holds the terminal receipt of an SDK import. The fourth returns a refused Create to the liveness checkpoint while the fence is in progress.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+
+use super::tests::{origin_storage_record, retained_binding_observation};
+use super::{
+    EpochCoordinator, EpochFault, EpochMemberMonitor, LifecycleEffectOutput, MemberFailureSignal,
+    RuntimeEffectKind, WriterAbsenceProof,
+};
+use crate::environment_provider::LifecycleEffectError;
+use crate::epoch_evidence::EpochEvidenceWriter;
+use crate::openshell_address::OriginalPlacement;
+use crate::openshell_client::tests::{
+    CreateGatewayFixture, ProviderTlsFixture, on_create_fixture_stack,
+};
+use crate::openshell_client::{
+    LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest,
+};
+use crate::persistent_volume::tests::{stored_association, stored_layout, test_store};
+use crate::persistent_volume::{StorageAttachmentRequest, StorageMount, StorageTargetBinding};
+use crate::sandbox_bridge::{EffectCarriage, ImportEntry};
+use crate::workspace_collect::{WorkspaceCollectDelivery, execute_collect, pause_at_boundary};
+
+const STORAGE_REF: &str = "wst_019af584-1234-7abc-8123-456789abcdef";
+const ADDRESS: &str = "nh-keplbp5c6sa3ohuf";
+const REFUSED: &str = "sandbox original storage binding refused";
+
+/// The stdout acknowledgement of the fixed helper for an empty regular file.
+const EMPTY_FILE_RECEIPT: &[u8] =
+    b"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0\n";
+
+/// Longest wait for the failure flag after the fault reaches the monitor.
+const FLAG_LIMIT: Duration = Duration::from_millis(500);
+
+/// Time a registered write stays in flight after the flag. With [`FLAG_LIMIT`] it stays below the one second that the monitor gives a registered write.
+const HELD: Duration = Duration::from_millis(300);
+
+fn fresh_root(label: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "epoch-write-order-{label}-{}",
+        uuid::Uuid::now_v7()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn wait_until(limit: Duration, mut reached: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if reached() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Reads every retained name and byte below the volume root. `None` is a directory.
+fn retained_bytes(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(base: &Path, directory: &Path, found: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(base).unwrap().to_path_buf();
+            if fs::symlink_metadata(&path).unwrap().is_dir() {
+                found.insert(name, None);
+                walk(base, &path, found);
+            } else {
+                found.insert(name, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    let volumes = root.join("volumes");
+    walk(&volumes, &volumes, &mut found);
+    found
+}
+
+fn report_count(root: &Path) -> usize {
+    fs::read_dir(root.join("reports")).unwrap().count()
+}
+
+fn read_reports(root: &Path) -> Vec<serde_json::Value> {
+    fs::read_dir(root.join("reports"))
+        .unwrap()
+        .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
+        .collect()
+}
+
+/// Installs the production monitor with fixture-owned paths and members.
+///
+/// `at_report` runs on the evidence worker after the marker and before the report.
+fn install_monitor(
+    coordinator: &mut EpochCoordinator,
+    root: &Path,
+    members: Vec<Child>,
+    at_report: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let mut evidence = EpochEvidenceWriter::new(root.join("reports")).unwrap();
+    if let Some(hook) = at_report {
+        evidence.before_export(hook);
+    }
+    coordinator.monitor = EpochMemberMonitor::start_with_namespaces(
+        members,
+        None,
+        evidence,
+        root.join("fence-started"),
+        Arc::clone(&coordinator.monitor.readiness),
+        coordinator.monitor.inspection.clone(),
+    );
+}
+
+/// Lets the real monitor decide the fence, then joins it: the flag and the marker both exist.
+fn fence_first(coordinator: &mut EpochCoordinator, root: &Path) {
+    coordinator.monitor.fence(EpochFault::IdentityMismatch);
+    assert!(coordinator.member_failure_signal().observed_failed());
+    assert!(root.join("fence-started").exists());
+}
+
+/// Joins the monitor and returns its one report.
+fn joined_report(
+    coordinator: &mut EpochCoordinator,
+    root: &Path,
+    label: &str,
+) -> serde_json::Value {
+    coordinator.monitor.fence(EpochFault::IdentityMismatch);
+    assert!(
+        root.join("fence-started").exists(),
+        "{label}: the fence wrote no first-fence marker"
+    );
+    let mut reports = read_reports(root);
+    assert_eq!(
+        reports.len(),
+        1,
+        "{label}: the fence must export one report"
+    );
+    reports.remove(0)
+}
+
+/// What a test saw while one registered write was in flight after the real monitor failed.
+struct InFlight {
+    flagged: bool,
+    second_refused: bool,
+    marker: bool,
+    reports: usize,
+}
+
+/// Fails the real monitor and observes it while the caller's registered write stays in flight.
+fn observe_in_flight(
+    signal: &MemberFailureSignal,
+    requester: &mpsc::SyncSender<Option<EpochFault>>,
+    root: &Path,
+) -> InFlight {
+    requester
+        .send(Some(EpochFault::IdentityMismatch))
+        .expect("live monitor");
+    let flagged = wait_until(FLAG_LIMIT, || signal.is_failed());
+    let second_refused = signal.register_write().is_err();
+    std::thread::sleep(HELD);
+    InFlight {
+        flagged,
+        second_refused,
+        marker: root.join("fence-started").exists(),
+        reports: report_count(root),
+    }
+}
+
+fn assert_fence_waited(label: &str, seen: &InFlight) {
+    assert!(
+        seen.flagged,
+        "{label}: the failure flag was not visible while the write was in flight"
+    );
+    assert!(
+        seen.second_refused,
+        "{label}: a second write was admitted after the failure"
+    );
+    assert!(
+        !seen.marker,
+        "{label}: the fence-started marker was written while a registered write was in flight"
+    );
+    assert_eq!(
+        seen.reports, 0,
+        "{label}: the report was started while a registered write was in flight"
+    );
+}
+
+/// Pauses a registered storage write at its write boundary, fails the real monitor there, and requires the marker and the report to wait for the end of that write.
+fn assert_fence_waits_for_storage_write(
+    label: &str,
+    root: &Path,
+    coordinator: &mut EpochCoordinator,
+    write_ended: Arc<dyn Fn() -> bool + Send + Sync>,
+    write: impl FnOnce(&mut EpochCoordinator),
+) {
+    let ended_at_report = Arc::new(Mutex::new(None));
+    let at_report = {
+        let ended_at_report = ended_at_report.clone();
+        let write_ended = write_ended.clone();
+        Arc::new(move || *ended_at_report.lock().unwrap() = Some(write_ended()))
+    };
+    install_monitor(coordinator, root, Vec::new(), Some(at_report));
+    let in_flight = Arc::new(Mutex::new(None));
+    let barrier = {
+        let in_flight = in_flight.clone();
+        let signal = coordinator.member_failure_signal();
+        let requester = coordinator.fixture_invalidation_requester();
+        let root = root.to_path_buf();
+        Arc::new(move || {
+            let mut in_flight = in_flight.lock().unwrap();
+            if in_flight.is_none() {
+                *in_flight = Some(observe_in_flight(&signal, &requester, &root));
+            }
+        })
+    };
+    coordinator.persistent_volumes.fixture_before_write = Some(barrier);
+    write(coordinator);
+    coordinator.persistent_volumes.fixture_before_write = None;
+    let seen = in_flight
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_else(|| panic!("{label}: the write boundary was not reached"));
+    assert_fence_waited(label, &seen);
+    assert!(
+        write_ended(),
+        "{label}: the registered write did not complete"
+    );
+    let report = joined_report(coordinator, root, label);
+    assert_eq!(
+        report["complete"], true,
+        "{label}: a drained write must leave a normal complete report"
+    );
+    assert_eq!(
+        *ended_at_report.lock().unwrap(),
+        Some(true),
+        "{label}: the report was started before the registered write ended"
+    );
+    assert!(
+        coordinator
+            .member_failure_signal()
+            .register_write()
+            .is_err(),
+        "{label}: a write was admitted after the report"
+    );
+}
+
+/// A detached association with retained bytes, as purge and reattachment require.
+fn detached_association(
+    coordinator: &mut EpochCoordinator,
+    sandbox_id: &str,
+) -> (PathBuf, PathBuf) {
+    let (association, volume) =
+        stored_association(&coordinator.persistent_volumes, STORAGE_REF, sandbox_id, 1);
+    fs::write(volume.join("sentinel"), b"retained worker bytes").unwrap();
+    coordinator
+        .persistent_volumes
+        .release_writer(&WriterAbsenceProof::fixture(Some(sandbox_id)))
+        .unwrap();
+    (association, volume)
+}
+
+fn tomb_of(association: &Path) -> PathBuf {
+    association.parent().unwrap().join(format!(
+        ".purging-{}",
+        association.file_name().unwrap().to_str().unwrap()
+    ))
+}
+
+fn reattach_request(storage_ref: &str, generation: u64) -> StorageAttachmentRequest {
+    StorageAttachmentRequest {
+        storage_ref: storage_ref.into(),
+        scope_digest: format!("sha256:{}", "b".repeat(64)),
+        attachment_generation: generation,
+        layout_digest: stored_layout().layout_digest(),
+        targets: vec![StorageTargetBinding {
+            target: "/workspace".into(),
+            volume_ref: format!("{storage_ref}-volume"),
+        }],
+    }
+}
+
+/// Calls the real Create preparation attach for `storage_ref` at `generation`.
+fn attach(
+    coordinator: &mut EpochCoordinator,
+    storage_ref: &str,
+    generation: u64,
+) -> Result<Vec<StorageMount>, &'static str> {
+    let record = origin_storage_record(coordinator.physical_epoch(), storage_ref, generation);
+    let original = OriginalPlacement::from_record(&record).unwrap();
+    coordinator.fixture_storage_layout = Some(stored_layout());
+    coordinator.prepare_storage(
+        original.address,
+        &format!("sha256:{}", "a".repeat(64)),
+        &reattach_request(storage_ref, generation),
+        &original,
+    )
+}
+
+/// Calls the real Create preparation for one credential target inside the retained mount.
+fn prepare_credential_target(
+    coordinator: &mut EpochCoordinator,
+    volume: &Path,
+) -> Result<(), &'static str> {
+    coordinator.fixture_storage_layout = Some(stored_layout());
+    let mut mounts = vec![StorageMount {
+        source: volume.to_path_buf(),
+        target: "/sandbox".into(),
+        credential: None,
+    }];
+    let bindings = vec![crate::credential_carrier::CredentialBinding {
+        declaration_id: "declaration-one".into(),
+        plan_id: "plan-one".into(),
+        receipt_id: "receipt-one".into(),
+        target_path: "/sandbox/.config/tool/token".into(),
+    }];
+    coordinator.prepare_credentials(
+        "sandbox-one",
+        &format!("sha256:{}", "a".repeat(64)),
+        bindings,
+        &mut mounts,
+    )
+}
+
+/// The collection fixture's retained volume, attached to `sandbox-one`.
+fn fixture_volume(worktree: &Path) -> PathBuf {
+    worktree.parent().unwrap().parent().unwrap().to_path_buf()
+}
+
+/// Requires that a refused write changed nothing, also after the store is opened again.
+fn assert_nothing_written(
+    label: &str,
+    root: &Path,
+    coordinator: EpochCoordinator,
+    before: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+) {
+    assert_eq!(
+        &retained_bytes(root),
+        before,
+        "{label}: a write reached retained storage after the fence"
+    );
+    drop(coordinator);
+    let reopened = test_store(&root.join("volumes"));
+    drop(reopened);
+    assert_eq!(
+        &retained_bytes(root),
+        before,
+        "{label}: retained metadata, writer or bytes changed after reopen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn attach_after_fence_writes_nothing_and_healthy_attach_writes() {
+    // An existing detached association reaches the metadata write. A new one reaches association creation.
+    for (label, storage_ref, generation) in [
+        ("attach-existing", STORAGE_REF, 2),
+        ("attach-new", "wst_019af584-9999-7abc-8123-456789abcdef", 1),
+    ] {
+        for fenced in [true, false] {
+            let root = fresh_root(label);
+            let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+            coordinator.fixture_invalidation_reports(&root);
+            detached_association(&mut coordinator, ADDRESS);
+            let before = retained_bytes(&root);
+            if fenced {
+                fence_first(&mut coordinator, &root);
+            }
+            let outcome = attach(&mut coordinator, storage_ref, generation);
+            if fenced {
+                assert_eq!(outcome.unwrap_err(), REFUSED, "{label}");
+                assert_nothing_written(label, &root, coordinator, &before);
+            } else {
+                assert_ne!(
+                    retained_bytes(&root),
+                    before,
+                    "{label}: the healthy control did not reach the retained write"
+                );
+                if storage_ref == STORAGE_REF {
+                    outcome.unwrap();
+                    let attached = coordinator.inspect_storage(STORAGE_REF, 2);
+                    assert_eq!(attached["state"], "attached");
+                    assert_eq!(attached["attachment"]["sandboxId"], ADDRESS);
+                } else {
+                    // The fixture has no private Docker daemon, so seeding stops after the association exists.
+                    assert_eq!(
+                        outcome.unwrap_err(),
+                        "persistent storage seed container failed"
+                    );
+                }
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn credential_target_after_fence_writes_nothing_and_healthy_target_is_created() {
+    for fenced in [true, false] {
+        let root = fresh_root("credential-target");
+        let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        let volume = fixture_volume(&worktree);
+        let before = retained_bytes(&root);
+        if fenced {
+            fence_first(&mut coordinator, &root);
+        }
+        let outcome = prepare_credential_target(&mut coordinator, &volume);
+        if fenced {
+            assert_eq!(outcome.unwrap_err(), REFUSED);
+            assert_nothing_written("credential-target", &root, coordinator, &before);
+        } else {
+            // The fixture has no private mount namespace, so preparation stops after the retained target exists.
+            assert_eq!(
+                outcome.unwrap_err(),
+                "credential backend mount domain unavailable"
+            );
+            let target = volume.join(".config/tool/token");
+            assert!(
+                target.is_file() && fs::metadata(&target).unwrap().len() == 0,
+                "the healthy control did not create the retained credential target"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn purge_after_fence_writes_nothing_and_healthy_purge_removes() {
+    for (label, existing_tomb) in [("purge-rename", false), ("purge-existing-tomb", true)] {
+        for fenced in [true, false] {
+            let root = fresh_root(label);
+            let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+            coordinator.fixture_invalidation_reports(&root);
+            let (association, _) = detached_association(&mut coordinator, "original-sandbox");
+            let tomb = tomb_of(&association);
+            if existing_tomb {
+                // An earlier purge stopped after its rename.
+                fs::rename(&association, &tomb).unwrap();
+            }
+            let before = retained_bytes(&root);
+            if fenced {
+                fence_first(&mut coordinator, &root);
+            }
+            let outcome = coordinator.purge_storage(STORAGE_REF, 1);
+            if fenced {
+                assert_eq!(outcome.unwrap_err(), REFUSED, "{label}");
+                assert_nothing_written(label, &root, coordinator, &before);
+            } else {
+                assert_eq!(outcome.unwrap()["state"], "purged", "{label}");
+                assert!(
+                    !association.exists() && !tomb.exists(),
+                    "{label}: the healthy control did not remove the association"
+                );
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn sandbox_cleanup_release_after_fence_keeps_the_writer_and_healthy_cleanup_releases() {
+    for fenced in [true, false] {
+        let root = fresh_root("release-cleanup");
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        coordinator.fixture_settle_named_sandbox = true;
+        coordinator.fixture_image_probe("/usr/bin/true".into());
+        let before = retained_bytes(&root);
+        if fenced {
+            fence_first(&mut coordinator, &root);
+        }
+        let outcome = coordinator.settle_definite_sandbox_deletion("sandbox-one");
+        if fenced {
+            assert_eq!(outcome, Err(EpochFault::IdentityMismatch));
+            assert_eq!(
+                coordinator.inspect_storage("storage-one", 1)["state"],
+                "attached"
+            );
+            assert_nothing_written("release-cleanup", &root, coordinator, &before);
+        } else {
+            outcome.unwrap();
+            assert_eq!(
+                coordinator.inspect_storage("storage-one", 1)["state"],
+                "available",
+                "the healthy control did not release the writer"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn renewal_release_after_fence_keeps_the_writer_and_healthy_renewal_releases() {
+    for fenced in [true, false] {
+        let root = fresh_root("release-renewal");
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        coordinator.renewed_writer_proof = Some(WriterAbsenceProof::fixture(None));
+        let before = retained_bytes(&root);
+        if fenced {
+            fence_first(&mut coordinator, &root);
+        }
+        let outcome = coordinator.release_renewed_writers();
+        if fenced {
+            assert_eq!(outcome, Err("epoch writer renewal readiness unproved"));
+            assert!(
+                coordinator.renewed_writer_proof.is_some(),
+                "a refused release must keep its renewal proof"
+            );
+            assert_eq!(
+                coordinator.inspect_storage("storage-one", 1)["state"],
+                "attached"
+            );
+            assert_nothing_written("release-renewal", &root, coordinator, &before);
+        } else {
+            outcome.unwrap();
+            assert_eq!(
+                coordinator.inspect_storage("storage-one", 1)["state"],
+                "available",
+                "the healthy control did not release the writer"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn paused_registered_purge_ends_before_the_marker_and_the_report() {
+    for (label, existing_tomb) in [("purge-rename", false), ("purge-existing-tomb", true)] {
+        let root = fresh_root(label);
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+        let (association, _) = detached_association(&mut coordinator, "original-sandbox");
+        let tomb = tomb_of(&association);
+        if existing_tomb {
+            fs::rename(&association, &tomb).unwrap();
+        }
+        let ended = {
+            let (association, tomb) = (association.clone(), tomb.clone());
+            Arc::new(move || !association.exists() && !tomb.exists())
+        };
+        assert_fence_waits_for_storage_write(
+            label,
+            &root,
+            &mut coordinator,
+            ended,
+            |coordinator| {
+                assert_eq!(
+                    coordinator.purge_storage(STORAGE_REF, 1).unwrap()["state"],
+                    "purged"
+                );
+            },
+        );
+        // After the normal marker and report no write of the old Epoch starts.
+        let before = retained_bytes(&root);
+        assert_eq!(
+            coordinator.purge_storage("storage-one", 1).unwrap_err(),
+            REFUSED
+        );
+        assert_nothing_written(label, &root, coordinator, &before);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn paused_registered_attach_ends_before_the_marker_and_the_report() {
+    let root = fresh_root("attach-in-flight");
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+    detached_association(&mut coordinator, ADDRESS);
+    let observer = test_store(&root.join("volumes"));
+    let ended = Arc::new(move || observer.inspect(STORAGE_REF, 2)["state"] == "attached");
+    assert_fence_waits_for_storage_write(
+        "attach-in-flight",
+        &root,
+        &mut coordinator,
+        ended,
+        |coordinator| {
+            attach(coordinator, STORAGE_REF, 2).unwrap();
+        },
+    );
+    drop(coordinator);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn paused_registered_credential_target_ends_before_the_marker_and_the_report() {
+    let root = fresh_root("credential-in-flight");
+    let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
+    let volume = fixture_volume(&worktree);
+    let target = volume.join(".config/tool/token");
+    let ended = Arc::new(move || target.is_file());
+    assert_fence_waits_for_storage_write(
+        "credential-in-flight",
+        &root,
+        &mut coordinator,
+        ended,
+        |coordinator| {
+            assert_eq!(
+                prepare_credential_target(coordinator, &volume).unwrap_err(),
+                "credential backend mount domain unavailable"
+            );
+        },
+    );
+    drop(coordinator);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn paused_registered_writer_release_ends_before_the_marker_and_the_report() {
+    for label in ["release-cleanup-in-flight", "release-renewal-in-flight"] {
+        let root = fresh_root(label);
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_settle_named_sandbox = true;
+        coordinator.fixture_image_probe("/usr/bin/true".into());
+        coordinator.renewed_writer_proof = Some(WriterAbsenceProof::fixture(None));
+        let observer = test_store(&root.join("volumes"));
+        let ended = Arc::new(move || observer.inspect("storage-one", 1)["state"] == "available");
+        assert_fence_waits_for_storage_write(
+            label,
+            &root,
+            &mut coordinator,
+            ended,
+            |coordinator| {
+                if label == "release-cleanup-in-flight" {
+                    coordinator
+                        .settle_definite_sandbox_deletion("sandbox-one")
+                        .unwrap();
+                } else {
+                    coordinator.release_renewed_writers().unwrap();
+                }
+            },
+        );
+        drop(coordinator);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A baseline collection of the collection fixture's `slotA` worktree.
+fn baseline_collection() -> (String, serde_json::Value) {
+    let request_id = "ab".repeat(32);
+    let input = serde_json::json!({
+        "requestId": request_id, "mode": "baseline", "storageRef": "storage-one",
+        "scopeDigest": format!("sha256:{}", "b".repeat(64)), "attachmentGeneration": 1,
+        "sandboxId": "sandbox-one", "workSlot": "slotA", "collectionId": "baseline",
+        "acceptedBase": null, "previousHead": null,
+        "checkValues": {"runtimeEnv": [], "loopbackDigests": ["c".repeat(64), "d".repeat(64)]}
+    });
+    (request_id, input)
+}
+
+fn collection_outcome(delivery: &WorkspaceCollectDelivery) -> serde_json::Value {
+    serde_json::from_slice::<serde_json::Value>(&delivery.body()).unwrap()["outcome"].clone()
+}
+
+/// The one scan store below the fixture's retained scan root.
+fn scan_store(scans: &Path) -> PathBuf {
+    let mut stores = fs::read_dir(scans).unwrap();
+    let store = stores.next().expect("one scan store").unwrap().path();
+    assert!(stores.next().is_none(), "one scan store");
+    store
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn collect_after_fence_writes_nothing_to_the_scan_store_and_healthy_collect_publishes() {
+    for fenced in [true, false] {
+        let root = fresh_root("collect");
+        let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
+        coordinator.fixture_invalidation_reports(&root);
+        fs::write(worktree.join("note.txt"), b"worker bytes").unwrap();
+        let scans = coordinator.collection_scan_root().to_path_buf();
+        let (request_id, input) = baseline_collection();
+        if fenced {
+            fence_first(&mut coordinator, &root);
+        }
+        let delivery = execute_collect(&coordinator, &request_id, &input);
+        if fenced {
+            assert_eq!(collection_outcome(&delivery), "effect_failed");
+            assert!(
+                !scans.exists(),
+                "a collection wrote to the retained scan store after the fence"
+            );
+        } else {
+            assert_eq!(collection_outcome(&delivery), "baseline");
+            assert!(
+                scan_store(&scans)
+                    .join("git/refs/openkit/protection")
+                    .is_file(),
+                "the healthy control did not publish its protection ref"
+            );
+        }
+        drop(coordinator);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn paused_registered_collect_prunes_before_the_marker_and_the_report() {
+    let label = "collect-in-flight";
+    let root = fresh_root(label);
+    let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
+    fs::write(worktree.join("note.txt"), b"worker bytes").unwrap();
+    let scans = coordinator.collection_scan_root().to_path_buf();
+    // Only the prune of this collection removes this unreachable loose object.
+    let unreachable = Arc::new(Mutex::new(None::<PathBuf>));
+    let pruned = {
+        let unreachable = unreachable.clone();
+        move || {
+            let unreachable = unreachable.lock().unwrap();
+            unreachable.as_ref().is_some_and(|object| !object.exists())
+        }
+    };
+    let pruned_at_report = Arc::new(Mutex::new(None));
+    let at_report = {
+        let (pruned_at_report, pruned) = (pruned_at_report.clone(), pruned.clone());
+        Arc::new(move || *pruned_at_report.lock().unwrap() = Some(pruned()))
+    };
+    install_monitor(&mut coordinator, &root, Vec::new(), Some(at_report));
+    let in_flight = Arc::new(Mutex::new(None));
+    let pause = {
+        let in_flight = in_flight.clone();
+        let signal = coordinator.member_failure_signal();
+        let requester = coordinator.fixture_invalidation_requester();
+        let root = root.clone();
+        Box::new(move || {
+            let git = scan_store(&scans).join("git");
+            let source = root.join("unreachable");
+            fs::write(&source, b"unreachable").unwrap();
+            let written = Command::new("/usr/bin/git")
+                .arg("--git-dir")
+                .arg(&git)
+                .args(["hash-object", "-w"])
+                .arg(&source)
+                .output()
+                .unwrap();
+            let oid = String::from_utf8(written.stdout).unwrap();
+            let object = git.join("objects").join(&oid[..2]).join(oid[2..].trim());
+            assert!(object.is_file(), "the unreachable object was not written");
+            *unreachable.lock().unwrap() = Some(object);
+            *in_flight.lock().unwrap() = Some(observe_in_flight(&signal, &requester, &root));
+        })
+    };
+    pause_at_boundary("before-prune", pause);
+    let (request_id, input) = baseline_collection();
+    let delivery = execute_collect(&coordinator, &request_id, &input);
+    let seen = in_flight
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_else(|| panic!("{label}: the collection did not reach its prune"));
+    assert_fence_waited(label, &seen);
+    assert_eq!(
+        collection_outcome(&delivery),
+        "baseline",
+        "{label}: the registered collection did not run to its end"
+    );
+    assert!(pruned(), "{label}: the registered collection did not prune");
+    let report = joined_report(&mut coordinator, &root, label);
+    assert_eq!(
+        report["complete"], true,
+        "{label}: a drained write must leave a normal complete report"
+    );
+    assert_eq!(
+        *pruned_at_report.lock().unwrap(),
+        Some(true),
+        "{label}: the report was started before the registered collection pruned"
+    );
+    drop(coordinator);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// One retained association held by the original writer, with the real SDK client connected to the fixture Gateway peer.
+struct Original {
+    root: PathBuf,
+    coordinator: EpochCoordinator,
+    receiver: Arc<CreateGatewayFixture>,
+    record: serde_json::Value,
+    held: serde_json::Value,
+    _tls: ProviderTlsFixture,
+}
+
+impl Original {
+    async fn connect(label: &str, case: &'static str) -> Self {
+        let root = fresh_root(label);
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+        let (_, volume) =
+            stored_association(&coordinator.persistent_volumes, STORAGE_REF, ADDRESS, 1);
+        fs::write(volume.join("retained"), b"original bytes").unwrap();
+        let held = retained_binding_observation(coordinator.inspect_storage(STORAGE_REF, 1));
+        assert_eq!(held["state"], "attached");
+        coordinator.fixture_invalidation_reports(&root);
+        coordinator.fixture_image_probe("/usr/bin/true".into());
+        let tls = ProviderTlsFixture::new();
+        let mut record = origin_storage_record(coordinator.physical_epoch(), STORAGE_REF, 1);
+        record["providerGatewayRef"] = tls.gateway_ref.clone().into();
+        record["createPrincipalRef"] = tls.principal_ref.clone().into();
+        record["providerWorkspace"] = "original-workspace".into();
+        record["createDeadline"] = "2099-01-01T00:00:00Z".into();
+        let receiver = tls.receiver(case, Some(record.clone())).await;
+        let mut client = tls.provider("different-current-workspace");
+        tls.connect(&mut client, &receiver).await.unwrap();
+        client.provider_readiness().await.unwrap();
+        coordinator.fixture_bound_gateway(client);
+        Self {
+            root,
+            coordinator,
+            receiver: Arc::new(receiver),
+            record,
+            held,
+            _tls: tls,
+        }
+    }
+
+    /// Delivers the writable mounts through the real Create owner.
+    fn create(&mut self) -> Result<LifecycleEffectOutput, LifecycleEffectError> {
+        let placement = OriginalPlacement::from_record(&self.record).unwrap();
+        let request = LifecycleEffectRequest::new(
+            placement.create_operation,
+            placement.create_attempt,
+            ADDRESS,
+            LifecycleEffectKind::CreateSandbox,
+        );
+        self.coordinator.execute_lifecycle_effect(
+            &request,
+            Some(openshell_sdk::SandboxSpec {
+                name: Some(ADDRESS.into()),
+                image: Some("fixture-image".into()),
+                ..Default::default()
+            }),
+            Some(openshell_sdk::raw::proto::SandboxPolicy::default()),
+            Vec::new(),
+            None,
+            (
+                &placement,
+                Some(tokio::time::Instant::now() + Duration::from_secs(3)),
+            ),
+        )
+    }
+
+    /// Starts the original writer again through the real Carry owner.
+    fn carry(&mut self) -> Result<LifecycleEffectOutput, LifecycleEffectError> {
+        let mut record = self.record.clone();
+        record["providerNativeId"] = "native-id".into();
+        let placement = OriginalPlacement::from_record(&record).unwrap();
+        let request = LifecycleEffectRequest::new(
+            "original-open",
+            "fixture-integration-binding",
+            ADDRESS,
+            LifecycleEffectKind::OpenBridge,
+        );
+        self.coordinator.execute_lifecycle_effect(
+            &request,
+            None,
+            None,
+            Vec::new(),
+            Some(WorkerBootstrapRequest {
+                sandbox_id: "native-id".into(),
+                request_id: "original-open".into(),
+                sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                sandbox_binding_ref: "fixture-sandbox-binding".into(),
+            }),
+            (&placement, None),
+        )
+    }
+
+    /// Imports one valid empty file into the retained `turn-inputs` slot through the real import owner.
+    fn import(&mut self) -> Result<EffectCarriage, &'static str> {
+        let stage =
+            crate::file_transfer::FileStage::create(&self.root.join("import-staging"), 0, 0)
+                .unwrap();
+        let entry = ImportEntry::File {
+            executable: false,
+            file: stage.complete(None).unwrap(),
+        };
+        self.coordinator.import_reference(
+            &"a".repeat(64),
+            "turn-inputs",
+            Path::new("note.txt"),
+            &entry,
+        )
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.receiver
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect()
+    }
+
+    fn calls(&self, method: &str) -> usize {
+        self.methods()
+            .iter()
+            .filter(|called| called.as_str() == method)
+            .count()
+    }
+
+    /// Requires the original writer, its retained bytes and the absence of any Delete.
+    fn assert_writer_held(&self, label: &str) {
+        assert_eq!(
+            retained_binding_observation(self.coordinator.inspect_storage(STORAGE_REF, 1)),
+            self.held,
+            "{label}: the original writer was released"
+        );
+        assert_eq!(
+            self.receiver.delete_arrivals(),
+            0,
+            "{label}: a Delete was sent"
+        );
+    }
+
+    /// Ends the peer, drops the coordinator and requires the same writer after reopen.
+    fn close(self, label: &str) {
+        self.receiver.peer.abort();
+        drop(self.coordinator);
+        let reopened = test_store(&self.root.join("volumes"));
+        assert_eq!(
+            retained_binding_observation(reopened.inspect(STORAGE_REF, 1)),
+            self.held,
+            "{label}: the original writer changed after reopen"
+        );
+        fs::remove_dir_all(self.root).unwrap();
+    }
+}
+
+fn sdk_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Runs `call` on this thread. A controller waits until `method` reached the peer, fails the real monitor, observes it while the call stays in flight, and then runs `release`.
+fn in_flight_sdk_call<T>(
+    original: &mut Original,
+    method: &'static str,
+    release: impl FnOnce(&CreateGatewayFixture) + Send + 'static,
+    call: impl FnOnce(&mut Original) -> T,
+) -> (T, InFlight) {
+    let before = original.calls(method);
+    let receiver = original.receiver.clone();
+    let signal = original.coordinator.member_failure_signal();
+    let requester = original.coordinator.fixture_invalidation_requester();
+    let root = original.root.clone();
+    let controller = std::thread::spawn(move || {
+        let arrived = wait_until(Duration::from_secs(10), || {
+            let calls = receiver.calls.lock().unwrap();
+            calls.iter().filter(|(called, _)| called == method).count() > before
+        });
+        if !arrived {
+            receiver.peer.abort();
+            panic!("{method} did not reach the Gateway peer");
+        }
+        let seen = observe_in_flight(&signal, &requester, &root);
+        release(&receiver);
+        seen
+    });
+    let outcome = call(original);
+    (outcome, controller.join().expect("in-flight controller"))
+}
+
+#[test]
+fn import_after_fence_submits_nothing_and_healthy_import_submits_once() {
+    on_create_fixture_stack(|| {
+        sdk_runtime().block_on(async {
+            for fenced in [true, false] {
+                let mut original = Original::connect("import-order", "incarnation-owned").await;
+                assert!(original.create().is_ok());
+                let before = retained_bytes(&original.root);
+                if fenced {
+                    fence_first(&mut original.coordinator, &original.root);
+                }
+                // The peer holds the receipt of a submitted import until this release. Release it in both cases: an import that is submitted after the fence then returns and fails the assertions below.
+                original.receiver.release_exec_receipt(EMPTY_FILE_RECEIPT);
+                let outcome = original.import();
+                if fenced {
+                    assert_eq!(outcome.err(), Some("reference.import failed or unknown"));
+                    assert_eq!(
+                        original.calls("ExecSandboxInteractive"),
+                        0,
+                        "an import was submitted to the SDK after the fence"
+                    );
+                    assert_eq!(retained_bytes(&original.root), before);
+                } else {
+                    assert!(
+                        outcome.is_ok(),
+                        "the healthy control did not settle its import"
+                    );
+                    assert_eq!(original.calls("ExecSandboxInteractive"), 1);
+                }
+                original.assert_writer_held("import-order");
+                original.close("import-order");
+            }
+        });
+    });
+}
+
+#[test]
+fn create_delivery_after_fence_submits_nothing_and_healthy_create_submits() {
+    on_create_fixture_stack(|| {
+        sdk_runtime().block_on(async {
+            for fenced in [true, false] {
+                let mut original = Original::connect("create-order", "incarnation-owned").await;
+                let before = original.methods();
+                if fenced {
+                    fence_first(&mut original.coordinator, &original.root);
+                }
+                let outcome = original.create();
+                if fenced {
+                    assert!(matches!(
+                        outcome,
+                        Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                    ));
+                    assert_eq!(
+                        original.methods(),
+                        before,
+                        "Create reached the SDK after the fence"
+                    );
+                    assert!(original.coordinator.current_sandbox.is_none());
+                } else {
+                    assert!(outcome.is_ok());
+                    assert_eq!(original.calls("CreateSandbox"), 1);
+                }
+                original.assert_writer_held("create-order");
+                original.close("create-order");
+            }
+        });
+    });
+}
+
+#[test]
+fn carry_delivery_after_fence_submits_nothing_and_healthy_carry_reaches_start() {
+    on_create_fixture_stack(|| {
+        sdk_runtime().block_on(async {
+            for fenced in [true, false] {
+                let mut original =
+                    Original::connect("carry-order", "incarnation-carry-start-unavailable").await;
+                assert!(original.create().is_ok());
+                let before = original.methods();
+                if fenced {
+                    fence_first(&mut original.coordinator, &original.root);
+                }
+                let outcome = original.carry();
+                if fenced {
+                    assert!(matches!(
+                        outcome,
+                        Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                    ));
+                    assert_eq!(
+                        original.methods(),
+                        before,
+                        "Carry reached the SDK after the fence"
+                    );
+                } else {
+                    // The fixture refuses the Start, which is the same boundary the fenced case must not reach.
+                    assert!(outcome.is_err());
+                    assert_eq!(original.calls("ExecSandbox"), 1);
+                }
+                original.assert_writer_held("carry-order");
+                original.close("carry-order");
+            }
+        });
+    });
+}
+
+#[test]
+fn held_create_and_carry_delivery_keep_the_marker_and_the_report_waiting() {
+    on_create_fixture_stack(|| {
+        sdk_runtime().block_on(async {
+            for (label, case, method) in [
+                (
+                    "create-in-flight",
+                    "incarnation-create-held",
+                    "CreateSandbox",
+                ),
+                (
+                    "carry-in-flight",
+                    "incarnation-carry-start-held",
+                    "ExecSandbox",
+                ),
+            ] {
+                let mut original = Original::connect(label, case).await;
+                if method == "ExecSandbox" {
+                    assert!(original.create().is_ok());
+                }
+                let (outcome, seen) = in_flight_sdk_call(
+                    &mut original,
+                    method,
+                    |receiver| receiver.peer.abort(),
+                    |original| {
+                        if method == "CreateSandbox" {
+                            original.create()
+                        } else {
+                            original.carry()
+                        }
+                    },
+                );
+                assert_fence_waited(label, &seen);
+                assert!(
+                    outcome.is_err(),
+                    "{label}: a delivery that lost its reply published success"
+                );
+                joined_report(&mut original.coordinator, &original.root, label);
+                original.assert_writer_held(label);
+                original.close(label);
+            }
+        });
+    });
+}
+
+#[test]
+fn accepted_import_with_normal_receipt_ends_before_the_marker_and_the_report() {
+    on_create_fixture_stack(|| {
+        sdk_runtime().block_on(async {
+            let label = "import-receipt";
+            let mut original = Original::connect(label, "incarnation-owned").await;
+            let receipt_sent = Arc::new(AtomicBool::new(false));
+            let receipt_at_report = Arc::new(Mutex::new(None));
+            let at_report = {
+                let (sent, seen) = (receipt_sent.clone(), receipt_at_report.clone());
+                Arc::new(move || *seen.lock().unwrap() = Some(sent.load(Ordering::SeqCst)))
+            };
+            install_monitor(
+                &mut original.coordinator,
+                &original.root,
+                Vec::new(),
+                Some(at_report),
+            );
+            assert!(original.create().is_ok());
+            let (outcome, seen) = in_flight_sdk_call(
+                &mut original,
+                "ExecSandboxInteractive",
+                move |receiver| {
+                    receipt_sent.store(true, Ordering::SeqCst);
+                    receiver.release_exec_receipt(EMPTY_FILE_RECEIPT);
+                },
+                Original::import,
+            );
+            assert_fence_waited(label, &seen);
+            assert!(
+                outcome.is_ok(),
+                "{label}: an import with its exact terminal receipt did not settle"
+            );
+            let report = joined_report(&mut original.coordinator, &original.root, label);
+            assert_eq!(report["complete"], true);
+            assert_eq!(
+                *receipt_at_report.lock().unwrap(),
+                Some(true),
+                "{label}: the report was started before the terminal receipt"
+            );
+            assert_eq!(original.calls("ExecSandboxInteractive"), 1);
+            original.assert_writer_held(label);
+            original.close(label);
+        });
+    });
+}
+
+#[test]
+fn accepted_import_with_lost_receipt_stays_unknown_and_keeps_the_writer() {
+    on_create_fixture_stack(|| {
+        sdk_runtime().block_on(async {
+            let label = "import-lost-receipt";
+            let mut original = Original::connect(label, "incarnation-owned").await;
+            assert!(original.create().is_ok());
+            let before = retained_bytes(&original.root);
+            let receiver = original.receiver.clone();
+            let controller = std::thread::spawn(move || {
+                let accepted = wait_until(Duration::from_secs(10), || {
+                    let calls = receiver.calls.lock().unwrap();
+                    calls
+                        .iter()
+                        .any(|(called, _)| called == "ExecSandboxInteractive")
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                let disconnected = Instant::now();
+                receiver.peer.abort();
+                (accepted, disconnected)
+            });
+            let outcome = original.import();
+            let returned = Instant::now();
+            let (accepted, disconnected) = controller.join().unwrap();
+            assert!(accepted, "the SDK did not accept the import");
+            assert_eq!(
+                outcome.err(),
+                Some("reference.import failed or unknown"),
+                "a lost terminal receipt must stay unknown"
+            );
+            // The holder ends its registration before it joins the monitor. A holder that waited for itself would return only after the one-second drain limit.
+            assert!(
+                returned.duration_since(disconnected) < Duration::from_millis(800),
+                "the import holder waited for its own registration"
+            );
+            assert!(original.root.join("fence-started").exists());
+            assert_eq!(read_reports(&original.root).len(), 1);
+            assert_eq!(
+                original.calls("ExecSandboxInteractive"),
+                1,
+                "an unknown import was sent again"
+            );
+            original.assert_writer_held(label);
+            assert!(
+                original.coordinator.current_sandbox.is_some(),
+                "the original Sandbox was dropped"
+            );
+            // No later owner call of this Epoch may send again or take the writer over.
+            assert!(original.import().is_err());
+            assert_eq!(
+                original
+                    .coordinator
+                    .settle_definite_sandbox_deletion(ADDRESS),
+                Err(EpochFault::IdentityMismatch)
+            );
+            assert_eq!(original.calls("ExecSandboxInteractive"), 1);
+            assert_eq!(read_reports(&original.root).len(), 1);
+            original.assert_writer_held(label);
+            assert_eq!(retained_bytes(&original.root), before);
+            original.close(label);
+        });
+    });
+}
+
+/// Holds only the evidence worker, so the test can observe the shared fence deadline.
+#[derive(Default)]
+struct ExportGate {
+    attempts: AtomicUsize,
+    released: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl ExportGate {
+    fn block(&self) {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.changed.wait(released).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+}
+
+#[test]
+fn blocked_import_receipt_gets_one_report_attempt_and_the_shared_deadline() {
+    on_create_fixture_stack(|| {
+        sdk_runtime().block_on(async {
+            let label = "import-blocked-receipt";
+            let mut original = Original::connect(label, "incarnation-owned").await;
+            let gate = Arc::new(ExportGate::default());
+            let member = Command::new("sleep").arg("600").spawn().unwrap();
+            let pid = member.id();
+            let held_export = gate.clone();
+            install_monitor(
+                &mut original.coordinator,
+                &original.root,
+                vec![member],
+                Some(Arc::new(move || held_export.block())),
+            );
+            assert!(original.create().is_ok());
+            let receiver = original.receiver.clone();
+            let signal = original.coordinator.member_failure_signal();
+            let requester = original.coordinator.fixture_invalidation_requester();
+            let marker = original.root.join("fence-started");
+            let observed_gate = gate.clone();
+            let observed_marker = marker.clone();
+            let controller = std::thread::spawn(move || {
+                let accepted = wait_until(Duration::from_secs(10), || {
+                    let calls = receiver.calls.lock().unwrap();
+                    calls
+                        .iter()
+                        .any(|(called, _)| called == "ExecSandboxInteractive")
+                });
+                requester
+                    .send(Some(EpochFault::IdentityMismatch))
+                    .expect("live monitor");
+                let flagged = wait_until(FLAG_LIMIT, || signal.is_failed());
+                let failed = Instant::now();
+                let failed_wall = SystemTime::now();
+                std::thread::sleep(HELD);
+                let marker_while_draining = observed_marker.exists();
+                let attempts_while_draining = observed_gate.attempts.load(Ordering::SeqCst);
+                let reaped = wait_until(Duration::from_secs(8), || {
+                    !Path::new(&format!("/proc/{pid}")).exists()
+                });
+                let fenced_after = failed.elapsed();
+                let attempts_at_fence = observed_gate.attempts.load(Ordering::SeqCst);
+                // Member termination ends the Gateway in production. Here the peer ends the held call.
+                receiver.peer.abort();
+                (
+                    accepted && flagged,
+                    failed_wall,
+                    marker_while_draining,
+                    attempts_while_draining,
+                    reaped,
+                    fenced_after,
+                    attempts_at_fence,
+                )
+            });
+            let outcome = original.import();
+            let (
+                failed_in_flight,
+                failed_wall,
+                marker_while_draining,
+                attempts_while_draining,
+                reaped,
+                fenced_after,
+                attempts_at_fence,
+            ) = controller.join().unwrap();
+            assert!(
+                failed_in_flight,
+                "the monitor did not fail while the import was in flight"
+            );
+            assert!(
+                !marker_while_draining && attempts_while_draining == 0,
+                "the marker or the report did not wait for the registered import"
+            );
+            assert!(reaped, "the members did not enter termination");
+            assert_eq!(
+                attempts_at_fence, 1,
+                "a drain that reached its limit must still try one report before termination"
+            );
+            assert!(
+                fenced_after >= Duration::from_millis(1500)
+                    && fenced_after < Duration::from_millis(2700),
+                "the members were terminated {fenced_after:?} after the first failure, not at the shared two-second deadline"
+            );
+            assert_eq!(
+                outcome.err(),
+                Some("reference.import failed or unknown"),
+                "an import without its terminal receipt published success"
+            );
+            let recorded = UNIX_EPOCH
+                + Duration::from_nanos(fs::read_to_string(&marker).unwrap().parse().unwrap());
+            assert!(
+                recorded <= failed_wall + Duration::from_millis(250),
+                "the marker does not record the first failure time"
+            );
+            gate.release();
+            assert!(
+                wait_until(Duration::from_secs(5), || report_count(&original.root) == 1),
+                "the held export wrote no report"
+            );
+            let complete = || {
+                fs::read_dir(original.root.join("reports"))
+                    .unwrap()
+                    .filter_map(|entry| fs::read(entry.unwrap().path()).ok())
+                    .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .map(|report| report["complete"].clone())
+                    .next()
+            };
+            assert!(wait_until(Duration::from_secs(5), || complete().is_some()));
+            assert_eq!(
+                complete(),
+                Some(serde_json::Value::Bool(false)),
+                "a report that passed the shared deadline claimed completeness"
+            );
+            // A later fence request replays neither the report nor the budget.
+            original.coordinator.monitor.fence(EpochFault::IdentityMismatch);
+            assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(report_count(&original.root), 1);
+            assert_eq!(original.calls("ExecSandboxInteractive"), 1);
+            original.assert_writer_held(label);
+            original.close(label);
+        });
+    });
+}
+
+/// A complete Core `sandbox.create` command that reattaches the detached association at generation 2, with the real SDK client connected to the fixture Gateway peer.
+async fn original_create_command(
+    coordinator: &mut EpochCoordinator,
+    tls: &ProviderTlsFixture,
+) -> (
+    crate::nanocore_session::PolledEffectCommand,
+    CreateGatewayFixture,
+) {
+    let layout = stored_layout();
+    let payload = serde_json::json!({
+        "backendSessionId": "nh-0123456789abcdef-0123456789abcdef",
+        "packageSnapshotId": "original-package",
+        "leaseId": "attempt_019af584-1234-7abc-8123-456789abcdef",
+        "imageDigest": format!("sha256:{}", "a".repeat(64)),
+        "credentialBindings": [], "environment": {},
+        "policyIntent": {"additionalFilesystemGrants": [], "additionalNetworkEndpoints": []},
+        "storage": {
+            "storageRef": STORAGE_REF, "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+            "attachmentGeneration": 2, "layoutDigest": layout.layout_digest(),
+            "targets": [{"target": "/workspace", "volumeRef": format!("{STORAGE_REF}-volume")}],
+        },
+    });
+    // The keys are ASCII and the numbers are safe integers, so these bytes equal Core's canonical payload.
+    let digest = format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).unwrap())
+    );
+    let request_id = "a".repeat(64);
+    let mut record = origin_storage_record(coordinator.physical_epoch(), STORAGE_REF, 2);
+    record["createPayloadDigest"] = digest.into();
+    record["createOperationId"] = request_id.clone().into();
+    record["providerGatewayRef"] = tls.gateway_ref.clone().into();
+    record["createPrincipalRef"] = tls.principal_ref.clone().into();
+    record["createDeadline"] = "2099-01-01T00:00:00Z".into();
+    let receiver = tls
+        .receiver("incarnation-owned", Some(record.clone()))
+        .await;
+    let mut client = tls.provider("default");
+    tls.connect(&mut client, &receiver).await.unwrap();
+    client.provider_readiness().await.unwrap();
+    coordinator.fixture_bound_gateway(client);
+    coordinator.fixture_storage_layout = Some(layout);
+    let mut input = payload;
+    input["requestId"] = request_id.clone().into();
+    input["placement"] = record;
+    let command = crate::nanocore_session::PolledEffectCommand {
+        kind: RuntimeEffectKind::CreateSandbox,
+        request_id,
+        input,
+        file_data: None,
+        admission_failure: None,
+        trace_context: opentelemetry::Context::new(),
+    };
+    (command, receiver)
+}
+
+/// The session loop runs an effect, asks the liveness checkpoint, and only then classifies the effect result. This test runs the first two steps with the real owners. The storage refusal text is one that the classification reports as a definite Create failure, so the checkpoint must return the member fault while the fence is still in progress.
+#[test]
+fn create_refused_inside_the_fence_gets_the_member_fault_before_any_result() {
+    on_create_fixture_stack(|| {
+        sdk_runtime().block_on(async {
+            for fenced in [true, false] {
+                let label = "create-refused-in-fence";
+                let root = fresh_root(label);
+                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
+                detached_association(&mut coordinator, ADDRESS);
+                let tls = ProviderTlsFixture::new();
+                let (mut command, receiver) =
+                    original_create_command(&mut coordinator, &tls).await;
+                let creates = || {
+                    let calls = receiver.calls.lock().unwrap();
+                    calls
+                        .iter()
+                        .filter(|(method, _)| method == "CreateSandbox")
+                        .count()
+                };
+                let gate = Arc::new(ExportGate::default());
+                let held_export = gate.clone();
+                install_monitor(
+                    &mut coordinator,
+                    &root,
+                    Vec::new(),
+                    Some(Arc::new(move || held_export.block())),
+                );
+                if !fenced {
+                    // The same command is a valid Create while the Epoch is healthy.
+                    let executed = crate::execute_effect_command(&mut coordinator, &mut command);
+                    assert!(executed.is_ok(), "{label}: the healthy control was refused");
+                    assert_eq!(coordinator.check_member_liveness(), Ok(()));
+                    assert_eq!(creates(), 1);
+                    assert_eq!(
+                        coordinator.inspect_storage(STORAGE_REF, 2)["state"],
+                        "attached"
+                    );
+                } else {
+                    let signal = coordinator.member_failure_signal();
+                    coordinator
+                        .fixture_invalidation_requester()
+                        .send(Some(EpochFault::MemberExited(None)))
+                        .expect("live monitor");
+                    assert!(wait_until(FLAG_LIMIT, || signal.is_failed()));
+                    // The monitor has decided the failure. It cannot end its fence before the gate opens.
+                    assert!(
+                        wait_until(Duration::from_secs(2), || {
+                            gate.attempts.load(Ordering::SeqCst) == 1
+                        }),
+                        "{label}: the monitor did not reach its report"
+                    );
+                    let before = retained_bytes(&root);
+                    let executed = crate::execute_effect_command(&mut coordinator, &mut command);
+                    assert_eq!(executed.err(), Some(REFUSED), "{label}");
+                    assert_eq!(creates(), 0, "{label}: a Create was submitted after the fence");
+                    assert_eq!(
+                        retained_bytes(&root),
+                        before,
+                        "{label}: a write reached retained storage after the fence"
+                    );
+                    assert_eq!(
+                        report_count(&root),
+                        0,
+                        "{label}: the fence ended before the checkpoint was asked"
+                    );
+                    let opener = {
+                        let gate = gate.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(HELD);
+                            gate.release();
+                        })
+                    };
+                    let liveness = coordinator.check_member_liveness();
+                    opener.join().unwrap();
+                    assert_eq!(
+                        liveness,
+                        Err(EpochFault::MemberExited(None)),
+                        "{label}: a Create that the failed Epoch refused passed the liveness checkpoint, so its refusal would be published as a definite failure"
+                    );
+                    assert!(
+                        coordinator.monitor.worker.is_none() && report_count(&root) == 1,
+                        "{label}: the checkpoint returned before the fence ended"
+                    );
+                    assert_eq!(
+                        coordinator.inspect_storage(STORAGE_REF, 1)["state"],
+                        "available"
+                    );
+                }
+                gate.release();
+                receiver.peer.abort();
+                drop(coordinator);
+                fs::remove_dir_all(root).unwrap();
+            }
+        });
+    });
+}

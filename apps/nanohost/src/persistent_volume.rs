@@ -204,6 +204,9 @@ pub struct PersistentVolumeStore {
     root: PathBuf,
     docker_socket: PathBuf,
     owner_uid: u32,
+    /// Runs in a fixture at the last point before a retained write of this owner.
+    #[cfg(test)]
+    pub(crate) fixture_before_write: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl PersistentVolumeStore {
@@ -232,7 +235,17 @@ impl PersistentVolumeStore {
             root,
             docker_socket,
             owner_uid,
+            #[cfg(test)]
+            fixture_before_write: None,
         })
+    }
+
+    /// Lets a fixture pause or observe at the last point before a retained write.
+    #[cfg(test)]
+    fn fixture_write_boundary(&self) {
+        if let Some(hook) = &self.fixture_before_write {
+            hook();
+        }
     }
 
     /// Resolves only the currently admitted association; never discovers or repairs storage.
@@ -537,6 +550,8 @@ impl PersistentVolumeStore {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let (leaf, parents) = components.split_last().ok_or(invalid)?;
+            #[cfg(test)]
+            self.fixture_write_boundary();
             for parent in parents {
                 let created =
                     unsafe { libc::mkdirat(directory.as_raw_fd(), parent.as_ptr(), 0o700) } == 0;
@@ -712,6 +727,8 @@ impl PersistentVolumeStore {
             {
                 return json!({"storageRef": storage_ref, "state": "retained"});
             }
+            #[cfg(test)]
+            self.fixture_write_boundary();
             if fs::rename(&association, &tomb).is_err() {
                 return json!({"storageRef": storage_ref, "state": "retained"});
             }
@@ -722,6 +739,8 @@ impl PersistentVolumeStore {
                 return json!({"storageRef": storage_ref, "state": "unknown"});
             }
         }
+        #[cfg(test)]
+        self.fixture_write_boundary();
         let state = if fs::remove_dir_all(&tomb).is_ok()
             && File::open(&self.root)
                 .and_then(|directory| directory.sync_all())
@@ -875,6 +894,8 @@ impl PersistentVolumeStore {
         verify_private_directory(association, self.owner_uid)
             .map_err(|_| "persistent storage association identity invalid")?;
         let bytes = encode_metadata(metadata)?;
+        #[cfg(test)]
+        self.fixture_write_boundary();
         let temporary = association.join(".identity.tmp");
         if temporary.exists() {
             let stale = fs::symlink_metadata(&temporary)
@@ -3452,6 +3473,7 @@ pub(crate) mod tests {
             root: root.clone(),
             docker_socket: PathBuf::from("/missing"),
             owner_uid: foreign_uid,
+            fixture_before_write: None,
         };
         let layout = ImageStorageLayout {
             release_identity: Value::Null,

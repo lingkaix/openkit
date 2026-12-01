@@ -3107,9 +3107,17 @@ pub(crate) mod tests {
         observation: std::sync::Arc<std::sync::atomic::AtomicU8>,
         delete_reply: std::sync::Arc<tokio::sync::Notify>,
         readback: std::sync::Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
+        exec_receipt: Arc<(Mutex<Vec<u8>>, tokio::sync::Notify)>,
     }
 
     impl CreateGatewayFixture {
+        /// Releases the held terminal receipt of one interactive helper call: this stdout, Exit zero and a clean end.
+        /// The fixture admits that call and then holds its receipt until this release or until the peer is aborted.
+        pub(crate) fn release_exec_receipt(&self, stdout: &[u8]) {
+            *self.exec_receipt.0.lock().unwrap() = stdout.to_vec();
+            self.exec_receipt.1.notify_one();
+        }
+
         /// Counts all Delete RPC arrivals, including requests the fixture rejects before recording their payload.
         pub(crate) fn delete_arrivals(&self) -> usize {
             self.delete_arrivals
@@ -3435,6 +3443,8 @@ pub(crate) mod tests {
         let selected_principal = peer_client_principal.clone();
         let delete_arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let arriving_deletes = delete_arrivals.clone();
+        let exec_receipt = Arc::new((Mutex::new(Vec::new()), tokio::sync::Notify::new()));
+        let held_exec_receipt = exec_receipt.clone();
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let socket: Box<dyn FixtureGatewayIo> = if let Some(config) = tls {
@@ -3478,8 +3488,39 @@ pub(crate) mod tests {
                         let observation = visible.clone();
                         let delete_reply = release_deletion.clone();
                         let readback = held_readback.clone();
+                        let exec_receipt = held_exec_receipt.clone();
                         handlers.spawn(async move {
                             let mut body = request.into_body();
+                            if method == "ExecSandboxInteractive" {
+                                // The client keeps its request stream open through settlement, so read only the Start frame.
+                                let mut bytes = Vec::new();
+                                while bytes.len() < 5 || bytes.len() < 5 + u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize {
+                                    let chunk = body.data().await.unwrap().unwrap();
+                                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                                    bytes.extend_from_slice(&chunk);
+                                }
+                                let mut stream = respond.send_response(http::Response::builder().status(200)
+                                    .header("content-type", "application/grpc").body(()).unwrap(), false).unwrap();
+                                // Record the admitted call, then hold its terminal receipt.
+                                observed.lock().unwrap().push((method, bytes));
+                                exec_receipt.1.notified().await;
+                                let stdout = exec_receipt.0.lock().unwrap().clone();
+                                // Pinned ExecSandboxEvent.stdout(1).data(1), then ExecSandboxEvent.exit(3) with the default exit_code zero.
+                                for payload in [fixture_proto_field(0x0a, &fixture_proto_field(0x0a, &stdout)), vec![0x1a, 0]] {
+                                    let mut frame = vec![0];
+                                    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                    frame.extend(payload);
+                                    stream.send_data(bytes::Bytes::from(frame), false).unwrap();
+                                }
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                stream.send_trailers(trailers).unwrap();
+                                // The client ends its request stream only after it has settled the response.
+                                while let Some(Ok(chunk)) = body.data().await {
+                                    let _ = body.flow_control().release_capacity(chunk.len());
+                                }
+                                return;
+                            }
                             if method == "ForwardTcp" && case.starts_with("incarnation-carry") {
                                 fixture_forward_carrier(body, respond, observed, original.unwrap()).await;
                                 return;
@@ -3700,6 +3741,7 @@ pub(crate) mod tests {
             observation,
             delete_reply,
             readback,
+            exec_receipt,
         }
     }
 

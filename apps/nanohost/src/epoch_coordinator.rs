@@ -15,7 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1397,16 +1397,47 @@ pub struct EpochCoordinator {
 
 /// Wakes the outer session when the member monitor has decided to fence.
 ///
-/// `commit_gate` covers only the failure flag and the consumption epoch. Marker
-/// removal stays outside it: a stalled unlink must not delay `fail` or the
-/// export-before-fence that follows. A consumption that began on an older epoch
-/// is discarded after the unlink, and the caller restores the marker.
+/// `commit_gate` covers only the failure flag, the consumption epoch and the count of registered writes. Marker removal stays outside it: a stalled unlink must not delay `fail` or the export-before-fence that follows. A consumption that began on an older epoch is discarded after the unlink, and the caller restores the marker.
+///
+/// The same gate orders `fail` against every Epoch-initiated persistent write and every delivery of write authority. [`Self::register_write`] and `fail` decide which came first. If `fail` came first, the write does not start. If the write came first, the monitor waits for its end before the fence-started marker and the report. Only memory changes while the gate is held; the writes and the wait for them run outside it.
 #[derive(Clone)]
 pub(crate) struct MemberFailureSignal {
     failed: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     notify: Arc<tokio::sync::Notify>,
-    commit_gate: Arc<Mutex<()>>,
+    /// Guards the number of registered writes that have not ended.
+    commit_gate: Arc<Mutex<usize>>,
+    writes_ended: Arc<Condvar>,
+}
+
+/// Part of the shared [`EXPORT_TIMEOUT`] budget that registered writes may use to end.
+///
+/// The budget starts at the first failure and is never restarted. The remaining part stays with the marker and the report.
+const WRITE_DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
+/// One registered Epoch-initiated write that `fail` did not precede.
+///
+/// The owner operation holds it across all of its writes, child work and failure cleanup, and ends it by drop. An SDK-carried write ends only at its terminal receipt or at the loss of that receipt. A lost receipt leaves the remote result unknown: the holder then enters the fence, which stops the members and never releases the original writer.
+///
+/// The holder must drop it before it calls `settle` or `fence`. Those calls join the monitor, and the monitor waits for this registration.
+#[must_use = "the registration ends when this value drops"]
+pub(crate) struct EpochWrite {
+    signal: MemberFailureSignal,
+}
+
+impl Drop for EpochWrite {
+    /// Ends the registration and wakes the monitor when it was the last one.
+    fn drop(&mut self) {
+        let mut writes = self
+            .signal
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *writes -= 1;
+        if *writes == 0 {
+            self.signal.writes_ended.notify_all();
+        }
+    }
 }
 
 impl MemberFailureSignal {
@@ -1415,10 +1446,12 @@ impl MemberFailureSignal {
             failed: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(tokio::sync::Notify::new()),
-            commit_gate: Arc::new(Mutex::new(())),
+            commit_gate: Arc::new(Mutex::new(0)),
+            writes_ended: Arc::new(Condvar::new()),
         }
     }
 
+    /// Publishes the failure, which closes new write registrations, and wakes the waiters.
     fn fail(&self) {
         {
             let _gate = self
@@ -1478,6 +1511,44 @@ impl MemberFailureSignal {
             return Err(());
         }
         Ok(commit())
+    }
+
+    /// Admits one Epoch-initiated persistent write, or one delivery of write authority, only while the monitor has not published failure.
+    ///
+    /// `Err(())` means `fail` came first: the caller must not write and must not submit to the SDK.
+    pub(crate) fn register_write(&self) -> Result<EpochWrite, ()> {
+        let mut writes = self
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.is_failed() {
+            return Err(());
+        }
+        *writes += 1;
+        Ok(EpochWrite {
+            signal: self.clone(),
+        })
+    }
+
+    /// Waits until every registered write has ended, or until `deadline`.
+    ///
+    /// Reaching the deadline proves nothing about a write that is still registered. The caller continues with its fence and does not report a completed drain.
+    fn drain_writes(&self, deadline: Instant) {
+        let mut writes = self
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while *writes > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            writes = self
+                .writes_ended
+                .wait_timeout(writes, left)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
     }
 
     /// Resolves when [`Self::fail`] has run, including a failure that won the race
@@ -1818,6 +1889,7 @@ impl EpochMemberMonitor {
                     fence_started_path,
                     &observed_readiness,
                     inventory,
+                    Some(&worker_signal),
                 );
                 let _ = failure_tx.send(fault);
             }
@@ -1942,17 +2014,22 @@ impl EpochMemberMonitor {
     }
 
     /// Joins the existing fence before a completed local effect can publish its result.
+    ///
+    /// The Epoch counts as failed from the monitor's decision, not from the end of its fence. The fault event arrives only after the fence, so the failure signal is also read here. An effect that returns while the fence is in progress, for example a write that the failed Epoch refused, then publishes no result of its own: the caller gets the member fault.
     fn check_liveness(&mut self) -> Result<(), EpochFault> {
+        let unproved = || {
+            EpochFault::MemberExited(Some(MemberFailure::new(
+                MemberFailureSubject::Unknown,
+                MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
+            )))
+        };
         let fault = match self.member_failure.try_recv() {
             Ok(fault) => Some(fault),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Some(EpochFault::MemberExited(Some(MemberFailure::new(
-                    MemberFailureSubject::Unknown,
-                    MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
-                ))))
-            }
+            Err(mpsc::TryRecvError::Disconnected) => Some(unproved()),
             Err(mpsc::TryRecvError::Empty) => Self::watched_task_failure(&self.harness_tasks)
-                .map(|failure| EpochFault::MemberExited(Some(failure))),
+                .map(|failure| EpochFault::MemberExited(Some(failure)))
+                // The monitor sends its own fault when the join below returns.
+                .or_else(|| self.member_failure_signal.is_failed().then(unproved)),
         };
         if let Some(fault) = fault {
             self.fence(fault.clone());
@@ -2444,11 +2521,18 @@ impl EpochCoordinator {
     }
 
     /// Settles predecessor writers once, after the successor completes readiness.
+    ///
+    /// # Errors
+    ///
+    /// Refuses, with the proof and every writer kept, when this successor Epoch has already failed.
     pub(crate) fn release_renewed_writers(&mut self) -> Result<(), &'static str> {
         if let Some(proof) = &self.renewed_writer_proof {
-            if self.monitor.member_failure_signal.is_failed() {
-                return Err("epoch writer renewal readiness unproved");
-            }
+            // The successor registers in its own Epoch. The renewal proof stays the release authority.
+            let _write = self
+                .monitor
+                .member_failure_signal
+                .register_write()
+                .map_err(|()| "epoch writer renewal readiness unproved")?;
             self.persistent_volumes.release_writer(proof)?;
             self.renewed_writer_proof = None;
         }
@@ -2674,15 +2758,31 @@ impl EpochCoordinator {
         })
     }
 
-    /// Proves that this accepted command still belongs to an unfenced Epoch before a retained write.
-    fn require_live_epoch_for_storage_write(&self) -> Result<(), &'static str> {
-        if self.monitor.member_failure_signal.observed_failed() {
-            return Err("sandbox original storage binding refused");
+    /// Reads the image facts that Create preparation uses; a fixture substitutes only this observation.
+    fn inspect_storage_layout(
+        &self,
+        image_digest: &str,
+    ) -> Result<crate::persistent_volume::ImageStorageLayout, &'static str> {
+        #[cfg(test)]
+        if let Some(layout) = &self.fixture_storage_layout {
+            return Ok(layout.clone());
         }
-        Ok(())
+        self.persistent_volumes.inspect_image(image_digest)
+    }
+
+    /// Registers one retained write of this accepted command, unless its Epoch has already failed.
+    fn register_storage_write(&self) -> Result<EpochWrite, &'static str> {
+        self.monitor
+            .member_failure_signal
+            .register_write()
+            .map_err(|()| "sandbox original storage binding refused")
     }
 
     /// Verifies the selected image and prepares one exact retained attachment.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a changed original binding. Refuses before the first retained write when this Epoch has failed.
     pub fn prepare_storage(
         &mut self,
         sandbox_id: &str,
@@ -2702,16 +2802,9 @@ impl EpochCoordinator {
         if let Some(error) = self.fixture_storage_failure {
             return Err(error);
         }
-        let inspect_image = || self.persistent_volumes.inspect_image(image_digest);
-        #[cfg(test)]
-        let inspect_image = || {
-            self.fixture_storage_layout
-                .clone()
-                .map_or_else(inspect_image, Ok)
-        };
-        let layout = inspect_image()?;
-        // Image inspection can outlive a fence on this same Epoch. Order attach admission after the monitor's decision sample.
-        self.require_live_epoch_for_storage_write()?;
+        let layout = self.inspect_storage_layout(image_digest)?;
+        // Image inspection can outlive a fence on this same Epoch. Register after it: the registration covers the association, seed extraction, failure cleanup, publication and metadata writes of this one attach.
+        let _write = self.register_storage_write()?;
         let mounts = self
             .persistent_volumes
             .attach(sandbox_id, request, &layout)?;
@@ -2735,6 +2828,10 @@ impl EpochCoordinator {
     }
 
     /// Prepares transient credential sources only after retained image seeding.
+    ///
+    /// # Errors
+    ///
+    /// Refuses before it creates a target inside a retained mount when this Epoch has failed.
     pub fn prepare_credentials(
         &mut self,
         sandbox_id: &str,
@@ -2748,8 +2845,9 @@ impl EpochCoordinator {
         if bindings.is_empty() {
             return Ok(());
         }
-        let layout = self.persistent_volumes.inspect_image(image_digest)?;
-        self.require_live_epoch_for_storage_write()?;
+        let layout = self.inspect_storage_layout(image_digest)?;
+        // The targets are directories and empty files created inside the retained mounts.
+        let _write = self.register_storage_write()?;
         let points = self
             .persistent_volumes
             .prepare_credential_targets(mounts, &bindings, layout.uid, layout.gid)?;
@@ -2810,12 +2908,17 @@ impl EpochCoordinator {
     }
 
     /// Purges one exact detached association through the local partial-removal fence.
+    ///
+    /// # Errors
+    ///
+    /// Refuses before the first rename or removal when this Epoch has failed.
     pub fn purge_storage(
         &mut self,
         storage_ref: &str,
         attachment_generation: u64,
     ) -> Result<serde_json::Value, &'static str> {
-        self.require_live_epoch_for_storage_write()?;
+        // One registration covers the rename, the removal of an existing tomb and the last directory sync.
+        let _write = self.register_storage_write()?;
         Ok(self
             .persistent_volumes
             .purge(storage_ref, attachment_generation))
@@ -2909,18 +3012,21 @@ impl EpochCoordinator {
     }
 
     /// Keep credentials and the retained writer held until the private daemon is empty.
+    /// A failed Epoch releases no writer: the release registers as a write of this Epoch first.
     fn complete_sandbox_cleanup(&mut self, name: &str) -> Result<(), EpochFault> {
         let physical = self
             .image_backend
             .prove_empty_containers(Instant::now() + Duration::from_secs(2));
         self.settle(physical)?;
         self.remove_credentials_after_absence()?;
-        if self.monitor.member_failure_signal.observed_failed() {
+        let Ok(write) = self.monitor.member_failure_signal.register_write() else {
             return self.settle(Err(EpochFault::IdentityMismatch));
-        }
+        };
         let released = self
             .persistent_volumes
             .release_writer(&WriterAbsenceProof(Some(name)));
+        // `settle` can join the monitor, and the monitor waits for this registration.
+        drop(write);
         self.settle(released.map_err(|_| EpochFault::IdentityMismatch))
     }
 
@@ -2994,6 +3100,7 @@ impl EpochCoordinator {
     /// # Errors
     ///
     /// Refuses changed local binding before contact. Unknown Create or Gateway-only Delete absence retains the writer and uses the existing whole-Epoch fence; neither result is a physical release receipt.
+    /// Create and Carry deliver write authority: after this Epoch has failed they submit nothing to the SDK.
     pub fn execute_lifecycle_effect(
         &mut self,
         request: &LifecycleEffectRequest,
@@ -3109,6 +3216,20 @@ impl EpochCoordinator {
         } else {
             tokio::time::Instant::now() + Duration::from_secs(120)
         };
+        // Create delivers the writable mounts to the provider, and Carry can start the original writer again. The registration covers that one SDK call. The running Worker stays under Epoch member termination and the original writer absence rule.
+        let write = if matches!(
+            request.kind(),
+            LifecycleEffectKind::CreateSandbox | LifecycleEffectKind::OpenBridge
+        ) {
+            let Ok(write) = self.monitor.member_failure_signal.register_write() else {
+                return self
+                    .settle(Err(EpochFault::IdentityMismatch))
+                    .map_err(Into::into);
+            };
+            Some(write)
+        } else {
+            None
+        };
         let (result, resource_summary) = tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
                 let client = &self.client;
@@ -3216,6 +3337,8 @@ impl EpochCoordinator {
                 }
             })
         });
+        // Every later `settle` can join the monitor, and the monitor waits for this registration.
+        drop(write);
         let result = match result {
             Err(fault) if request.kind() == LifecycleEffectKind::OpenBridge => {
                 // A received Start may still take effect after its response is lost.
@@ -3557,6 +3680,8 @@ impl EpochCoordinator {
     ///
     /// Returns a bounded failure after exact sandbox cleanup; an unproved delete
     /// fences the epoch through the existing lifecycle owner.
+    ///
+    /// After this Epoch has failed it submits nothing to the SDK. A submitted import without its exact terminal receipt stays unknown and is not sent again.
     pub fn import_reference(
         &mut self,
         request_id: &str,
@@ -3636,6 +3761,10 @@ impl EpochCoordinator {
             format!("{} {}\n", request.sha256, request.byte_length)
         };
         let mut acknowledgement = Vec::new();
+        // The helper writes into the Sandbox, where a slot can be a retained mount. Register before the SDK can start it. All slots of this entry share the one registration.
+        let Ok(write) = self.monitor.member_failure_signal.register_write() else {
+            return Err(self.cleanup_failed_reference_import(&sandbox.name));
+        };
         let result = tokio::task::block_in_place(|| {
             self.runtime.block_on(self.client.exec_sandbox_interactive(
                 &sandbox.name,
@@ -3647,6 +3776,8 @@ impl EpochCoordinator {
                 expected.len(),
             ))
         });
+        // The registration ends at the terminal receipt or at its loss, not at the SDK submit. A lost receipt leaves the helper result unknown: the failure arms below enter the fence and release no writer. Those arms join the monitor, and the monitor waits for this registration.
+        drop(write);
         match result {
             Ok(result) if result.exit_status == 0 && acknowledgement == expected.as_bytes() => {
                 let carriage = EffectCarriage::reference(
@@ -3858,7 +3989,7 @@ impl EpochCoordinator {
     ///
     /// # Errors
     ///
-    /// Returns the winning member fault after export-before-fence and sibling reap.
+    /// Returns the winning member fault after export-before-fence and sibling reap. A fence that the monitor has started and not ended is joined first, so a result from a failed Epoch is never published as a definite effect outcome.
     pub fn check_member_liveness(&mut self) -> Result<(), EpochFault> {
         self.monitor.check_liveness()
     }
@@ -3924,6 +4055,7 @@ fn fence_startup_failure(
         .enumerate()
         .map(|(index, child)| MemberInventory::pin(index, child))
         .collect();
+    // No coordinator exists before startup completes, so no write can be registered.
     fence_initiated(
         evidence,
         children,
@@ -3932,6 +4064,7 @@ fn fence_startup_failure(
         fence_started_path,
         readiness,
         inventory,
+        None,
     );
 }
 
@@ -3961,6 +4094,9 @@ pub(crate) fn fixture_startup_failure(
 }
 
 /// Starts exactly one bounded invalidation export before fencing owned children.
+///
+/// `writes` is the failed Epoch's signal. Its registered writes get at most [`WRITE_DRAIN_LIMIT`] to end before the marker and the report. That wait runs inside the one [`EXPORT_TIMEOUT`] budget, which starts once and is not restarted. If the wait reaches its limit, the marker still records the first failure time, the one report is still tried, and the members are terminated at the same hard bound. A write that is still registered then has no proved end.
+#[allow(clippy::too_many_arguments)] // Each argument is one distinct fact of this single fence owner.
 fn fence_initiated(
     evidence: &EpochEvidenceWriter,
     children: &mut [Child],
@@ -3969,6 +4105,7 @@ fn fence_initiated(
     fence_started_path: PathBuf,
     readiness: &AtomicU8,
     mut inventory: Vec<MemberInventory>,
+    writes: Option<&MemberFailureSignal>,
 ) {
     for (member, child) in inventory.iter_mut().zip(children.iter_mut()) {
         member.observe_status(child);
@@ -3976,11 +4113,15 @@ fn fence_initiated(
     let mut writer = evidence.clone();
     let fault = fault.clone();
     let readiness = ReadinessProof::report_value(readiness);
+    let writes = writes.cloned();
     let (completed_tx, completed_rx) = mpsc::sync_channel(1);
     let fence_started = SystemTime::now();
     let worker = catch_unwind(AssertUnwindSafe(|| {
         thread::spawn(move || {
             let started = Instant::now();
+            if let Some(writes) = &writes {
+                writes.drain_writes(started + WRITE_DRAIN_LIMIT);
+            }
             let _ = record_fence_started_at(&fence_started_path, fence_started);
             let mut fields = invalidation_report_fields(&fault);
             fields.push(("readiness", readiness));
@@ -4673,7 +4814,11 @@ fn terminate_children(children: &mut [Child]) {
 #[cfg(test)]
 mod tests {
     /// Supplies the owned v1 record, not a first-delivery grant.
-    fn origin_storage_record(epoch: &str, storage_ref: &str, generation: u64) -> serde_json::Value {
+    pub(super) fn origin_storage_record(
+        epoch: &str,
+        storage_ref: &str,
+        generation: u64,
+    ) -> serde_json::Value {
         serde_json::json!({
             "schemaVersion": 1,
             "sandboxRuntimeId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
@@ -4697,7 +4842,9 @@ mod tests {
     }
 
     /// Disk-free capacity is a live machine projection, not part of this operation's retained binding authority.
-    fn retained_binding_observation(mut inspection: serde_json::Value) -> serde_json::Value {
+    pub(super) fn retained_binding_observation(
+        mut inspection: serde_json::Value,
+    ) -> serde_json::Value {
         inspection.as_object_mut().unwrap().remove("capacity");
         inspection
     }
@@ -9299,3 +9446,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "epoch_write_order_tests.rs"]
+mod write_order_tests;
