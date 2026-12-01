@@ -127,7 +127,9 @@ fn names_below(directory: &Path) -> BTreeSet<PathBuf> {
     found
 }
 
-/// A delay of the fence at one scheduling point: `monitor-after-fail` or `evidence-worker-start`.
+/// One delay of the fence at one scheduling point, as if the kernel had descheduled the thread there.
+///
+/// The points are `failure-published` (the monitor, immediately after the failure is visible), `evidence-worker-start`, `drain-wait-armed` (the worker, between the computation of a drain wait and its start) and `termination-wait-armed` (the monitor, between the computation of a termination wait and its start).
 type ScheduleSkew = (&'static str, Duration);
 
 /// Installs the production monitor with fixture-owned paths and members.
@@ -155,8 +157,10 @@ fn install_skewed_monitor(
         evidence.before_export(hook);
     }
     if let Some((at, delay)) = skew {
+        // A wait loop reaches its point before every wait. The thread is descheduled one time only.
+        let descheduled = AtomicBool::new(false);
         evidence.schedule_point = Some(Arc::new(move |point| {
-            if point == at {
+            if point == at && !descheduled.swap(true, Ordering::SeqCst) {
                 std::thread::sleep(delay);
             }
         }));
@@ -1761,16 +1765,34 @@ fn blocked_import_receipt_keeps_the_shared_deadline_when_the_evidence_worker_sta
     );
 }
 
-/// The monitor resumes 950 ms after the failure. The marker time and the member termination must still be those of the failure.
+/// The monitor is descheduled for 950 ms immediately after the failure is visible to other threads. The marker time and the member termination must still be those of the failure: its time is taken before it is published.
 #[test]
 fn blocked_import_receipt_keeps_the_shared_deadline_when_the_monitor_resumes_late() {
     assert_blocked_import_receipt_keeps_the_shared_deadline(
         "import-blocked-receipt-late-monitor",
-        Some(("monitor-after-fail", Duration::from_millis(950))),
+        Some(("failure-published", Duration::from_millis(950))),
     );
 }
 
-/// Holds the terminal receipt of an accepted import past the whole budget and requires one report attempt, an incomplete report, the first failure time in the marker, and member termination at the one deadline that starts at the failure.
+/// The evidence worker is descheduled for 600 ms between the computation of a drain wait and its start. It resumes inside the first second, so the drain must still end at the end of that second.
+#[test]
+fn blocked_import_receipt_keeps_the_shared_deadline_when_the_drain_wait_starts_late() {
+    assert_blocked_import_receipt_keeps_the_shared_deadline(
+        "import-blocked-receipt-late-drain-wait",
+        Some(("drain-wait-armed", Duration::from_millis(600))),
+    );
+}
+
+/// The monitor is descheduled for 950 ms between the computation of a termination wait and its start. It resumes about one second before the deadline, so it must not wait for the time that was left before the pause.
+#[test]
+fn blocked_import_receipt_keeps_the_shared_deadline_when_the_termination_wait_starts_late() {
+    assert_blocked_import_receipt_keeps_the_shared_deadline(
+        "import-blocked-receipt-late-termination-wait",
+        Some(("termination-wait-armed", Duration::from_millis(950))),
+    );
+}
+
+/// Holds the terminal receipt of an accepted import past the whole budget and requires a write drain that ends with the first second, one report attempt, an incomplete report, the first failure time in the marker, and member termination at the one deadline that starts at the failure.
 fn assert_blocked_import_receipt_keeps_the_shared_deadline(
     label: &'static str,
     skew: Option<ScheduleSkew>,
@@ -1812,6 +1834,8 @@ fn assert_blocked_import_receipt_keeps_the_shared_deadline(
                 std::thread::sleep(HELD);
                 let marker_while_draining = observed_marker.exists();
                 let attempts_while_draining = observed_gate.attempts.load(Ordering::SeqCst);
+                let _ = wait_until(Duration::from_secs(3), || observed_marker.exists());
+                let drained_after = failed.elapsed();
                 let reaped = wait_until(Duration::from_secs(8), || {
                     !Path::new(&format!("/proc/{pid}")).exists()
                 });
@@ -1824,6 +1848,7 @@ fn assert_blocked_import_receipt_keeps_the_shared_deadline(
                     failed_wall,
                     marker_while_draining,
                     attempts_while_draining,
+                    drained_after,
                     reaped,
                     fenced_after,
                     attempts_at_fence,
@@ -1835,6 +1860,7 @@ fn assert_blocked_import_receipt_keeps_the_shared_deadline(
                 failed_wall,
                 marker_while_draining,
                 attempts_while_draining,
+                drained_after,
                 reaped,
                 fenced_after,
                 attempts_at_fence,
@@ -1846,6 +1872,10 @@ fn assert_blocked_import_receipt_keeps_the_shared_deadline(
             assert!(
                 !marker_while_draining && attempts_while_draining == 0,
                 "the marker or the report did not wait for the registered import"
+            );
+            assert!(
+                drained_after < Duration::from_millis(1300),
+                "the marker was written {drained_after:?} after the first failure: the write drain did not end with the first second"
             );
             assert!(reaped, "the members did not enter termination");
             assert_eq!(

@@ -1408,6 +1408,9 @@ pub(crate) struct MemberFailureSignal {
     /// Guards the number of registered writes that have not ended.
     commit_gate: Arc<Mutex<usize>>,
     writes_ended: Arc<Condvar>,
+    /// Delays only a fixture's failure decision or write drain at a named scheduling point.
+    #[cfg(test)]
+    schedule_point: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 /// Part of the shared [`EXPORT_TIMEOUT`] budget that registered writes may use to end.
@@ -1415,9 +1418,22 @@ pub(crate) struct MemberFailureSignal {
 /// The budget starts at the first failure and is never restarted. The remaining part stays with the marker and the report.
 const WRITE_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
+/// Longest single blocking wait on the failure path.
+///
+/// The standard waits take a relative time. A relative time is stale when the thread is descheduled between its computation and the start of the wait. Each wait on the failure path therefore blocks for at most this slice and then reads the clock again. A thread that resumes before its absolute deadline passes that deadline by less than one slice.
+const DEADLINE_WAIT_SLICE: Duration = Duration::from_millis(10);
+
+/// The length of the next wait before the absolute `deadline`: the time that is left, but at most one [`DEADLINE_WAIT_SLICE`].
+///
+/// `None` means that `deadline` has passed. The caller computes this value again before every wait, and thus reads the deadline again after every wake.
+fn next_wait(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then(|| left.min(DEADLINE_WAIT_SLICE))
+}
+
 /// The first failure of one Epoch: the one time that every step of its fence measures from.
 ///
-/// It is taken once, where the failure is decided. The write drain, the marker, the report and the member termination all use it. No later step takes a new start time, so a thread that starts late or resumes late gets only what is left of the one [`EXPORT_TIMEOUT`] budget.
+/// It is taken once, before the failure is visible to another thread. The write drain, the marker, the report and the member termination all use it. No later step takes a new start time, and every wait ends at an absolute time that is derived from it. Thus a thread that starts late or resumes late gets only what is left of the one [`EXPORT_TIMEOUT`] budget.
 #[derive(Clone, Copy)]
 struct FirstFailure {
     /// Wall-clock time that the fence-started marker records.
@@ -1439,9 +1455,9 @@ impl FirstFailure {
         self.started + WRITE_DRAIN_LIMIT
     }
 
-    /// Time left until the absolute end of the budget, at which the members are terminated.
-    fn left(&self) -> Duration {
-        EXPORT_TIMEOUT.saturating_sub(self.started.elapsed())
+    /// Absolute end of the budget, at which the members are terminated.
+    fn deadline(&self) -> Instant {
+        self.started + EXPORT_TIMEOUT
     }
 }
 
@@ -1478,22 +1494,45 @@ impl MemberFailureSignal {
             notify: Arc::new(tokio::sync::Notify::new()),
             commit_gate: Arc::new(Mutex::new(0)),
             writes_ended: Arc::new(Condvar::new()),
+            #[cfg(test)]
+            schedule_point: None,
         }
     }
 
-    /// Publishes the failure, which closes new write registrations, and wakes the waiters.
+    /// Gives a fixture's scheduling delay to the failure decision and to the write drain.
+    #[cfg(test)]
+    fn with_schedule_point(
+        mut self,
+        hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    ) -> Self {
+        self.schedule_point = hook;
+        self
+    }
+
+    /// Runs a fixture's delay when this signal reaches the scheduling point `point`.
+    #[cfg(test)]
+    fn reach_schedule_point(&self, point: &'static str) {
+        if let Some(hook) = &self.schedule_point {
+            hook(point);
+        }
+    }
+
+    /// Takes the time of the failure, then publishes the failure, which closes new write registrations, and wakes the waiters.
     ///
-    /// Returns the time of this decision, taken while the gate is held. The caller's fence measures every step from it.
+    /// Returns the time of this decision. The caller's fence measures every step from it. The time is taken before the flag is stored: no thread can see the failure while its time is not yet fixed, and a pause of this thread after the publication moves neither the marker time nor the deadline.
     fn fail(&self) -> FirstFailure {
         let first = {
             let _gate = self
                 .commit_gate
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            let first = FirstFailure::now();
             self.epoch.fetch_add(1, Ordering::Release);
             self.failed.store(true, Ordering::Release);
-            FirstFailure::now()
+            first
         };
+        #[cfg(test)]
+        self.reach_schedule_point("failure-published");
         self.notify.notify_waiters();
         first
     }
@@ -1564,7 +1603,7 @@ impl MemberFailureSignal {
         })
     }
 
-    /// Waits until every registered write has ended, or until `deadline`.
+    /// Waits until every registered write has ended, or until the absolute `deadline`.
     ///
     /// Reaching the deadline proves nothing about a write that is still registered. The caller continues with its fence and does not report a completed drain.
     fn drain_writes(&self, deadline: Instant) {
@@ -1573,13 +1612,14 @@ impl MemberFailureSignal {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         while *writes > 0 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let Some(slice) = next_wait(deadline) else {
                 return;
-            }
+            };
+            #[cfg(test)]
+            self.reach_schedule_point("drain-wait-armed");
             writes = self
                 .writes_ended
-                .wait_timeout(writes, left)
+                .wait_timeout(writes, slice)
                 .unwrap_or_else(|error| error.into_inner())
                 .0;
         }
@@ -1891,6 +1931,9 @@ impl EpochMemberMonitor {
         let observed_readiness = Arc::clone(&readiness);
         let observed_inspection = inspection.clone();
         let member_failure_signal = MemberFailureSignal::new();
+        #[cfg(test)]
+        let member_failure_signal =
+            member_failure_signal.with_schedule_point(evidence.schedule_point.clone());
         let worker_signal = member_failure_signal.clone();
         let requested_trigger = Arc::new(Mutex::new(None));
         let worker_trigger = Arc::clone(&requested_trigger);
@@ -1915,8 +1958,6 @@ impl EpochMemberMonitor {
                 };
                 let fault = observed.fault();
                 let first = worker_signal.fail();
-                #[cfg(test)]
-                evidence.reach_schedule_point("monitor-after-fail");
                 fence_initiated(
                     &evidence,
                     &mut children.children,
@@ -4151,7 +4192,7 @@ pub(crate) fn fixture_startup_failure(
 
 /// Starts exactly one bounded invalidation export before fencing owned children.
 ///
-/// `first` is the failure decision. It is the only start time of this fence: the one [`EXPORT_TIMEOUT`] budget runs from it and ends at one absolute time. This function and its worker take no other start time, so a late start of either thread shortens its own share and never moves that end.
+/// `first` is the failure decision. It is the only start time of this fence: the one [`EXPORT_TIMEOUT`] budget runs from it and ends at one absolute time. This function and its worker take no other start time, and both of their waits end at an absolute time and block in slices of at most [`DEADLINE_WAIT_SLICE`]. Thus a late start or a late resumption of either thread shortens its own share and moves that end by less than one slice.
 ///
 /// `writes` is the failed Epoch's signal. Its registered writes get at most the first [`WRITE_DRAIN_LIMIT`] of the budget to end before the marker and the report. If that wait reaches its limit, the marker still records the first failure time, the one report is still tried, and the members are terminated at the same absolute end. A write that is still registered then has no proved end.
 #[allow(clippy::too_many_arguments)] // Each argument is one distinct fact of this single fence owner.
@@ -4202,7 +4243,14 @@ fn fence_initiated(
         })
     }));
     if let Ok(_worker) = worker {
-        let _ = completed_rx.recv_timeout(first.left());
+        while let Some(slice) = next_wait(first.deadline()) {
+            #[cfg(test)]
+            evidence.reach_schedule_point("termination-wait-armed");
+            match completed_rx.recv_timeout(slice) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
     }
     terminate_children(children);
 }
@@ -8977,33 +9025,29 @@ mod tests {
                     .split_once("})")
                     .map(|(worker_body, _)| worker_body)
             });
+            // This text check proves only where the export I/O runs. The two-second bound itself, and its independence from thread scheduling, are proved by behaviour in `epoch_write_order_tests.rs` (the `blocked_import_receipt_*` tests) and in `epoch_inventory_tests.rs`.
             matches!(
                 (
                     worker,
+                    worker_body,
                     worker_body.and_then(|body| body.find("record_fence_started(").or_else(|| body.find("record_fence_started_at("))),
                     worker_body.and_then(|body| body.find("export_invalidation(")),
-                    // The hard bound is the time left of the one budget that starts at the first failure.
-                    boundary.find("recv_timeout(first.left())"),
                     boundary.find("terminate_children("),
                 ),
-                (Some(worker), Some(marker), Some(export), Some(hard), Some(fence))
+                (Some(worker), Some(worker_body), Some(marker), Some(export), Some(fence))
                     if !boundary[..worker].contains("record_fence_started(")
                         && !boundary[..worker].contains("record_fence_started_at(")
                         && marker < export
-                        && worker + export < hard
-                        && hard < fence
-                        && !boundary[hard..fence].contains("record_fence_started(")
-                        && !boundary[hard..fence].contains("record_fence_started_at(")
-                        && !boundary[hard..fence].contains("export_invalidation(")
-                        && !boundary[hard..fence].contains(".join(")
+                        && worker + worker_body.len() < fence
+                        && !boundary[worker + worker_body.len()..fence].contains("record_fence_started(")
+                        && !boundary[worker + worker_body.len()..fence].contains("record_fence_started_at(")
+                        && !boundary[worker + worker_body.len()..fence].contains("export_invalidation(")
+                        && !boundary[worker + worker_body.len()..fence].contains(".join(")
             )
         });
         if !all_fences_bounded {
             correction_gaps
-                .push("export I/O is not isolated behind the hard two-second return bound");
-        }
-        if running_fence.contains("Instant::now()") || running_fence.contains("SystemTime::now()") {
-            correction_gaps.push("the fence or its worker takes a second start time");
+                .push("export I/O is not isolated in the worker that the fence does not join");
         }
         assert!(
             correction_gaps.is_empty(),
