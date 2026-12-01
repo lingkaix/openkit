@@ -3469,6 +3469,7 @@ impl EpochCoordinator {
             .ok_or("reference.import Provider Sandbox unavailable")?;
         let mut binding = crate::openshell_provider_delivery::prepare_static_binding(metadata)
             .map_err(|_| "reference.import Provider intent invalid")?;
+        binding.provider_workspace = Some(sandbox.workspace.clone());
         if metadata.get("expectedReceiptId").is_some() {
             return Err("reference.import Provider replacement unavailable");
         }
@@ -3505,6 +3506,9 @@ impl EpochCoordinator {
             .iter()
             .find(|value| value.provider_name == binding.provider_name)
         {
+            if existing.provider_workspace != binding.provider_workspace {
+                return Err("reference.import Provider workspace changed");
+            }
             binding
                 .comparison_values
                 .clone_from(&existing.comparison_values);

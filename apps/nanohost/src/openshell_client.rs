@@ -848,12 +848,25 @@ impl NanoHostOpenShellClient {
             PolicySource,
         };
         let unproved = ProviderRefusal::NativeUnproved;
+        let workspace = binding
+            .provider_workspace
+            .as_deref()
+            .filter(|workspace| {
+                valid_provider_workspace(workspace) && *workspace == sandbox.workspace
+            })
+            .ok_or(unproved)?;
+        if prior
+            .iter()
+            .any(|binding| binding.provider_workspace.as_deref() != Some(workspace))
+        {
+            return Err(unproved);
+        }
         let client = self.connected().map_err(|_| unproved)?;
         let before = client
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 ..Default::default()
             })
             .await
@@ -887,7 +900,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .list_sandbox_providers(ListSandboxProvidersRequest {
                     sandbox: sandbox.name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(workspace)),
                     ..Default::default()
                 })
                 .await
@@ -916,7 +929,8 @@ impl NanoHostOpenShellClient {
                 return Err(ProviderRefusal::InvalidProjection);
             }
         } else {
-            dormant_provider_import(client, &binding.deployment, binding.profile.clone()).await?;
+            dormant_provider_import(client, workspace, &binding.deployment, binding.profile.clone())
+                .await?;
             let projection = ProviderProjection {
                 profile: binding.profile.clone(),
             };
@@ -932,13 +946,13 @@ impl NanoHostOpenShellClient {
                 material.clone(),
                 binding.expires_at_ms,
             )?;
-            dormant_provider_create(client, &binding.deployment, provider).await?;
+            dormant_provider_create(client, workspace, &binding.deployment, provider).await?;
             client
                 .raw_grpc()
                 .attach_sandbox_provider(AttachSandboxProviderRequest {
                     sandbox: sandbox.name.clone(),
                     provider: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(workspace)),
                     ..Default::default()
                 })
                 .await
@@ -954,7 +968,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .list_sandbox_providers(ListSandboxProvidersRequest {
                 sandbox: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 ..Default::default()
             })
             .await
@@ -989,7 +1003,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 ..Default::default()
             })
             .await
@@ -1017,7 +1031,7 @@ impl NanoHostOpenShellClient {
         let completion = self
             .exec_sandbox_interactive(
                 &sandbox.name,
-                &sandbox.workspace,
+                workspace,
                 &["/usr/bin/printenv".into(), key.into()],
                 &mut io::empty(),
                 0,
@@ -1052,11 +1066,16 @@ impl NanoHostOpenShellClient {
     ) -> Result<(), EpochFault> {
         let client = self.connected()?;
         for binding in bindings {
+            let workspace = binding
+                .provider_workspace
+                .as_deref()
+                .filter(|workspace| valid_provider_workspace(workspace))
+                .ok_or(EpochFault::DeleteOutcomeUncertain)?;
             match client
                 .raw_grpc()
                 .delete_provider(openshell_sdk::raw::proto::DeleteProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(workspace)),
                     ..Default::default()
                 })
                 .await
@@ -1069,7 +1088,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .get_provider(openshell_sdk::raw::proto::GetProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(workspace)),
                 })
                 .await
             {
@@ -1297,13 +1316,11 @@ impl NanoHostOpenShellClient {
         expected_native_id: Option<&str>,
         timeout: Duration,
     ) -> Result<(), EpochFault> {
-        if workspace.is_empty() || workspace.len() > 512 || workspace.chars().any(char::is_control)
-        {
-            return Err(EpochFault::IdentityMismatch);
+        if !valid_provider_workspace(workspace) {
+            return Err(EpochFault::DeleteOutcomeUncertain);
         }
-        match self
-            .connected()?
-            .workspace(workspace)
+        let scoped = self.connected()?.workspace(workspace);
+        match scoped
             .delete_sandbox(name, DeleteOptions::default())
             .await
         {
@@ -1327,16 +1344,7 @@ impl NanoHostOpenShellClient {
         }
         // A missing delete target is not enough: a separate exact-name observation
         // must still prove native NotFound before any owner releases resources.
-        self.wait_deleted(name, timeout).await
-    }
-
-    /// Waits until the typed SDK proves terminal sandbox absence.
-    ///
-    /// # Errors
-    ///
-    /// Returns delete uncertainty when terminal absence is not proved.
-    pub async fn wait_deleted(&self, name: &str, timeout: Duration) -> Result<(), EpochFault> {
-        self.connected()?
+        scoped
             .wait_deleted(name, timeout, None)
             .await
             .map_err(|_| EpochFault::DeleteOutcomeUncertain)
@@ -1947,6 +1955,11 @@ where
     })
 }
 
+/// Validates the exact named workspace before a workspace-scoped Provider call.
+fn valid_provider_workspace(workspace: &str) -> bool {
+    !workspace.is_empty() && workspace.len() <= 512 && !workspace.chars().any(char::is_control)
+}
+
 // #604 Slice 4 is dormant. These stock-SDK adapters have no production caller.
 // Core authority, exact effective-policy acceptance and canonical receipts must
 // be integrated before any dispatcher can reach them. Never log SDK payloads.
@@ -1955,12 +1968,14 @@ where
 #[allow(dead_code)]
 pub(crate) async fn dormant_provider_import(
     client: &OpenShellClient,
+    workspace: &str,
     deployment: &str,
     profile: openshell_sdk::raw::proto::ProviderProfile,
 ) -> Result<(), crate::openshell_provider::ProviderRefusal> {
     use crate::openshell_provider::ProviderRefusal::NativeUnproved;
     use openshell_sdk::raw::proto::{ImportProviderProfilesRequest, ProviderProfileImportItem};
-    if !crate::openshell_provider::identity_part(deployment)
+    if !valid_provider_workspace(workspace)
+        || !crate::openshell_provider::identity_part(deployment)
         || !profile.id.starts_with(&format!("okp-{deployment}-"))
     {
         return Err(NativeUnproved);
@@ -1968,6 +1983,7 @@ pub(crate) async fn dormant_provider_import(
     let response = client
         .raw_grpc()
         .import_provider_profiles(ImportProviderProfilesRequest {
+            workspace_scope: Some(workspace_selector(workspace)),
             profiles: vec![ProviderProfileImportItem {
                 profile: Some(profile.clone()),
                 source: String::new(),
@@ -1996,6 +2012,7 @@ pub(crate) async fn dormant_provider_import(
 #[allow(dead_code)]
 pub(crate) async fn dormant_provider_create(
     client: &OpenShellClient,
+    workspace: &str,
     deployment: &str,
     provider: openshell_sdk::raw::proto::Provider,
 ) -> Result<serde_json::Value, crate::openshell_provider::ProviderRefusal> {
@@ -2007,7 +2024,8 @@ pub(crate) async fn dormant_provider_create(
         .name
         .clone();
     let expected_type = provider.r#type.clone();
-    if !crate::openshell_provider::identity_part(deployment)
+    if !valid_provider_workspace(workspace)
+        || !crate::openshell_provider::identity_part(deployment)
         || !expected_name.starts_with(&format!("oki-{deployment}-"))
         || !expected_type.starts_with(&format!("okp-{deployment}-"))
     {
@@ -2017,7 +2035,7 @@ pub(crate) async fn dormant_provider_create(
         .raw_grpc()
         .create_provider(openshell_sdk::raw::proto::CreateProviderRequest {
             provider: Some(provider),
-            workspace_scope: Some(workspace_selector("default")),
+            workspace_scope: Some(workspace_selector(workspace)),
             ..Default::default()
         })
         .await
@@ -4382,6 +4400,46 @@ pub(crate) mod tests {
                     receiver.peer.abort(); let _ = receiver.peer.await;
                 }
             });
+        });
+    }
+
+    /// Generic Delete must prove absence in the workspace used for the mutation.
+    #[test]
+    fn generic_delete_rechecks_absence_in_original_workspace() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (sdk, receiver) =
+                        create_gateway_fixture("incarnation-generic-delete").await;
+                    let mut client = super::NanoHostOpenShellClient::new(
+                        "fixture".into(),
+                        PathBuf::new(),
+                    );
+                    client.fixture_client(sdk);
+                    let name = "nh-keplbp5c6sa3ohuf";
+                    let timeout = Duration::from_secs(5);
+                    assert_eq!(
+                        client
+                            .delete_sandbox("original-workspace", name, Some("native-id"), timeout)
+                            .await,
+                        Ok(())
+                    );
+                    {
+                        let calls = receiver.calls.lock().unwrap();
+                        let methods: Vec<_> =
+                            calls.iter().map(|(method, _)| method.as_str()).collect();
+                        assert_eq!(methods, ["DeleteSandbox", "GetSandbox"]);
+                    }
+                    assert_eq!(
+                        client.delete_sandbox("", name, Some("native-id"), timeout).await,
+                        Err(EpochFault::DeleteOutcomeUncertain)
+                    );
+                    receiver.peer.abort();
+                    let _ = receiver.peer.await;
+                });
         });
     }
 
