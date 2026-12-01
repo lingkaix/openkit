@@ -387,6 +387,72 @@ test('release preflight rejects worker images without an explicit build target',
   );
 });
 
+test('release preflight requires descent from the previous stable release tag', (t) => {
+  const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-release-lineage-'));
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe' });
+  const commit = (message) => {
+    git('add', '.');
+    git(
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      'commit',
+      '-qm',
+      message
+    );
+  };
+  const validate = (sha) =>
+    validateReleasePreflight({
+      repoRoot,
+      tag: 'v0.2.0',
+      sha,
+      requireMain: true,
+      mainRef: 'main',
+      directStable: 'publish',
+      repository: 'lingkaix/openkit',
+      authorization: `v0.2.0@${sha}:7:1`,
+      tagIdentityOnly: true,
+    });
+
+  git('init', '-q', '-b', 'main');
+  writeFileSync(join(repoRoot, 'base.txt'), 'base\n');
+  commit('base');
+  const firstReleaseSha = git('rev-parse', 'HEAD').toString().trim();
+  assert.doesNotThrow(() => validate(firstReleaseSha));
+
+  git('checkout', '-q', '-b', 'side');
+  writeFileSync(join(repoRoot, 'side.txt'), 'side\n');
+  commit('side-line release candidate');
+  const sideSha = git('rev-parse', 'HEAD').toString().trim();
+  git('checkout', '-q', 'main');
+  writeFileSync(join(repoRoot, 'previous-release.txt'), 'previous\n');
+  commit('previous release');
+  git('tag', 'v0.1.1');
+  git(
+    '-c',
+    'user.name=Fixture',
+    '-c',
+    'user.email=fixture@example.test',
+    'merge',
+    '-q',
+    '--no-ff',
+    '-m',
+    'merge side line',
+    'side'
+  );
+  writeFileSync(join(repoRoot, 'mainline.txt'), 'mainline\n');
+  commit('mainline release candidate');
+  const mainlineSha = git('rev-parse', 'HEAD').toString().trim();
+
+  assert.throws(
+    () => validate(sideSha),
+    /release_not_descendant_of_previous_tag: release commit .* for v0\.2\.0 does not descend from previous release tag v0\.1\.1/
+  );
+  assert.doesNotThrow(() => validate(mainlineSha));
+});
+
 test('forward-migration preflight checks the declared ledger against the published predecessor', async (t) => {
   const repoRoot = makeReleaseFixture();
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
