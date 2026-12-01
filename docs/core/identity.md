@@ -141,13 +141,12 @@ declined
 
 `IntegrationIdentity` record areas include workspace ID, provider or integration name, external subject summary, allowed trigger sources, token references, status, created time, and last activity time.
 
-Automation and integration status values may include:
+Status values for a recurring-schedule realization of `AutomationIdentity` may include:
 
 ```text
+paused
 active
-disabled
-revoked
-error
+deleted
 ```
 
 Automation identity and trigger source are different concepts. `AutomationIdentity` is the subject that acts. `TriggerSource` is the event or mechanism that caused a turn or input.
