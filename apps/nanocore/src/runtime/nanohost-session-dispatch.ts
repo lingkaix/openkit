@@ -114,7 +114,6 @@ import {
 import {
   getWorkerStoragePlacement,
   listHeldWorkerStoragePlacements,
-  type WorkerStoragePlacementRecord,
   type WorkerStorageReservationAcknowledgement,
   workerStorageProviderAddress,
 } from './worker-storage-binding-records.js';
@@ -648,8 +647,6 @@ interface PendingNanoHostEffect {
   imageBuildInputServed?: boolean;
   /** Physical Epoch current when this command entered the dispatch queue. */
   originPhysicalEpoch?: string;
-  /** Committed Create placement recovered for a result-only expectation with no replayable command. */
-  originalCreatePlacement?: WorkerStoragePlacementRecord;
   resultOnlyGroup?: NanoHostResultOnlyGroup;
 }
 
@@ -1568,33 +1565,9 @@ export function createNanoHostSessionDispatch(
               retained.resultOnlyGroup = group;
               continue;
             }
-            const originalCreatePlacement =
-              expectation.kind === 'sandbox.create'
-                ? (() => {
-                    const readiness = currentReadiness;
-                    if (!readiness?.runtimeTarget.nativeStorage)
-                      throw new Error('NanoHost Create recovery placement is unavailable.');
-                    return readRuntimeTargetOwner(readiness.runtimeTarget, (owner) => {
-                      const row = owner.sqlite
-                        .prepare(
-                          `SELECT sandbox_runtime_id AS sandboxRuntimeId FROM sandbox_runtime_records
-                           WHERE create_operation_id = ?`
-                        )
-                        .get(expectation.requestId) as { sandboxRuntimeId?: unknown } | undefined;
-                      return typeof row?.sandboxRuntimeId === 'string'
-                        ? getWorkerStoragePlacement(owner, {
-                            sandboxRuntimeId: row.sandboxRuntimeId,
-                          })
-                        : null;
-                    });
-                  })()
-                : null;
-            if (expectation.kind === 'sandbox.create' && !originalCreatePlacement)
-              throw new Error('NanoHost Create recovery placement is unavailable.');
             pendingEffects.set(expectation.kind, {
               accepted: false,
               command: null,
-              ...(originalCreatePlacement ? { originalCreatePlacement } : {}),
               ...(expectation.imageSettlement
                 ? { imageSettlement: expectation.imageSettlement }
                 : {}),
@@ -1786,6 +1759,10 @@ export function createNanoHostSessionDispatch(
           return false;
         try {
           assertCurrentCarriage(physicalConnection, pollingReadiness);
+        } catch {
+          return false;
+        }
+        try {
           assertOriginalPlacement(
             pollingReadiness,
             operation,
@@ -2702,12 +2679,30 @@ async function settleNanoHostCorrelatedResult(
     return;
   }
   let createResultContext: Readonly<{ readonly connectionGeneration: number }> | undefined;
+  const resultCreateReadiness =
+    operation === 'sandbox.create' ? readyPhysicalConnections.get(physicalConnection) : undefined;
+  const recoveredCreatePlacement =
+    operation === 'sandbox.create' && !originalCreateCommand && resultCreateReadiness
+      ? readRuntimeTargetOwner(resultCreateReadiness.runtimeTarget, (owner) => {
+          const row = owner.sqlite
+            .prepare(
+              `SELECT sandbox_runtime_id AS sandboxRuntimeId FROM sandbox_runtime_records
+               WHERE create_operation_id = ?`
+            )
+            .get(requestId) as { sandboxRuntimeId?: unknown } | undefined;
+          return typeof row?.sandboxRuntimeId === 'string'
+            ? getWorkerStoragePlacement(owner, { sandboxRuntimeId: row.sandboxRuntimeId })
+            : null;
+        })
+      : null;
   const originalCreatePlacement =
     operation === 'sandbox.create'
       ? originalCreateCommand?.placement
         ? WorkerStoragePlacementRecordSchema.parse(originalCreateCommand.placement)
-        : pending.originalCreatePlacement
+        : recoveredCreatePlacement
       : undefined;
+  if (operation === 'sandbox.create' && !originalCreateCommand && !originalCreatePlacement)
+    throw effectTransportError(409, 'NanoHost Create recovery placement is unavailable.');
   if (originalCreatePlacement) {
     const placement = originalCreatePlacement;
     if (

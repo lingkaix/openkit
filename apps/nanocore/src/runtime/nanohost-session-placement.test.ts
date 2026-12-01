@@ -41,6 +41,7 @@ it.each([
   'first',
   'queued',
   'expired before first write',
+  'poller loses authority',
   'native result',
   'other result connection',
   'stale result generation',
@@ -270,19 +271,29 @@ it.each([
       const consumeResult = vi.fn(async (..._args: unknown[]) => {});
       const { requestId, ...observed } = createResult;
       if (change === 'result-only Create') {
-        const wait = dispatch.expectResultOnly!([
+        const recoveredDispatch = createNanoHostSessionDispatch({
+          coreDb,
+          sessionAuthority: authority,
+          effectHandler: async () => ({ state: 'created' }),
+        });
+        const wait = recoveredDispatch.expectResultOnly!([
           { kind: 'sandbox.create', requestId, originPhysicalEpoch: physicalEpoch, consumeResult },
         ]);
         void wait.catch(() => undefined);
+        await recoveredDispatch.readiness!(
+          physical,
+          Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
+          target
+        );
         await expect(
-          dispatch.result(physical, 'sandbox.create', {
+          recoveredDispatch.result(physical, 'sandbox.create', {
             ...createResult,
             sandboxId: 'nh-aaaaaaaaaaaaaaaa',
             providerNativeId: '',
           })
         ).rejects.toMatchObject({ status: 409 });
         expect(consumeResult).not.toHaveBeenCalled();
-        await dispatch.result(physical, 'sandbox.create', createResult);
+        await recoveredDispatch.result(physical, 'sandbox.create', createResult);
         await expect(wait).resolves.toEqual({ kind: 'sandbox.create', result: observed });
         expect(consumeResult.mock.calls).toEqual([[observed]]);
       } else {
@@ -344,6 +355,71 @@ it.each([
       );
       expect(redelivered).not.toBeNull();
       expect(writes, 'expiry must free the operation queue slot for one retry').toBe(1);
+      return;
+    }
+    if (change === 'poller loses authority') {
+      const consumeResult = vi.fn(async (..._args: unknown[]) => {});
+      const inspect = {
+        kind: 'storage.inspect' as const,
+        requestId: '7'.repeat(64),
+        input: { storageRef: placement!.storageRef, attachmentGeneration: 1 },
+        beforeDelivery: () => () => {},
+        consumeResult,
+      };
+      const pendingInspect = dispatch.effect(inspect).then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error })
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      captured = Promise.withResolvers<object>();
+      successorClient = connect(`http://127.0.0.1:${address.port}`);
+      const successorProbe = successorClient.request({ ':path': '/' });
+      successorProbe.resume();
+      successorProbe.end();
+      const successor = await captured.promise;
+      let oldWrites = 0;
+      let successorWrites = 0;
+      const oldOutcome = await dispatch.poll(
+        physical,
+        'storage.inspect',
+        undefined,
+        () => {},
+        async (_command, commit) => {
+          // The poll was admitted on generation one. Lose carriage only inside the first-write callback.
+          await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation);
+          authority.admit({ physicalConnection: successor, identityId, connectionGeneration: 2 });
+          authority.fencePredecessor(identityId, 1);
+          await dispatch.readiness!(
+            successor,
+            Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
+            target
+          );
+          return commit(() => {
+            oldWrites += 1;
+          });
+        }
+      );
+      expect(oldOutcome).toBeNull();
+      expect(oldWrites).toBe(0);
+      const successorOutcome = await dispatch.poll(
+        successor,
+        'storage.inspect',
+        undefined,
+        () => {},
+        async (_command, commit) =>
+          commit(() => {
+            successorWrites += 1;
+          })
+      );
+      expect(successorOutcome).not.toBeNull();
+      expect(successorWrites).toBe(1);
+      const result = { state: 'absent', capacity: {} };
+      await dispatch.result(successor, 'storage.inspect', {
+        requestId: inspect.requestId,
+        ...result,
+      });
+      expect(await pendingInspect).toEqual({ value: result });
+      expect(consumeResult.mock.calls).toEqual([[result]]);
       return;
     }
     if (
@@ -579,6 +655,12 @@ it.each([
       ).rejects.toMatchObject({ status: 409 });
       await expect(
         dispatch.effect(physical, { ...request, storageReservation: first })
+      ).rejects.toMatchObject({
+        operation: 'sandbox.create',
+        requestId: prepared.requestId,
+      });
+      await expect(
+        dispatch.effect({ ...request, storageReservation: first })
       ).rejects.toMatchObject({
         operation: 'sandbox.create',
         requestId: prepared.requestId,
