@@ -2245,19 +2245,6 @@ it.each(['first-commit', 'historical-readback', 'unverified-ack'] as const)(
   }
 );
 
-// Stand-in for the SERVING-PROMOTE producer; use the real producer when it lands.
-function startFromServingSandbox(coreDb: ReturnType<typeof openCoreDb>, sandboxRuntimeId: string) {
-  const change = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-    sqlite
-      .prepare(`UPDATE sandbox_runtime_records
-      SET lifecycle_state = 'open', health_state = 'ready', drain_state = 'accepting', cleanup_state = 'clean'
-      WHERE sandbox_runtime_id = ? AND lifecycle_state = 'open' AND health_state = 'unknown'
-        AND drain_state = 'draining' AND cleanup_state = 'unknown' AND release_proof_ref IS NULL`)
-      .run(sandboxRuntimeId)
-  );
-  expect(change.changes).toBe(1);
-}
-
 /** Observes Core allocation through real Native owners; the controlled Create result is not SDK evidence. */
 async function observeOriginalCreateReservation(
   mode:
