@@ -151,7 +151,7 @@ const exact = {
 /** Result from A2's admitted Create consumer, paired with its original placement and authenticated connection. */
 const originalCreateSuccess = z
   .object({
-    original: WorkerStoragePlacementRecordSchema.strict(),
+    original: workerStoragePlacementRecordSchema.strict(),
     connectionGeneration: revision.positive(),
     result: z
       .object({
