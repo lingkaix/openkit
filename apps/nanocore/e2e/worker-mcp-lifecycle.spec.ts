@@ -376,6 +376,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       callFile,
       expectedMcpCalls: 2,
       retiringSandboxId: firstTurn.sandboxId,
+      retiringStorage: firstTurn.retainedStorage,
       setMcpServerPid,
     });
     assert.notEqual(firstTurn.turnId, siblingTurn.turnId);
@@ -448,6 +449,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       callFile,
       expectedMcpCalls: 3,
       priorArtifact: { artifactId: firstTurn.artifactId, turnId: firstTurn.turnId },
+      retiringStorage: siblingTurn.retainedStorage,
       setMcpServerPid,
     });
     assert.notEqual(firstTurn.turnId, secondTurn.turnId);
@@ -590,6 +592,15 @@ async function stopWorkerPeer(harness: NanoCoreHarness, closed: Promise<void>): 
   ]);
 }
 
+/** Retained Volume metadata received and initialized by the external Host peer on Create. */
+interface LifecycleRetainedStorage {
+  storageRef: string;
+  attachmentGeneration: number;
+  scopeDigest: string;
+  layoutDigest: string;
+  targets: readonly { target: string; volumeRef: string; initialized: boolean }[];
+}
+
 /** Drives one real Turn to release using the already-authenticated fixture peer. */
 async function runPublicWorkerMcpTurn(input: {
   app: PublicApp;
@@ -605,6 +616,7 @@ async function runPublicWorkerMcpTurn(input: {
   };
   priorArtifact?: { artifactId: string; turnId: string };
   retiringSandboxId?: string;
+  retiringStorage?: LifecycleRetainedStorage;
   setMcpServerPid: (pid: number) => void;
 }) {
   const {
@@ -660,6 +672,26 @@ async function runPublicWorkerMcpTurn(input: {
       });
     }
   }
+  if (input.retiringStorage) {
+    // Exact Delete above, or the fresh peer after restart, leaves the original bytes detached.
+    const { command } = await waitForEffect(h2, 'storage.inspect', () => taskFailure);
+    const retained = input.retiringStorage;
+    if (
+      command.storageRef !== retained.storageRef ||
+      command.attachmentGeneration !== retained.attachmentGeneration
+    )
+      throw new Error('Storage inspection does not name the original retained generation.');
+    await settleJsonEffect(h2, 'storage.inspect', {
+      requestId: command.requestId,
+      storageRef: retained.storageRef,
+      state: 'available',
+      attachment: null,
+      scopeDigest: retained.scopeDigest,
+      layoutDigest: retained.layoutDigest,
+      targets: retained.targets,
+      capacity: { availableBytes: 65_536, totalBytes: 131_072 },
+    });
+  }
   const image = await waitForEffect(h2, 'image.acquire', () => taskFailure);
   assert.equal(image.command.imageReference, smokeImageDigest);
   await settleJsonEffect(h2, 'image.acquire', {
@@ -713,18 +745,16 @@ async function runPublicWorkerMcpTurn(input: {
   assert.equal(original.providerMappingVersion, readiness.providerMappingVersion);
   assert.equal(original.createPrincipalRef, readiness.createPrincipalRef);
   const providerNativeId = `fixture-${sandboxId}`;
+  const retainedStorage: LifecycleRetainedStorage = {
+    ...sandbox.command.storage,
+    targets: sandbox.command.storage.targets.map((target) => ({ ...target, initialized: true })),
+  };
   await settleJsonEffect(h2, 'sandbox.create', {
     requestId: sandbox.command.requestId,
     sandboxId,
     providerNativeId,
     state: sandboxId,
-    storage: {
-      ...sandbox.command.storage,
-      targets: sandbox.command.storage.targets.map((target) => ({
-        ...target,
-        initialized: true,
-      })),
-    },
+    storage: retainedStorage,
   });
 
   const bridge = await waitForEffect(h2, 'bridge.open', () => taskFailure);
@@ -1187,7 +1217,7 @@ async function runPublicWorkerMcpTurn(input: {
   await assertPublicDurableOutcome(app, workspaceId, threadId, task.turn.id);
   assert.deepEqual(collections, ['baseline', 'capture', 'capture']);
   assert.ok(importCount >= 1);
-  return { turnId: task.turn.id, sandboxId, artifactId };
+  return { turnId: task.turn.id, sandboxId, artifactId, retainedStorage };
 }
 
 const inferencePrompt = { role: 'user', content: 'Call echo, then answer with its result.' };
@@ -1467,8 +1497,7 @@ async function submitWorkerArtifact(
 }
 
 describe('public Worker MCP lifecycle', () => {
-  // CARRIED(t-release-min): base-blocked, not release-min; first task.start returned 409 (recovery_required).
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  it(
     'runs sibling Workspace Turns and resumes the original Thread after Core and NanoHost restart',
     runPublicWorkerMcpLifecycle,
     150_000

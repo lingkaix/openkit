@@ -7280,8 +7280,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
     }
   );
 
-  // CARRIED(t-release-min): A held Work Slot blocks the whole one-slot v0.2.0 target.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')('records the accepted ready handle digest and offers it as the successor resume pair', async () => {
+  // CARRIED(p1-b2): Worker storage work slot is held by another AgentSession.
+  it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')('records the accepted ready handle digest and offers it as the successor resume pair', async () => {
     // The Native peer's accepted ready proof is real: the Harness result carries this digest.
     const digest = 'a'.repeat(64);
     const opens: { agentSessionId: unknown; resume: unknown }[] = [];
