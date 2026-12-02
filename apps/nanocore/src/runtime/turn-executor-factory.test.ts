@@ -5467,38 +5467,7 @@ describe('createConfiguredTurnExecutor', () => {
       ready: true,
       observedAt: '2026-08-21T00:00:01.000Z',
     });
-    await createNanoHostHarnessRuntime(coreDb, {
-      adapterId: 'codex',
-      adapterVersion: '0.153.4',
-      harnessBindingRef: 'harness-binding-unready-admission',
-      harnessCompatibilityKey: 'd'.repeat(64),
-      harnessInstanceId: 'harness-unready-admission',
-      imageDigest: `sha256:${'a'.repeat(64)}`,
-      originPhysicalEpoch: factoryHostEpoch,
-      sandboxBindingRef: 'sandbox-binding-unready-admission',
-      sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
-      sandboxIntegrationBindingRef: 'integration-sandbox-binding-unready-admission',
-      sandboxRuntimeId: 'sandbox-runtime-unready-admission',
-      runtimeTargetId: 'target-unready-admission',
-      timestamp: '2026-08-21T00:00:01.000Z',
-    });
-    await openNanoHostAgentSessionBinding(coreDb, {
-      agentSessionCompatibilityKey: 'c'.repeat(64),
-      agentSessionId: 'as_00000000-0000-7ff2-9481-d757fe7ac840',
-      agentSessionRuntimeBindingId: 'binding-unready-predecessor',
-      effectiveSetupGeneration: 1,
-      harnessInstanceId: 'harness-unready-admission',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      timestamp: '2026-08-21T00:00:01.000Z',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
-      deploymentId,
-      identityId: 'identity-unready-admission',
-      observedAt: '2026-08-21T00:00:02.000Z',
-      targetId: 'target-unready-admission',
-    });
-    const store = await createDemoStore();
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
     const turn = await store.updateTurn(
       (
         await store.createTurn(
@@ -5536,6 +5505,7 @@ describe('createConfiguredTurnExecutor', () => {
       },
       snapshotId: 'aepsnap-unready-predecessor',
     });
+    await authorizeNanoHostPackage(coreDb, predecessorPackage);
     const workspaceDb = openWorkspaceDb(coreDb.dataRoot, workspaceIdForOwner(turn.owner));
     try {
       await recordAgentEnvironmentPackageSnapshot(workspaceDb, {
@@ -5545,6 +5515,64 @@ describe('createConfiguredTurnExecutor', () => {
     } finally {
       workspaceDb.sqlite.close();
     }
+    const attemptId = testEntityId('attempt', 'unready-admission');
+    const sandboxBindingRef = 'sandbox-binding-unready-admission';
+    const sandboxIntegrationBindingRef = 'integration-sandbox-binding-unready-admission';
+    const sandboxCompatibilityKey = `sha256:${'b'.repeat(64)}`;
+    const imageDigest = `sha256:${'a'.repeat(64)}`;
+    const now = '2026-08-21T00:00:01.000Z';
+    bindNanoHostWorkerLineage(coreDb, predecessorPackage, { attemptId, sandboxBindingRef });
+    const { placement } = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      admitTestNanoHostSandbox(sqlite, {
+        runtimeTargetId: firstGeneration.targetId,
+        attemptId,
+        workspaceId: predecessorPackage.scope.workspaceId,
+        threadId: predecessorPackage.scope.threadId,
+        agentSessionId: predecessorPackage.scope.agentSessionId,
+        now,
+        projection: {
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef,
+          sandboxCompatibilityKey,
+          imageDigest,
+          environmentClass: 'fixture',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      })
+    );
+    await createNanoHostHarnessRuntime(coreDb, {
+      adapterId: 'codex',
+      adapterVersion: '0.153.4',
+      harnessBindingRef: 'harness-binding-unready-admission',
+      harnessCompatibilityKey: 'd'.repeat(64),
+      harnessInstanceId: 'harness-unready-admission',
+      imageDigest,
+      originPhysicalEpoch: factoryHostEpoch,
+      sandboxBindingRef,
+      sandboxCompatibilityKey,
+      sandboxIntegrationBindingRef,
+      sandboxRuntimeId: placement.sandboxRuntimeId,
+      runtimeTargetId: 'target-unready-admission',
+      timestamp: now,
+    });
+    await openNanoHostAgentSessionBinding(coreDb, {
+      agentSessionCompatibilityKey: 'c'.repeat(64),
+      agentSessionId: 'as_00000000-0000-7ff2-9481-d757fe7ac840',
+      agentSessionRuntimeBindingId: 'binding-unready-predecessor',
+      effectiveSetupGeneration: 1,
+      harnessInstanceId: 'harness-unready-admission',
+      threadId: 'th_00000000-0000-7000-8000-000000000001',
+      timestamp: now,
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    });
+    await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+      deploymentId,
+      identityId: 'identity-unready-admission',
+      observedAt: '2026-08-21T00:00:02.000Z',
+      targetId: 'target-unready-admission',
+    });
     const runtime = createConfiguredWorkerLifecycleRuntime({
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       coreDb,
