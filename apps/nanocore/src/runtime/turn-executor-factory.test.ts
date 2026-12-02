@@ -19367,12 +19367,14 @@ describe('createConfiguredTurnExecutor', () => {
     { name: 'refuses a resumed open that proves a different conversation', opened: 'b' },
   ])('resumed session.open $name', async ({ opened }) => {
     const coreDb = await createFactoryCoreDb();
+    const createDispatch = createFactoryNanoHostDispatch([]);
     const sessionDispatch: NanoHostSessionDispatch = {
+      readAcceptedProviderReadiness: createDispatch.readAcceptedProviderReadiness,
       async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
         const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
         if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
         if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
-        if (request.kind === 'sandbox.create') return nanoHostSandboxCreated(request);
+        if (request.kind === 'sandbox.create') return createDispatch.effect(request);
         if (request.kind === 'bridge.open') {
           return { accepted: true, integrationReady: true, state: 'open' };
         }
@@ -19413,9 +19415,12 @@ describe('createConfiguredTurnExecutor', () => {
     const predecessorDigest = 'a'.repeat(64);
     const openedDigest = opened.repeat(64);
     try {
+      const { identityId } = await enrollAdmittedTestNanoHost(
+        coreDb,
+        await openAdmittedTestNanoHost(coreDb)
+      );
       await recordTestNativeRuntimeTarget(coreDb, 'target_resume_open', {
-        identityId: 'identity_resume_open',
-        deploymentId: 'deployment_resume_open',
+        identityId,
         physicalEpoch: factoryHostEpoch,
         allocationAt: '2026-09-06T00:00:00.000Z',
         readyAt: '2026-09-06T00:00:00.000Z',
@@ -19547,13 +19552,15 @@ describe('createConfiguredTurnExecutor', () => {
     async (adapterId) => {
       const coreDb = await createFactoryCoreDb();
       const effects: NanoHostSessionEffectRequest[] = [];
+      const createDispatch = createFactoryNanoHostDispatch(effects);
       const sessionDispatch: NanoHostSessionDispatch = {
+        readAcceptedProviderReadiness: createDispatch.readAcceptedProviderReadiness,
         async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
           const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+          if (request.kind === 'sandbox.create') return createDispatch.effect(request);
           effects.push(request);
           if (request.kind === 'image.acquire') return { digest: `sha256:${'a'.repeat(64)}` };
           if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
-          if (request.kind === 'sandbox.create') return nanoHostSandboxCreated(request);
           if (request.kind === 'bridge.open') {
             return { accepted: true, integrationReady: true, state: 'open' };
           }
@@ -19584,9 +19591,12 @@ describe('createConfiguredTurnExecutor', () => {
       };
       const readyDigest = 'a'.repeat(64);
       try {
+        const { identityId } = await enrollAdmittedTestNanoHost(
+          coreDb,
+          await openAdmittedTestNanoHost(coreDb)
+        );
         await recordTestNativeRuntimeTarget(coreDb, 'target_ready_open', {
-          identityId: 'identity_ready_open',
-          deploymentId: 'deployment_ready_open',
+          identityId,
           physicalEpoch: factoryHostEpoch,
           allocationAt: '2026-09-06T00:00:00.000Z',
           readyAt: '2026-09-06T00:00:00.000Z',
@@ -19722,13 +19732,15 @@ describe('createConfiguredTurnExecutor', () => {
   it('keeps a restored ready proof when recording fails, then hands it off before cleanup', async () => {
     const coreDb = await createFactoryCoreDb();
     const effects: string[] = [];
+    const createDispatch = createFactoryNanoHostDispatch([]);
     const sessionDispatch: NanoHostSessionDispatch = {
+      readAcceptedProviderReadiness: createDispatch.readAcceptedProviderReadiness,
       async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
         const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
         effects.push(request.kind);
         if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
         if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
-        if (request.kind === 'sandbox.create') return nanoHostSandboxCreated(request);
+        if (request.kind === 'sandbox.create') return createDispatch.effect(request);
         if (request.kind === 'bridge.open') {
           return { accepted: true, integrationReady: true, state: 'open' };
         }
@@ -19768,9 +19780,12 @@ describe('createConfiguredTurnExecutor', () => {
     };
     const readyDigest = 'a'.repeat(64);
     try {
+      const { identityId } = await enrollAdmittedTestNanoHost(
+        coreDb,
+        await openAdmittedTestNanoHost(coreDb)
+      );
       await recordTestNativeRuntimeTarget(coreDb, 'target_restored_proof', {
-        identityId: 'identity_restored_proof',
-        deploymentId: 'deployment_restored_proof',
+        identityId,
         physicalEpoch: factoryHostEpoch,
         allocationAt: '2026-09-06T00:00:00.000Z',
         readyAt: '2026-09-06T00:00:00.000Z',
