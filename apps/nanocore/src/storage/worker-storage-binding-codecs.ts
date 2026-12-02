@@ -67,7 +67,7 @@ const requestUuid = z
   .uuid()
   .refine((value) => value !== '00000000-0000-0000-0000-000000000000');
 /** Exact authorized create handoff; connection authority is checked again inside the Native transaction. */
-export const WorkerStoragePlacementInputSchema = z
+const WorkerStoragePlacementInputSchema = z
   .object({
     target: z
       .object({
