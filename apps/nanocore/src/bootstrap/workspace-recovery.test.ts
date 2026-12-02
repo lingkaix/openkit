@@ -35,11 +35,13 @@ import {
   deriveNanoHostAgentSessionCompatibilityKey,
   openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { readScheduledAdmissionText } from '../runtime/scheduler-dispatch-input.js';
 import {
   activateWorkerStorageAttachment,
-  createWorkerStorageBinding,
-  reserveWorkerStorageAttachment,
+  getWorkerStorageBinding,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementRecord,
 } from '../runtime/worker-storage-binding-records.js';
 import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
@@ -82,6 +84,7 @@ import {
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { reserveTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { recoveryJournalFact } from '../test-support/recovery-journal.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
@@ -884,6 +887,47 @@ function schedulingState(dataRoot: string, workspaceId: string) {
   }
 }
 
+/** Promotes a reserved original so Harness admission sees a ready Sandbox. */
+function admittingSandboxActivation(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  connectionGeneration: number,
+  sandboxBindingRef: string,
+  now: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now,
+    createSuccess: {
+      original,
+      connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
+
 describe('D0-3 actual next-boot admission', () => {
   it('WM 377, 389, 438–441: next real boot excludes unregistered and missing-authority Workspaces and refuses offline restore under the root lock while a healthy sibling serves writes', async () => {
     const f = await fixture(false);
@@ -1012,6 +1056,43 @@ describe('D0-3 actual next-boot admission', () => {
         const adapterId = pkg.control.adapter.targetRuntime;
         const adapterVersion = pkg.agent.runtimeVersion;
         const harnessInstanceId = 'fixture-harness';
+        const imageDigest = `sha256:${'f'.repeat(64)}`;
+        const sandboxRuntimeId = mutateAdmittedTestNanoHost(core, (sqlite) => {
+          const admitted = getNanoHostRuntimeTarget({ sqlite }, runtimeTargetId);
+          if (!admitted?.physicalEpoch)
+            throw new Error('Boot fixture has no admitted RuntimeTarget placement.');
+          const placement = reserveTestNanoHostSandbox(sqlite, {
+            target: admitted,
+            attemptId,
+            workspaceId: pkg.scope.workspaceId,
+            threadId: pkg.scope.threadId,
+            agentSessionId: pkg.scope.agentSessionId,
+            now,
+            projection: {
+              sandboxBindingRef,
+              sandboxIntegrationBindingRef: 'original-boot-integration',
+              sandboxCompatibilityKey,
+              imageDigest,
+              environmentClass: 'fixture',
+              maxOpenSessions: 2,
+              maxHarnesses: 2,
+              maxActiveTurns: 1,
+            },
+          });
+          const stored = getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef });
+          if (!stored) throw new Error('Boot fixture reservation has no storage binding.');
+          activateWorkerStorageAttachment(
+            { sqlite },
+            admittingSandboxActivation(
+              placement,
+              stored,
+              admitted.connectionGeneration,
+              sandboxBindingRef,
+              now
+            )
+          );
+          return placement.sandboxRuntimeId;
+        });
         await createNanoHostHarnessRuntime(native.owner, {
           adapterId,
           adapterVersion,
@@ -1022,9 +1103,9 @@ describe('D0-3 actual next-boot admission', () => {
           runtimeTargetId,
           originPhysicalEpoch,
           harnessBindingRef: 'original-boot-harness-binding',
-          sandboxRuntimeId: 'original-boot-sandbox',
+          sandboxRuntimeId,
           sandboxIntegrationBindingRef: 'original-boot-integration',
-          imageDigest: 'sha256:' + 'f'.repeat(64),
+          imageDigest,
           timestamp: now,
         });
         await openNanoHostAgentSessionBinding(native.owner, {
@@ -1047,42 +1128,6 @@ describe('D0-3 actual next-boot admission', () => {
           throw new Error('Boot fixture requires an exact reference image.');
         const imageRef = pkg.runtime.image.ref;
         mutateAdmittedTestNanoHost(core, (sqlite) => {
-          const owner = { sqlite };
-          const layout = {
-            family: 'openkit-worker',
-            version: '1',
-            uid: 1000,
-            gid: 1000,
-            workingDirectory: '/workspace',
-            platform: { architecture: 'amd64', os: 'linux' },
-            targets: [{ target: '/workspace' }],
-          } as const;
-          const common = {
-            deploymentId,
-            layout,
-            runtimeTargetId,
-            workspaceId: pkg.scope.workspaceId,
-            now,
-          };
-          const association = createWorkerStorageBinding(owner, common);
-          const reserved = reserveWorkerStorageAttachment(owner, {
-            ...common,
-            expectedRevision: association.revision,
-            storageRef: association.storageRef,
-            agentSessionId: pkg.scope.agentSessionId,
-            threadId: pkg.scope.threadId,
-            responsibleUserId: actor.id,
-            purpose: 'work',
-            authorizeContributor: (contributor) => contributor.responsibleUserId === actor.id,
-          });
-          activateWorkerStorageAttachment(owner, {
-            attachmentGeneration: reserved.attachmentGeneration,
-            expectedRevision: reserved.revision,
-            storageRef: reserved.storageRef,
-            sandboxBindingRef,
-            targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-            now,
-          });
           sqlite
             .prepare(
               'UPDATE worker_backend_sessions SET backend_session_id=?, staging_directory_ref=?, backend_lineage_json=?, worker_recovery_json=? WHERE attempt_id=?'
@@ -1091,7 +1136,7 @@ describe('D0-3 actual next-boot admission', () => {
               nanoHostSandboxId(sandboxCompatibilityKey) +
                 '-' +
                 createHash('sha256').update(pkg.snapshotId).digest('hex').slice(0, 16),
-              'server/runtime/worker-backend-sessions/' + pkg.snapshotId,
+              `server/runtime/worker-backend-sessions/${pkg.snapshotId}`,
               JSON.stringify({ imageRef }),
               canonicalJsonText({
                 ...proof(sqlite, attemptId),
@@ -1124,15 +1169,15 @@ describe('D0-3 actual next-boot admission', () => {
             expect(
               native.prepare('SELECT ready, physical_epoch FROM nanohost_runtime_targets').get()
             ).toEqual({ ready: 0, physical_epoch: null });
-            // The original reconnect window elapses. A different physical Epoch has no
-            // predecessor fence, so maintenance may close the lease and must retain its hold.
+            // The original reconnect window elapses. A different canonical physical Epoch
+            // has no predecessor fence, so maintenance may close the lease and must retain its hold.
             const fixtureWriter = new Database(nativePath, { fileMustExist: true });
             try {
               fixtureWriter
                 .prepare(`UPDATE nanohost_runtime_targets SET
                 physical_epoch=?, connection_generation=connection_generation+1,
                 ready=1, fresh_empty=1, predecessor_fenced=0`)
-                .run('b'.repeat(64));
+                .run(allocateEntityId('hepoch'));
               fixtureWriter
                 .prepare(
                   'UPDATE worker_backend_sessions SET worker_recovery_json=? WHERE attempt_id=?'

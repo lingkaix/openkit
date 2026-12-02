@@ -29,7 +29,14 @@ import {
   transitionWorkerBackendSessionState,
   type WorkerBackendSessionRecord,
 } from '../runtime/worker-backend-session-records.js';
+import {
+  activateWorkerStorageAttachment,
+  getWorkerStorageBinding,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-binding-records.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { reserveTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
@@ -37,6 +44,47 @@ import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 const migrationsFolder = fileURLToPath(
   new URL('../../drizzle/extensions/nanohost/', import.meta.url)
 );
+
+/** Promotes a reserved original so Harness admission sees a ready Sandbox. */
+function admittingSandboxActivation(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  connectionGeneration: number,
+  sandboxBindingRef: string,
+  now: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now,
+    createSuccess: {
+      original,
+      connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
 const original: WorkerBackendSessionRecord = {
   attemptId: 'fixture-attempt-a',
   workspaceId: 'fixture-workspace',
@@ -330,6 +378,41 @@ it('matches only the original materialized RuntimeTarget generation for a first 
       sqlite
         .prepare("UPDATE worker_backend_sessions SET state = 'launching' WHERE attempt_id = ?")
         .run(grant.attemptId);
+      const admitted = getNanoHostRuntimeTarget({ sqlite }, expected.runtimeTargetId);
+      if (!admitted?.physicalEpoch)
+        throw new Error('Backend session fixture has no admitted RuntimeTarget.');
+      const sandboxCompatibilityKey = `sha256:${'c'.repeat(64)}`;
+      const imageDigest = `sha256:${'a'.repeat(64)}`;
+      const placement = reserveTestNanoHostSandbox(sqlite, {
+        target: admitted,
+        attemptId: testEntityId('attempt', 'backend-session-original'),
+        workspaceId: expected.workspaceId,
+        threadId: expected.threadId,
+        agentSessionId: expected.agentSessionId,
+        now: targetInput.observedAt,
+        projection: {
+          sandboxBindingRef: original.sandboxBindingRef,
+          sandboxIntegrationBindingRef: 'original-sandbox-integration',
+          sandboxCompatibilityKey,
+          imageDigest,
+          environmentClass: 'fixture',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      });
+      const stored = getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef });
+      if (!stored) throw new Error('Backend session fixture reservation has no storage binding.');
+      activateWorkerStorageAttachment(
+        { sqlite },
+        admittingSandboxActivation(
+          placement,
+          stored,
+          admitted.connectionGeneration,
+          original.sandboxBindingRef,
+          targetInput.observedAt
+        )
+      );
       createNanoHostHarnessRuntime(
         { sqlite },
         {
@@ -338,13 +421,13 @@ it('matches only the original materialized RuntimeTarget generation for a first 
           harnessBindingRef: 'original-harness-binding',
           harnessCompatibilityKey: 'b'.repeat(64),
           harnessInstanceId: command.harnessInstanceId,
-          imageDigest: `sha256:${'a'.repeat(64)}`,
+          imageDigest,
           originPhysicalEpoch: expected.physicalEpoch,
           runtimeTargetId: expected.runtimeTargetId,
           sandboxBindingRef: original.sandboxBindingRef,
-          sandboxCompatibilityKey: 'c'.repeat(64),
+          sandboxCompatibilityKey,
           sandboxIntegrationBindingRef: 'original-sandbox-integration',
-          sandboxRuntimeId: 'original-sandbox',
+          sandboxRuntimeId: placement.sandboxRuntimeId,
           timestamp: targetInput.observedAt,
         }
       );

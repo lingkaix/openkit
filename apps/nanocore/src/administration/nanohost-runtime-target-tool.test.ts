@@ -30,7 +30,7 @@ it('Harness creation accepts the canonical runtime epoch before SQL and rejects 
     sandboxRuntimeId: 'sandbox',
     sandboxBindingRef: 'sandbox-binding',
     sandboxIntegrationBindingRef: 'integration-binding',
-    sandboxCompatibilityKey: 'a'.repeat(64),
+    sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
     harnessInstanceId: 'harness',
     harnessBindingRef: 'harness-binding',
     harnessCompatibilityKey: 'b'.repeat(64),
