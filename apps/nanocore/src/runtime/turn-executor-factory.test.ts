@@ -17132,8 +17132,8 @@ describe('createConfiguredTurnExecutor', () => {
 
   for (const fixture of revocationCases) {
     if (
-      fixture.route === 'server-reference' || fixture.route === 'narrow' ||
-      fixture.binding === 'sibling-closeout' || fixture.binding === 'sibling-late-drain'
+      !fixture.cleanupUnknown &&
+      (fixture.route !== 'grant' || !['launching', 'idle-contradiction'].includes(fixture.binding))
     ) continue;
     it.each([fixture])(
       'closes runtime-env exposure through public $route revocation ($binding, unknown cleanup: $cleanupUnknown)',
@@ -17165,6 +17165,24 @@ describe('createConfiguredTurnExecutor', () => {
   it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')(
     'closes runtime-env exposure through public grant revocation (sibling-late-drain, unknown cleanup: false)',
     () => checkPublicRuntimeRevocation({ route: 'grant', binding: 'sibling-late-drain', cleanupUnknown: false })
+  );
+
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')(
+    'closes runtime-env exposure through public grant revocation (busy, unknown cleanup: false)',
+    () => checkPublicRuntimeRevocation({ route: 'grant', binding: 'busy', cleanupUnknown: false })
+  );
+
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')(
+    'closes runtime-env exposure through public reference revocation (idle, unknown cleanup: false)',
+    () => checkPublicRuntimeRevocation({ route: 'reference', binding: 'idle', cleanupUnknown: false })
+  );
+
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')(
+    'closes runtime-env exposure through public grant revocation (idle-after-no-effect, unknown cleanup: false)',
+    () => checkPublicRuntimeRevocation({ route: 'grant', binding: 'idle-after-no-effect', cleanupUnknown: false })
   );
 
   it('interrupts a NanoHost Turn only through its materialized Harness session', async () => {
@@ -22561,6 +22579,7 @@ describe('createConfiguredTurnExecutor', () => {
               value: string;
             }[];
             expect(rows).toHaveLength(1);
+            // RAW-SQL(corruption): Alter the exact retained field after admitting the real original.
             const writeField = (value: string) =>
               expect(mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
                 sqlite.prepare(`UPDATE ${table} SET ${field} = ?`).run(value).changes
@@ -22579,7 +22598,6 @@ describe('createConfiguredTurnExecutor', () => {
                 mutate();
                 return { table, field, value: altered };
               } : undefined);
-            // RAW-SQL(corruption): Alter the exact retained field after admitting the real original.
             } finally {
               writeField(rows[0]!.value);
             }
