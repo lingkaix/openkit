@@ -1741,153 +1741,223 @@ describe('scheduler dispatch loop', () => {
     }
   });
 
-  // CARRIED(t-release-min): held Work Slot release
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
-    'excludes a second FIFO preparation while the original image acquisition is held',
-    async () => {
-      const coreDb = createMigratedCoreDb(false);
-      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        ownerUserId: FIXTURE_LOCAL_USER_ID,
-        workspaceId: DEMO_WORKSPACE_ID,
-      });
-      const manifest = createTestAgentSetup({
-        imageRef: `sha256:${'a'.repeat(64)}`,
-        requiredCapabilities: ['trusted-worker-inference-relay'],
-      }).manifest;
-      await admitTestNativeEnvironmentForRoot(coreDb, manifest);
-      const configuration = createInMemoryRuntimeConfigSnapshot({
-        dataRoot: coreDb.dataRoot,
-        agentManifests: [manifest],
-        providerRegistry: localProviderRegistry(),
-        gatewayConfig: createTestGatewayConfig(),
-        workspaceConfigs: [
-          {
-            workspaceId: DEMO_WORKSPACE_ID,
-            path: join(coreDb.dataRoot, 'workspaces', DEMO_WORKSPACE_ID, 'config/workspace.jsonc'),
-            config: {
-              schemaVersion: 1,
-              workspace: { name: 'Demo Workspace', defaultAgentId: manifest.id },
-            },
-          },
-        ],
-      });
-      const entries = [];
-      for (const suffix of ['first', 'second']) {
-        const thread = await store.createThread(DEMO_WORKSPACE_ID, suffix);
-        const entry = await createTestQueueEntry(coreDb, {
-          backendId: 'nanohost',
-          queueEntryId: `queue_image_${suffix}`,
-          requestId: fixtureRequestId(`request_image_${suffix}`),
-          turnId: testEntityId('tu', `turn_image_${suffix}`),
+  it('excludes a second FIFO preparation while the original image acquisition is held', async () => {
+    const coreDb = createMigratedCoreDb(false);
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: FIXTURE_LOCAL_USER_ID,
+      workspaceId: DEMO_WORKSPACE_ID,
+    });
+    const manifest = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const identityId = testEntityId('host', 'scheduler-image-fifo');
+    const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+    const {
+      value: { owner },
+    } = await openAdmittedTestNanoHost(coreDb);
+    await owner.enrollTransport({
+      kind: 'enroll',
+      actor: { kind: 'local', userId: FIXTURE_LOCAL_USER_ID },
+      record: {
+        tokenId: testEntityId('nhtok', 'scheduler-image-fifo'),
+        tokenHash: `sha256:${'e'.repeat(64)}`,
+        ownerNanoHostIdentityId: identityId,
+        deploymentId: target.deploymentId,
+        responsibleServerAdminActorId: FIXTURE_LOCAL_USER_ID,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+    });
+    await admitTestNativeEnvironmentForRoot(coreDb, manifest);
+    const configuration = createInMemoryRuntimeConfigSnapshot({
+      dataRoot: coreDb.dataRoot,
+      agentManifests: [manifest],
+      providerRegistry: localProviderRegistry(),
+      gatewayConfig: createTestGatewayConfig(),
+      workspaceConfigs: [
+        {
           workspaceId: DEMO_WORKSPACE_ID,
-          threadId: thread.id,
-          text: suffix,
-          requestedAgentId: manifest.id,
-          triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
-        });
-        await publishTestAdmission(store, entry);
-        entries.push(entry);
-      }
-      const [firstEntry, secondEntry] = entries as [
-        (typeof entries)[number],
-        (typeof entries)[number],
-      ];
-      const native = await createNativeTaskAdmissionFixture(coreDb, store, {
-        readRuntimeConfig: () => configuration,
+          path: join(coreDb.dataRoot, 'workspaces', DEMO_WORKSPACE_ID, 'config/workspace.jsonc'),
+          config: {
+            schemaVersion: 1,
+            workspace: { name: 'Demo Workspace', defaultAgentId: manifest.id },
+          },
+        },
+      ],
+    });
+    const entries = [];
+    for (const suffix of ['first', 'second']) {
+      const thread = await store.createThread(DEMO_WORKSPACE_ID, suffix);
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue_image_${suffix}`,
+        requestId: fixtureRequestId(`request_image_${suffix}`),
+        turnId: testEntityId('tu', `turn_image_${suffix}`),
+        workspaceId: DEMO_WORKSPACE_ID,
+        threadId: thread.id,
+        text: suffix,
+        requestedAgentId: manifest.id,
+        triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
       });
-      const releaseImage = Promise.withResolvers<void>();
-      const entered = Promise.withResolvers<string>();
-      let held = false;
-      const effect = native.sessionDispatch.effect.bind(native.sessionDispatch);
-      const image = vi
-        .spyOn(native.sessionDispatch, 'effect')
-        .mockImplementation(
-          async (requestOrConnection: object, carried?: NanoHostSessionEffectRequest) => {
-            const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
-            if (!held && request.kind === 'image.acquire') {
-              held = true;
-              if (!request.requestId) throw new Error('Image acquisition has no original intent.');
-              entered.resolve(request.requestId);
-              await releaseImage.promise;
-            }
-            return carried ? effect(requestOrConnection, carried) : effect(request);
-          }
-        );
-      const prepare = vi.spyOn(native.executor, 'prepareAgentSessionForTurn');
-      const admit = (entry: typeof firstEntry, label: string) => {
-        const agentSessionId = testEntityId('as', `image_fifo_${label}`);
-        return native.admitTurn(entry, {
-          attemptId: testEntityId('attempt', `image_fifo_${label}`),
-          agentSessionId,
-          candidateAgentSessionId: agentSessionId,
-        });
-      };
-      const first = admit(firstEntry, 'first');
-      void first.catch(() => undefined);
-      let second: Awaited<typeof first> | undefined;
-      try {
-        const operationId = await Promise.race([
-          entered.promise,
-          first.then(() => {
-            throw new Error('Submission occurred before the image acquisition gate.');
-          }),
-        ]);
-        expect(executionAttempts(coreDb)).toMatchObject([
-          { turn_id: firstEntry.turnId, phase: 'open', operation_id: operationId, deadline: null },
-        ]);
-        const overlap = await runSchedulerDispatchLoop({
-          coreDb,
-          store,
-          turnExecutor: native.executor,
-          executionBackend: native.executor.executionBackend,
-          agentManifests: configuration.agentManifests,
-          providerRegistry: configuration.providerRegistry,
-          gatewayConfig: configuration.gatewayConfig,
-          maxDispatches: 1,
-        });
-        expect(overlap.startedTurns).toEqual([]);
-        expect(overlap.terminalResult).toMatchObject({ status: 'queued', reason: 'thread-busy' });
-        expect(prepare).toHaveBeenCalledTimes(1);
-        expect(store.getTurnById(secondEntry.turnId).status).toBe('pending');
-        expect(store.getTurnById(secondEntry.turnId).agentSessionId).toBeUndefined();
-        expect(executionAttempts(coreDb)).toHaveLength(1);
-        releaseImage.resolve();
-        const admitted = await first;
-        expect(admitted.attempt).toMatchObject({
-          turnId: firstEntry.turnId,
-          disposition: 'accepted',
-        });
-        expect(admitted.attempt.deadline).not.toBeNull();
-        await admitted.complete();
-        expect(
-          attemptRecords.requireSchedulerExecutionAttempt(coreDb, admitted.attempt.attemptId).phase
-        ).toBe('closed');
-        second = await admit(secondEntry, 'second');
-        expect(second.attempt).toMatchObject({
-          turnId: secondEntry.turnId,
-          disposition: 'accepted',
-        });
-        expect(prepare.mock.calls.map(([, input]) => input.turn.id)).toEqual([
-          firstEntry.turnId,
-          secondEntry.turnId,
-        ]);
-        await second.complete();
-      } finally {
-        releaseImage.resolve();
-        image.mockRestore();
-        prepare.mockRestore();
-        await first.then(
-          (admission) => admission.cleanup(),
-          () => undefined
-        );
-        await second?.cleanup();
-        await native.restore();
-        coreDb.sqlite.close();
-      }
+      await publishTestAdmission(store, entry);
+      entries.push(entry);
     }
-  );
+    const [firstEntry, secondEntry] = entries as [
+      (typeof entries)[number],
+      (typeof entries)[number],
+    ];
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => configuration,
+    });
+    const releaseImage = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<string>();
+    let held = false;
+    const volumes = new Map<
+      string,
+      {
+        attachment: { generation: number; sandboxId: string } | null;
+        generation: number;
+        scopeDigest: string;
+        layoutDigest: string;
+        targets: readonly object[];
+      }
+    >();
+    const effect = native.sessionDispatch.effect.bind(native.sessionDispatch);
+    const image = vi
+      .spyOn(native.sessionDispatch, 'effect')
+      .mockImplementation(
+        async (requestOrConnection: object, carried?: NanoHostSessionEffectRequest) => {
+          const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+          if (!held && request.kind === 'image.acquire') {
+            held = true;
+            if (!request.requestId) throw new Error('Image acquisition has no original intent.');
+            entered.resolve(request.requestId);
+            await releaseImage.promise;
+          }
+          if (request.kind === 'storage.inspect') {
+            const storageRef = String(request.input.storageRef);
+            const volume = volumes.get(storageRef);
+            if (
+              !volume ||
+              volume.generation !== request.input.attachmentGeneration ||
+              !request.consumeResult
+            )
+              throw new Error('Host inspection does not name a modeled Create generation.');
+            const beforeWrite = await request.beforeDelivery?.();
+            if (beforeWrite?.()?.kind !== 'valid')
+              throw new Error('Host inspection allowance changed.');
+            const { generation: _, ...retained } = volume;
+            const result = {
+              ...retained,
+              storageRef,
+              state: retained.attachment ? 'attached' : 'available',
+            };
+            await request.consumeResult(result, {
+              connectionGeneration: target.connectionGeneration,
+            });
+            return result;
+          }
+          const reply = await (carried ? effect(requestOrConnection, carried) : effect(request));
+          if (request.kind === 'sandbox.create') {
+            const { sandboxId, storage } = reply as {
+              sandboxId: string;
+              storage: {
+                storageRef: string;
+                attachmentGeneration: number;
+                scopeDigest: string;
+                layoutDigest: string;
+                targets: readonly object[];
+              };
+            };
+            volumes.set(storage.storageRef, {
+              generation: storage.attachmentGeneration,
+              scopeDigest: storage.scopeDigest,
+              layoutDigest: storage.layoutDigest,
+              targets: storage.targets,
+              attachment: { generation: storage.attachmentGeneration, sandboxId },
+            });
+          } else if (request.kind === 'sandbox.delete') {
+            for (const volume of volumes.values())
+              if (volume.attachment?.sandboxId === request.input.sandboxId)
+                volume.attachment = null;
+          }
+          return reply;
+        }
+      );
+    const prepare = vi.spyOn(native.executor, 'prepareAgentSessionForTurn');
+    const admit = (entry: typeof firstEntry, label: string) => {
+      const agentSessionId = testEntityId('as', `image_fifo_${label}`);
+      return native.admitTurn(entry, {
+        attemptId: testEntityId('attempt', `image_fifo_${label}`),
+        agentSessionId,
+        candidateAgentSessionId: agentSessionId,
+      });
+    };
+    const first = admit(firstEntry, 'first');
+    void first.catch(() => undefined);
+    let second: Awaited<typeof first> | undefined;
+    try {
+      const operationId = await Promise.race([
+        entered.promise,
+        first.then(() => {
+          throw new Error('Submission occurred before the image acquisition gate.');
+        }),
+      ]);
+      expect(executionAttempts(coreDb)).toMatchObject([
+        { turn_id: firstEntry.turnId, phase: 'open', operation_id: operationId, deadline: null },
+      ]);
+      const overlap = await runSchedulerDispatchLoop({
+        coreDb,
+        store,
+        turnExecutor: native.executor,
+        executionBackend: native.executor.executionBackend,
+        agentManifests: configuration.agentManifests,
+        providerRegistry: configuration.providerRegistry,
+        gatewayConfig: configuration.gatewayConfig,
+        maxDispatches: 1,
+      });
+      expect(overlap.startedTurns).toEqual([]);
+      expect(overlap.terminalResult).toMatchObject({ status: 'queued', reason: 'thread-busy' });
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(store.getTurnById(secondEntry.turnId).status).toBe('pending');
+      expect(store.getTurnById(secondEntry.turnId).agentSessionId).toBeUndefined();
+      expect(executionAttempts(coreDb)).toHaveLength(1);
+      releaseImage.resolve();
+      const admitted = await first;
+      expect(admitted.attempt).toMatchObject({
+        turnId: firstEntry.turnId,
+        disposition: 'accepted',
+      });
+      expect(admitted.attempt.deadline).not.toBeNull();
+      await admitted.complete();
+      expect(
+        attemptRecords.requireSchedulerExecutionAttempt(coreDb, admitted.attempt.attemptId).phase
+      ).toBe('closed');
+      second = await admit(secondEntry, 'second');
+      expect(second.attempt).toMatchObject({
+        turnId: secondEntry.turnId,
+        disposition: 'accepted',
+      });
+      expect(prepare.mock.calls.map(([, input]) => input.turn.id)).toEqual([
+        firstEntry.turnId,
+        secondEntry.turnId,
+      ]);
+      await second.complete();
+    } finally {
+      releaseImage.resolve();
+      image.mockRestore();
+      prepare.mockRestore();
+      await first.then(
+        (admission) => admission.cleanup(),
+        () => undefined
+      );
+      await second?.cleanup();
+      await native.restore();
+      coreDb.sqlite.close();
+    }
+  });
 
   it.each(['acknowledged', 'ack lost'] as const)(
     'fences expired preparation and dispatches another Thread before its late result: %s',
