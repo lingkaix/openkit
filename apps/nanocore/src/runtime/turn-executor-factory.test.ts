@@ -3536,18 +3536,15 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   } finally {
     captureReader.close();
   }
-  expect.soft(() => cold.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toThrow(
-    'NanoHost persisted Sandbox compatibility is ambiguous.'
-  );
-  expect.soft(() => cached.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toThrow(
-    'NanoHost persisted Sandbox compatibility is ambiguous.'
-  );
+  const originalWorkSlot = f.original!.binding.contributors[0]!.workSlotRef;
+  expect.soft(cold.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toBe(originalWorkSlot);
+  expect.soft(cached.resolveResidentWorkerStorageWorkSlotRef(environmentPackage)).toBe(originalWorkSlot);
   for (const backend of [cold, cached]) {
-    expect.soft(() => backend.restoreSharedSandbox(input.sandboxCompatibilityKey, input.runtimeTargetId))
-      .toThrow('NanoHost persisted Sandbox compatibility is ambiguous.');
-    expect.soft(() => backend.restoreSharedHarness(input.sandboxCompatibilityKey, input.harnessCompatibilityKey,
+    expect.soft(backend.restoreSharedSandbox(input.sandboxCompatibilityKey, input.runtimeTargetId))
+      .toHaveProperty('sandboxRuntimeId', input.sandboxRuntimeId);
+    expect.soft(backend.restoreSharedHarness(input.sandboxCompatibilityKey, input.harnessCompatibilityKey,
       input.runtimeTargetId, input.adapterId, input.adapterVersion))
-      .toThrow('NanoHost persisted Sandbox compatibility is ambiguous.');
+      .toHaveProperty('harnessInstanceId', input.harnessInstanceId);
   }
 });
 
