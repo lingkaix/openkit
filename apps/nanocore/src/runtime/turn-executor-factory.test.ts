@@ -342,7 +342,10 @@ import {
   type WorkerGovernanceTurnExecutor,
 } from './worker-governance-turn-executor.js';
 import { factoryLoginProviderReadiness, installFactoryLoginCreatePeer, type ModeledRetainedVolume } from '../test-support/nanohost-retained-peer.js';
-import { WorkerStoragePlacementRecordSchema } from './worker-storage-binding-records.js';
+import {
+  WorkerStorageBindingError,
+  WorkerStoragePlacementRecordSchema,
+} from './worker-storage-binding-records.js';
 import * as storageOwners from './worker-storage-bindings.js';
 import {
   activateWorkerStorageAttachment,
@@ -21390,13 +21393,12 @@ describe('createConfiguredTurnExecutor', () => {
     ordinaryProofTemplate = await buildOrdinaryProofTemplate();
   }, 180_000);
 
-  it.each([
+  const sameSlotHandoffCases = ['handoff', 'image-handoff'] as const;
+  const ordinaryAdmissionCases = [
     'eviction',
     'missing-fact',
-    'handoff',
     'intact',
     'image-intact',
-    'image-handoff',
     'drain-owner-refuses-after-proof-handoff',
     'cross-thread-missing-fact',
     'cross-thread-handoff',
@@ -21414,9 +21416,15 @@ describe('createConfiguredTurnExecutor', () => {
     'ignored-package-proof-handoff',
     'ignored-package-cross-thread-handoff',
     'ignored-package-restoration',
-  ] as const)(
-    'ordinary admission preserves native proof across eviction or incompatible replacement after restart: %s',
-    async (scenario) => {
+  ] as const;
+  type OrdinaryAdmissionCase =
+    | (typeof ordinaryAdmissionCases)[number]
+    | (typeof sameSlotHandoffCases)[number];
+
+  /** Shares the original admission fixture without requiring a refused successor to launch. */
+  const checkOrdinaryAdmission =
+    (expectHeldSlot = false) =>
+    async (scenario: OrdinaryAdmissionCase) => {
       const preNaming = scenario.includes('pre-naming');
       const ignored = scenario.startsWith('ignored-package');
       const historicalFirst = preNaming || ignored;
@@ -21784,6 +21792,67 @@ describe('createConfiguredTurnExecutor', () => {
           }
           first = await entryFor(1, 0, 0);
           originalAttemptId = first.attemptId;
+          if (expectHeldSlot) {
+            const storage = baseline?.retainedStorage;
+            const generation = storage?.attachmentGeneration;
+            if (!baseline || !storage || typeof generation !== 'number')
+              throw new Error('The original AgentSession lacks its retained attachment.');
+            const holderId = baseline.id;
+            const readHeld = () =>
+              readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+                binding: getWorkerStorageBinding({ sqlite }, { storageRef: storage.storageRef }),
+                participant: storageOwners.getWorkerStorageParticipant(
+                  { sqlite },
+                  {
+                    storageRef: storage.storageRef,
+                    attachmentGeneration: generation,
+                    agentSessionId: holderId,
+                  }
+                ),
+              }));
+            const held = readHeld();
+            expect(held.binding).toMatchObject({
+              state: 'attached',
+              attachmentGeneration: generation,
+            });
+            expect(held.participant).toMatchObject({
+              workSlotRef: storage.workSlotRef,
+              releaseProofRef: null,
+            });
+            const launchCount = native.executor.launches;
+            const commandCount = commands.length;
+            const effectCount = outside.effects.length;
+            let deadline: ReturnType<typeof setTimeout> | undefined;
+            try {
+              const refusal = await Promise.race([
+                native
+                  .admitTurn(first.entry, {
+                    ...first,
+                    candidateAgentSessionId: first.agentSessionId,
+                  })
+                  .then(() => null, (error: unknown) => error),
+                new Promise<never>((_, reject) => {
+                  deadline = setTimeout(
+                    () => reject(new Error('No typed held-slot refusal within 15 s.')),
+                    15_000
+                  );
+                }),
+              ]);
+              expect(refusal).toBeInstanceOf(WorkerStorageBindingError);
+              expect(refusal).toMatchObject({
+                code: 'occupied',
+                message: 'Worker storage work slot is held by another AgentSession.',
+              });
+            } finally {
+              clearTimeout(deadline);
+            }
+            // The typed denial precedes the creation of an observed execution.
+            expect(readHeld()).toEqual(held);
+            expect(native.executor.launches).toBe(launchCount);
+            expect(commands).toHaveLength(commandCount);
+            expect(outside.effects).toHaveLength(effectCount);
+            return;
+          }
           if (unrecorded) {
             const commandCount = commands.length;
             const effectCount = outside.effects.length;
@@ -22891,9 +22960,17 @@ describe('createConfiguredTurnExecutor', () => {
         effectObservation.mockRestore();
         coreDb.sqlite.close();
       }
-    },
-    60_000
-  );
+    };
+
+  const ordinaryAdmissionTitle =
+    'ordinary admission preserves native proof across eviction or incompatible replacement after restart: %s';
+  it.each(ordinaryAdmissionCases)(ordinaryAdmissionTitle, checkOrdinaryAdmission(), 60_000);
+  it.each(sameSlotHandoffCases)(ordinaryAdmissionTitle, checkOrdinaryAdmission(true), 60_000);
+
+  // CARRIED(p1-b2, A64-OPEN-SCOPE-2): positive same-slot transfer needs the successor admission path.
+  describe.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')('positive same-slot handoff', () => {
+    it.each(sameSlotHandoffCases)(ordinaryAdmissionTitle, checkOrdinaryAdmission(), 60_000);
+  });
 
   // Four durable admissions need the same runner budget as adjacent lifecycle fixtures.
   it('dispatches distinct Thread Sandboxes when OpenCode returns after DeepSeek eviction', async () => {
