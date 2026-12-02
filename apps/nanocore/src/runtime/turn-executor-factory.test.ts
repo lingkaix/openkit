@@ -18456,8 +18456,8 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
-  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+  // CARRIED(failed-activation-exit, t-release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_FAILED_ACTIVATION_EXIT !== '1')(
     'deletes a live created Sandbox and releases its reservation when attachment activation fails before session registration',
     async () => {
       const fixture = await failLivePartialSandboxActivation('live_partial_activation');
@@ -18536,8 +18536,8 @@ describe('createConfiguredTurnExecutor', () => {
     }
   );
 
-  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
-  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+  // CARRIED(failed-activation-exit, t-release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_FAILED_ACTIVATION_EXIT !== '1')(
     'keeps the reservation when live partial Sandbox deletion fails and does not replay it',
     async () => {
       const fixture = await failLivePartialSandboxActivation('live_partial_delete_failure', {
@@ -18599,8 +18599,8 @@ describe('createConfiguredTurnExecutor', () => {
     }
   );
 
-  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
-  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+  // CARRIED(failed-activation-exit, t-release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_FAILED_ACTIVATION_EXIT !== '1')(
     'does not release storage when the reservation revision changes during live partial deletion',
     async () => {
       const fixture = await failLivePartialSandboxActivation('live_partial_revision', {
@@ -18634,8 +18634,8 @@ describe('createConfiguredTurnExecutor', () => {
     }
   );
 
-  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
-  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+  // CARRIED(failed-activation-exit, t-release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_FAILED_ACTIVATION_EXIT !== '1')(
     'does not delete a live partial Sandbox after its physical Epoch changes',
     async () => {
       const fixture = await failLivePartialSandboxActivation('live_partial_epoch');
@@ -18972,212 +18972,248 @@ describe('createConfiguredTurnExecutor', () => {
     }
   );
 
-  it.each(['failure', 'mismatch', 'match'] as const)(
+  it.each(['failure', 'mismatch'] as const)(
     'acquires an exact local digest before inspection and stops when acquisition fails (%s)',
-    async (acquisitionResult) => {
-      const coreDb = await createFactoryCoreDb();
-      const effects: NanoHostSessionEffectRequest[] = [];
-      const localDigest = `sha256:${'d'.repeat(64)}`;
-      const suffix =
-        acquisitionResult === 'failure' ? 'factory_newest_lease' : `acquire_${acquisitionResult}`;
-      const turnId = testEntityId('tu', `turn_${suffix}`);
-      const attemptId = testEntityId('attempt', `lease_${suffix}`);
-      const agentSessionId = testEntityId('as', `as_${suffix}`);
-      const setup = createTestAgentSetup({
-        imageRef: localDigest,
-        requiredCapabilities: ['trusted-worker-inference-relay'],
-      });
-      setup.manifest.runtime.image = { kind: 'reference', pullPolicy: 'never', ref: localDigest };
-      const ownerUserId = ensureLocalUser(coreDb);
-      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-      recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
-      await recordTestNativeRuntimeTarget(coreDb);
-      admitFactoryNativeEnvironment(coreDb, setup.manifest);
-      const entry = await createTestQueueEntry(coreDb, {
-        backendId: 'nanohost',
-        queueEntryId: `queue:${attemptId}`,
-        requestId: testEntityId('tu', `request_${suffix}`).slice(3),
-        requestedAgentId: setup.manifest.id,
-        threadId: DEMO_THREAD_ID,
-        turnId,
-        text: 'Acquire the exact local image.',
-        triggerActor: { kind: 'user', id: ownerUserId },
-        workspaceId: DEMO_WORKSPACE_ID,
-      });
-      await publishFactoryAdmission(store, entry);
-      let preparationObserved = false;
-      const nativeStorage = await reopenAdmittedTestNanoHost(coreDb);
-      const runtime = createConfiguredWorkerLifecycleRuntime({
-        nanoHostRecovery: testNanoHostRecoveryJoins(nativeStorage),
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+    (acquisitionResult) => verifyLocalImageAcquisition(acquisitionResult)
+  );
+
+  it('carries the matched local digest into the original Create without opening a Bridge', () =>
+    verifyLocalImageAcquisition('match', true)
+  );
+
+  // CARRIED(failed-activation-exit, t-release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_FAILED_ACTIVATION_EXIT !== '1')(
+    'acquires an exact local digest before inspection and stops when acquisition fails (match)',
+    () => verifyLocalImageAcquisition('match')
+  );
+
+  async function verifyLocalImageAcquisition(
+    acquisitionResult: 'failure' | 'mismatch' | 'match',
+    currentHold = false
+  ) {
+    const coreDb = await createFactoryCoreDb();
+    const effects: NanoHostSessionEffectRequest[] = [];
+    const localDigest = `sha256:${'d'.repeat(64)}`;
+    const suffix =
+      acquisitionResult === 'failure' ? 'factory_newest_lease' : `acquire_${acquisitionResult}`;
+    const turnId = testEntityId('tu', `turn_${suffix}`);
+    const attemptId = testEntityId('attempt', `lease_${suffix}`);
+    const agentSessionId = testEntityId('as', `as_${suffix}`);
+    const setup = createTestAgentSetup({
+      imageRef: localDigest,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    });
+    setup.manifest.runtime.image = { kind: 'reference', pullPolicy: 'never', ref: localDigest };
+    const ownerUserId = ensureLocalUser(coreDb);
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
+    await recordTestNativeRuntimeTarget(coreDb);
+    admitFactoryNativeEnvironment(coreDb, setup.manifest);
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${attemptId}`,
+      requestId: testEntityId('tu', `request_${suffix}`).slice(3),
+      requestedAgentId: setup.manifest.id,
+      threadId: DEMO_THREAD_ID,
+      turnId,
+      text: 'Acquire the exact local image.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+      workspaceId: DEMO_WORKSPACE_ID,
+    });
+    await publishFactoryAdmission(store, entry);
+    let preparationObserved = false;
+    const nativeStorage = await reopenAdmittedTestNanoHost(coreDb);
+    const runtime = createConfiguredWorkerLifecycleRuntime({
+      nanoHostRecovery: testNanoHostRecoveryJoins(nativeStorage),
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      coreDb,
+      store,
+      env: {},
+      fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 1_000_000_000n),
+      workerControlGateway: createDefaultWorkerControlGateway(coreDb, undefined, nativeStorage),
+      nanoHostSessionDispatch: {
+        readAcceptedProviderReadiness: () => ({
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+          assertCurrent() {},
+        }),
+        async effect(requestOrConnection: object, carried?: NanoHostSessionEffectRequest) {
+          const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+          effects.push(request);
+          if (request.kind === 'image.acquire') {
+            const original = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+            expect(store.getTurnById(turnId).agentSessionId).toBe(agentSessionId);
+            expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))).toMatchObject({
+              turnId,
+              agentSessionId,
+            });
+            // Scheduler Admission And Launch: the original preparation excludes a second grant.
+            expect(() =>
+              recordTestExecutionAttempt(coreDb, {
+                entry,
+                attemptId: testEntityId('attempt', `duplicate_${suffix}`),
+                agentSessionId,
+                inputRef: original.inputRef!,
+                bindingRef: original.bindingRef!,
+                sessionCompatibilityKey: 'duplicate-refused',
+                now: () => new Date().toISOString(),
+              })
+            ).toThrow('no longer dispatchable');
+            preparationObserved = true;
+            if (acquisitionResult === 'failure')
+              throw new Error('exact local image is unavailable');
+            return {
+              digest: acquisitionResult === 'mismatch' ? `sha256:${'e'.repeat(64)}` : localDigest,
+            };
+          }
+          if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
+          if (request.kind === 'sandbox.create') throw new Error('Sandbox creation reached');
+          if (request.kind === 'bridge.close') {
+            expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
+              disposition: 'unknown',
+              operationId: effects[2]?.requestId,
+              phase: 'closing',
+            });
+            expect(request.cleanupCarriage).toBeDefined();
+            request.cleanupCarriage!.admit({ kind: request.kind, requestId: request.requestId! });
+            throw new Error('Wider image cleanup is unknown.');
+          }
+          throw new Error(`Unexpected image trial effect: ${request.kind}`);
+        },
+        poll: async () => null,
+        async result() {},
+        async route() {
+          throw new Error('Unexpected semantic route.');
+        },
+      },
+    });
+    const dispatch = () =>
+      runSchedulerDispatchLoop({
         coreDb,
         store,
-        env: {},
-        fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 1_000_000_000n),
-        workerControlGateway: createDefaultWorkerControlGateway(coreDb, undefined, nativeStorage),
-        nanoHostSessionDispatch: {
-          async effect(requestOrConnection: object, carried?: NanoHostSessionEffectRequest) {
-            const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
-            effects.push(request);
-            if (request.kind === 'image.acquire') {
-              const original = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
-              expect(store.getTurnById(turnId).agentSessionId).toBe(agentSessionId);
-              expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))).toMatchObject({
-                turnId,
-                agentSessionId,
-              });
-              // Scheduler Admission And Launch: the original preparation excludes a second grant.
-              expect(() =>
-                recordTestExecutionAttempt(coreDb, {
-                  entry,
-                  attemptId: testEntityId('attempt', `duplicate_${suffix}`),
-                  agentSessionId,
-                  inputRef: original.inputRef!,
-                  bindingRef: original.bindingRef!,
-                  sessionCompatibilityKey: 'duplicate-refused',
-                  now: () => new Date().toISOString(),
-                })
-              ).toThrow('no longer dispatchable');
-              preparationObserved = true;
-              if (acquisitionResult === 'failure')
-                throw new Error('exact local image is unavailable');
-              return {
-                digest: acquisitionResult === 'mismatch' ? `sha256:${'e'.repeat(64)}` : localDigest,
-              };
-            }
-            if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
-            if (request.kind === 'sandbox.create') throw new Error('Sandbox creation reached');
-            if (request.kind === 'bridge.close') {
-              expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
-                disposition: 'unknown',
-                operationId: effects[2]?.requestId,
-                phase: 'closing',
-              });
-              expect(request.cleanupCarriage).toBeDefined();
-              request.cleanupCarriage!.admit({ kind: request.kind, requestId: request.requestId! });
-              throw new Error('Wider image cleanup is unknown.');
-            }
-            throw new Error(`Unexpected image trial effect: ${request.kind}`);
+        turnExecutor: runtime.turnExecutor,
+        executionBackend: runtime.turnExecutor.executionBackend!,
+        agentManifests: [setup.manifest],
+        gatewayConfig: createTestGatewayConfig(),
+        maxDispatches: 1,
+        createAttemptId: () => attemptId,
+        createAgentSessionId: () => agentSessionId,
+        providerRegistry: new ProviderRegistry([
+          {
+            id: 'agent-openrouter',
+            displayName: 'Image fixture',
+            kind: 'local',
+            models: ['openai/gpt-5.2'],
           },
-          poll: async () => null,
-          async result() {},
-          async route() {
-            throw new Error('Unexpected semantic route.');
-          },
-        },
+        ]),
       });
-      const dispatch = () =>
-        runSchedulerDispatchLoop({
-          coreDb,
-          store,
-          turnExecutor: runtime.turnExecutor,
-          executionBackend: runtime.turnExecutor.executionBackend!,
-          agentManifests: [setup.manifest],
-          gatewayConfig: createTestGatewayConfig(),
-          maxDispatches: 1,
-          createAttemptId: () => attemptId,
-          createAgentSessionId: () => agentSessionId,
-          providerRegistry: new ProviderRegistry([
-            {
-              id: 'agent-openrouter',
-              displayName: 'Image fixture',
-              kind: 'local',
-              models: ['openai/gpt-5.2'],
-            },
-          ]),
-        });
-      try {
-        const failure = await dispatch().catch((error: unknown) => error);
-        const messages = (error: unknown): string[] =>
-          error instanceof AggregateError
-            ? [error.message, ...error.errors.flatMap(messages)]
-            : [error instanceof Error ? error.message : String(error)];
-        expect(failure).toBeInstanceOf(Error);
+    try {
+      const failure = await dispatch().catch((error: unknown) => error);
+      const messages = (error: unknown): string[] =>
+        error instanceof AggregateError
+          ? [error.message, ...error.errors.flatMap(messages)]
+          : [error instanceof Error ? error.message : String(error)];
+      expect(failure).toBeInstanceOf(Error);
+      expect(
+        preparationObserved,
+        'The real native preparation must reach image acquisition.'
+      ).toBe(true);
+      expect(messages(failure)).toContain(
+        acquisitionResult === 'failure'
+          ? 'exact local image is unavailable'
+          : acquisitionResult === 'mismatch'
+            ? 'NanoHost local image acquisition returned a different digest.'
+            : 'Sandbox creation reached'
+      );
+      // NanoHost Image Acquisition And Build forbids inspection/create after refusal or mismatch.
+      expect(effects.map((effect) => effect.kind)).toEqual(
+        acquisitionResult !== 'match'
+          ? ['image.acquire']
+          : currentHold
+            ? ['image.acquire', 'image.inspect', 'sandbox.create']
+            : ['image.acquire', 'image.inspect', 'sandbox.create', 'bridge.close']
+      );
+      const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))!;
+      expect(anchor).toMatchObject({ turnId, agentSessionId, attemptId });
+      expect(effects[0]?.input).toMatchObject({
+        imageReference: localDigest,
+        leaseId: attemptId,
+        backendSessionId: anchor.backendSessionId,
+        packageSnapshotId: anchor.packageSnapshotId,
+      });
+      if (acquisitionResult !== 'match') {
         expect(
-          preparationObserved,
-          'The real native preparation must reach image acquisition.'
-        ).toBe(true);
-        expect(messages(failure)).toContain(
-          acquisitionResult === 'failure'
-            ? 'exact local image is unavailable'
-            : acquisitionResult === 'mismatch'
-              ? 'NanoHost local image acquisition returned a different digest.'
-              : 'Sandbox creation reached'
-        );
-        // NanoHost Image Acquisition And Build forbids inspection/create after refusal or mismatch.
-        expect(effects.map((effect) => effect.kind)).toEqual(
-          acquisitionResult === 'match'
-            ? ['image.acquire', 'image.inspect', 'sandbox.create', 'bridge.close']
-            : ['image.acquire']
-        );
-        const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))!;
-        expect(anchor).toMatchObject({ turnId, agentSessionId, attemptId });
-        expect(effects[0]?.input).toMatchObject({
-          imageReference: localDigest,
-          leaseId: attemptId,
-          backendSessionId: anchor.backendSessionId,
-          packageSnapshotId: anchor.packageSnapshotId,
-        });
-        if (acquisitionResult !== 'match') {
-          expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerStorageBindings({ sqlite }, {
-              workspaceId: entry.workspaceId,
-              authorizeContributor: () => true,
-            }))
-          ).toEqual([]);
-          return;
-        }
-        expect(effects[1]?.input).toEqual({ imageDigest: localDigest });
-        expect(effects[2]?.input).toMatchObject({
-          imageDigest: localDigest,
-          leaseId: attemptId,
-          backendSessionId: anchor.backendSessionId,
-          packageSnapshotId: anchor.packageSnapshotId,
-        });
-        // Scheduler cleanup widens once; neither lost result permits release or effect replay.
-        expect(messages(failure)).toContain('Wider image cleanup is unknown.');
-        expect(effects[3]?.requestId).toMatch(/^[0-9a-f]{64}$/);
-        expect(effects[3]?.requestId).not.toBe(effects[2]?.requestId);
-        expect(effects[3]?.input).toMatchObject({
-          leaseId: attemptId,
-          backendSessionId: anchor.backendSessionId,
-          packageSnapshotId: anchor.packageSnapshotId,
-          sandboxId: effects[2]?.input.sandboxId,
-        });
-        expect(anchor).toMatchObject({ state: 'cleanup-failed', physicalCleanedAt: null });
-        expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, {
-            storageRef: (effects[2]!.input.storage as { storageRef: string }).storageRef,
+          readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerStorageBindings({ sqlite }, {
+            workspaceId: entry.workspaceId,
+            authorizeContributor: () => true,
           }))
-        ).toMatchObject({ state: 'unknown' });
-        const original = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
-        expect(original).toMatchObject({
-          disposition: 'unknown',
-          operationId: effects[2]?.requestId,
-          phase: 'closing',
-          fenceRef: null,
-        });
-        await expect(runtime.cleanupBackendSession(anchor)).rejects.toBeInstanceOf(
-          NanoHostCleanupFencePendingError
-        );
-        const competing = await createTestQueueEntry(coreDb, {
-          ...entry,
-          queueEntryId: `queue:${attemptId}:competing`,
-          requestId: testEntityId('tu', 'request_acquire_match_competing').slice(3),
-          turnId: testEntityId('tu', 'turn_acquire_match_competing'),
-          text: readFactoryAdmissionInput(store, entry),
-        });
-        await publishFactoryAdmission(store, competing);
-        expect((await dispatch()).startedTurns).toEqual([]);
-        expect(effects).toHaveLength(4);
-        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toEqual(original);
-        expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))).toEqual(anchor);
-      } finally {
-        await shutdownControlStoreWorkerClient();
-        coreDb.sqlite.close();
+        ).toEqual([]);
+        return;
       }
+      expect(effects[1]?.input).toEqual({ imageDigest: localDigest });
+      expect(effects[2]?.input).toMatchObject({
+        imageDigest: localDigest,
+        leaseId: attemptId,
+        backendSessionId: anchor.backendSessionId,
+        packageSnapshotId: anchor.packageSnapshotId,
+      });
+      if (currentHold) {
+        const original = WorkerStoragePlacementRecordSchema.parse(effects[2]?.input.placement);
+        const retained = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+          placement: storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId }),
+          storage: getWorkerStorageBinding({ sqlite }, { storageRef: original.storageRef }),
+        }));
+        expect(retained.placement).toEqual({ ...original, providerNativeId: null, releaseProofRef: null });
+        expect(retained.storage).toMatchObject({
+          state: 'unknown',
+          currentSandboxBindingRef: null,
+          attachmentGeneration: original.writerGeneration,
+          revision: 3,
+        });
+        return;
+      }
+      // Scheduler cleanup widens once; neither lost result permits release or effect replay.
+      expect(messages(failure)).toContain('Wider image cleanup is unknown.');
+      expect(effects[3]?.requestId).toMatch(/^[0-9a-f]{64}$/);
+      expect(effects[3]?.requestId).not.toBe(effects[2]?.requestId);
+      expect(effects[3]?.input).toMatchObject({
+        leaseId: attemptId,
+        backendSessionId: anchor.backendSessionId,
+        packageSnapshotId: anchor.packageSnapshotId,
+        sandboxId: effects[2]?.input.sandboxId,
+      });
+      expect(anchor).toMatchObject({ state: 'cleanup-failed', physicalCleanedAt: null });
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, {
+          storageRef: (effects[2]!.input.storage as { storageRef: string }).storageRef,
+        }))
+      ).toMatchObject({ state: 'unknown' });
+      const original = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+      expect(original).toMatchObject({
+        disposition: 'unknown',
+        operationId: effects[2]?.requestId,
+        phase: 'closing',
+        fenceRef: null,
+      });
+      await expect(runtime.cleanupBackendSession(anchor)).rejects.toBeInstanceOf(
+        NanoHostCleanupFencePendingError
+      );
+      const competing = await createTestQueueEntry(coreDb, {
+        ...entry,
+        queueEntryId: `queue:${attemptId}:competing`,
+        requestId: testEntityId('tu', 'request_acquire_match_competing').slice(3),
+        turnId: testEntityId('tu', 'turn_acquire_match_competing'),
+        text: readFactoryAdmissionInput(store, entry),
+      });
+      await publishFactoryAdmission(store, competing);
+      expect((await dispatch()).startedTurns).toEqual([]);
+      expect(effects).toHaveLength(4);
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toEqual(original);
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))).toEqual(anchor);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      coreDb.sqlite.close();
     }
-  );
+  }
 
   it('copies measured identity onto a restored binding launched through session.inspect', async () => {
     const coreDb = await createFactoryCoreDb();
