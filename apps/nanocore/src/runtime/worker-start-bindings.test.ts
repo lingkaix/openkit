@@ -2,22 +2,56 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
-import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import { readProduct } from '../storage/control-store-product-records.js';
-import { type CoreDb, openCoreDb, openWorkspaceReadDb } from '../storage/db.js';
+import type { CoreDb } from '../storage/db.js';
 import { ControlHarnessLifecycleInputSchema } from '../storage/harness-lifecycle-codecs.js';
-import { applyMigrations } from '../storage/migrate.js';
+import {
+  cloneWorkerStartRuntimeTarget,
+  closeWorkerStartBindingOwner,
+  countWorkerStartBindings,
+  countWorkerStartStorageParticipants,
+  countWorkerStartUnreleasedPlacements,
+  createWorkerStartBindingOwner,
+  deleteWorkerStartBindingFault,
+  hasWorkerStartAgentSessionBinding,
+  holdWorkerStartQueuePublication,
+  openWorkerStartBindingOwnerReader,
+  openWorkerStartWorkspaceReader,
+  readWorkerStartAgentSessionProduct,
+  readWorkerStartHarnessActiveTurnCount,
+  readWorkerStartHarnessOpenSessionCount,
+  readWorkerStartHarnessOperationState,
+  readWorkerStartNativeHandle,
+  releaseWorkerStartQueuePublicationHold,
+  reopenWorkerStartBindingOwner,
+  transactWorkerStartBindingStorage,
+  type WorkerStartBindingOwner,
+  withWorkerStartAgentSessionEnvironmentFault,
+  withWorkerStartAgentSessionStorageFault,
+  withWorkerStartAgentSessionThreadFault,
+  writeWorkerStartActiveTurnFixture,
+  writeWorkerStartBindingPlacementFault,
+  writeWorkerStartBindingSandboxFault,
+  writeWorkerStartBindingWorkSlotFault,
+  writeWorkerStartHarnessDispatchedFixture,
+  writeWorkerStartHarnessFixture,
+  writeWorkerStartNativeHandleDigestFault,
+  writeWorkerStartNegativeReleaseProofFault,
+  writeWorkerStartProjectionLossFixture,
+  writeWorkerStartReleasedPlacementHistory,
+} from '../storage/test-support/worker-start-binding-witness.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { createTestStore, shutdownTestStoreWorker } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  createTestCoreDb,
+  createTestStore,
+  shutdownTestStoreWorker,
+} from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { recordCoreHarnessConsumption } from './core-journal-records.js';
 import {
@@ -49,7 +83,7 @@ const now = '2026-11-30T00:00:00.000Z';
 
 /** Reserves a real fixture claim through A4, without claiming provider readiness or physical delivery. */
 function reserveFixturePlacement(
-  owner: { sqlite: Database.Database },
+  owner: WorkerStartBindingOwner,
   {
     workspaceId,
     threadId,
@@ -65,16 +99,7 @@ function reserveFixturePlacement(
   const epoch = testEntityId('hepoch', 'worker-start');
   if (suffix) {
     // Only the rollback-scoped fault needs a second target projection. Each target keeps one slot.
-    expect(
-      owner.sqlite
-        .prepare(`INSERT INTO nanohost_runtime_targets (
-          target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-          ready, fresh_empty, physical_epoch, observed_at, slot_count
-        ) SELECT ?, identity_id, deployment_id, connection_generation, predecessor_fenced,
-          ready, fresh_empty, physical_epoch, observed_at, slot_count
-        FROM nanohost_runtime_targets WHERE target_id = 'target'`)
-        .run(target.targetId).changes
-    ).toBe(1);
+    cloneWorkerStartRuntimeTarget(owner, 'target', target.targetId);
   } else {
     allocateNanoHostRuntimeTargetConnectionGeneration(owner, { ...target, observedAt: now });
     upsertNanoHostRuntimeTarget(owner, {
@@ -112,7 +137,7 @@ function reserveFixturePlacement(
     now,
     1
   );
-  const { binding: storage } = owner.sqlite.transaction(() =>
+  const { binding: storage } = transactWorkerStartBindingStorage(owner, () =>
     reserveWorkerStoragePlacement(owner, {
       kind: 'create-and-reserve',
       storageRef,
@@ -150,7 +175,7 @@ function reserveFixturePlacement(
         },
       },
     })
-  )();
+  );
   const placement = getWorkerStoragePlacement(owner, { createAttemptId: attemptId })!;
   return { storage, placement, workSlotRef: contributor.workSlotRef };
 }
@@ -162,18 +187,14 @@ function fixture(
   const opening = typeof arg === 'string' ? arg : 'original';
   const scope = typeof arg === 'object' ? arg : undefined;
   const core =
-    scope?.core ?? openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-worker-start-binding-')));
-  if (!scope) applyMigrations(core);
+    scope?.core ?? createTestCoreDb(mkdtempSync(join(tmpdir(), 'openkit-worker-start-binding-')));
   const root = core.dataRoot;
   const path = join(root, 'extension.sqlite');
-  const owner = { sqlite: new Database(path) };
-  migrate(drizzle(owner.sqlite), {
-    migrationsFolder: fileURLToPath(new URL('../../drizzle/extensions/nanohost/', import.meta.url)),
-  });
+  const owner = createWorkerStartBindingOwner(path);
   onTestFinished(() => {
-    if (owner.sqlite.open) owner.sqlite.close();
+    closeWorkerStartBindingOwner(owner);
     if (!scope) {
-      core.sqlite.close();
+      closeTestCoreDb(core);
       rmSync(root, { force: true, recursive: true });
     }
   });
@@ -186,15 +207,10 @@ function fixture(
     agentSessionId,
   });
   // A6's occupied materialization is not under test. This owner's metadata is not provider readiness or proof.
-  owner.sqlite
-    .prepare(`INSERT INTO harness_instance_records
-    (harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
-     runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
-     max_open_sessions, max_active_turns, open_session_count, active_turn_count,
-     lifecycle_state, drain_state, next_sequence, operation_state, created_at, updated_at)
-    VALUES ('harness', ?, 'harness-binding', ?, 'pi', 'pi', '1', 1, '{}',
-      2, 1, 0, 0, 'open', 'accepting', 0, 'idle', ?, ?)`)
-    .run(placement.sandboxRuntimeId, 'd'.repeat(64), now, now);
+  writeWorkerStartHarnessFixture(owner, {
+    sandboxRuntimeId: placement.sandboxRuntimeId,
+    timestamp: now,
+  });
   const openingSessionId = opening === 'original' ? agentSessionId : allocateEntityId('as');
   openNanoHostAgentSessionBinding(owner, {
     harnessInstanceId: 'harness',
@@ -323,15 +339,9 @@ describe('original Worker start bindings', () => {
     expect(continuations).toBe(0);
     expect(select(input.body.agentSessionId)).toEqual(attached);
     expect(continuations).toBe(1);
-    expect(
-      owner.sqlite.prepare('SELECT count(*) FROM worker_storage_participants').pluck().get()
-    ).toBe(1);
+    expect(countWorkerStartStorageParticipants(owner)).toBe(1);
     // A negative retained flag is not a real stop or permission to release the writer.
-    owner.sqlite
-      .prepare(
-        'UPDATE worker_storage_participants SET release_proof_ref=? WHERE admission_attempt_id=?'
-      )
-      .run('negative-control-only', placement.createAttemptId);
+    writeWorkerStartNegativeReleaseProofFault(owner, placement.createAttemptId);
     expect(() => select(input.body.agentSessionId)).toThrow(
       expect.objectContaining({ code: 'storage_fenced' })
     );
@@ -346,11 +356,7 @@ describe('original Worker start bindings', () => {
       );
       if (condition === 'retired') {
         // Negative control only: the retained flag cannot grant a Writer release.
-        owner.sqlite
-          .prepare(
-            'UPDATE worker_storage_participants SET release_proof_ref=? WHERE admission_attempt_id=?'
-          )
-          .run('negative-control-only', placement.createAttemptId);
+        writeWorkerStartNegativeReleaseProofFault(owner, placement.createAttemptId);
       }
       const original = getWorkerStorageParticipant(owner, {
         admissionAttemptId: placement.createAttemptId,
@@ -361,7 +367,7 @@ describe('original Worker start bindings', () => {
         releaseProofRef: condition === 'missing' ? null : 'negative-control-only',
       });
       expect(input.body.agentSessionId === original.agentSessionId).toBe(condition === 'retired');
-      const observer = { sqlite: new Database(path, { readonly: true }) };
+      const observer = openWorkerStartBindingOwnerReader(path);
       try {
         expect(() => queueNanoHostHarnessOperation(core, input, owner)).toThrow(
           /admitted work slot/
@@ -369,19 +375,16 @@ describe('original Worker start bindings', () => {
         expect(
           readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)
         ).toBeNull();
-        expect(
-          observer.sqlite
-            .prepare('SELECT operation_state, next_sequence FROM harness_instance_records')
-            .get()
-        ).toEqual({ operation_state: 'idle', next_sequence: 0 });
-        expect(
-          observer.sqlite.prepare('SELECT count(*) FROM worker_start_bindings').pluck().get()
-        ).toBe(0);
+        expect(readWorkerStartHarnessOperationState(observer, input.harnessInstanceId)).toEqual({
+          operation_state: 'idle',
+          next_sequence: 0,
+        });
+        expect(countWorkerStartBindings(observer)).toBe(0);
         expect(
           getWorkerStorageParticipant(observer, { admissionAttemptId: placement.createAttemptId })
         ).toEqual(original);
       } finally {
-        observer.sqlite.close();
+        closeWorkerStartBindingOwner(observer);
       }
     }
   );
@@ -408,13 +411,12 @@ describe('original Worker start bindings', () => {
   it.each(observations)('uses exact resume evidence after %s', async (observation, state) => {
     const deferredState = state;
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-close-handoff-'));
-    const core = openCoreDb(root);
+    const core = createTestCoreDb(root);
     onTestFinished(async () => {
       await shutdownTestStoreWorker();
-      core.sqlite.close();
+      closeTestCoreDb(core);
       rmSync(root, { force: true, recursive: true });
     });
-    applyMigrations(core);
     const userId = ensureLocalUser(core);
     const store = createTestStore({ dataRoot: root });
     const workspace = await store.createWorkspace('Original close owner');
@@ -425,7 +427,7 @@ describe('original Worker start bindings', () => {
     });
     const firstThread = await store.createThread(workspace.id, 'First holder Thread');
     const first = fixture({ core, workspaceId: workspace.id, threadId: firstThread.id });
-    const { owner, path, placement } = first;
+    const { owner, placement } = first;
     const useSecondSlot = observation === 'unknown with handoff';
     const thread = useSecondSlot
       ? await store.createThread(workspace.id, 'Original close Thread')
@@ -473,24 +475,20 @@ describe('original Worker start bindings', () => {
         { owner }
       )!;
     const settle = (result: Parameters<typeof settleNanoHostHarnessOperation>[1]['result']) =>
-      owner.sqlite.transaction(() =>
+      transactWorkerStartBindingStorage(owner, () =>
         settleNanoHostHarnessOperation(
           core,
           { sandboxIntegrationBindingRef, result, timestamp: now },
           owner
         )
-      )();
+      );
     queueNanoHostHarnessOperation(
       core,
       { ...input, prepared: prepareNanoHostHarnessOperation(core, input, owner) },
       owner
     );
     const open = dispatch();
-    const readHandle = () =>
-      owner.sqlite
-        .prepare(`SELECT native_handle_state AS state, native_handle_digest AS digest
-        FROM agent_session_runtime_bindings WHERE agent_session_id = ?`)
-        .get(session.id);
+    const readHandle = () => readWorkerStartNativeHandle(owner, session.id);
     const opened = {
       schemaVersion: open.schemaVersion,
       operationId: open.operationId,
@@ -523,7 +521,7 @@ describe('original Worker start bindings', () => {
     }
     expect(settle(opened)).toBe('settled');
     const acknowledge = (result: Parameters<typeof settle>[0]) =>
-      core.sqlite.transaction(() =>
+      transactWorkerStartBindingStorage(core, () =>
         acknowledgeNanoHostHarnessResult(
           core,
           {
@@ -539,7 +537,7 @@ describe('original Worker start bindings', () => {
           },
           owner
         )
-      )();
+      );
     acknowledge(opened);
     const original = readNanoHostWorkerStartBinding(core, open.operationId, owner)!;
     const queueSelector = (operation: 'session.inspect' | 'session.close') => {
@@ -575,12 +573,11 @@ describe('original Worker start bindings', () => {
       observation === 'deferred close after unknown'
     ) {
       // Owner fixture for an entered Turn; no scheduler submission or external effect is claimed.
-      owner.sqlite
-        .prepare(
-          "UPDATE agent_session_runtime_bindings SET lifecycle_state = 'active', current_turn_id = ? WHERE agent_session_id = ?"
-        )
-        .run(allocateEntityId('tu'), session.id);
-      owner.sqlite.prepare('UPDATE harness_instance_records SET active_turn_count = 1').run();
+      writeWorkerStartActiveTurnFixture(owner, {
+        agentSessionId: session.id,
+        harnessInstanceId: input.harnessInstanceId,
+        turnId: allocateEntityId('tu'),
+      });
     }
     // Use actual inspection queue, dispatch and result settlement, including the terminal UPDATE arm.
     const inspect = (state: 'pending' | 'ready' | 'unknown' | 'absent', lifecycle = 'failed') => {
@@ -610,21 +607,11 @@ describe('original Worker start bindings', () => {
         expect(() => settle(inspected)).toThrow(/native handle transition/);
         expect(readHandle()).toEqual({ state: 'ready', digest: nativeHandleDigest });
         if (observedState === 'ready') {
-          expect(
-            owner.sqlite
-              .prepare('SELECT active_turn_count FROM harness_instance_records')
-              .pluck()
-              .get()
-          ).toBe(1);
+          expect(readWorkerStartHarnessActiveTurnCount(owner, input.harnessInstanceId)).toBe(1);
           expect(settle({ ...inspected, body: { ...inspected.body, nativeHandleDigest } })).toBe(
             'settled'
           );
-          expect(
-            owner.sqlite
-              .prepare('SELECT active_turn_count FROM harness_instance_records')
-              .pluck()
-              .get()
-          ).toBe(0);
+          expect(readWorkerStartHarnessActiveTurnCount(owner, input.harnessInstanceId)).toBe(0);
         }
         return;
       }
@@ -701,12 +688,7 @@ describe('original Worker start bindings', () => {
       queueNanoHostHarnessOperation(core, { ...request, prepared }, owner);
       const { schemaVersion, operationId, sequence, harnessInstanceId } = prepared.command;
       // Dispatch is owned by the admitted Native writer. Seed only that boundary; settle the real queued command.
-      expect(
-        owner.sqlite
-          .prepare(`UPDATE harness_instance_records SET operation_state = 'dispatched'
-        WHERE operation_id = ? AND operation_state = 'queued'`)
-          .run(operationId).changes
-      ).toBe(1);
+      writeWorkerStartHarnessDispatchedFixture(owner, operationId);
       expect(() =>
         settle({
           schemaVersion,
@@ -718,9 +700,7 @@ describe('original Worker start bindings', () => {
         })
       ).toThrow(/native handle transition/);
       expect(readHandle()).toEqual({ state: 'absent', digest: null });
-      expect(
-        owner.sqlite.prepare('SELECT active_turn_count FROM harness_instance_records').pluck().get()
-      ).toBe(0);
+      expect(readWorkerStartHarnessActiveTurnCount(owner, input.harnessInstanceId)).toBe(0);
       return;
     }
     const close = queueSelector('session.close');
@@ -738,11 +718,9 @@ describe('original Worker start bindings', () => {
         { sandboxIntegrationBindingRef, result, timestamp: now },
         owner
       );
-    const capacity = () =>
-      owner.sqlite.prepare('SELECT open_session_count FROM harness_instance_records').pluck().get();
+    const capacity = () => readWorkerStartHarnessOpenSessionCount(owner, input.harnessInstanceId);
     // The close receipt remains actionable after Native reopens, including after an unknown inspection.
-    owner.sqlite.close();
-    owner.sqlite = new Database(path, { fileMustExist: true });
+    reopenWorkerStartBindingOwner(owner);
     if (deferred) {
       expect(readHandle()).toEqual({ state: deferredState, digest: null });
       const durableSession = await store.getAgentSession(session.id);
@@ -750,9 +728,9 @@ describe('original Worker start bindings', () => {
       expect(durableSession?.nativeHandleDigest ?? null).toBeNull();
       expect(capacity()).toBe(initialCapacity);
       const consumer = observeClose()!;
-      core.sqlite.transaction(() =>
+      transactWorkerStartBindingStorage(core, () =>
         recordCoreHarnessConsumption(core, consumer.key, consumer.consumer, now)
-      )();
+      );
       expect(settle(result)).toBe('settled');
       expect(readHandle()).toBeUndefined();
       expect(capacity()).toBe(0);
@@ -761,11 +739,7 @@ describe('original Worker start bindings', () => {
       return;
     }
     if (nonIdle) {
-      const active = () =>
-        owner.sqlite
-          .prepare('SELECT active_turn_count FROM harness_instance_records')
-          .pluck()
-          .get();
+      const active = () => readWorkerStartHarnessActiveTurnCount(owner, input.harnessInstanceId);
       expect(observeClose()).toBeNull();
       expect(() => settle(result)).toThrow(/resume handoff/);
       expect(capacity()).toBe(initialCapacity);
@@ -791,9 +765,9 @@ describe('original Worker start bindings', () => {
       await store.updateAgentSession(session.id, { nativeHandleDigest });
     }
     const consumer = observeClose()!;
-    core.sqlite.transaction(() =>
+    transactWorkerStartBindingStorage(core, () =>
       recordCoreHarnessConsumption(core, consumer.key, consumer.consumer, now)
-    )();
+    );
     // Faults after the exact Core ACK must not let it substitute for the handoff at Native deletion.
     const refuseClose = () => {
       expect(() => settle(result)).toThrow(/resume handoff/);
@@ -802,39 +776,32 @@ describe('original Worker start bindings', () => {
     const rollback = new Error('Restore fixture evidence');
     const withNativeFault = <T>(fault: () => T, verify: (value: T) => void = refuseClose) => {
       try {
-        owner.sqlite.transaction(() => {
+        transactWorkerStartBindingStorage(owner, () => {
           verify(fault());
           throw rollback;
-        })();
+        });
       } catch (error) {
         if (error !== rollback) throw error;
       }
     };
     for (const fault of [
       () => {
-        owner.sqlite
-          .prepare(
-            'UPDATE agent_session_runtime_bindings SET native_handle_digest = ? WHERE agent_session_id = ?'
-          )
-          .run(differentDigest, session.id);
+        writeWorkerStartNativeHandleDigestFault(owner, session.id, differentDigest);
         expect(readHandle()).toEqual({
           state: useSecondSlot ? 'unknown' : 'ready',
           digest: differentDigest,
         });
       },
-      () =>
-        owner.sqlite
-          .prepare('DELETE FROM worker_start_bindings WHERE start_operation_id = ?')
-          .run(open.operationId),
+      () => deleteWorkerStartBindingFault(owner, open.operationId),
       ...(useSecondSlot
         ? [
             () => {
               // Both slots are valid contributors of this generation; only the original agrees with the AgentSession.
-              owner.sqlite
-                .prepare(
-                  'UPDATE worker_start_bindings SET work_slot_ref = ? WHERE start_operation_id = ?'
-                )
-                .run(first.input.workSlotRef, open.operationId);
+              writeWorkerStartBindingWorkSlotFault(
+                owner,
+                open.operationId,
+                first.input.workSlotRef
+              );
               expect(
                 readNanoHostWorkerStartBinding(core, open.operationId, owner)?.workSlotRef
               ).toBe(first.input.workSlotRef);
@@ -845,44 +812,32 @@ describe('original Worker start bindings', () => {
       withNativeFault(fault);
 
     if (useSecondSlot) {
-      const reader = openWorkspaceReadDb(root, workspace.id);
-      const writer = new Database(reader.sqlite.name, { fileMustExist: true });
+      const reader = openWorkerStartWorkspaceReader(root, workspace.id);
       try {
-        const scope = { kind: 'workspace' as const, workspaceId: workspace.id };
-        const raw = writer
-          .prepare('SELECT record_json FROM control_agent_sessions WHERE id = ?')
-          .pluck()
-          .get(session.id) as string;
-        const write = writer.prepare(
-          'UPDATE control_agent_sessions SET thread_id = ?, record_json = ? WHERE id = ?'
-        );
-        const withWorkspaceFault = (change: Record<string, unknown>, verify = refuseClose) => {
-          try {
-            write.run(
-              change.threadId ?? session.threadId,
-              JSON.stringify({ ...JSON.parse(raw), ...change }),
-              session.id
-            );
-            // The ordinary independent reader can still use the faulted record, so the close predicate decides.
-            expect(
-              readProduct(reader.sqlite, scope, 'agent-session', session.id)?.record
-            ).toMatchObject(change);
-            verify();
-          } finally {
-            write.run(session.threadId, raw, session.id);
-          }
+        const verifyWorkspaceFault = (change: Record<string, unknown>, verify = refuseClose) => {
+          // The ordinary independent reader can still use the faulted record, so the close predicate decides.
+          expect(
+            readWorkerStartAgentSessionProduct(reader, workspace.id, session.id)?.record
+          ).toMatchObject(change);
+          verify();
         };
-        withWorkspaceFault({ threadId: firstThread.id });
-        withWorkspaceFault({ environmentPackageSnapshotId: null });
-        withWorkspaceFault({
-          retainedStorage: { ...retainedStorage, storageRef: allocateEntityId('wst') },
-        });
-        withWorkspaceFault({
-          retainedStorage: {
-            ...retainedStorage,
-            attachmentGeneration: retainedStorage.attachmentGeneration + 1,
-          },
-        });
+        withWorkerStartAgentSessionThreadFault(reader, session.id, firstThread.id, () =>
+          verifyWorkspaceFault({ threadId: firstThread.id })
+        );
+        withWorkerStartAgentSessionEnvironmentFault(reader, session.id, () =>
+          verifyWorkspaceFault({ environmentPackageSnapshotId: null })
+        );
+        const wrongStorageRef = { ...retainedStorage, storageRef: allocateEntityId('wst') };
+        withWorkerStartAgentSessionStorageFault(reader, session.id, wrongStorageRef, () =>
+          verifyWorkspaceFault({ retainedStorage: wrongStorageRef })
+        );
+        const wrongGeneration = {
+          ...retainedStorage,
+          attachmentGeneration: retainedStorage.attachmentGeneration + 1,
+        };
+        withWorkerStartAgentSessionStorageFault(reader, session.id, wrongGeneration, () =>
+          verifyWorkspaceFault({ retainedStorage: wrongGeneration })
+        );
 
         withNativeFault(
           () => {
@@ -897,15 +852,11 @@ describe('original Worker start bindings', () => {
               workSlotRef: foreign.workSlotRef,
               attachmentGeneration: foreign.placement.writerGeneration,
             };
-            owner.sqlite
-              .prepare(
-                'UPDATE worker_start_bindings SET sandbox_runtime_id = ?, work_slot_ref = ? WHERE start_operation_id = ?'
-              )
-              .run(
-                foreign.placement.sandboxRuntimeId,
-                foreignStorage.workSlotRef,
-                open.operationId
-              );
+            writeWorkerStartBindingPlacementFault(owner, {
+              startOperationId: open.operationId,
+              sandboxRuntimeId: foreign.placement.sandboxRuntimeId,
+              workSlotRef: foreignStorage.workSlotRef,
+            });
             expect(readNanoHostWorkerStartBinding(core, open.operationId, owner)).toMatchObject({
               sandboxRuntimeId: foreign.placement.sandboxRuntimeId,
               placement: foreign.placement,
@@ -913,37 +864,22 @@ describe('original Worker start bindings', () => {
             return foreignStorage;
             // Align the storage predicates with the other valid claim, not the resident Harness's Sandbox.
           },
-          (foreignStorage) => withWorkspaceFault({ retainedStorage: foreignStorage })
+          (foreignStorage) =>
+            withWorkerStartAgentSessionStorageFault(reader, session.id, foreignStorage, () =>
+              verifyWorkspaceFault({ retainedStorage: foreignStorage })
+            )
         );
 
         withNativeFault(() => {
           // A released same-target incarnation is readable history, never the resident Harness Sandbox.
-          const source = owner.sqlite
-            .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
-            .get(placement.sandboxRuntimeId) as Record<string, unknown>;
           const historicalRuntimeId = allocateEntityId('sbxi');
-          const historical = {
-            ...source,
-            sandbox_runtime_id: historicalRuntimeId,
-            provider_address: workerStorageProviderAddress(historicalRuntimeId),
-            create_attempt_id: allocateEntityId('attempt'),
-            create_operation_id: 'historical-create',
-            sandbox_binding_ref: 'historical-binding',
-            sandbox_integration_binding_ref: 'historical-integration-binding',
-            release_proof_ref: 'historical-release-proof',
-          };
-          const columns = Object.keys(historical);
-          owner.sqlite
-            .prepare(
-              `INSERT INTO sandbox_runtime_records (${columns.join(',')})
-               VALUES (${columns.map((column) => `@${column}`).join(',')})`
-            )
-            .run(historical);
-          owner.sqlite
-            .prepare(
-              'UPDATE worker_start_bindings SET sandbox_runtime_id = ? WHERE start_operation_id = ?'
-            )
-            .run(historicalRuntimeId, open.operationId);
+          writeWorkerStartReleasedPlacementHistory(owner, {
+            sourceSandboxRuntimeId: placement.sandboxRuntimeId,
+            historicalRuntimeId,
+            providerAddress: workerStorageProviderAddress(historicalRuntimeId),
+            createAttemptId: allocateEntityId('attempt'),
+          });
+          writeWorkerStartBindingSandboxFault(owner, open.operationId, historicalRuntimeId);
           const start = readNanoHostWorkerStartBinding(core, open.operationId, owner);
           expect(start?.sandboxRuntimeId).toBe(historicalRuntimeId);
           expect(start?.sandboxRuntimeId).not.toBe(placement.sandboxRuntimeId);
@@ -954,18 +890,10 @@ describe('original Worker start bindings', () => {
             writerGeneration: placement.writerGeneration,
             releaseProofRef: 'historical-release-proof',
           });
-          expect(
-            owner.sqlite
-              .prepare(
-                'SELECT count(*) FROM sandbox_runtime_records WHERE storage_ref = ? AND release_proof_ref IS NULL'
-              )
-              .pluck()
-              .get(placement.storageRef)
-          ).toBe(1);
+          expect(countWorkerStartUnreleasedPlacements(owner, placement.storageRef)).toBe(1);
         });
       } finally {
-        writer.close();
-        reader.sqlite.close();
+        closeTestCoreDb(reader);
       }
     }
     expect(settle(result)).toBe('settled');
@@ -981,28 +909,14 @@ describe('original Worker start bindings', () => {
         agentSessionId: first.input.body.agentSessionId,
         workSlotRef: first.input.workSlotRef,
       });
-      expect(
-        owner.sqlite
-          .prepare('SELECT 1 FROM agent_session_runtime_bindings WHERE agent_session_id = ?')
-          .get(first.input.body.agentSessionId)
-      ).toBeDefined();
+      expect(hasWorkerStartAgentSessionBinding(owner, first.input.body.agentSessionId)).toBe(true);
     }
-    expect(
-      owner.sqlite
-        .prepare('SELECT 1 FROM agent_session_runtime_bindings WHERE agent_session_id = ?')
-        .get(session.id)
-    ).toBeUndefined();
+    expect(hasWorkerStartAgentSessionBinding(owner, session.id)).toBe(false);
 
-    owner.sqlite.close();
-    owner.sqlite = new Database(path, { fileMustExist: true });
-    const reopened = openWorkspaceReadDb(root, workspace.id);
+    reopenWorkerStartBindingOwner(owner);
+    const reopened = openWorkerStartWorkspaceReader(root, workspace.id);
     try {
-      const retained = readProduct(
-        reopened.sqlite,
-        { kind: 'workspace', workspaceId: workspace.id },
-        'agent-session',
-        session.id
-      );
+      const retained = readWorkerStartAgentSessionProduct(reopened, workspace.id, session.id);
       expect(retained?.record).toMatchObject({
         id: session.id,
         nativeHandleDigest,
@@ -1016,7 +930,7 @@ describe('original Worker start bindings', () => {
       expect(settle(result)).toBe('replayed');
       expect(capacity()).toBe(initialCapacity - 1);
     } finally {
-      reopened.sqlite.close();
+      closeTestCoreDb(reopened);
     }
   });
 
@@ -1106,15 +1020,15 @@ describe('original Worker start bindings', () => {
       body: { reasonCode: 'dependency_failed' },
     };
     expect(
-      owner.sqlite.transaction(() =>
+      transactWorkerStartBindingStorage(owner, () =>
         settleNanoHostHarnessOperation(
           core,
           { sandboxIntegrationBindingRef, result, timestamp: now },
           owner
         )
-      )()
+      )
     ).toBe('settled');
-    core.sqlite.transaction(() =>
+    transactWorkerStartBindingStorage(core, () =>
       acknowledgeNanoHostHarnessResult(
         core,
         {
@@ -1130,7 +1044,7 @@ describe('original Worker start bindings', () => {
         },
         owner
       )
-    )();
+    );
     const original = readNanoHostWorkerStartBinding(core, operationId, owner);
     expect(original?.workerId).toSatisfy((id: string) => isEntityId('wkr', id));
     expect(queueNanoHostHarnessOperation(core, input, owner)).toBe(0);
@@ -1146,59 +1060,49 @@ describe('original Worker start bindings', () => {
 
   it('publishes no start or Worker before commit and rolls both back on queue failure', () => {
     const { core, owner, path, input } = fixture();
-    const observer = { sqlite: new Database(path, { readonly: true }) };
+    const observer = openWorkerStartBindingOwnerReader(path);
     try {
       expect(() =>
-        owner.sqlite.transaction(() => {
+        transactWorkerStartBindingStorage(owner, () => {
           queueNanoHostHarnessOperation(core, input, owner);
           expect(
             readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)
           ).toBeNull();
           expect(
-            observer.sqlite
-              .prepare('SELECT operation_state FROM harness_instance_records')
-              .pluck()
-              .get()
+            readWorkerStartHarnessOperationState(observer, input.harnessInstanceId)?.operation_state
           ).toBe('idle');
           throw new Error('lost transaction before commit');
-        })()
+        })
       ).toThrow('lost transaction before commit');
       expect(
         readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)
       ).toBeNull();
       expect(
-        observer.sqlite
-          .prepare('SELECT operation_state FROM harness_instance_records')
-          .pluck()
-          .get()
+        readWorkerStartHarnessOperationState(observer, input.harnessInstanceId)?.operation_state
       ).toBe('idle');
       // Inject a failure after the binding INSERT, at publication; neither half may survive.
-      owner.sqlite.exec(`CREATE TRIGGER hold_order BEFORE UPDATE OF operation_state ON harness_instance_records
-        WHEN NEW.operation_state = 'queued' BEGIN SELECT RAISE(ABORT, 'held queue publication'); END`);
+      holdWorkerStartQueuePublication(owner);
       expect(() => queueNanoHostHarnessOperation(core, input, owner)).toThrow(
         'held queue publication'
       );
       expect(
         readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)
       ).toBeNull();
-      owner.sqlite.exec('DROP TRIGGER hold_order');
+      releaseWorkerStartQueuePublicationHold(owner);
       expect(queueNanoHostHarnessOperation(core, input, owner)).toBe(0);
       expect(
         readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, observer)?.workerId
       ).toSatisfy((id: string) => isEntityId('wkr', id));
       expect(
-        observer.sqlite
-          .prepare('SELECT operation_state FROM harness_instance_records')
-          .pluck()
-          .get()
+        readWorkerStartHarnessOperationState(observer, input.harnessInstanceId)?.operation_state
       ).toBe('queued');
     } finally {
-      observer.sqlite.close();
+      closeWorkerStartBindingOwner(observer);
     }
   });
 
   it('reads one original Worker after reply loss, reopen and loss of current projections without republishing', () => {
-    const { core, owner, path, input, placement } = fixture();
+    const { core, owner, input, placement } = fixture();
     queueNanoHostHarnessOperation(core, input, owner);
     const original = readNanoHostWorkerStartBinding(
       core,
@@ -1217,25 +1121,20 @@ describe('original Worker start bindings', () => {
     expect(readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, owner)).toEqual(
       original
     );
-    owner.sqlite.close();
-    owner.sqlite = new Database(path, { fileMustExist: true });
+    reopenWorkerStartBindingOwner(owner);
     expect(readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, owner)).toEqual(
       original
     );
     // Deliberate projection loss is not a real subsequent-command or stop witness; those need the paired pin.
-    owner.sqlite.exec(`DELETE FROM agent_session_runtime_bindings;
-      UPDATE harness_instance_records SET operation_state='idle', next_sequence=7,
-        operation_id=NULL, command_body_json=NULL, command_fingerprint=NULL, lifecycle_state='closed'`);
+    writeWorkerStartProjectionLossFixture(owner);
     expect(readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, owner)).toEqual(
       original
     );
     expect(queueNanoHostHarnessOperation(core, input, owner)).toBe(0);
     expect(
-      owner.sqlite.prepare('SELECT operation_state FROM harness_instance_records').pluck().get()
+      readWorkerStartHarnessOperationState(owner, input.harnessInstanceId)?.operation_state
     ).toBe('idle');
-    expect(owner.sqlite.prepare('SELECT count(*) FROM worker_start_bindings').pluck().get()).toBe(
-      1
-    );
+    expect(countWorkerStartBindings(owner)).toBe(1);
     expect(readNanoHostWorkerStartBinding(core, 'f'.repeat(64), owner)).toBeNull();
     const changed = { ...input, body: { ...input.body, effectiveSetupGeneration: 2 } };
     expect(() => queueNanoHostHarnessOperation(core, changed, owner)).toThrow(/original command/);
