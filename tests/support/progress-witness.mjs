@@ -14,6 +14,7 @@ import { listenWitnessProxy } from './progress-witness-proxy.mts';
 const admitPath = '/api/nanohost/transport/session/admit';
 const readinessPath = '/api/nanohost/transport/session/readiness';
 const createResultPath = '/api/nanohost/transport/effects/sandbox.create/result';
+const harnessPollPath = '/worker-control/harness/poll';
 const qualifiedReleaseError = 'Worker storage original placement requires qualified release proof.';
 const heldSlotError = 'A held Work Slot blocks the whole one-slot v0.2.0 target.';
 const port = 18081;
@@ -21,22 +22,39 @@ const port = 18081;
 export const witnessCorePort = 18082;
 
 /** Relays the real Core consumer on one upstream connection per Host connection. */
-async function interceptCoreResults(report) {
+async function interceptCoreResults(report, coldCreate) {
   let captured;
+  let close;
   let restarted = false;
   const proxy = await listenWitnessProxy({
     port,
     destination: `http://127.0.0.1:${witnessCorePort}`,
-    observedPaths: [admitPath, readinessPath, createResultPath],
+    observedPaths: [admitPath, readinessPath, createResultPath, harnessPollPath],
     onError: (error) => {
       report.interceptorError ??= error;
     },
-    async observe({ path, body, connection, forward }) {
+    async observe({ path, body, connection, dropReply, forward }) {
       if (path === admitPath) {
         const reply = await forward();
         if (reply.headers[':status'] === 200)
           connection.generation = JSON.parse(reply.body.toString()).connectionGeneration;
         return reply;
+      }
+      if (path === harnessPollPath) {
+        const reply = await forward();
+        if (coldCreate || restarted || reply.headers[':status'] !== 200) return reply;
+        const command = JSON.parse(reply.body.toString());
+        if (command.operation !== 'session.close') return reply;
+        // Core made the real delivery decision. The original Host never receives this close.
+        close ??= {
+          operationId: command.operationId,
+          harnessInstanceId: command.harnessInstanceId,
+          sequence: command.sequence,
+          connectionGeneration: connection.generation,
+        };
+        assert.equal(command.operationId, close.operationId);
+        dropReply();
+        return;
       }
       if (path === readinessPath) {
         const reply = await forward();
@@ -48,7 +66,10 @@ async function interceptCoreResults(report) {
         body.toString()
       );
       // The distinct post-retirement refill is not the original recovery receipt.
-      if (report.deliveries.at(-1)?.stage === 'replay-ack' && requestId !== captured.requestId)
+      if (
+        (!coldCreate && captured) ||
+        (report.deliveries.at(-1)?.stage === 'replay-ack' && requestId !== captured.requestId)
+      )
         return await forward();
       assert.match(requestId, /^[0-9a-f]{64}$/);
       assert.equal(failureCode, undefined, 'Host returned a failed Create before the recovery cut');
@@ -67,6 +88,15 @@ async function interceptCoreResults(report) {
       if (!captured) {
         assert.equal(restarted, false);
         captured = delivery;
+        if (!coldCreate) {
+          const reply = await forward();
+          report.deliveries.push({
+            ...delivery,
+            stage: 'live-create-result',
+            status: reply.headers[':status'],
+          });
+          return reply;
+        }
         report.deliveries.push({ ...delivery, stage: 'held-before-consumer' });
         return;
       }
@@ -104,6 +134,7 @@ async function interceptCoreResults(report) {
   });
   return {
     captured: () => captured,
+    closeCommand: () => close,
     cut: proxy.pause,
     close: proxy.close,
     afterRestart() {
@@ -170,9 +201,13 @@ function readPlacement(data, incarnation) {
       SELECT r.sandbox_runtime_id AS incarnation, r.origin_host_epoch_id AS physicalEpoch,
         r.provider_address AS providerAddress, r.provider_native_id AS providerNativeId,
         r.create_attempt_id AS attemptId, r.create_operation_id AS requestId,
+        r.storage_ref AS storageRef, r.writer_generation AS writerGeneration,
+        r.lifecycle_state AS lifecycleState, r.health_state AS healthState,
+        r.drain_state AS drainState, r.cleanup_state AS cleanupState,
         r.release_proof_ref AS releaseProof,
         r.runtime_target_id AS runtimeTargetId, t.slot_count AS slots, b.state AS writerState,
         b.current_sandbox_binding_ref AS attachedBinding,
+        t.ready AS ready, t.physical_epoch AS targetEpoch, t.connection_generation AS targetGeneration,
         (SELECT count(*) FROM worker_storage_participants p
           WHERE p.storage_ref = r.storage_ref AND p.attachment_generation = r.writer_generation
             AND p.release_proof_ref IS NULL) AS heldParticipants
@@ -318,6 +353,227 @@ async function verifyRefill({ operation, data, original, control, reply }) {
   }
 }
 
+/** Read the real Worker final and capture by the original Turn and storage generation. */
+function readCloseBasis(data, original, turn, close) {
+  const native = new DatabaseSync(path.join(data, 'server/extensions/nanohost/state.sqlite'), {
+    readOnly: true,
+  });
+  const workspace = new DatabaseSync(
+    path.join(data, 'workspaces', turn.workspaceId, 'db/workspace.sqlite'),
+    { readOnly: true }
+  );
+  try {
+    return {
+      final: native
+        .prepare(`SELECT record_key AS recordKey, accepted_at AS acceptedAt
+        FROM worker_control_records WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
+        AND operation = 'final_status'`)
+        .get(turn.workspaceId, turn.threadId, turn.turnId),
+      capture: workspace
+        .prepare(`SELECT collection_id AS collectionId
+        FROM workspace_snapshot_collections WHERE workspace_id = ? AND storage_ref = ?
+        AND json_extract(identity_json, '$.turnId') = ?
+        AND json_extract(identity_json, '$.attachmentGeneration') = ?
+        AND collection_id LIKE 'release-%'`)
+        .get(turn.workspaceId, original.storageRef, turn.turnId, original.writerGeneration),
+      close: native
+        .prepare(`SELECT operation, operation_id AS operationId,
+        operation_sequence AS sequence, operation_state AS state FROM harness_instance_records
+        WHERE harness_instance_id = ? AND sandbox_runtime_id = ?`)
+        .get(close.harnessInstanceId, original.incarnation),
+    };
+  } finally {
+    workspace.close();
+    native.close();
+  }
+}
+
+/** Read the scheduler's actual no-effect capacity decision for the contender. */
+function readCapacityRefusal(data, turnId) {
+  const db = new DatabaseSync(path.join(data, 'server/db/core.sqlite'), { readOnly: true });
+  try {
+    return db
+      .prepare(`SELECT attempt_id AS attemptId, terminal_cause AS reason
+      FROM scheduler_execution_attempts WHERE turn_id = ? AND phase = 'closed'
+      AND operation_id IS NULL AND terminal_cause = 'backend-busy'`)
+      .get(turnId);
+  } finally {
+    db.close();
+  }
+}
+
+/** Exercise the scheduler after an actual same-Epoch close owner is lost. */
+async function witnessFenceReclaim({
+  data,
+  control,
+  original,
+  turn,
+  receipt,
+  core,
+  operation,
+  report,
+  restart,
+  setReply,
+}) {
+  const deadline = Date.now() + 120_000;
+  const result = await observe('live Core Create acknowledgement', deadline, () => {
+    if (report.interceptorError) throw Error(report.interceptorError);
+    return report.deliveries.find((delivery) => delivery.stage === 'live-create-result');
+  });
+  assert.equal(result.status, 204);
+  const consumed = readConsumption(data, turn.workspaceId, receipt);
+  report.consumption = { status: 'fail', after: consumed };
+  assert.equal(consumed.completed.length, 1);
+  assert.equal(consumed.completed[0].receiptDigest, receipt.receiptDigest);
+  assert.equal(
+    readPlacement(data, original.incarnation)?.providerNativeId,
+    receipt.providerNativeId
+  );
+  report.consumption.status = 'pass';
+  const close = await observe(
+    'original Harness session.close before Host receipt',
+    deadline,
+    () => {
+      if (report.interceptorError) throw Error(report.interceptorError);
+      return core.closeCommand();
+    }
+  );
+  const basis = readCloseBasis(data, original, turn, close);
+  assert.ok(
+    basis.final && basis.capture,
+    'The original accepted final and capture must precede the cut'
+  );
+  assert.equal(basis.close?.operation, 'session.close');
+  assert.equal(basis.close.operationId, close.operationId);
+  assert.equal(basis.close.sequence, close.sequence);
+  report.closeBarrier = { ...close, ...basis };
+
+  // The live owner has a 300 s close budget. Let its own expiry persist the fence before the cut.
+  const isFenced = (live) =>
+    live?.lifecycleState === 'failed' &&
+    live.drainState === 'draining' &&
+    live.cleanupState === 'unknown' &&
+    live.releaseProof === null;
+  report.fenceBeforeRestart = await observe(
+    'live owner fences the original lost close',
+    Date.now() + 310_000,
+    () => {
+      const live = readPlacement(data, original.incarnation);
+      const retained = readCloseBasis(data, original, turn, close).close;
+      if (
+        isFenced(live) &&
+        retained?.operationId === close.operationId &&
+        retained.state === 'unknown'
+      )
+        return live;
+    }
+  );
+  await restart();
+  const latch = await observe(
+    'stranded fenced latch on the original ready Epoch',
+    Date.now() + 120_000,
+    () => {
+      const live = readPlacement(data, original.incarnation);
+      if (!live?.ready) return;
+      assert.equal(
+        live.targetEpoch,
+        original.physicalEpoch,
+        'The test requires the same surviving Host Epoch'
+      );
+      if (live.targetGeneration <= close.connectionGeneration || !isFenced(live)) return;
+      assert.ok(
+        live.attachedBinding && live.heldParticipants > 0,
+        'The fence must still charge the original placement'
+      );
+      return live;
+    }
+  );
+  report.reclaim = { status: 'unreached', latch };
+
+  setReply(`RECLAIM ${randomUUID()}`);
+  const scope = await openThread(operation, 'Fence reclaim contender');
+  const turnInput = {
+    ...scope,
+    requestId: randomUUID(),
+    input: 'Reply after reclaiming the held slot.',
+  };
+  const next = await operation('turn.start', turnInput);
+  const decision = await observe(
+    'reclaim decision for the competing Turn',
+    Date.now() + 60_000,
+    async () => {
+      const refused = readCapacityRefusal(data, next.id);
+      if (refused) return refused;
+      const current = await operation('turn.read', { ...scope, turnId: next.id }, false);
+      if (
+        current.status === 'failed' &&
+        /capacity|held Work Slot|qualified release proof/i.test(current.error?.message ?? '')
+      )
+        return current.error;
+      if (
+        current.status === 'failed' ||
+        current.status === 'interrupted' ||
+        current.status === 'cancelled'
+      )
+        throw Error(
+          `Contender failed outside reclaim: ${JSON.stringify(current.error ?? current.status)}`
+        );
+      if (current.status === 'running' || current.status === 'completed')
+        return { reason: 'started' };
+    }
+  );
+  const after = readPlacement(data, original.incarnation);
+  assert.equal(after?.targetEpoch, original.physicalEpoch);
+  if (decision.reason === 'started') {
+    report.reclaim = { status: 'fail', latch, decision, after, turnId: next.id };
+    assert.ok(
+      after.releaseProof,
+      'Reclaim must record qualified release before starting the new Turn'
+    );
+    report.reclaim.status = 'pass';
+    return;
+  }
+  assert.equal(after.releaseProof, null);
+  assert.equal(after.attachedBinding, latch.attachedBinding);
+  assert.equal(
+    (await providerEvents(control)).filter((event) => event.stage === 'provider-create').length,
+    1
+  );
+  report.reclaim = { status: 'fail', latch, decision, after, turnId: next.id };
+  throw Error(
+    'FENCE-RECLAIM: competing Turn refused while the original fenced latch still holds the slot'
+  );
+}
+
+/** Terminate the exact App process at a fixture barrier and reopen Core on the same root. */
+async function restartCore({ data, core, command, health, report }) {
+  const boot = async () =>
+    JSON.parse(await fs.readFile(path.join(data, 'server/runtime/nanocore.lock'), 'utf8')).bootId;
+  const before = await boot();
+  const pid = Number(
+    await command('progress-app-pid-before', 'docker', [
+      'inspect',
+      '--format',
+      '{{.State.Pid}}',
+      'golden-path-app',
+    ])
+  );
+  assert.ok(Number.isSafeInteger(pid) && pid > 1, 'The fixture must own one live App process');
+  core.cut();
+  process.kill(pid, 'SIGKILL');
+  assert.equal(
+    (await command('progress-app-exit', 'docker', ['wait', 'golden-path-app'])).trim(),
+    '137'
+  );
+  await command('progress-core-start', 'docker', ['start', 'golden-path-app']);
+  await health();
+  const after = await boot();
+  assert.ok(before && after);
+  assert.notEqual(after, before, 'Core must boot in a fresh process');
+  report.coreBoots = { before, after };
+  core.afterRestart();
+}
+
 /** Run the N=1 cut and record each verdict, including a refused recovery before useful output. */
 export async function runProgressWitness({
   root,
@@ -328,24 +584,27 @@ export async function runProgressWitness({
   operation,
   health,
   setReply,
+  coldCreate = false,
 }) {
   const control = path.join(root, 'progress-witness');
   const data = path.join(root, 'data');
   await fs.mkdir(control, { mode: 0o700 });
   const report = {
+    scenario: coldCreate ? 'cold-create' : 'fence-reclaim',
     deliveries: [],
     providerCreate: { status: 'unreached' },
     consumption: { status: 'unreached' },
     usefulTurn: { status: 'unreached' },
     slotReuse: { status: 'unreached' },
+    reclaim: { status: 'unreached' },
   };
-  const core = await interceptCoreResults(report);
+  const core = await interceptCoreResults(report, coldCreate);
   let original;
   try {
     await install(control);
     const scope = await openThread(operation, 'Progress witness B');
     const reply = `PROGRESS ${randomUUID()}`;
-    setReply(reply);
+    setReply(coldCreate ? reply : null);
     writeFileSync(path.join(control, 'arm-provider'), '');
     let admissionError;
     const admission = operation('turn.start', {
@@ -382,7 +641,7 @@ export async function runProgressWitness({
     report.before = before;
     await fs.writeFile(path.join(control, 'release-provider'), '');
     const deadline = Math.min(preflightDeadline, before.originalDeadline);
-    const receipt = await observe('Host result before Core consumption', deadline, () => {
+    const receipt = await observe('original Create result from Host', deadline, () => {
       if (admissionError) throw admissionError;
       if (report.interceptorError) throw Error(report.interceptorError);
       return core.captured();
@@ -391,80 +650,70 @@ export async function runProgressWitness({
     assert.equal(receipt.providerAddress, gate.providerAddress);
     assert.equal(receipt.providerNativeId, gate.providerNativeId);
     assert.equal(receipt.physicalEpoch, gate.physicalEpoch);
-    assert.deepEqual(readConsumption(data, scope.workspaceId, receipt), before);
-    const initial = JSON.parse(
-      await fs.readFile(path.join(data, 'server/runtime/nanocore.lock'), 'utf8')
-    );
-    const pid = Number(
-      await command('progress-app-pid-before', 'docker', [
-        'inspect',
-        '--format',
-        '{{.State.Pid}}',
-        'golden-path-app',
-      ])
-    );
-    assert.ok(Number.isSafeInteger(pid) && pid > 1, 'The fixture must own one live App process');
-    core.cut();
-    process.kill(pid, 'SIGKILL');
-    assert.equal(
-      (await command('progress-app-exit', 'docker', ['wait', 'golden-path-app'])).trim(),
-      '137'
-    );
-    await command('progress-core-start', 'docker', ['start', 'golden-path-app']);
-    await health();
-    const successor = JSON.parse(
-      await fs.readFile(path.join(data, 'server/runtime/nanocore.lock'), 'utf8')
-    );
-    assert.ok(initial.bootId && successor.bootId);
-    assert.notEqual(successor.bootId, initial.bootId, 'Core must boot in a fresh process');
-    report.coreBoots = { before: initial.bootId, after: successor.bootId };
-    core.afterRestart();
+    const restart = () => restartCore({ data, core, command, health, report });
+    if (!coldCreate) {
+      await witnessFenceReclaim({
+        data,
+        control,
+        original,
+        turn,
+        receipt,
+        core,
+        operation,
+        report,
+        restart,
+        setReply,
+      });
+    } else {
+      assert.deepEqual(readConsumption(data, scope.workspaceId, receipt), before);
+      await restart();
 
-    report.consumption = { status: 'fail' };
-    const replayError = await observe('second original result and its ACK', deadline, () => {
-      const last = report.deliveries.at(-1);
-      if (last?.stage === 'consumer-refused')
-        throw Error(`Create result HTTP ${last.status}: ${last.detail}`);
-      if (report.interceptorError) throw Error(report.interceptorError);
-      return last?.stage === 'replay-ack';
-    }).then(
-      () => undefined,
-      (error) => error
-    );
-    try {
-      report.consumption.after = readConsumption(data, scope.workspaceId, receipt);
-    } catch (error) {
-      if (!replayError) throw error;
-      report.consumption.journalError = error.message;
+      report.consumption = { status: 'fail' };
+      const replayError = await observe('second original result and its ACK', deadline, () => {
+        const last = report.deliveries.at(-1);
+        if (last?.stage === 'consumer-refused')
+          throw Error(`Create result HTTP ${last.status}: ${last.detail}`);
+        if (report.interceptorError) throw Error(report.interceptorError);
+        return last?.stage === 'replay-ack';
+      }).then(
+        () => undefined,
+        (error) => error
+      );
+      try {
+        report.consumption.after = readConsumption(data, scope.workspaceId, receipt);
+      } catch (error) {
+        if (!replayError) throw error;
+        report.consumption.journalError = error.message;
+      }
+      if (replayError) throw replayError;
+      const [cut, lost, replay] = report.deliveries;
+      assert.equal(report.deliveries.length, 3, 'One cut and exactly two post-restart deliveries');
+      assert.ok(cut.connectionGeneration < lost.connectionGeneration);
+      assert.ok(lost.connectionGeneration < replay.connectionGeneration);
+      const { after } = report.consumption;
+      assert.equal(after.originalStep, before.originalStep);
+      assert.equal(
+        after.completed.length,
+        1,
+        'Expected exactly one durable linked successful consumption'
+      );
+      assert.equal(after.completed[0].receiptDigest, receipt.receiptDigest);
+      assert.equal(
+        readPlacement(data, original.incarnation)?.providerNativeId,
+        receipt.providerNativeId
+      );
+      report.consumption.status = 'pass';
+
+      report.usefulTurn = { status: 'fail' };
+      const admitted = await admission;
+      if (admitted) assert.equal(admitted.id, turn.turnId);
+      report.usefulTurn = {
+        status: 'pass',
+        ...(await observeTurn(operation, { ...scope, turnId: turn.turnId }, reply, deadline)),
+      };
+      report.slotReuse = { status: 'fail' };
+      report.slotReuse = await verifyRefill({ operation, data, original, control, reply });
     }
-    if (replayError) throw replayError;
-    const [cut, lost, replay] = report.deliveries;
-    assert.equal(report.deliveries.length, 3, 'One cut and exactly two post-restart deliveries');
-    assert.ok(cut.connectionGeneration < lost.connectionGeneration);
-    assert.ok(lost.connectionGeneration < replay.connectionGeneration);
-    const { after } = report.consumption;
-    assert.equal(after.originalStep, before.originalStep);
-    assert.equal(
-      after.completed.length,
-      1,
-      'Expected exactly one durable linked successful consumption'
-    );
-    assert.equal(after.completed[0].receiptDigest, receipt.receiptDigest);
-    assert.equal(
-      readPlacement(data, original.incarnation)?.providerNativeId,
-      receipt.providerNativeId
-    );
-    report.consumption.status = 'pass';
-
-    report.usefulTurn = { status: 'fail' };
-    const admitted = await admission;
-    if (admitted) assert.equal(admitted.id, turn.turnId);
-    report.usefulTurn = {
-      status: 'pass',
-      ...(await observeTurn(operation, { ...scope, turnId: turn.turnId }, reply, deadline)),
-    };
-    report.slotReuse = { status: 'fail' };
-    report.slotReuse = await verifyRefill({ operation, data, original, control, reply });
   } catch (error) {
     report.firstError = error.message;
   } finally {

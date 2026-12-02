@@ -32,6 +32,7 @@ type ObservedExchange = (input: {
   path: string;
   body: Buffer;
   connection: ProxyConnection;
+  dropReply: () => void;
   forward: () => Promise<ProxyReply>;
 }) => Promise<ProxyReply | undefined>;
 
@@ -128,6 +129,7 @@ export async function listenWitnessProxy(options: {
         path,
         body,
         connection,
+        dropReply: () => stream.close(NGHTTP2_CANCEL),
         forward: async () => {
           const target = upstream.request(headers, { endStream: false });
           const response = Promise.withResolvers<IncomingHttpHeaders>();

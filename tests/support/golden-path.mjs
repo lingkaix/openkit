@@ -287,8 +287,15 @@ async function stub() {
       let text;
       let toolResult;
       if (phase === 'administration') text = 'Golden path setup ready.';
-      else if (phase === 'progress-witness') text = witnessReply;
-      else {
+      else if (phase === 'progress-witness') {
+        // A real failed Worker final drives the ordinary non-reusable close path.
+        if (witnessReply === null) {
+          response.writeHead(400, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ error: { message: 'Progress witness model refusal' } }));
+          return;
+        }
+        text = witnessReply;
+      } else {
         const result = body.messages.findLast((message) => message.role === 'tool');
         if (step > 0) {
           assert.ok(result, 'A real tool result must precede the next step');
@@ -869,6 +876,7 @@ async function run(witness = false) {
     if (witness) {
       const { runProgressWitness, witnessCorePort } = await import('./progress-witness.mjs');
       await runProgressWitness({
+        coldCreate: witness === 'cold-create',
         root,
         evidence,
         secrets,
@@ -885,7 +893,7 @@ async function run(witness = false) {
           phase = 'progress-witness';
         },
       });
-      console.log('N=1 Create recovery witness finished. See progress-witness.json.');
+      console.log('N=1 progress witness finished. See progress-witness.json.');
       return;
     }
     await install(server.address().port);
@@ -1269,14 +1277,14 @@ if (mode === 'self-check') {
 } else {
   validate();
   if (mode === 'package') await bundle();
-  else if (mode === 'run-progress-witness') {
+  else if (mode === 'run-progress-witness' || mode === 'run-progress-witness-cold-create') {
     assert.equal(
       process.env.IMAGES,
       'build',
       'The progress witness requires exact-source build mode'
     );
     await fs.writeFile(witnessSelection, '', { flag: 'wx', mode: 0o600 });
-    await run(true);
+    await run(mode === 'run-progress-witness' ? 'fence-reclaim' : 'cold-create');
   } else if (mode === 'run') {
     if (existsSync(witnessSelection)) console.log('The opt-in progress witness used this fixture.');
     else await run();

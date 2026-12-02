@@ -68,7 +68,7 @@ test('holds a request outside its consumer and drops one real reply across conne
     destination: `http://127.0.0.1:${(upstream.address() as { port: number }).port}`,
     observedPaths: ['/observed'],
     onError: (error) => errors.push(error),
-    async observe({ body, connection, forward }) {
+    async observe({ body, connection, dropReply, forward }) {
       assert.deepEqual(body, Buffer.from('original'));
       arrivals++;
       if (arrivals === 1) {
@@ -81,14 +81,21 @@ test('holds a request outside its consumer and drops one real reply across conne
         connection.cut();
         return;
       }
+      if (arrivals === 3) {
+        dropReply();
+        return;
+      }
       return reply;
     },
   });
   const sessions: ReturnType<typeof connect>[] = [];
-  const request = (path: string) => {
+  const open = () => {
     const client = connect(`http://127.0.0.1:${proxy.port}`);
     sessions.push(client);
     client.on('error', () => {});
+    return client;
+  };
+  const request = (path: string, client = open()) => {
     const stream = client.request({ ':method': 'POST', ':path': path });
     const response = Promise.withResolvers<string | undefined>();
     let body = '';
@@ -116,7 +123,9 @@ test('holds a request outside its consumer and drops one real reply across conne
     proxy.resume();
     assert.equal(await request('/observed'), undefined);
     assert.equal(forwarded, 1);
-    assert.equal(await request('/observed'), 'upstream result/0');
+    const surviving = open();
+    assert.equal(await request('/observed', surviving), undefined);
+    assert.equal(await request('/observed', surviving), 'upstream result/0');
     assert.equal(await request('/untouched'), 'upstream result/0');
     assert.equal(connectionCount, 4);
     assert.deepEqual(errors, []);
