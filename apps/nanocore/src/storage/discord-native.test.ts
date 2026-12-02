@@ -697,9 +697,14 @@ describe('Discord native family', () => {
     }
   });
 
-  it.each(['stage-envelope', 'claim-origin', 'write-disclosure', 'settle-origin'])(
+  it.each([
+    ['stage-envelope', 'stopped before OpenKit could handle it'],
+    ['claim-origin', 'unknown'],
+    ['write-disclosure', 'unknown'],
+    ['settle-origin', 'already handled'],
+  ])(
     'keeps lost %s acknowledgement unknown without invoking, replaying content or reposting',
-    async (stage) => {
+    async (stage, replayOutcome) => {
       const f = await fixture();
       await f.pair();
       const disclosure = stage === 'write-disclosure' ? undefined : await f.disclose();
@@ -741,9 +746,7 @@ describe('Discord native family', () => {
         expect(native.frames).toHaveLength(posts);
         await f.cold();
         expect(f.retained(input.id)).toEqual(retained);
-        expect(text(await f.channel.handleSignedInteraction(signed))).toContain(
-          stage === 'settle-origin' ? 'already handled' : 'unknown'
-        );
+        expect(text(await f.channel.handleSignedInteraction(signed))).toContain(replayOutcome);
         expect(f.invoke).toHaveBeenCalledTimes(stage === 'settle-origin' ? 1 : 0);
       } finally {
         if (timeout) clearTimeout(timeout);
