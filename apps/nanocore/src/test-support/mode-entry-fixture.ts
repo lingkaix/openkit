@@ -43,13 +43,21 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { readWorkObservations } from '../storage/work-observations.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { openAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { type CreateAppOptions, createApp, createAppWithWorkspaceAuthority } from './app.js';
 import { confirmContextDefaults, confirmContextDefaultsForApp } from './context-defaults.js';
 import { createDemoStore } from './demo-store.js';
+import { testEntityId } from './entity-ids.js';
 import { ensureLocalUser } from './local-user.js';
-import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
-import { createNativeTaskAdmissionFixture } from './native-task-admission.js';
+import {
+  admitTestNativeEnvironmentForRoot,
+  recordTestNativeRuntimeTarget,
+} from './native-environment.js';
+import {
+  createNativeTaskAdmissionFixture,
+  modelNativeTaskVolumeInspection,
+} from './native-task-admission.js';
 import { operationRequest } from './operation-request.js';
 import { asPiAiGatewayClientDouble } from './pi-ai-gateway-client-double.js';
 import { createTestServerWorkStore } from './server-work-store.js';
@@ -777,7 +785,24 @@ export const independentTasksAdmissionOwnership: () => Promise<void> = async () 
   const dataRoot = mkdtempSync(join(tmpdir(), 'route-b-two-tasks-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
-  ensureLocalUser(coreDb);
+  const actorId = ensureLocalUser(coreDb);
+  const identityId = testEntityId('host', 'two-independent-tasks');
+  const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+  const {
+    value: { owner },
+  } = await openAdmittedTestNanoHost(coreDb);
+  await owner.enrollTransport({
+    kind: 'enroll',
+    actor: { kind: 'local', userId: actorId },
+    record: {
+      tokenId: testEntityId('nhtok', 'two-independent-tasks'),
+      tokenHash: `sha256:${'e'.repeat(64)}`,
+      ownerNanoHostIdentityId: identityId,
+      deploymentId: target.deploymentId,
+      responsibleServerAdminActorId: actorId,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    },
+  });
   const store = await createDemoStore({ dataRoot, knowledge: [] });
   const setup = createTestAgentSetup({
     requiredCapabilities: ['trusted-worker-inference-relay'],
@@ -805,6 +830,11 @@ export const independentTasksAdmissionOwnership: () => Promise<void> = async () 
   const native = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => config.current(),
   });
+  const modeledEffect = modelNativeTaskVolumeInspection(
+    native.sessionDispatch,
+    target.connectionGeneration
+  );
+  const inspect = vi.spyOn(native.sessionDispatch, 'effect').mockImplementation(modeledEffect);
   const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
   const executor = native.executor;
   const backend = executor.executionBackend!;
@@ -998,6 +1028,7 @@ export const independentTasksAdmissionOwnership: () => Promise<void> = async () 
         .mock.results.filter((r) => r.type === 'return')
         .map((r) => r.value)
     );
+    inspect.mockRestore();
     submitObservation.mockRestore();
     if (productOwners.observeTurnAdmission === admissions) admissions.mockRestore();
     await native.restore();

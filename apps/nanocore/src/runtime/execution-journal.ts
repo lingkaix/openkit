@@ -66,7 +66,10 @@ import {
   createNanoHostEffectRequest,
   nanoHostCleanupEffectInput,
 } from './nanohost-effect-identity.js';
-import { NanoHostPlacementRetirementReceiptSchema } from './nanohost-placement-retirement.js';
+import {
+  type NanoHostPlacementRetirementReceipt,
+  NanoHostPlacementRetirementReceiptSchema,
+} from './nanohost-placement-retirement.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
@@ -1162,19 +1165,62 @@ export function createExecutionStepJournalReader(
  * @returns Retained invocation; an identical repeat does not renew its clock or revision.
  * @throws For changed identity/input, closed authority, malformed values or absent transaction.
  */
+/** Private journal admission brand for the qualified Core placement owner. */
+export const verifiedCorePlacementClosure = Symbol('verified-core-placement-closure');
+
+/** Call-local authority from the original Core, Workspace and NanoHost transaction join. */
+export interface VerifiedCorePlacementClosure {
+  readonly [verifiedCorePlacementClosure]: true;
+  readonly core: CoreDb;
+  readonly workspace: WorkspaceDb;
+  readonly native: CoreDb['sqlite'];
+  readonly requestId: string;
+  readonly receipt: NanoHostPlacementRetirementReceipt;
+}
+
+/** Grants only the exact journal writer the marker that the Core reservation just qualified. */
+function readVerifiedCorePlacementClosure(
+  db: CoreDb | WorkspaceDb,
+  intent: ExecutionJournalIntent,
+  proof: VerifiedCorePlacementClosure
+): NanoHostPlacementRetirementReceipt {
+  if (
+    proof[verifiedCorePlacementClosure] !== true ||
+    proof.core !== db ||
+    !db.sqlite.inTransaction ||
+    !proof.native.inTransaction ||
+    !proof.workspace.sqlite.inTransaction ||
+    intent.execution.ref.owner.kind !== 'server' ||
+    intent.execution.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
+    intent.execution.ref.executionId !== `idle-cleanup:${proof.requestId}` ||
+    intent.stepId !== `effect:${proof.requestId}` ||
+    intent.carriage.requestId !== proof.requestId ||
+    !intent.control.authorityRefs.includes(proof.receipt.placementRef)
+  )
+    throw new Error('Placement retirement receipt requires verified Core ingress closure.');
+  return proof.receipt;
+}
+
 const verifiedKernelStep = Symbol('verified-kernel-step');
 
 export function writeExecutionJournalIntent(
   db: CoreDb | WorkspaceDb,
   input: ExecutionJournalIntent,
   producerProcessWitness?: string,
-  authority?: typeof verifiedKernelStep
+  authority?: typeof verifiedKernelStep | VerifiedCorePlacementClosure
 ): ExecutionInvocation {
   requireWriter(db, input.execution.ref);
-  // #951: replace this hold only with the original Core ingress-closure verifier, never a caller flag.
-  // The adopted member is readable; a well-shaped digest or an old unmarked step is not closure.
   if (input.carriage.placementRetirement !== undefined)
     throw new Error('Placement retirement receipt requires verified Core ingress closure.');
+  if (authority !== undefined && authority !== verifiedKernelStep) {
+    input = {
+      ...input,
+      carriage: {
+        ...input.carriage,
+        placementRetirement: readVerifiedCorePlacementClosure(db, input, authority),
+      },
+    };
+  }
   const admission = input.execution;
   const control = controlSchema.parse(input.control);
   requireContainmentControl(control);

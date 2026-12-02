@@ -2194,260 +2194,275 @@ describe('first-release worker faults (real Core crossings)', () => {
 
   // Real Core setup needs fixture time; virtual time checks prompt failure without waiting on the result budget.
   // CARRIED(t-release-min): WorkerStorageBindingError: Worker storage original placement requires qualified release proof.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([false, true])(
-    'fails a lost committed turn.start quickly for an older Worker that omits sequence proof (writableFinished: %s)',
-    async (finished) => {
-      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
-      vi.setSystemTime(vi.getRealSystemTime());
-      const f = await faultFixture({ alignFixtureWall: true, useLayoutDeploymentId: true });
-      try {
-        const opened = await f.dispatch('session.open');
-        await f.result(opened, {
-          ...ready,
-          maxActiveTurns: opened.body.maxActiveTurns,
-          state: 'open',
-        });
-        await f.waitQueued('turn.start');
-        const lineage = {
-          ...onNative(f.coreDb, (owner) =>
-            getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
-          )!,
-          requestId: f.requestId,
-        };
-        f.loseNextPoll(true, finished);
-        expect(await f.poll()).toEqual({ status: undefined, body: '' });
-        expect(f.droppedCommand()?.operation).toBe('turn.start');
-        if (finished)
-          expect(f.droppedTransport()).toEqual({
-            writableFinished: true,
-            resetCode: constants.NGHTTP2_CANCEL,
-          });
-        const nextPoll = await f.poll();
-        // Prompt cleanup may already have retired the Integration; neither response may carry work.
-        expect([204, 409]).toContain(nextPoll.status);
-        // The admitted reader refuses reads while the unknown-delivery failure publication is pending
-        // on the virtual clock. The same four Native-evidence reads run after that publication settles
-        // below; accepted Worker evidence is append-only, so the settled absence covers this earlier read.
-        const expectedFailure = 'NanoHost Harness turn.start delivery incomplete: outcome unknown.';
-        await vi.advanceTimersByTimeAsync(100);
-        const failureTime = performance.now();
-        await expect(f.running).rejects.toThrow(expectedFailure);
-        expect(performance.now()).toBe(failureTime);
-        expect(f.isSettled()).toBe(true);
-        const turn = f.store.getTurnById(testEntityId('tu', 'fault-turn'));
-        expect(turn.status).toBe('failed');
-        expect(turn.error?.message).toContain(expectedFailure);
-        expect(
-          f.store.getTurnEvents(turn.id).filter((event) => event.event === 'turn.completed')
-        ).toEqual([
-          expect.objectContaining({
-            data: expect.objectContaining({
-              type: 'turn-completed',
-              stopReason: 'error',
-              turn: expect.objectContaining({ status: 'failed' }),
-            }),
-          }),
-        ]);
-        expect(new FsStore({ dataRoot: f.coreDb.dataRoot }).getTurnById(turn.id)).toEqual(turn);
-        expect(
-          onNative(f.coreDb, (owner) => listWorkerControlAcceptedEvents(owner, lineage))
-        ).toEqual([]);
-        // Include accepted content chunks and other record kinds omitted by canonical-event readers.
-        expect(
-          readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-            sqlite
-              .prepare(`SELECT count(*) AS count FROM worker_control_records
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: fails a lost committed turn.start quickly for an older Worker that omits sequence proof (writableFinished: case)',
+    () => {
+      it.each([false, true])(
+        'fails a lost committed turn.start quickly for an older Worker that omits sequence proof (writableFinished: %s)',
+        async (finished) => {
+          vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
+          vi.setSystemTime(vi.getRealSystemTime());
+          const f = await faultFixture({ alignFixtureWall: true, useLayoutDeploymentId: true });
+          try {
+            const opened = await f.dispatch('session.open');
+            await f.result(opened, {
+              ...ready,
+              maxActiveTurns: opened.body.maxActiveTurns,
+              state: 'open',
+            });
+            await f.waitQueued('turn.start');
+            const lineage = {
+              ...onNative(f.coreDb, (owner) =>
+                getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
+              )!,
+              requestId: f.requestId,
+            };
+            f.loseNextPoll(true, finished);
+            expect(await f.poll()).toEqual({ status: undefined, body: '' });
+            expect(f.droppedCommand()?.operation).toBe('turn.start');
+            if (finished)
+              expect(f.droppedTransport()).toEqual({
+                writableFinished: true,
+                resetCode: constants.NGHTTP2_CANCEL,
+              });
+            const nextPoll = await f.poll();
+            // Prompt cleanup may already have retired the Integration; neither response may carry work.
+            expect([204, 409]).toContain(nextPoll.status);
+            // The admitted reader refuses reads while the unknown-delivery failure publication is pending
+            // on the virtual clock. The same four Native-evidence reads run after that publication settles
+            // below; accepted Worker evidence is append-only, so the settled absence covers this earlier read.
+            const expectedFailure =
+              'NanoHost Harness turn.start delivery incomplete: outcome unknown.';
+            await vi.advanceTimersByTimeAsync(100);
+            const failureTime = performance.now();
+            await expect(f.running).rejects.toThrow(expectedFailure);
+            expect(performance.now()).toBe(failureTime);
+            expect(f.isSettled()).toBe(true);
+            const turn = f.store.getTurnById(testEntityId('tu', 'fault-turn'));
+            expect(turn.status).toBe('failed');
+            expect(turn.error?.message).toContain(expectedFailure);
+            expect(
+              f.store.getTurnEvents(turn.id).filter((event) => event.event === 'turn.completed')
+            ).toEqual([
+              expect.objectContaining({
+                data: expect.objectContaining({
+                  type: 'turn-completed',
+                  stopReason: 'error',
+                  turn: expect.objectContaining({ status: 'failed' }),
+                }),
+              }),
+            ]);
+            expect(new FsStore({ dataRoot: f.coreDb.dataRoot }).getTurnById(turn.id)).toEqual(turn);
+            expect(
+              onNative(f.coreDb, (owner) => listWorkerControlAcceptedEvents(owner, lineage))
+            ).toEqual([]);
+            // Include accepted content chunks and other record kinds omitted by canonical-event readers.
+            expect(
+              readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+                sqlite
+                  .prepare(`SELECT count(*) AS count FROM worker_control_records
           WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
             AND agent_session_id = ? AND package_snapshot_id = ? AND request_id IS ?`)
-              .get(
-                lineage.workspaceId,
-                lineage.threadId,
-                lineage.turnId,
-                lineage.agentSessionId,
-                lineage.packageSnapshotId,
-                lineage.requestId ?? null
+                  .get(
+                    lineage.workspaceId,
+                    lineage.threadId,
+                    lineage.turnId,
+                    lineage.agentSessionId,
+                    lineage.packageSnapshotId,
+                    lineage.requestId ?? null
+                  )
               )
-          )
-        ).toEqual({ count: 0 });
-        expect(
-          onNative(f.coreDb, (owner) => getWorkerControlAcceptedFinalStatus(owner, lineage))
-        ).toBeNull();
-        expect(
-          requireNanoHostExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease'))
-            .lastWorkerSequence
-        ).toBeNull();
-        expect(
-          onNative(f.coreDb, (owner) =>
-            getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
-          )
-        ).toMatchObject({ state: 'launching', physicalCleanedAt: null });
-        expect(f.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
-        expect(f.coreDb.sqlite.prepare('PRAGMA integrity_check').get()).toEqual({
-          integrity_check: 'ok',
-        });
-        markSchedulerAttemptForTerminalTurn(f.coreDb, turn);
-        // D97/D111: a prompt terminal failure cannot prove physical absence or unread evidence.
-        expect(
-          requireSchedulerExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease'))
-        ).toMatchObject({
-          phase: 'closing',
-          disposition: 'unknown',
-          operationId: expect.any(String),
-          fenceRef: null,
-        });
-        const attemptId = testEntityId('attempt', 'fault-lease');
-        const { readExecutionJournalRoot } = await import('./execution-journal.js');
-        const { readNanoHostRecoveryLease } = await import(
-          '../storage/nanohost-recovery-native.js'
-        );
-        const { readRetainedNanoHostSubmission } = await import(
-          '../storage/nanohost-submitted-lease.js'
-        );
-        const readReceipt = () => {
-          const original = readRetainedNanoHostSubmission(f.coreDb, attemptId);
-          if (!original) throw new Error('Missing original submission after Poll loss.');
-          return readAdmittedTestNanoHost(
-            f.coreDb,
-            (sqlite) => readNanoHostRecoveryLease(sqlite, original.lease).proof.physicalCleanup
-          );
-        };
-        const releaseCount = () =>
-          f.coreDb.sqlite
-            .prepare(`SELECT count(*) FROM control_execution_steps WHERE state='completed'
+            ).toEqual({ count: 0 });
+            expect(
+              onNative(f.coreDb, (owner) => getWorkerControlAcceptedFinalStatus(owner, lineage))
+            ).toBeNull();
+            expect(
+              requireNanoHostExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease'))
+                .lastWorkerSequence
+            ).toBeNull();
+            expect(
+              onNative(f.coreDb, (owner) =>
+                getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
+              )
+            ).toMatchObject({ state: 'launching', physicalCleanedAt: null });
+            expect(f.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
+            expect(f.coreDb.sqlite.prepare('PRAGMA integrity_check').get()).toEqual({
+              integrity_check: 'ok',
+            });
+            markSchedulerAttemptForTerminalTurn(f.coreDb, turn);
+            // D97/D111: a prompt terminal failure cannot prove physical absence or unread evidence.
+            expect(
+              requireSchedulerExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease'))
+            ).toMatchObject({
+              phase: 'closing',
+              disposition: 'unknown',
+              operationId: expect.any(String),
+              fenceRef: null,
+            });
+            const attemptId = testEntityId('attempt', 'fault-lease');
+            const { readExecutionJournalRoot } = await import('./execution-journal.js');
+            const { readNanoHostRecoveryLease } = await import(
+              '../storage/nanohost-recovery-native.js'
+            );
+            const { readRetainedNanoHostSubmission } = await import(
+              '../storage/nanohost-submitted-lease.js'
+            );
+            const readReceipt = () => {
+              const original = readRetainedNanoHostSubmission(f.coreDb, attemptId);
+              if (!original) throw new Error('Missing original submission after Poll loss.');
+              return readAdmittedTestNanoHost(
+                f.coreDb,
+                (sqlite) => readNanoHostRecoveryLease(sqlite, original.lease).proof.physicalCleanup
+              );
+            };
+            const releaseCount = () =>
+              f.coreDb.sqlite
+                .prepare(`SELECT count(*) FROM control_execution_steps WHERE state='completed'
               AND step_id='worker-terminal-release'
               AND json_extract(control_json,'$.attemptId')=?`)
-            .pluck()
-            .get(attemptId);
-        expect(readReceipt()).toBeUndefined();
-        expect(releaseCount()).toBe(0);
-        expect(
-          readExecutionJournalRoot(f.coreDb, { owner: { kind: 'server' }, executionId: attemptId })
-            .exclusionRefs
-        ).toEqual([
-          `workspace:${lineage.workspaceId}`,
-          `thread:${lineage.threadId}`,
-          `turn:${lineage.turnId}`,
-          `session:${lineage.agentSessionId}`,
-        ]);
+                .pluck()
+                .get(attemptId);
+            expect(readReceipt()).toBeUndefined();
+            expect(releaseCount()).toBe(0);
+            expect(
+              readExecutionJournalRoot(f.coreDb, {
+                owner: { kind: 'server' },
+                executionId: attemptId,
+              }).exclusionRefs
+            ).toEqual([
+              `workspace:${lineage.workspaceId}`,
+              `thread:${lineage.threadId}`,
+              `turn:${lineage.turnId}`,
+              `session:${lineage.agentSessionId}`,
+            ]);
 
-        // A physical receipt cannot replace the original Workspace handoff proof.
-        await vi.advanceTimersByTimeAsync(1);
-        await f.connectFreshEpoch();
-        const { workerBackendTeardownEvidenceId } = await import('./runtime-evidence.js');
-        const { ControlNanoHostPreparationReleaseInputSchema } = await import(
-          '../storage/core-journal-codecs.js'
-        );
-        const { inspectCoreNanoHostRecoveryRelease } = await import(
-          '../storage/core-journal-native.js'
-        );
-        const teardownId = workerBackendTeardownEvidenceId(lineage.packageSnapshotId);
-        const cut = cutRefusalRequest(
-          (request) => request.operation === 'nanohost-terminal-release',
-          async (post) => {
-            const workspace = openWorkspaceDb(f.coreDb.dataRoot, lineage.workspaceId);
-            try {
-              const row = workspace.sqlite
-                .prepare(
-                  'SELECT completed_at AS completedAt FROM runtime_evidence WHERE runtime_evidence_id=?'
-                )
-                .get(teardownId) as { completedAt: string };
-              expect(readReceipt()).toMatchObject({ observedAt: row.completedAt });
-              const write = workspace.sqlite.prepare(
-                'UPDATE runtime_evidence SET completed_at=? WHERE runtime_evidence_id=?'
-              );
-              expect(write.run('2000-01-01T00:00:00.000Z', teardownId).changes).toBe(1);
-              try {
-                return await post();
-              } finally {
-                write.run(row.completedAt, teardownId);
-              }
-            } finally {
-              workspace.sqlite.close();
-            }
-          }
-        );
-        const firstCause = requireSchedulerExecutionAttempt(f.coreDb, attemptId).terminalCause;
-        try {
-          await expect(f.recoverFailedTurn()).rejects.toMatchObject({
-            errors: [
-              expect.objectContaining({ code: 'owner-recovery-required', commit: 'not-committed' }),
-            ],
-          });
-        } finally {
-          cut.mockRestore();
-        }
-        expect(releaseCount()).toBe(0);
-        expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toMatchObject({
-          phase: 'closing',
-          disposition: 'unknown',
-          terminalCause: firstCause,
-          fenceRef: null,
-        });
-        expect(
-          readExecutionJournalRoot(f.coreDb, { owner: { kind: 'server' }, executionId: attemptId })
-            .exclusionRefs
-        ).toHaveLength(4);
-
-        let originalRequest:
-          | ReturnType<typeof ControlNanoHostPreparationReleaseInputSchema.parse>
-          | undefined;
-        const observe = cutRefusalRequest(
-          (request) => {
-            if (request.operation === 'nanohost-terminal-release')
-              originalRequest = ControlNanoHostPreparationReleaseInputSchema.parse(request.input);
-            return false;
-          },
-          (post) => post()
-        );
-        try {
-          await expect(f.recoverFailedTurn()).resolves.toBeUndefined();
-        } finally {
-          observe.mockRestore();
-        }
-        const receipt = readReceipt();
-        expect(receipt).toMatchObject({ observedAt: expect.any(String) });
-        expect(releaseCount()).toBe(1);
-        expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toMatchObject({
-          phase: 'closed',
-          disposition: 'unknown',
-          terminalCause: firstCause,
-        });
-        expect(f.store.getTurnById(turn.id)).toEqual(turn);
-        if (!originalRequest) throw new Error('Missing original Core release request.');
-        const reopenRelease = (input: NonNullable<typeof originalRequest>) => {
-          const core = openCoreReadDb(f.coreDb.dataRoot);
-          const workspace = openAdmittedWorkspaceReadDb(f.coreDb.dataRoot, lineage.workspaceId);
-          try {
-            return readAdmittedTestNanoHost(core, (native) =>
-              inspectCoreNanoHostRecoveryRelease(core, input, { native, workspace })
+            // A physical receipt cannot replace the original Workspace handoff proof.
+            await vi.advanceTimersByTimeAsync(1);
+            await f.connectFreshEpoch();
+            const { workerBackendTeardownEvidenceId } = await import('./runtime-evidence.js');
+            const { ControlNanoHostPreparationReleaseInputSchema } = await import(
+              '../storage/core-journal-codecs.js'
             );
+            const { inspectCoreNanoHostRecoveryRelease } = await import(
+              '../storage/core-journal-native.js'
+            );
+            const teardownId = workerBackendTeardownEvidenceId(lineage.packageSnapshotId);
+            const cut = cutRefusalRequest(
+              (request) => request.operation === 'nanohost-terminal-release',
+              async (post) => {
+                const workspace = openWorkspaceDb(f.coreDb.dataRoot, lineage.workspaceId);
+                try {
+                  const row = workspace.sqlite
+                    .prepare(
+                      'SELECT completed_at AS completedAt FROM runtime_evidence WHERE runtime_evidence_id=?'
+                    )
+                    .get(teardownId) as { completedAt: string };
+                  expect(readReceipt()).toMatchObject({ observedAt: row.completedAt });
+                  const write = workspace.sqlite.prepare(
+                    'UPDATE runtime_evidence SET completed_at=? WHERE runtime_evidence_id=?'
+                  );
+                  expect(write.run('2000-01-01T00:00:00.000Z', teardownId).changes).toBe(1);
+                  try {
+                    return await post();
+                  } finally {
+                    write.run(row.completedAt, teardownId);
+                  }
+                } finally {
+                  workspace.sqlite.close();
+                }
+              }
+            );
+            const firstCause = requireSchedulerExecutionAttempt(f.coreDb, attemptId).terminalCause;
+            try {
+              await expect(f.recoverFailedTurn()).rejects.toMatchObject({
+                errors: [
+                  expect.objectContaining({
+                    code: 'owner-recovery-required',
+                    commit: 'not-committed',
+                  }),
+                ],
+              });
+            } finally {
+              cut.mockRestore();
+            }
+            expect(releaseCount()).toBe(0);
+            expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toMatchObject({
+              phase: 'closing',
+              disposition: 'unknown',
+              terminalCause: firstCause,
+              fenceRef: null,
+            });
+            expect(
+              readExecutionJournalRoot(f.coreDb, {
+                owner: { kind: 'server' },
+                executionId: attemptId,
+              }).exclusionRefs
+            ).toHaveLength(4);
+
+            let originalRequest:
+              | ReturnType<typeof ControlNanoHostPreparationReleaseInputSchema.parse>
+              | undefined;
+            const observe = cutRefusalRequest(
+              (request) => {
+                if (request.operation === 'nanohost-terminal-release')
+                  originalRequest = ControlNanoHostPreparationReleaseInputSchema.parse(
+                    request.input
+                  );
+                return false;
+              },
+              (post) => post()
+            );
+            try {
+              await expect(f.recoverFailedTurn()).resolves.toBeUndefined();
+            } finally {
+              observe.mockRestore();
+            }
+            const receipt = readReceipt();
+            expect(receipt).toMatchObject({ observedAt: expect.any(String) });
+            expect(releaseCount()).toBe(1);
+            expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toMatchObject({
+              phase: 'closed',
+              disposition: 'unknown',
+              terminalCause: firstCause,
+            });
+            expect(f.store.getTurnById(turn.id)).toEqual(turn);
+            if (!originalRequest) throw new Error('Missing original Core release request.');
+            const reopenRelease = (input: NonNullable<typeof originalRequest>) => {
+              const core = openCoreReadDb(f.coreDb.dataRoot);
+              const workspace = openAdmittedWorkspaceReadDb(f.coreDb.dataRoot, lineage.workspaceId);
+              try {
+                return readAdmittedTestNanoHost(core, (native) =>
+                  inspectCoreNanoHostRecoveryRelease(core, input, { native, workspace })
+                );
+              } finally {
+                workspace.sqlite.close();
+                core.sqlite.close();
+              }
+            };
+            const committed = reopenRelease(originalRequest);
+            expect(committed).toMatchObject({
+              state: 'settled',
+              receipt: { stepId: 'worker-terminal-release' },
+            });
+            expect(reopenRelease({ ...originalRequest, fenceRef: 'wrong-fence' })).toEqual({
+              state: 'unknown',
+            });
+            await expect(f.recoverFailedTurn()).resolves.toBeUndefined();
+            expect(reopenRelease(originalRequest)).toEqual(committed);
+            expect(readReceipt()).toEqual(receipt);
+            expect(releaseCount()).toBe(1);
+            expect(f.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
+            expect(
+              f.store.getTurnEvents(turn.id).filter((event) => event.event === 'turn.completed')
+            ).toHaveLength(1);
           } finally {
-            workspace.sqlite.close();
-            core.sqlite.close();
+            await f.close();
+            vi.useRealTimers();
           }
-        };
-        const committed = reopenRelease(originalRequest);
-        expect(committed).toMatchObject({
-          state: 'settled',
-          receipt: { stepId: 'worker-terminal-release' },
-        });
-        expect(reopenRelease({ ...originalRequest, fenceRef: 'wrong-fence' })).toEqual({
-          state: 'unknown',
-        });
-        await expect(f.recoverFailedTurn()).resolves.toBeUndefined();
-        expect(reopenRelease(originalRequest)).toEqual(committed);
-        expect(readReceipt()).toEqual(receipt);
-        expect(releaseCount()).toBe(1);
-        expect(f.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
-        expect(
-          f.store.getTurnEvents(turn.id).filter((event) => event.event === 'turn.completed')
-        ).toHaveLength(1);
-      } finally {
-        await f.close();
-        vi.useRealTimers();
-      }
-    },
-    60_000
+        },
+        60_000
+      );
+    }
   );
 
   it('fails closed when a dispatched session.inspect result is held for the 300-second budget', async () => {
@@ -4544,75 +4559,80 @@ it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
 );
 
 // CARRIED(t-release-min): WorkerStorageBindingError: Worker storage original placement requires qualified release proof.
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(['before link', 'after link'])(
-  'refuses to requeue when ordinary backend finish races %s without coupled detach',
-  async (order) => {
-    const f = await faultFixture({ orderReleaseRefusalRecycle: true });
-    try {
-      await f.waitQueued('session.open');
-      const attemptId = testEntityId('attempt', 'fault-lease');
-      const backend = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))!;
-      const attached = onNative(f.coreDb, (owner) =>
-        getWorkerStorageBindingForSandbox(owner, backend)
-      )!;
-      // Ordinary release can produce the same idle generation. Its separate backend
-      // callback has no coupled detach proof.
-      const cleared = await f.nativeOwner.workerStorageBinding({
-        kind: 'release',
-        attachmentGeneration: attached.attachmentGeneration,
-        cleanupProved: true,
-        expectedRevision: attached.revision,
-        sandboxBindingRef: backend.sandboxBindingRef,
-        storageRef: attached.storageRef,
-      });
-      expect(cleared).toMatchObject({
-        state: 'idle',
-        attachmentGeneration: attached.attachmentGeneration,
-      });
-      const observedAt = new Date().toISOString();
-      await f.nativeOwner.backendSession({
-        kind: 'transition',
-        attemptId,
-        fromState: backend.state,
-        toState: 'cleanup-pending',
-        observedAt,
-      });
-      await f.nativeOwner.backendSession({
-        kind: 'transition',
-        attemptId,
-        fromState: 'cleanup-pending',
-        toState: 'physical-cleaned',
-        observedAt,
-      });
-      const finish = () =>
-        f.nativeOwner.backendSession({
-          kind: 'transition',
-          attemptId,
-          fromState: 'physical-cleaned',
-          toState: 'cleaned',
-          observedAt,
-        });
-      if (order === 'before link') await finish();
-      expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
-      if (order === 'after link') {
-        await finish().catch(() => undefined);
-        await f.maintenance().catch((error: unknown) => {
-          expect(error).toBeInstanceOf(AggregateError);
-        });
-      } else await f.maintenance();
-      expect(requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue').status).toBe('admitted');
-      expect(onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, attached))).toEqual(
-        cleared
-      );
-      expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId).phase).toBe(
-        order === 'before link' ? 'open' : 'closing'
-      );
-      expect(onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))?.state).toBe(
-        order === 'before link' ? 'cleaned' : 'physical-cleaned'
-      );
-    } finally {
-      await closeReleaseRefusalFixture(f);
-    }
+describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'Carried: refuses to requeue when ordinary backend finish races case without coupled detach',
+  () => {
+    it.each(['before link', 'after link'])(
+      'refuses to requeue when ordinary backend finish races %s without coupled detach',
+      async (order) => {
+        const f = await faultFixture({ orderReleaseRefusalRecycle: true });
+        try {
+          await f.waitQueued('session.open');
+          const attemptId = testEntityId('attempt', 'fault-lease');
+          const backend = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))!;
+          const attached = onNative(f.coreDb, (owner) =>
+            getWorkerStorageBindingForSandbox(owner, backend)
+          )!;
+          // Ordinary release can produce the same idle generation. Its separate backend
+          // callback has no coupled detach proof.
+          const cleared = await f.nativeOwner.workerStorageBinding({
+            kind: 'release',
+            attachmentGeneration: attached.attachmentGeneration,
+            cleanupProved: true,
+            expectedRevision: attached.revision,
+            sandboxBindingRef: backend.sandboxBindingRef,
+            storageRef: attached.storageRef,
+          });
+          expect(cleared).toMatchObject({
+            state: 'idle',
+            attachmentGeneration: attached.attachmentGeneration,
+          });
+          const observedAt = new Date().toISOString();
+          await f.nativeOwner.backendSession({
+            kind: 'transition',
+            attemptId,
+            fromState: backend.state,
+            toState: 'cleanup-pending',
+            observedAt,
+          });
+          await f.nativeOwner.backendSession({
+            kind: 'transition',
+            attemptId,
+            fromState: 'cleanup-pending',
+            toState: 'physical-cleaned',
+            observedAt,
+          });
+          const finish = () =>
+            f.nativeOwner.backendSession({
+              kind: 'transition',
+              attemptId,
+              fromState: 'physical-cleaned',
+              toState: 'cleaned',
+              observedAt,
+            });
+          if (order === 'before link') await finish();
+          expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
+          if (order === 'after link') {
+            await finish().catch(() => undefined);
+            await f.maintenance().catch((error: unknown) => {
+              expect(error).toBeInstanceOf(AggregateError);
+            });
+          } else await f.maintenance();
+          expect(requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue').status).toBe('admitted');
+          expect(onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, attached))).toEqual(
+            cleared
+          );
+          expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId).phase).toBe(
+            order === 'before link' ? 'open' : 'closing'
+          );
+          expect(
+            onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))?.state
+          ).toBe(order === 'before link' ? 'cleaned' : 'physical-cleaned');
+        } finally {
+          await closeReleaseRefusalFixture(f);
+        }
+      }
+    );
   }
 );
 
@@ -5308,10 +5328,15 @@ it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
 );
 
 // CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(undeliveredRecoveryCuts.slice(1))(
-  'recovers the undelivered successor at the %s cut',
-  exerciseUndeliveredRecovery,
-  60_000
+describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'Carried: recovers the undelivered successor at the case cut',
+  () => {
+    it.each(undeliveredRecoveryCuts.slice(1))(
+      'recovers the undelivered successor at the %s cut',
+      exerciseUndeliveredRecovery,
+      60_000
+    );
+  }
 );
 
 // CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.

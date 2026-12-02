@@ -675,8 +675,8 @@ describe('Worker environment App composition', () => {
     }
   );
 
-  // CARRIED(t-release-min): held Work Slot release
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  // CARRIED(p1-b2): Worker storage work slot is held by another AgentSession.
+  it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')(
     'waits for resident interrupted cleanup before admitting a same-storage successor',
     async () => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-environment-replacement-app-'));

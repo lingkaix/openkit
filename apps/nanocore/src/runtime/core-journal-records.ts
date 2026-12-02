@@ -31,6 +31,68 @@ import type {
   ExecutionStepRef,
   LinkedExecutionInspection,
 } from './execution-step-journal.js';
+import { encodeNanoHostPlacementRetirementRef } from './nanohost-placement-retirement.js';
+
+/** Finds the one original Core closure step. This fences ingress but does not prove release. */
+export function readCorePlacementRetirement(
+  db: CoreDb,
+  sandboxBindingRef: string | null,
+  sandboxRuntimeId: string
+): ExecutionInvocation | null {
+  const selector =
+    sandboxBindingRef === null
+      ? "json_extract(invocation_json, '$.carriage.placementRetirement.placementRef')"
+      : "json_extract(invocation_json, '$.carriage.bindingRef')";
+  const rows = db.sqlite
+    .prepare(`SELECT execution_id AS executionId, step_id AS stepId FROM control_execution_steps
+      WHERE ${selector} = ?
+        AND json_extract(control_json, '$.definitionVersion') = ?
+        AND json_type(invocation_json, '$.carriage.placementRetirement') IS NOT NULL
+      LIMIT 2`)
+    .all(sandboxBindingRef ?? sandboxRuntimeId, CORE_IDLE_CLEANUP_EXECUTION_DEFINITION) as {
+    executionId: string;
+    stepId: string;
+  }[];
+  if (!rows.length) return null;
+  if (rows.length !== 1) throw new CoreJournalRefusal('Original placement closure is ambiguous.');
+  const { executionId, stepId } = rows[0]!;
+  const ref = { execution: { owner: { kind: 'server' as const }, executionId }, stepId };
+  encodeNanoHostPlacementRetirementRef(ref);
+  const original = readExecutionJournalInvocation(db, ref);
+  const { carriage, control } = original;
+  if (
+    (carriage.operation !== 'bridge.close' && carriage.operation !== 'sandbox.delete') ||
+    control.kind !== (carriage.operation === 'bridge.close' ? 'inspect-cleanup' : 'release') ||
+    stepId !== `effect:${carriage.requestId}` ||
+    control.operationId !== carriage.requestId ||
+    !carriage.bindingRef ||
+    control.target?.allocationRef !== carriage.bindingRef ||
+    (sandboxBindingRef !== null && carriage.bindingRef !== sandboxBindingRef) ||
+    !control.authorityRefs.includes(sandboxRuntimeId) ||
+    carriage.placementRetirement?.placementRef !== sandboxRuntimeId
+  )
+    throw new CoreJournalRefusal('Original placement closure conflicts with its placement.');
+  return original;
+}
+
+/** New Harness work honors permanent closure and the independent original refusal fence. */
+export function isNanoHostSandboxIngressFenced(
+  db: CoreDb,
+  scope: {
+    readonly sandboxRuntimeId: string;
+    readonly bindingRef: string;
+    readonly targetId: string;
+    readonly physicalEpoch: string;
+  }
+): boolean {
+  return (
+    readCorePlacementRetirement(db, scope.bindingRef, scope.sandboxRuntimeId) !== null ||
+    isSandboxReleaseRefusalFenced(
+      db,
+      sandboxReleaseRefusalExecutionId(scope.targetId, scope.physicalEpoch, scope.bindingRef)
+    )
+  );
+}
 
 /** Builds only local Core acknowledgement/recovery decisions, never contact or retry authority. */
 export function localCoreJournalIntent(input: {
@@ -292,15 +354,28 @@ export function readExactEffectReceiptConsumption(
   )
     return null;
   const late = idle && original.state === 'unknown' && control.outputRefs.length === 0;
+  // Workspace Harness consumers retain the bare hash of the sequenced native result.
+  // Fixed effects, including every idle Delete, retain the prefixed result digest.
+  const resultDigest =
+    !idle && original.carriage.sequence !== null ? /^[0-9a-f]{64}$/ : /^sha256:[0-9a-f]{64}$/;
+  // A successful collection can retain the candidate digest after the receiver result digest.
+  // The linked inspection consumes only that first digest, never a second effect or a Delete.
+  const outputRefs =
+    original.carriage.operation === 'workspace.collect' &&
+    original.state === 'completed' &&
+    control.outputRefs.length === 2 &&
+    /^sha256:[0-9a-f]{64}$/.test(control.outputRefs[1]!)
+      ? control.outputRefs.slice(0, 1)
+      : control.outputRefs;
   const proofs = linked.filter(({ inspectedStep, inspection }) => {
     const [result] = inspection.control.outputRefs;
     if (
       !result ||
-      !/^sha256:[0-9a-f]{64}$/.test(result) ||
+      !resultDigest.test(result) ||
       !isDeepStrictEqual(inspectedStep, original.ref) ||
       !isDeepStrictEqual(inspection.ref.execution, original.ref.execution) ||
       inspection.state !== 'completed' ||
-      (!late && !isDeepStrictEqual(control.outputRefs, [result])) ||
+      (!late && !isDeepStrictEqual(outputRefs, [result])) ||
       (idle && inspection.ref.stepId !== `${original.ref.stepId}:consume`)
     )
       return false;
@@ -357,6 +432,8 @@ export function settleCoreIdleJournal(
     throw new CoreJournalRefusal(
       'Core idle cleanup result does not match its admitted invocation.'
     );
+  // The closure belongs only to the first original effect. A linked consumption cannot issue it.
+  const { placementRetirement: _closure, ...consumeCarriage } = intent.carriage;
   // A transport unknown without a receiver result remains immutable. A later real result
   // adds only linked consumption evidence and never releases that original exclusion.
   const lateResult =
@@ -398,7 +475,7 @@ export function settleCoreIdleJournal(
       if (
         consumed.state !== 'completed' ||
         !isDeepStrictEqual({ ...consumed.control, outputRefs: [] }, consumeControl) ||
-        !isDeepStrictEqual(consumed.carriage, intent.carriage) ||
+        !isDeepStrictEqual(consumed.carriage, consumeCarriage) ||
         !isDeepStrictEqual(consumed.control.outputRefs, [resultFingerprint]) ||
         !linked.some((entry) => entry.inspection.ref.stepId === consumed.ref.stepId)
       )
@@ -437,6 +514,7 @@ export function settleCoreIdleJournal(
           parent: null,
           inspectedStep: ref,
           control: consumeControl,
+          carriage: consumeCarriage,
           span: {
             ...committedSpan,
             endTimeUnixNano: null,
