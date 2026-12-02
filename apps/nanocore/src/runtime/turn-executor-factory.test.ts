@@ -5616,27 +5616,12 @@ describe('createConfiguredTurnExecutor', () => {
       vi.setSystemTime(new Date('2026-08-21T00:00:00.000Z'));
       const coreDb = await createFactoryCoreDb();
       try {
-        await recordTestNativeRuntimeTarget(coreDb, 'target_never_polled', {
+        const target = await recordTestNativeRuntimeTarget(coreDb, 'target_never_polled', {
           identityId: 'identity_never_polled',
           deploymentId: 'deployment_never_polled',
           physicalEpoch: factoryHostEpoch,
           allocationAt: '2026-08-21T00:00:00.000Z',
           readyAt: '2026-08-21T00:00:00.000Z',
-        });
-        await createNanoHostHarnessRuntime(coreDb, {
-          adapterId: 'codex',
-          adapterVersion: '0.153.4',
-          harnessBindingRef: 'harness-binding-never-polled',
-          harnessCompatibilityKey: 'd'.repeat(64),
-          harnessInstanceId: 'harness-never-polled',
-          imageDigest: `sha256:${'a'.repeat(64)}`,
-          originPhysicalEpoch: factoryHostEpoch,
-          sandboxBindingRef: 'sandbox-binding-never-polled',
-          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
-          sandboxIntegrationBindingRef: 'integration-never-polled',
-          sandboxRuntimeId: 'sandbox-runtime-never-polled',
-          runtimeTargetId: 'target_never_polled',
-          timestamp: '2026-08-21T00:00:00.000Z',
         });
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -5671,6 +5656,46 @@ describe('createConfiguredTurnExecutor', () => {
             .prepare('SELECT attempt_id FROM scheduler_execution_attempts WHERE input_ref=?')
             .get(environmentPackage.snapshotId) as { attempt_id: string }
         ).attempt_id;
+        const sandboxBindingRef = factoryPackageBinding(coreDb, environmentPackage);
+        const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
+        const sandboxIntegrationBindingRef = 'integration-never-polled';
+        const imageDigest = `sha256:${'a'.repeat(64)}`;
+        const now = new Date().toISOString();
+        const { placement } = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+          admitTestNanoHostSandbox(sqlite, {
+            runtimeTargetId: target.targetId,
+            attemptId,
+            workspaceId: environmentPackage.scope.workspaceId,
+            threadId: environmentPackage.scope.threadId,
+            agentSessionId: environmentPackage.scope.agentSessionId,
+            now,
+            projection: {
+              sandboxBindingRef,
+              sandboxIntegrationBindingRef,
+              sandboxCompatibilityKey,
+              imageDigest,
+              environmentClass: 'fixture',
+              maxOpenSessions: 2,
+              maxHarnesses: 2,
+              maxActiveTurns: 1,
+            },
+          })
+        );
+        await createNanoHostHarnessRuntime(coreDb, {
+          adapterId: 'codex',
+          adapterVersion: '0.153.4',
+          harnessBindingRef: 'harness-binding-never-polled',
+          harnessCompatibilityKey: 'd'.repeat(64),
+          harnessInstanceId: 'harness-never-polled',
+          imageDigest,
+          originPhysicalEpoch: factoryHostEpoch,
+          sandboxBindingRef,
+          sandboxCompatibilityKey,
+          sandboxIntegrationBindingRef,
+          sandboxRuntimeId: placement.sandboxRuntimeId,
+          runtimeTargetId: target.targetId,
+          timestamp: now,
+        });
         const session: {
           environmentPackage: AgentEnvironmentPackage;
           attemptId: string;
@@ -5715,6 +5740,7 @@ describe('createConfiguredTurnExecutor', () => {
           session.pendingHarnessOperation.operationId = command.operationId;
         }
         if (cleanupFailed) {
+          // RAW-SQL(corruption): Remove the Harness during an open operation. The lifecycle writer keeps this record.
           mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare('DELETE FROM harness_instance_records WHERE harness_instance_id = ?')
             .run('harness-never-polled'));
