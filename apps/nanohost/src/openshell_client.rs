@@ -3548,9 +3548,30 @@ pub(crate) mod tests {
                             let workspace = original.as_ref().and_then(|claim| claim["providerWorkspace"].as_str()).unwrap_or("original-workspace");
                             let incarnation_id = original.as_ref().and_then(|claim| claim["sandboxRuntimeId"].as_str()).unwrap_or("sbxi_019af584-1234-7abc-8123-456789abcdef");
                             let epoch_id = original.as_ref().and_then(|claim| claim["originHostEpochId"].as_str()).unwrap_or("hepoch_019af584-1234-7abc-8123-456789abcdef");
+                            let placement_response = |native_id: &str, wrong_name: Option<&str>, phase: u8| {
+                                if original.is_none() {
+                                    return sandbox_response(native_id, wrong_name.unwrap_or("sandbox-one"), phase);
+                                }
+                                let object_name = wrong_name.unwrap_or(name);
+                                let label = |key: &str, value: &str| fixture_proto_field(0x22, &[
+                                    fixture_proto_field(0x0a, key.as_bytes()),
+                                    fixture_proto_field(0x12, value.as_bytes()),
+                                ].concat());
+                                let metadata = [
+                                    fixture_proto_field(0x0a, native_id.as_bytes()),
+                                    fixture_proto_field(0x12, object_name.as_bytes()),
+                                    label("openkit.dev/sbxi", incarnation_id),
+                                    label("openkit.dev/hepoch", epoch_id),
+                                    fixture_proto_field(0x3a, workspace.as_bytes()),
+                                ].concat();
+                                fixture_proto_field(0x0a, &[
+                                    fixture_proto_field(0x0a, &metadata),
+                                    fixture_proto_field(0x1a, &[0x30, phase]),
+                                ].concat())
+                            };
                             if matches!(method.as_str(), "GetSandbox" | "DeleteSandbox" | "CreateSshSession") {
                                 // Check the original native lookup key independently of the adapter.
-                                let (name, workspace): (&[u8], &[u8]) = if incarnation {
+                                let (name, workspace): (&[u8], &[u8]) = if original.is_some() {
                                     (name.as_bytes(), workspace.as_bytes())
                                 } else {
                                     (b"sandbox-one", b"default")
@@ -3691,19 +3712,19 @@ pub(crate) mod tests {
                                     "aborted" => ("10", Vec::new()),
                                     "already-exists" => ("6", Vec::new()),
                                     "invalid-response" => ("0", Vec::new()),
-                                    "wrong-name" => ("0", sandbox_response("native-id", "other-name", 1)),
-                                    _ => ("0", sandbox_response("native-id", "sandbox-one", 1)),
+                                    "wrong-name" => ("0", placement_response("native-id", Some("other-name"), 1)),
+                                    _ => ("0", placement_response("native-id", None, 1)),
                                 },
                                 "GetSandbox" if absent && matches!(case, "absence-error" | "delete-not-found-unproved") => ("14", Vec::new()),
                                 "GetSandbox" if absent && case != "absence-unproved" => ("5", Vec::new()),
                                 "GetSandbox" => match case {
                                     "observation-unproved" => ("14", Vec::new()),
-                                    "wrong-id" => ("0", sandbox_response("other-id", "sandbox-one", 2)),
-                                    "wrong-error-id" => ("0", sandbox_response("other-id", "sandbox-one", 3)),
-                                    "wrong-pending-name" => ("0", sandbox_response("native-id", "other-name", 1)),
-                                    "timeout" => ("0", sandbox_response("native-id", "sandbox-one", 1)),
-                                    "foreign-delete-completed" | "foreign-delete-accepted" | "start-unavailable" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
-                                    _ => ("0", sandbox_response("native-id", "sandbox-one", 3)),
+                                    "wrong-id" => ("0", placement_response("other-id", None, 2)),
+                                    "wrong-error-id" => ("0", placement_response("other-id", None, 3)),
+                                    "wrong-pending-name" => ("0", placement_response("native-id", Some("other-name"), 1)),
+                                    "timeout" => ("0", placement_response("native-id", None, 1)),
+                                    "foreign-delete-completed" | "foreign-delete-accepted" | "start-unavailable" => ("0", placement_response("native-id", None, 2)),
+                                    _ => ("0", placement_response("native-id", None, 3)),
                                 },
                                 "DeleteSandbox" if duplicate_delete => ("9", Vec::new()),
                                 "DeleteSandbox" => {

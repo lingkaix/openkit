@@ -1233,7 +1233,7 @@ fn a5_delete_result_deadline_guards_original_and_parked_waiter() {
 }
 
 /// Keeps one NanoHost loop, Epoch, and real idle Worker shim across a SIGTERM and fresh Core process.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
     let root = FixtureRoot(std::env::temp_dir().join(format!(
         "openkit-app-replacement-{}-{}",
@@ -1255,7 +1255,7 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
         slot_b_companion: host_root.join("token-b-meta"),
     };
     let selection_context = CredentialSelectionContext {
-        identity_id: "nanohost-a".into(),
+        identity_id: "host_00000000-0000-7001-8000-000000000001".into(),
         deployment_id: address["deploymentId"].as_str().unwrap().to_owned(),
     };
     write_credential_slot(
@@ -1278,6 +1278,7 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
         selection_context,
     };
     let (mut coordinator, _) = EpochCoordinator::collection_fixture(&host_root);
+    let _gateway = crate::tests::bind_session_fixture_provider(&mut coordinator).await;
     let reports = coordinator.fixture_invalidation_reports(&host_root);
     let physical_epoch = coordinator.physical_epoch().to_string();
     let projection = coordinator.outer_route_projection();

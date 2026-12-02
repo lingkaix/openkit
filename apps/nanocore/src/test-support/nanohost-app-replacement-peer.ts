@@ -20,6 +20,10 @@ import {
   registerNanoHostSessionSemanticRoutes,
 } from '../runtime/nanohost-session-dispatch.js';
 import {
+  createWorkerStorageBinding,
+  workerStorageProviderAddress,
+} from '../runtime/worker-storage-binding-records.js';
+import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
@@ -31,6 +35,7 @@ import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-tra
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   enrollAdmittedTestNanoHost,
+  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
@@ -40,7 +45,7 @@ const pairing = peerMode === 'runtime-pair';
 const successorPort = pairing ? undefined : peerMode;
 assert(root);
 const coreDb = successorPort === undefined ? openCoreDb(root) : openCoreReadDb(root);
-let identityId = 'nanohost-a';
+let identityId = 'host_00000000-0000-7001-8000-000000000001';
 const { deploymentId } = readDataRootLayoutMarker(root);
 const now = new Date();
 const releaseIdentity = { sourceCommit: 'a'.repeat(40), releaseTag: 'v0.1.0' };
@@ -122,19 +127,83 @@ if (successorPort === undefined && !pairing) {
     assert.equal(context.res.status, 204);
     const target = observeTarget();
     assert(target?.physicalEpoch);
+    const sandboxRuntimeId = 'sbxi_00000000-0000-7001-8000-000000000001';
+    const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
+    const sandboxBindingRef = 'app-replacement-sandbox-binding';
+    const sandboxIntegrationBindingRef = 'app-replacement-idle-sandbox';
+    const imageDigest = `sha256:${'f'.repeat(64)}`;
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      const storage = createWorkerStorageBinding(
+        { sqlite },
+        {
+          deploymentId,
+          layout: {
+            family: 'openkit-worker',
+            version: '1',
+            uid: 1000,
+            gid: 1000,
+            workingDirectory: '/workspace',
+            platform: { architecture: 'amd64', os: 'linux' },
+            targets: [{ target: '/workspace' }],
+          },
+          runtimeTargetId: target.targetId,
+          storageRef: 'wst_00000000-0000-7001-8000-000000000001',
+          workspaceId: 'ws_00000000-0000-7001-8000-000000000001',
+        }
+      );
+      sqlite
+        .prepare(
+          `UPDATE worker_storage_bindings
+           SET attachment_generation = 1, state = 'attached', current_sandbox_binding_ref = ?
+           WHERE storage_ref = ?`
+        )
+        .run(sandboxBindingRef, storage.storageRef);
+      sqlite
+        .prepare(
+          `INSERT INTO sandbox_runtime_records (
+             sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref,
+             writer_generation, schema_version, provider_gateway_ref, provider_workspace,
+             provider_address, provider_mapping_version, create_attempt_id, create_operation_id,
+             create_payload_digest, create_principal_ref, create_deadline, provider_request_uuid,
+             provider_native_id, release_proof_ref, sandbox_binding_ref,
+             sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+             environment_class, max_open_sessions, max_harnesses, max_active_turns,
+             lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 1, 1, ?, 'original-workspace', ?, 1,
+             'attempt_00000000-0000-7001-8000-000000000001', 'app-replacement-original-create',
+             ?, 'sha256:${'e'.repeat(64)}', '2099-01-01T00:00:00Z', NULL,
+             'app-replacement-native-id', NULL, ?, ?, ?, ?, 'shared-worker', 64, 8, 1,
+             'open', 'ready', 'accepting', 'clean', ?, ?)`
+        )
+        .run(
+          sandboxRuntimeId,
+          target.targetId,
+          target.physicalEpoch,
+          storage.storageRef,
+          `sha256:${'d'.repeat(64)}`,
+          workerStorageProviderAddress(sandboxRuntimeId),
+          `sha256:${'a'.repeat(64)}`,
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef,
+          sandboxCompatibilityKey,
+          imageDigest,
+          storage.createdAt,
+          storage.createdAt
+        );
+    });
     await createNanoHostHarnessRuntime(nativeStorage.value.owner, {
       adapterId: 'codex',
       adapterVersion: '0.166.0',
       harnessBindingRef: 'app-replacement-harness-binding',
       harnessCompatibilityKey: 'b'.repeat(64),
       harnessInstanceId: 'app-replacement-harness',
-      imageDigest: `sha256:${'f'.repeat(64)}`,
+      imageDigest,
       originPhysicalEpoch: target.physicalEpoch,
-      sandboxBindingRef: 'app-replacement-sandbox-binding',
-      sandboxCompatibilityKey: 'a'.repeat(64),
-      sandboxIntegrationBindingRef: 'app-replacement-idle-sandbox',
-      sandboxRuntimeId: 'app-replacement-sandbox',
-      runtimeTargetId: identityId,
+      sandboxBindingRef,
+      sandboxCompatibilityKey,
+      sandboxIntegrationBindingRef,
+      sandboxRuntimeId,
+      runtimeTargetId: target.targetId,
       timestamp: new Date().toISOString(),
     });
   });

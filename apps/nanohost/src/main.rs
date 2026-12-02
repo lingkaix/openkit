@@ -2116,6 +2116,53 @@ mod tests {
         bytes
     }
 
+    /// Projects the static Core Create corpus into the current C1 carriage without changing its ordinary payload.
+    pub(crate) fn c1_fixture_placement(
+        command: &serde_json::Value,
+        origin_host_epoch_id: &str,
+        provider_gateway_ref: &str,
+        provider_workspace: &str,
+        create_principal_ref: &str,
+    ) -> serde_json::Value {
+        use sha2::{Digest, Sha256};
+
+        let object = command.as_object().expect("Create command object");
+        let mut payload = object.clone();
+        payload.remove("sandboxId");
+        payload.remove("placement");
+        payload.remove("requestId");
+        let digest = format!(
+            "sha256:{:x}",
+            Sha256::digest(
+                super::canonical_create_payload(&serde_json::Value::Object(payload))
+                    .expect("fixture Create payload")
+                    .as_bytes()
+            )
+        );
+        let storage_ref = object["storage"]["storageRef"].as_str().unwrap();
+        let writer_generation = object["storage"]["attachmentGeneration"].as_u64().unwrap();
+        serde_json::json!({
+            "schemaVersion": 1,
+            "sandboxRuntimeId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
+            "runtimeTargetId": "original-target",
+            "originHostEpochId": origin_host_epoch_id,
+            "storageRef": storage_ref,
+            "writerGeneration": writer_generation,
+            "providerGatewayRef": provider_gateway_ref,
+            "providerWorkspace": provider_workspace,
+            "providerAddress": "nh-keplbp5c6sa3ohuf",
+            "providerMappingVersion": 1,
+            "createAttemptId": object["leaseId"].as_str().unwrap(),
+            "createOperationId": object["requestId"].as_str().unwrap(),
+            "createPayloadDigest": digest,
+            "createPrincipalRef": create_principal_ref,
+            "createDeadline": "2099-01-01T00:00:00Z",
+            "providerRequestUuid": null,
+            "providerNativeId": null,
+            "releaseProofRef": null,
+        })
+    }
+
     /// Returns the exact non-secret execution-host environment projection.
     fn valid_nanohost_environment() -> BTreeMap<String, String> {
         [
@@ -2272,13 +2319,45 @@ mod tests {
                             &root,
                             &format!("http://{}", listener.local_addr().unwrap()),
                         );
-                        let gateway = tls.receiver(case, None).await;
-                        let mut client = tls.provider("default");
-                        tls.connect(&mut client, &gateway).await.unwrap();
+                        let fixture_store = crate::persistent_volume::tests::test_store(&root.join("volumes"));
+                        crate::persistent_volume::tests::stored_association(
+                            &fixture_store,
+                            "wst_019af584-1234-7abc-8123-456789abcdef",
+                            "nh-keplbp5c6sa3ohuf",
+                            1,
+                        );
                         let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
                         let layout = crate::persistent_volume::tests::stored_layout();
                         let storage = coordinator.inspect_storage("storage-one", 1);
                         coordinator.fixture_storage_layout = Some(layout.clone());
+                        let provider_gateway_ref = tls.gateway_ref.clone();
+                        let create_principal_ref = tls.principal_ref.clone();
+                        let physical_epoch = coordinator.physical_epoch().to_string();
+                        let mut placement_command: serde_json::Value = serde_json::from_str::<serde_json::Value>(
+                            include_str!("core-effect-command-fixture.json"),
+                        )
+                        .unwrap()
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry["kind"] == "sandbox.create")
+                        .unwrap()["command"]
+                        .clone();
+                        placement_command.as_object_mut().unwrap().remove("sandboxId");
+                        placement_command["storage"] = serde_json::json!({"storageRef": "wst_019af584-1234-7abc-8123-456789abcdef",
+                            "scopeDigest": storage["scopeDigest"], "attachmentGeneration": 1,
+                            "layoutDigest": layout.layout_digest(),
+                            "targets": [{"target": "/workspace", "volumeRef": "wst_019af584-1234-7abc-8123-456789abcdef-volume"}]});
+                        let placement = c1_fixture_placement(
+                            &placement_command,
+                            &physical_epoch,
+                            &provider_gateway_ref,
+                            "default",
+                            &create_principal_ref,
+                        );
+                        let gateway = tls.receiver(case, Some(placement.clone())).await;
+                        let mut client = tls.provider("default");
+                        tls.connect(&mut client, &gateway).await.unwrap();
                         coordinator.fixture_bound_gateway(client);
                         coordinator.fixture_image_probe("/usr/bin/true".into());
                         let reports = coordinator.fixture_invalidation_reports(&root);
@@ -2370,11 +2449,12 @@ mod tests {
                                         .find(|entry| entry["kind"] == "sandbox.create")
                                         .unwrap()["command"]
                                         .clone();
-                                    command["sandboxId"] = serde_json::json!("sandbox-one");
-                                    command["storage"] = serde_json::json!({"storageRef": "storage-one",
+                                    command.as_object_mut().unwrap().remove("sandboxId");
+                                    command["storage"] = serde_json::json!({"storageRef": "wst_019af584-1234-7abc-8123-456789abcdef",
                                         "scopeDigest": storage["scopeDigest"], "attachmentGeneration": 1,
                                         "layoutDigest": layout.layout_digest(),
-                                        "targets": [{"target": "/workspace", "volumeRef": "storage-one-volume"}]});
+                                        "targets": [{"target": "/workspace", "volumeRef": "wst_019af584-1234-7abc-8123-456789abcdef-volume"}]});
+                                    command["placement"] = placement.clone();
                                     Some(command)
                                 } else {
                                     if result_seen && path.ends_with("/sandbox.create") {
@@ -2432,7 +2512,7 @@ mod tests {
                             assert!(!root.join("fence-started").exists());
                             // This is the real retained store after detach, not the create return value.
                             let store = crate::persistent_volume::tests::test_store(&root.join("volumes"));
-                            let inspection = store.inspect("storage-one", 1);
+                            let inspection = store.inspect("wst_019af584-1234-7abc-8123-456789abcdef", 1);
                             assert_eq!(inspection["state"], "available");
                             assert_eq!(inspection["attachment"], serde_json::Value::Null);
                             members.send(Some(EpochFault::MemberExited(None))).unwrap();
@@ -2469,7 +2549,7 @@ mod tests {
                             "error-phase" | "delete-unproved" | "absence-error" | "delete-not-found-unproved"
                         ) {
                             let store = crate::persistent_volume::tests::test_store(&root.join("volumes"));
-                            assert_eq!(store.inspect("storage-one", 1)["state"], "attached");
+                            assert_eq!(store.inspect("wst_019af584-1234-7abc-8123-456789abcdef", 1)["state"], "attached");
                             // Runtime spec "Redacted contents and bounds": unknown create cleanup
                             // keeps the original bounded request lineage rather than erasing it.
                             let reports: Vec<serde_json::Value> = std::fs::read_dir(&reports)
@@ -2486,7 +2566,7 @@ mod tests {
                                 "Host failed before the Create outcome: {}",
                                 failure.reason()
                             );
-                            assert_eq!(reports[0]["fields"]["sandbox"], "sandbox-one");
+                            assert_eq!(reports[0]["fields"]["sandbox"], "nh-keplbp5c6sa3ohuf");
                             assert_eq!(reports[0]["fields"]["attempt"], "a".repeat(64));
                             assert_eq!(
                                 reports[0]["fields"]["certainty_loss"],
@@ -2520,7 +2600,7 @@ mod tests {
                             )
                         );
                         if let Some((_, request)) = deletes.first() {
-                            let name = b"sandbox-one";
+                            let name = b"nh-keplbp5c6sa3ohuf";
                             let mut exact = vec![0, 0, 0, 0, (name.len() + 13) as u8, 0x0a, name.len() as u8];
                             exact.extend_from_slice(name);
                             exact.extend_from_slice(b"\x12\x09\x0a\x07default");
@@ -2785,7 +2865,14 @@ mod tests {
             );
             let (mut coordinator, _) =
                 crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
-            let _gateway = bind_session_fixture_provider(&mut coordinator).await;
+            let tls = crate::openshell_client::tests::ProviderTlsFixture::new();
+            let gateway = tls.receiver("provider-readiness", None).await;
+            let mut client = tls.provider("default");
+            tls.connect(&mut client, &gateway).await.unwrap();
+            coordinator.fixture_bound_gateway(client);
+            let provider_gateway_ref = tls.gateway_ref.clone();
+            let create_principal_ref = tls.principal_ref.clone();
+            let physical_epoch = coordinator.physical_epoch().to_string();
             coordinator.fixture_storage_failure = Some(storage_error);
             coordinator.fixture_invalidation_reports(&root);
             let members = coordinator.fixture_invalidation_requester();
@@ -2797,13 +2884,24 @@ mod tests {
                 let mut result_seen = false;
                 let mut followup_create_poll = false;
                 let mut continued = Some(continued_tx);
-                while let Some(request) = connection.accept().await {
+                'requests: while let Some(request) = connection.accept().await {
                     let (request, mut respond) = request.unwrap();
                     let path = request.uri().path().to_string();
                     let mut body = request.into_body();
                     let mut bytes = Vec::new();
                     while let Some(chunk) = body.data().await {
-                        let chunk = chunk.unwrap();
+                        let chunk = match chunk {
+                            Ok(chunk) => chunk,
+                            Err(error)
+                                if command_issued
+                                    && error.is_reset()
+                                    && error.is_remote()
+                                    && error.reason() == Some(h2::Reason::CANCEL) =>
+                            {
+                                continue 'requests;
+                            }
+                            Err(error) => panic!("seed peer body for {path}: {error}"),
+                        };
                         body.flow_control().release_capacity(chunk.len()).unwrap();
                         bytes.extend_from_slice(&chunk);
                     }
@@ -2826,15 +2924,22 @@ mod tests {
                         let fixture: serde_json::Value =
                             serde_json::from_str(include_str!("core-effect-command-fixture.json"))
                                 .unwrap();
-                        Some(
-                            fixture
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .find(|entry| entry["kind"] == "sandbox.create")
-                                .unwrap()["command"]
-                                .clone(),
-                        )
+                        let mut command = fixture
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|entry| entry["kind"] == "sandbox.create")
+                            .unwrap()["command"]
+                            .clone();
+                        command.as_object_mut().unwrap().remove("sandboxId");
+                        command["placement"] = c1_fixture_placement(
+                            &command,
+                            &physical_epoch,
+                            &provider_gateway_ref,
+                            "default",
+                            &create_principal_ref,
+                        );
+                        Some(command)
                     } else {
                         if result_seen && path.ends_with("/sandbox.create") {
                             // Empty polling is allowed; it never reissues the accepted command.

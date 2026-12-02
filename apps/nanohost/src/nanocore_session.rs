@@ -3673,6 +3673,21 @@ mod tests {
     async fn core_produced_fixed_commands_reject_unknown_top_level_fields() {
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
+        let mut c1_create = fixtures
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "sandbox.create")
+            .unwrap()["command"]
+            .clone();
+        c1_create.as_object_mut().unwrap().remove("sandboxId");
+        let c1_placement = crate::tests::c1_fixture_placement(
+            &c1_create,
+            "hepoch_019af584-1234-7abc-8123-456789abcdef",
+            "fixture-gateway",
+            "default",
+            "fixture-principal",
+        );
         for fixture in fixtures.as_array().unwrap() {
             let operation = fixture["kind"].as_str().unwrap();
             let (index, (_, _, kind)) = EFFECT_PATHS
@@ -3686,6 +3701,18 @@ mod tests {
                     continue;
                 }
                 let mut command = fixture["command"].clone();
+                if matches!(
+                    *kind,
+                    RuntimeEffectKind::CreateSandbox
+                        | RuntimeEffectKind::DeleteSandbox
+                        | RuntimeEffectKind::CloseBridge
+                        | RuntimeEffectKind::OpenBridge
+                ) {
+                    if *kind == RuntimeEffectKind::CreateSandbox {
+                        command.as_object_mut().unwrap().remove("sandboxId");
+                    }
+                    command["placement"] = c1_placement.clone();
+                }
                 let dockerfile = fixture["input"]["dockerfile"]
                     .as_str()
                     .unwrap_or_default()
@@ -3828,7 +3855,7 @@ mod tests {
                             crate::openshell_client::LifecycleEffectRequest::new(
                                 &command.request_id,
                                 text("leaseId"),
-                                text("sandboxId"),
+                                input["placement"]["providerAddress"].as_str().unwrap(),
                                 crate::openshell_client::LifecycleEffectKind::CreateSandbox,
                             )
                             .validate()
@@ -3850,12 +3877,7 @@ mod tests {
                         }
                         RuntimeEffectKind::OpenBridge => {
                             // Sandbox identity comes from the admitted create, never bridge carriage.
-                            let sandbox = fixtures
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .find(|item| item["kind"] == "sandbox.create")
-                                .unwrap()["command"]["sandboxId"]
+                            let sandbox = input["placement"]["providerAddress"]
                                 .as_str()
                                 .unwrap()
                                 .to_string();
