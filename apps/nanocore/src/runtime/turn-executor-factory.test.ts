@@ -1657,7 +1657,14 @@ function retainsLivePartialMaterialization(backend: object, packageSnapshotId: s
 }
 
 /** Builds one nonmember server-admin AEP with live admission, plan, and lease records. */
-async function prepareNonmemberAdminWorkerStorage(label: string) {
+async function prepareNonmemberAdminWorkerStorage(
+  label: string,
+  beforeAnchor?: (input: {
+    coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>;
+    ownerUserId: string;
+    workspaceId: string;
+  }) => Promise<void>
+) {
   const coreDb = await createFactoryCoreDb();
   const effects: NanoHostSessionEffectRequest[] = [];
   const hooks: { onInspect?: () => void } = {};
@@ -1675,9 +1682,12 @@ async function prepareNonmemberAdminWorkerStorage(label: string) {
     },
     snapshotId: `aepsnap_${label}`,
   });
-  await recordTestNativeRuntimeTarget(coreDb, `target_${label}`, {
-    identityId: `identity_${label}`,
-    deploymentId: `deployment_${label}`,
+  const identityId = beforeAnchor
+    ? (await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb))).identityId
+    : `identity_${label}`;
+  await recordTestNativeRuntimeTarget(coreDb, beforeAnchor ? 'target_local' : `target_${label}`, {
+    identityId,
+    ...(beforeAnchor ? {} : { deploymentId: `deployment_${label}` }),
     physicalEpoch: factoryHostEpoch,
     allocationAt: environmentPackage.createdAt,
     readyAt: environmentPackage.createdAt,
@@ -1693,6 +1703,7 @@ async function prepareNonmemberAdminWorkerStorage(label: string) {
     tokenId,
     workspaceIds: [],
   });
+  await beforeAnchor?.({ coreDb, ownerUserId, workspaceId });
   bindNanoHostWorkerLineage(coreDb, environmentPackage, {
     attemptId: testEntityId('attempt', `lease_${label}`),
     sandboxBindingRef: `lease-binding:${label}`,
@@ -28459,74 +28470,77 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   });
 
   it('denies selected reuse of a retained foreign-private storage contributor', async () => {
-    const fixture = await prepareNonmemberAdminWorkerStorage('admin_foreign');
-    try {
-      const store = new FsStore({ dataRoot: fixture.coreDb.dataRoot });
+    let idle: ReturnType<typeof getWorkerStorageBinding> | undefined;
+    const fixture = await prepareNonmemberAdminWorkerStorage('admin_foreign', async ({
+      coreDb, ownerUserId, workspaceId,
+    }) => {
+      const store = new FsStore({ dataRoot: coreDb.dataRoot });
       const privateThread = await store.createThread(
-        fixture.workspaceId,
+        workspaceId,
         'Foreign private',
         'th_00000000-0000-7d43-8173-d017b7b4d592',
         'conversation',
-        { privateOwnerUserId: fixture.ownerUserId, visibility: 'private' }
+        { privateOwnerUserId: ownerUserId, visibility: 'private' }
       );
-      const layout = {
-        family: 'openkit-worker',
-        gid: 1000,
-        platform: { architecture: 'amd64', os: 'linux' },
-        targets: [{ target: '/sandbox' }, { target: '/workspace' }],
-        uid: 1000,
-        version: '1',
-        workingDirectory: '/tmp/openkit-bootstrap',
-      };
-      // An earlier Turn on the private Thread reserved, attached and released the retained storage.
-      const idle = await withHistoryStorageAttempt(
-        fixture.coreDb,
-        {
-          label: 'admin_foreign_private',
-          runtimeTargetId: 'target_admin_foreign',
+      const manifest = createTestAgentSetup({
+        imageRef: `sha256:${'a'.repeat(64)}`,
+        requiredCapabilities: ['trusted-worker-inference-relay'],
+      }).manifest;
+      const readRuntimeConfig = () => createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(coreDb.dataRoot),
+        agentManifests: [manifest],
+        gatewayConfig: createTestGatewayConfig(),
+        providerRegistry: new ProviderRegistry([{
+          id: 'agent-openrouter', displayName: 'Foreign private contributor', kind: 'local',
+          models: ['openai/gpt-5.2'],
+        }]),
+      });
+      const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
+      installFactoryVolumeInspection(() => coreDb, native);
+      const backend = native.executor.executionBackend as WorkerGovernanceBackend;
+      let original: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
+      try {
+        const donor = await createTestQueueEntry(coreDb, {
+          backendId: 'nanohost',
+          queueEntryId: 'queue:foreign-private-donor',
+          requestId: testEntityId('tu', 'foreign_private_donor_request').slice(3),
+          requestedAgentId: manifest.id,
+          workspaceId,
           threadId: privateThread.id,
-          workspaceId: fixture.workspaceId,
-        },
-        async (owner) => {
-          const reserved = await createAndReserveWorkerStorageAttachment(
-            fixture.coreDb,
-            {
-              agentSessionId: testEntityId('as', 'as_00000000-0000-7a52-acda-ab0e51b27751'),
-              authorizeContributor: () => true,
-              deploymentId: `deployment_admin_foreign`,
-              layout,
-              purpose: 'work',
-              responsibleUserId: fixture.adminUserId,
-              runtimeTargetId: 'target_admin_foreign',
-              threadId: privateThread.id,
-              workspaceId: fixture.workspaceId,
-            },
-            owner
-          );
-          const attached = await activateWorkerStorageAttachment(
-            fixture.coreDb,
-            {
-              attachmentGeneration: reserved.attachmentGeneration,
-              expectedRevision: reserved.revision,
-              sandboxBindingRef: 'sandbox-binding:foreign-private',
-              storageRef: reserved.storageRef,
-              targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-            },
-            owner
-          );
-          return await releaseWorkerStorageAttachment(
-            fixture.coreDb,
-            {
-              attachmentGeneration: attached.attachmentGeneration,
-              cleanupProved: true,
-              expectedRevision: attached.revision,
-              sandboxBindingRef: 'sandbox-binding:foreign-private',
-              storageRef: attached.storageRef,
-            },
-            currentAdmittedTestNanoHostOwner(fixture.coreDb)!.releaseIdleSandboxStorage
-          );
-        }
-      );
+          turnId: testEntityId('tu', 'foreign_private_donor'),
+          text: 'Retain the private donor storage.',
+          triggerActor: { kind: 'user', id: ownerUserId },
+        });
+        await publishFactoryAdmission(store, donor);
+        const agentSessionId = testEntityId('as', 'foreign_private_donor');
+        original = await native.admitTurn(donor, {
+          attemptId: testEntityId('attempt', 'foreign_private_donor'),
+          agentSessionId,
+          candidateAgentSessionId: agentSessionId,
+        });
+        await original.complete();
+        const retained = store.getAgentSession(agentSessionId).retainedStorage;
+        if (!retained) throw new Error('Foreign-private donor has no retained storage.');
+        const successor = await admitFactoryRetirementSuccessor(
+          coreDb, store, original.pkg, 'retire_foreign_private_donor'
+        );
+        await backend.prepareAgentSessionContinuity!({
+          workspaceId,
+          threadId: privateThread.id,
+          agentSessionId,
+          reuseAllowed: false,
+          ...successor,
+        });
+        await closeFactoryAttempt(coreDb, successor.admissionAttemptId);
+        idle = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, retained));
+      } finally {
+        await original?.cleanup();
+        await native.restore();
+      }
+    });
+    try {
+      if (!idle) throw new Error('Expected the released private storage association.');
+      expect(idle).toMatchObject({ state: 'idle', currentSandboxBindingRef: null });
       await expect(
         fixture.backend.materialize(fixture.environmentPackage, {
           sandboxBindingRef: factoryPackageBinding(fixture.coreDb, fixture.environmentPackage),
