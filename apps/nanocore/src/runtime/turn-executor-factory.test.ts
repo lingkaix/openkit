@@ -22992,9 +22992,9 @@ describe('createConfiguredTurnExecutor', () => {
                         input: {
                           leaseId,
                           packageSnapshotId: priorPackage!.snapshotId,
-                          sandboxId: outside.effects.find(
-                            (effect) => effect.kind === 'sandbox.create'
-                          )!.input.sandboxId,
+                          sandboxId: WorkerStoragePlacementRecordSchema.parse(
+                            outside.effects.find((effect) => effect.kind === 'sandbox.create')!.input.placement
+                          ).providerAddress,
                         },
                         drain: { drain_state: 'draining' },
                         capacity: 'capacity-saturated',
