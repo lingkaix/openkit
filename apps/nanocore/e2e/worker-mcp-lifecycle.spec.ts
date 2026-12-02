@@ -36,13 +36,20 @@ import {
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
 import {
+  canonicalJsonText,
   DeploymentIdSchema,
   ItemIdSchema,
   ThreadSchema,
   TurnReadProjectionSchema,
 } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { describe, it } from 'vitest';
 import transportRevision from '../dist/auth/nanohost-transport-revision.json' with { type: 'json' };
+import {
+  type WorkerStoragePlacementRecord,
+  WorkerStoragePlacementRecordSchema,
+  workerStorageProviderAddress,
+} from '../dist/runtime/worker-storage-binding-records.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
   completeServerBootstrap,
@@ -52,6 +59,7 @@ import {
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const smokeRequestId = '0190f4c8-0000-7000-8000-000000000601';
+const nanoHostTargetId = 'nanohost-worker-mcp-smoke';
 const integrationHeader = 'x-openkit-integration-binding';
 const artifactBytes = Buffer.from('L3 native artifact bytes');
 const smokeImageDigest = `sha256:${'a'.repeat(64)}`;
@@ -89,12 +97,8 @@ interface EffectCommand {
   imageReference: string;
   imageDigest: string;
   sandboxId: string;
-  placement?: {
-    providerAddress: string;
-    providerNativeId: string | null;
-    storageRef: string;
-    writerGeneration: number;
-  };
+  placement?: WorkerStoragePlacementRecord;
+  leaseId: string;
   sandboxBindingRef: string;
   sandboxIntegrationBindingRef: string;
   mode: 'baseline' | 'capture';
@@ -224,7 +228,7 @@ async function runPublicWorkerMcpLifecycle() {
     const initialTarget = NanoHostRuntimeTargetStatusResponseSchema.parse(
       await publicOperation(app, 'nanohost.runtime-target', {})
     );
-    assert.notEqual(registration.identityId, 'nanohost-worker-mcp-smoke');
+    assert.notEqual(registration.identityId, nanoHostTargetId);
     assert.equal(initialTarget.identityId, registration.identityId);
     assert.equal(initialTarget.identityId, firstPeer.identityId);
     assert.equal(initialTarget.deploymentId, registration.deploymentId);
@@ -241,7 +245,7 @@ async function runPublicWorkerMcpLifecycle() {
     };
     const firstTurn = await runPublicWorkerMcpTurn({
       app,
-      h2,
+      peer: firstPeer,
       workspaceId,
       threadId,
       requestId: smokeRequestId,
@@ -257,7 +261,7 @@ async function runPublicWorkerMcpLifecycle() {
     const sibling = await createPublicWorkerThread(app, callFile, 'Public Worker MCP sibling');
     const siblingTurn = await runPublicWorkerMcpTurn({
       app,
-      h2,
+      peer: firstPeer,
       ...sibling,
       requestId: randomUUID(),
       callFile,
@@ -327,7 +331,7 @@ async function runPublicWorkerMcpLifecycle() {
     h2 = secondPeer.h2;
     const secondTurn = await runPublicWorkerMcpTurn({
       app: { baseUrl: harness.baseUrl, administratorToken },
-      h2,
+      peer: secondPeer,
       workspaceId,
       threadId,
       requestId: randomUUID(),
@@ -446,24 +450,26 @@ async function connectWorkerPeer(input: {
       mayCarryWork: true,
       role: 'authoritative',
     });
-    const readiness = await requestHttp2(
+    const readiness = {
+      physicalEpoch: input.physicalEpoch,
+      providerGatewayRef: `sha256:${'a'.repeat(64)}`,
+      providerWorkspace: 'default',
+      providerMappingVersion: 1,
+      createPrincipalRef: `sha256:${'b'.repeat(64)}`,
+    };
+    const ready = await requestHttp2(
       h2,
       'POST',
       '/api/nanohost/transport/session/readiness',
-      JSON.stringify({
-        physicalEpoch: input.physicalEpoch,
-        providerGatewayRef: `sha256:${'a'.repeat(64)}`,
-        providerWorkspace: 'default',
-        providerMappingVersion: 1,
-        createPrincipalRef: `sha256:${'b'.repeat(64)}`,
-      }),
+      JSON.stringify(readiness),
       { 'content-type': 'application/json' }
     );
-    assert.equal(readiness.status, 204, responseFailure('NanoHost readiness', readiness));
+    assert.equal(ready.status, 204, responseFailure('NanoHost readiness', ready));
     const binding = pickJson(admission, ['identityId', 'connectionGeneration']);
     return {
       h2,
       closed: h2Closed,
+      readiness,
       identityId: binding.identityId,
       connectionGeneration: binding.connectionGeneration,
     };
@@ -487,7 +493,7 @@ async function stopWorkerPeer(harness: NanoCoreHarness, closed: Promise<void>): 
 /** Drives one real Turn to release using the already-authenticated fixture peer. */
 async function runPublicWorkerMcpTurn(input: {
   app: PublicApp;
-  h2: ClientHttp2Session;
+  peer: Awaited<ReturnType<typeof connectWorkerPeer>>;
   workspaceId: string;
   threadId: string;
   requestId: string;
@@ -501,8 +507,17 @@ async function runPublicWorkerMcpTurn(input: {
   retiringSandboxId?: string;
   setMcpServerPid: (pid: number) => void;
 }) {
-  const { app, h2, workspaceId, threadId, requestId, callFile, expectedMcpCalls, setMcpServerPid } =
-    input;
+  const {
+    app,
+    peer,
+    workspaceId,
+    threadId,
+    requestId,
+    callFile,
+    expectedMcpCalls,
+    setMcpServerPid,
+  } = input;
+  const { h2, readiness } = peer;
   let taskFailure: unknown = null;
   const taskInput = {
     workspaceId,
@@ -567,12 +582,35 @@ async function runPublicWorkerMcpTurn(input: {
     },
   });
   const sandbox = await waitForEffect(h2, 'sandbox.create', () => taskFailure);
-  const original = sandbox.command.placement;
-  assert.ok(original, 'Sandbox Create must carry the original placement.');
-  const sandboxId = requireString(original.providerAddress, 'Original provider address');
+  const { placement, requestId: createOperationId, ...createPayload } = sandbox.command;
+  const original = WorkerStoragePlacementRecordSchema.parse(placement);
+  const sandboxId = workerStorageProviderAddress(original.sandboxRuntimeId);
+  assert.equal(original.providerAddress, sandboxId, 'Sandbox Create provider address must match.');
+  assert.equal(original.runtimeTargetId, nanoHostTargetId);
   assert.equal(original.providerNativeId, null);
-  assert.equal(original.storageRef, sandbox.command.storage.storageRef);
-  assert.equal(original.writerGeneration, sandbox.command.storage.attachmentGeneration);
+  assert.equal(original.releaseProofRef, null);
+  assert.equal(
+    original.createOperationId,
+    createOperationId,
+    'Sandbox Create operation must match.'
+  );
+  assert.equal(original.createAttemptId, createPayload.leaseId, 'Sandbox Create lease must match.');
+  assert.equal(
+    original.createPayloadDigest,
+    `sha256:${sha256Hex(canonicalJsonText(createPayload))}`,
+    'Sandbox Create payload digest must match.'
+  );
+  assert.ok(
+    Date.parse(original.createDeadline) > Date.now(),
+    'Sandbox Create deadline must be live.'
+  );
+  assert.equal(original.storageRef, createPayload.storage.storageRef);
+  assert.equal(original.writerGeneration, createPayload.storage.attachmentGeneration);
+  assert.equal(original.originHostEpochId, readiness.physicalEpoch);
+  assert.equal(original.providerGatewayRef, readiness.providerGatewayRef);
+  assert.equal(original.providerWorkspace, readiness.providerWorkspace);
+  assert.equal(original.providerMappingVersion, readiness.providerMappingVersion);
+  assert.equal(original.createPrincipalRef, readiness.createPrincipalRef);
   const providerNativeId = `fixture-${sandboxId}`;
   await settleJsonEffect(h2, 'sandbox.create', {
     requestId: sandbox.command.requestId,
@@ -1585,7 +1623,7 @@ async function writeFixtureConfiguration(
         },
       },
       deploymentId,
-      identityId: 'nanohost-worker-mcp-smoke',
+      identityId: nanoHostTargetId,
       rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
     },
     schemaVersion: 1,
