@@ -27197,9 +27197,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   });
 
   it('derives deterministic distinct DNS-1123 sandbox identities before sandbox creation', async () => {
-    const coreDb = await createFactoryCoreDb();
     const sandboxCreates: NanoHostSessionEffectRequest[] = [];
     const sessionDispatch: NanoHostSessionDispatch = {
+      readAcceptedProviderReadiness: () => ({
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        assertCurrent() {},
+      }),
       async effect(
         requestOrConnection: object,
         carriedRequest?: NanoHostSessionEffectRequest
@@ -27224,64 +27227,68 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       },
     };
 
-    try {
-      await recordTestNativeRuntimeTarget(coreDb, 'target_factory_dns_sandbox', {
-        identityId: 'identity_factory_dns_sandbox',
-        deploymentId: 'deployment_factory_dns_sandbox',
-        physicalEpoch: factoryHostEpoch,
-        allocationAt: '2026-08-10T00:00:00.000Z',
-        readyAt: '2026-08-10T00:00:00.000Z',
-      });
-      const runtime = createConfiguredWorkerLifecycleRuntime({
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-        coreDb,
-        env: {},
-        nanoHostSessionDispatch: sessionDispatch,
-        workerControlGateway: new WorkerControlGateway(),
-      });
-      const backend = (
-        runtime.turnExecutor as unknown as {
-          readonly backend: WorkerGovernanceBackend & {
-            requireAttemptId(packageSnapshotId: string): string;
-          };
-        }
-      ).backend;
-      backend.requireAttemptId = (snapshotId) => testEntityId('attempt', `lease-${snapshotId}`);
-      const sandboxIds: string[] = [];
-      const agentSetup = createTestAgentSetup();
-      // The policy below grants curl access, so the resolved AEP must declare its binary.
-      agentSetup.manifest.runtime.binaries.push({ id: 'curl', path: '/usr/bin/curl' });
-      const policy = {
-        filesystem: {
-          default: 'deny',
-          rules: [
-            { access: 'read-only', workerPath: '/workspace/vendor-sdk' },
-            { access: 'read-write', workerPath: '/sandbox/.cache/npm' },
-          ],
-        },
-        network: {
-          default: 'deny',
-          enforcement: 'openshell',
-          rules: [
-            {
-              access: 'read-only',
-              action: 'allow',
-              binaries: ['/usr/bin/curl'],
-              host: 'api.example.com',
-              id: 'artifact-api',
-              port: 443,
-              protocol: 'rest',
-            },
-          ],
-        },
-        process: { default: 'deny', rules: [] },
-        snapshotId: 'policy_factory_dns_sandbox',
-      };
+    const sandboxIds: string[] = [];
+    const agentSetup = createTestAgentSetup();
+    // The policy below grants curl access, so the resolved AEP must declare its binary.
+    agentSetup.manifest.runtime.binaries.push({ id: 'curl', path: '/usr/bin/curl' });
+    const policy = {
+      filesystem: {
+        default: 'deny',
+        rules: [
+          { access: 'read-only', workerPath: '/workspace/vendor-sdk' },
+          { access: 'read-write', workerPath: '/sandbox/.cache/npm' },
+        ],
+      },
+      network: {
+        default: 'deny',
+        enforcement: 'openshell',
+        rules: [
+          {
+            access: 'read-only',
+            action: 'allow',
+            binaries: ['/usr/bin/curl'],
+            host: 'api.example.com',
+            id: 'artifact-api',
+            port: 443,
+            protocol: 'rest',
+          },
+        ],
+      },
+      process: { default: 'deny', rules: [] },
+      snapshotId: 'policy_factory_dns_sandbox',
+    };
 
-      for (const [agentSessionId, snapshotId] of [
-        [testEntityId('as', 'as_wp5_gate_r3'), 'aepsnap_factory_dns_lower'],
-        [testEntityId('as', 'as_wp5_gate_r3_second'), 'aepsnap_factory_dns_upper'],
-      ] as const) {
+    for (const [agentSessionId, snapshotId] of [
+      [testEntityId('as', 'as_wp5_gate_r3'), 'aepsnap_factory_dns_lower'],
+      [testEntityId('as', 'as_wp5_gate_r3_second'), 'aepsnap_factory_dns_upper'],
+    ] as const) {
+      const coreDb = await createFactoryCoreDb();
+      try {
+        const { identityId } = await enrollAdmittedTestNanoHost(
+          coreDb,
+          await openAdmittedTestNanoHost(coreDb)
+        );
+        await recordTestNativeRuntimeTarget(coreDb, 'target_factory_dns_sandbox', {
+          identityId,
+          physicalEpoch: factoryHostEpoch,
+          allocationAt: '2026-08-10T00:00:00.000Z',
+          readyAt: '2026-08-10T00:00:00.000Z',
+        });
+        const runtime = createConfiguredWorkerLifecycleRuntime({
+          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          coreDb,
+          env: {},
+          nanoHostSessionDispatch: sessionDispatch,
+          workerControlGateway: new WorkerControlGateway(),
+        });
+        const backend = (
+          runtime.turnExecutor as unknown as {
+            readonly backend: WorkerGovernanceBackend & {
+              requireAttemptId(packageSnapshotId: string): string;
+            };
+          }
+        ).backend;
+        backend.requireAttemptId = (snapshotId) => testEntityId('attempt', `lease-${snapshotId}`);
         const environmentPackage = await completeNanoHostPackage({
           agentSetup,
           policy,
@@ -27309,6 +27316,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           })
         ).rejects.toThrow('first sandbox.create reached');
         const sandboxCreate = sandboxCreates.at(-1);
+        const originalPlacement = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          storageOwners.getWorkerStoragePlacement(
+            { sqlite },
+            { createAttemptId: testEntityId('attempt', `lease-${snapshotId}`) }
+          )
+        );
+        expect(originalPlacement).not.toBeNull();
         expect(sandboxCreate?.input).toMatchObject({
           backendSessionId: firstPlan.backendSessionId,
           environment: {},
@@ -27331,7 +27345,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               },
             ],
           },
-          sandboxId: firstPlan.backendSessionId.slice(0, 19),
+          placement: originalPlacement,
           storage: {
             attachmentGeneration: 1,
             layoutDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
@@ -27357,12 +27371,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         expect(firstPlan.backendSessionId.length).toBeLessThanOrEqual(36);
         expect(firstPlan.backendSessionId).toMatch(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/);
         sandboxIds.push(firstPlan.backendSessionId.slice(0, 19));
+      } finally {
+        coreDb.sqlite.close();
       }
-
-      expect(new Set(sandboxIds).size).toBe(sandboxIds.length);
-    } finally {
-      coreDb.sqlite.close();
     }
+    expect(new Set(sandboxIds).size).toBe(sandboxIds.length);
   });
 
   it('materializes a nonmember server-admin Task through exact admission lease lineage', async () => {
