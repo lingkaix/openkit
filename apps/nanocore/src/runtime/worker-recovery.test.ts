@@ -57,6 +57,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
@@ -296,6 +297,7 @@ async function createCheckpointCloseoutFixture(
       signalFinalWait();
       return waitForFinalStatus(...args);
     });
+  let connectionGeneration = 1;
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     fileAdmission: new FileStorageAdmission(dataRoot, () => 0n),
@@ -306,6 +308,13 @@ async function createCheckpointCloseoutFixture(
     workerControlGateway: gateway,
     nanoHostRecovery: testNanoHostRecoveryJoins(nanoHostStorage),
     nanoHostSessionDispatch: {
+      readAcceptedProviderReadiness(target) {
+        connectionGeneration = target.connectionGeneration;
+        return {
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+          assertCurrent: () => {},
+        };
+      },
       async effect(first, second) {
         const request = second ?? (first as NanoHostSessionEffectRequest);
         switch (request.kind) {
@@ -335,15 +344,22 @@ async function createCheckpointCloseoutFixture(
               },
             };
           case 'sandbox.create': {
+            const placement = request.input.placement as {
+              providerAddress: string;
+              sandboxRuntimeId: string;
+            };
             const storage = request.input.storage as { targets: readonly object[] };
-            return {
-              sandboxId: request.input.sandboxId,
-              state: 'created',
+            const result = {
+              sandboxId: placement.providerAddress,
+              providerNativeId: `native-${placement.sandboxRuntimeId}`,
+              state: placement.providerAddress,
               storage: {
                 ...storage,
                 targets: storage.targets.map((target) => ({ ...target, initialized: true })),
               },
             };
+            await request.consumeResult?.(result, { connectionGeneration });
+            return result;
           }
           case 'bridge.open':
             return { accepted: true, integrationReady: true, state: 'open' };
@@ -374,8 +390,9 @@ async function createCheckpointCloseoutFixture(
             return { stagingPath, byteLength: bytes.length, sha256: runtimeSha256(bytes) };
           }
           case 'bridge.close':
-          case 'sandbox.delete':
             return { state: 'deleted' };
+          case 'sandbox.delete':
+            return { state: 'deleted', sandboxId: request.input.sandboxId };
           default:
             throw new Error(`Unexpected receiver effect ${request.kind}.`);
         }

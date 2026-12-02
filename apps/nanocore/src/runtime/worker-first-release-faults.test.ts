@@ -122,6 +122,7 @@ import * as workerJournal from './worker-governance-turn-executor.js';
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  type WorkerStoragePlacementRecord,
 } from './worker-storage-binding-records.js';
 import { reserveWorkerStorageAttachment } from './worker-storage-bindings.js';
 import {
@@ -177,7 +178,15 @@ function operationDouble(
     request: NanoHostSessionEffectRequest
   ) => Promise<void> | undefined
 ): NanoHostSessionDispatch {
+  let connectionGeneration = 1;
   return {
+    readAcceptedProviderReadiness(target) {
+      connectionGeneration = target.connectionGeneration;
+      return {
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        assertCurrent: () => {},
+      };
+    },
     async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
       const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
       effects.push(request);
@@ -214,15 +223,22 @@ function operationDouble(
             },
           };
         case 'sandbox.create': {
+          const placement = request.input.placement as {
+            providerAddress: string;
+            sandboxRuntimeId: string;
+          };
           const storage = request.input.storage as { targets: Record<string, unknown>[] };
-          return {
-            sandboxId: request.input.sandboxId,
-            state: 'created',
+          const result = {
+            sandboxId: placement.providerAddress,
+            providerNativeId: `native-${placement.sandboxRuntimeId}`,
+            state: placement.providerAddress,
             storage: {
               ...storage,
               targets: storage.targets.map((target) => ({ ...target, initialized: true })),
             },
           };
+          await request.consumeResult?.(result, { connectionGeneration });
+          return result;
         }
         case 'bridge.open':
           return { accepted: true, integrationReady: true, state: 'open' };
@@ -2602,7 +2618,7 @@ describe('first-release worker faults (real Core crossings)', () => {
               state: 'open',
               childState: 'running',
               cleanupState: 'clean',
-              nativeHandleState: 'absent',
+              nativeHandleState: 'unknown',
               nativeHandleDigest: null,
             });
             await f.dispatch('session.close');
@@ -3046,20 +3062,38 @@ it('records one bound release refusal and leaves a foreign Sandbox untouched', a
     const binding = onNative(f.coreDb, (owner) =>
       getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
     )!.sandboxBindingRef;
-    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+      sqlite
+        .prepare(`INSERT INTO worker_storage_bindings (
+      storage_ref, sandbox_id, runtime_target_id, deployment_id, workspace_id,
+      scope_digest, layout_digest, layout_family, layout_version, platform_os, platform_architecture,
+      owner_uid, owner_gid, working_directory, targets_json, revision, attachment_generation,
+      state, current_sandbox_binding_ref, created_at, updated_at, purged_at, schema_version
+    ) SELECT 'other-storage', 'nh-0000000000000001', runtime_target_id, deployment_id, workspace_id,
+      scope_digest, layout_digest, layout_family, layout_version, platform_os, platform_architecture,
+      owner_uid, owner_gid, working_directory, targets_json, 1, 1,
+      'attached', 'other-binding', created_at, updated_at, NULL, schema_version
+      FROM worker_storage_bindings LIMIT 1`)
+        .run();
       sqlite
         .prepare(`INSERT INTO sandbox_runtime_records (
-      sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
-      sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
-      image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
+      sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
+      schema_version, provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version,
+      create_attempt_id, create_operation_id, create_payload_digest, create_principal_ref, create_deadline,
+      provider_request_uuid, provider_native_id, release_proof_ref,
+      sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+      environment_class, max_open_sessions, max_harnesses, max_active_turns,
       lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
-    ) SELECT 'other-sandbox', runtime_target_id, ?,
+    ) SELECT 'other-sandbox', runtime_target_id, ?, 'other-storage', writer_generation,
+      schema_version, provider_gateway_ref, provider_workspace, 'nh-0000000000000000-0000000000000001',
+      provider_mapping_version, 'other-attempt', 'other-create-op', create_payload_digest,
+      create_principal_ref, create_deadline, provider_request_uuid, 'native-other-sandbox', NULL,
       'other-binding', 'other-integration', sandbox_compatibility_key, image_digest,
       environment_class, max_open_sessions, max_harnesses, max_active_turns,
       lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
       FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?`)
-        .run('c'.repeat(64), binding)
-    );
+        .run(testEntityId('hepoch', 'other-sandbox'), binding);
+    });
     expect((await f.post(releaseRefusalPoll, mismatchedBuild, undefined, null)).status).toBe(409);
     for (const proof of [null, `${binding}, ${binding}`]) {
       expect(
@@ -3340,6 +3374,63 @@ async function bootRefusalFixture() {
     ready: true,
     freshEmpty: true,
   });
+  const seedSandboxPlacement = (key: string) =>
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      const addressHex = createHash('sha256').update(`boot-refusal:${key}`).digest('hex');
+      sqlite
+        .prepare(`INSERT INTO worker_storage_bindings (
+      storage_ref, sandbox_id, runtime_target_id, deployment_id, workspace_id,
+      scope_digest, layout_digest, layout_family, layout_version, platform_os, platform_architecture,
+      owner_uid, owner_gid, working_directory, targets_json, revision, attachment_generation,
+      state, current_sandbox_binding_ref, created_at, updated_at, purged_at, schema_version
+    ) VALUES (?, ?, ?, ?, 'ws_00000000-0000-7000-8000-000000000001',
+      ?, ?, 'openkit-worker', '1', 'linux', 'amd64',
+      1000, 1000, '/tmp/openkit-bootstrap', '[]', 1, 1,
+      'attached', ?, ?, ?, NULL, 1)`)
+        .run(
+          `storage-${key}`,
+          `nh-${addressHex.slice(0, 16)}`,
+          target.targetId,
+          target.deploymentId,
+          `sha256:${DIGEST}`,
+          `sha256:${DIGEST}`,
+          `sandbox-binding-${key}`,
+          NOW,
+          NOW
+        );
+      sqlite
+        .prepare(`INSERT INTO sandbox_runtime_records (
+      sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
+      schema_version, provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version,
+      create_attempt_id, create_operation_id, create_payload_digest, create_principal_ref, create_deadline,
+      provider_request_uuid, provider_native_id, release_proof_ref,
+      sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+      environment_class, max_open_sessions, max_harnesses, max_active_turns,
+      lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, ?, NULL,
+      ?, ?, ?, ?, 'shared-worker', 64, 8, 1, 'open', 'ready', 'accepting', 'clean', ?, ?)`)
+        .run(
+          `sandbox-${key}`,
+          target.targetId,
+          target.physicalEpoch,
+          `storage-${key}`,
+          TEST_NANOHOST_PROVIDER_READINESS.providerGatewayRef,
+          TEST_NANOHOST_PROVIDER_READINESS.providerWorkspace,
+          `nh-${addressHex.slice(0, 16)}-${addressHex.slice(16, 32)}`,
+          `attempt-${key}`,
+          `create-op-${key}`,
+          `sha256:${DIGEST}`,
+          TEST_NANOHOST_PROVIDER_READINESS.createPrincipalRef,
+          '2099-01-01T00:00:00.000Z',
+          `native-sandbox-${key}`,
+          `sandbox-binding-${key}`,
+          `integration-${key}`,
+          `sha256:${DIGEST}`,
+          `sha256:${DIGEST}`,
+          NOW,
+          NOW
+        );
+    });
   const createRuntime = (key: string, harness = key) =>
     harnessRecords.createNanoHostHarnessRuntime(owner, {
       adapterId: 'codex',
@@ -3351,11 +3442,13 @@ async function bootRefusalFixture() {
       originPhysicalEpoch: target.physicalEpoch,
       runtimeTargetId: target.targetId,
       sandboxBindingRef: `sandbox-binding-${key}`,
-      sandboxCompatibilityKey: DIGEST,
+      sandboxCompatibilityKey: `sha256:${DIGEST}`,
       sandboxIntegrationBindingRef: `integration-${key}`,
       sandboxRuntimeId: `sandbox-${key}`,
       timestamp: NOW,
     });
+  seedSandboxPlacement('original');
+  seedSandboxPlacement('sibling');
   await createRuntime('original');
   await createRuntime('sibling');
   const integration = () => 'integration-original';
@@ -3608,13 +3701,20 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
     const predecessor = onNative(f.coreDb, (owner) =>
       getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
     )!.sandboxBindingRef;
-    const { runtimeId, targetId } = onNative(
+    const { runtimeId, targetId, originPhysicalEpoch, compatibilityKey } = onNative(
       f.coreDb,
       ({ sqlite }) =>
         sqlite
-          .prepare(`SELECT sandbox_runtime_id AS runtimeId, runtime_target_id AS targetId
+          .prepare(`SELECT sandbox_runtime_id AS runtimeId, runtime_target_id AS targetId,
+            origin_host_epoch_id AS originPhysicalEpoch,
+            sandbox_compatibility_key AS compatibilityKey
           FROM sandbox_runtime_records WHERE sandbox_binding_ref=?`)
-          .get(predecessor) as { runtimeId: string; targetId: string }
+          .get(predecessor) as {
+          runtimeId: string;
+          targetId: string;
+          originPhysicalEpoch: string;
+          compatibilityKey: string;
+        }
     );
     expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(409);
     const original = { binding: predecessor, state: 'intent', phase: 'open' };
@@ -3638,8 +3738,20 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
       ]);
       // Model proved retirement at its projection boundary. Both replacement writes run through
       // the admitted Native writer, while the old poll is still waiting to post to Core.
-      await harnessRecords.removeNanoHostSandboxRuntimeByBinding(f.nativeOwner, predecessor);
       const successor = 'sandbox-binding-refusal-successor';
+      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+        sqlite
+          .prepare('DELETE FROM harness_instance_records WHERE sandbox_runtime_id=?')
+          .run(runtimeId);
+        sqlite
+          .prepare(
+            `UPDATE sandbox_runtime_records
+             SET sandbox_binding_ref=?, drain_state='accepting', lifecycle_state='open',
+                 health_state='ready', cleanup_state='clean', release_proof_ref=NULL
+             WHERE sandbox_runtime_id=?`
+          )
+          .run(successor, runtimeId);
+      });
       await harnessRecords.createNanoHostHarnessRuntime(f.nativeOwner, {
         adapterId: 'codex',
         adapterVersion: 'fixture',
@@ -3647,10 +3759,10 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
         harnessCompatibilityKey: DIGEST,
         harnessInstanceId: 'harness-refusal-successor',
         imageDigest: `sha256:${DIGEST}`,
-        originPhysicalEpoch: BOOT_REFUSAL_EPOCH,
+        originPhysicalEpoch,
         runtimeTargetId: targetId,
         sandboxBindingRef: successor,
-        sandboxCompatibilityKey: DIGEST,
+        sandboxCompatibilityKey: compatibilityKey,
         sandboxIntegrationBindingRef: integration,
         sandboxRuntimeId: runtimeId,
         timestamp: new Date().toISOString(),
@@ -3950,8 +4062,9 @@ it('starts exact predecessor retirement in maintenance without another Shim poll
       getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef })
     )!;
     expect(storage.state).toBe('attached');
-    const sandboxId = f.effects.find(({ kind }) => kind === 'sandbox.create')?.input.sandboxId;
-    expect(sandboxId).toEqual(expect.any(String));
+    const createPlacement = f.effects.find(({ kind }) => kind === 'sandbox.create')?.input
+      .placement as WorkerStoragePlacementRecord | undefined;
+    expect(createPlacement?.providerAddress).toEqual(expect.any(String));
     expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
     expect(f.isSettled()).toBe(false);
     maintenance = f.maintenance();
@@ -3975,7 +4088,13 @@ it('starts exact predecessor retirement in maintenance without another Shim poll
     await maintenance;
     const deletes = f.effects.filter(({ kind }) => kind === 'sandbox.delete');
     expect(deletes).toMatchObject([
-      createNanoHostEffectRequest(session, attemptId, 'sandbox.delete', { attemptId, sandboxId }),
+      createNanoHostEffectRequest(
+        session,
+        attemptId,
+        'sandbox.delete',
+        { attemptId, sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId) },
+        { ...createPlacement!, providerNativeId: `native-${createPlacement!.sandboxRuntimeId}` }
+      ),
     ]);
     expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
     expect(f.dispatchedCommands).toEqual([]);
@@ -4537,11 +4656,16 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
     };
     await connectEpoch(session.originPhysicalEpoch);
 
+    const placement = request.input.placement as {
+      providerAddress: string;
+      sandboxRuntimeId: string;
+    };
     const storage = request.input.storage as { targets: Record<string, unknown>[] };
     const lateReply = {
       requestId: request.requestId,
-      sandboxId: request.input.sandboxId,
-      state: 'created',
+      sandboxId: placement.providerAddress,
+      providerNativeId: `native-${placement.sandboxRuntimeId}`,
+      state: placement.providerAddress,
       storage: {
         ...storage,
         targets: storage.targets.map((target) => ({ ...target, initialized: true })),
