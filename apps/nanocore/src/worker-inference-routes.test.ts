@@ -26,6 +26,7 @@ import { workspaceIdForOwner } from '@openkit/protocol';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WORKER_ADAPTERS } from '../../../packages/worker-shim/src/adapter-registry.js';
 import { openSandboxIntegration } from '../../../packages/worker-shim/src/integration-client.js';
+import { resolveAgentSetup } from './agents/setup-resolver.js';
 import { createDefaultWorkerControlGateway } from './app.js';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { disableCanonicalUser } from './auth/user-lifecycle.js';
@@ -431,6 +432,8 @@ async function createWorkerInferenceRouteFixture(
     readonly dispatcher?: LLMGatewayProviderDispatcher;
     readonly missingApiKey?: boolean;
     readonly admittedLogicalModel?: ResolvedLogicalModel;
+    /** Resolve this Turn selection against the fixture's full Gateway supply. */
+    readonly requestedLogicalModelId?: string;
     readonly gatewayConfig?: GatewayConfig;
     readonly providerRegistry?: ProviderRegistry;
     readonly runtimeConfigManager?: RuntimeConfigManager;
@@ -478,7 +481,7 @@ async function createWorkerInferenceRouteFixture(
       turn
     );
   }
-  const agentSetup = createTestAgentSetup({
+  let agentSetup = createTestAgentSetup({
     logicalModelId: WORKER_LOGICAL_MODEL_ID,
     privateRoute: {
       providerProfileId,
@@ -493,6 +496,28 @@ async function createWorkerInferenceRouteFixture(
   });
   if (options.admittedLogicalModel) {
     agentSetup.logicalModels.allowed = [options.admittedLogicalModel];
+  }
+  if (options.requestedLogicalModelId !== undefined) {
+    if (!options.gatewayConfig || !options.providerRegistry) {
+      throw new Error('The requested model fixture requires Gateway configuration and supply.');
+    }
+    const resolution = resolveAgentSetup(
+      {
+        ...agentSetup.manifest,
+        models: {
+          ...agentSetup.manifest.models,
+          allowedLogicalModelIds: 'all',
+        },
+      },
+      {
+        gatewayConfig: options.gatewayConfig,
+        providerRegistry: options.providerRegistry,
+        providerCredentialConfigured: () => true,
+        requestedLogicalModelId: options.requestedLogicalModelId,
+      }
+    );
+    expect(resolution.diagnostics).toEqual([]);
+    agentSetup = resolution.setup!;
   }
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
@@ -2095,6 +2120,123 @@ describe('worker inference routes', () => {
     expect(fixture.dispatcher.chatCalls).toEqual([]);
     expect(fixture.dispatcher.responseCalls).toEqual([]);
     expect(readWorkerInferenceCapabilityCalls(fixture)).toEqual([]);
+  });
+
+  it('binds primary inference to the Turn model and keeps auxiliary selection', async () => {
+    const stubs = [
+      { id: 'free', nativeModel: WORKER_PROVIDER_MODEL },
+      { id: 'smart', nativeModel: 'openai/gpt-5.1' },
+    ];
+    const providerRegistry = new ProviderRegistry(
+      stubs.map(({ id, nativeModel }) => ({
+        id,
+        displayName: id,
+        baseUrl: `http://${id}.localhost/v1`,
+        defaultModel: nativeModel,
+        models: [nativeModel],
+        kind: 'llm-gateway',
+        vendor: 'openrouter',
+        secretRef: 'test:worker-api-key',
+      }))
+    );
+    const gatewayConfig: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'smart',
+      logicalModels: stubs.map(({ id, nativeModel }) => ({
+        id,
+        displayName: id,
+        contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+        routes: [{ id, providerProfileId: id, providerModel: nativeModel }],
+      })),
+      requiredFeatures: [],
+    };
+    const contacts: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const stub = stubs.find(({ id }) => url.hostname === `${id}.localhost`);
+      if (!stub) throw new Error('Unexpected Provider in the model selection test.');
+      contacts.push(stub.id);
+      const chunk = {
+        id: 'chatcmpl_fixture',
+        model: stub.nativeModel,
+        choices: [{ index: 0, delta: { content: 'Ready.' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+      };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    const models = createModels();
+    models.setProvider(openrouterProvider());
+    const fixture = await createWorkerInferenceRouteFixture(true, undefined, true, true, false, {
+      gatewayConfig,
+      providerRegistry,
+      requestedLogicalModelId: 'free',
+      dispatcher: new LLMGatewayProviderDispatcher({
+        piAiClient: new PiAiGatewayClient({ models }),
+      }),
+    });
+    expect(fixture.environmentPackage.llm.preferredLogicalModelId).toBe('free');
+    expect(fixture.environmentPackage.llm.routes.map(({ model }) => model)).toEqual([
+      'free',
+      'smart',
+    ]);
+
+    const post = (model: string, requestKind?: 'prewarm') =>
+      fixture.app.request('/api/worker-inference/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${fixture.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: 'user', content: 'Hello' }],
+          ...(requestKind && {
+            openkit_runtime_hint: {
+              runtimeFamily: 'codex',
+              nativeSessionId: 'native-session',
+              nativeThreadId: 'native-thread',
+              requestKind,
+            },
+          }),
+        }),
+      });
+    const { workspaceId } = fixture.environmentPackage.scope;
+    const db = openWorkspaceDb(fixture.coreDb!.dataRoot, workspaceId);
+    try {
+      const matching = await post('free');
+      expect(matching.status).toBe(200);
+      await matching.json();
+      expect(contacts).toEqual(['free']);
+      const charged = listWorkspaceUsageRecords(db, workspaceId);
+      expect(
+        charged.some((row) => row.modelId === 'free' && row.unit === 'usd' && row.quantity > 0)
+      ).toBe(true);
+      const calls = listWorkspaceCapabilityCalls(db, workspaceId);
+      expect(calls).toHaveLength(1);
+
+      const conflicting = await post('smart');
+      expect
+        .soft(conflicting.status, 'primary request for an eligible but unselected model')
+        .toBe(403);
+      await expect.soft(conflicting.json()).resolves.toMatchObject({
+        error: { code: 'worker_logical_model_not_allowed' },
+      });
+      expect.soft(contacts, 'no smart contact for a conflicting primary request').toEqual(['free']);
+      expect
+        .soft(listWorkspaceUsageRecords(db, workspaceId), 'no charge for the refusal')
+        .toEqual(charged);
+      expect
+        .soft(listWorkspaceCapabilityCalls(db, workspaceId), 'no call for the refusal')
+        .toEqual(calls);
+
+      const beforeAuxiliary = contacts.length;
+      const auxiliary = await post('smart', 'prewarm');
+      expect(auxiliary.status).toBe(200);
+      await auxiliary.json();
+      expect(contacts.slice(beforeAuxiliary)).toEqual(['smart']);
+    } finally {
+      db.sqlite.close();
+    }
   });
 
   it('rejects caller authority conflicts before provider dispatch', async () => {
