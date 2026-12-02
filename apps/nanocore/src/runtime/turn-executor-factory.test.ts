@@ -3563,7 +3563,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reattachment', 'workspace completion', 'workspace completion with a second ref'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reattachment', 'busy resident', 'workspace completion', 'workspace completion with a second ref'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3660,7 +3660,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
       turnExecutor: native.executor,
       runtimeConfigManager: createRuntimeConfigManager({ dataRoot: coreDb.dataRoot, initialSnapshot: config }),
     });
-    const complete = async (workspaceId: string, threadId: string) => {
+    const complete = async (workspaceId: string, threadId: string, whileActive?: () => Promise<void>) => {
       const prior = admissions.mock.results.length;
       const firstEffect = native.effects.length;
       const response = await request(app, 'turn.start', { workspaceId, threadId, agentId: agent.id, input: 'Complete this Turn.' });
@@ -3677,7 +3677,11 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
             observed.value.closeout.then(() => false),
           ])) {
             await native.waitForStartup(turnId);
-            work.completion.resolve();
+            try {
+              await whileActive?.();
+            } finally {
+              work.completion.resolve();
+            }
             await work.execution;
           }
           await observed.value.closeout;
@@ -3704,7 +3708,28 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
     const readProjectAStorage = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
       listWorkerStorageBindings({ sqlite }, { workspaceId: workspaceA, authorizeContributor: () => true })
     );
-    const first = await complete(workspaceA, threadA1);
+    const first = await complete(workspaceA, threadA1, scenario === 'busy resident' ? async () => {
+      const held = readProjectAStorage()!.find(({ state }) => state === 'attached');
+      expect(held).toBeDefined();
+      const originalEffects = native.effects.length;
+      const competing = await request(app, 'turn.start', {
+        workspaceId: workspaceB, threadId: threadB1, agentId: agent.id, input: 'Wait for the held slot.',
+      });
+      expect(competing.status, await competing.clone().text()).toBe(202);
+      const { id: turnId } = (await competing.json()) as { id: string };
+      expect(store.getTurnById(turnId)).toMatchObject({ status: 'pending', error: null });
+      expect(attemptActionOwners.listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+        workspaceId: workspaceB, statuses: ['queued'],
+      })).toContainEqual(expect.objectContaining({ turnId, status: 'queued' }));
+      const competingAttempts = attempts.listSchedulerExecutionAttemptsForTurn(coreDb, { workspaceId: workspaceB, threadId: threadB1, turnId });
+      expect(competingAttempts.filter((attempt) => attempt.disposition === 'accepted')).toEqual([]);
+      expect(native.effects.slice(originalEffects).map(({ kind }) => kind)).not.toContain('sandbox.delete');
+      expect(native.effects.slice(originalEffects).map(({ kind }) => kind)).not.toContain('bridge.close');
+      expect(readProjectAStorage()).toContainEqual(held);
+      expect(volumes!.size).toBe(1);
+      expect(volumes!.get(held!.storageRef)?.attachment?.generation).toBe(held!.attachmentGeneration);
+    } : undefined);
+    if (scenario === 'busy resident') return;
     const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
     expect(original).toBeDefined();
     if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal') {
