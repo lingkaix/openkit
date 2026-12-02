@@ -93,6 +93,7 @@ async fn sample_runtime_readiness(root: &std::path::Path, coordinator: EpochCoor
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let inputs =
         loopback_session_inputs(root, &format!("http://{}", listener.local_addr().unwrap()));
+    let identity = inputs.selection_context.identity_id.clone();
     let host = crate::run_sessions(
         inputs,
         coordinator,
@@ -106,7 +107,7 @@ async fn sample_runtime_readiness(root: &std::path::Path, coordinator: EpochCoor
             socket = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => socket.unwrap().unwrap(),
         };
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let peer = tokio::spawn(ready_peer(socket, ready_tx, generation));
+        let peer = tokio::spawn(ready_peer(socket, ready_tx, generation, identity.clone()));
         let ready = tokio::select! {
             result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
             ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
@@ -304,6 +305,7 @@ async fn ready_peer(
     socket: tokio::net::TcpStream,
     ready: tokio::sync::oneshot::Sender<serde_json::Value>,
     generation: u64,
+    identity_id: String,
 ) {
     let mut connection = h2::server::handshake(socket).await.unwrap();
     let mut readiness = None;
@@ -312,13 +314,7 @@ async fn ready_peer(
     while let Some(request) = connection.accept().await {
         let (request, mut respond) = request.unwrap();
         let path = request.uri().path().to_owned();
-        let mut body = request.into_body();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.unwrap();
-            body.flow_control().release_capacity(chunk.len()).unwrap();
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = crate::tests::read_session_fixture_body(&mut connection, request.into_body()).await;
         if path == "/api/nanohost/transport/session/admit" {
             assert!(!admitted);
             assert_eq!(bytes, b"{}");
@@ -341,7 +337,7 @@ async fn ready_peer(
                     bytes::Bytes::from(
                         serde_json::to_vec(&serde_json::json!({
                             "connectionGeneration": generation, "deploymentId": "deployment-main",
-                            "identityId": "integration_nanohost_main", "mayCarryWork": true,
+                            "identityId": identity_id, "mayCarryWork": true,
                             "role": "authoritative"
                         }))
                         .unwrap(),
@@ -374,7 +370,7 @@ async fn ready_peer(
 }
 
 /// An expired cross-process interval preserves both roots and evidence, then admits a fresh Epoch.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness() {
     let root = FixtureRoot::new();
     let state = root.0.join("state");
@@ -472,6 +468,11 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
     let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
     coordinator.fixture_invalidation_reports(&root.0);
     let physical_epoch = coordinator.physical_epoch().to_owned();
+    let gateway = crate::tests::bind_session_fixture_provider(&mut coordinator).await;
+    let provider = coordinator.provider_readiness(deadline).unwrap();
+    let mut expected_readiness = serde_json::to_value(provider).unwrap();
+    expected_readiness["physicalEpoch"] = physical_epoch.into();
+    let identity = inputs.selection_context.identity_id.clone();
     let host = crate::run_sessions(inputs, coordinator, fence_started, deadline);
     tokio::pin!(host);
     let (socket, _) = tokio::select! {
@@ -479,12 +480,13 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
         socket = listener.accept() => socket.unwrap(),
     };
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let peer = tokio::spawn(ready_peer(socket, ready_tx, 1));
+    let peer = tokio::spawn(ready_peer(socket, ready_tx, 1, identity));
     let ready = tokio::select! {
         result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
         ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
     };
-    assert_eq!(ready, serde_json::json!({"physicalEpoch": physical_epoch}));
+    assert_eq!(ready, expected_readiness);
+    gateway.peer.abort();
     assert!(
         !marker.exists(),
         "only acknowledged readiness consumes the replacement marker"
@@ -516,89 +518,137 @@ async fn invalid_rebuild_clock_keeps_prior_roots_and_marker() {
 }
 
 /// A 400-second Core outage spans three bounded process attempts without a permanent refusal.
-#[tokio::test]
-async fn startup_core_outage_across_three_processes_recovers_after_400_seconds() {
-    let root = FixtureRoot::new();
-    let state = root.0.join("state");
-    let run = root.0.join("run");
-    let marker = root.0.join("fence-started");
-    let marker_owner = RebuildMarker::new(marker.clone());
-    fs::create_dir_all(state.join("epoch-initial")).unwrap();
-    fs::create_dir_all(&run).unwrap();
-    let mut evidence = EpochEvidenceWriter::new(root.0.join("reports")).unwrap();
-    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = reserved.local_addr().unwrap();
-    drop(reserved);
-    assert!(tokio::net::TcpStream::connect(address).await.is_err());
-    // SystemTime is explicit at the recovery boundary; Tokio time controls actual
-    // TCP retries and deadlines. Keep the final synthetic wall time in the past
-    // so the unmodified real readiness measurement still sees a valid interval.
-    let wall_start = SystemTime::now() - Duration::from_secs(400);
-    tokio::time::pause();
-    let outage_started = tokio::time::Instant::now();
-    for (attempt, at) in [0_u64, 150, 310].into_iter().enumerate() {
-        let until_start = (outage_started + Duration::from_secs(at))
-            .saturating_duration_since(tokio::time::Instant::now());
-        tokio::time::advance(until_start).await;
-        let (fence, deadline) = crate::prepare_epoch_rebuild(
-            &state,
-            &run,
-            &marker_owner,
-            &mut evidence,
-            wall_start + Duration::from_secs(at),
-        )
-        .expect("each process start must retain a supported recovery path");
-        fs::create_dir(state.join(format!("epoch-process-{attempt}"))).unwrap();
-        let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
-        let (mut coordinator, _) =
-            EpochCoordinator::collection_fixture(&root.0.join(format!("process-{attempt}")));
-        coordinator.fixture_invalidation_reports(&root.0);
-        let physical_epoch = coordinator.physical_epoch().to_owned();
-        let host = crate::run_sessions(inputs, coordinator, fence, deadline);
-        tokio::pin!(host);
-        if attempt < 2 {
-            let started = tokio::time::Instant::now();
-            let failure = host.await.unwrap_err();
-            assert!(
-                matches!(failure, crate::NanoHostRunFailure::OuterSession(ref failure)
-                if failure.reason() == "outer-session startup hard bound exceeded")
-            );
-            let elapsed = tokio::time::Instant::now() - started;
-            assert!(elapsed >= crate::STARTUP_READINESS_HARD_LIMIT);
-            assert!(elapsed <= crate::STARTUP_READINESS_HARD_LIMIT + Duration::from_millis(1));
-            assert!(marker.is_file());
-            continue;
-        }
-        for _ in 0..100 {
-            tokio::select! {
-                biased;
-                result = &mut host => panic!("Host ended during recoverable startup outage: {}", result.unwrap_err()),
-                () = tokio::task::yield_now() => {}
+#[test]
+fn startup_core_outage_across_three_processes_recovers_after_400_seconds() {
+    let outage_clock = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_root, marker, gateway, mut host, listener, identity, physical_epoch, deadline) =
+        outage_clock.block_on(async {
+            let root = FixtureRoot::new();
+            let state = root.0.join("state");
+            let run = root.0.join("run");
+            let marker = root.0.join("fence-started");
+            let marker_owner = RebuildMarker::new(marker.clone());
+            fs::create_dir_all(state.join("epoch-initial")).unwrap();
+            fs::create_dir_all(&run).unwrap();
+            let mut evidence = EpochEvidenceWriter::new(root.0.join("reports")).unwrap();
+            let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = reserved.local_addr().unwrap();
+            drop(reserved);
+            assert!(tokio::net::TcpStream::connect(address).await.is_err());
+            // SystemTime is explicit at the recovery boundary; Tokio time controls actual
+            // TCP retries and deadlines. Keep the final synthetic wall time in the past
+            // so the unmodified real readiness measurement still sees a valid interval.
+            let (mut recovered, _) = EpochCoordinator::collection_fixture(&root.0.join("process-2"));
+            let gateway = crate::tests::bind_session_fixture_provider(&mut recovered).await;
+            let mut recovered = Some(recovered);
+            let wall_start = SystemTime::now() - Duration::from_secs(400);
+            tokio::time::pause();
+            let outage_started = tokio::time::Instant::now();
+            for (attempt, at) in [0_u64, 150, 310].into_iter().enumerate() {
+                let until_start = (outage_started + Duration::from_secs(at))
+                    .saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::advance(until_start).await;
+                let (fence, deadline) = crate::prepare_epoch_rebuild(
+                    &state,
+                    &run,
+                    &marker_owner,
+                    &mut evidence,
+                    wall_start + Duration::from_secs(at),
+                )
+                .expect("each process start must retain a supported recovery path");
+                fs::create_dir(state.join(format!("epoch-process-{attempt}"))).unwrap();
+                let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
+                let mut coordinator = if attempt == 2 {
+                    recovered.take().unwrap()
+                } else {
+                    EpochCoordinator::collection_fixture(&root.0.join(format!("process-{attempt}"))).0
+                };
+                coordinator.fixture_invalidation_reports(&root.0);
+                let physical_epoch = coordinator.physical_epoch().to_owned();
+                let identity = inputs.selection_context.identity_id.clone();
+                let mut host = Box::pin(crate::run_sessions(inputs, coordinator, fence, deadline));
+                if attempt < 2 {
+                    let started = tokio::time::Instant::now();
+                    let failure = host.await.unwrap_err();
+                    assert!(
+                        matches!(failure, crate::NanoHostRunFailure::OuterSession(ref failure)
+                        if failure.reason() == "outer-session startup hard bound exceeded")
+                    );
+                    let elapsed = tokio::time::Instant::now() - started;
+                    assert!(elapsed >= crate::STARTUP_READINESS_HARD_LIMIT);
+                    assert!(elapsed <= crate::STARTUP_READINESS_HARD_LIMIT + Duration::from_millis(1));
+                    assert!(marker.is_file());
+                    continue;
+                }
+                for _ in 0..100 {
+                    tokio::select! {
+                        biased;
+                        result = &mut host => panic!("Host ended during recoverable startup outage: {}", result.unwrap_err()),
+                        () = tokio::task::yield_now() => {}
+                    }
+                }
+                tokio::time::advance(Duration::from_secs(90)).await;
+                assert_eq!(
+                    tokio::time::Instant::now() - outage_started,
+                    Duration::from_secs(400)
+                );
+                tokio::time::resume();
+                let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                return (
+                    root,
+                    marker,
+                    gateway,
+                    host,
+                    listener,
+                    identity,
+                    physical_epoch,
+                    std::time::Instant::now() + remaining,
+                );
             }
-        }
-        tokio::time::advance(Duration::from_secs(90)).await;
-        assert_eq!(
-            tokio::time::Instant::now() - outage_started,
-            Duration::from_secs(400)
-        );
-        tokio::time::resume();
-        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
-        let (socket, _) = tokio::select! {
-            result = &mut host => panic!("Host ended before Core returned: {}", result.unwrap_err()),
-            socket = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => socket.unwrap().unwrap(),
-        };
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let peer = tokio::spawn(ready_peer(socket, ready_tx, 1));
-        let ready = tokio::select! {
-            result = &mut host => panic!("Host ended before fresh readiness: {}", result.unwrap_err()),
-            ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
-        };
-        assert_eq!(ready, serde_json::json!({"physicalEpoch": physical_epoch}));
-        assert!(tokio::time::Instant::now() <= deadline);
-        assert!(!marker.exists());
-        peer.abort();
-        let _ = peer.await;
-    }
+            unreachable!("the third attempt remains live");
+        });
+
+    // The third attempt owns sockets and timers on the now-resumed outage clock. Keep
+    // that runtime driving them while the same non-Send Host future enters the
+    // production multithread scheduler for its blocking provider health proof.
+    std::thread::scope(|threads| {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        threads.spawn(move || {
+            outage_clock.block_on(async {
+                let _ = stopped.await;
+            });
+        });
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (socket, _) = tokio::select! {
+                    result = &mut host => panic!("Host ended before Core returned: {}", result.unwrap_err()),
+                    socket = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => socket.unwrap().unwrap(),
+                };
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let peer = tokio::spawn(ready_peer(socket, ready_tx, 1, identity));
+                let ready = tokio::select! {
+                    result = &mut host => panic!("Host ended before fresh readiness: {}", result.unwrap_err()),
+                    ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
+                };
+                assert_eq!(ready["physicalEpoch"], physical_epoch);
+                assert_eq!(ready["providerWorkspace"], "default");
+                assert_eq!(ready["providerMappingVersion"], 1);
+                assert!(std::time::Instant::now() <= deadline);
+                assert!(!marker.exists());
+                peer.abort();
+                let _ = peer.await;
+            });
+        gateway.peer.abort();
+        drop(stop);
+    });
 }
 
 /// A custody failure cannot renew the interval or destroy the prior persistent root.
