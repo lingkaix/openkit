@@ -8,12 +8,14 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
-import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
-import { shutdownTestStoreWorker } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  createTestCoreDb,
+  shutdownTestStoreWorker,
+} from '../test-support/store.js';
 import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
 
 const provider = {
@@ -34,8 +36,7 @@ it.each([
   'C1 accepted provider read retains only the exact live original authority: %s',
   async (change) => {
     const root = mkdtempSync(join(tmpdir(), 'nanohost-provider-readiness-'));
-    const coreDb = openCoreDb(root);
-    applyMigrations(coreDb);
+    const coreDb = createTestCoreDb(root);
     const { value: nativeStorage } = await openAdmittedTestNanoHost(coreDb);
     const target = {
       coreDb,
@@ -147,7 +148,7 @@ it.each([
       client?.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await shutdownTestStoreWorker(coreDb);
-      coreDb.sqlite.close();
+      closeTestCoreDb(coreDb);
       rmSync(root, { recursive: true, force: true });
     }
   }

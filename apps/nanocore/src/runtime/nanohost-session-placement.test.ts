@@ -16,10 +16,16 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
-import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import {
+  clonePlacementRecordHistory,
+  readPlacementHistoryRuntimeIdForOperation,
+  readPlacementLifecycleColumn,
+  snapshotPlacementJournalRows,
+  writePlacementRecordSchemaVersion,
+} from '../storage/test-support/nanohost-placement-witness.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -27,7 +33,12 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { shutdownTestStoreWorker } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  createTestCoreDb,
+  createTestWorkspaceDb,
+  shutdownTestStoreWorker,
+} from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   createSchedulerExecutionAttempt,
@@ -247,8 +258,7 @@ it.each([
   'claim changes after enqueue',
 ] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
-  const coreDb = openCoreDb(root);
-  applyMigrations(coreDb);
+  const coreDb = createTestCoreDb(root);
   placementCommit.enabled =
     change === 'native busy before first write' ||
     change.startsWith('review busy') ||
@@ -340,9 +350,9 @@ it.each([
     const workspaceId = testEntityId('ws', 'c1-workspace');
     const userId = ensureLocalUser(coreDb);
     recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
-    const workspace = openWorkspaceDb(root, workspaceId);
+    const workspace = createTestWorkspaceDb(root, workspaceId);
     applyScopedMigrations(workspace);
-    workspace.sqlite.close();
+    closeTestCoreDb(workspace);
     const entry = await createTestQueueEntry(coreDb, {
       workspaceId,
       threadId: testEntityId('th', 'c1-thread'),
@@ -616,7 +626,7 @@ it.each([
       const abort = new AbortController();
       const requestId = createResult.requestId;
       const target = runtime.value;
-      const journal = () => coreDb.sqlite.prepare('SELECT * FROM control_execution_steps').all();
+      const journal = () => snapshotPlacementJournalRows(coreDb);
       const before = journal();
       const digest = `sha256:${'a'.repeat(64)}`;
       const storageCase = path === 'storageReservation';
@@ -881,8 +891,7 @@ it.each([
           await expect(retained).resolves.toEqual({ kind: 'bridge.close', result });
           expect(consumeResult).toHaveBeenCalledExactlyOnceWith(result);
         } else {
-          const journal = () =>
-            coreDb.sqlite.prepare('SELECT * FROM control_execution_steps').all();
+          const journal = () => snapshotPlacementJournalRows(coreDb);
           const before = journal();
           const direct = dispatch.effect(physical, effect);
           const queued = dispatch.effect(effect);
@@ -1296,11 +1305,9 @@ it.each([
         );
         if (change === 'probe cold placement decode unavailable') {
           const setSchemaVersion = (version: number) =>
-            mutateAdmittedTestNanoHost(coreDb, (db) => {
-              db.prepare(
-                'UPDATE sandbox_runtime_records SET schema_version = ? WHERE sandbox_runtime_id = ?'
-              ).run(version, placement!.sandboxRuntimeId);
-            });
+            mutateAdmittedTestNanoHost(coreDb, (db) =>
+              writePlacementRecordSchemaVersion(db, placement!.sandboxRuntimeId, version)
+            );
           setSchemaVersion(2);
           const unavailable = await recoveredDispatch
             .result(physical, 'sandbox.create', receiptCreateResult)
@@ -1334,35 +1341,22 @@ it.each([
         if (change === 'probe cold scoped history') {
           mutateAdmittedTestNanoHost(coreDb, (db) => {
             const priorId = testEntityId('sbxi', 'prior-for-same-operation');
-            const other = db
-              .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
-              .get(placement!.sandboxRuntimeId) as Record<string, unknown>;
-            Object.assign(other, {
-              sandbox_runtime_id: priorId,
-              provider_address: storageRecords.workerStorageProviderAddress(priorId),
-              provider_workspace: 'other-workspace',
-              create_attempt_id: testEntityId('attempt', 'separate-attempt'),
-              origin_host_epoch_id: testEntityId('hepoch', 'separate-epoch'),
-              release_proof_ref: 'historical-release',
-              sandbox_binding_ref: 'prior-binding',
-              sandbox_integration_binding_ref: 'prior-integration',
-            });
-            db.prepare(
-              'INSERT INTO sandbox_runtime_records (rowid,' +
-                Object.keys(other).join(',') +
-                ') VALUES (-1,' +
-                Object.keys(other)
-                  .map(() => '?')
-                  .join(',') +
-                ')'
-            ).run(...Object.values(other));
-            expect(
-              db
-                .prepare(
-                  'SELECT sandbox_runtime_id FROM sandbox_runtime_records WHERE create_operation_id = ? LIMIT 1'
-                )
-                .get(requestId)
-            ).toEqual({ sandbox_runtime_id: priorId });
+            clonePlacementRecordHistory(
+              db,
+              placement!.sandboxRuntimeId,
+              {
+                sandbox_runtime_id: priorId,
+                provider_address: storageRecords.workerStorageProviderAddress(priorId),
+                provider_workspace: 'other-workspace',
+                create_attempt_id: testEntityId('attempt', 'separate-attempt'),
+                origin_host_epoch_id: testEntityId('hepoch', 'separate-epoch'),
+                release_proof_ref: 'historical-release',
+                sandbox_binding_ref: 'prior-binding',
+                sandbox_integration_binding_ref: 'prior-integration',
+              },
+              { rowId: -1 }
+            );
+            expect(readPlacementHistoryRuntimeIdForOperation(db, requestId)).toBe(priorId);
           });
           const ack = await recoveredDispatch
             .result(physical, 'sandbox.create', receiptCreateResult)
@@ -1443,11 +1437,9 @@ it.each([
               (error) => error.status ?? 0
             );
           const setVersion = (version: number) =>
-            mutateAdmittedTestNanoHost(coreDb, (db) => {
-              db.prepare(
-                'UPDATE sandbox_runtime_records SET schema_version = ? WHERE sandbox_runtime_id = ?'
-              ).run(version, placement!.sandboxRuntimeId);
-            });
+            mutateAdmittedTestNanoHost(coreDb, (db) =>
+              writePlacementRecordSchemaVersion(db, placement!.sandboxRuntimeId, version)
+            );
           const undecodable = change === 'r2d undecodable original across poll';
           if (undecodable) setVersion(2);
           const first = await submit();
@@ -1918,11 +1910,8 @@ it.each([
       sourceFails = change === 'probe route raw initial source';
       if (unrelated)
         mutateAdmittedTestNanoHost(coreDb, (db) => {
-          const other = db
-            .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
-            .get(placement!.sandboxRuntimeId) as Record<string, unknown>;
           const historical = testEntityId('sbxi', 'other-history');
-          Object.assign(other, {
+          clonePlacementRecordHistory(db, placement!.sandboxRuntimeId, {
             sandbox_runtime_id: historical,
             provider_address: storageRecords.workerStorageProviderAddress(historical),
             create_attempt_id: testEntityId('attempt', 'other-history'),
@@ -1932,22 +1921,11 @@ it.each([
             release_proof_ref: 'prior-release',
             schema_version: 2,
           });
-          db.prepare(
-            'INSERT INTO sandbox_runtime_records (' +
-              Object.keys(other).join(',') +
-              ') VALUES (' +
-              Object.keys(other)
-                .map(() => '?')
-                .join(',') +
-              ')'
-          ).run(...Object.values(other));
         });
       const setSchemaVersion = (version: number) =>
-        mutateAdmittedTestNanoHost(coreDb, (db) => {
-          db.prepare(
-            'UPDATE sandbox_runtime_records SET schema_version = ? WHERE sandbox_runtime_id = ?'
-          ).run(version, placement!.sandboxRuntimeId);
-        });
+        mutateAdmittedTestNanoHost(coreDb, (db) =>
+          writePlacementRecordSchemaVersion(db, placement!.sandboxRuntimeId, version)
+        );
       const undecodable = change === 'probe exact placement decode unavailable';
       if (undecodable) setSchemaVersion(2);
       const retry = await poll();
@@ -2346,11 +2324,7 @@ it.each([
         if (change === 'probe live Epoch replacement') {
           const lifecycle = () =>
             nativeStorage.owner.read((db) =>
-              db
-                .prepare(
-                  'SELECT lifecycle_state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
-                )
-                .get(placement!.sandboxRuntimeId)
+              readPlacementLifecycleColumn(db, placement!.sandboxRuntimeId)
             );
           const before = lifecycle();
           expect(before.state).toBe('ready');
@@ -2619,8 +2593,8 @@ it.each([
     successorClient?.destroy();
     client?.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await shutdownTestStoreWorker(coreDb);
-    coreDb.sqlite.close();
+    await shutdownTestStoreWorker();
+    closeTestCoreDb(coreDb);
     rmSync(root, { recursive: true, force: true });
   }
 });

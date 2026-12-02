@@ -31,7 +31,10 @@ import {
 } from '../auth/nanohost-transport-session.js';
 import { FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import * as journalOwner from '../runtime/core-journal-owner.js';
-import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
+import {
+  decodeExecutionJournalInvocation,
+  readExecutionJournalInvocation,
+} from '../runtime/execution-journal.js';
 import { commandInputHash, IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
 import {
   createNanoHostSessionDispatch,
@@ -44,6 +47,7 @@ import {
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { provePreparationRowAbsent } from '../storage/test-support/nanohost-placement-witness.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
@@ -1040,6 +1044,21 @@ for (const [title, cases] of [
       failure.startsWith('record')
     ) {
       const publish = journalOwner.publishCoreJournal;
+      let originalImageStep: ReturnType<typeof decodeExecutionJournalInvocation>['ref'] | undefined;
+      // Use the real Native ACK to select the original journal step, then reread its durable control.
+      const publishAndCaptureImageStep: typeof publish = async (...args) => {
+        const acknowledged = await publish(...args);
+        if (args[1].kind === 'image-intent' && acknowledged !== null) {
+          originalImageStep = decodeExecutionJournalInvocation(acknowledged).ref;
+        }
+        return acknowledged;
+      };
+      const readOriginalImageControl = () => {
+        if (!originalImageStep) throw new Error('Missing original image intent acknowledgement.');
+        const step = readExecutionJournalInvocation(coreDb, originalImageStep);
+        expect(step.control.workId).toBe('r2i-work');
+        return step.control;
+      };
       const actor = { kind: 'user' as const, id: testEntityId('usr', 'r2i-original') };
       let refuse = false;
       const effect = {
@@ -1133,13 +1152,7 @@ for (const [title, cases] of [
           expect(actual).toEqual([400, 400, 400]);
           expect(effectHandler).toHaveBeenCalledTimes(0);
           expect(await post('image.acquire')).toEqual({ status: 204, body: Buffer.alloc(0) });
-          expect(
-            coreDb.sqlite
-              .prepare(
-                `SELECT 1 FROM control_execution_steps WHERE json_extract(control_json, '$.workId') = ?`
-              )
-              .get('r2i-work')
-          ).toBeUndefined();
+          provePreparationRowAbsent(coreDb, 'r2i-work');
         }
         expect(constructorRead).toHaveBeenCalledTimes(0);
         return;
@@ -1214,6 +1227,10 @@ for (const [title, cases] of [
         return;
       }
       if (failure === 'queuedSnapshot' || failure === 'queuedSnapshotControl') {
+        const journal = vi
+          .spyOn(journalOwner, 'publishCoreJournal')
+          .mockImplementation(publishAndCaptureImageStep);
+        onTestFinished(() => journal.mockRestore());
         const entered = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
         const acknowledgement = vi.spyOn(storage.value.owner, 'afterWorkerControlAcknowledgement');
@@ -1240,14 +1257,7 @@ for (const [title, cases] of [
           return JSON.parse(response.body.toString());
         });
         expect(queued).toMatchObject({ requestId, imageReference: 'example:original' });
-        const intent = coreDb.sqlite
-          .prepare(
-            `SELECT control_json FROM control_execution_steps WHERE json_extract(control_json, '$.workId') = ?`
-          )
-          .get('r2i-work') as {
-          control_json: string;
-        };
-        expect(JSON.parse(intent.control_json).actor).toEqual(originalActor);
+        expect(readOriginalImageControl().actor).toEqual(originalActor);
         await dispatch.result(physical, 'image.acquire', { requestId, digest: imageDigest });
         await expect(settled).resolves.toMatchObject({ digest: imageDigest });
         const retained = await dispatch.expectResultOnly!([
@@ -1271,7 +1281,7 @@ for (const [title, cases] of [
             firstFailure.resolve();
             throw new Error('Temporary journal failure.');
           }
-          return publish(...args);
+          return publishAndCaptureImageStep(...args);
         });
       onTestFinished(() => writer.mockRestore());
       const scheduled = Promise.withResolvers<() => void>();
@@ -1316,12 +1326,9 @@ for (const [title, cases] of [
           return;
         }
       } else if (failure === 'retirementEarlyTimer') {
-        const row = coreDb.sqlite
-          .prepare(
-            `SELECT json_extract(control_json, '$.deadlineUnixNano') AS deadline FROM control_execution_steps WHERE json_extract(control_json, '$.workId') = ?`
-          )
-          .get('r2i-work') as { deadline: string };
-        const expiry = Number(BigInt(row.deadline) / 1_000_000n);
+        const originalDeadline = readOriginalImageControl().deadlineUnixNano;
+        if (originalDeadline === null) throw new Error('Missing original image intent deadline.');
+        const expiry = Number(originalDeadline / 1_000_000n);
         const clock = vi.spyOn(Date, 'now').mockReturnValue(expiry - 1);
         try {
           captureReschedule = true;
