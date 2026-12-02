@@ -400,8 +400,6 @@ import {
   type ControlWorkerStorageInput,
   ControlWorkerStorageInputSchema,
   ControlWorkerStorageRefusalSchema,
-  type ControlWorkerStorageRelease,
-  ControlWorkerStorageReleaseSchema,
   ControlWorkerStorageResultSchema,
 } from './worker-storage-binding-codecs.js';
 import {
@@ -1040,6 +1038,41 @@ const nanoHostIdleSandboxAuthority = z.strictObject({
     })
     .optional(),
 });
+
+const releaseIdentity = z.string().min(1);
+const releasePositiveCounter = z.number().int().positive().safe();
+/** Process-local release post from the authenticated storage inspection consumer. */
+export const ControlWorkerStorageReleaseSchema = z.strictObject({
+  attemptId: releaseIdentity,
+  sandboxBindingRef: releaseIdentity,
+  proofRef: releaseIdentity,
+  expectedRevision: releasePositiveCounter,
+  attachmentGeneration: releasePositiveCounter,
+  storageRef: releaseIdentity,
+  target: z.strictObject({
+    identityId: releaseIdentity,
+    physicalEpoch: releaseIdentity,
+    connectionGeneration: releasePositiveCounter,
+  }),
+  inspection: z.strictObject({
+    requestId: releaseIdentity,
+    storageRef: releaseIdentity,
+    state: z.literal('available'),
+    attachment: z.null(),
+    scopeDigest: releaseIdentity,
+    layoutDigest: releaseIdentity,
+    targets: z
+      .array(
+        z.strictObject({
+          initialized: z.literal(true),
+          target: releaseIdentity,
+          volumeRef: releaseIdentity,
+        })
+      )
+      .nonempty(),
+  }),
+});
+export type ControlWorkerStorageRelease = z.infer<typeof ControlWorkerStorageReleaseSchema>;
 
 const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('transport'), input: ControlNanoHostTransportInputSchema }),

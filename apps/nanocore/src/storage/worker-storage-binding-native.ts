@@ -22,15 +22,13 @@ import {
 import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
+import type { ControlWorkerStorageRelease } from './control-store-worker-protocol.js';
 import { requireCorePlacementWriterAbsence } from './core-journal-native.js';
 import type { CoreDb } from './db.js';
-import type {
-  ControlWorkerStorageInput,
-  ControlWorkerStorageRelease,
-} from './worker-storage-binding-codecs.js';
+import type { ControlWorkerStorageInput } from './worker-storage-binding-codecs.js';
 
 /** Retires the exact original claim and its participants with the detached binding in one commit. */
-export function applyCoveringWorkerStorageRelease(
+function applyCoveringWorkerStorageRelease(
   owner: { readonly sqlite: Database.Database },
   core: CoreDb,
   input: ControlWorkerStorageRelease
@@ -187,12 +185,18 @@ function applyLocalWorkerStorageBinding(
   }
 }
 
-/** Applies the binding tuple on the admitted owner. The purge census requires Core. */
+/** Applies the binding tuple on the admitted owner. Both covering release and purge require Core. */
 export function applyControlWorkerStorageBinding(
   db: CoreDb | { readonly scope?: never; readonly sqlite: Database.Database },
-  input: ControlWorkerStorageInput,
+  input:
+    | ControlWorkerStorageInput
+    | { kind: 'covering-release'; original: ControlWorkerStorageRelease },
   admitted?: { readonly coreDb: CoreDb }
 ): WorkerStorageReservationAcknowledgement {
+  if (input.kind === 'covering-release') {
+    if (!admitted || db.scope === 'core') throw new ControlProductPreconditionError();
+    return applyCoveringWorkerStorageRelease(db, admitted.coreDb, input.original);
+  }
   if (input.kind === 'create-and-reserve' || input.kind === 'reserve-existing') {
     assertControlProductWriter(db.sqlite);
     return reserveWorkerStoragePlacement(db, input);

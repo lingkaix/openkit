@@ -318,6 +318,7 @@ import {
   type ControlWorkerCommand,
   type ControlWorkerReply,
   type ControlWorkerRequest,
+  type ControlWorkerStorageRelease,
   ControlWorkspaceQueueInputWireSchema,
   controlMaterialTransferSize,
   controlWorkerInputBytes,
@@ -474,10 +475,7 @@ import type {
   ControlWorkerRecordResult,
 } from './worker-control-record-codecs.js';
 import type { ControlWorkerImageInput } from './worker-image-codecs.js';
-import type {
-  ControlWorkerStorageInput,
-  ControlWorkerStorageRelease,
-} from './worker-storage-binding-codecs.js';
+import type { ControlWorkerStorageInput } from './worker-storage-binding-codecs.js';
 import type { ControlWorkspaceApplyPlan } from './workspace-apply-plan-codecs.js';
 import {
   type ControlWorkspaceDeletionInput,
