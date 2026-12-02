@@ -126,6 +126,7 @@ import {
   inspectNanoHostIdleCloseConsumption,
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
+  readOriginalNanoHostPlacementForAttempt,
   removeNanoHostSandboxRuntimeByBinding,
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -341,6 +342,7 @@ import {
   decideUndeliveredRefusalSuccessorInDb,
   detachSandboxReleaseRefusalInDb,
   handoffSandboxReleaseRefusalInDb,
+  hasAppliedOriginalEpochFence,
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostOrphanAudit,
   observeAcceptedNanoHostFinalInDb,
@@ -2420,6 +2422,19 @@ function applyNanoHostOwnerMutation(
                     proof.cleanupUnknownAt
                   )
                 : null;
+            // A covered attempt can settle without detaching its still-held physical placement.
+            // The covering placement writer remains the sole owner of that later mutation.
+            const covered =
+              close?.absence &&
+              classification.kind === 'transition' &&
+              readOriginalNanoHostPlacementForAttempt({ sqlite }, session, 'held')
+                ?.sandboxBindingRef === session.sandboxBindingRef &&
+              hasAppliedOriginalEpochFence(
+                core,
+                sqlite,
+                classification.target,
+                session.originPhysicalEpoch
+              );
             const value = applyNanoHostRecoveryMutation(
               sqlite,
               { ...classification, ...expected },
@@ -2430,6 +2445,7 @@ function applyNanoHostOwnerMutation(
                   close.operationId === closeResult?.operationId &&
                   close.sequence === closeResult.sequence &&
                   (!close.absence ||
+                    covered ||
                     !getWorkerStorageBindingForSandbox(
                       { sqlite },
                       {
@@ -2442,7 +2458,7 @@ function applyNanoHostOwnerMutation(
                   matchesNanoHostCleanupInspection(workspace, proof, exactSession, 'completed'),
               }
             );
-            if (close?.absence)
+            if (close?.absence && !covered)
               removeNanoHostSandboxRuntimeByBinding({ sqlite }, session.sandboxBindingRef);
             return value;
           };
@@ -5017,8 +5033,14 @@ function flush(owner: OwnedDatabase): void {
                     : releaseCoreNanoHostTerminalInDb(core, request.input, {
                         native,
                         workspace,
-                        verifyDrainAndRevocation: (lease) =>
-                          verifyNanoHostTerminalDrainAndRevocation(native, lease),
+                        verifyDrainAndRevocation: (lease, coveredByOriginalEpoch) =>
+                          verifyNanoHostTerminalDrainAndRevocation(
+                            native,
+                            lease,
+                            undefined,
+                            undefined,
+                            coveredByOriginalEpoch
+                          ),
                       })
               ),
             };

@@ -116,6 +116,7 @@ export class ExecutionReconciler {
       readonly coreDb: CoreDb;
       readonly nanoHost?: NanoHostCoreReads;
       readonly advanceIdleCleanup: (selection: IdleCleanupSelection) => Promise<void>;
+      readonly advanceStrandedClose?: (binding: string) => Promise<boolean>;
     }
   ) {}
 
@@ -143,6 +144,14 @@ export class ExecutionReconciler {
             try {
               const selected = await this.selectIdleCleanup(candidate, nanoHost);
               if (selected) await this.input.advanceIdleCleanup(selected);
+            } catch (error) {
+              errors.push(error);
+            }
+          }
+          for (const binding of page.unmarked) {
+            if (this.stopped) break;
+            try {
+              if (await this.input.advanceStrandedClose?.(binding)) this.invalidated = true;
             } catch (error) {
               errors.push(error);
             }

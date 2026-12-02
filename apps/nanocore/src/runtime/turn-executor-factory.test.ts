@@ -3728,10 +3728,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     };
     let app = appOwner.createApp({ ...appOptions, mode: 'local', localUserId });
     const purgeApp = admin ? appOwner.createApp({ ...appOptions, mode: 'server' }) : app;
-    const complete = async (workspaceId: string, threadId: string, whileActive?: () => Promise<void>) => {
+    const complete = async (workspaceId: string, threadId: string, whileActive?: () => Promise<void>, input = 'Complete this Turn.') => {
       const prior = admissions.mock.results.length;
       const firstEffect = native.effects.length;
-      const response = await request(app, 'turn.start', { workspaceId, threadId, agentId: agent.id, input: 'Complete this Turn.' });
+      const response = await request(app, 'turn.start', { workspaceId, threadId, agentId: agent.id, input });
       expect(response.status, await response.clone().text()).toBe(202);
       const { id: turnId } = (await response.json()) as { id: string };
       const observed = admissions.mock.results[prior];
@@ -3862,14 +3862,24 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       const endedTooEarly = work.then(() => { throw new Error('Original Turn finished before the dropped close.'); });
       void endedTooEarly.catch(() => undefined);
       let command: harnessRecords.NanoHostHarnessCommand;
+      const closeLossWake = vi.spyOn(native.runtime.executionReconciler, 'wake');
       try {
-        command = await Promise.race([admittedClose.promise, endedTooEarly]);
+        try {
+          command = await Promise.race([admittedClose.promise, endedTooEarly]);
+          closeLossWake.mockClear();
+        } finally {
+          clock.mockRestore();
+          drop.mockRestore();
+          if (allowance) {
+            clearTimeout(allowance.timer);
+            allowance.expire();
+          }
+        }
+        await expect(work).rejects.toBeInstanceOf(Error);
+        expect(closeLossWake, 'Loss of the live close owner must wake the same reconciler').toHaveBeenCalled();
       } finally {
-        clock.mockRestore();
-        drop.mockRestore();
-        if (allowance) { clearTimeout(allowance.timer); allowance.expire(); }
+        closeLossWake.mockRestore();
       }
-      await expect(work).rejects.toBeInstanceOf(Error);
       const original = readProjectAStorage()!.find(({ state }) => state === 'attached' || state === 'unknown')!;
       const attachment = volumes!.get(original.storageRef)!;
       const latch = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => sqlite.prepare(`
@@ -3902,6 +3912,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(await readClaim()).toMatchObject({ releaseProofRef: null });
       expect(native.effects.slice(effectsBefore).filter(({ kind }) => kind === 'sandbox.delete' || kind === 'bridge.close')).toEqual([]);
       // The controlled Host withdraws its writer only when its old physical domain ends.
+      const readyRecovery = vi.spyOn(native.runtime.executionReconciler, 'runOnce');
       attachment.attachment = null;
       const next = await reconnectPeer(physical, testEntityId('hepoch', 'stranded-close-successor')).catch(async (cause) => {
         const facts = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => sqlite.prepare(`
@@ -3912,12 +3923,23 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         throw new Error(`Successor readiness did not acknowledge: ${JSON.stringify(facts)}`, { cause });
       });
       physical = next.connection;
+      try {
+        await vi.waitFor(() => expect(readyRecovery).toHaveBeenCalled());
+        const wake = readyRecovery.mock.results.at(-1);
+        if (wake?.type === 'return') await wake.value;
+      } finally {
+        readyRecovery.mockRestore();
+      }
       await vi.waitFor(async () => {
         expect((await readClaim())?.releaseProofRef, 'Readiness must reclaim before any contender asks for the slot').toEqual(expect.any(String));
       }, { timeout: 5000 });
       expect(readProjectAStorage()).toContainEqual(expect.objectContaining({ storageRef: original.storageRef, state: 'idle' }));
       expect(native.effects.slice(effectsBefore).filter(({ kind }) => kind === 'sandbox.delete' || kind === 'bridge.close')).toEqual([]);
-      await complete(workspaceB, threadB1);
+      const reply = 'Distinct Worker output after stranded close recovery.';
+      const refill = await complete(workspaceB, threadB1, undefined, reply);
+      expect(store.getTurnById(refill.turnId).items).toContainEqual(expect.objectContaining({
+        type: 'assistant-message', status: 'completed', text: reply,
+      }));
       expect(providerCreates).toHaveLength(2);
       return;
     }

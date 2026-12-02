@@ -201,6 +201,49 @@ function retainedLease(coreDb: CoreDb, attemptId: string): NanoHostRecoveryLease
   return retained.lease;
 }
 
+/** Resumes only the exact accepted final after its original close loses physical authority. */
+export async function finishStrandedNanoHostClose(
+  coreDb: CoreDb,
+  recovery: AdmittedNanoHostAttemptRecovery,
+  attemptId: string
+): Promise<boolean> {
+  const { attempt, session, proof } = observeAdmittedAttempt(coreDb, recovery, attemptId);
+  if (attempt.phase !== 'closing' || !recovery.settleClaimAbsence || proof.cleanupOccurrence)
+    return false;
+  const lease = retainedLease(coreDb, attemptId);
+  const target = requireRecoveryTarget(recovery, session);
+  if (!target || target.physicalEpoch === session.originPhysicalEpoch) return false;
+  const { requestId } = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attemptId);
+  const final = readRecovery(recovery, (sqlite) =>
+    getWorkerControlAcceptedFinalStatus(
+      { sqlite },
+      {
+        agentSessionId: session.agentSessionId,
+        packageSnapshotId: session.packageSnapshotId,
+        requestId,
+        workspaceId: session.workspaceId,
+        threadId: session.threadId,
+        turnId: session.turnId,
+      }
+    )
+  );
+  if (!final) return false;
+  let ready = session;
+  if (session.state !== 'physical-cleaned' && session.state !== 'cleaned') {
+    const result = await recovery.settleClaimAbsence({
+      lease,
+      session,
+      proof,
+      target,
+      identity: toRestartBackendIdentity(session),
+      now: () => new Date().toISOString(),
+    });
+    if (result.state !== 'ready' || result.value === 'delegated-final') return false;
+    ready = result.value.session;
+  }
+  return (await recovery.reconcileFinal(lease, ready, final)) === 'closed';
+}
+
 function observeAdmittedAttempt(
   coreDb: CoreDb,
   recovery: AdmittedNanoHostAttemptRecovery,

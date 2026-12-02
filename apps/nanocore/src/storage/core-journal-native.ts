@@ -2553,7 +2553,10 @@ export function releaseCoreNanoHostTerminalInDb(
   readers: {
     readonly workspace: WorkspaceDb;
     readonly native: Parameters<typeof readNanoHostPhysicalCleanupReceipt>[0];
-    readonly verifyDrainAndRevocation: (lease: NanoHostRecoveryLease) => boolean;
+    readonly verifyDrainAndRevocation: (
+      lease: NanoHostRecoveryLease,
+      coveredByOriginalEpoch?: true
+    ) => boolean;
   }
 ): StorageDecision<ExecutionStepRef> {
   if (!db.sqlite.inTransaction || db.sqlite.readonly)
@@ -2609,12 +2612,21 @@ export function releaseCoreNanoHostTerminalInDb(
     )
       return { state: 'unknown' };
     const native = readNanoHostWorkerLease({ sqlite: readers.native }, grant, attempt);
+    const covered =
+      physical.occurrence === null &&
+      physical.cleanup.physicalEpoch !== physical.session.originPhysicalEpoch &&
+      hasAppliedOriginalEpochFence(
+        db,
+        readers.native,
+        target,
+        physical.session.originPhysicalEpoch
+      );
     const workspace = readTerminalReleaseWorkspace(db, readers.workspace, input, lease);
     if (
       !native ||
       native.binding.harnessOperationId !== workspace.consume.requestId ||
       native.binding.harnessSequence !== workspace.consume.sequence ||
-      !readers.verifyDrainAndRevocation(lease) ||
+      !readers.verifyDrainAndRevocation(lease, covered ? true : undefined) ||
       (volume !== undefined &&
         !provesSelectedVolumeRelease(db, lease, root, volume, readers, physical.session))
     )
@@ -4216,7 +4228,7 @@ function requireIdleDeletePredecessor(
 }
 
 /** Proves the original Epoch absent without treating the current predecessor as its identity. */
-function hasAppliedOriginalEpochFence(
+export function hasAppliedOriginalEpochFence(
   core: CoreDb,
   native: CoreDb['sqlite'],
   target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>,
@@ -4540,12 +4552,13 @@ export function reserveCoreIdleCleanupInDb(
       native
         .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ?
         AND (h.schema_version <> 1 OR h.active_turn_count <> 0
-          OR h.operation_state NOT IN ('idle', 'settled')
+          OR (h.operation_state NOT IN ('idle', 'settled')
+            AND NOT (?=1 AND h.operation_state='unknown' AND h.operation='session.close'))
           OR EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
             WHERE b.harness_instance_id = h.harness_instance_id
             AND (b.schema_version <> 1 OR b.current_turn_id IS NOT NULL
               OR b.current_attempt_id IS NOT NULL))) LIMIT 1`)
-        .get(resident.id))
+        .get(resident.id, Number(fencedPredecessor)))
   )
     throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
 
