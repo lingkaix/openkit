@@ -19,8 +19,10 @@ const root = path.join(process.env.RUNNER_TEMP ?? '/tmp', 'golden-path');
 const evidence = `${root}-evidence`;
 const appOrigin = 'http://127.0.0.1:18080';
 const hostOrigin = 'http://127.0.0.1:18081';
+const seedRestartOverride = '/etc/systemd/system/openkit-nanohost.service.d/golden-path.conf';
 const filename = 'golden-path.txt';
 const marker = 'golden-path-persistent-file-v1';
+const steerInput = 'Keep the reply to one line.';
 const secrets = [];
 let bearer;
 let selector;
@@ -226,13 +228,23 @@ async function submitTurn(url, request, workspaceId, evidenceNumber) {
   }
 }
 
+/** The witness could not establish a read or delivery outcome. */
+class GoldenObservationUnknown extends Error {
+  constructor(code, message, cause) {
+    super(message, { cause });
+    this.name = 'GoldenObservationUnknown';
+    this.code = code;
+  }
+}
+
 /** Invokes one logical JSON operation and retains its public response. */
-async function operation(id, input = {}, retain = true) {
+async function operation(id, input = {}, retain = true, { signal, retryCapture = true } = {}) {
   const evidenceNumber = retain ? ++calls : null;
   const url = `${appOrigin}/api/app/operations/${id}`;
   const request = {
     method: 'POST',
-    signal: AbortSignal.timeout(id === 'worker-environment.prepare' ? 900_000 : 120_000),
+    ...(id === 'task.steer' || (id === 'turn.start' && !retryCapture) ? { redirect: 'error' } : {}),
+    signal: signal ?? AbortSignal.timeout(id === 'worker-environment.prepare' ? 900_000 : 120_000),
     headers: {
       'content-type': 'application/json',
       ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
@@ -240,11 +252,27 @@ async function operation(id, input = {}, retain = true) {
     },
     body: JSON.stringify(input),
   };
-  const response =
-    id === 'turn.start'
-      ? await submitTurn(url, request, input.workspaceId, evidenceNumber)
-      : await fetch(url, request);
-  const data = await response.json();
+  let response;
+  let data;
+  try {
+    response =
+      id === 'turn.start' && retryCapture
+        ? await submitTurn(url, request, input.workspaceId, evidenceNumber)
+        : await fetch(url, request);
+    data = await response.json();
+  } catch (error) {
+    // Infra: distinguish an absent or non-JSON observation from a valid product refusal.
+    if (!['turn.read', 'thread.items', 'task.steer', 'nanohost.runtime-target'].includes(id))
+      throw error;
+    if (response && !response.ok && error instanceof SyntaxError) data = null;
+    else if (request.signal.aborted || error instanceof TypeError || error instanceof SyntaxError)
+      throw new GoldenObservationUnknown(
+        'transport_unknown',
+        `${id}: no usable HTTP response`,
+        error
+      );
+    else throw error;
+  }
   if (retain)
     await save(
       path.join(evidence, `${evidenceNumber}-${id}.json`),
@@ -252,26 +280,41 @@ async function operation(id, input = {}, retain = true) {
       secrets
     );
   if (!response.ok)
-    throw Object.assign(new Error(`${id}: HTTP ${response.status} (${data.code ?? 'unknown'})`), {
+    throw Object.assign(new Error(`${id}: HTTP ${response.status} (${data?.code ?? 'unknown'})`), {
       status: response.status,
-      code: data.code,
+      code: data?.code,
     });
   return data;
 }
 
 /** Poll only read operations under a finite observation deadline. */
-async function until(name, read, accepts, milliseconds = 120_000) {
+async function until(name, read, accepts, milliseconds = 120_000, outcomeCode) {
   const deadline = Date.now() + milliseconds;
   while (Date.now() < deadline) {
-    const value = await read();
+    const value = await read(deadline);
     if (accepts(value)) return value;
-    await delay(1000);
+    const wait = Math.min(1000, deadline - Date.now());
+    if (wait > 0) await delay(wait);
   }
-  throw Error(`${name} was not observed before its deadline`);
+  const message = `${name} was not observed before its deadline`;
+  if (outcomeCode) throw new GoldenObservationUnknown(outcomeCode, message);
+  throw Error(message);
+}
+
+/** Match only the relevant provider message role and text, without retaining raw history. */
+function providerHasText(messages, role, matches) {
+  return messages.some(
+    ({ role: observedRole, content }) =>
+      observedRole === role &&
+      (typeof content === 'string'
+        ? matches(content)
+        : Array.isArray(content) &&
+          content.some((part) => part.type === 'text' && matches(part.text)))
+  );
 }
 
 /** A real provider endpoint. Tool results, not a scripted answer, prove file access. */
-async function stub() {
+async function stub(steerGate) {
   let step = 0;
   const server = createServer(async (request, response) => {
     try {
@@ -284,8 +327,29 @@ async function stub() {
       let tool;
       let text;
       let toolResult;
+      let providerProof;
       if (phase === 'administration') text = 'Golden path setup ready.';
-      else {
+      else if (phase === 'next-thread') {
+        const addressed = providerHasText(body.messages, 'user', (text) =>
+          text.includes(steerGate.promptMarker)
+        );
+        const priorHistory = providerHasText(body.messages, 'assistant', (text) =>
+          ['GOLDEN FIRST OK', 'GOLDEN SECOND OK'].some((reply) => text.includes(reply))
+        );
+        const nativeIntake =
+          addressed &&
+          steerGate.steer.status === 'accepted' &&
+          providerHasText(body.messages, 'user', (text) => text === steerInput);
+        providerProof = { addressed, priorHistory, nativeIntake };
+        if (addressed) {
+          // This prompt marker binds both the held inference and steer read-back to this Turn.
+          steerGate.requested = true;
+          steerGate.priorHistory ||= priorHistory;
+          steerGate.nativeIntake ||= nativeIntake;
+          await steerGate.promise;
+        }
+        text = 'GOLDEN NEXT THREAD OK';
+      } else {
         const result = body.messages.findLast((message) => message.role === 'tool');
         if (step > 0) {
           assert.ok(result, 'A real tool result must precede the next step');
@@ -351,7 +415,7 @@ async function stub() {
       }
       await save(
         path.join(evidence, `stub-${randomUUID()}.json`),
-        { phase, tools, tool: tool?.name, toolResult, text },
+        { phase, tools, tool: tool?.name, toolResult, text, providerProof },
         secrets
       );
       response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -527,10 +591,7 @@ async function install(providerPort) {
   );
   // One failure must stay observable; a manager retry cannot conceal a seed failure.
   await fs.mkdir('/etc/systemd/system/openkit-nanohost.service.d', { recursive: true });
-  await fs.writeFile(
-    '/etc/systemd/system/openkit-nanohost.service.d/golden-path.conf',
-    '[Service]\nRestart=no\n'
-  );
+  await fs.writeFile(seedRestartOverride, '[Service]\nRestart=no\n');
   await command('daemon-reload', 'systemctl', ['daemon-reload']);
   const bootstrap = await fs.readFile(
     path.join(data, 'server/files/auth/bootstrap-token.txt'),
@@ -577,58 +638,206 @@ async function install(providerPort) {
 }
 
 /** Wait for App boot without treating an unavailable boot response as product success. */
-async function health() {
+async function health(outcomeCode) {
   await until(
     'App health',
-    async () => {
+    async (deadline) => {
       try {
-        return (await fetch(`${appOrigin}/api/health`, { signal: AbortSignal.timeout(2000) })).ok;
+        const signal = AbortSignal.timeout(Math.max(1, Math.min(2000, deadline - Date.now())));
+        return (await fetch(`${appOrigin}/api/health`, { signal })).ok;
       } catch {
         return false;
       }
     },
-    Boolean
+    Boolean,
+    120_000,
+    outcomeCode
   );
 }
 
-/** Require the authenticated configured RuntimeTarget, including fresh epoch acknowledgement. */
-async function readiness() {
+/** Require the authenticated configured RuntimeTarget under one observation budget. */
+async function readiness(priorConnectionGeneration) {
+  const outcomeCode = 'nanohost_readiness_unknown';
   return until(
     'NanoHost readiness',
-    async () => {
+    async (deadline) => {
       try {
-        return await operation('nanohost.runtime-target');
+        return await observeRead('nanohost.runtime-target', {}, deadline, outcomeCode);
       } catch (error) {
         if (error.status === 404 && error.code === 'nanohost_runtime_target_not_found') return null;
         throw error;
       }
     },
-    (value) => value?.ready && value.freshEmpty && value.predecessorFenced
+    (value) =>
+      value?.ready &&
+      value.freshEmpty &&
+      value.predecessorFenced &&
+      (priorConnectionGeneration === undefined ||
+        value.connectionGeneration > priorConnectionGeneration),
+    120_000,
+    outcomeCode
   );
 }
 
+/** Recognize every terminal outcome so a failed Turn cannot become a readiness timeout. */
+function isTerminalTurn(value) {
+  return ['completed', 'failed', 'cancelled', 'interrupted'].includes(value.status);
+}
+
+/** Identify transport loss and transient HTTP faults without treating product refusals as retryable. */
+function transientObservationFault(error) {
+  return (
+    error instanceof GoldenObservationUnknown || [408, 429, 502, 503, 504].includes(error.status)
+  );
+}
+
+/** Retry only the same read-only observation, at most twice, inside its original deadline. */
+async function observeRead(id, target, deadline, outcomeCode = 'turn_observation_unknown') {
+  let lastFault;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      return await operation(id, target, true, {
+        signal: AbortSignal.timeout(Math.min(remaining, 10_000)),
+      });
+    } catch (error) {
+      if (!transientObservationFault(error)) throw error;
+      lastFault = error;
+      const wait = Math.min(250 * 2 ** attempt, deadline - Date.now());
+      if (attempt < 2 && wait > 0) await delay(wait);
+    }
+  }
+  throw new GoldenObservationUnknown(outcomeCode, `${id} observation exhausted`, lastFault);
+}
+
+/** Create one provider gate and its public delivery evidence; it does not start a Turn. */
+function newSteerGate() {
+  return {
+    ...Promise.withResolvers(),
+    requested: false,
+    priorHistory: false,
+    nativeIntake: false,
+    steer: { status: 'not_run', reason: 'next_thread_not_started' },
+  };
+}
+
+/** Send one instruction after the exact Worker reaches model inference and is publicly running. */
+async function steerRunningTurn(target, gate) {
+  gate.steer.reason = 'steer_gate_not_open';
+  try {
+    await until(
+      'Next Thread running at model inference',
+      (deadline) => observeRead('turn.read', target, deadline),
+      (value) => {
+        if (isTerminalTurn(value)) gate.steer.reason = 'turn_ended_before_steer';
+        assert.ok(!isTerminalTurn(value), `Next Thread ended as ${value.status} before live steer`);
+        return value.status === 'running' && gate.requested;
+      },
+      120_000,
+      'steer_gate_timeout'
+    );
+    if (gate.priorHistory) gate.steer.reason = 'prior_thread_history';
+    assert.ok(!gate.priorHistory, 'The new Thread must not receive prior W1 assistant history');
+    gate.steer = { status: 'unknown', reason: 'steer_acceptance_unverified' };
+    let result;
+    try {
+      result = await operation('task.steer', {
+        ...target,
+        requestId: randomUUID(),
+        input: steerInput,
+      });
+    } catch (error) {
+      // Infra or an explicit unknown result: the POST may have reached the Worker. Never resend it.
+      if (
+        transientObservationFault(error) ||
+        error.status >= 500 ||
+        error.code === 'steer_outcome_unknown'
+      ) {
+        gate.steer.reason = 'steer_outcome_unknown';
+        throw new GoldenObservationUnknown(
+          'steer_outcome_unknown',
+          'Live steer delivery is unknown',
+          error
+        );
+      }
+      if (error.code) gate.steer = { status: 'refused', reason: error.code };
+      throw error;
+    }
+    assert.ok(
+      result.workspaceId === target.workspaceId &&
+        result.threadId === target.threadId &&
+        result.turnId === target.turnId &&
+        result.delivery === 'accepted' &&
+        /^it_[a-f0-9-]+$/.test(result.inputItemId),
+      'Live steer must be accepted for the exact running Turn and identify its input Item'
+    );
+    gate.steer = { status: 'accepted' };
+    return result.inputItemId;
+  } catch (error) {
+    if (gate.steer.status === 'not_run' && error instanceof GoldenObservationUnknown)
+      gate.steer.reason = error.code;
+    throw error;
+  } finally {
+    gate.resolve();
+  }
+}
+
 /** Run exactly one ordinary Turn using the configured default Worker and retain its public records. */
-async function turn(label, expected) {
+async function turn(label, expected, steerGate, { retryCapture = true } = {}) {
   phase = label;
-  const admitted = await operation('turn.start', {
-    ...selector,
-    requestId: randomUUID(),
-    input:
-      label === 'first-turn'
-        ? `Write ${filename} with ${marker} in the retained Workspace. Copy that actual file to your admitted default output root and submit it with work_artifact_submit as kind file, media type text/plain and title ${filename}. Wait for its acknowledged Artifact id, then answer.`
-        : `Read the existing ${filename} without rewriting it, then answer.`,
-  });
-  observedTurns.push({ ...selector, turnId: admitted.id });
+  let input = `Read the existing ${filename} without rewriting it, then answer.`;
+  if (label === 'first-turn')
+    input = `Write ${filename} with ${marker} in the retained Workspace. Copy that actual file to your admitted default output root and submit it with work_artifact_submit as kind file, media type text/plain and title ${filename}. Wait for its acknowledged Artifact id, then answer.`;
+  else if (label === 'next-thread') {
+    steerGate.promptMarker = `golden-next-${randomUUID()}`;
+    input = `Reply with ${expected}. This request has reference ${steerGate.promptMarker}.`;
+  }
+  const admitted = await operation(
+    'turn.start',
+    { ...selector, requestId: randomUUID(), input },
+    true,
+    { retryCapture }
+  );
+  const target = { ...selector, turnId: admitted.id };
+  observedTurns.push(target);
+  const steerItemId = steerGate ? await steerRunningTurn(target, steerGate) : null;
   const turn = await until(
     label,
-    () => operation('turn.read', { ...selector, turnId: admitted.id }),
-    (value) => ['completed', 'failed', 'cancelled', 'interrupted'].includes(value.status),
-    180_000
+    (deadline) => observeRead('turn.read', target, deadline),
+    isTerminalTurn,
+    180_000,
+    'turn_observation_unknown'
   );
   assert.equal(turn.status, 'completed', `${label} must complete`);
   assert.equal(turn.agentId, 'agent_pi', 'The configured default Worker must execute');
-  const items = await operation('thread.items', { ...selector, limit: 200 });
+  const items = await observeRead(
+    'thread.items',
+    { ...selector, limit: 200 },
+    Date.now() + 120_000
+  );
   assert.equal(items.nextCursor, null, 'The complete small Thread must be observed');
+  if (steerItemId)
+    assert.ok(
+      items.items.some(
+        (item) =>
+          item.id === steerItemId &&
+          item.turnId === turn.id &&
+          item.type === 'user-message' &&
+          item.text === steerInput
+      ),
+      'The same Turn must retain the exact accepted steer input'
+    );
+  if (steerGate) {
+    assert.ok(
+      !steerGate.priorHistory,
+      'The new Thread must not receive prior W1 assistant history'
+    );
+    assert.ok(
+      steerGate.nativeIntake,
+      'Native inference must show the steer input on the same Turn'
+    );
+  }
   assert.ok(
     items.items.some(
       (item) =>
@@ -642,17 +851,23 @@ async function turn(label, expected) {
   return turn;
 }
 
+/** Create and record an ordinary public Thread in the selected Workspace. */
+async function newThread(workspaceId, name) {
+  const thread = await operation('thread.create', {
+    requestId: randomUUID(),
+    workspaceId,
+    name,
+    visibility: 'workspace',
+  });
+  const selected = { workspaceId, threadId: thread.id };
+  observedThreads.push(selected);
+  return selected;
+}
+
 /** Create one ordinary public Workspace and Thread, without a configuration reload. */
 async function workspace(name) {
   const workspace = await operation('workspace.create', { requestId: randomUUID(), name });
-  const thread = await operation('thread.create', {
-    requestId: randomUUID(),
-    workspaceId: workspace.id,
-    name: 'Persistent Worker',
-    visibility: 'workspace',
-  });
-  const selected = { workspaceId: workspace.id, threadId: thread.id };
-  observedThreads.push(selected);
+  const selected = await newThread(workspace.id, 'Persistent Worker');
   assert.equal(
     (await operation('worker-environment.list', { workspaceId: workspace.id })).items.length,
     0,
@@ -703,6 +918,260 @@ async function fileObservation(turn) {
   assert.equal(artifact.origin.kind, 'turn-output');
   assert.equal(artifact.origin.threadId, selector.threadId);
   assert.equal(artifact.origin.turnId, turn.id);
+}
+
+/** Read the held claims and the Native owner's qualified physical predecessor proof together. */
+async function reconnectClaims(label, storageRef) {
+  const script = `
+import assert from 'node:assert/strict';
+import { inspectServerOwnerFile, openServerOwnerReadConnection } from './dist/storage/db.js';
+import { readProvedNanoHostPredecessorEpoch } from './dist/storage/nanohost-epoch-invalidation-native.js';
+const root = '/data/openkit';
+const file = await inspectServerOwnerFile(root, 'nanohost');
+assert.ok(file, 'The existing NanoHost owner must be present');
+const reader = await openServerOwnerReadConnection(root, 'nanohost', (identity) => {
+  assert.equal(identity, \`\${file.dev}:\${file.ino}\`);
+});
+const storageRef = process.argv[1];
+try {
+  const observe = reader.transaction(() => reader.prepare(\`
+    SELECT b.storage_ref AS storageRef, b.state, b.attachment_generation AS generation,
+      b.current_sandbox_binding_ref AS holder, c.sandbox_binding_ref AS claimHolder,
+      c.sandbox_runtime_id AS claimId, c.provider_address AS sandboxId,
+      c.origin_host_epoch_id AS originEpoch, c.writer_generation AS writerGeneration,
+      c.release_proof_ref IS NOT NULL AS released, b.runtime_target_id AS targetId
+    FROM worker_storage_bindings b
+    JOIN sandbox_runtime_records c ON c.storage_ref = b.storage_ref
+    WHERE b.storage_ref = ?
+  \`).all(storageRef).map((claim) => {
+    const proof = readProvedNanoHostPredecessorEpoch(reader, claim.targetId);
+    return {
+      ...claim,
+      physicalPredecessor: proof !== null,
+      provedPredecessorEpoch: proof?.predecessor.physicalEpoch ?? null,
+    };
+  }));
+  console.log(JSON.stringify(observe()));
+} finally {
+  reader.close();
+}
+`;
+  return JSON.parse(
+    await command(`${label}-claims`, 'docker', [
+      'exec',
+      'golden-path-app',
+      'node',
+      '--input-type=module',
+      '-e',
+      script,
+      storageRef,
+    ])
+  );
+}
+
+/** Read the real Host Volume owner without invoking a lifecycle or transport effect. */
+async function reconnectVolume(label, storageRef) {
+  const status = await command(`${label}-host`, 'systemctl', [
+    'show',
+    '--property=MainPID',
+    '--property=InvocationID',
+    'openkit-nanohost.service',
+  ]);
+  const { MainPID: pid, InvocationID: invocation } = Object.fromEntries(
+    status
+      .trim()
+      .split('\n')
+      .map((line) => line.split('='))
+  );
+  assert.match(pid ?? '', /^[1-9]\d*$/, 'NanoHost must be running during the reconnect');
+  assert.match(invocation ?? '', /^(?!0+$)[a-f0-9]{32}$/, 'A live service invocation is required');
+  const key = (ref) => createHash('sha256').update(ref).digest('hex');
+  const association = `/proc/${pid}/root/var/lib/openkit/nanohost-work/${key(storageRef)}`;
+  const metadata = JSON.parse(await fs.readFile(path.join(association, 'identity.json'), 'utf8'));
+  const volumes = [];
+  for (const { volumeRef, initialized } of metadata.targets) {
+    const stat = await fs.lstat(path.join(association, 'volumes', key(volumeRef)), {
+      bigint: true,
+    });
+    assert.ok(stat.isDirectory(), 'Each retained Volume must have a real directory');
+    volumes.push({ volumeRef, initialized, directory: `${stat.dev}:${stat.ino}` });
+  }
+  return {
+    pid,
+    invocation,
+    storageRef: metadata.storageRef,
+    state: metadata.state,
+    generation: metadata.attachmentGeneration,
+    attachment: metadata.attachment && {
+      generation: metadata.attachment.generation,
+      sandboxId: metadata.attachment.sandboxId,
+    },
+    volumes,
+  };
+}
+
+/** A new transport generation must not act as a fence or release for the retained writer. */
+function verifyReconnect(storageRef, before, after) {
+  for (const { target, claims, volume } of [before, after]) {
+    assert.match(
+      target.physicalEpoch ?? '',
+      /^hepoch_[a-z0-9-]+$/,
+      'Require a positive Host Epoch'
+    );
+    assert.ok(Number.isSafeInteger(target.connectionGeneration) && target.connectionGeneration > 0);
+    assert.equal(claims.length, 1, 'W1 must retain exactly its original placement claim');
+    const [claim] = claims;
+    assert.equal(
+      claim.physicalPredecessor,
+      false,
+      'Same Epoch must not prove a physical predecessor'
+    );
+    assert.equal(claim.released, 0, 'Transport reconnect must not release the original claim');
+    assert.equal(
+      claim.originEpoch,
+      target.physicalEpoch,
+      'The held claim must name the live Epoch'
+    );
+    assert.equal(claim.storageRef, storageRef);
+    assert.equal(claim.state, 'attached');
+    assert.ok(
+      claim.holder && claim.holder === claim.claimHolder,
+      'The original holder must stay attached'
+    );
+    assert.ok(Number.isSafeInteger(claim.generation) && claim.generation > 0);
+    assert.equal(claim.writerGeneration, claim.generation);
+    assert.equal(volume.storageRef, storageRef);
+    assert.equal(volume.state, 'attached');
+    assert.equal(volume.generation, claim.generation);
+    assert.deepEqual(volume.attachment, {
+      generation: claim.generation,
+      sandboxId: claim.sandboxId,
+    });
+    assert.ok(volume.volumes.length > 0 && volume.volumes.every(({ initialized }) => initialized));
+  }
+  assert.ok(
+    after.target.connectionGeneration > before.target.connectionGeneration,
+    'Require a new authenticated connection'
+  );
+  assert.equal(
+    after.target.predecessorFenced,
+    true,
+    'The old connection, not the Host Epoch, must be fenced'
+  );
+  for (const field of ['identityId', 'deploymentId', 'physicalEpoch'])
+    assert.equal(after.target[field], before.target[field], `Reconnect must preserve ${field}`);
+  assert.deepEqual(
+    after.claims,
+    before.claims,
+    'No claim replacement or attachment generation advance'
+  );
+  assert.deepEqual(
+    after.volume,
+    before.volume,
+    'The same service and physical Volume must stay attached'
+  );
+}
+
+/** Drop only the App-side transport; keep the installed NanoHost, Epoch and attached W1 Volume live. */
+async function sameEpochReconnect(storageRef) {
+  const target = await readiness();
+  const observe = async (label, target) => {
+    const claims = await reconnectClaims(label, storageRef);
+    const volume = await reconnectVolume(label, storageRef);
+    const snapshot = { target, claims, volume };
+    await save(path.join(evidence, `${label}.json`), snapshot, secrets);
+    return snapshot;
+  };
+  const before = await observe('same-epoch-before', target);
+  await command('same-epoch-app-restart', 'docker', ['restart', 'golden-path-app']);
+  await health('reconnect_app_health_unknown');
+  const after = await observe('same-epoch-after', await readiness(target.connectionGeneration));
+  verifyReconnect(storageRef, before, after);
+  return after;
+}
+
+/** Check the admitted transport handoffs, not empty polls or mere receipt of a request. */
+function verifyW2Handoffs(stdout) {
+  const prefix = '/api/nanohost/transport/';
+  const handoffs = new Map([
+    [`${prefix}session/readiness 204`, 'ready'],
+    [`${prefix}effects/storage.inspect/result 204`, 'inspected'],
+    [`${prefix}effects/sandbox.create 200`, 'create'],
+  ]);
+  const events = [
+    ...stdout.matchAll(
+      /^nanocore http\.server\.request method=POST route=(\S+) status=(\d+) phase=handoff(?: |$)/gm
+    ),
+  ].flatMap(([, route, status]) =>
+    handoffs.has(`${route} ${status}`) ? [handoffs.get(`${route} ${status}`)] : []
+  );
+  assert.equal(
+    events.filter((event) => event === 'ready').length,
+    1,
+    'W2 requires exactly one accepted fresh readiness'
+  );
+  assert.equal(
+    events.filter((event) => event === 'create').length,
+    1,
+    'W2 requires exactly one delivered Create'
+  );
+  const readyAt = events.indexOf('ready');
+  const createAt = events.indexOf('create');
+  assert.ok(
+    readyAt < createAt && events.slice(readyAt + 1, createAt).includes('inspected'),
+    'Fresh readiness and an accepted storage.inspect result must precede W2 Create'
+  );
+  return events;
+}
+
+/** Join W2's isolated handoffs to release of the exact retained W1 writer. */
+async function verifyW2Recovery(since, original) {
+  const target = await operation('nanohost.runtime-target');
+  const [claim] = await reconnectClaims('w2-after-release', original.claims[0].storageRef);
+  const transport = await command('w2-transport', 'docker', [
+    'logs',
+    '--since',
+    since,
+    'golden-path-app',
+  ]);
+  const events = verifyW2Handoffs(transport);
+  assert.ok(
+    target.ready && target.freshEmpty && target.predecessorFenced && target.physicalEpoch,
+    'W2 must use an authenticated ready Host Epoch'
+  );
+  assert.equal(target.identityId, original.target.identityId);
+  assert.equal(target.deploymentId, original.target.deploymentId);
+  assert.ok(target.connectionGeneration > original.target.connectionGeneration);
+  assert.notEqual(
+    target.physicalEpoch,
+    original.target.physicalEpoch,
+    'W2 requires a distinct Host Epoch'
+  );
+  const [held] = original.claims;
+  assert.ok(
+    claim &&
+      claim.claimId === held.claimId &&
+      claim.storageRef === held.storageRef &&
+      claim.writerGeneration === held.writerGeneration &&
+      claim.originEpoch === held.originEpoch,
+    'The accepted inspection must cover the original W1 writer'
+  );
+  assert.equal(
+    claim.provedPredecessorEpoch,
+    held.originEpoch,
+    'Require physical proof of the original W1 Epoch'
+  );
+  assert.equal(claim.released, 1, 'An accepted inspection must settle the original W1 release');
+  assert.equal(
+    claim.state,
+    'idle',
+    'Released W1 storage must remain available for the return Turn'
+  );
+  await save(
+    path.join(evidence, 'w2-supervised-recovery.json'),
+    { target, claim, events },
+    secrets
+  );
 }
 
 /** Reads attempt evidence using the exact readers packaged in this run's App image. */
@@ -799,9 +1268,16 @@ try {
   ]);
 }
 
-/** Prove the fresh path and then real retained association reuse across both process restarts. */
+/** Retain delivery and native intake separately, including when the witness fails. */
+async function saveResult(steerGate, result) {
+  const steer = { ...steerGate.steer, nativeIntake: steerGate.nativeIntake };
+  await save(path.join(evidence, 'result.json'), { ...result, steer }, secrets);
+}
+
+/** Prove fresh work, association continuity across restart, and a new Thread with live steer. */
 async function run() {
-  const server = await stub();
+  const steerGate = newSteerGate();
+  const server = await stub(steerGate);
   let failure;
   try {
     await command('disk-before', 'df', ['-B1', root, '/var/lib']);
@@ -846,8 +1322,17 @@ async function run() {
       'A positive persistent association identity is required'
     );
     await save(path.join(evidence, 'w1-first.json'), { status: 'passed', ...w1 }, secrets);
+    // W1 proved seed/bootstrap; restore supervision before any W2 admission can retire its writer.
+    await fs.unlink(seedRestartOverride);
+    await command('restore-host-restart-policy', 'systemctl', ['daemon-reload']);
+    phase = 'same-epoch-reconnect';
+    const original = await sameEpochReconnect(before[0].storageRef);
     selector = w2;
-    await fileObservation(await turn('first-turn', 'GOLDEN FIRST OK'));
+    const w2Since = new Date().toISOString();
+    await fileObservation(
+      await turn('first-turn', 'GOLDEN FIRST OK', undefined, { retryCapture: false })
+    );
+    await verifyW2Recovery(w2Since, original);
     assert.equal(
       (await operation('worker-environment.list', { workspaceId: w2.workspaceId })).items.length,
       1,
@@ -869,15 +1354,21 @@ async function run() {
       before[0].storageRef,
       'Restart must reuse the same association'
     );
-    await save(
-      path.join(evidence, 'result.json'),
-      { status: 'passed', before: before[0].storageRef, after: after[0].storageRef },
-      secrets
-    );
+    selector = await newThread(w1.workspaceId, 'Next Persistent Worker Thread');
+    assert.notEqual(selector.threadId, w1.threadId, 'W1 must contain a distinct second Thread');
+    await turn('next-thread', 'GOLDEN NEXT THREAD OK', steerGate);
+    await saveResult(steerGate, {
+      status: 'passed',
+      before: before[0].storageRef,
+      after: after[0].storageRef,
+    });
   } catch (error) {
     failure = error;
-    await save(path.join(evidence, 'failure.json'), { phase, error: error.message }, secrets);
+    const facts = { phase, error: error.message, code: error.code };
+    await saveResult(steerGate, { status: 'failed', ...facts });
+    await save(path.join(evidence, 'failure.json'), { ...facts, steer: steerGate.steer }, secrets);
   } finally {
+    steerGate.resolve();
     if (bearer) {
       for (const [id, input] of [
         ['diagnostics.app', {}],
@@ -908,7 +1399,7 @@ async function run() {
     for (const name of await fs.readdir(evidence)) await fs.chmod(path.join(evidence, name), 0o644);
   }
   if (failure) throw failure;
-  console.log('Golden path: fresh Worker Turn and same-association restart Turn PASS');
+  console.log('Golden path: W1, W2, W1 restart read, second Thread and live steer PASS');
 }
 
 /** Prove the release download retry policy against a scripted fetch, without waiting on real backoff. */
@@ -1033,6 +1524,16 @@ async function checkTurnCaptureRetry() {
       { ...unmarked, outcome: 202 },
     ]);
 
+    let w2Posts = 0;
+    globalThis.fetch = async () => {
+      w2Posts++;
+      return refusal();
+    };
+    await assert.rejects(operation('turn.start', input, false, { retryCapture: false }), {
+      status: 409,
+    });
+    assert.equal(w2Posts, 1, 'W2 must not resubmit even with a valid capture retry marker');
+
     for (const [respond, expectedError, expectedTrace, workspaceId = input.workspaceId] of [
       [() => refusal({ headers: {} }), { status: 409 }, { ...unmarked, outcome: 409 }],
       [
@@ -1071,6 +1572,163 @@ async function checkTurnCaptureRetry() {
   }
 }
 
+/** Reject missing recovery, duplicate readiness, and inspection after Create. */
+function checkW2Handoffs() {
+  const handoff = (effect, status) =>
+    `nanocore http.server.request method=POST route=/api/nanohost/transport/${effect} status=${status} phase=handoff`;
+  const ready = handoff('session/readiness', 204);
+  const inspected = handoff('effects/storage.inspect/result', 204);
+  const create = handoff('effects/sandbox.create', 200);
+  const emptyPoll = handoff('effects/storage.inspect', 204);
+  const read = (...lines) => verifyW2Handoffs(lines.join('\n'));
+  assert.deepEqual(read(emptyPoll, ready, inspected, create), ['ready', 'inspected', 'create']);
+  assert.throws(() => read(emptyPoll), /exactly one accepted fresh readiness/);
+  assert.throws(
+    () => read(ready, ready, inspected, create),
+    /exactly one accepted fresh readiness/
+  );
+  assert.throws(() => read(ready, inspected, create, create), /exactly one delivered Create/);
+  assert.throws(() => read(ready, emptyPoll, create), /accepted storage.inspect result/);
+  assert.throws(() => read(ready, create, inspected), /accepted storage.inspect result/);
+  console.log(
+    'W2 recovery self-check PASS: ordered handoffs, missing recovery, duplicate readiness/Create, empty poll, late inspection'
+  );
+}
+
+/** Keep the same-Epoch verdict sensitive to an unjustified release even if the Host still holds bytes. */
+function checkReconnectObservation() {
+  const storageRef = 'wst_fixture';
+  const before = {
+    target: {
+      identityId: 'host-fixture',
+      deploymentId: 'dep_fixture',
+      physicalEpoch: 'hepoch_fixture',
+      connectionGeneration: 7,
+      predecessorFenced: true,
+    },
+    claims: [
+      {
+        storageRef,
+        state: 'attached',
+        generation: 1,
+        holder: 'binding',
+        claimHolder: 'binding',
+        claimId: 'claim',
+        sandboxId: 'sandbox',
+        originEpoch: 'hepoch_fixture',
+        writerGeneration: 1,
+        released: 0,
+        physicalPredecessor: false,
+      },
+    ],
+    volume: {
+      pid: '23',
+      invocation: 'invocation',
+      storageRef,
+      state: 'attached',
+      generation: 1,
+      attachment: { generation: 1, sandboxId: 'sandbox' },
+      volumes: [{ volumeRef: 'volume', initialized: true, directory: '3:19' }],
+    },
+  };
+  const after = structuredClone(before);
+  after.target.connectionGeneration++;
+  verifyReconnect(storageRef, before, after);
+  for (const [change, reason] of [
+    [
+      (sample) => {
+        sample.claims[0].released = 1;
+      },
+      /must not release the original claim/,
+    ],
+    [
+      (sample) => {
+        sample.claims[0].physicalPredecessor = true;
+      },
+      /must not prove a physical predecessor/,
+    ],
+    [
+      (sample) => {
+        sample.claims[0].claimId = 'replacement';
+      },
+      /No claim replacement/,
+    ],
+    [
+      (sample) => {
+        sample.claims[0].generation++;
+        sample.claims[0].writerGeneration++;
+        sample.volume.generation++;
+        sample.volume.attachment.generation++;
+      },
+      /No claim replacement or attachment generation advance/,
+    ],
+    [
+      (sample) => {
+        sample.volume.volumes[0].directory = '3:20';
+      },
+      /same service and physical Volume/,
+    ],
+    [
+      (sample) => {
+        sample.target.connectionGeneration--;
+      },
+      /Require a new authenticated connection/,
+    ],
+  ]) {
+    const adverse = structuredClone(after);
+    change(adverse);
+    assert.throws(() => verifyReconnect(storageRef, before, adverse), reason);
+  }
+  console.log(
+    'Same-Epoch reconnect self-check PASS: qualified physical fence, release, replacement, writer generation, Volume swap, missing reconnect'
+  );
+}
+
+/** Exercise the successor read budget without restarting any process. */
+async function checkReconnectReadiness() {
+  const realFetch = globalThis.fetch;
+  const realNow = Date.now;
+  const ready = { ready: true, freshEmpty: true, predecessorFenced: true, connectionGeneration: 8 };
+  let reads = 0;
+  let mode = 'transient';
+  let clock = realNow();
+  globalThis.fetch = async () => {
+    reads++;
+    if (mode === 'refused') return Response.json({ code: 'authorization_denied' }, { status: 403 });
+    if (mode === 'stale') {
+      clock += 120_001;
+      return Response.json({ ...ready, connectionGeneration: 7 });
+    }
+    if (mode === 'persistent' || reads === 1) {
+      if (mode === 'persistent') clock += 60_001;
+      return Response.json({ code: 'nanohost_transport_storage_unavailable' }, { status: 503 });
+    }
+    return Response.json(ready);
+  };
+  Date.now = () => clock;
+  try {
+    assert.equal((await readiness(7)).connectionGeneration, 8);
+    assert.equal(reads, 2, 'Recover from one transient target read');
+    mode = 'persistent';
+    reads = 0;
+    const unknown = { name: 'GoldenObservationUnknown', code: 'nanohost_readiness_unknown' };
+    await assert.rejects(readiness(7), unknown);
+    assert.equal(reads, 2, 'Do not read again after the absolute deadline');
+    mode = 'stale';
+    await assert.rejects(readiness(7), unknown);
+    mode = 'refused';
+    reads = 0;
+    await assert.rejects(readiness(7), { status: 403, code: 'authorization_denied' });
+    assert.equal(reads, 1, 'Do not retry a product refusal');
+  } finally {
+    Date.now = realNow;
+    globalThis.fetch = realFetch;
+  }
+  console.log(
+    'Same-Epoch readiness self-check PASS: recovered 503, persistent 503 deadline, stale generation, single 403'
+  );
+}
+
 /** Admit the actual public-record oracle against stable non-product targets. */
 async function selfCheck() {
   const realFetch = globalThis.fetch;
@@ -1080,6 +1738,11 @@ async function selfCheck() {
   let text = 'GOLDEN FIRST OK';
   let readinessReads = 0;
   let fileBytes = marker;
+  let steered = false;
+  let steerCalls = 0;
+  let steerFault;
+  let readFaults = 0;
+  const steerItemId = 'it_00000000-0000-7000-8000-000000000004';
   globalThis.fetch = async (url, init) => {
     const id = new URL(url).pathname.split('/').at(-1);
     const input = JSON.parse(init.body ?? '{}');
@@ -1093,7 +1756,32 @@ async function selfCheck() {
       assert.equal(new Headers(init.headers).get('x-openkit-request-id'), input.requestId);
       data = { id: 'fixture-turn' };
     } else if (id === 'turn.read') {
+      assert.deepEqual(input, { ...selector, turnId: 'fixture-turn' });
+      if (readFaults > 0) {
+        readFaults--;
+        return new Response('proxy unavailable', { status: 503 });
+      }
       data = { id: 'fixture-turn', status, agentId: 'agent_pi' };
+    } else if (id === 'task.steer') {
+      steerCalls++;
+      assert.equal(status, 'running');
+      assert.deepEqual(input, {
+        ...selector,
+        turnId: 'fixture-turn',
+        requestId: new Headers(init.headers).get('x-openkit-request-id'),
+        input: steerInput,
+      });
+      if (steerFault === 'refused')
+        return Response.json({ code: 'steer_unsupported' }, { status: 409 });
+      if (steerFault === 'lost') throw new TypeError('fixture lost response');
+      steered = true;
+      status = 'completed';
+      data = {
+        ...selector,
+        turnId: 'fixture-turn',
+        inputItemId: steerItemId,
+        delivery: 'accepted',
+      };
     } else if (id === 'artifact.download') {
       return new Response(fileBytes, {
         headers: {
@@ -1113,6 +1801,9 @@ async function selfCheck() {
       data = {
         items: [
           { turnId: 'fixture-turn', type: 'assistant-message', status: 'completed', text },
+          ...(steered
+            ? [{ id: steerItemId, turnId: 'fixture-turn', type: 'user-message', text: steerInput }]
+            : []),
           {
             turnId: 'fixture-turn',
             type: 'artifact-reference',
@@ -1149,8 +1840,42 @@ async function selfCheck() {
       ),
       /deadline/
     );
+    text = 'GOLDEN NEXT THREAD OK';
+    status = 'running';
+    readFaults = 1;
+    await turn('next-thread', text, { ...newSteerGate(), requested: true, nativeIntake: true });
+    assert.equal(steerCalls, 1, 'Live steer must make exactly one request after a recovered read');
+    status = 'failed';
+    await assert.rejects(
+      turn('next-thread', text, newSteerGate()),
+      /ended as failed before live steer/
+    );
+    assert.equal(steerCalls, 1, 'A failed Turn must not reach live steer');
+    status = 'running';
+    readFaults = 4;
+    const exhausted = newSteerGate();
+    await assert.rejects(turn('next-thread', text, exhausted), {
+      code: 'turn_observation_unknown',
+    });
+    assert.equal(readFaults, 1, 'The same read gets at most three attempts');
+    assert.deepEqual(exhausted.steer, { status: 'not_run', reason: 'turn_observation_unknown' });
+    assert.equal(steerCalls, 1, 'Read exhaustion must not send steer');
+    readFaults = 0;
+    steerFault = 'refused';
+    await assert.rejects(
+      turn('next-thread', text, { ...newSteerGate(), requested: true }),
+      /HTTP 409 \(steer_unsupported\)/
+    );
+    assert.equal(steerCalls, 2, 'An unexpected refusal must fail, not retry');
+    steerFault = 'lost';
+    const lost = { ...newSteerGate(), requested: true };
+    await assert.rejects(turn('next-thread', text, lost), { code: 'steer_outcome_unknown' });
+    assert.equal(steerCalls, 3, 'An unknown delivery must not resend steer');
+    assert.deepEqual(lost.steer, { status: 'unknown', reason: 'steer_outcome_unknown' });
+
     // Exercise the actual SSE script against synthetic native tool results, without a product process.
-    const provider = await stub();
+    const gate = newSteerGate();
+    const provider = await stub(gate);
     try {
       const tools = ['write', 'read', 'bash', 'mcp__openkit_work__work_artifact_submit'].map(
         (name) => ({
@@ -1162,7 +1887,7 @@ async function selfCheck() {
           },
         })
       );
-      const ask = async (content) => {
+      const ask = async (content, messages = content ? [{ role: 'tool', content }] : []) => {
         const response = await realFetch(
           `http://127.0.0.1:${provider.address().port}/v1/chat/completions`,
           {
@@ -1171,7 +1896,7 @@ async function selfCheck() {
             body: JSON.stringify({
               model: 'fixture',
               tools,
-              messages: content ? [{ role: 'tool', content }] : [],
+              messages,
             }),
           }
         );
@@ -1189,12 +1914,24 @@ async function selfCheck() {
       phase = 'second-turn';
       assert.ok((await ask(null)).includes('read'));
       assert.ok((await ask(marker)).includes('GOLDEN SECOND OK'));
+      phase = 'next-thread';
+      gate.promptMarker = 'fixture-next-thread';
+      const messages = [{ role: 'user', content: [{ type: 'text', text: gate.promptMarker }] }];
+      const held = ask(null, messages);
+      await until('fixture inference gate', () => gate.requested, Boolean, 3000);
+      assert.equal(gate.nativeIntake, false, 'The held request does not yet contain steer');
+      gate.steer = { status: 'accepted' };
+      gate.resolve();
+      assert.ok((await held).includes('GOLDEN NEXT THREAD OK'));
+      await ask(null, [...messages, { role: 'user', content: steerInput }]);
+      assert.equal(gate.nativeIntake, true, 'The same prompt history shows the native steer input');
     } finally {
+      gate.resolve();
       await new Promise((resolve) => provider.close(resolve));
     }
     await scan(evidence, secrets);
     console.log(
-      'Golden path oracle self-check PASS: success, failed Turn, wrong reply, wrong file bytes, timeout'
+      'Golden path oracle self-check PASS: Turn and Artifact controls, bounded same-Turn reads, distinct not-run/refused/unknown steer, native intake'
     );
   } finally {
     globalThis.fetch = realFetch;
@@ -1204,6 +1941,9 @@ async function selfCheck() {
 
 const mode = process.argv[2];
 if (mode === 'self-check') {
+  checkW2Handoffs();
+  checkReconnectObservation();
+  await checkReconnectReadiness();
   await checkTurnCaptureRetry();
   await checkDownloadRetry();
   await selfCheck();
