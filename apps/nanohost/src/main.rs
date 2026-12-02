@@ -2889,7 +2889,15 @@ mod tests {
                     let path = request.uri().path().to_string();
                     let mut body = request.into_body();
                     let mut bytes = Vec::new();
-                    while let Some(chunk) = body.data().await {
+                    // Keep driving HTTP/2 while a request body is pending.
+                    while let Some(chunk) = tokio::select! {
+                        biased;
+                        chunk = body.data() => chunk,
+                        result = std::future::poll_fn(|cx| connection.poll_closed(cx)) => {
+                            result.expect("seed peer connection");
+                            break 'requests;
+                        }
+                    } {
                         let chunk = match chunk {
                             Ok(chunk) => chunk,
                             Err(error)
