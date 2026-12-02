@@ -3354,7 +3354,14 @@ pub(crate) mod tests {
     pub(crate) async fn create_gateway_fixture(
         case: &'static str,
     ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
-        gateway_fixture(case, None).await
+        // Fixed incarnation vectors use the same explicit lookup scope as admitted claims.
+        let original = case.starts_with("incarnation-").then(|| {
+            serde_json::json!({
+                "providerAddress": "nh-keplbp5c6sa3ohuf",
+                "providerWorkspace": "original-workspace",
+            })
+        });
+        gateway_fixture(case, original).await
     }
 
     /// Supplies the actual admitted Native claim projection to the existing external SDK peer.
