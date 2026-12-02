@@ -80,6 +80,7 @@ import {
 } from '../runtime/execution-journal.js';
 import type {
   EndedExecutionStep,
+  ExecutionInvocation,
   ExecutionInvocationCarriage,
   ExecutionJournalExecution,
   ExecutionJournalIntent,
@@ -132,6 +133,7 @@ import {
   requireSchedulerAdmissionEntry,
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
+import { readNanoHostEpochFenceRecord } from './command-request-records.js';
 import type {
   ExecutionGrant,
   ExecutionHandoff,
@@ -170,6 +172,7 @@ import {
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
+import { readProvedNanoHostPredecessorEpoch } from './nanohost-epoch-invalidation-native.js';
 import {
   type NanoHostRecoveryLease,
   readNanoHostCleanupOnly,
@@ -289,6 +292,135 @@ export function readCoreImageAcquisitionRef(
         stepId: row.step_id,
       }
     : null;
+}
+
+type ImageEpochFence = NonNullable<ReturnType<typeof readProvedNanoHostPredecessorEpoch>>;
+
+function hasOriginalImageEpoch(invocation: ExecutionInvocation, fence: ImageEpochFence): boolean {
+  const { successor, predecessor } = fence;
+  return (
+    invocation.control.kind === 'resolve-setup' &&
+    invocation.carriage.operation === 'image.acquire' &&
+    isDeepStrictEqual(invocation.control.target, {
+      backendKind: 'nanohost',
+      targetId: predecessor.runtimeTargetId,
+      allocationRef: null,
+    }) &&
+    isDeepStrictEqual(
+      invocation.control.authorityRefs.filter((value) =>
+        value.startsWith(imageTargetAuthorityPrefix)
+      ),
+      [imageTargetAuthority({ ...successor, physicalEpoch: predecessor.physicalEpoch })]
+    )
+  );
+}
+
+/** Selects only still-held images in the proved predecessor Epoch for the existing abandonment writer. */
+export function readCoreImageEpochHolds(db: CoreDb, fence: ImageEpochFence): ExecutionStepRef[] {
+  const rows = db.sqlite
+    .prepare(`SELECT s.execution_id AS executionId, s.step_id AS stepId
+    FROM control_execution_steps s JOIN control_executions r ON r.id=s.execution_id
+    WHERE r.definition_version=? AND r.phase<>'closed'
+      AND json_extract(s.control_json, '$.kind')='resolve-setup'
+      AND json_extract(s.control_json, '$.target.targetId')=?`)
+    .all(CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION, fence.predecessor.runtimeTargetId) as {
+    executionId: string;
+    stepId: string;
+  }[];
+  return rows
+    .map(({ executionId, stepId }) => ({
+      execution: { owner: { kind: 'server' as const }, executionId },
+      stepId,
+    }))
+    .filter((ref) => hasOriginalImageEpoch(readExecutionJournalInvocation(db, ref), fence));
+}
+
+/** Resolves the retained hold, not the original image outcome, against the two admitted owners. */
+function closeCoreImageEpochHold(db: CoreDb, ref: ExecutionStepRef, native: CoreDb['sqlite']) {
+  const root = readExecutionJournalRoot(db, ref.execution);
+  if (root.phase === 'closed') return;
+  const original = readExecutionJournalInvocation(db, ref);
+  const targetId = original.control.target?.targetId;
+  if (!targetId || !['unknown', 'failed'].includes(original.state)) return;
+  const fence = readProvedNanoHostPredecessorEpoch(native, targetId);
+  if (!fence || !hasOriginalImageEpoch(original, fence)) return;
+  const retained = readNanoHostEpochFenceRecord(db, fence.receipt.intent.requestId);
+  if (retained.state !== 'settled' || !isDeepStrictEqual(retained.receipt, fence.receipt)) return;
+  if (
+    !isDeepStrictEqual(root.exclusionRefs, [
+      `native-image-invocation/v1:${ref.execution.executionId}:${ref.stepId}`,
+    ])
+  )
+    return;
+  const linked = readExecutionJournalLinkedInspections(db, ref).map(({ inspection }) => inspection);
+  if (
+    linked.length > 1 ||
+    (linked.length === 1 &&
+      (original.state !== 'unknown' ||
+        linked[0]!.state !== 'failed' ||
+        linked[0]!.control.kind !== 'consume-receipt' ||
+        linked[0]!.ref.stepId !== `${ref.stepId}:consume`))
+  )
+    return;
+  const count = db.sqlite
+    .prepare('SELECT count(*) FROM control_execution_steps WHERE execution_id=?')
+    .pluck()
+    .get(ref.execution.executionId);
+  if (count !== linked.length + 1) return;
+  const proof = retained.receipt.receiptDigest;
+  const ended = readExecutionJournalEndedStep(db, ref).span;
+  const now = BigInt(Date.now()) * 1_000_000n;
+  const earliestEnd = ended.endTimeUnixNano ?? ended.startTimeUnixNano;
+  // The linked inspection records the existing fence receipt without rewriting a result or abandoned step.
+  const span = {
+    ...root.span,
+    spanId: randomBytes(8).toString('hex'),
+    parentSpanId: root.span.spanId,
+    name: 'image acquisition predecessor Epoch fence',
+    kind: 'INTERNAL' as const,
+    // biome-ignore lint/complexity/useMathMinMax: nanosecond clocks use bigint.
+    startTimeUnixNano: now < earliestEnd ? earliestEnd : now,
+    endTimeUnixNano: null,
+    status: { code: 'UNSET' as const },
+    links: [
+      {
+        traceId: ended.traceId,
+        spanId: ended.spanId,
+        flags: ended.flags,
+        attributes: [],
+        droppedAttributesCount: 0,
+      },
+    ],
+  };
+  const inspection = writeExecutionJournalIntent(db, {
+    execution: { ...root, span: { ...root.span, endTimeUnixNano: null } },
+    stepId: `${ref.stepId}:epoch-fence`,
+    parentStepId: null,
+    parent: null,
+    inspectedStep: ref,
+    carriage: original.carriage,
+    control: {
+      ...original.control,
+      kind: 'inspect-cleanup',
+      target: null,
+      invocationId: `${original.control.invocationId}:epoch-fence`,
+      outputRefs: [],
+      fingerprint: proof,
+      deadlineUnixNano: null,
+      physicalFenceRefs: [proof],
+    },
+    span,
+  });
+  settleExecutionJournalStep(db, {
+    ref: inspection.ref,
+    expectedExecutionRevision: root.revision + 1,
+    state: 'completed',
+    outputRefs: [proof],
+    span: { ...span, endTimeUnixNano: span.startTimeUnixNano, status: { code: 'OK' } },
+    nextPhase: 'closed',
+    terminalCause: root.terminalCause,
+    exclusionRefs: [],
+  });
 }
 
 /** Settles an admitted result or inspects its original decision within the Core writer frame. */
@@ -4697,12 +4829,12 @@ export function applyControlCoreJournal(
   input: ControlCoreJournalInput | ControlCoreImageResult,
   publication?: NativeRuntimePolicyPublication,
   nanoHost?: NanoHostCoreReads,
-  idleCleanupNative?: CoreDb['sqlite']
+  journalNative?: CoreDb['sqlite']
 ): string | null {
   assertControlProductWriter(db.sqlite);
   if (input.kind === 'image-result') return applyControlCoreImageResult(db, input, nanoHost);
   if (input.kind === 'sandbox-release-refusal')
-    return recordSandboxReleaseRefusal(db, input, idleCleanupNative);
+    return recordSandboxReleaseRefusal(db, input, journalNative);
   if (
     input.kind === 'sandbox-release-refusal-handoff' ||
     input.kind === 'undelivered-refusal-successor' ||
@@ -4724,6 +4856,8 @@ export function applyControlCoreJournal(
   }
   if (input.kind === 'image-abandon') {
     abandonCoreImageJournal(db, input.ref, input.accepted);
+    if (input.accepted && journalNative?.readonly && journalNative.inTransaction)
+      closeCoreImageEpochHold(db, input.ref, journalNative);
     return null;
   }
   const intent = decodeExecutionJournalIntent(input.intentJson);
@@ -4778,7 +4912,7 @@ export function applyControlCoreJournal(
       )
     );
   }
-  return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative);
+  return reserveCoreIdleCleanupInDb(db, input, journalNative);
 }
 
 type ContainmentInput = Extract<

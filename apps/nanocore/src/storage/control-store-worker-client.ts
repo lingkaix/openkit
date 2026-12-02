@@ -8653,6 +8653,7 @@ class ControlStoreWorkerClient {
         input.kind === 'idle-intent' ||
         input.kind === 'image-intent' ||
         input.kind === 'image-result' ||
+        (input.kind === 'image-abandon' && input.accepted) ||
         input.kind === 'containment-stop-outcome'
       ) {
         const candidate = this.openings.get(nativeDatabase);
@@ -8669,7 +8670,8 @@ class ControlStoreWorkerClient {
           candidate.nanoHostWritePending =
             input.kind === 'idle-intent' ||
             input.kind === 'image-intent' ||
-            input.kind === 'image-result'
+            input.kind === 'image-result' ||
+            input.kind === 'image-abandon'
               ? 'core-owner-read'
               : true;
           nativeRead = candidate;
