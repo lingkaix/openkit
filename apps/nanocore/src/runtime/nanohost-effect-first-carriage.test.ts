@@ -31,6 +31,7 @@ import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-tra
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import {
   createTestServerThread,
@@ -54,7 +55,8 @@ import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runt
 const EFFECT_PATH = '/api/nanohost/transport/effects/';
 const READINESS_PATH = '/api/nanohost/transport/session/readiness';
 const PROBE_PATH = '/api/nanohost/transport/fixture';
-const EPOCH = 'a'.repeat(64);
+const EPOCH = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
+const READINESS = { physicalEpoch: EPOCH, ...TEST_NANOHOST_PROVIDER_READINESS };
 const REQUEST_ID = 'b'.repeat(64);
 const NEXT_ID = 'c'.repeat(64);
 const TEST_ALLOWANCE_MS = 10;
@@ -239,7 +241,7 @@ async function nativeEffects(input: { unwind?: () => void; exposure?: () => bool
     });
     const stream = request(READINESS_PATH);
     const received = receive(stream);
-    stream.end(JSON.stringify({ physicalEpoch: EPOCH }));
+    stream.end(JSON.stringify(READINESS));
     expect((await received).status).toBe(204);
   }
   await openConnection();
@@ -477,7 +479,8 @@ it.each(['wall', 'monotonic'] as const)(
     expect(fixture.peerInvocations).toEqual([]);
     expect(reply.status).toBe(204);
     await expect(refusal).resolves.toMatchObject({
-      message: expect.stringContaining('delivery authority'),
+      status: 409,
+      message: 'NanoHost original effect allowance ended.',
     });
   }
 );
@@ -1035,11 +1038,7 @@ it('delivers preparation image.acquire through the production constructor', asyn
     },
     true
   );
-  await held.readiness!(
-    fixture.physical(),
-    Buffer.from(JSON.stringify({ physicalEpoch: EPOCH })),
-    fixture.target
-  );
+  await held.readiness!(fixture.physical(), Buffer.from(JSON.stringify(READINESS)), fixture.target);
   const original = {
     kind: 'image.acquire' as const,
     requestId: command.requestId,

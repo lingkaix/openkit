@@ -231,6 +231,10 @@ import {
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from './test-support/local-user.js';
 import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from './test-support/nanohost-provider-readiness.js';
+import {
   seedTestNanoHostHeartbeat,
   submitTestNanoHostWorkerLease,
 } from './test-support/nanohost-worker-lease.js';
@@ -11671,7 +11675,10 @@ describe('nanocore server', () => {
     const fixtureProof = () => {
       const original = acceptedSessions.find((session) => authority.mayCarryWork(session));
       if (!original) throw new Error('Missing authoritative fixture connection.');
-      return () => () => expect(authority.mayCarryWork(original)).toBe(true);
+      return () => () => {
+        expect(authority.mayCarryWork(original)).toBe(true);
+        return { kind: 'valid' as const, value: undefined };
+      };
     };
 
     /** Sends one private effect poll or result over the already-admitted connection. */
@@ -11768,13 +11775,16 @@ describe('nanocore server', () => {
         postEffect(
           firstClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64) })
+          JSON.stringify({
+            physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+            ...TEST_NANOHOST_PROVIDER_READINESS,
+          })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 1,
         freshEmpty: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
         predecessorFenced: true,
         ready: true,
       });
@@ -12019,7 +12029,10 @@ describe('nanocore server', () => {
       const candidateReadiness = await postEffect(
         secondClient,
         '/api/nanohost/transport/session/readiness',
-        JSON.stringify({ physicalEpoch: 'b'.repeat(64) })
+        JSON.stringify({
+          physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+        })
       );
       expect(Math.floor(candidateReadiness.status / 100)).not.toBe(2);
       await expect(
@@ -12116,13 +12129,16 @@ describe('nanocore server', () => {
         postEffect(
           thirdClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({ physicalEpoch: 'b'.repeat(64) })
+          JSON.stringify({
+            physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
+            ...TEST_NANOHOST_PROVIDER_READINESS,
+          })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 3,
         freshEmpty: true,
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
         predecessorFenced: true,
         ready: true,
       });
@@ -12249,7 +12265,10 @@ describe('nanocore server', () => {
         postEffect(
           fourthClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({ physicalEpoch: 'c'.repeat(64) })
+          JSON.stringify({
+            physicalEpoch: 'hepoch_019af584-8888-7abc-8123-cccccccccccc',
+            ...TEST_NANOHOST_PROVIDER_READINESS,
+          })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       await expect(
@@ -12266,7 +12285,7 @@ describe('nanocore server', () => {
       expect(authority.authoritativeGeneration('integration_nanohost_main')).toBe(4);
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 4,
-        physicalEpoch: 'c'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-cccccccccccc',
         predecessorFenced: true,
         ready: true,
       });

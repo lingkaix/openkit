@@ -1949,18 +1949,24 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant, SystemTime};
 
-    pub(super) static OUTER_SESSION_RECONNECT_DELAYS: AtomicU64 = AtomicU64::new(0);
+    tokio::task_local! {
+        static OUTER_SESSION_RECONNECT_DELAY_STARTED: RefCell<Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>>;
+    }
     type MarkerPause = (super::RebuildMarkerBoundary, Box<dyn FnOnce()>);
 
     thread_local! {
         static REBUILD_MARKER_HOOK: RefCell<Option<MarkerPause>> = const { RefCell::new(None) };
     }
 
+    /// Reports the first delay start only to the fixture that owns this session.
     pub(super) fn note_outer_session_reconnect_delay() {
-        OUTER_SESSION_RECONNECT_DELAYS.fetch_add(1, Ordering::Relaxed);
+        let _ = OUTER_SESSION_RECONNECT_DELAY_STARTED.try_with(|started| {
+            if let Some(sender) = started.borrow_mut().take() {
+                let _ = sender.send(tokio::time::Instant::now());
+            }
+        });
     }
 
     pub(super) fn run_rebuild_marker_hook(boundary: super::RebuildMarkerBoundary) {
@@ -1983,7 +1989,7 @@ mod tests {
     ///
     /// The Core test always supplies its fixture and verifies actual admission counts.
     /// Like the existing slot subprocess fixtures, ordinary Cargo runs do not supply a peer.
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn core_enrollment_client_fixture() {
         let Ok(path) = std::env::var("OPENKIT_CORE_ENROLLMENT_FIXTURE") else {
             return;
@@ -2005,8 +2011,9 @@ mod tests {
             .expect("fixture parent")
             .join("native-client-runtime-fixture");
         std::fs::create_dir_all(&root).expect("create native fixture root");
-        let (coordinator, _) =
+        let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
+        let _gateway = bind_session_fixture_provider(&mut coordinator).await;
         let result = super::run_sessions(
             inputs,
             coordinator,
@@ -2066,6 +2073,47 @@ mod tests {
             &command,
             REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE
         ));
+    }
+
+    /// Binds the coordinator to a healthy, authenticated test Gateway for the session lifetime.
+    pub(super) async fn bind_session_fixture_provider(
+        coordinator: &mut crate::epoch_coordinator::EpochCoordinator,
+    ) -> crate::openshell_client::tests::CreateGatewayFixture {
+        let tls = crate::openshell_client::tests::ProviderTlsFixture::new();
+        let gateway = tls.receiver("provider-readiness", None).await;
+        let mut client = tls.provider("default");
+        tls.connect(&mut client, &gateway).await.unwrap();
+        coordinator.fixture_bound_gateway(client);
+        gateway
+    }
+
+    /// Drains the request while driving the fixture connection, including DATA after HEADERS.
+    pub(super) async fn read_session_fixture_body(
+        connection: &mut h2::server::Connection<tokio::net::TcpStream, bytes::Bytes>,
+        mut body: h2::RecvStream,
+    ) -> Vec<u8> {
+        use std::task::Poll;
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = std::future::poll_fn(|cx| {
+            if let Poll::Ready(chunk) = body.poll_data(cx) {
+                return Poll::Ready(chunk);
+            }
+            match connection.poll_closed(cx) {
+                Poll::Ready(result) => {
+                    result.expect("fixture H2 connection");
+                    Poll::Ready(None)
+                }
+                Poll::Pending => body.poll_data(cx),
+            }
+        })
+        .await
+        {
+            let chunk = chunk.expect("fixture request DATA");
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            bytes.extend_from_slice(&chunk);
+        }
+        bytes
     }
 
     /// Returns the exact non-secret execution-host environment projection.
@@ -2182,10 +2230,11 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-                    use crate::openshell_client::tests::create_gateway_fixture;
+                    use crate::openshell_client::tests::ProviderTlsFixture;
                     use std::task::Poll;
                     use tokio::net::TcpListener;
 
+                    let tls = ProviderTlsFixture::new();
                     for case in [
                         "error-phase",
                         "invalid-argument",
@@ -2223,12 +2272,14 @@ mod tests {
                             &root,
                             &format!("http://{}", listener.local_addr().unwrap()),
                         );
-                        let (client, gateway) = create_gateway_fixture(case).await;
+                        let gateway = tls.receiver(case, None).await;
+                        let mut client = tls.provider("default");
+                        tls.connect(&mut client, &gateway).await.unwrap();
                         let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
                         let layout = crate::persistent_volume::tests::stored_layout();
                         let storage = coordinator.inspect_storage("storage-one", 1);
                         coordinator.fixture_storage_layout = Some(layout.clone());
-                        coordinator.fixture_gateway(client);
+                        coordinator.fixture_bound_gateway(client);
                         coordinator.fixture_image_probe("/usr/bin/true".into());
                         let reports = coordinator.fixture_invalidation_reports(&root);
                         let members = coordinator.fixture_invalidation_requester();
@@ -2429,7 +2480,12 @@ mod tests {
                                 })
                                 .collect();
                             assert_eq!(reports.len(), 1);
-                            assert_eq!(reports[0]["fields"]["operation"], "sandbox.create");
+                            assert_eq!(
+                                reports[0]["fields"]["operation"],
+                                "sandbox.create",
+                                "Host failed before the Create outcome: {}",
+                                failure.reason()
+                            );
                             assert_eq!(reports[0]["fields"]["sandbox"], "sandbox-one");
                             assert_eq!(reports[0]["fields"]["attempt"], "a".repeat(64));
                             assert_eq!(
@@ -2707,7 +2763,7 @@ mod tests {
     }
 
     /// A clean seed refusal settles once and continues; cleanup uncertainty still fences the Host.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn seed_refusal_keeps_the_session_only_after_proved_cleanup() {
         use tokio::net::TcpListener;
 
@@ -2729,6 +2785,7 @@ mod tests {
             );
             let (mut coordinator, _) =
                 crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
+            let _gateway = bind_session_fixture_provider(&mut coordinator).await;
             coordinator.fixture_storage_failure = Some(storage_error);
             coordinator.fixture_invalidation_reports(&root);
             let members = coordinator.fixture_invalidation_requester();
@@ -2890,8 +2947,6 @@ mod tests {
     /// Exercises the actual TCP timeout arm and production invalidation export without host effects.
     #[tokio::test]
     async fn tcp_startup_deadline_exports_epoch_creation_failure() {
-        use crate::credential_slots::SlotPairPaths;
-        use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
         use tokio::net::{TcpSocket, TcpStream};
 
         struct FixtureRoot(std::path::PathBuf);
@@ -2917,22 +2972,8 @@ mod tests {
             "fixture must prove a pending TCP connection before paused time starts"
         );
         let url = format!("https://{address}");
-        let inputs = super::NanoHostSessionInputs {
-            rebuild_marker: root.0.join("fence-started"),
-            transport: prepare_verified_session_transport(&url, &TlsTrustMaterial::Platform)
-                .unwrap(),
-            rendezvous_url: url,
-            slot_paths: SlotPairPaths {
-                slot_a_secret: root.0.join("absent-a"),
-                slot_a_companion: root.0.join("absent-a-metadata"),
-                slot_b_secret: root.0.join("absent-b"),
-                slot_b_companion: root.0.join("absent-b-metadata"),
-            },
-            selection_context: super::CredentialSelectionContext {
-                identity_id: "fixture-host".into(),
-                deployment_id: "fixture-deployment".into(),
-            },
-        };
+        std::fs::create_dir_all(&root.0).unwrap();
+        let inputs = loopback_session_inputs(&root.0, &url);
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
         let reports = coordinator.fixture_invalidation_reports(&root.0);
@@ -3267,7 +3308,7 @@ mod tests {
         assert!(peer.await.unwrap_err().is_cancelled());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn ready_epoch_terminal_poll_exports_terminal_session_failure() {
         use tokio::net::{TcpListener, TcpStream};
 
@@ -3291,6 +3332,7 @@ mod tests {
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+        let _gateway = bind_session_fixture_provider(&mut coordinator).await;
         let reports = coordinator.fixture_invalidation_reports(&root.0);
         let marker = root.0.join("fence-started");
 
@@ -3301,13 +3343,7 @@ mod tests {
             while let Some(request) = connection.accept().await {
                 let (request, mut respond) = request.unwrap();
                 let path = request.uri().path().to_string();
-                let mut body = request.into_body();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.unwrap();
-                    body.flow_control().release_capacity(chunk.len()).unwrap();
-                    bytes.extend_from_slice(&chunk);
-                }
+                let bytes = read_session_fixture_body(&mut connection, request.into_body()).await;
                 if path == "/api/nanohost/transport/session/admit" {
                     assert!(!admitted);
                     admitted = true;
@@ -3445,13 +3481,7 @@ mod tests {
         while let Some(request) = connection.accept().await {
             let (request, mut respond) = request.unwrap();
             let path = request.uri().path().to_string();
-            let mut body = request.into_body();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk.unwrap();
-                body.flow_control().release_capacity(chunk.len()).unwrap();
-                bytes.extend_from_slice(&chunk);
-            }
+            let bytes = read_session_fixture_body(&mut connection, request.into_body()).await;
             let respond_with = |respond: &mut h2::server::SendResponse<bytes::Bytes>,
                                 status: u16,
                                 payload: Option<Vec<u8>>| {
@@ -3599,7 +3629,7 @@ mod tests {
     /// B3: the production `run_sessions` loop keeps one image result across repeated empty `503`
     /// while a resident Worker stream keeps moving, and polls again only after the `204`, on the
     /// same connection.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn run_sessions_defers_image_result_on_503_while_worker_stream_moves_then_polls() {
         let root = b3_root("deferral-loop");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3607,6 +3637,7 @@ mod tests {
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+        let _gateway = bind_session_fixture_provider(&mut coordinator).await;
         let _reports = coordinator.fixture_invalidation_reports(&root.0);
         let projection = coordinator.outer_route_projection();
         let log: CoreLog = Default::default();
@@ -3785,7 +3816,7 @@ mod tests {
     /// B3: an operator close during the deferral ends the wait through the existing physical-close
     /// path; each successor resends the exact original request and result from the real pending
     /// slot before its first poll, and the command is never executed again.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn run_sessions_resends_retained_image_result_before_first_poll_on_each_successor() {
         let root = b3_root("operator-exit");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3793,6 +3824,7 @@ mod tests {
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
+        let _gateway = bind_session_fixture_provider(&mut coordinator).await;
         let _reports = coordinator.fixture_invalidation_reports(&root.0);
         let log: CoreLog = Default::default();
         let script: CoreScript =
@@ -3866,7 +3898,7 @@ mod tests {
         accept.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn admission_rejection_waits_before_the_next_physical_connection() {
         use tokio::net::TcpListener;
 
@@ -3888,13 +3920,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
-        let (coordinator, _) =
+        let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
-        let host = super::run_sessions(
-            inputs,
-            coordinator,
-            None,
-            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        let _gateway = bind_session_fixture_provider(&mut coordinator).await;
+        let (delay_tx, delay_rx) = tokio::sync::oneshot::channel();
+        let host = OUTER_SESSION_RECONNECT_DELAY_STARTED.scope(
+            RefCell::new(Some(delay_tx)),
+            super::run_sessions(
+                inputs,
+                coordinator,
+                None,
+                tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+            ),
         );
         tokio::pin!(host);
         let (socket, _) = tokio::select! {
@@ -3903,91 +3940,43 @@ mod tests {
                 accepted.unwrap().unwrap()
             }
         };
-        let (flushed_tx, mut flushed_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
             let mut connection = h2::server::handshake(socket).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            let mut body = request.into_body();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk.unwrap();
-                body.flow_control().release_capacity(chunk.len()).unwrap();
-            }
+            assert_eq!(
+                read_session_fixture_body(&mut connection, request.into_body()).await,
+                b"{}"
+            );
             respond
                 .send_response(
                     http::Response::builder().status(503).body(()).unwrap(),
                     true,
                 )
                 .unwrap();
-            let next = connection.accept();
-            tokio::pin!(next);
-            std::future::poll_fn(|context| {
-                let _ = std::future::Future::poll(next.as_mut(), context);
-                std::task::Poll::Ready(())
-            })
-            .await;
-            let _ = flushed_tx.send(());
-            let _ = next.await;
+            let _ = connection.accept().await;
         });
-        tokio::time::pause();
-        let mut flushed = false;
-        for _ in 0..2000 {
-            tokio::select! {
-                biased;
-                result = &mut host => panic!("Host ended on admission rejection: {}", result.unwrap_err()),
-                accepted = listener.accept() => panic!("reconnected before the delay: {accepted:?}"),
-                result = &mut flushed_rx => {
-                    result.expect("admission response flushed");
-                    flushed = true;
-                    break;
-                }
-                () = tokio::task::yield_now() => {}
-            }
-        }
-        assert!(flushed, "the admission rejection must reach the host");
-        let armed_at = OUTER_SESSION_RECONNECT_DELAYS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut armed = false;
-        for _ in 0..2000 {
-            tokio::select! {
-                biased;
-                result = &mut host => panic!("Host ended on admission rejection: {}", result.unwrap_err()),
-                accepted = listener.accept() => panic!("reconnected before the delay: {accepted:?}"),
-                () = tokio::time::advance(Duration::ZERO) => {}
-            }
-            if OUTER_SESSION_RECONNECT_DELAYS.load(std::sync::atomic::Ordering::Relaxed) > armed_at
-            {
-                armed = true;
-                break;
-            }
-        }
-        assert!(armed, "admission rejection must arm the reconnect delay");
-        tokio::time::advance(Duration::from_millis(249)).await;
-        for _ in 0..50 {
-            tokio::select! {
-                biased;
-                result = &mut host => panic!("Host ended during the reconnect delay: {}", result.unwrap_err()),
-                accepted = listener.accept() => panic!("reconnected 1ms early: {accepted:?}"),
-                () = tokio::task::yield_now() => {}
-            }
-        }
-        tokio::time::advance(Duration::from_millis(2)).await;
-        let mut reconnected = false;
-        for _ in 0..200 {
-            tokio::select! {
-                biased;
-                result = &mut host => panic!("Host ended at the reconnect delay: {}", result.unwrap_err()),
-                accepted = listener.accept() => {
-                    accepted.expect("the delayed reconnect reaches the listener");
-                    reconnected = true;
-                    break;
-                }
-                () = tokio::task::yield_now() => {}
-            }
-        }
-        assert!(reconnected, "reconnect must follow the 250ms delay");
+        let armed = tokio::select! {
+            biased;
+            result = &mut host => panic!("Host ended on admission rejection: {}", result.unwrap_err()),
+            accepted = listener.accept() => panic!("reconnected before the delay was armed: {accepted:?}"),
+            observed = tokio::time::timeout(Duration::from_secs(5), delay_rx) =>
+                observed.expect("admission rejection must arm the reconnect delay").unwrap(),
+        };
+        let accepted = tokio::select! {
+            biased;
+            result = &mut host => panic!("Host ended before reconnect: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) =>
+                accepted.expect("the delayed reconnect reaches the listener").unwrap(),
+        };
+        assert!(
+            armed.elapsed() >= Duration::from_millis(250),
+            "reconnected before the 250ms delay"
+        );
+        drop(accepted);
         peer.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn member_loss_during_admission_stops_before_readiness() {
         use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
         use tokio::net::TcpListener;
@@ -4011,6 +4000,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        let _gateway = bind_session_fixture_provider(&mut coordinator).await;
         coordinator.fixture_invalidation_reports(&root.0);
         let members = coordinator.fixture_invalidation_requester();
         let host = super::run_sessions(
@@ -4057,7 +4047,7 @@ mod tests {
         admitted.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn initial_admission_refusal_exports_epoch_creation_failure() {
         use crate::epoch_coordinator::EpochCoordinator;
         use tokio::net::TcpListener;
@@ -4081,6 +4071,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        let _gateway = bind_session_fixture_provider(&mut coordinator).await;
         let reports = coordinator.fixture_invalidation_reports(&root.0);
         let host = super::run_sessions(
             inputs,
@@ -4098,11 +4089,10 @@ mod tests {
         let peer = tokio::spawn(async move {
             let mut connection = h2::server::handshake(socket).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            let mut body = request.into_body();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk.unwrap();
-                body.flow_control().release_capacity(chunk.len()).unwrap();
-            }
+            assert_eq!(
+                read_session_fixture_body(&mut connection, request.into_body()).await,
+                b"{}"
+            );
             respond
                 .send_response(
                     http::Response::builder().status(401).body(()).unwrap(),

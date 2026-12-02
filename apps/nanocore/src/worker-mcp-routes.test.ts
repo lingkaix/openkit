@@ -15,6 +15,10 @@ import {
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
 import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from './test-support/nanohost-provider-readiness.js';
+import {
   createTestQueueEntry,
   schedulerFixtureInput,
 } from './test-support/scheduler-admissions.js';
@@ -1396,7 +1400,12 @@ describe('worker MCP routes', () => {
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+              ...TEST_NANOHOST_PROVIDER_READINESS,
+            })
+          ),
           { ...target, coreDb, nativeStorage: nativeStorage.value }
         );
         await client.connect(

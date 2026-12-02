@@ -98,6 +98,7 @@ import { WorkerHarness } from '../../../../packages/worker-shim/src/harness.js';
 import type { SandboxIntegrationClient } from '../../../../packages/worker-shim/src/integration-client.js';
 import { NativeRuntimeCapture } from '../../../../packages/worker-shim/src/runtime-capture.js';
 import { openEphemeralSandboxIntegration } from '../../../../packages/worker-shim/src/test-support/ephemeral-integration.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import { createDefaultWorkerControlGateway } from '../app.js';
 import { getArtifactReview } from '../artifact-reviews.js';
 import {
@@ -14418,7 +14419,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           });
           await heldProducer.readiness!(
             producerConnection,
-            Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+            Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch, ...TEST_NANOHOST_PROVIDER_READINESS })),
             { coreDb, nativeStorage: native.value, ...target }
           );
         }

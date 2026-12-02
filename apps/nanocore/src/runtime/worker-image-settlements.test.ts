@@ -25,6 +25,10 @@ import {
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
+import {
   recordTestNativeRuntimeTarget,
   transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
@@ -58,6 +62,9 @@ vi.mock('node:worker_threads', async (load) => {
 });
 
 const imageDigest = `sha256:${'d'.repeat(64)}`;
+
+/** Authorizes the same initiating Turn before and after the fixture journal wait. */
+const allowPreparation = () => ({ kind: 'valid' as const, value: undefined });
 const environment = {
   imageDigest,
   defaultsDigest: 'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
@@ -326,17 +333,21 @@ async function preparationFixture() {
     identityId: target.identityId,
     physicalConnection: physical,
   });
-  const physicalEpoch = 'hepoch_00000000-0000-7000-8000-000000000001';
-  await dispatch.readiness!(physical, Buffer.from(JSON.stringify({ physicalEpoch })), {
-    coreDb: db,
-    ...target,
-    nativeStorage: storage.value,
-  });
+  await dispatch.readiness!(
+    physical,
+    Buffer.from(
+      JSON.stringify({
+        physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+      })
+    ),
+    { coreDb: db, ...target, nativeStorage: storage.value }
+  );
   return {
     root,
     physical,
     settlePreparedImage,
-    target: { ...target, connectionGeneration: 1, physicalEpoch },
+    target: { ...target, connectionGeneration: 1, physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH },
     get db() {
       return db;
     },
@@ -357,11 +368,16 @@ async function preparationFixture() {
       db = openCoreDb(root);
       storage = await openAdmittedTestNanoHost(db);
       dispatch = composeDispatch();
-      await dispatch.readiness!(physical, Buffer.from(JSON.stringify({ physicalEpoch })), {
-        coreDb: db,
-        ...target,
-        nativeStorage: storage.value,
-      });
+      await dispatch.readiness!(
+        physical,
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+            ...TEST_NANOHOST_PROVIDER_READINESS,
+          })
+        ),
+        { coreDb: db, ...target, nativeStorage: storage.value }
+      );
     },
   };
 }
@@ -394,7 +410,7 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     const input = {
       actor,
       workId: publicationTurn.id,
-      authorize: () => true,
+      authorize: allowPreparation,
       candidate: {
         artifactId: identity.authoredArtifactId,
         artifactVersion: 1 as const,
@@ -402,7 +418,12 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
       },
       image: { kind: 'reference' as const, pullPolicy: 'never' as const, ref: imageDigest },
     };
-    await expect(f.effects.prepareImage({ ...input, authorize: () => false })).rejects.toThrow();
+    await expect(
+      f.effects.prepareImage({
+        ...input,
+        authorize: () => ({ kind: 'invalid', error: new Error('Fixture authority refused.') }),
+      })
+    ).rejects.toThrow();
     await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
     expect(imageRows(f.db)).toEqual([]);
     // Core Storage: the native FULL acknowledgement precedes first effect delivery.
@@ -486,7 +507,7 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     // dependent inspection until the exact Native acknowledgement is observed.
     await expect(f.dispatch.poll(f.physical, 'image.inspect')).rejects.toMatchObject({
       status: 503,
-      message: 'NanoHost RuntimeTarget storage is unavailable.',
+      message: 'NanoHost effect first-write authority is unavailable.',
     });
     expect(receiptAck.completed()).toBe(false);
     expect(coreReceipt.completed()).toBe(false);
@@ -573,7 +594,7 @@ it('rolls back the entire image receipt and journal tuple after a real later jou
   const prepared = f.effects.prepareImage({
     actor,
     workId: turn.id,
-    authorize: () => true,
+    authorize: allowPreparation,
     candidate: {
       artifactId: identity.authoredArtifactId,
       artifactVersion: 1,
@@ -639,7 +660,7 @@ it('refuses image intent after its queued current Core Epoch loses authority', a
   const prepared = f.effects.prepareImage({
     actor,
     workId: turn.id,
-    authorize: () => true,
+    authorize: allowPreparation,
     candidate: {
       artifactId: identity.authoredArtifactId,
       artifactVersion: 1,
@@ -703,7 +724,7 @@ async function reconcileColdAcceptedImage(outcome: ColdImageCase) {
     requestId: settlement.requestId,
     input: { imageReference: imageDigest },
     imageSettlement: { ...identity, inputDigest: lateSettlement.inputDigest },
-    imageExecution: { actor, workId: turn.id, authorize: () => true },
+    imageExecution: { actor, workId: turn.id, authorize: allowPreparation },
     signal: abort.signal,
   };
   const delivered = f.dispatch.effect(request);
@@ -895,7 +916,7 @@ it('fences undelivered image cancellation before its native FULL reply and reope
     requestId: '7'.repeat(64),
     input: { imageReference: imageDigest },
     imageSettlement: identity,
-    imageExecution: { actor, workId: turn.id, authorize: () => true },
+    imageExecution: { actor, workId: turn.id, authorize: allowPreparation },
     signal: abort.signal,
   });
   void pending.catch(() => undefined);
@@ -910,14 +931,26 @@ it('fences undelivered image cancellation before its native FULL reply and reope
     abort.abort();
     return pending;
   });
-  // The deciding transaction is still uncommitted; no command may escape during that wait.
+  // The poll can join retirement. Prove that it sends no command while the deciding commit is held.
+  const pollEntered = vi.fn(() => undefined);
+  const write = vi.fn();
+  const send = vi.fn<NonNullable<Parameters<typeof f.dispatch.poll>[4]>>((_command, commit) =>
+    commit(write)
+  );
+  const poll = f.dispatch.poll(f.physical, 'image.acquire', undefined, pollEntered, send);
+  void poll.catch(() => undefined);
+  await vi.waitFor(() => expect(pollEntered).toHaveBeenCalled());
+  expect(send).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
   expect(f.db.sqlite.prepare('SELECT state FROM control_execution_steps').all()).toEqual([
     { state: 'intent' },
   ]);
-  await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
   expect(readSettlement(f.db, '7'.repeat(64))).toBeNull();
   expect(cancelledAck.completed()).toBe(false);
   releaseCommit();
+  await expect(poll).resolves.toBeNull();
+  expect(send).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
   await expect(cancelledAck.result).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
   await expect(cancelledAck.result).rejects.toMatchObject({
     operation: 'image.acquire',
@@ -963,7 +996,7 @@ it('retains one result-only image waiter when two recoveries join native abandon
     requestId,
     input: { imageReference: imageDigest },
     imageSettlement: identity,
-    imageExecution: { actor, workId: turn.id, authorize: () => true },
+    imageExecution: { actor, workId: turn.id, authorize: allowPreparation },
     signal: abort.signal,
   });
   void original.catch(() => undefined);

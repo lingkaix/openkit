@@ -55,6 +55,10 @@ import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-supp
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import type { NanoHostCoreReads } from './control-kernel-port.js';
@@ -382,7 +386,7 @@ describe('Core execution candidate discovery', () => {
           },
         });
       });
-      const originPhysicalEpoch = 'e'.repeat(64);
+      const originPhysicalEpoch = TEST_NANOHOST_PHYSICAL_EPOCH;
       const imageDigest = `sha256:${'a'.repeat(64)}`;
       const target = {
         targetId: 'pending-selection-target',
@@ -437,7 +441,12 @@ describe('Core execution candidate discovery', () => {
       };
       await dispatch.readiness!(
         physicalConnection,
-        Buffer.from(JSON.stringify({ physicalEpoch: originPhysicalEpoch })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: originPhysicalEpoch,
+            ...TEST_NANOHOST_PROVIDER_READINESS,
+          })
+        ),
         { ...target, coreDb: db, nativeStorage }
       );
       const sandboxCompatibilityKey = 'b'.repeat(64);
