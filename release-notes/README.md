@@ -6,6 +6,8 @@ The tag workflow reads `release-notes/<tag>.md` before image promotion.
 
 When that file is missing or malformed, the workflow fails before it publishes images or the GitHub Release.
 
+Until publishing commit C, `v0.2.0-breaking-list.txt` is the draft breaking list and is not a release-notes input.
+
 ## File format
 
 Name the file with the exact tag, such as `release-notes/v0.1.0-rc.4.md`.
