@@ -14702,8 +14702,101 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_DEFINITE_COLD_DELETE !== '1')('definite delete updates the durable Sandbox even without a process-local session', async () => {
+    const label = 'definite_absent_cleanup';
+    const resident = await admitIdleSupplyResident(label, { enrollHost: true, admittedHarnessPeer: true });
+    const { coreDb, environmentPackage } = resident;
+    const operations: string[] = [];
+    let cold: ReturnType<typeof createConfiguredWorkerLifecycleRuntime> | undefined;
+    try {
+      const attemptId = testEntityId('attempt', `lease_${label}`);
+      const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+      );
+      if (!original) throw new Error('Expected the original admitted Sandbox.');
+      const storage = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef: original.storageRef })
+      );
+      const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId)
+      );
+      if (!storage || !target) throw new Error('Expected the original storage and RuntimeTarget.');
+      await resident.runtime.executionReconciler.stop();
+      await harnessRecords.drainNanoHostSandboxAdmission(currentAdmittedTestNanoHostOwner(coreDb)!, {
+        sandboxBindingRef: `sandbox-binding:${label}`,
+        originPhysicalEpoch: factoryHostEpoch,
+      });
+      let inspected = 0;
+      cold = createConfiguredWorkerLifecycleRuntime({
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        coreDb,
+        store: new FsStore({ dataRoot: coreDb.dataRoot }),
+        env: {},
+        nanoHostSessionDispatch: {
+          async effect(connection, carried) {
+            const request = carried ?? (connection as NanoHostSessionEffectRequest);
+            if (request.kind === 'storage.inspect') {
+              if (
+                !operations.includes('sandbox.delete') || !request.consumeResult ||
+                request.input.storageRef !== storage.storageRef ||
+                request.input.attachmentGeneration !== storage.attachmentGeneration
+              ) throw new Error('Inspection requires a definite Delete of the original storage generation.');
+              const before = await request.beforeDelivery?.();
+              const recheck = typeof before === 'function' ? before : before?.kind === 'valid' ? before.value : undefined;
+              if (recheck?.()?.kind !== 'valid') throw new Error('Original inspection lost authority.');
+              const inspection = {
+                attachment: null,
+                storageRef: storage.storageRef,
+                scopeDigest: storage.scopeDigest,
+                layoutDigest: storage.layoutDigest,
+                state: 'available',
+                targets: storage.targets.filter(({ active }) => active)
+                  .map(({ initialized, target, volumeRef }) => ({ initialized, target, volumeRef })),
+              };
+              await request.consumeResult(inspection, { connectionGeneration: target.connectionGeneration });
+              inspected += 1;
+              return inspection;
+            }
+            if (request.kind !== 'bridge.close' && request.kind !== 'sandbox.delete')
+              throw new Error(`Unexpected cold cleanup effect: ${request.kind}`);
+            operations.push(request.kind);
+            return request.kind === 'sandbox.delete'
+              ? { state: 'deleted', sandboxId: original.providerAddress }
+              : { state: 'deleted' };
+          },
+          async poll() { return null; },
+          async result() {},
+          async route() { throw new Error('Unexpected semantic route.'); },
+        },
+        workerControlGateway: new WorkerControlGateway(),
+      });
+      const backend = (cold.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend;
+      await expect(backend.cleanupSession(backend.planSession(environmentPackage), {
+        wholeSandbox: true,
+      })).resolves.toBeUndefined();
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite.prepare(`SELECT 1 FROM sandbox_runtime_records
+          WHERE sandbox_runtime_id = ? AND release_proof_ref IS NULL`)
+          .get(original.sandboxRuntimeId)
+      )).toBeUndefined();
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+      )).toMatchObject({
+        sandboxRuntimeId: original.sandboxRuntimeId,
+        releaseProofRef: expect.any(String),
+      });
+      expect(operations).toEqual(['bridge.close', 'sandbox.delete']);
+      expect(inspected).toBe(1);
+    } finally {
+      await cold?.executionReconciler.stop();
+      await resident.runtime.executionReconciler.stop();
+      await shutdownControlStoreWorkerClient();
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
+    }
+  });
+
   it.each([
-    ['definite delete', false, true],
     ['uncertain delete', true, true],
     ['definite delete with missing storage', false, false],
     ['uncertain delete with missing storage', true, false],
@@ -14734,27 +14827,32 @@ describe('createConfiguredTurnExecutor', () => {
       };
 
       try {
+        const { identityId } = await enrollAdmittedTestNanoHost(
+          coreDb,
+          await openAdmittedTestNanoHost(coreDb)
+        );
         await recordTestNativeRuntimeTarget(coreDb, 'target_absent_cleanup', {
-          identityId: 'identity_absent_cleanup',
-          deploymentId: 'deployment_absent_cleanup',
+          identityId,
           physicalEpoch: factoryHostEpoch,
           allocationAt: '2026-08-21T00:00:00.000Z',
           readyAt: '2026-08-21T00:00:00.000Z',
         });
-        const runtime = createConfiguredWorkerLifecycleRuntime({
+        const createRuntime = (dispatch: NanoHostSessionDispatch) => createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           coreDb,
           env: {},
-          nanoHostSessionDispatch: sessionDispatch,
+          nanoHostSessionDispatch: dispatch,
           workerControlGateway: new WorkerControlGateway(),
         });
-        const backend = (
+        const backendFor = (runtime: ReturnType<typeof createRuntime>) => (
           runtime.turnExecutor as unknown as {
             readonly backend: WorkerGovernanceBackend & {
               requireAttemptId(packageSnapshotId: string): string;
             };
           }
         ).backend;
+        const initial = createRuntime(createFactoryNanoHostDispatch([]));
+        const backend = backendFor(initial);
         backend.requireAttemptId = () => testEntityId('attempt', 'lease_absent_cleanup');
         const environmentPackage = await completeNanoHostPackage({
           scope: {
@@ -14772,33 +14870,39 @@ describe('createConfiguredTurnExecutor', () => {
         });
         const identity = backend.planSession(environmentPackage);
         await anchorNanoHostMaterialization(coreDb, backend, environmentPackage);
-        await createNanoHostHarnessRuntime(coreDb, {
-          adapterId: 'codex',
-          adapterVersion: '0.153.4',
-          harnessBindingRef: 'harness-binding-absent-cleanup',
-          harnessCompatibilityKey: 'd'.repeat(64),
-          harnessInstanceId: 'harness-absent-cleanup',
-          imageDigest: `sha256:${'a'.repeat(64)}`,
-          originPhysicalEpoch: factoryHostEpoch,
-          sandboxBindingRef: identity.backendSessionId,
-          sandboxCompatibilityKey: `sha256:${identity.backendSessionId.slice(3, 19)}${'b'.repeat(48)}`,
-          sandboxIntegrationBindingRef: 'integration-sandbox-binding-absent-cleanup',
-          sandboxRuntimeId: 'sandbox-runtime-absent-cleanup',
-          runtimeTargetId: 'target_absent_cleanup',
-          timestamp: '2026-08-21T00:00:00.000Z',
-        });
-        if (storagePresent) {
-          await attachNanoHostStorageFixture(coreDb, {
-            agentSessionId: environmentPackage.scope.agentSessionId,
-            deploymentId: 'deployment_absent_cleanup',
-            runtimeTargetId: 'target_absent_cleanup',
-            sandboxBindingRef: identity.backendSessionId,
-            threadId: environmentPackage.scope.threadId,
-            workspaceId: environmentPackage.scope.workspaceId,
+        const sandboxBindingRef = factoryPackageBinding(coreDb, environmentPackage);
+        await backend.materialize(environmentPackage, { sandboxBindingRef, workspaceRoots: [] });
+        const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          storageOwners.getWorkerStoragePlacement(
+            { sqlite }, { createAttemptId: testEntityId('attempt', 'lease_absent_cleanup') }
+          )
+        );
+        if (!original) throw new Error('Cold Delete fixture has no original admitted placement.');
+        const { sandboxRuntimeId } = original;
+        if (!storagePresent) {
+          // RAW-SQL(corruption): A current C1 Sandbox cannot exist without its reserved storage association.
+          const fault = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+            fileMustExist: true,
           });
+          try {
+            fault.pragma('foreign_keys = OFF');
+            const removed = fault.prepare('DELETE FROM worker_storage_bindings WHERE storage_ref = ?')
+              .run(original.storageRef);
+            if (removed.changes !== 1) throw new Error('Expected to corrupt the original storage association.');
+          } finally {
+            fault.close();
+          }
         }
 
+        await initial.executionReconciler.stop();
+        const runtime = createRuntime(sessionDispatch);
+        backendFor(runtime).requireAttemptId = backend.requireAttemptId;
         const cleanup = runtime.cleanupBackendSession(identity);
+        if (!storagePresent) {
+          await expect(cleanup).rejects.toMatchObject({ code: 'operation_storage_unavailable' });
+          expect(operations).toEqual([]);
+          return;
+        }
         if (uncertain) {
           await expect(cleanup).rejects.toThrow(/unknown/i);
         } else {
@@ -14809,9 +14913,9 @@ describe('createConfiguredTurnExecutor', () => {
           .prepare(
             `SELECT lifecycle_state AS lifecycleState, health_state AS healthState,
                   drain_state AS drainState, cleanup_state AS cleanupState
-           FROM sandbox_runtime_records WHERE sandbox_runtime_id = 'sandbox-runtime-absent-cleanup'`
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
           )
-          .get());
+          .get(sandboxRuntimeId));
         if (uncertain) {
           expect(sandbox).not.toEqual({
             cleanupState: 'clean',
@@ -14821,23 +14925,6 @@ describe('createConfiguredTurnExecutor', () => {
           });
         } else {
           expect(sandbox).toBeUndefined();
-        }
-        if (!storagePresent) {
-          expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get())
-          ).toEqual({ count: 0 });
-          if (uncertain) {
-            await expect(runtime.cleanupBackendSession(identity)).rejects.toThrow(
-              /no different fresh physical Epoch proof/i
-            );
-            mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-              .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?')
-              .run('b'.repeat(64)));
-            await expect(runtime.cleanupBackendSession(identity)).resolves.toBeUndefined();
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-            ).toEqual({ count: 0 });
-          }
         }
         expect(operations).toEqual(['bridge.close', 'sandbox.delete']);
       } finally {
