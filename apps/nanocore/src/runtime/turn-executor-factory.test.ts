@@ -12946,7 +12946,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
   it('constructs collection from exact attachment proof and refuses oversized or incomplete check commands', async () => {
-    const f = await admitIdleSupplyResident('association');
+    const f = await admitIdleSupplyResident('association', { enrollHost: true });
     const workspaceDb = openWorkspaceDb(f.coreDb.dataRoot, f.environmentPackage.scope.workspaceId);
     try {
       const collector = f.backend as unknown as {
@@ -12973,6 +12973,7 @@ describe('createConfiguredTurnExecutor', () => {
         };
       };
       const identity = collector.workspaceCollectionIdentity(real, 'capture');
+      const { nanoHostSandboxId } = await import('./nanohost-capture-anchors.js');
       const cursor = {
         acceptedBase: { tree: '1'.repeat(40), manifest: '2'.repeat(40) },
         head: { tree: '3'.repeat(40), manifest: '4'.repeat(40) },
@@ -12983,7 +12984,7 @@ describe('createConfiguredTurnExecutor', () => {
         storageRef: identity.storageRef,
         scopeDigest: identity.scopeDigest,
         attachmentGeneration: identity.attachmentGeneration,
-        sandboxId: identity.sandboxId,
+        sandboxId: nanoHostSandboxId(nanoHostSandboxCompatibilityKey(f.environmentPackage)),
         workSlot: identity.workSlot,
         collectionId: identity.collectionId,
         mode: 'capture',
