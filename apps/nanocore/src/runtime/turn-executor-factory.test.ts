@@ -172,6 +172,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import {
   currentAdmittedTestNanoHostOwner,
   currentAdmittedTestNanoHostStorage,
+  enrollAdmittedTestNanoHost,
   mutateAdmittedTestNanoHost,
   mutateStoppedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -3574,7 +3575,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'definite delete updates the durable Sandbox even without a process-local session', 'failed Turn cold definite delete', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'unmarked fenced Epoch cold cleanup', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'definite delete updates the durable Sandbox even without a process-local session', 'failed Turn cold definite delete', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3925,8 +3926,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       });
       return;
     }
+    const coldEpochCleanup = scenario === 'unmarked fenced Epoch cold cleanup';
     const unmarkedEpochRecovery =
-      scenario === 'unmarked fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
+      coldEpochCleanup || scenario === 'unmarked fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
     const twiceFenced =
       scenario === 'twice-fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
     if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery' || unmarkedEpochRecovery || twiceFenced) {
@@ -3945,7 +3947,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
           native.outside.integrationBindingRef = route;
         }
       }
-      const { sandboxBindingRef, placement } = unknownClose ?? (unmarkedEpochRecovery
+      const drainOnly = coldEpochCleanup ? await expectOriginalPlacementClosure({
+        coreDb, target, first, original: original!, localUserId, outcome: 'drain-only',
+      }) : undefined;
+      const { sandboxBindingRef, placement } = unknownClose ?? drainOnly ?? (unmarkedEpochRecovery
         ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
             const owner = { sqlite };
             const original = readOriginalNanoHostPlacementForAttempt(owner, getWorkerBackendSession(owner, first.attemptId)!, 'held');
@@ -4004,8 +4009,35 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)).toBeNull();
         expect(readAbsence).toThrow('Placement writer absence requires exact permanent closure.');
         const before = native.effects.length;
+        if (coldEpochCleanup) {
+          const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getWorkerBackendSession({ sqlite }, first.attemptId)
+          );
+          if (!anchor || anchor.backendKind !== 'openshell') throw new Error('Missing original anchor.');
+          await native.runtime.cleanupBackendSession({
+            agentSessionId: anchor.agentSessionId,
+            backendKind: anchor.backendKind,
+            backendSessionId: anchor.backendSessionId,
+            deploymentId: anchor.deploymentId,
+            packageSnapshotId: anchor.packageSnapshotId,
+            runtimeTargetId: anchor.runtimeTargetId,
+            stagingDirectoryRef: anchor.stagingDirectoryRef,
+            transientProviderInstanceId: anchor.transientProviderInstanceId,
+          });
+          expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
+            storageRef: placement.storageRef, state: 'idle', currentSandboxBindingRef: null,
+          }));
+        }
         try {
-          await complete(workspaceB, threadB1);
+          const successor = await complete(workspaceB, threadB1);
+          if (coldEpochCleanup) {
+            expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, successor.attemptId)
+            )).toMatchObject({
+              deploymentId: fresh.deploymentId, runtimeTargetId: fresh.targetId,
+              originPhysicalEpoch: fresh.physicalEpoch,
+            });
+          }
         } catch (error) {
           expect(readProjectAStorage()).toContainEqual(original);
           expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)).toBeNull();
@@ -16783,10 +16815,29 @@ describe('createConfiguredTurnExecutor', () => {
             : {}),
         },
       });
+      const { identityId } = await enrollAdmittedTestNanoHost(
+        coreDb,
+        await openAdmittedTestNanoHost(coreDb)
+      );
+      const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+      const authority = createNanoHostTransportSessionAuthority();
+      const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      const enqueue = dispatch.effect.bind(dispatch);
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
         readRuntimeConfig: () => configuration,
         vaultBackend: () => vaultUnlockState.backend(),
+        nanoHostSessionDispatch: dispatch,
       });
+      const connected = Promise.withResolvers<object>();
+      const server = createHttp2Server((incoming, response) => {
+        connected.resolve(readNanoHostPhysicalConnectionContext(incoming)!);
+        response.writeHead(204).end();
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Revocation peer has no port.');
+      const client = connectHttp2(`http://127.0.0.1:${address.port}`);
       // Revocation must commit its Sandbox admission drain through the admitted Native owner.
       const nativeOwner = currentAdmittedTestNanoHostOwner(coreDb)!;
       const harnessLifecycle = nativeOwner.harnessLifecycle.bind(nativeOwner);
@@ -16796,11 +16847,22 @@ describe('createConfiguredTurnExecutor', () => {
           sqlite
             .prepare(
               `SELECT sandbox_binding_ref AS sandboxBindingRef,
-                      origin_physical_epoch AS originPhysicalEpoch, drain_state AS drainState
-               FROM sandbox_runtime_records ORDER BY sandbox_runtime_id`
+                      origin_host_epoch_id AS originPhysicalEpoch, drain_state AS drainState
+               FROM sandbox_runtime_records WHERE release_proof_ref IS NULL ORDER BY sandbox_runtime_id`
             )
             .all()
         );
+      const expectRetired = async (sandboxBindingRef: string) => {
+        expect(await sandboxDrains()).toEqual([]);
+        expect(
+          await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+            sqlite
+              .prepare(`SELECT release_proof_ref AS releaseProofRef FROM sandbox_runtime_records
+                WHERE sandbox_binding_ref=? AND origin_host_epoch_id=?`)
+              .get(sandboxBindingRef, target.physicalEpoch)
+          )
+        ).toEqual({ releaseProofRef: expect.any(String) });
+      };
       // The durable Native rows right after each admitted drain ACK. A zero-row UPDATE also returns.
       const drainReadbacks: unknown[] = [];
       const drains = vi.spyOn(nativeOwner, 'harnessLifecycle').mockImplementation(async (input) => {
@@ -16839,6 +16901,23 @@ describe('createConfiguredTurnExecutor', () => {
       let admitted: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
       let originalBackendSessionId: string | undefined;
       try {
+        const stream = client.request({ ':method': 'POST', ':path': '/' });
+        const ended = once(stream, 'end');
+        stream.resume();
+        stream.end();
+        const physical = await connected.promise;
+        await ended;
+        authority.admit({
+          identityId,
+          connectionGeneration: target.connectionGeneration,
+          physicalConnection: physical,
+        });
+        await dispatch.readiness(
+          physical,
+          factoryLoginProviderReadiness(target.physicalEpoch),
+          admittedReadinessTarget({ ...target, coreDb })
+        );
+        installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, new Map());
         const entry = await createTestQueueEntry(coreDb, {
           backendId: 'nanohost',
           queueEntryId: `queue:${label}`,
@@ -16957,9 +17036,7 @@ describe('createConfiguredTurnExecutor', () => {
               expect(
                 [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
               ).toEqual([expect.objectContaining({ state: 'closed' })]);
-              expect(
-                readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-              ).toEqual({ count: 0 });
+              await expectRetired(exposed!.sandboxBindingRef);
             } else {
               expect(response.status, await response.clone().text()).toBe(409);
               await expect(response.clone().json()).resolves.toMatchObject({
@@ -17220,9 +17297,7 @@ describe('createConfiguredTurnExecutor', () => {
             expect(
               [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
             ).toEqual([expect.objectContaining({ state: 'closed' })]);
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-            ).toEqual({ count: 0 });
+            await expectRetired(storage.currentSandboxBindingRef!);
             for (const ownerAttemptId of [attemptId])
               expect(
                 attempts.requireSchedulerExecutionAttempt(coreDb, ownerAttemptId)
@@ -17459,10 +17534,13 @@ describe('createConfiguredTurnExecutor', () => {
           expect(
             [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
           ).toEqual([expect.objectContaining({ state: 'closed' })]);
-          expect(native.effects.some((effect) => effect.kind === 'sandbox.delete')).toBe(true);
+          expect(native.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
+          await expectRetired(storageBefore.currentSandboxBindingRef!);
           expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-          ).toEqual({ count: 0 });
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, retainedStorage)
+            )
+          ).toMatchObject({ state: 'idle', currentSandboxBindingRef: null });
           await admitted.execution.catch(() => undefined);
           expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
             phase: 'closed',
@@ -17490,6 +17568,11 @@ describe('createConfiguredTurnExecutor', () => {
         await admitted?.cleanup();
         commands.mockRestore();
         drains.mockRestore();
+        dispatch.close?.();
+        client.destroy();
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve()))
+        );
         await native.restore();
         await shutdownControlStoreWorkerClient();
         coreDb.sqlite.close();

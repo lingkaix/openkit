@@ -3703,12 +3703,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           (sqlite) =>
             sqlite
               .prepare(
-                'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_host_epoch_id=?'
+                `SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
+                 AND origin_host_epoch_id=? AND release_proof_ref IS NULL`
               )
               .get(sandboxBindingRef, anchor.originPhysicalEpoch),
           this.readNanoHostEnvironment
         );
-      // An owned closeout may already have removed this exact resident through proved cleanup.
+      // Qualified retirement removes the live resident but preserves its placement history.
+      // An owned closeout may already have retired this resident before Vault joins it.
       if (resident())
         await this.backend.cleanupSession(
           {

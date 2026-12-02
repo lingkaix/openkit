@@ -3745,12 +3745,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed' &&
       hasIdleCleanupExecution(this.coreDb, anchor)
     ) {
-      const retained = recovery && (await this.idleCleanup.inspect(identity));
-      if (!retained) await this.idleCleanup.join(identity);
-      if (recovery) {
-        const proof = retained || (await this.idleCleanup.inspect(identity));
-        if (proof) recovery.prove(proof);
-      }
+      const proof = await this.joinQualifiedSandboxRetirement(identity);
+      recovery?.prove(proof);
       this.workerControlGateway?.unregisterSession(identity.packageSnapshotId);
       this.sessions.delete(identity.packageSnapshotId);
       return;
@@ -3934,6 +3930,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             durableSandbox.originPhysicalEpoch,
             identity.deploymentId
           );
+          const original =
+            anchor &&
+            attempt.phase === 'closed' &&
+            this.readNanoHost((native) =>
+              readOriginalNanoHostPlacementForAttempt(native, anchor, 'held')
+            );
+          if (original && original.sandboxBindingRef === durableSandbox.sandboxBindingRef) {
+            await this.joinQualifiedSandboxRetirement(identity, {
+              attemptId,
+              sandboxBindingRef: original.sandboxBindingRef,
+              sandboxRuntimeId: original.placement.sandboxRuntimeId,
+              originPhysicalEpoch: original.placement.originHostEpochId,
+            });
+            return;
+          }
           // Physical absence does not erase accepted native proof or its immutable storage lineage.
           await this.handoffSandboxAgentSessionProofs(durableSandbox.sandboxBindingRef);
           await this.releaseWorkerStorageForSandbox(durableSandbox.sandboxBindingRef);
@@ -4561,6 +4572,47 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
   }
 
+  /** Joins the Core retirement owner. Only a fenced predecessor can reserve without Host delivery. */
+  private async joinQualifiedSandboxRetirement(
+    identity: WorkerGovernanceBackendSessionIdentity,
+    predecessor?: {
+      readonly attemptId: string;
+      readonly sandboxBindingRef: string;
+      readonly sandboxRuntimeId: string;
+      readonly originPhysicalEpoch: string;
+    }
+  ): Promise<Exclude<NanoHostClaimedCleanupResult, { kind: 'deleted' }>> {
+    const retained = await this.idleCleanup.inspect(identity);
+    if (retained) return retained;
+    if (
+      predecessor &&
+      !readCorePlacementRetirement(
+        this.coreDb,
+        predecessor.sandboxBindingRef,
+        predecessor.sandboxRuntimeId
+      )
+    ) {
+      const { attemptId, originPhysicalEpoch } = predecessor;
+      const input = nanoHostCleanupEffectInput(identity, attemptId);
+      await this.beginIdleCleanupJournal(
+        identity,
+        attemptId,
+        'sandbox.delete',
+        createNanoHostEffectRequest(identity, attemptId, 'sandbox.delete', input).requestId!,
+        input,
+        originPhysicalEpoch,
+        Date.now() + NANO_HOST_HARNESS_RESULT_BUDGET_MS,
+        undefined,
+        undefined,
+        true
+      );
+    }
+    await this.idleCleanup.join(identity);
+    const completed = await this.idleCleanup.inspect(identity);
+    if (!completed) throw new NanoHostCleanupFencePendingError();
+    return completed;
+  }
+
   /** Widens live cleanup through the bridge and Sandbox without returning capacity early. */
   private async deleteSandbox(
     identity: WorkerGovernanceBackendSessionIdentity,
@@ -4596,13 +4648,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           cleanupCarriage,
           incomingRetirementClaim
         );
-      await this.idleCleanup.join(identity);
-      // The Core owner already released the attachment and retired the original placement.
-      // Return its exact completion even for ordinary cleanup so the caller does not remove
-      // the retained C1 history through the legacy writer.
-      const completed = await this.idleCleanup.inspect(identity);
-      if (!completed) throw new NanoHostCleanupFencePendingError();
-      return completed;
+      return this.joinQualifiedSandboxRetirement(identity);
     }
     // A refused idle close can widen only through the Core reservation above.
     if (incomingRetirementClaim) this.unavailableNanoHostRuntime();
@@ -5644,37 +5690,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       }
       if (eviction.physicalAbsent && eviction.retirementOwner) {
         const { retirementOwner } = eviction;
-        const identity = this.durableBackendSessionIdentity(retirementOwner);
-        if (
-          originalStorageBinding &&
-          !readCorePlacementRetirement(
-            this.coreDb,
-            eviction.sandboxBindingRef,
-            eviction.sandboxRuntimeId
-          )
-        ) {
-          // The old Epoch cannot receive an operation. Core reserves and cancels the original
-          // cleanup step in one commit, only after qualifying the predecessor fence itself.
-          const input = nanoHostCleanupEffectInput(identity, retirementOwner.attemptId);
-          await this.beginIdleCleanupJournal(
-            identity,
-            retirementOwner.attemptId,
-            'sandbox.delete',
-            createNanoHostEffectRequest(
-              identity,
-              retirementOwner.attemptId,
-              'sandbox.delete',
-              input
-            ).requestId!,
-            input,
-            eviction.originPhysicalEpoch,
-            Date.now() + NANO_HOST_HARNESS_RESULT_BUDGET_MS,
-            undefined,
-            undefined,
-            true
-          );
-        }
-        await this.idleCleanup.join(identity);
+        await this.joinQualifiedSandboxRetirement(
+          this.durableBackendSessionIdentity(retirementOwner),
+          originalStorageBinding ? { ...eviction, attemptId: retirementOwner.attemptId } : undefined
+        );
       }
       // The reconciler, not the incoming Turn, owns release. A still-held claim never admits a successor.
       this.requireSandboxReplacementStorageReleased(eviction);
