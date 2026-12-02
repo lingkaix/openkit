@@ -5828,37 +5828,65 @@ describe('createConfiguredTurnExecutor', () => {
 
   it('restores every sibling AgentSession binding after a NanoCore restart', async () => {
     const coreDb = await createFactoryCoreDb();
-    const sandboxCompatibilityKey = 'a'.repeat(64);
+    const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
+    const sandboxBindingRef = 'sandbox-binding-factory-restore';
+    const sandboxIntegrationBindingRef = 'integration-sandbox-binding-factory-restore';
+    const imageDigest = `sha256:${'f'.repeat(64)}`;
+    const timestamp = '2026-08-21T00:00:00.000Z';
     try {
-      await recordTestNativeRuntimeTarget(coreDb, 'target_factory_restore', {
+      const target = await recordTestNativeRuntimeTarget(coreDb, 'target_factory_restore', {
         identityId: 'identity_factory_restore',
         deploymentId: 'deployment_factory_restore',
         physicalEpoch: factoryHostEpoch,
         allocationAt: '2026-08-21T00:00:00.000Z',
         readyAt: '2026-08-21T00:00:00.000Z',
       });
+      const attemptId = testEntityId('attempt', 'factory-restore');
+      const packageSnapshot = await completeNanoHostPackage({
+        scope: {
+          agentSessionId: testEntityId('as', 'agent-session-one'),
+          threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
+          turnId: testEntityId('tu', 'factory-restore'),
+          workspaceId: 'ws_00000000-0000-70f1-89ce-933e4aeb49a8',
+        },
+        snapshotId: 'snapshot-factory-restore',
+      });
+      await authorizeNanoHostPackage(coreDb, packageSnapshot);
+      bindNanoHostWorkerLineage(coreDb, packageSnapshot, { attemptId, sandboxBindingRef });
+      const { placement } = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        admitTestNanoHostSandbox(sqlite, {
+          runtimeTargetId: target.targetId,
+          attemptId,
+          workspaceId: packageSnapshot.scope.workspaceId,
+          threadId: packageSnapshot.scope.threadId,
+          agentSessionId: packageSnapshot.scope.agentSessionId,
+          now: timestamp,
+          projection: {
+            sandboxBindingRef,
+            sandboxIntegrationBindingRef,
+            sandboxCompatibilityKey,
+            imageDigest,
+            environmentClass: 'fixture',
+            maxOpenSessions: 2,
+            maxHarnesses: 2,
+            maxActiveTurns: 1,
+          },
+        })
+      );
       await createNanoHostHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-factory-restore',
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-factory-restore',
-        imageDigest: `sha256:${'f'.repeat(64)}`,
+        imageDigest,
         originPhysicalEpoch: factoryHostEpoch,
-        sandboxBindingRef: 'sandbox-binding-factory-restore',
-        sandboxCompatibilityKey: `sha256:${sandboxCompatibilityKey}`,
-        sandboxIntegrationBindingRef: 'integration-sandbox-binding-factory-restore',
-        sandboxRuntimeId: 'sandbox-runtime-factory-restore',
-        runtimeTargetId: 'target_factory_restore',
-        timestamp: '2026-08-21T00:00:00.000Z',
-      });
-      await attachNanoHostStorageFixture(coreDb, {
-        agentSessionId: 'agent-session-one',
-        deploymentId: 'deployment_factory_restore',
-        runtimeTargetId: 'target_factory_restore',
-        sandboxBindingRef: 'sandbox-binding-factory-restore',
-        threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
-        workspaceId: 'ws_00000000-0000-70f1-89ce-933e4aeb49a8',
+        sandboxBindingRef,
+        sandboxCompatibilityKey,
+        sandboxIntegrationBindingRef,
+        sandboxRuntimeId: placement.sandboxRuntimeId,
+        runtimeTargetId: target.targetId,
+        timestamp,
       });
       for (const suffix of ['one', 'two']) {
         await openNanoHostAgentSessionBinding(coreDb, {
