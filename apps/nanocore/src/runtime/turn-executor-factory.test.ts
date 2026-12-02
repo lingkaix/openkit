@@ -18322,9 +18322,17 @@ describe('createConfiguredTurnExecutor', () => {
   });
 
   it('rolls back fresh storage creation when contributor reservation fails', async () => {
+    const coreDb = await createFactoryCoreDb();
+    onTestFinished(() => {
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
+    });
     const packageSnapshotId = 'aepsnap_factory_reservation_failure';
     const operations: string[] = [];
     const sessionDispatch: NanoHostSessionDispatch = {
+      readAcceptedProviderReadiness: () => ({
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        assertCurrent() {},
+      }),
       async effect(
         requestOrConnection: object,
         carriedRequest?: NanoHostSessionEffectRequest
@@ -18345,16 +18353,19 @@ describe('createConfiguredTurnExecutor', () => {
         throw new Error('Unexpected semantic route.');
       },
     };
-    await recordTestNativeRuntimeTarget(factoryCoreDb, 'target_factory_reservation_failure', {
-      identityId: 'identity_factory_reservation_failure',
-      deploymentId: 'deployment_factory_reservation_failure',
+    const { identityId } = await enrollAdmittedTestNanoHost(
+      coreDb,
+      await openAdmittedTestNanoHost(coreDb)
+    );
+    await recordTestNativeRuntimeTarget(coreDb, 'target_factory_reservation_failure', {
+      identityId,
       physicalEpoch: factoryHostEpoch,
       allocationAt: '2026-08-10T00:00:00.000Z',
       readyAt: '2026-08-10T00:00:00.000Z',
     });
     const runtime = createConfiguredWorkerLifecycleRuntime({
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb: factoryCoreDb,
+      coreDb,
       env: {},
       nanoHostSessionDispatch: sessionDispatch,
       workerControlGateway: new WorkerControlGateway(),
@@ -18385,19 +18396,19 @@ describe('createConfiguredTurnExecutor', () => {
       },
       snapshotId: packageSnapshotId,
     });
-    await authorizeNanoHostPackage(factoryCoreDb, environmentPackage);
-    // This persistent trigger runs inside the worker-owned create-and-reserve transaction. Its
+    await authorizeNanoHostPackage(coreDb, environmentPackage);
+    // RAW-SQL(corruption): This persistent trigger runs inside the worker-owned create-and-reserve transaction. Its
     // refusal must roll back the earlier binding insert as well as the contributor insert.
-    mutateAdmittedTestNanoHost(factoryCoreDb, (sqlite) => sqlite.exec(`CREATE TRIGGER reject_test_storage_contributor
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`CREATE TRIGGER reject_test_storage_contributor
       BEFORE INSERT ON worker_storage_contributors BEGIN
         SELECT RAISE(ABORT, 'test reservation write failure');
       END`));
 
     try {
-      await anchorNanoHostMaterialization(factoryCoreDb, backend, environmentPackage);
+      await anchorNanoHostMaterialization(coreDb, backend, environmentPackage);
       await expect(
         backend.materialize(environmentPackage, {
-          sandboxBindingRef: factoryPackageBinding(factoryCoreDb, environmentPackage),
+          sandboxBindingRef: factoryPackageBinding(coreDb, environmentPackage),
           workspaceRoots: [],
         })
       ).rejects.toMatchObject({
@@ -18406,14 +18417,14 @@ describe('createConfiguredTurnExecutor', () => {
         name: ControlStoreWorkerError.name,
       });
       expect(
-        readAdmittedTestNanoHost(factoryCoreDb, (sqlite) => sqlite
+        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings WHERE workspace_id = ?')
           .get(environmentPackage.scope.workspaceId))
       ).toEqual({ count: 0 });
       expect(operations).toEqual(['image.acquire', 'image.inspect']);
     } finally {
-      // The trigger lives on the shared root's NanoHost file; a leftover breaks every later admission.
-      mutateAdmittedTestNanoHost(factoryCoreDb, (sqlite) =>
+      // RAW-SQL(corruption): Remove the injected writer fault.
+      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite.exec('DROP TRIGGER reject_test_storage_contributor')
       );
     }
