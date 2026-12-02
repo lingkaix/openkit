@@ -159,6 +159,7 @@ import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
+import { recordActiveHumanWorkspaceMember } from '../test-support/active-human-member.js';
 import { createAppWithWorkspaceAuthority } from '../test-support/app.js';
 import { heldCoreIdleCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import {
@@ -3589,7 +3590,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   };
   const workspaceA = await create('workspace.create', { name: 'Project A' });
   const workspaceB = await create('workspace.create', { name: 'Project B' });
-  const threadA1 = await create('thread.create', { workspaceId: workspaceA, name: 'First', visibility: 'workspace' });
+  const threadA1 = await create('thread.create', {
+    workspaceId: workspaceA, name: 'First', visibility: scenario === 'workspace completion' ? 'private' : 'workspace',
+  });
   const threadA2 = await create('thread.create', { workspaceId: workspaceA, name: 'Second', visibility: 'workspace' });
   const threadB1 = await create('thread.create', { workspaceId: workspaceB, name: 'First', visibility: 'workspace' });
   const agent = createTestAgentSetup({ requiredCapabilities: ['trusted-worker-inference-relay'] }).manifest;
@@ -4019,20 +4022,49 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       return;
     }
     if (scenario === 'workspace completion' || scenario === 'workspace completion with a second ref') {
-      const removeWorkspace = () => request(app, 'workspace.delete', {
+      const { getWorkspaceRegistryLifecycleFact } = await import('../workspace-sharing.js');
+      const removeWorkspace = (selectedApp = app, bearer?: string) => request(selectedApp, 'workspace.delete', {
         workspaceId: workspaceA,
         expectedRegistryRevision: 1,
         confirmation: `permanently-delete-workspace:${workspaceA}:1`,
-      });
+      }, undefined, bearer);
       const direct = await removeWorkspace();
       expect(direct.status, await direct.clone().text()).toBe(409);
-      expect(await direct.json()).toMatchObject({ code: 'recovery_required' });
+      const refusal = await direct.json();
+      expect(refusal).toMatchObject({ code: 'recovery_required', message: expect.stringMatching(/purge.*only.*active.*contributor/i) });
+      expect(JSON.stringify(refusal)).not.toContain(original!.storageRef);
+      expect(readProjectAStorage()).toContainEqual(original);
+      expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceA)).toMatchObject({ status: 'active', registryRevision: 1 });
+      expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(coreDb.dataRoot, workspaceA)).toBe(false);
       if (scenario === 'workspace completion with a second ref') await complete(workspaceA, threadA2);
       await complete(workspaceB, threadB1);
       const detached = readProjectAStorage()!;
       const firstRef = detached.find(({ storageRef }) => storageRef === original!.storageRef)!;
-      expect(firstRef).toMatchObject({ state: 'idle', attachmentGeneration: original!.attachmentGeneration, currentSandboxBindingRef: null });
+      expect(firstRef).toMatchObject({
+        state: 'idle', attachmentGeneration: original!.attachmentGeneration, currentSandboxBindingRef: null,
+        contributors: [expect.objectContaining({ responsibleUserId: localUserId, threadId: threadA1 })],
+      });
       expect(volumes!.get(firstRef.storageRef)).toMatchObject({ attachment: null, bytes: Buffer.from(`retained:${firstRef.storageRef}`) });
+      let deletingAdmin: { app: typeof app; secret: string } | undefined;
+      if (scenario === 'workspace completion') {
+        const userId = testEntityId('usr', 'release-deletion-other-admin');
+        recordActiveHumanWorkspaceMember(coreDb, {
+          userId, workspaceId: workspaceA, email: 'release-deletion-other@example.invalid',
+          joinedAt: new Date().toISOString(), nowMs: Date.now(),
+        });
+        const { secret } = createOpenKitAccessTokenRecord(coreDb, {
+          ownerUserId: userId, scope: 'server-admin', workspaceIds: [], expiresAt: '2099-01-01T00:00:00.000Z',
+        });
+        deletingAdmin = { app: appOwner.createApp({ ...appOptions, mode: 'server' }), secret };
+        // The later deleting administrator cannot inspect this original contributor's storage.
+        const hidden = await deletingAdmin.app.request('/api/app/operations/worker-environment.status', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${deletingAdmin.secret}` },
+          body: JSON.stringify({ workspaceId: workspaceA, storageRef: firstRef.storageRef }),
+        });
+        expect(hidden.status, await hidden.clone().text()).toBe(404);
+        expect(await hidden.json()).toMatchObject({ code: 'not_found' });
+      }
       const purge = async ({ storageRef, revision }: { storageRef: string; revision: number }) => {
         const response = await purgeProjectA(storageRef, revision);
         expect(response.status, await response.clone().text()).toBe(200);
@@ -4040,6 +4072,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         expect(volumes!.has(storageRef)).toBe(false);
       };
       await purge(firstRef);
+      expect(purgedByHost).toEqual([firstRef.storageRef]);
+      const purged = readAdmittedTestNanoHost(coreDb, (sqlite) => storageOwners.getWorkerStorageBinding({ sqlite }, firstRef));
+      expect(purged).toMatchObject({ state: 'purged', purgedAt: expect.any(String), contributors: firstRef.contributors });
       if (scenario === 'workspace completion with a second ref') {
         const other = detached.find(({ storageRef }) => storageRef !== firstRef.storageRef)!;
         expect(other).toMatchObject({ state: 'idle' });
@@ -4050,9 +4085,12 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         expect(volumes!.has(other.storageRef)).toBe(true);
         await purge(other);
       }
-      const removed = await removeWorkspace();
+      const removed = deletingAdmin ? await removeWorkspace(deletingAdmin.app, deletingAdmin.secret) : await removeWorkspace();
       expect(removed.status, await removed.clone().text()).toBe(200);
-      expect(await removed.json()).toMatchObject({ deletion: { status: 'deleted', phase: 'cleaned', retainedStaging: false } });
+      const completion = await removed.json();
+      expect(completion).toMatchObject({ deletion: { status: 'deleted', phase: 'cleaned', retainedStaging: false } });
+      expect(JSON.stringify(completion)).not.toContain(firstRef.storageRef);
+      expect(JSON.stringify(completion)).not.toContain(threadA1);
       return;
     }
     const readOriginalRelease = () => readAdmittedTestNanoHost(coreDb, (sqlite) => {
