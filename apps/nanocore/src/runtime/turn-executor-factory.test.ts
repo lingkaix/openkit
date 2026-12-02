@@ -32178,6 +32178,13 @@ describe('inert initial private Login exchange through the concrete backend sess
           expect(manifest.requiredFeatures).toEqual([feature]);
 
           const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+          const enqueueCreate = dispatch.effect.bind(dispatch);
+          const { identityId } = await enrollAdmittedTestNanoHost(
+            coreDb,
+            await openAdmittedTestNanoHost(coreDb)
+          );
+          const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+          expect(target.identityId).toBe(identityId);
           native = await createNativeTaskAdmissionFixture(coreDb, store, {
             readRuntimeConfig: () => cold.current(),
             vaultBackend: () => vault.backend(),
@@ -32451,7 +32458,6 @@ describe('inert initial private Login exchange through the concrete backend sess
               return wire;
             });
           // Keep physical admission and private Login real. Only the outside Create result is modeled.
-          const target = await recordTestNativeRuntimeTarget(coreDb);
           server.listen(0, '127.0.0.1');
           await once(server, 'listening');
           const address = server.address();
@@ -32476,23 +32482,15 @@ describe('inert initial private Login exchange through the concrete backend sess
               identityId: target.identityId,
             })
           );
-          const peerEffect = dispatch.effect.bind(dispatch);
-          dispatch.effect = async (connectionOrRequest, carriedRequest) => {
-            const request = carriedRequest ?? (connectionOrRequest as NanoHostSessionEffectRequest);
-            const result = await peerEffect(connectionOrRequest, carriedRequest);
-            if (request.kind !== 'sandbox.create') return result;
-            const placement = request.input.placement as { providerAddress?: unknown } | undefined;
-            if (typeof placement?.providerAddress !== 'string' || !request.consumeResult)
-              throw new Error('Sandbox Create lacks its original result carriage.');
-            const created = {
-              ...(result as Record<string, unknown>),
-              sandboxId: placement.providerAddress,
-              state: placement.providerAddress,
-              providerNativeId: `fixture-native-${request.requestId}`,
-            };
-            await request.consumeResult(created, { connectionGeneration: target.connectionGeneration });
-            return created;
+          let acknowledgedCreates = 0;
+          const acceptCreateResult = dispatch.result.bind(dispatch);
+          dispatch.result = async (connection, operation, body) => {
+            const result = await acceptCreateResult(connection, operation, body);
+            if (connection === physical && operation === 'sandbox.create') acknowledgedCreates += 1;
+            return result;
           };
+          // Return the exact admitted C1 Create on its original authenticated poll.
+          installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate);
           // Observe the actual public Scheduler return; the original pending start stays held.
           const schedulerDispatch = alternate
             ? vi.spyOn(schedulerOwners, 'runSchedulerDispatchLoop')
@@ -32519,6 +32517,7 @@ describe('inert initial private Login exchange through the concrete backend sess
           ]);
           // Report only the stage; the held wire contains private transport fields.
           expect(crossing).toEqual({ stage: 'pending-start' });
+          expect(acknowledgedCreates, 'Original authenticated C1 Create result').toBe(1);
           const wire = heldStart;
           const admission = admissions[0];
           if (!wire || !admission) throw new Error('Actual Product admission or start is absent.');
