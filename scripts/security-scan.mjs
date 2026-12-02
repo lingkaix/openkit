@@ -42,8 +42,9 @@ export function kevIds(catalog) {
  * One OSV source observation. Caller supplies its exact artifact and logical location,
  * not the scanner's temporary host path. max_severity is the pinned tool's numeric CVSS
  * result; no second CVSS implementation is maintained here. Unrated matches are H.
+ * Only the image scanner may designate its Debian package inventory as upstream evidence.
  */
-export function findingsFromOsvSource(source, { artifact, location, knownCves }) {
+export function findingsFromOsvSource(source, { artifact, location, knownCves, debianInventory }) {
   object(source);
   digest(artifact);
   text(location);
@@ -89,25 +90,46 @@ export function findingsFromOsvSource(source, { artifact, location, knownCves })
             : score >= 7
               ? 'H'
               : 'N';
-      let fixAvailable = false;
+      let hasFix = false;
+      let hasUpperBound = false;
+      let allAdvisoriesOpenFromZero = true;
       for (const id of ids) {
         covered.add(id);
         const vuln = byId.get(id);
         if (!Array.isArray(vuln.affected)) refuse();
+        let hasOpenFromZero = false;
         for (const affected of vuln.affected) {
           if (affected.package?.name !== pkg.name || affected.package?.ecosystem !== pkg.ecosystem)
             continue;
           for (const range of affected.ranges ?? []) {
             if (!Array.isArray(range.events)) refuse();
-            if (
-              range.events.some(
-                (event) => typeof event.fixed === 'string' && event.fixed.length > 0
+            for (const event of range.events) {
+              object(event);
+              if (typeof event.fixed === 'string' && event.fixed.trim()) hasFix = true;
+              if (
+                Object.hasOwn(event, 'fixed') ||
+                Object.hasOwn(event, 'last_affected') ||
+                Object.hasOwn(event, 'limit')
               )
+                hasUpperBound = true;
+            }
+            // OSV's zero sentinel covers every installed version. A later introduction may
+            // describe a different interval than the version matched by the scanner.
+            const first = range.events[0];
+            if (
+              range.type === 'ECOSYSTEM' &&
+              range.events.length === 1 &&
+              first?.introduced === '0' &&
+              Object.keys(first).length === 1
             )
-              fixAvailable = true;
+              hasOpenFromZero = true;
           }
         }
+        allAdvisoriesOpenFromZero &&= hasOpenFromZero;
       }
+      let fixAvailable;
+      if (hasFix) fixAvailable = true;
+      else if (allAdvisoriesOpenFromZero && !hasUpperBound) fixAvailable = false;
       findings.push({
         id: ids[0],
         artifact,
@@ -116,6 +138,11 @@ export function findingsFromOsvSource(source, { artifact, location, knownCves })
         class: cls,
         knownExploited,
         fixAvailable,
+        ...(debianInventory &&
+        /^Debian:\d+$/u.test(pkg.ecosystem) &&
+        purl.startsWith('pkg:deb/debian/')
+          ? { upstream: true }
+          : {}),
       });
     }
     if (vulnerabilities.some((vuln) => !covered.has(vuln.id))) refuse();
@@ -192,6 +219,7 @@ export function scanImage({ image, platform, knownCves, cwd, env, config }) {
         artifact: image.split('@')[1],
         location: `${platform}:${path.slice(1)}`,
         knownCves,
+        debianInventory: source.source.type === 'os' && path === '/var/lib/dpkg/status',
       })
     );
   }

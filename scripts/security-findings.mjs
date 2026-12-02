@@ -154,13 +154,14 @@ function cleared(record, now) {
   }
 }
 /**
- * Admit only current mitigated, independently reviewed not-affected, or engineer-accepted K/C rows.
- * Absence of the engineer-controlled export means no approvals, never an implicit clearance.
+ * Record scanner-confirmed upstream findings with no reported fix, without granting clearance.
+ * Other urgent findings still need a current mitigation, reviewed not-affected or engineer acceptance.
  * @param {{findings: object[], register?: object, now: number, onClear?: Function}} input Exact scanner projections and private export.
  */
-export function assertReleaseFindingGate({ findings, register, now, onClear }) {
+function evaluateReleaseFindings({ findings, register, now, onClear }) {
   if (!Array.isArray(findings) || !Number.isFinite(now)) refuse();
   const publicIds = new Set();
+  const upstreamIds = new Set();
   let records = [];
   if (register !== undefined) {
     object(register, ['schemaVersion', 'records']);
@@ -178,9 +179,15 @@ export function assertReleaseFindingGate({ findings, register, now, onClear }) {
       'class',
       'knownExploited',
       'fixAvailable',
+      'upstream',
     ]);
     binding(finding);
     if (finding.fixAvailable !== undefined && typeof finding.fixAvailable !== 'boolean') refuse();
+    if (finding.upstream !== undefined && finding.upstream !== true) refuse();
+    if (finding.upstream === true && finding.fixAvailable === false) {
+      for (const id of finding.advisoryIds) upstreamIds.add(id);
+      continue;
+    }
     const previous = records.find((record) => scopedIdentity(record) === scopedIdentity(finding));
     // Current exploitation facts or a prior urgent class cannot be lowered by a stale label.
     const urgent =
@@ -196,11 +203,19 @@ export function assertReleaseFindingGate({ findings, register, now, onClear }) {
       publicIds.add(id);
     });
   }
-  return [...publicIds].sort();
+  return { clearedIds: [...publicIds].sort(), upstreamIds: [...upstreamIds].sort() };
 }
 
-/** Existing public Markdown record; no assessment, reviewer or private evidence is projected. */
+/** Require clearance for gating findings; return only cleared advisory identities. */
+export function assertReleaseFindingGate(input) {
+  return evaluateReleaseFindings(input).clearedIds;
+}
+
+/** Public Markdown; no assessment, reviewer or private evidence is projected. */
 export function releaseFindingRecord(input) {
-  const ids = assertReleaseFindingGate(input);
-  return `\n- Present K/C advisory ids (current finding admission passed): ${ids.length ? JSON.stringify(ids) : 'none'}.\n`;
+  const { clearedIds, upstreamIds } = evaluateReleaseFindings(input);
+  const cleared = `\n- Present K/C advisory ids (current finding admission passed): ${clearedIds.length ? JSON.stringify(clearedIds) : 'none'}.\n`;
+  return upstreamIds.length
+    ? `${cleared}- Recorded upstream advisory ids (no fix reported; not clearance): ${JSON.stringify(upstreamIds)}.\n`
+    : cleared;
 }
