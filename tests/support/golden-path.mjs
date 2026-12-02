@@ -227,13 +227,23 @@ async function submitTurn(url, request, workspaceId, evidenceNumber) {
   }
 }
 
+/** The witness could not establish a read or delivery outcome. */
+class GoldenObservationUnknown extends Error {
+  constructor(code, message, cause) {
+    super(message, { cause });
+    this.name = 'GoldenObservationUnknown';
+    this.code = code;
+  }
+}
+
 /** Invokes one logical JSON operation and retains its public response. */
-async function operation(id, input = {}, retain = true) {
+async function operation(id, input = {}, retain = true, signal) {
   const evidenceNumber = retain ? ++calls : null;
   const url = `${appOrigin}/api/app/operations/${id}`;
   const request = {
     method: 'POST',
-    signal: AbortSignal.timeout(id === 'worker-environment.prepare' ? 900_000 : 120_000),
+    ...(id === 'task.steer' ? { redirect: 'error' } : {}),
+    signal: signal ?? AbortSignal.timeout(id === 'worker-environment.prepare' ? 900_000 : 120_000),
     headers: {
       'content-type': 'application/json',
       ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
@@ -241,11 +251,26 @@ async function operation(id, input = {}, retain = true) {
     },
     body: JSON.stringify(input),
   };
-  const response =
-    id === 'turn.start'
-      ? await submitTurn(url, request, input.workspaceId, evidenceNumber)
-      : await fetch(url, request);
-  const data = await response.json();
+  let response;
+  let data;
+  try {
+    response =
+      id === 'turn.start'
+        ? await submitTurn(url, request, input.workspaceId, evidenceNumber)
+        : await fetch(url, request);
+    data = await response.json();
+  } catch (error) {
+    // Infra: distinguish an absent or non-JSON observation from a valid product refusal.
+    if (!['turn.read', 'thread.items', 'task.steer'].includes(id)) throw error;
+    if (response && !response.ok && error instanceof SyntaxError) data = null;
+    else if (request.signal.aborted || error instanceof TypeError || error instanceof SyntaxError)
+      throw new GoldenObservationUnknown(
+        'transport_unknown',
+        `${id}: no usable HTTP response`,
+        error
+      );
+    else throw error;
+  }
   if (retain)
     await save(
       path.join(evidence, `${evidenceNumber}-${id}.json`),
@@ -253,22 +278,37 @@ async function operation(id, input = {}, retain = true) {
       secrets
     );
   if (!response.ok)
-    throw Object.assign(new Error(`${id}: HTTP ${response.status} (${data.code ?? 'unknown'})`), {
+    throw Object.assign(new Error(`${id}: HTTP ${response.status} (${data?.code ?? 'unknown'})`), {
       status: response.status,
-      code: data.code,
+      code: data?.code,
     });
   return data;
 }
 
 /** Poll only read operations under a finite observation deadline. */
-async function until(name, read, accepts, milliseconds = 120_000) {
+async function until(name, read, accepts, milliseconds = 120_000, outcomeCode) {
   const deadline = Date.now() + milliseconds;
   while (Date.now() < deadline) {
-    const value = await read();
+    const value = await read(deadline);
     if (accepts(value)) return value;
-    await delay(1000);
+    const wait = Math.min(1000, deadline - Date.now());
+    if (wait > 0) await delay(wait);
   }
-  throw Error(`${name} was not observed before its deadline`);
+  const message = `${name} was not observed before its deadline`;
+  if (outcomeCode) throw new GoldenObservationUnknown(outcomeCode, message);
+  throw Error(message);
+}
+
+/** Match only the relevant provider message role and text, without retaining raw history. */
+function providerHasText(messages, role, matches) {
+  return messages.some(
+    ({ role: observedRole, content }) =>
+      observedRole === role &&
+      (typeof content === 'string'
+        ? matches(content)
+        : Array.isArray(content) &&
+          content.some((part) => part.type === 'text' && matches(part.text)))
+  );
 }
 
 /** A real provider endpoint. Tool results, not a scripted answer, prove file access. */
@@ -285,11 +325,27 @@ async function stub(steerGate) {
       let tool;
       let text;
       let toolResult;
+      let providerProof;
       if (phase === 'administration') text = 'Golden path setup ready.';
       else if (phase === 'next-thread') {
-        // Hold real inference open until the live operation settles, not for a fixed delay.
-        steerGate.requested = true;
-        await steerGate.promise;
+        const addressed = providerHasText(body.messages, 'user', (text) =>
+          text.includes(steerGate.promptMarker)
+        );
+        const priorHistory = providerHasText(body.messages, 'assistant', (text) =>
+          ['GOLDEN FIRST OK', 'GOLDEN SECOND OK'].some((reply) => text.includes(reply))
+        );
+        const nativeIntake =
+          addressed &&
+          steerGate.steer.status === 'accepted' &&
+          providerHasText(body.messages, 'user', (text) => text === steerInput);
+        providerProof = { addressed, priorHistory, nativeIntake };
+        if (addressed) {
+          // This prompt marker binds both the held inference and steer read-back to this Turn.
+          steerGate.requested = true;
+          steerGate.priorHistory ||= priorHistory;
+          steerGate.nativeIntake ||= nativeIntake;
+          await steerGate.promise;
+        }
         text = 'GOLDEN NEXT THREAD OK';
       } else {
         const result = body.messages.findLast((message) => message.role === 'tool');
@@ -357,7 +413,7 @@ async function stub(steerGate) {
       }
       await save(
         path.join(evidence, `stub-${randomUUID()}.json`),
-        { phase, tools, tool: tool?.name, toolResult, text },
+        { phase, tools, tool: tool?.name, toolResult, text, providerProof },
         secrets
       );
       response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -618,23 +674,88 @@ function isTerminalTurn(value) {
   return ['completed', 'failed', 'cancelled', 'interrupted'].includes(value.status);
 }
 
+/** Identify transport loss and transient HTTP faults without treating product refusals as retryable. */
+function transientObservationFault(error) {
+  return (
+    error instanceof GoldenObservationUnknown || [408, 429, 502, 503, 504].includes(error.status)
+  );
+}
+
+/** Retry only the same read-only observation, at most twice, inside its original deadline. */
+async function observeRead(id, target, deadline) {
+  let lastFault;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      return await operation(id, target, true, AbortSignal.timeout(Math.min(remaining, 10_000)));
+    } catch (error) {
+      if (!transientObservationFault(error)) throw error;
+      lastFault = error;
+      const wait = Math.min(250 * 2 ** attempt, deadline - Date.now());
+      if (attempt < 2 && wait > 0) await delay(wait);
+    }
+  }
+  throw new GoldenObservationUnknown(
+    'turn_observation_unknown',
+    `${id} observation exhausted`,
+    lastFault
+  );
+}
+
+/** Create one provider gate and its public delivery evidence; it does not start a Turn. */
+function newSteerGate() {
+  return {
+    ...Promise.withResolvers(),
+    requested: false,
+    priorHistory: false,
+    nativeIntake: false,
+    steer: { status: 'not_run', reason: 'next_thread_not_started' },
+  };
+}
+
 /** Send one instruction after the exact Worker reaches model inference and is publicly running. */
-async function steerRunningTurn(turnId, gate) {
-  const target = { ...selector, turnId };
+async function steerRunningTurn(target, gate) {
+  gate.steer.reason = 'steer_gate_not_open';
   try {
     await until(
       'Next Thread running at model inference',
-      () => operation('turn.read', target),
+      (deadline) => observeRead('turn.read', target, deadline),
       (value) => {
+        if (isTerminalTurn(value)) gate.steer.reason = 'turn_ended_before_steer';
         assert.ok(!isTerminalTurn(value), `Next Thread ended as ${value.status} before live steer`);
         return value.status === 'running' && gate.requested;
-      }
+      },
+      120_000,
+      'steer_gate_timeout'
     );
-    const result = await operation('task.steer', {
-      ...target,
-      requestId: randomUUID(),
-      input: steerInput,
-    });
+    if (gate.priorHistory) gate.steer.reason = 'prior_thread_history';
+    assert.ok(!gate.priorHistory, 'The new Thread must not receive prior W1 assistant history');
+    gate.steer = { status: 'unknown', reason: 'steer_acceptance_unverified' };
+    let result;
+    try {
+      result = await operation('task.steer', {
+        ...target,
+        requestId: randomUUID(),
+        input: steerInput,
+      });
+    } catch (error) {
+      // Infra or an explicit unknown result: the POST may have reached the Worker. Never resend it.
+      if (
+        transientObservationFault(error) ||
+        error.status >= 500 ||
+        error.code === 'steer_outcome_unknown'
+      ) {
+        gate.steer.reason = 'steer_outcome_unknown';
+        throw new GoldenObservationUnknown(
+          'steer_outcome_unknown',
+          'Live steer delivery is unknown',
+          error
+        );
+      }
+      if (error.code) gate.steer = { status: 'refused', reason: error.code };
+      throw error;
+    }
     assert.ok(
       result.workspaceId === target.workspaceId &&
         result.threadId === target.threadId &&
@@ -643,7 +764,12 @@ async function steerRunningTurn(turnId, gate) {
         /^it_[a-f0-9-]+$/.test(result.inputItemId),
       'Live steer must be accepted for the exact running Turn and identify its input Item'
     );
+    gate.steer = { status: 'accepted' };
     return result.inputItemId;
+  } catch (error) {
+    if (gate.steer.status === 'not_run' && error instanceof GoldenObservationUnknown)
+      gate.steer.reason = error.code;
+    throw error;
   } finally {
     gate.resolve();
   }
@@ -655,19 +781,28 @@ async function turn(label, expected, steerGate) {
   let input = `Read the existing ${filename} without rewriting it, then answer.`;
   if (label === 'first-turn')
     input = `Write ${filename} with ${marker} in the retained Workspace. Copy that actual file to your admitted default output root and submit it with work_artifact_submit as kind file, media type text/plain and title ${filename}. Wait for its acknowledged Artifact id, then answer.`;
-  else if (label === 'next-thread') input = `Reply with ${expected}.`;
+  else if (label === 'next-thread') {
+    steerGate.promptMarker = `golden-next-${randomUUID()}`;
+    input = `Reply with ${expected}. This request has reference ${steerGate.promptMarker}.`;
+  }
   const admitted = await operation('turn.start', { ...selector, requestId: randomUUID(), input });
-  observedTurns.push({ ...selector, turnId: admitted.id });
-  const steerItemId = steerGate ? await steerRunningTurn(admitted.id, steerGate) : null;
+  const target = { ...selector, turnId: admitted.id };
+  observedTurns.push(target);
+  const steerItemId = steerGate ? await steerRunningTurn(target, steerGate) : null;
   const turn = await until(
     label,
-    () => operation('turn.read', { ...selector, turnId: admitted.id }),
+    (deadline) => observeRead('turn.read', target, deadline),
     isTerminalTurn,
-    180_000
+    180_000,
+    'turn_observation_unknown'
   );
   assert.equal(turn.status, 'completed', `${label} must complete`);
   assert.equal(turn.agentId, 'agent_pi', 'The configured default Worker must execute');
-  const items = await operation('thread.items', { ...selector, limit: 200 });
+  const items = await observeRead(
+    'thread.items',
+    { ...selector, limit: 200 },
+    Date.now() + 120_000
+  );
   assert.equal(items.nextCursor, null, 'The complete small Thread must be observed');
   if (steerItemId)
     assert.ok(
@@ -680,6 +815,16 @@ async function turn(label, expected, steerGate) {
       ),
       'The same Turn must retain the exact accepted steer input'
     );
+  if (steerGate) {
+    assert.ok(
+      !steerGate.priorHistory,
+      'The new Thread must not receive prior W1 assistant history'
+    );
+    assert.ok(
+      steerGate.nativeIntake,
+      'Native inference must show the steer input on the same Turn'
+    );
+  }
   assert.ok(
     items.items.some(
       (item) =>
@@ -856,9 +1001,15 @@ try {
   ]);
 }
 
-/** Prove the fresh path and then real retained association reuse across both process restarts. */
+/** Retain delivery and native intake separately, including when the witness fails. */
+async function saveResult(steerGate, result) {
+  const steer = { ...steerGate.steer, nativeIntake: steerGate.nativeIntake };
+  await save(path.join(evidence, 'result.json'), { ...result, steer }, secrets);
+}
+
+/** Prove fresh work, association continuity across restart, and a new Thread with live steer. */
 async function run() {
-  const steerGate = { requested: false, ...Promise.withResolvers() };
+  const steerGate = newSteerGate();
   const server = await stub(steerGate);
   let failure;
   try {
@@ -930,14 +1081,16 @@ async function run() {
     selector = await newThread(w1.workspaceId, 'Next Persistent Worker Thread');
     assert.notEqual(selector.threadId, w1.threadId, 'W1 must contain a distinct second Thread');
     await turn('next-thread', 'GOLDEN NEXT THREAD OK', steerGate);
-    await save(
-      path.join(evidence, 'result.json'),
-      { status: 'passed', before: before[0].storageRef, after: after[0].storageRef },
-      secrets
-    );
+    await saveResult(steerGate, {
+      status: 'passed',
+      before: before[0].storageRef,
+      after: after[0].storageRef,
+    });
   } catch (error) {
     failure = error;
-    await save(path.join(evidence, 'failure.json'), { phase, error: error.message }, secrets);
+    const facts = { phase, error: error.message, code: error.code };
+    await saveResult(steerGate, { status: 'failed', ...facts });
+    await save(path.join(evidence, 'failure.json'), { ...facts, steer: steerGate.steer }, secrets);
   } finally {
     steerGate.resolve();
     if (bearer) {
@@ -1144,7 +1297,8 @@ async function selfCheck() {
   let fileBytes = marker;
   let steered = false;
   let steerCalls = 0;
-  let refuseSteer = false;
+  let steerFault;
+  let readFaults = 0;
   const steerItemId = 'it_00000000-0000-7000-8000-000000000004';
   globalThis.fetch = async (url, init) => {
     const id = new URL(url).pathname.split('/').at(-1);
@@ -1159,6 +1313,11 @@ async function selfCheck() {
       assert.equal(new Headers(init.headers).get('x-openkit-request-id'), input.requestId);
       data = { id: 'fixture-turn' };
     } else if (id === 'turn.read') {
+      assert.deepEqual(input, { ...selector, turnId: 'fixture-turn' });
+      if (readFaults > 0) {
+        readFaults--;
+        return new Response('proxy unavailable', { status: 503 });
+      }
       data = { id: 'fixture-turn', status, agentId: 'agent_pi' };
     } else if (id === 'task.steer') {
       steerCalls++;
@@ -1169,7 +1328,9 @@ async function selfCheck() {
         requestId: new Headers(init.headers).get('x-openkit-request-id'),
         input: steerInput,
       });
-      if (refuseSteer) return Response.json({ code: 'steer_unsupported' }, { status: 409 });
+      if (steerFault === 'refused')
+        return Response.json({ code: 'steer_unsupported' }, { status: 409 });
+      if (steerFault === 'lost') throw new TypeError('fixture lost response');
       steered = true;
       status = 'completed';
       data = {
@@ -1238,24 +1399,39 @@ async function selfCheck() {
     );
     text = 'GOLDEN NEXT THREAD OK';
     status = 'running';
-    await turn('next-thread', text, { requested: true, ...Promise.withResolvers() });
-    assert.equal(steerCalls, 1, 'Live steer must make exactly one request');
+    readFaults = 1;
+    await turn('next-thread', text, { ...newSteerGate(), requested: true, nativeIntake: true });
+    assert.equal(steerCalls, 1, 'Live steer must make exactly one request after a recovered read');
     status = 'failed';
     await assert.rejects(
-      turn('next-thread', text, { requested: false, ...Promise.withResolvers() }),
+      turn('next-thread', text, newSteerGate()),
       /ended as failed before live steer/
     );
     assert.equal(steerCalls, 1, 'A failed Turn must not reach live steer');
     status = 'running';
-    refuseSteer = true;
+    readFaults = 4;
+    const exhausted = newSteerGate();
+    await assert.rejects(turn('next-thread', text, exhausted), {
+      code: 'turn_observation_unknown',
+    });
+    assert.equal(readFaults, 1, 'The same read gets at most three attempts');
+    assert.deepEqual(exhausted.steer, { status: 'not_run', reason: 'turn_observation_unknown' });
+    assert.equal(steerCalls, 1, 'Read exhaustion must not send steer');
+    readFaults = 0;
+    steerFault = 'refused';
     await assert.rejects(
-      turn('next-thread', text, { requested: true, ...Promise.withResolvers() }),
+      turn('next-thread', text, { ...newSteerGate(), requested: true }),
       /HTTP 409 \(steer_unsupported\)/
     );
     assert.equal(steerCalls, 2, 'An unexpected refusal must fail, not retry');
+    steerFault = 'lost';
+    const lost = { ...newSteerGate(), requested: true };
+    await assert.rejects(turn('next-thread', text, lost), { code: 'steer_outcome_unknown' });
+    assert.equal(steerCalls, 3, 'An unknown delivery must not resend steer');
+    assert.deepEqual(lost.steer, { status: 'unknown', reason: 'steer_outcome_unknown' });
 
     // Exercise the actual SSE script against synthetic native tool results, without a product process.
-    const gate = { requested: false, ...Promise.withResolvers() };
+    const gate = newSteerGate();
     const provider = await stub(gate);
     try {
       const tools = ['write', 'read', 'bash', 'mcp__openkit_work__work_artifact_submit'].map(
@@ -1268,7 +1444,7 @@ async function selfCheck() {
           },
         })
       );
-      const ask = async (content) => {
+      const ask = async (content, messages = content ? [{ role: 'tool', content }] : []) => {
         const response = await realFetch(
           `http://127.0.0.1:${provider.address().port}/v1/chat/completions`,
           {
@@ -1277,7 +1453,7 @@ async function selfCheck() {
             body: JSON.stringify({
               model: 'fixture',
               tools,
-              messages: content ? [{ role: 'tool', content }] : [],
+              messages,
             }),
           }
         );
@@ -1296,17 +1472,23 @@ async function selfCheck() {
       assert.ok((await ask(null)).includes('read'));
       assert.ok((await ask(marker)).includes('GOLDEN SECOND OK'));
       phase = 'next-thread';
-      const held = ask(null);
+      gate.promptMarker = 'fixture-next-thread';
+      const messages = [{ role: 'user', content: [{ type: 'text', text: gate.promptMarker }] }];
+      const held = ask(null, messages);
       await until('fixture inference gate', () => gate.requested, Boolean, 3000);
+      assert.equal(gate.nativeIntake, false, 'The held request does not yet contain steer');
+      gate.steer = { status: 'accepted' };
       gate.resolve();
       assert.ok((await held).includes('GOLDEN NEXT THREAD OK'));
+      await ask(null, [...messages, { role: 'user', content: steerInput }]);
+      assert.equal(gate.nativeIntake, true, 'The same prompt history shows the native steer input');
     } finally {
       gate.resolve();
       await new Promise((resolve) => provider.close(resolve));
     }
     await scan(evidence, secrets);
     console.log(
-      'Golden path oracle self-check PASS: success, failed Turn, wrong reply, wrong file bytes, timeout, single live steer, unexpected refusal, second-Thread reply'
+      'Golden path oracle self-check PASS: Turn and Artifact controls, bounded same-Turn reads, distinct not-run/refused/unknown steer, native intake'
     );
   } finally {
     globalThis.fetch = realFetch;
