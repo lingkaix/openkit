@@ -91,35 +91,45 @@ export function findingsFromOsvSource(source, { artifact, location, knownCves, d
               ? 'H'
               : 'N';
       let hasFix = false;
-      let allAdvisoriesReportNoFix = true;
+      let hasUpperBound = false;
+      let allAdvisoriesOpenFromZero = true;
       for (const id of ids) {
         covered.add(id);
         const vuln = byId.get(id);
         if (!Array.isArray(vuln.affected)) refuse();
-        let hasOpenRange = false;
+        let hasOpenFromZero = false;
         for (const affected of vuln.affected) {
           if (affected.package?.name !== pkg.name || affected.package?.ecosystem !== pkg.ecosystem)
             continue;
           for (const range of affected.ranges ?? []) {
             if (!Array.isArray(range.events)) refuse();
-            if (range.events.some((event) => typeof event.fixed === 'string' && event.fixed.trim()))
-              hasFix = true;
-            // A single introduction in an ECOSYSTEM range explicitly covers all later versions.
-            // A versions list, a bounded range, or another package's range does not prove no fix.
+            for (const event of range.events) {
+              object(event);
+              if (typeof event.fixed === 'string' && event.fixed.trim()) hasFix = true;
+              if (
+                Object.hasOwn(event, 'fixed') ||
+                Object.hasOwn(event, 'last_affected') ||
+                Object.hasOwn(event, 'limit')
+              )
+                hasUpperBound = true;
+            }
+            // OSV's zero sentinel covers every installed version. A later introduction may
+            // describe a different interval than the version matched by the scanner.
             const first = range.events[0];
             if (
               range.type === 'ECOSYSTEM' &&
               range.events.length === 1 &&
-              typeof first?.introduced === 'string' &&
-              first.introduced.trim() &&
+              first?.introduced === '0' &&
               Object.keys(first).length === 1
             )
-              hasOpenRange = true;
+              hasOpenFromZero = true;
           }
         }
-        allAdvisoriesReportNoFix &&= hasOpenRange;
+        allAdvisoriesOpenFromZero &&= hasOpenFromZero;
       }
-      const fixAvailable = hasFix ? true : allAdvisoriesReportNoFix ? false : undefined;
+      let fixAvailable;
+      if (hasFix) fixAvailable = true;
+      else if (allAdvisoriesOpenFromZero && !hasUpperBound) fixAvailable = false;
       findings.push({
         id: ids[0],
         artifact,

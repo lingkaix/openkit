@@ -447,24 +447,56 @@ if (process.argv[2] === '--version') {
         assert.match(record, /Recorded upstream advisory ids \(no fix reported; not clearance\)/u);
         for (const id of upstream.advisoryIds) assert.ok(record.includes(JSON.stringify(id)));
 
-        // Native OSV observation: the exact installed Debian version is affected; no range or fix is reported.
-        const [versionsOnly] = scan({
-          ...source({
-            ...fixture,
-            packageName: 'adduser',
-            packagePurl: 'pkg:deb/debian/adduser@3.134?arch=all&distro=bookworm',
-            version: '3.134',
-            versionsOnly: true,
-          }),
-          source: os.source,
-        });
-        assert.equal(versionsOnly.class, aliases.length ? 'K' : 'C');
-        assert.equal(versionsOnly.upstream, true);
-        assert.throws(
-          () => assertReleaseFindingGate({ ...gate, findings: [versionsOnly] }),
-          /gate refused/u
-        );
-        assert.equal(versionsOnly.fixAvailable, undefined);
+        const open = [{ introduced: '0' }];
+        const fixed = [{ introduced: '0' }, { fixed: '3.135' }];
+        const bounded = [{ introduced: '0' }, { last_affected: '3.134' }];
+        const later = [{ introduced: '3.150' }];
+        const cases = [
+          { name: 'versions only' },
+          { name: 'enumerated installed version plus later introduction', ranges: [later] },
+          { name: 'open from zero', ranges: [open], expectedFix: false },
+          { name: 'fixed range', ranges: [fixed], expectedFix: true },
+          { name: 'last affected range', ranges: [bounded] },
+          { name: 'two ranges, one fixed', ranges: [open, fixed], expectedFix: true },
+          { name: 'open from zero plus a last-affected range', ranges: [open, bounded] },
+          { name: 'intervening unaffected version', ranges: [bounded, later], gap: true },
+        ];
+        for (const { name, ranges, expectedFix, gap } of cases) {
+          const version = gap ? '3.135' : '3.134';
+          const report = {
+            ...source({
+              ...fixture,
+              packageName: 'adduser',
+              packagePurl: `pkg:deb/debian/adduser@${version}?arch=all&distro=bookworm`,
+              version,
+              versionsOnly: true,
+            }),
+            source: os.source,
+          };
+          const [entry] = report.packages;
+          const [affected] = entry.vulnerabilities[0].affected;
+          if (gap) {
+            affected.versions = ['3.134'];
+            // The native scanner inventories an unaffected version without a match.
+            const inventory = { ...entry, vulnerabilities: [], groups: [] };
+            assert.deepEqual(scan({ ...report, packages: [inventory] }), []);
+            // An injected match for this gap must still not get record-only.
+          }
+          if (ranges) affected.ranges = ranges.map((events) => ({ type: 'ECOSYSTEM', events }));
+          const [finding] = scan(report);
+          const cls = aliases.length ? 'K' : 'C';
+          const label = `${platform} ${cls}: ${name}`;
+          assert.equal(finding.class, cls, label);
+          assert.equal(finding.upstream, true, label);
+          const decision = { ...gate, findings: [finding] };
+          if (expectedFix === false) {
+            assert.deepEqual(assertReleaseFindingGate(decision), [], label);
+            assert.match(releaseFindingRecord(decision), /Recorded upstream advisory ids/u, label);
+          } else {
+            assert.throws(() => assertReleaseFindingGate(decision), /gate refused/u, label);
+          }
+          assert.equal(finding.fixAvailable, expectedFix, label);
+        }
 
         for (const findings of [
           scan({ ...source({ ...fixture, fixed: true }), source: os.source }),
