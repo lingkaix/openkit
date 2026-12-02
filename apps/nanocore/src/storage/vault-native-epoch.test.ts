@@ -153,9 +153,33 @@ it('reuses the applied physical fence on a newer transport generation without gr
           isDeepStrictEqual(selected, original)
         )
       )();
+    function expectWriterRefused(phase: string) {
+      expect(
+        () =>
+          db.sqlite.transaction(() =>
+            applyControlVault(db, {
+              kind: 'reference-writer',
+              record: {
+                action: 'delegate',
+                referenceId,
+                receiptId: 'late-holder',
+                expectedVersion: 1,
+                expectedGeneration: 0,
+                placement: newer,
+              },
+            })
+          )(),
+        `The same physical Epoch cannot authorize a writer ${phase}`
+      ).toThrow('Credential family is busy.');
+      expect(vaultCredentialWriterOf(requireVaultReference(db, referenceId))).toMatchObject({
+        mode: 'core',
+        generation: 0,
+      });
+    }
     const initial = reserve(placement);
     if (initial.state !== 'settled')
       throw new Error('The initial original retirement must reserve.');
+    expectWriterRefused('as soon as its restriction is reserved');
     const first = db.sqlite.transaction(() =>
       fenceNanoHostEpochInDb(db, initial.receipt, true, (selected) =>
         isDeepStrictEqual(selected, initial.receipt)
@@ -170,27 +194,7 @@ it('reuses the applied physical fence on a newer transport generation without gr
     expect(
       readNanoHostEpochFenceRecord(db, storageRequestId(vaultEpochFenceOccurrence(newer)))
     ).toEqual({ state: 'absent' });
-    expect(
-      () =>
-        db.sqlite.transaction(() =>
-          applyControlVault(db, {
-            kind: 'reference-writer',
-            record: {
-              action: 'delegate',
-              referenceId,
-              receiptId: 'late-holder',
-              expectedVersion: 1,
-              expectedGeneration: 0,
-              placement: newer,
-            },
-          })
-        )(),
-      'The same physical Epoch still cannot authorize a writer'
-    ).toThrow('Credential family is busy.');
-    expect(vaultCredentialWriterOf(requireVaultReference(db, referenceId))).toMatchObject({
-      mode: 'core',
-      generation: 0,
-    });
+    expectWriterRefused('after the original receipt is replayed');
   } finally {
     db.sqlite.close();
     rmSync(root, { recursive: true, force: true });

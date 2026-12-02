@@ -704,6 +704,12 @@ const bootResult = await runBootPhases({
           recoveryCoreDb,
           recoveryInput
         );
+        if (nanoHostStorage.state === 'ready') {
+          // Owner or readback unavailability keeps the original claim charged for the next wake.
+          await recoveryRuntime.executionReconciler.classifyStrandedClosesAtBoot().catch(() => {
+            console.warn('Stranded NanoHost placement classification requires recovery.');
+          });
+        }
         const reconnects = readNanoHostRestartCensus(recoveryCoreDb, nanoHostStorage);
         if (reconnects.state === 'ready') {
           const pending = new Map(reconnects.value.map(({ grant }) => [grant.inputRef, grant]));

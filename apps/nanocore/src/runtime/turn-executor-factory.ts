@@ -776,10 +776,13 @@ function createNanoHostWorkerLifecycleRuntime(
       ? { nanoHost: createNanoHostCoreReads({ read: readNanoHostEnvironment }) }
       : {}),
     advanceIdleCleanup,
-    advanceStrandedClose: (binding) =>
+    advanceStrandedClose: (binding, classifyOnly) =>
       strandedCloseRecovery
-        ? backend.advanceStrandedClose(binding, strandedCloseRecovery, (turnId) =>
-            turnExecutor.isTurnExecutionActive(turnId)
+        ? backend.advanceStrandedClose(
+            binding,
+            strandedCloseRecovery,
+            (turnId) => turnExecutor.isTurnExecutionActive(turnId),
+            classifyOnly
           )
         : Promise.resolve(false),
   });
@@ -4369,11 +4372,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
   }
 
-  /** Closes a lost terminal close under the applied original Epoch fence, without physical replay. */
+  /** Classifies a lost terminal close at Boot, or advances it under the applied original Epoch fence. */
   public async advanceStrandedClose(
     binding: string,
     recovery: AdmittedNanoHostAttemptRecovery,
-    isTurnExecutionActive: (turnId: string) => boolean
+    isTurnExecutionActive: (turnId: string) => boolean,
+    classifyOnly?: true
   ): Promise<boolean> {
     const selected = this.readNanoHost((native) => {
       const close = native.sqlite
@@ -4395,17 +4399,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (!placement) return null;
       const target = getNanoHostRuntimeTarget(native, placement.runtimeTargetId);
       if (
-        !target?.ready ||
-        !target.freshEmpty ||
-        !target.predecessorFenced ||
-        !target.physicalEpoch ||
-        target.physicalEpoch === placement.originHostEpochId ||
-        !hasAppliedOriginalEpochFence(
-          this.coreDb,
-          native.sqlite,
-          target,
-          placement.originHostEpochId
-        )
+        !target ||
+        (!classifyOnly &&
+          (!target.ready ||
+            !target.freshEmpty ||
+            !target.predecessorFenced ||
+            !target.physicalEpoch ||
+            target.physicalEpoch === placement.originHostEpochId ||
+            !hasAppliedOriginalEpochFence(
+              this.coreDb,
+              native.sqlite,
+              target,
+              placement.originHostEpochId
+            )))
       )
         return null;
       const anchors = readNanoHostWorkspaceCaptureAnchors(native, binding);
@@ -4437,9 +4443,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         target: { ...target, physicalEpoch: target.physicalEpoch },
       };
     });
-    if (!selected || !this.sessionDispatch) return false;
+    if (classifyOnly) return selected !== null;
+    if (!selected?.target.physicalEpoch || !this.sessionDispatch) return false;
     // A Native ready row can precede the authenticated connection's published acknowledgement.
-    const readiness = this.sessionDispatch.readAcceptedProviderReadiness(selected.target);
+    const readiness = this.sessionDispatch.readAcceptedProviderReadiness({
+      ...selected.target,
+      physicalEpoch: selected.target.physicalEpoch,
+    });
     await this.assertWorkspaceCaptureSettled(binding, true);
     readiness.assertCurrent();
     if (

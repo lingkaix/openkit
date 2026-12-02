@@ -108,6 +108,7 @@ export function readConsumedIdleDelete(
 export class ExecutionReconciler {
   private active: Promise<void> | undefined;
   private invalidated = true;
+  private wakeRevision = 0;
   private stopped = false;
 
   /** Uses the owning connection and physical lifecycle; it creates no timer, transport or queue. */
@@ -116,15 +117,44 @@ export class ExecutionReconciler {
       readonly coreDb: CoreDb;
       readonly nanoHost?: NanoHostCoreReads;
       readonly advanceIdleCleanup: (selection: IdleCleanupSelection) => Promise<void>;
-      readonly advanceStrandedClose?: (binding: string) => Promise<boolean>;
+      readonly advanceStrandedClose?: (binding: string, classifyOnly?: true) => Promise<boolean>;
     }
   ) {}
 
   /** Records a committed change without joining the physical result consumer that made it. */
   wake(): void {
     if (this.stopped) return;
+    this.wakeRevision += 1;
     this.invalidated = true;
     void this.runOnce().catch(() => logRecoveryMaintenanceFailure('native'));
+  }
+
+  /** Classifies held closes before admission. The next authenticated wake rereads the retained claims. */
+  async classifyStrandedClosesAtBoot(): Promise<readonly string[]> {
+    const { coreDb, nanoHost, advanceStrandedClose } = this.input;
+    if (!nanoHost || !advanceStrandedClose) return [];
+    let candidates: string[];
+    let revision: number;
+    do {
+      candidates = [];
+      revision = this.wakeRevision;
+      let cursor: string | null = null;
+      do {
+        const page: ReturnType<typeof listExecutionCandidates> = listExecutionCandidates(
+          coreDb,
+          cursor,
+          nanoHost
+        );
+        for (const binding of page.unmarked) {
+          if (this.stopped) return [];
+          if (await advanceStrandedClose(binding, true)) candidates.push(binding);
+        }
+        cursor = page.next;
+        if (cursor !== null) await scheduler.yield();
+      } while (cursor !== null && !this.stopped);
+    } while (revision !== this.wakeRevision && !this.stopped);
+    if (candidates.length > 0) this.invalidated = true;
+    return candidates;
   }
 
   /** Pages current residents; commits during the pass force rediscovery from its first key. */

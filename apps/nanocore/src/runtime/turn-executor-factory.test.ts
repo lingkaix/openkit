@@ -3921,6 +3921,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
           readRuntimeConfig: () => config, nanoHostSessionDispatch: dispatch,
         }, previous.outside);
         const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+        const { transitionTestNativeRuntimeTarget } = await import('../test-support/native-environment.js');
+        const fenced = await transitionTestNativeRuntimeTarget(coreDb, { kind: 'restart', observedAt: new Date().toISOString() });
+        expect(fenced).toMatchObject({ ready: false, physicalEpoch: null });
+        expect(countEpochReceipts()).toBe(1);
         const runtime = native.runtime;
         const bootRecovery = bindBootNanoHostAttemptRecovery(owner, {
           coreDb, reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
@@ -3936,6 +3940,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
           isTurnExecutionActive: runtime.isTurnExecutionActive,
           projectRecoveredTurn: async () => { throw new Error('Cold classification cannot publish the original final.'); },
         });
+        await expect(runtime.executionReconciler.classifyStrandedClosesAtBoot()).resolves.toEqual([original.currentSandboxBindingRef]);
         installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, volumes, {
           afterCreatePoll: async (request) => observeCreate(request),
         });
@@ -3950,7 +3955,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         physical = same.connection;
         const { readProvedNanoHostPredecessorEpoch } = await import('../storage/nanohost-epoch-invalidation-native.js');
         expect(readAdmittedTestNanoHost(coreDb, (sqlite) => readProvedNanoHostPredecessorEpoch(sqlite, target.targetId))).toBeNull();
-        expect(countEpochReceipts()).toBe(1);
+        expect(countEpochReceipts(), 'Same-Epoch readiness must not create a new Vault receipt').toBe(1);
       }
       expect(attachment.attachment).not.toBeNull();
       const readClaim = () => readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
@@ -4175,6 +4180,14 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       if (scenario === 'same Epoch reconnect refusal') {
         const reconnectSame = await reconnect(placement.originHostEpochId);
         expect(reconnectSame.connectionGeneration).toBeGreaterThan(target.connectionGeneration);
+        const countApplied = () => coreDb.sqlite.prepare(`SELECT count(*) FROM idempotency_requests
+          WHERE command_name='fence-vault-epoch' AND json_extract(response_json,'$.disposition')='applied'`).pluck().get();
+        expect(countApplied()).toBe(1);
+        const repeated = await reconnect(placement.originHostEpochId);
+        expect(repeated.connectionGeneration).toBe(reconnectSame.connectionGeneration + 1);
+        expect(countApplied(), 'A reconnect to an already restricted Epoch cannot mint another receipt').toBe(1);
+        const { readProvedNanoHostPredecessorEpoch } = await import('../storage/nanohost-epoch-invalidation-native.js');
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) => readProvedNanoHostPredecessorEpoch(sqlite, target.targetId))).toBeNull();
         expect(readAbsence).toThrow('Placement writer absence requires the exact consumed physical Delete.');
         expect(readProjectAStorage()).toContainEqual(original);
         expect(retained.attachment).toMatchObject({ generation: placement.writerGeneration });

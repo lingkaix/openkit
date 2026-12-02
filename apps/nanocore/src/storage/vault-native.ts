@@ -37,6 +37,7 @@ import {
   insertNanoHostEpochFenceReservation,
   inspectNanoHostEpochFenceReceipt,
   readNanoHostEpochFenceRecord,
+  readPriorVaultEpochRestriction,
   recordControlCommandRequestRecordInDb,
   vaultEpochFenceOccurrence,
   vaultEpochMayAuthorizeWriter,
@@ -950,8 +951,15 @@ export function reserveVaultEpochFenceInDb(
   } catch {
     return { state: 'unknown' };
   }
-  if (!holders || holders.length > 4096 || !vaultEpochMayAuthorizeWriter(db, placement))
-    return { state: 'unknown' };
+  if (!holders || holders.length > 4096) return { state: 'unknown' };
+  // A restriction cannot require the authority that it removes. A previously applied
+  // physical fence can cover a later transport generation only if no new holder exists.
+  const prior = readPriorVaultEpochRestriction(db, placement);
+  if (prior.state === 'unknown') return { state: 'unknown' };
+  if (prior.state === 'settled')
+    return holders.length === 0
+      ? { state: 'settled', receipt: prior.receipt.intent }
+      : { state: 'unknown' };
   const target = {
     runtimeTargetId: placement.runtimeTargetId,
     physicalEpoch: placement.physicalEpoch,

@@ -179,6 +179,41 @@ function assertRetiringTarget(
     throw new RuntimeTargetRefusal('NanoHost epoch retirement contradicts the current target.');
 }
 
+/** An applied physical restriction also covers a later connection in the same Epoch. */
+function reusesAppliedEpochFence(
+  fence: ReturnType<typeof readEpochFence>,
+  placement: NanoHostEpochPlacement
+): boolean {
+  return (
+    fence?.receipt?.disposition === 'applied' &&
+    isDeepStrictEqual(fence.placement, { ...placement, generation: fence.placement.generation }) &&
+    Number(fence.placement.generation) < Number(placement.generation)
+  );
+}
+
+/** The last ready acknowledgement identifies a newer transport close interrupted before its ACK. */
+function pendingRepeatRetirement(target: EpochTargetRow, fence: ReturnType<typeof readEpochFence>) {
+  const last = fence?.lastTransition?.result;
+  if (
+    target.ready ||
+    target.physicalEpoch !== null ||
+    !last?.ready ||
+    !last.physicalEpoch ||
+    last.targetId !== target.targetId ||
+    last.identityId !== target.identityId ||
+    last.deploymentId !== target.deploymentId ||
+    last.connectionGeneration !== target.generation
+  )
+    return null;
+  const original = {
+    deploymentId: target.deploymentId,
+    runtimeTargetId: target.targetId,
+    physicalEpoch: last.physicalEpoch,
+    generation: String(target.generation),
+  };
+  return reusesAppliedEpochFence(fence, original) ? original : null;
+}
+
 function readRetirement(
   target: EpochTargetRow | undefined,
   input: ControlRuntimeTargetInput,
@@ -219,7 +254,7 @@ function readRetirement(
     return fence.placement;
   }
   if (!target.ready && !target.freshEmpty && target.physicalEpoch === null)
-    return fence?.placement ?? null;
+    return pendingRepeatRetirement(target, fence) ?? fence?.placement ?? null;
   if (!target.ready || !target.freshEmpty || target.physicalEpoch === null)
     throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness facts conflict.');
   return epochPlacement.parse({
@@ -308,10 +343,11 @@ export function verifyNanoHostRetiringPlacement(
 ): boolean {
   const target = readTarget(sqlite, placement.runtimeTargetId);
   const fence = readEpochFence(target?.epochFence);
+  if (!target || !fence) return false;
   if (
-    !fence ||
-    fence.receipt?.disposition === 'applied' ||
-    !isDeepStrictEqual(fence.placement, placement)
+    fence.receipt?.disposition === 'applied'
+      ? !isDeepStrictEqual(pendingRepeatRetirement(target, fence), placement)
+      : !isDeepStrictEqual(fence.placement, placement)
   )
     return false;
   assertRetiringTarget(target, placement);
@@ -338,7 +374,7 @@ export function hasAcknowledgedNanoHostClosedPlacement(
   const fence = readEpochFence(readTarget(sqlite, target.targetId)?.epochFence);
   return (
     fence?.receipt?.disposition === 'applied' &&
-    isDeepStrictEqual(fence.placement, placement) &&
+    (isDeepStrictEqual(fence.placement, placement) || reusesAppliedEpochFence(fence, placement)) &&
     isDeepStrictEqual(fence.lastTransition?.result, target)
   );
 }
@@ -371,7 +407,11 @@ export function beginNanoHostEpochRetirement(
     throw new RuntimeTargetRefusal('NanoHost epoch retirement has no exact target generation.');
 
   const previous = readRetainedTargetState(target.epochFence);
-  if (previous?.placement && isDeepStrictEqual(previous.placement, placement)) {
+  const previousFence = readEpochFence(target.epochFence);
+  if (
+    isDeepStrictEqual(previous?.placement, placement) ||
+    isDeepStrictEqual(pendingRepeatRetirement(target, previousFence), placement)
+  ) {
     assertRetiringTarget(target, placement);
     return;
   }
@@ -385,13 +425,16 @@ export function beginNanoHostEpochRetirement(
   )
     throw new RuntimeTargetRefusal('NanoHost epoch retirement conflicts with the current target.');
 
-  const fence = {
-    schemaVersion: 1,
-    placement,
-    intent: null,
-    receipt: null,
-    lastTransition: previous?.lastTransition,
-  };
+  // Close transport readiness for the new generation without replacing an applied physical fence.
+  const fence = reusesAppliedEpochFence(previousFence, placement)
+    ? previousFence
+    : {
+        schemaVersion: 1,
+        placement,
+        intent: null,
+        receipt: null,
+        lastTransition: previous?.lastTransition,
+      };
   const changed = sqlite
     .prepare(
       `UPDATE nanohost_runtime_targets SET ready = 0, fresh_empty = 0, physical_epoch = NULL,
@@ -474,7 +517,10 @@ export function readPendingNanoHostEpochRetirement(
   sqlite: Database.Database
 ): NanoHostEpochPlacement | null {
   const fence = readCurrentEpochFence(sqlite);
-  return fence && fence.receipt?.disposition !== 'applied' ? fence.placement : null;
+  if (!fence) return null;
+  if (fence.receipt?.disposition !== 'applied') return fence.placement;
+  const target = readTarget(sqlite, fence.placement.runtimeTargetId);
+  return target ? pendingRepeatRetirement(target, fence) : null;
 }
 
 /** Records the deciding receipt exactly once against the staged native generation. */
@@ -534,7 +580,17 @@ export function applyNanoHostRuntimeTargetMutation(
   if (outcome) return outcome;
 
   const fence = retained?.placement ?? null;
-  const expectedFence = original.retirement ?? original.predecessor?.fence ?? null;
+  const repeat =
+    target &&
+    original.retirement &&
+    isDeepStrictEqual(
+      pendingRepeatRetirement(target, readEpochFence(target.epochFence)),
+      original.retirement
+    );
+  const expectedFence =
+    (repeat ? original.predecessor?.fence : original.retirement) ??
+    original.predecessor?.fence ??
+    null;
   if (!matchesTransitionPredecessor(original, target) || !isDeepStrictEqual(fence, expectedFence)) {
     return recoveryRequired;
   }

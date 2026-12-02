@@ -123,9 +123,22 @@ export async function prepareNanoHostEpochInvalidation(
   if (retiring.state !== 'ready') return retiring;
   const reserved = await reserveHolderIntent(placement);
   if (reserved.state !== 'ready') return reserved;
-  if (!reserved.value || !matchesOriginalEpochIntent(reserved.value, occurrence, placement))
+  if (!reserved.value)
     return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
-  return { state: 'ready', value: reserved.value };
+  const retained = epochPlacementOfIntent(reserved.value);
+  const repeatsRestriction =
+    Number(retained.generation) < Number(placement.generation) &&
+    isDeepStrictEqual(retained, { ...placement, generation: retained.generation }) &&
+    matchesOriginalEpochIntent(reserved.value, vaultEpochFenceOccurrence(retained), retained);
+  if (repeatsRestriction) {
+    const previous = await store.readEpochInvalidation(reserved.value.requestId);
+    if (previous.state !== 'ready') return previous;
+    if (isDeepStrictEqual(previous.value, reserved.value))
+      return { state: 'ready', value: reserved.value };
+  } else if (matchesOriginalEpochIntent(reserved.value, occurrence, placement)) {
+    return { state: 'ready', value: reserved.value };
+  }
+  return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
 }
 
 function matchesOriginalEpochIntent(

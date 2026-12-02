@@ -4,7 +4,7 @@ The [storage guide](src/storage/README.md) distinguishes the v0.2 retained SQL v
 
 The private NanoHost recovery decoder preserves canonical Host epochs in the original cleanup occurrence and physical receipt, without changing digest request identities or recovery clocks. Run `pnpm --filter @openkit/nanocore exec vitest run src/storage/nanohost-epoch-invalidation.test.ts --maxWorkers=1 -t 'decodes original typed cleanup epochs'` for this decoder regression. Real restart, placement and successor qualification remain open; see the [storage guide](src/storage/README.md).
 
-The stranded-close reconciler uses the original physical Epoch fence and the covering placement release writer. Same-Epoch reconnect does not prove absence. Full Boot-to-successor qualification has a target retirement prerequisite. See [the runtime guide](src/runtime/README.md).
+The stranded-close reconciler uses the original physical Epoch fence and the covering placement release writer. A same-Epoch reconnect does not prove absence, and another transport retirement in an already-restricted Epoch keeps the original Vault receipt. See [the runtime guide](src/runtime/README.md).
 
 NanoHost file import, export, and Workspace collection select the provider address of the original bound Sandbox. The Factory checks that placement again before delivery. This keeps the physical selector separate from the request identity and the retained Workspace correlation. Delete recovery verifies the original address and its consumed result.
 

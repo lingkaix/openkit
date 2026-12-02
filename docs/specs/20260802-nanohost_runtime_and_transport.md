@@ -233,7 +233,7 @@ The shared-epoch premise is falsified if, measured over at least `200` completed
 
 ## Implementation Gaps
 
-- Stranded close recovery - Whole application Boot-to-successor qualification depends on transport retirement after same-Epoch reconnection. The same-Epoch provider positive, independent sibling and first-send race controls, and full real Gateway take-outs remain open - #951
+- Stranded close recovery - Core component tests cover live recovery and Boot classification, preserved physical Epoch on reconnect, distinct readiness, and qualified release before a new Worker Turn. The hosted Boot-to-successor run, qualified same-Epoch provider positive, independent sibling and first-send race controls, and real Gateway take-outs remain open - #951
 - Incarnation provider contract - The incarnation map, one shim start, and the S2-qualified absence proof remain to qualify - #951
 - Active Harness Logins and generic HTTP bearer refresh qualification - Credential carriers, helper/SSH channels, Login exchange and writer/Policy checks exist, but the default App Login handler and delegated refresh runtime projection/collection remain inactive and native qualification is incomplete - #604, #154, #396
 - Off-peak freshness rebuild drains and replaces an idle Sandbox when measured fixed idleness and age thresholds are met with zero active Turns - On main, off-peak freshness rebuild remains disabled pending measured residency thresholds - #174
