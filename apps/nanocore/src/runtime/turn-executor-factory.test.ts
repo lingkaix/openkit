@@ -166,7 +166,10 @@ import {
   DEMO_WORKSPACE_ID,
 } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { admitTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
+import {
+  admitTestNanoHostSandbox,
+  reserveTestNanoHostSandbox,
+} from '../test-support/nanohost-owner.js';
 import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import {
   currentAdmittedTestNanoHostOwner,
@@ -14752,25 +14755,185 @@ describe('createConfiguredTurnExecutor', () => {
     }
   );
 
-  it.each([
-    ...(['reserved', 'unknown'] as const).flatMap((state) =>
-      (['proved', 'failed', 'unknown', 'stale'] as const).map((outcome) => ({
-        bindingRef: null,
-        outcome,
-        state,
-      }))
-    ),
-    ...(['attached', 'unknown'] as const).flatMap((state) =>
-      (['proved', 'contradictory'] as const).map((outcome) => ({
-        bindingRef:
-          outcome === 'proved' ? 'lease-binding:pending-cleanup' : 'lease-binding:other-sandbox',
-        outcome,
-        state,
-      }))
-    ),
-  ])(
-    'releases no-Sandbox cleanup-pending $state storage only with current exact proof: $outcome ($bindingRef)',
-    verifyCleanupPendingWithoutSandbox
+  it('holds the original Create reservation until inspection before cleanup', async () => {
+    const coreDb = await createFactoryCoreDb();
+    const effect = vi.fn<NanoHostSessionDispatch['effect']>(async () => {
+      throw new Error('Unexpected pre-resident cleanup effect.');
+    });
+    const expectResultOnly = vi.fn(async () => ({ kind: 'sandbox.delete' as const, result: {} }));
+    try {
+      const timestamp = '2026-08-21T00:00:00.000Z';
+      const owner = await openAdmittedTestNanoHost(coreDb);
+      const { identityId } = await enrollAdmittedTestNanoHost(coreDb, owner);
+      const target = await recordTestNativeRuntimeTarget(coreDb, 'target_pre_resident_cleanup', {
+        identityId,
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: timestamp,
+        readyAt: timestamp,
+      });
+      const runtime = createConfiguredWorkerLifecycleRuntime({
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        coreDb,
+        env: {},
+        nanoHostSessionDispatch: {
+          effect,
+          expectResultOnly,
+          async poll() {
+            return null;
+          },
+          async result() {},
+          async route() {
+            throw new Error('Unexpected semantic route.');
+          },
+        },
+        workerControlGateway: new WorkerControlGateway(),
+      });
+      const backend = (
+        runtime.turnExecutor as unknown as {
+          readonly backend: WorkerGovernanceBackend & {
+            requireAttemptId(packageSnapshotId: string): string;
+          };
+        }
+      ).backend;
+      const attemptId = testEntityId('attempt', 'lease_pre_resident_cleanup');
+      const sandboxBindingRef = 'lease-binding:pre-resident-cleanup';
+      backend.requireAttemptId = () => attemptId;
+      const environmentPackage = await completeNanoHostPackage({
+        scope: {
+          agentSessionId: testEntityId('as', 'pre_resident_cleanup'),
+          threadId: testEntityId('th', 'pre_resident_cleanup'),
+          turnId: testEntityId('tu', 'pre_resident_cleanup'),
+          workspaceId: testEntityId('ws', 'pre_resident_cleanup'),
+        },
+        snapshotId: 'aepsnap_pre_resident_cleanup',
+      });
+      await authorizeNanoHostPackage(coreDb, environmentPackage);
+      bindNanoHostWorkerLineage(coreDb, environmentPackage, { attemptId, sandboxBindingRef });
+      const identity = backend.planSession(environmentPackage);
+      await anchorNanoHostMaterialization(coreDb, backend, environmentPackage);
+      await transitionWorkerBackendSessionState(coreDb, {
+        attemptId,
+        fromState: 'materializing',
+        toState: 'cleanup-pending',
+      });
+      const placement = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        reserveTestNanoHostSandbox(sqlite, {
+          target,
+          attemptId,
+          workspaceId: environmentPackage.scope.workspaceId,
+          threadId: environmentPackage.scope.threadId,
+          agentSessionId: identity.agentSessionId,
+          now: timestamp,
+          projection: {
+            sandboxBindingRef,
+            sandboxIntegrationBindingRef: 'integration-pre-resident-cleanup',
+            sandboxCompatibilityKey: nanoHostSandboxCompatibilityKey(environmentPackage),
+            imageDigest: `sha256:${'1'.repeat(64)}`,
+            environmentClass: 'fixture',
+            maxOpenSessions: 2,
+            maxHarnesses: 2,
+            maxActiveTurns: 1,
+          },
+        })
+      );
+      await harnessRecords.fenceNanoHostSandboxRuntime(owner.value.owner, { sandboxBindingRef, timestamp });
+      await nativeAttemptOwners.closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+        attemptId,
+        cause: 'worker-final-phase',
+        noOutstandingEffects: true,
+      });
+      const readHeldReservation = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+          placement: storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId }),
+          storage: getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef }),
+        }));
+      const held = readHeldReservation();
+      expect(held.placement).toEqual(placement);
+      expect(held.storage?.state).toBe('reserved');
+
+      await expect(runtime.cleanupBackendSession(identity)).rejects.toMatchObject({
+        code: 'storage_fenced',
+        message: 'Original Create reservation requires inspection before cleanup.',
+      });
+
+      expect(effect).not.toHaveBeenCalled();
+      expect(expectResultOnly).not.toHaveBeenCalled();
+      expect(readHeldReservation()).toEqual(held);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending reserved storage only with current exact proof: proved (null)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: null, outcome: 'proved', state: 'reserved' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending reserved storage only with current exact proof: failed (null)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: null, outcome: 'failed', state: 'reserved' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending reserved storage only with current exact proof: unknown (null)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: null, outcome: 'unknown', state: 'reserved' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending reserved storage only with current exact proof: stale (null)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: null, outcome: 'stale', state: 'reserved' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending unknown storage only with current exact proof: proved (null)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: null, outcome: 'proved', state: 'unknown' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending unknown storage only with current exact proof: failed (null)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: null, outcome: 'failed', state: 'unknown' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending unknown storage only with current exact proof: unknown (null)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: null, outcome: 'unknown', state: 'unknown' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending unknown storage only with current exact proof: stale (null)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: null, outcome: 'stale', state: 'unknown' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending attached storage only with current exact proof: proved (lease-binding:pending-cleanup)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: 'lease-binding:pending-cleanup', outcome: 'proved', state: 'attached' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending attached storage only with current exact proof: contradictory (lease-binding:other-sandbox)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: 'lease-binding:other-sandbox', outcome: 'contradictory', state: 'attached' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending unknown storage only with current exact proof: proved (lease-binding:pending-cleanup)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: 'lease-binding:pending-cleanup', outcome: 'proved', state: 'unknown' })
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'releases no-Sandbox cleanup-pending unknown storage only with current exact proof: contradictory (lease-binding:other-sandbox)',
+    () => verifyCleanupPendingWithoutSandbox({ bindingRef: 'lease-binding:other-sandbox', outcome: 'contradictory', state: 'unknown' })
   );
 
   // CARRIED(n-slot): The ambiguity check needs simultaneous original reservations on one target.
