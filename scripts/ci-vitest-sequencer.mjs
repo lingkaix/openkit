@@ -1,6 +1,7 @@
 /** Balance only NanoCore's CI partitions; execution and collection share this sequencer. */
 import { readFileSync } from 'node:fs';
 import { relative, sep } from 'node:path';
+import { nanoCoreShardCount } from './ci-l0-l2.mjs';
 
 const timings = JSON.parse(readFileSync(new URL('./ci-nanocore-timings.json', import.meta.url)));
 const isolatedTimelineFile = 'src/storage/thread-timeline-activity-budget.test.ts';
@@ -42,7 +43,7 @@ export default class CiVitestSequencer {
   /** Keep the timing oracle alone while collection and execution share the complete discovery union. */
   async shard(files) {
     const { index, count } = this.ctx.config.shard;
-    if (count === 9) {
+    if (count === nanoCoreShardCount) {
       const isolated = files.filter(
         (file) =>
           relative(this.ctx.config.root, file.moduleId).split(sep).join('/') ===

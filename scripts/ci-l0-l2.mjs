@@ -14,6 +14,9 @@ import {
   testOwners,
 } from './release-tests.mjs';
 
+/** NanoCore uses eight weighted shards plus one isolated timing shard because measured two-worker distribution already reaches the largest-file floor; another shard cannot shorten that floor within the twenty-job budget. */
+export const nanoCoreShardCount = 9;
+
 /** Share measured setup work and partition only where the complete runner cost justifies it. */
 export function shardPlan(root = process.cwd()) {
   const owners = testOwners(root);
@@ -46,7 +49,7 @@ export function shardPlan(root = process.cwd()) {
       .filter((owner) => ['@openkit/worker-shim', '@openkit/nanocore'].includes(owner.name))
       .flatMap((owner) => {
         const id = owner.name.replace('@openkit/', '');
-        const count = owner.name === '@openkit/nanocore' ? 9 : 2;
+        const count = owner.name === '@openkit/nanocore' ? nanoCoreShardCount : 2;
         return Array.from({ length: count }, (_, index) => ({
           id: `${id}-${index + 1}`,
           kind: 'coverage',
