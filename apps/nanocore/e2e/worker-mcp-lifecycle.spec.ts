@@ -694,7 +694,7 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(imported.status, 204, responseFailure('reference.import poll', imported));
     const collection = await pollEffect(h2, 'workspace.collect');
     if (collection.status === 200) {
-      collections.push(await settleEmptyWorkspaceCollection(h2, collection));
+      collections.push(await settleEmptyWorkspaceCollection(h2, collection, sandboxId));
       continue;
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
@@ -841,7 +841,7 @@ async function runPublicWorkerMcpTurn(input: {
   await input.delayedAck?.wait(1);
   const artifact =
     expectedMcpCalls === 1
-      ? submitWorkerArtifact(h2, capabilityToken, lineage.agentSessionId)
+      ? submitWorkerArtifact(h2, capabilityToken, lineage.agentSessionId, sandboxId)
       : undefined;
   void artifact?.catch(() => undefined);
   const result = settleHarness(h2, integrationBindingRef, started, {
@@ -970,6 +970,7 @@ async function runPublicWorkerMcpTurn(input: {
     const exported = await pollEffect(h2, 'file.export');
     if (exported.status === 200) {
       const command = parseJson(exported, 'file.export command');
+      assert.equal(command.sandboxId, sandboxId, 'Terminal export must name the original Sandbox.');
       exports.push({ presence: command.presence, relativePath: command.relativePath });
       if (command.relativePath.endsWith('/runtime/observations/5.jsonl')) {
         await settleFileExport(h2, command, observationSource);
@@ -990,7 +991,7 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(exported.status, 204, responseFailure('file.export poll', exported));
     const collection = await pollEffect(h2, 'workspace.collect');
     if (collection.status === 200) {
-      collections.push(await settleEmptyWorkspaceCollection(h2, collection));
+      collections.push(await settleEmptyWorkspaceCollection(h2, collection, sandboxId));
       continue;
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
@@ -1313,7 +1314,8 @@ async function startInferenceProvider() {
 async function submitWorkerArtifact(
   h2: ClientHttp2Session,
   capabilityToken: string,
-  agentSessionId: string
+  agentSessionId: string,
+  sandboxId: string
 ): Promise<string> {
   const client = new Client({ name: 'openkit-public-work-l3', version: '1.0.0' });
   try {
@@ -1346,6 +1348,11 @@ async function submitWorkerArtifact(
       }
     );
     const exported = await waitForEffect(h2, 'file.export', () => failure);
+    assert.equal(
+      exported.command.sandboxId,
+      sandboxId,
+      'Live export must name the original Sandbox.'
+    );
     assert.equal(exported.command.slot, 'turn-output');
     assert.equal(exported.command.relativePath, `${agentSessionId}/outputs/golden-l3.txt`);
     await settleFileExport(h2, exported.command, artifactBytes);
@@ -1793,8 +1800,17 @@ async function waitForHarnessOperation(
 }
 
 /** Settles the explicitly empty synthetic Sandbox workspace through the native collection wire. */
-async function settleEmptyWorkspaceCollection(client: ClientHttp2Session, response: Http2Response) {
+async function settleEmptyWorkspaceCollection(
+  client: ClientHttp2Session,
+  response: Http2Response,
+  sandboxId: string
+) {
   const command = parseJson(response, 'workspace.collect command');
+  assert.equal(
+    command.sandboxId,
+    sandboxId,
+    'Workspace collection must name the original Sandbox.'
+  );
   assert.ok(['baseline', 'capture'].includes(command.mode));
   await settleJsonEffect(
     client,

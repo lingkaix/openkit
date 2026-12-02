@@ -41,7 +41,9 @@ import {
 } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
+  bindSchedulerExecutionAttemptSession,
   createSchedulerExecutionAttempt,
+  finalizeSchedulerExecutionAttemptInput,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
 import {
@@ -53,6 +55,7 @@ import {
   NanoHostEffectNotEnqueuedError,
   registerNanoHostSessionEffectRoutes,
 } from './nanohost-session-dispatch.js';
+import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
 import * as storageRecords from './worker-storage-binding-records.js';
 import {
   getWorkerStoragePlacement,
@@ -256,6 +259,7 @@ it.each([
   'review r2f direct import bytes array',
   'review r2f direct import bytes buffer',
   'claim changes after enqueue',
+  'cleaned original Delete redelivery',
 ] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
   const coreDb = createTestCoreDb(root);
@@ -505,6 +509,69 @@ it.each([
       },
       ...(change === 'missing' ? {} : { storageReservation: receipt }),
     };
+    if (change === 'cleaned original Delete redelivery') {
+      await nativeStorage.owner.writeStorageAttachment(
+        { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
+        owner
+      );
+      const sandboxBindingRef = command.placement.projection.sandboxBindingRef;
+      const identity = {
+        agentSessionId: facts.agentSessionId,
+        backendKind: 'openshell' as const,
+        backendSessionId: 'nh-0123456789abcdef-0123456789abcdef',
+        deploymentId,
+        packageSnapshotId: 'original-package',
+        runtimeTargetId: targetId,
+        stagingDirectoryRef: 'runtime-staging/original-package',
+        transientProviderInstanceId: null,
+      };
+      bindSchedulerExecutionAttemptSession(coreDb, {
+        attemptId: attempt.attemptId,
+        agentSessionId: identity.agentSessionId,
+      });
+      finalizeSchedulerExecutionAttemptInput(coreDb, {
+        attemptId: attempt.attemptId,
+        inputRef: identity.packageSnapshotId,
+        bindingRef: sandboxBindingRef,
+      });
+      await recordWorkerBackendSessionMaterializing(coreDb, {
+        identity,
+        lineage: entry,
+        backendLineage: { kind: 'reference', imageRef: 'worker:test' },
+        backendVersion: '0.0.99',
+        sandboxBindingRef,
+      });
+      for (const [fromState, toState] of [
+        ['materializing', 'cleanup-pending'],
+        ['cleanup-pending', 'physical-cleaned'],
+      ] as const) {
+        await nativeStorage.owner.backendSession({
+          kind: 'transition',
+          attemptId: attempt.attemptId,
+          fromState,
+          toState,
+        });
+      }
+      const logicalId = 'nh-0123456789abcdef';
+      const { requestId } = createNanoHostEffectRequest(
+        identity,
+        attempt.attemptId,
+        'sandbox.delete',
+        {
+          sandboxId: logicalId,
+        }
+      );
+      expect(placement!.providerAddress).not.toBe(logicalId);
+      const result = { requestId, sandboxId: placement!.providerAddress, state: 'deleted' };
+      await expect(
+        dispatch.result(physical, 'sandbox.delete', { ...result, sandboxId: logicalId })
+      ).rejects.toThrow('does not match a pending request');
+      await expect(
+        dispatch.result(physical, 'sandbox.delete', { ...result, state: 'unknown' })
+      ).rejects.toThrow('does not match a pending request');
+      await expect(dispatch.result(physical, 'sandbox.delete', result)).resolves.toBeUndefined();
+      return;
+    }
     if (change.startsWith('review r2i cleanup')) {
       const runtime = nativeStorage.owner.readRuntimeTarget(targetId);
       if (runtime.state !== 'ready' || !runtime.value)

@@ -2433,7 +2433,7 @@ function applyNanoHostOwnerMutation(
                         sandboxBindingRef: session.sandboxBindingRef,
                       }
                     )),
-                readIdleDelete: (session) => readConsumedIdleDelete(core, session),
+                readIdleDelete: (session) => readConsumedIdleDelete(core, session, { sqlite }),
                 verifyWorkspaceCleanup: (proof, exactSession) =>
                   workspace !== undefined &&
                   matchesNanoHostCleanupInspection(workspace, proof, exactSession, 'completed'),

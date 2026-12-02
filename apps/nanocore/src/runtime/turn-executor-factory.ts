@@ -3671,7 +3671,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       occurrence.physicalEpoch !== session.originPhysicalEpoch
     )
       throw new Error('NanoHost cleanup has no admitted original result-only owner.');
-    const sandboxId = this.readOriginalLifecycleBinding(
+    const sandboxId = this.readOriginalEffectBinding(
       this.durableBackendSessionIdentity(session),
       session.attemptId,
       occurrence.physicalEpoch,
@@ -4023,13 +4023,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             const retained = await recoveryResult.finally(() =>
               this.cleanupRecoveryResults.delete(identity.packageSnapshotId)
             );
-            requireNanoHostResultObject(retained.result);
+            const value = requireNanoHostResultObject(retained.result);
             awaitingCleanupResult = false;
-            if (retained.kind === 'sandbox.delete' && durableSandbox)
-              this.markProvedSandboxDeletion(
-                durableSandbox.sandboxBindingRef,
-                durableSandbox.originPhysicalEpoch
+            if (retained.kind === 'sandbox.delete') {
+              const original = this.requireRetainedDelete(
+                identity,
+                attemptId,
+                this.requireCleanupOriginPhysicalEpoch(
+                  identity,
+                  durableSandbox?.originPhysicalEpoch
+                ),
+                value
               );
+              this.markProvedSandboxDeletion(
+                original.sandboxBindingRef,
+                original.placement.originHostEpochId
+              );
+            }
             if (retained.kind === 'bridge.close') {
               if (durableSandbox)
                 await drainNanoHostSandboxAdmission(this.harnessWriter(), {
@@ -4410,7 +4420,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
       const sandboxId =
         operation === 'sandbox.delete'
-          ? this.readOriginalLifecycleBinding(
+          ? this.readOriginalEffectBinding(
               identity,
               attemptId,
               originPhysicalEpoch,
@@ -9065,7 +9075,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       storageRef: storage.storageRef,
       scopeDigest: storage.scopeDigest,
       attachmentGeneration: storage.attachmentGeneration,
-      sandboxId: session.sharedHarness.sandbox.sandboxId,
+      sandboxId: current.sandboxId,
       workSlot: packageWorkerStorageWorkSlotRef(session.environmentPackage),
       collectionId,
       agentSessionId: session.environmentPackage.scope.agentSessionId,
@@ -9136,6 +9146,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     try {
       command = WorkspaceCollectCommandSchema.parse({
         ...identity,
+        // Keep the ordinary request identity used by the journal. The wire adds the provider address.
+        sandboxId: session.sharedHarness.sandbox.sandboxId,
         requestId: '0'.repeat(64),
         mode,
         acceptedBase: mode === 'baseline' ? null : cursor?.acceptedBase,
@@ -9670,8 +9682,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     this.idleCleanup.onCommit();
   }
 
-  /** Reads the original placement from the stored Sandbox binding before later lifecycle carriage. */
-  private readOriginalLifecycleBinding(
+  /** Reads the original placement from the stored Sandbox binding before later effect carriage. */
+  private readOriginalEffectBinding(
     identity: WorkerGovernanceBackendSessionIdentity,
     attemptId: string,
     originPhysicalEpoch: string,
@@ -9761,8 +9773,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         'Sandbox Create requires only its original incarnation-bound placement address.'
       );
     const lifecycleCleanup = operation === 'bridge.close' || operation === 'sandbox.delete';
-    // Other provider selectors remain separately owned.
-    if (!originalCreate && !lifecycleCleanup && input.sandboxId !== undefined)
+    const dataCarriage =
+      operation === 'reference.import' ||
+      operation === 'file.export' ||
+      operation === 'workspace.collect';
+    if (!originalCreate && !lifecycleCleanup && !dataCarriage && input.sandboxId !== undefined)
       throw new WorkerStorageBindingError(
         'storage_fenced',
         'NanoHost provider input has no original incarnation-bound name.'
@@ -9793,27 +9808,34 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       bridgeOpen && typeof input.sandboxBindingRef === 'string'
         ? input.sandboxBindingRef
         : undefined;
+    const requiresOriginalBinding = bridgeOpen || lifecycleCleanup || dataCarriage;
     const readLaterBinding = () => {
-      if (!bridgeOpen && !lifecycleCleanup) return null;
+      if (!requiresOriginalBinding) return null;
       if (bridgeOpen && !bridgeBindingRef) return null;
-      const binding = this.readOriginalLifecycleBinding(
+      const binding = this.readOriginalEffectBinding(
         identity,
         attemptId,
         originPhysicalEpoch,
         bridgeBindingRef
       );
       if (
-        bridgeOpen &&
-        binding?.sandboxIntegrationBindingRef !== input.sandboxIntegrationBindingRef
+        !binding ||
+        (bridgeOpen &&
+          binding.sandboxIntegrationBindingRef !== input.sandboxIntegrationBindingRef) ||
+        (operation === 'workspace.collect' &&
+          (binding.placement.storageRef !== input.storageRef ||
+            binding.placement.writerGeneration !== input.attachmentGeneration))
       )
         return null;
       return binding;
     };
     const laterBinding = readLaterBinding();
-    if ((bridgeOpen || lifecycleCleanup) && !laterBinding)
+    if (requiresOriginalBinding && !laterBinding)
       throw new WorkerStorageBindingError(
         'storage_fenced',
-        'NanoHost lifecycle effect requires its original bound Sandbox placement.'
+        dataCarriage
+          ? 'NanoHost data effect requires its original bound Sandbox placement.'
+          : 'NanoHost lifecycle effect requires its original bound Sandbox placement.'
       );
     const request = createNanoHostEffectRequest(
       identity,
@@ -10401,9 +10423,38 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return this.sessionDispatch.expectResultOnly(
       (['bridge.close', 'sandbox.delete'] as const).map((operation) => {
         const request = createNanoHostEffectRequest(identity, attemptId, operation, cleanupInput);
-        return { kind: operation, originPhysicalEpoch, requestId: request.requestId! };
+        return {
+          kind: operation,
+          originPhysicalEpoch,
+          requestId: request.requestId!,
+          ...(operation === 'sandbox.delete'
+            ? {
+                consumeResult: async (value: Readonly<Record<string, unknown>>) => {
+                  if (value.failureCode !== 'effect_failed')
+                    this.requireRetainedDelete(identity, attemptId, originPhysicalEpoch, value);
+                },
+              }
+            : {}),
+        };
       })
     );
+  }
+
+  /** Checks a recovered success against the bound original before acknowledging or marking deletion. */
+  private requireRetainedDelete(
+    identity: WorkerGovernanceBackendSessionIdentity,
+    attemptId: string,
+    originPhysicalEpoch: string,
+    value: Readonly<Record<string, unknown>>
+  ) {
+    const original = this.readOriginalEffectBinding(identity, attemptId, originPhysicalEpoch);
+    if (
+      !original ||
+      value.sandboxId !== original.placement.providerAddress ||
+      value.state !== 'deleted'
+    )
+      throw new Error('NanoHost retained cleanup result contradicts the original request.');
+    return original;
   }
 
   /** Finds the one Sandbox cleanup fence selected by immutable backend or AgentSession lineage. */

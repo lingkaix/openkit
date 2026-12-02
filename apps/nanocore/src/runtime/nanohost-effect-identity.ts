@@ -15,7 +15,7 @@ import type { WorkerStoragePlacementRecord } from './worker-storage-binding-reco
  * @param attemptId Exact execution attempt owning that attempt.
  * @param operation Fixed NanoHost effect.
  * @param input Ordinary operation input, before committed placement and wire correlation are added.
- * @param placement Exact committed A4 record for lifecycle carriage, attached only after hashing.
+ * @param placement Exact committed A4 record for wire carriage after hashing.
  * @returns Command input and deterministic request identity; carriage and derivation grant no dispatch authority.
  */
 export function createNanoHostEffectRequest(
@@ -27,10 +27,18 @@ export function createNanoHostEffectRequest(
 ): NanoHostSessionEffectRequest {
   if (Object.hasOwn(input, 'placement'))
     throw new Error('Committed placement must not enter the ordinary effect identity input.');
-  if (
-    placement !== undefined &&
-    !['sandbox.create', 'bridge.open', 'bridge.close', 'sandbox.delete'].includes(operation)
-  )
+  const carriesPlacement =
+    operation === 'sandbox.create' ||
+    operation === 'bridge.open' ||
+    operation === 'bridge.close' ||
+    operation === 'sandbox.delete';
+  const carriesAddress =
+    operation === 'bridge.close' ||
+    operation === 'sandbox.delete' ||
+    operation === 'reference.import' ||
+    operation === 'file.export' ||
+    operation === 'workspace.collect';
+  if (placement && !carriesPlacement && !carriesAddress)
     throw new Error('This NanoHost effect has no committed placement carriage.');
   const { attemptId: _attemptId, ...carriedInput } = input;
   const commandInput =
@@ -63,14 +71,13 @@ export function createNanoHostEffectRequest(
       packageSnapshotId: identity.packageSnapshotId,
     })
   );
-  // Retained cleanup receipts use the ordinary Core correlation. Only the wire selector uses the
-  // physical address from the committed placement.
-  const cleanupAddress =
-    placement && (operation === 'bridge.close' || operation === 'sandbox.delete')
-      ? { sandboxId: placement.providerAddress }
-      : undefined;
+  // Retained correlation uses ordinary inputs. The wire selector uses the original provider address.
   return {
-    input: placement ? { ...commandInput, ...cleanupAddress, placement } : commandInput,
+    input: {
+      ...commandInput,
+      ...(placement && carriesAddress ? { sandboxId: placement.providerAddress } : {}),
+      ...(placement && carriesPlacement ? { placement } : {}),
+    },
     kind: operation,
     requestId,
   };

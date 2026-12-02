@@ -224,7 +224,11 @@ import {
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
-import { requireReleasedLoginPredecessor } from './nanohost-harness-records.js';
+import {
+  matchConsumedNanoHostDelete,
+  readOriginalNanoHostDeleteAddress,
+  requireReleasedLoginPredecessor,
+} from './nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import { selectThreadNativeResumeSource } from './native-resume-selection.js';
@@ -3772,7 +3776,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                   !hasCoreWorkerFinalIntake(coreDb, attempt.attemptId) &&
                   readNanoHostFinalCloseDecision(coreDb, sqlite, attempt.attemptId, placement)
                     .state === 'absent' &&
-                  this.hasConsumedGrantRemovalDelete(coreDb, placement)
+                  this.hasConsumedGrantRemovalDelete(coreDb, placement, { sqlite })
                 );
               },
               this.readNanoHostEnvironment
@@ -3798,7 +3802,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   /** Reads the matched delete already consumed by the Turn that grant removal joined. */
   private hasConsumedGrantRemovalDelete(
     coreDb: CoreDb,
-    placement: WorkerBackendSessionRecord
+    placement: WorkerBackendSessionRecord,
+    native: { readonly sqlite: CoreDb['sqlite'] }
   ): boolean {
     const { attemptId, turnId, workspaceId, sandboxBindingRef } = placement;
     const sandboxId = nanoHostSandboxIdFromBackendSessionId(placement.backendSessionId);
@@ -3828,16 +3833,18 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             execution: { owner: { kind: 'workspace', workspaceId }, executionId },
             stepId,
           });
-          const result = commandInputHash({ sandboxId, state: 'deleted' });
           if (
             deletion.state !== 'completed' ||
             deletion.control.kind !== 'inspect-cleanup' ||
             deletion.control.operationId !== requestId ||
             deletion.carriage.bindingRef !== sandboxBindingRef ||
-            deletion.control.target?.targetId !== placement.runtimeTargetId ||
-            !isDeepStrictEqual(deletion.control.outputRefs, [result])
+            deletion.control.target?.targetId !== placement.runtimeTargetId
           )
             return false;
+          const result = matchConsumedNanoHostDelete(deletion.control.outputRefs, placement, () =>
+            readOriginalNanoHostDeleteAddress(native, placement)
+          );
+          if (!result) return false;
           return (
             readExecutionJournalLinkedInspections(workspace, deletion.ref).filter(
               ({ inspection }) =>

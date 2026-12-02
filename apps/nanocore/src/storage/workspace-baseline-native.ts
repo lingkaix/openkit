@@ -4,7 +4,6 @@ import {
   readReleasedSandboxRefusalPredecessor,
   requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
-import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSessionByPackage } from '../runtime/worker-backend-session-records.js';
 import {
@@ -82,8 +81,7 @@ function continueUnfinishedBaseline(
     attempt.turnId !== identity.turnId ||
     attempt.agentSessionId !== identity.agentSessionId ||
     attempt.inputRef !== identity.packageSnapshotId ||
-    anchor.sandboxBindingRef !== attempt.bindingRef ||
-    nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) !== identity.sandboxId
+    anchor.sandboxBindingRef !== attempt.bindingRef
   )
     return;
   const hold = getWorkerStorageBindingForSandbox({ sqlite: native }, anchor);
@@ -93,6 +91,7 @@ function continueUnfinishedBaseline(
     target.deploymentId !== anchor.deploymentId ||
     target.physicalEpoch !== anchor.originPhysicalEpoch ||
     hold?.state !== 'attached' ||
+    hold.sandboxId !== identity.sandboxId ||
     hold.storageRef !== identity.storageRef ||
     hold.scopeDigest !== identity.scopeDigest ||
     hold.runtimeTargetId !== anchor.runtimeTargetId ||

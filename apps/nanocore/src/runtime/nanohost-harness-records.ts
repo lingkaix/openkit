@@ -73,6 +73,7 @@ import {
 import {
   getWorkerBackendSession,
   readNanoHostWorkerLease,
+  type WorkerBackendSessionRecord,
 } from './worker-backend-session-records.js';
 import { hashWorkerRouteToken } from './worker-control-gateway.js';
 import {
@@ -810,6 +811,40 @@ export function readNanoHostOriginalSandboxBinding(
     },
     contributors,
   };
+}
+
+/** Reads the original provider address from the exact retained backend binding, including after release. */
+export function readOriginalNanoHostDeleteAddress(
+  owner: NanoHostHarnessDb,
+  session: WorkerBackendSessionRecord
+): string | null {
+  const original = readNanoHostOriginalSandboxBinding(owner, session.sandboxBindingRef);
+  if (!original) return null;
+  const { placement, retirementTarget } = original;
+  if (
+    retirementTarget.runtimeTargetId !== session.runtimeTargetId ||
+    retirementTarget.deploymentId !== session.deploymentId ||
+    retirementTarget.originHostEpochId !== session.originPhysicalEpoch ||
+    placement.providerNativeId === null
+  )
+    throw new Error('Original NanoHost delete placement disagrees with its backend lineage.');
+  return placement.providerAddress;
+}
+
+/** Matches a recorded success fingerprint. Exact prior consumption can prove the historical form. */
+export function matchConsumedNanoHostDelete(
+  outputRefs: readonly string[],
+  session: WorkerBackendSessionRecord,
+  readOriginalAddress: () => string | null
+): string | null {
+  const [recorded] = outputRefs;
+  if (outputRefs.length !== 1 || !recorded) return null;
+  const logicalId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
+  if (recorded === commandInputHash({ sandboxId: logicalId, state: 'deleted' })) return recorded;
+  const sandboxId = readOriginalAddress();
+  return sandboxId !== null && recorded === commandInputHash({ sandboxId, state: 'deleted' })
+    ? recorded
+    : null;
 }
 
 /** Holds legacy projection removal until #951 supplies the original qualified retirement handoff. */

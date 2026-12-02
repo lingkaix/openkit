@@ -89,6 +89,10 @@ import {
   settleNanoHostHarnessOperation,
 } from './nanohost-harness.js';
 import {
+  matchConsumedNanoHostDelete,
+  readOriginalNanoHostDeleteAddress,
+} from './nanohost-harness-records.js';
+import {
   getNanoHostRuntimeTarget,
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
@@ -97,6 +101,7 @@ import {
 import { WorkerProviderEffectIntentSchema } from './provider-credential-binding.js';
 import {
   BackendSessionRefusal,
+  getWorkerBackendSession,
   listWorkerBackendSessions,
 } from './worker-backend-session-records.js';
 import {
@@ -2804,18 +2809,28 @@ function canDiscardCleanedDeleteResult(
     if (!row.attemptId.trim() || !row.packageSnapshotId.trim()) {
       throw effectTransportError(409, 'NanoHost delete correlation lineage is incomplete.');
     }
-    const sandboxId = nanoHostSandboxIdFromBackendSessionId(row.backendSessionId);
+    const logicalId = nanoHostSandboxIdFromBackendSessionId(row.backendSessionId);
     return (
-      sandboxId === result.sandboxId &&
       createNanoHostEffectRequest(row, row.attemptId, 'sandbox.delete', {
         attemptId: row.attemptId,
-        sandboxId,
+        sandboxId: logicalId,
       }).requestId === requestId
     );
   });
+  const original = matches[0];
+  if (
+    matches.length !== 1 ||
+    !original ||
+    (original.state !== 'physical-cleaned' && original.state !== 'cleaned')
+  )
+    return false;
+  const address = readRuntimeTargetOwner(readiness.runtimeTarget, (owner) =>
+    readOriginalNanoHostDeleteAddress(owner, original)
+  );
+  // Historical rows without a committed placement use the original logical command address.
   return (
-    matches.length === 1 &&
-    (matches[0]!.state === 'physical-cleaned' || matches[0]!.state === 'cleaned')
+    result.sandboxId ===
+    (address ?? nanoHostSandboxIdFromBackendSessionId(original.backendSessionId))
   );
 }
 
@@ -3343,6 +3358,27 @@ async function settleNanoHostCorrelatedResult(
           )
         )
           throw effectTransportError(409, 'NanoHost idle cleanup retained consumption conflicts.');
+        if (operation === 'sandbox.delete' && !isExactEffectFailure) {
+          const matched = readRuntimeTargetOwner(readiness.runtimeTarget, (owner) => {
+            const attemptId = original.control.attemptId;
+            const session = attemptId && getWorkerBackendSession(owner, attemptId);
+            return (
+              session &&
+              session.runtimeTargetId === readiness.runtimeTarget.targetId &&
+              session.deploymentId === readiness.runtimeTarget.deploymentId &&
+              session.originPhysicalEpoch === epoch &&
+              original.control.authorityRefs.includes(session.sandboxBindingRef) &&
+              matchConsumedNanoHostDelete([fingerprint], session, () =>
+                readOriginalNanoHostDeleteAddress(owner, session)
+              )
+            );
+          });
+          if (!matched)
+            throw effectTransportError(
+              409,
+              'NanoHost idle cleanup retained consumption conflicts.'
+            );
+        }
         return;
       }
     }

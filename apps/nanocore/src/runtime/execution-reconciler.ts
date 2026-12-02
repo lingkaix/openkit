@@ -4,6 +4,7 @@ import { isEntityId } from '@openkit/protocol';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
 import type { CoreDb } from '../storage/db.js';
+import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
   hasCoreIdleCleanupConsumption,
   readSandboxReleaseRefusalFence,
@@ -18,12 +19,15 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from './execution-journal.js';
-import { commandInputHash } from './idempotent-command.js';
 import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
+import {
+  matchConsumedNanoHostDelete,
+  readOriginalNanoHostDeleteAddress,
+} from './nanohost-harness-records.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
@@ -41,7 +45,8 @@ export interface IdleCleanupSelection {
 /** Reads the positive delete from the exact idle journal and its original linked consumption. */
 export function readConsumedIdleDelete(
   db: CoreDb,
-  session: WorkerBackendSessionRecord
+  session: WorkerBackendSessionRecord,
+  native?: { readonly sqlite: CoreDb['sqlite'] }
 ): Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | null {
   const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
   const { requestId } = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
@@ -75,10 +80,14 @@ export function readConsumedIdleDelete(
     original.control.target.allocationRef !== original.carriage.bindingRef ||
     !original.control.authorityRefs.includes(session.sandboxBindingRef) ||
     !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch) ||
-    !isDeepStrictEqual(original.control.outputRefs, [
-      commandInputHash({ sandboxId, state: 'deleted' }),
-    ]) ||
-    !hasCoreIdleCleanupConsumption(db, original)
+    !hasCoreIdleCleanupConsumption(db, original) ||
+    !matchConsumedNanoHostDelete(original.control.outputRefs, session, () => {
+      if (native) return readOriginalNanoHostDeleteAddress(native, session);
+      const read = readNanoHostObservation(db.dataRoot, (sqlite) =>
+        readOriginalNanoHostDeleteAddress({ sqlite }, session)
+      );
+      return read.state === 'ready' ? read.value : null;
+    })
   )
     return null;
   const ended = readExecutionJournalEndedStep(db, ref);
