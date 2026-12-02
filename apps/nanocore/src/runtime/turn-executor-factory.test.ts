@@ -25682,10 +25682,82 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     }
   });
 
+  it('keeps a failed resident until live ownership ends and readiness proves a fresh predecessor Epoch', async () => {
+    await verifyFailedPredecessor(false);
+    await verifyFailedPredecessor(true);
+  });
+
+  async function verifyFailedPredecessor(live: boolean) {
+    const label = live ? 'failed_live_predecessor' : 'failed_predecessor';
+    const resident = await admitIdleSupplyResident(label, {
+      enrollHost: true,
+      finishAfterLiveCheck: live,
+    });
+    const { coreDb, backend, environmentPackage } = resident;
+    try {
+      const owner = currentAdmittedTestNanoHostOwner(coreDb);
+      if (!owner) throw new Error('The failed resident fixture requires its Native owner.');
+      const bindingRef = `sandbox-binding:${label}`;
+      await harnessRecords.fenceNanoHostSandboxRuntime(owner, {
+        sandboxBindingRef: bindingRef,
+        timestamp: new Date().toISOString(),
+      });
+      const desiredPackage = await completeNanoHostPackage({
+        runtime: {
+          image: { kind: 'reference', pullPolicy: 'never', ref: `sha256:${'2'.repeat(64)}` },
+        },
+        scope: {
+          ...environmentPackage.scope,
+          agentSessionId: testEntityId('as', 'failed-predecessor-successor'),
+          turnId: testEntityId('tu', 'failed-predecessor-successor'),
+        },
+        snapshotId: 'snapshot-failed-predecessor-successor',
+      });
+      await authorizeNanoHostPackage(coreDb, desiredPackage);
+      expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe(
+        'capacity-saturated'
+      );
+
+      const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, `target_${label}`)
+      );
+      if (!target) throw new Error('The failed resident fixture requires its original target.');
+      await transitionTestNativeRuntimeTargetFields('close', coreDb, {
+        targetId: target.targetId,
+        closedGeneration: target.connectionGeneration,
+        authoritativeGeneration: null,
+        observedAt: new Date().toISOString(),
+      });
+      const successor = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+        deploymentId: target.deploymentId,
+        identityId: target.identityId,
+        observedAt: new Date().toISOString(),
+        targetId: target.targetId,
+      });
+      expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe(
+        'capacity-saturated'
+      );
+      await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+        ...successor,
+        freshEmpty: true,
+        observedAt: new Date().toISOString(),
+        physicalEpoch: factorySuccessorEpoch,
+        predecessorFenced: true,
+        ready: true,
+      });
+      if (live) {
+        expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe(
+          'capacity-saturated'
+        );
+      } else {
+        expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe('available');
+      }
+    } finally {
+      coreDb.sqlite.close();
+    }
+  }
+
   it.each([
-    ['pre-witness', true, false, 'idle'],
-    ['pre-witness', false, false, 'idle'],
-    ['pre-witness', true, true, 'idle'],
     ['f'.repeat(64), true, true, 'unknown'],
   ] as const)(
     'retires a failed resident from %s (Harness: %s, storage: %s, operation: %s) before fresh materialization',
