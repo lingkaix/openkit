@@ -41,4 +41,4 @@ A captured MCP submission refusal joins its existing PermissionDecision, linked 
 
 Both Workspace LLM/MCP admission paths require an existing non-null authority actor before native dispatch or call insertion/replay. The shared recorder checks attribution presence only; producers retain current Policy admission. Unattributed Server diagnostics and existing other-family evidence stay separate, and historical actorless rows gain no inferred actor.
 
-`usage-ledger-native.ts` records the pre-adapter system-prompt digest on the existing eligible CapabilityCall row in the supplied native savepoint. Control Capability calls this native mutation directly; prompt selection and digest computation remain in `../llm/system-prompt-digest.ts`.
+`usage-ledger-native.ts` checks the retained row version and uses the Protocol reader's Gateway-entry predicate before recording the pre-adapter system-prompt digest on an existing `llm` CapabilityCall. Control Capability calls this mutation in its native savepoint. Gateway entry points select which calls receive a digest, and `../llm/system-prompt-digest.ts` owns prompt selection and digest computation.

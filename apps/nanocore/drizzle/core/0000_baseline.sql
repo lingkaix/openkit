@@ -86,12 +86,7 @@ CREATE TABLE `idempotency_requests` (
   `response_json` text,
   `created_at` text NOT NULL,
   `expires_at` text,
-  `schema_version` integer DEFAULT 1 NOT NULL,
-  CHECK ((command_name = 'scheduler.external-trigger.admit' AND expires_at IS NULL)
-    OR (command_name IN ('channel.inbound', 'relay-pairing-audit') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
-    OR (command_name IN ('admit-thread', 'admit-turn', 'settle-turn', 'admit-call', 'settle-call', 'settle-usage') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
-    OR (command_name = 'fence-vault-epoch' AND response_kind = 'storage-receipt' AND expires_at IS NULL)
-    OR (command_name NOT IN ('scheduler.external-trigger.admit', 'channel.inbound', 'relay-pairing-audit', 'admit-thread', 'admit-turn', 'settle-turn', 'admit-call', 'settle-call', 'settle-usage', 'fence-vault-epoch') AND expires_at IS NOT NULL))
+  `schema_version` integer DEFAULT 1 NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE `openkit_access_tokens` (
