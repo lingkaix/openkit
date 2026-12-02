@@ -22953,6 +22953,11 @@ describe('createConfiguredTurnExecutor', () => {
       const construct = factoryOwners.createConfiguredWorkerLifecycleRuntime;
       let deleteFailure: Error | undefined;
       const failedDeletes: NanoHostSessionEffectRequest[] = [];
+      let originalDeleteCompleted = false;
+      const qualifiedReleases: Array<{
+        original: ReturnType<typeof storageOwners.getWorkerStoragePlacement>;
+        storage: ReturnType<typeof getWorkerStorageBinding>;
+      }> = [];
       const retirementObservations: Array<{ actual: unknown; expected: unknown }> = [];
       const construction = vi
         .spyOn(factoryOwners, 'createConfiguredWorkerLifecycleRuntime')
@@ -22964,6 +22969,46 @@ describe('createConfiguredTurnExecutor', () => {
               ...dispatch,
               async effect(connection: object, carried?: NanoHostSessionEffectRequest) {
                 const request = carried ?? (connection as NanoHostSessionEffectRequest);
+                if (freshAdmission && request.kind === 'storage.inspect') {
+                  if (!originalDeleteCompleted || !selected || !request.consumeResult)
+                    throw new Error('Fresh admission requires inspection after the original Delete.');
+                  expect(request.input).toEqual({
+                    storageRef: selected.storageRef,
+                    attachmentGeneration: selected.attachmentGeneration,
+                  });
+                  const original = WorkerStoragePlacementRecordSchema.parse(
+                    outside.effects.find((effect) => effect.kind === 'sandbox.create')!.input.placement
+                  );
+                  const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                    getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId)
+                  );
+                  const inspect = () => readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+                    original: storageOwners.getWorkerStoragePlacement({ sqlite }, {
+                      sandboxRuntimeId: original.sandboxRuntimeId,
+                    }),
+                    storage: getWorkerStorageBinding({ sqlite }, { storageRef: selected!.storageRef }),
+                  }));
+                  expect(inspect()).toEqual({ original: expect.objectContaining({
+                    sandboxRuntimeId: original.sandboxRuntimeId, releaseProofRef: null,
+                  }), storage: selected });
+                  if (!target?.ready) throw new Error('Original inspection requires the admitted Host.');
+                  const delivery = await request.beforeDelivery?.();
+                  const recheck = typeof delivery === 'function' ? delivery : delivery?.kind === 'valid' ? delivery.value : undefined;
+                  if (recheck?.()?.kind !== 'valid') throw new Error('Original inspection lost authority.');
+                  const inspection = {
+                    attachment: null,
+                    layoutDigest: selected.layoutDigest,
+                    scopeDigest: selected.scopeDigest,
+                    state: 'available',
+                    storageRef: selected.storageRef,
+                    targets: selected.targets.filter(({ active }) => active)
+                      .map(({ initialized, target, volumeRef }) => ({ initialized, target, volumeRef })),
+                  };
+                  await request.consumeResult(inspection, { connectionGeneration: target.connectionGeneration });
+                  qualifiedReleases.push(inspect());
+                  deleteCut?.order.push('attachment-release');
+                  return inspection;
+                }
                 if (
                   scenario !== 'predecessor-effectful-capture-wait' &&
                   (request.kind === 'bridge.close' || request.kind === 'sandbox.delete')
@@ -23020,6 +23065,7 @@ describe('createConfiguredTurnExecutor', () => {
                   ? dispatch.effect(connection, carried)
                   : dispatch.effect(request));
                 if (deleteCut && request.kind === 'sandbox.delete') {
+                  originalDeleteCompleted = true;
                   // Hold the original result after the peer deletes the Sandbox.
                   deleteCut.entered.resolve(request);
                   await deleteCut.complete.promise;
@@ -23660,7 +23706,11 @@ describe('createConfiguredTurnExecutor', () => {
             expectHeld();
             deleteCut.handoffComplete.resolve();
             await pendingAdmission;
-            expect(release).toHaveBeenCalledTimes(1);
+            if (freshAdmission) {
+              expect(qualifiedReleases).toHaveLength(1);
+            } else {
+              expect(release).toHaveBeenCalledTimes(1);
+            }
             expect(deleteCut.order).toEqual([
               'delete-receipt',
               'attachment-release',
@@ -23815,19 +23865,34 @@ describe('createConfiguredTurnExecutor', () => {
             expect(store.getAgentSession(predecessor!.id).status).toBe(
               eviction || fresh ? 'idle' : 'closed'
             );
-            const released = await release.mock.results[0]!.value;
+            const released = freshAdmission
+              ? qualifiedReleases[0]?.storage
+              : await release.mock.results[0]!.value;
+            if (!released) throw new Error('Expected an admitted release readback.');
             expect(released).toMatchObject({
               state: 'idle',
               currentSandboxBindingRef: null,
               targets: selected!.targets,
             });
-            expect(release.mock.calls[0]![1]).toMatchObject({
-              storageRef: selected!.storageRef,
-              expectedRevision: selected!.revision,
-              attachmentGeneration: selected!.attachmentGeneration,
-              sandboxBindingRef: selected!.currentSandboxBindingRef,
-              cleanupProved: true,
-            });
+            if (freshAdmission) {
+              expect(qualifiedReleases[0]?.original).toMatchObject({
+                storageRef: selected!.storageRef,
+                writerGeneration: selected!.attachmentGeneration,
+                sandboxRuntimeId: WorkerStoragePlacementRecordSchema.parse(
+                  outside.effects.find((effect) => effect.kind === 'sandbox.create')!.input.placement
+                ).sandboxRuntimeId,
+                releaseProofRef: expect.any(String),
+              });
+              expect(released).toMatchObject({ revision: selected!.revision + 1 });
+            } else {
+              expect(release.mock.calls[0]![1]).toMatchObject({
+                storageRef: selected!.storageRef,
+                expectedRevision: selected!.revision,
+                attachmentGeneration: selected!.attachmentGeneration,
+                sandboxBindingRef: selected!.currentSandboxBindingRef,
+                cleanupProved: true,
+              });
+            }
             if (fresh) {
               expect(admitted.pkg.agent.runtimeKind).toBe(
                 scenario === 'predecessor-fresh-different-runtime' ? 'opencode' : 'codex'
