@@ -196,6 +196,32 @@ describe('K8 exact Core and NanoHost schema', () => {
 });
 
 describe('fresh Core and Workspace setup', () => {
+  it('stores a permanent receipt for a new service verb on the single Core baseline', () => {
+    const sqlite = new Database(':memory:');
+    try {
+      applyNativeScopeMigrations(sqlite, 'core');
+      sqlite
+        .prepare(`INSERT INTO idempotency_requests
+          (request_key, command_name, request_id, scope_json, input_hash, response_kind,
+           response_id, response_json, created_at, expires_at)
+          VALUES (?, ?, ?, '{"coreId":"server"}', ?, 'storage-receipt', ?, '{}', ?, NULL)`)
+        .run(
+          'request-1',
+          'record-service-effect',
+          'request-1',
+          'input-hash',
+          'effect-1',
+          '2026-12-03T00:00:00.000Z'
+        );
+      expect(
+        sqlite.prepare('SELECT command_name, expires_at FROM idempotency_requests').get()
+      ).toEqual({ command_name: 'record-service-effect', expires_at: null });
+      expect(sqlite.prepare('SELECT count(*) FROM __drizzle_migrations').pluck().get()).toBe(1);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it.each(['core', 'workspace', 'user', 'app', 'extensions/nanohost'] as const)(
     'packages the complete native journal and SQL for %s',
     (scope) => {
