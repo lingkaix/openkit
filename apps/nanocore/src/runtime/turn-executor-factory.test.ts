@@ -1446,7 +1446,7 @@ function createFactoryNanoHostDispatch(
  * @param hooks Optional delete-time mutation or failure.
  * @returns The live attempt, still in `materializing`, with the activation trigger removed.
  */
-async function failLivePartialSandboxActivation(
+async function injectLiveSandboxActivationFailure(
   label: string,
   hooks: {
     readonly deleteError?: Error;
@@ -1461,13 +1461,15 @@ async function failLivePartialSandboxActivation(
   const expectResultOnly = vi.fn(async () => {
     throw new Error('unexpected result-only recovery');
   });
+  const createDispatch = createFactoryNanoHostDispatch(effects);
   const sessionDispatch: NanoHostSessionDispatch = {
+    readAcceptedProviderReadiness: createDispatch.readAcceptedProviderReadiness,
     async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
       const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+      if (request.kind === 'sandbox.create') return createDispatch.effect(request);
       effects.push(request);
       if (request.kind === 'image.acquire') return { digest: `sha256:${'a'.repeat(64)}` };
       if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
-      if (request.kind === 'sandbox.create') return nanoHostSandboxCreated(request);
       if (request.kind === 'sandbox.delete') {
         const storageRef = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
@@ -1501,9 +1503,9 @@ async function failLivePartialSandboxActivation(
     },
     snapshotId: `aepsnap_${label}`,
   });
+  const { identityId } = await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb));
   await recordTestNativeRuntimeTarget(coreDb, `target_${label}`, {
-    identityId: `identity_${label}`,
-    deploymentId: `deployment_${label}`,
+    identityId,
     physicalEpoch: factoryHostEpoch,
     allocationAt: environmentPackage.createdAt,
     readyAt: environmentPackage.createdAt,
@@ -1527,7 +1529,7 @@ async function failLivePartialSandboxActivation(
   backend.requireAttemptId = () => leaseId;
   await authorizeNanoHostPackage(coreDb, environmentPackage);
   await anchorNanoHostMaterialization(coreDb, backend, environmentPackage);
-  // A persistent trigger is visible to the physical worker connection. A TEMP trigger would
+  // RAW-SQL(corruption): A persistent trigger is visible to the physical worker connection. A TEMP trigger would
   // remain local to this read-side fixture and would no longer exercise the native transaction.
   mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`CREATE TRIGGER abort_${label}_activation
     BEFORE UPDATE ON worker_storage_bindings
@@ -1547,10 +1549,20 @@ async function failLivePartialSandboxActivation(
       name: ControlStoreWorkerError.name,
     });
   } finally {
+    // RAW-SQL(corruption): Restore the owner after the injected failure.
     mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite.exec(`DROP TRIGGER abort_${label}_activation`)
     );
   }
+  return { backend, coreDb, effects, environmentPackage, expectResultOnly, leaseId, runtime };
+}
+
+/** Retains the historical live-partial cleanup oracles for the carried cases. */
+async function failLivePartialSandboxActivation(
+  ...args: Parameters<typeof injectLiveSandboxActivationFailure>
+) {
+  const { backend, coreDb, effects, environmentPackage, expectResultOnly, leaseId, runtime } =
+    await injectLiveSandboxActivationFailure(...args);
   const reserved = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
     .prepare(
       `SELECT storage_ref AS storageRef FROM worker_storage_bindings WHERE state = 'reserved'`
@@ -18407,220 +18419,273 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  it('deletes a live created Sandbox and releases its reservation when attachment activation fails before session registration', async () => {
-    const fixture = await failLivePartialSandboxActivation('live_partial_activation');
+  it('holds the original Create after the admitted attachment activation fails', async () => {
+    const { backend, coreDb, effects, environmentPackage, expectResultOnly, leaseId } =
+      await injectLiveSandboxActivationFailure('admitted_partial_hold');
     try {
-      const before = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))!;
-      const contributors = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => sqlite
-        .prepare('SELECT COUNT(*) AS count FROM worker_storage_contributors WHERE storage_ref = ?')
-        .get(fixture.storageRef)) as { readonly count: number };
-      // The live sibling Thread reserves inside its own open attempt, as production does.
-      const siblingReserved = await withHistoryStorageAttempt(
-        fixture.coreDb,
-        {
-          keepOpen: true,
-          label: 'live_partial_sibling',
-          runtimeTargetId: fixture.identity.runtimeTargetId,
-          threadId: 'th_00000000-0000-79ee-8305-d2c3357bd6fa',
-          workspaceId: fixture.environmentPackage.scope.workspaceId,
+      expect(effects.map(({ kind }) => kind)).toEqual([
+        'image.acquire',
+        'image.inspect',
+        'sandbox.create',
+      ]);
+      const original = WorkerStoragePlacementRecordSchema.parse(
+        effects.find(({ kind }) => kind === 'sandbox.create')?.input.placement
+      );
+      const retained = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+        original: storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: leaseId }),
+        association: sqlite.prepare(`SELECT state, revision, attachment_generation AS generation,
+          current_sandbox_binding_ref AS sandboxBindingRef
+          FROM worker_storage_bindings WHERE storage_ref = ?`).get(original.storageRef),
+        cleanup: sqlite.prepare(`SELECT cleanup_state AS state
+          FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`).get(original.sandboxRuntimeId),
+      }));
+      expect(retained).toEqual({
+        original: { ...original, providerNativeId: null, releaseProofRef: null },
+        association: {
+          state: 'unknown',
+          revision: 3,
+          generation: original.writerGeneration,
+          sandboxBindingRef: null,
         },
-        (owner) =>
-          createAndReserveWorkerStorageAttachment(
-            fixture.coreDb,
-            {
-              agentSessionId: testEntityId('as', 'as_live_partial_sibling'),
-              authorizeContributor: () => true,
-              deploymentId: fixture.identity.deploymentId,
-              layout: before.layout,
-              purpose: 'work',
-              responsibleUserId: 'usr_00000000-0000-7353-b5d8-71f1d581a738',
-              runtimeTargetId: fixture.identity.runtimeTargetId,
-              threadId: 'th_00000000-0000-79ee-8305-d2c3357bd6fa',
-              workspaceId: fixture.environmentPackage.scope.workspaceId,
-            },
-            owner
-          )
-      );
-      await transitionWorkerBackendSessionState(fixture.coreDb, {
-        fromState: 'materializing',
-        attemptId: fixture.leaseId,
-        now: () => '2026-08-21T00:00:01.000Z',
-        toState: 'cleanup-pending',
+        cleanup: { state: 'unknown' },
       });
-
-      await expect(
-        fixture.runtime.cleanupBackendSession(fixture.identity)
-      ).resolves.toBeUndefined();
-
-      expect(fixture.expectResultOnly).not.toHaveBeenCalled();
-      expect(fixture.effects.slice(3).map((effect) => effect.kind)).toEqual(['sandbox.delete']);
-      expect(fixture.effects[3]).toMatchObject({
-        input: { leaseId: fixture.leaseId, sandboxId: fixture.effects[2]?.input.sandboxId },
-      });
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
-      ).toMatchObject({
-        attachmentGeneration: before.attachmentGeneration,
-        currentAgentSessionId: null,
-        currentSandboxBindingRef: null,
-        currentThreadId: null,
-        currentWorkSlotRef: null,
-        revision: before.revision + 1,
-        state: 'idle',
-      });
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => sqlite
-          .prepare(
-            'SELECT COUNT(*) AS count FROM worker_storage_contributors WHERE storage_ref = ?'
-          )
-          .get(fixture.storageRef))
-      ).toEqual(contributors);
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: siblingReserved.storageRef }))
-      ).toMatchObject({ revision: siblingReserved.revision, state: 'reserved' });
+      expect(backend.sessions.has(environmentPackage.snapshotId)).toBe(false);
+      expect(expectResultOnly).not.toHaveBeenCalled();
     } finally {
-      fixture.coreDb.sqlite.close();
+      coreDb.sqlite.close();
     }
   });
 
-  it('keeps the reservation when live partial Sandbox deletion fails and does not replay it', async () => {
-    const fixture = await failLivePartialSandboxActivation('live_partial_delete_failure', {
-      deleteError: new Error('Sandbox cleanup delete-failed.'),
-    });
-    try {
-      await transitionWorkerBackendSessionState(fixture.coreDb, {
-        fromState: 'materializing',
-        attemptId: fixture.leaseId,
-        now: () => '2026-08-21T00:00:01.000Z',
-        toState: 'cleanup-pending',
-      });
-      await expect(fixture.runtime.cleanupBackendSession(fixture.identity)).rejects.toThrow(
-        'Sandbox cleanup delete-failed.'
-      );
-      expect(fixture.expectResultOnly).not.toHaveBeenCalled();
-      expect(fixture.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
-      ).toMatchObject({ state: 'reserved' });
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'deletes a live created Sandbox and releases its reservation when attachment activation fails before session registration',
+    async () => {
+      const fixture = await failLivePartialSandboxActivation('live_partial_activation');
+      try {
+        const before = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))!;
+        const contributors = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => sqlite
+          .prepare('SELECT COUNT(*) AS count FROM worker_storage_contributors WHERE storage_ref = ?')
+          .get(fixture.storageRef)) as { readonly count: number };
+        // The live sibling Thread reserves inside its own open attempt, as production does.
+        const siblingReserved = await withHistoryStorageAttempt(
+          fixture.coreDb,
+          {
+            keepOpen: true,
+            label: 'live_partial_sibling',
+            runtimeTargetId: fixture.identity.runtimeTargetId,
+            threadId: 'th_00000000-0000-79ee-8305-d2c3357bd6fa',
+            workspaceId: fixture.environmentPackage.scope.workspaceId,
+          },
+          (owner) =>
+            createAndReserveWorkerStorageAttachment(
+              fixture.coreDb,
+              {
+                agentSessionId: testEntityId('as', 'as_live_partial_sibling'),
+                authorizeContributor: () => true,
+                deploymentId: fixture.identity.deploymentId,
+                layout: before.layout,
+                purpose: 'work',
+                responsibleUserId: 'usr_00000000-0000-7353-b5d8-71f1d581a738',
+                runtimeTargetId: fixture.identity.runtimeTargetId,
+                threadId: 'th_00000000-0000-79ee-8305-d2c3357bd6fa',
+                workspaceId: fixture.environmentPackage.scope.workspaceId,
+              },
+              owner
+            )
+        );
+        await transitionWorkerBackendSessionState(fixture.coreDb, {
+          fromState: 'materializing',
+          attemptId: fixture.leaseId,
+          now: () => '2026-08-21T00:00:01.000Z',
+          toState: 'cleanup-pending',
+        });
 
-      await expect(fixture.runtime.cleanupBackendSession(fixture.identity)).rejects.toThrow(
-        'already dispatched'
-      );
-      expect(fixture.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
-      ).toMatchObject({ state: 'reserved' });
-      expect(
-        retainsLivePartialMaterialization(fixture.backend, fixture.environmentPackage.snapshotId)
-      ).toBe(true);
+        await expect(
+          fixture.runtime.cleanupBackendSession(fixture.identity)
+        ).resolves.toBeUndefined();
 
-      await transitionWorkerBackendSessionState(fixture.coreDb, {
-        fromState: 'cleanup-pending',
-        attemptId: fixture.leaseId,
-        now: () => '2026-08-21T00:00:02.000Z',
-        toState: 'cleanup-failed',
-      });
-      mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) => sqlite
-        .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ? WHERE target_id = ?')
-        .run('b'.repeat(64), fixture.identity.runtimeTargetId));
-      await expect(
-        fixture.runtime.cleanupBackendSession(fixture.identity)
-      ).resolves.toBeUndefined();
-      expect(fixture.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
-      ).toMatchObject({
-        currentAgentSessionId: null,
-        currentSandboxBindingRef: null,
-        state: 'idle',
-      });
-      expect(
-        retainsLivePartialMaterialization(fixture.backend, fixture.environmentPackage.snapshotId)
-      ).toBe(false);
-    } finally {
-      fixture.coreDb.sqlite.close();
+        expect(fixture.expectResultOnly).not.toHaveBeenCalled();
+        expect(fixture.effects.slice(3).map((effect) => effect.kind)).toEqual(['sandbox.delete']);
+        expect(fixture.effects[3]).toMatchObject({
+          input: { leaseId: fixture.leaseId, sandboxId: fixture.effects[2]?.input.sandboxId },
+        });
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
+        ).toMatchObject({
+          attachmentGeneration: before.attachmentGeneration,
+          currentAgentSessionId: null,
+          currentSandboxBindingRef: null,
+          currentThreadId: null,
+          currentWorkSlotRef: null,
+          revision: before.revision + 1,
+          state: 'idle',
+        });
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => sqlite
+            .prepare(
+              'SELECT COUNT(*) AS count FROM worker_storage_contributors WHERE storage_ref = ?'
+            )
+            .get(fixture.storageRef))
+        ).toEqual(contributors);
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: siblingReserved.storageRef }))
+        ).toMatchObject({ revision: siblingReserved.revision, state: 'reserved' });
+      } finally {
+        fixture.coreDb.sqlite.close();
+      }
     }
-  });
+  );
 
-  it('does not release storage when the reservation revision changes during live partial deletion', async () => {
-    const fixture = await failLivePartialSandboxActivation('live_partial_revision', {
-      duringDelete: (coreDb, storageRef) => {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            'UPDATE worker_storage_bindings SET revision = revision + 1 WHERE storage_ref = ?'
-          )
-          .run(storageRef));
-      },
-    });
-    try {
-      const before = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))!;
-      await transitionWorkerBackendSessionState(fixture.coreDb, {
-        fromState: 'materializing',
-        attemptId: fixture.leaseId,
-        now: () => '2026-08-21T00:00:01.000Z',
-        toState: 'cleanup-pending',
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'keeps the reservation when live partial Sandbox deletion fails and does not replay it',
+    async () => {
+      const fixture = await failLivePartialSandboxActivation('live_partial_delete_failure', {
+        deleteError: new Error('Sandbox cleanup delete-failed.'),
       });
-      await expect(fixture.runtime.cleanupBackendSession(fixture.identity)).rejects.toThrow(
-        'Worker storage revision changed.'
-      );
-      expect(fixture.expectResultOnly).not.toHaveBeenCalled();
-      expect(fixture.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
-      ).toMatchObject({ revision: before.revision + 1, state: 'reserved' });
-    } finally {
-      fixture.coreDb.sqlite.close();
+      try {
+        await transitionWorkerBackendSessionState(fixture.coreDb, {
+          fromState: 'materializing',
+          attemptId: fixture.leaseId,
+          now: () => '2026-08-21T00:00:01.000Z',
+          toState: 'cleanup-pending',
+        });
+        await expect(fixture.runtime.cleanupBackendSession(fixture.identity)).rejects.toThrow(
+          'Sandbox cleanup delete-failed.'
+        );
+        expect(fixture.expectResultOnly).not.toHaveBeenCalled();
+        expect(fixture.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
+        ).toMatchObject({ state: 'reserved' });
+
+        await expect(fixture.runtime.cleanupBackendSession(fixture.identity)).rejects.toThrow(
+          'already dispatched'
+        );
+        expect(fixture.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
+        ).toMatchObject({ state: 'reserved' });
+        expect(
+          retainsLivePartialMaterialization(fixture.backend, fixture.environmentPackage.snapshotId)
+        ).toBe(true);
+
+        await transitionWorkerBackendSessionState(fixture.coreDb, {
+          fromState: 'cleanup-pending',
+          attemptId: fixture.leaseId,
+          now: () => '2026-08-21T00:00:02.000Z',
+          toState: 'cleanup-failed',
+        });
+        mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) => sqlite
+          .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ? WHERE target_id = ?')
+          .run('b'.repeat(64), fixture.identity.runtimeTargetId));
+        await expect(
+          fixture.runtime.cleanupBackendSession(fixture.identity)
+        ).resolves.toBeUndefined();
+        expect(fixture.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
+        ).toMatchObject({
+          currentAgentSessionId: null,
+          currentSandboxBindingRef: null,
+          state: 'idle',
+        });
+        expect(
+          retainsLivePartialMaterialization(fixture.backend, fixture.environmentPackage.snapshotId)
+        ).toBe(false);
+      } finally {
+        fixture.coreDb.sqlite.close();
+      }
     }
-  });
+  );
 
-  it('does not delete a live partial Sandbox after its physical Epoch changes', async () => {
-    const fixture = await failLivePartialSandboxActivation('live_partial_epoch');
-    try {
-      mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) => sqlite
-        .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ? WHERE target_id = ?')
-        .run('b'.repeat(64), fixture.identity.runtimeTargetId));
-      await transitionWorkerBackendSessionState(fixture.coreDb, {
-        fromState: 'materializing',
-        attemptId: fixture.leaseId,
-        now: () => '2026-08-21T00:00:01.000Z',
-        toState: 'cleanup-pending',
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'does not release storage when the reservation revision changes during live partial deletion',
+    async () => {
+      const fixture = await failLivePartialSandboxActivation('live_partial_revision', {
+        duringDelete: (coreDb, storageRef) => {
+          mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
+            .prepare(
+              'UPDATE worker_storage_bindings SET revision = revision + 1 WHERE storage_ref = ?'
+            )
+            .run(storageRef));
+        },
       });
-      await expect(fixture.runtime.cleanupBackendSession(fixture.identity)).rejects.toThrow(
-        'physical Epoch changed'
-      );
-      expect(fixture.expectResultOnly).not.toHaveBeenCalled();
-      expect(fixture.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
-      ).toMatchObject({ state: 'reserved' });
-      expect(
-        retainsLivePartialMaterialization(fixture.backend, fixture.environmentPackage.snapshotId)
-      ).toBe(true);
-
-      await transitionWorkerBackendSessionState(fixture.coreDb, {
-        fromState: 'cleanup-pending',
-        attemptId: fixture.leaseId,
-        now: () => '2026-08-21T00:00:02.000Z',
-        toState: 'cleanup-failed',
-      });
-      await expect(
-        fixture.runtime.cleanupBackendSession(fixture.identity)
-      ).resolves.toBeUndefined();
-      expect(fixture.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
-      ).toMatchObject({
-        currentAgentSessionId: null,
-        currentSandboxBindingRef: null,
-        state: 'idle',
-      });
-      expect(
-        retainsLivePartialMaterialization(fixture.backend, fixture.environmentPackage.snapshotId)
-      ).toBe(false);
-    } finally {
-      fixture.coreDb.sqlite.close();
+      try {
+        const before = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))!;
+        await transitionWorkerBackendSessionState(fixture.coreDb, {
+          fromState: 'materializing',
+          attemptId: fixture.leaseId,
+          now: () => '2026-08-21T00:00:01.000Z',
+          toState: 'cleanup-pending',
+        });
+        await expect(fixture.runtime.cleanupBackendSession(fixture.identity)).rejects.toThrow(
+          'Worker storage revision changed.'
+        );
+        expect(fixture.expectResultOnly).not.toHaveBeenCalled();
+        expect(fixture.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
+        ).toMatchObject({ revision: before.revision + 1, state: 'reserved' });
+      } finally {
+        fixture.coreDb.sqlite.close();
+      }
     }
-  });
+  );
+
+  // CARRIED(pre-resident-closure, JOINT-021 slice 8)
+  it.skipIf(process.env.OPENKIT_CARRIED_PRE_RESIDENT_CLOSURE !== '1')(
+    'does not delete a live partial Sandbox after its physical Epoch changes',
+    async () => {
+      const fixture = await failLivePartialSandboxActivation('live_partial_epoch');
+      try {
+        mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) => sqlite
+          .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ? WHERE target_id = ?')
+          .run('b'.repeat(64), fixture.identity.runtimeTargetId));
+        await transitionWorkerBackendSessionState(fixture.coreDb, {
+          fromState: 'materializing',
+          attemptId: fixture.leaseId,
+          now: () => '2026-08-21T00:00:01.000Z',
+          toState: 'cleanup-pending',
+        });
+        await expect(fixture.runtime.cleanupBackendSession(fixture.identity)).rejects.toThrow(
+          'physical Epoch changed'
+        );
+        expect(fixture.expectResultOnly).not.toHaveBeenCalled();
+        expect(fixture.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
+        ).toMatchObject({ state: 'reserved' });
+        expect(
+          retainsLivePartialMaterialization(fixture.backend, fixture.environmentPackage.snapshotId)
+        ).toBe(true);
+
+        await transitionWorkerBackendSessionState(fixture.coreDb, {
+          fromState: 'cleanup-pending',
+          attemptId: fixture.leaseId,
+          now: () => '2026-08-21T00:00:02.000Z',
+          toState: 'cleanup-failed',
+        });
+        await expect(
+          fixture.runtime.cleanupBackendSession(fixture.identity)
+        ).resolves.toBeUndefined();
+        expect(fixture.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
+        expect(
+          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: fixture.storageRef }))
+        ).toMatchObject({
+          currentAgentSessionId: null,
+          currentSandboxBindingRef: null,
+          state: 'idle',
+        });
+        expect(
+          retainsLivePartialMaterialization(fixture.backend, fixture.environmentPackage.snapshotId)
+        ).toBe(false);
+      } finally {
+        fixture.coreDb.sqlite.close();
+      }
+    }
+  );
 
   it.for(['image.acquire', 'image.build', 'image.inspect', 'image.acquire.pending'] as const)(
     'keeps the ready connection usable after rejected %s and live cleanup',
