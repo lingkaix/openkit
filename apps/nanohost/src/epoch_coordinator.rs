@@ -3196,7 +3196,7 @@ impl EpochCoordinator {
     ///
     /// # Errors
     ///
-    /// Refuses changed local binding before contact. Unknown Create or Gateway-only Delete absence retains the writer and uses the existing whole-Epoch fence; neither result is a physical release receipt.
+    /// Refuses changed local binding before contact. A proved pre-identity Create cleanup is request-local after physical absence and local cleanup. Unknown Create or Gateway-only Delete absence retains the writer and fences the Epoch.
     /// Create and Carry deliver write authority: after this Epoch has failed they submit nothing to the SDK.
     pub fn execute_lifecycle_effect(
         &mut self,
@@ -3340,7 +3340,7 @@ impl EpochCoordinator {
                             }
                             // The adapter alone installs its verified physical name and reverse labels.
                             template.name = None;
-                            client
+                            match client
                                 .create_incarnation(
                                     &bound,
                                     original.create_operation,
@@ -3351,16 +3351,15 @@ impl EpochCoordinator {
                                     original.request_uuid,
                                 )
                                 .await
-                                .map(|sandbox| {
-                                    LifecycleEffectResult::SandboxCreated(Box::new(sandbox))
-                                })
-                                .map_err(|error| {
-                                    if error == crate::openshell_address::AddressError::Conflict {
-                                        EpochFault::IdentityMismatch
-                                    } else {
-                                        EpochFault::MemberExited(None)
-                                    }
-                                })
+                            {
+                                Ok(sandbox) => {
+                                    Ok(LifecycleEffectResult::SandboxCreated(Box::new(sandbox)))
+                                }
+                                Err(LifecycleEffectError::CreateCleanupProved) => {
+                                    Ok(LifecycleEffectResult::SandboxCreateFailed)
+                                }
+                                Err(LifecycleEffectError::Epoch(fault)) => Err(fault),
+                            }
                         }
                         LifecycleEffectKind::OpenBridge => {
                             match client
@@ -3449,10 +3448,8 @@ impl EpochCoordinator {
         let result = self.settle(result)?;
         let state = match result {
             LifecycleEffectResult::SandboxCreateFailed => {
-                // A legacy failure marker is not physical proof for the original held claim.
-                return self
-                    .settle(Err(EpochFault::IdentityMismatch))
-                    .map_err(Into::into);
+                self.complete_sandbox_cleanup(original.address)?;
+                return Err(LifecycleEffectError::CreateCleanupProved);
             }
             LifecycleEffectResult::SandboxCreated(sandbox) => {
                 let sandbox = *sandbox;
@@ -7731,7 +7728,18 @@ mod tests {
                 let result = original.execute_lifecycle_effect(&request,
                     Some(openshell_sdk::SandboxSpec { name: Some(address.into()), image: Some("fixture-image".into()), ..Default::default() }),
                     Some(openshell_sdk::raw::proto::SandboxPolicy::default()), Vec::new(), None, (&placement, Some(deadline)));
-                assert!(matches!(result, Err(super::LifecycleEffectError::Epoch(EpochFault::MemberExited(None)))));
+                assert!(
+                    matches!(
+                        result,
+                        Err(super::LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(
+                            super::CreateUncertainty {
+                                certainty_loss: super::CreateCertaintyLossPoint::ReadyTimeout,
+                                ..
+                            }
+                        )))
+                    ),
+                    "an accepted Create with no timely Ready proof must fence as uncertain"
+                );
                 let methods = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>();
                 assert_eq!(methods, ["CreateSandbox", "GetSandbox"], "accepted Create must reach held original Get, with zero Delete or repeated Create");
                 assert_eq!(original.inspect_storage(storage_ref, 1)["state"], "attached");

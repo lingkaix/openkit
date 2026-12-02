@@ -681,11 +681,11 @@ fn stock_consumer_binds_original_gateway_before_connection() {
                 let mut rows = [IncarnationRow { scope, incarnation:vector, mapping_version:1, create_intent:"first-create", native_id:reopened.then_some("native-id"), attachment_generation:1, stopped:false }];
                 let bound = BoundAddress::from_rows(scope, &mut rows, vector).unwrap();
                 let result = if reopened {
-                    provider.inspect_incarnation(&bound).await.map(|observed| observed.unwrap().id)
+                    provider.inspect_incarnation(&bound).await.unwrap().unwrap().id
                 } else {
-                    provider.create_incarnation(&bound, "first-create", SandboxSpec { image:Some("fixture-image".into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], Instant::now() + Duration::from_secs(120), None).await.map(|observed| observed.id)
+                    provider.create_incarnation(&bound, "first-create", SandboxSpec { image:Some("fixture-image".into()), ..Default::default() }, openshell_sdk::raw::proto::SandboxPolicy::default(), &[], Instant::now() + Duration::from_secs(120), None).await.unwrap().id
                 };
-                assert_eq!(result, Ok("native-id".into()), "stock consumer must bind its original Gateway before installing or connecting the SDK transport");
+                assert_eq!(result, "native-id", "stock consumer must bind its original Gateway before installing or connecting the SDK transport");
                 assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>(), if reopened { vec!["Health", "GetSandbox"] } else { vec!["Health", "CreateSandbox", "GetSandbox"] });
                 assert_eq!(provider.bind_provider_gateway("other-gateway"), Err(AddressError::Conflict), "the consumer correction must not permit post-connect relabelling");
                 let foreign_scope = ProviderScope { gateway:"other-gateway", ..scope };

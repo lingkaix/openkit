@@ -12,6 +12,15 @@ import { registerNanoHostTransportAdmissionRoutes } from '../auth/nanohost-trans
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import { createOpenKitAccessTokenSecret } from '../auth/nanohost-transport-token.js';
 import { enrollNanoHostTransportIdentity } from '../auth/nanohost-transport-token-store.js';
+import {
+  bindSchedulerExecutionAttemptSession,
+  createSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostSandboxCreatePayloadDigest,
+} from '../runtime/nanohost-effect-identity.js';
 import { createNanoHostHarnessRuntime } from '../runtime/nanohost-harness.js';
 import { dispatchNanoHostHarnessOperation } from '../runtime/nanohost-harness-records.js';
 import {
@@ -20,27 +29,37 @@ import {
   registerNanoHostSessionSemanticRoutes,
 } from '../runtime/nanohost-session-dispatch.js';
 import {
+  type AdmittedWorkerStorageAttachment,
+  activateWorkerStorageAttachment,
+  createAndReserveWorkerStorageAttachment,
+  getWorkerStorageParticipant,
+  getWorkerStoragePlacement,
+} from '../runtime/worker-storage-bindings.js';
+import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { openCoreDb, openCoreReadDb } from '../storage/db.js';
+import { openCoreDb, openCoreReadDb, openWorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations } from '../storage/migrate.js';
+import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   enrollAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
+import { ensureLocalUser } from './local-user.js';
+import { createTestQueueEntry } from './scheduler-admissions.js';
 
 const [root, peerMode] = process.argv.slice(2);
 const pairing = peerMode === 'runtime-pair';
 const successorPort = pairing ? undefined : peerMode;
 assert(root);
 const coreDb = successorPort === undefined ? openCoreDb(root) : openCoreReadDb(root);
-let identityId = 'nanohost-a';
+let identityId = 'host_00000000-0000-7001-8000-000000000001';
 const { deploymentId } = readDataRootLayoutMarker(root);
 const now = new Date();
 const releaseIdentity = { sourceCommit: 'a'.repeat(40), releaseTag: 'v0.1.0' };
@@ -122,20 +141,190 @@ if (successorPort === undefined && !pairing) {
     assert.equal(context.res.status, 204);
     const target = observeTarget();
     assert(target?.physicalEpoch);
-    await createNanoHostHarnessRuntime(nativeStorage.value.owner, {
+    const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
+    const sandboxBindingRef = 'app-replacement-sandbox-binding';
+    const sandboxIntegrationBindingRef = 'app-replacement-idle-sandbox';
+    const imageDigest = `sha256:${'f'.repeat(64)}`;
+    const workspaceId = allocateEntityId('ws');
+    const threadId = allocateEntityId('th');
+    const agentSessionId = allocateEntityId('as');
+    const userId = ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
+    const workspace = openWorkspaceDb(root, workspaceId);
+    try {
+      applyScopedMigrations(workspace);
+    } finally {
+      workspace.sqlite.close();
+    }
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: 'app-replacement-resident',
+      requestedAgentId: 'agent_worker',
+      text: 'Prepare the resident Sandbox.',
+      threadId,
+      triggerActor: { kind: 'user', id: userId },
+      turnId: allocateEntityId('tu'),
+      workspaceId,
+    });
+    const { attemptId } = createSchedulerExecutionAttempt(coreDb, {
+      entry,
+      preparationInput: { admission: entry },
+    });
+    bindSchedulerExecutionAttemptSession(coreDb, { attemptId, agentSessionId });
+    const provider = dispatch.readAcceptedProviderReadiness({
+      identityId,
+      deploymentId,
+      targetId: target.targetId,
+      connectionGeneration: target.connectionGeneration,
+      physicalEpoch: target.physicalEpoch,
+    });
+    const timestamp = new Date().toISOString();
+    const { owner } = nativeStorage.value;
+    let placement: AdmittedWorkerStorageAttachment['placement'];
+    const admitted: AdmittedWorkerStorageAttachment = {
+      attemptId,
+      target,
+      read: owner.read,
+      write: owner.writeStorageAttachment,
+      writeReservation: owner.writeStorageReservation,
+      authorizeContributor: (contributor) =>
+        contributor.workspaceId === workspaceId &&
+        contributor.threadId === threadId &&
+        contributor.responsibleUserId === userId,
+      isCurrentAttempt: () => {
+        const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
+        return attempt.phase === 'open' && attempt.agentSessionId === agentSessionId;
+      },
+      get placement() {
+        assert(placement, 'Fixture Create must be prepared before Native reservation.');
+        return placement;
+      },
+    };
+    const reserved = await createAndReserveWorkerStorageAttachment(
+      coreDb,
+      {
+        agentSessionId,
+        authorizeContributor: admitted.authorizeContributor,
+        deploymentId,
+        layout: {
+          family: 'openkit-worker',
+          version: '1',
+          uid: 1000,
+          gid: 1000,
+          workingDirectory: '/workspace',
+          platform: { architecture: 'amd64', os: 'linux' },
+          targets: [{ target: '/workspace' }],
+        },
+        now: timestamp,
+        purpose: 'work',
+        responsibleUserId: userId,
+        runtimeTargetId: target.targetId,
+        threadId,
+        workspaceId,
+        prepareCreate(storage) {
+          provider.assertCurrent();
+          const request = createNanoHostEffectRequest(
+            {
+              backendSessionId: 'app-replacement-backend',
+              packageSnapshotId: 'app-replacement-package',
+            },
+            attemptId,
+            'sandbox.create',
+            {
+              credentialBindings: [],
+              environment: {},
+              imageDigest,
+              policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+              storage,
+            }
+          );
+          assert(request.input && request.requestId);
+          placement = {
+            createOperationId: request.requestId,
+            createPayloadDigest: nanoHostSandboxCreatePayloadDigest(request.input),
+            createDeadline: new Date(Date.parse(timestamp) + 60_000).toISOString(),
+            createPrincipalRef: provider.createPrincipalRef,
+            providerGatewayRef: provider.providerGatewayRef,
+            providerWorkspace: provider.providerWorkspace,
+            providerMappingVersion: provider.providerMappingVersion,
+            providerRequestUuid: null,
+            projection: {
+              sandboxBindingRef,
+              sandboxIntegrationBindingRef,
+              sandboxCompatibilityKey,
+              imageDigest,
+              environmentClass: 'shared-worker',
+              maxOpenSessions: 64,
+              maxHarnesses: 8,
+              maxActiveTurns: 1,
+            },
+          };
+        },
+      },
+      admitted
+    );
+    const observed = owner.read((sqlite) =>
+      getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+    );
+    assert(observed.state === 'ready' && observed.value);
+    const original = observed.value;
+    const targets = reserved.targets
+      .filter(({ active }) => active)
+      .map((mount) => ({ ...mount, initialized: true }));
+    // Supply the fixture provider's matching Create result through the real activation writer.
+    const attached = await activateWorkerStorageAttachment(
+      coreDb,
+      {
+        storageRef: reserved.storageRef,
+        expectedRevision: reserved.revision,
+        attachmentGeneration: reserved.attachmentGeneration,
+        sandboxBindingRef,
+        targets,
+        createSuccess: {
+          original,
+          connectionGeneration: target.connectionGeneration,
+          result: {
+            sandboxId: original.providerAddress,
+            state: original.providerAddress,
+            providerNativeId: 'app-replacement-native-id',
+            storage: {
+              storageRef: reserved.storageRef,
+              attachmentGeneration: reserved.attachmentGeneration,
+              layoutDigest: reserved.layoutDigest,
+              scopeDigest: reserved.scopeDigest,
+              targets: targets.map(({ target: mount, volumeRef, initialized }) => ({
+                target: mount,
+                volumeRef,
+                initialized,
+              })),
+            },
+          },
+        },
+      },
+      admitted
+    );
+    assert.equal(attached.state, 'attached');
+    const participant = owner.read((sqlite) =>
+      getWorkerStorageParticipant({ sqlite }, { admissionAttemptId: attemptId })
+    );
+    assert(participant.state === 'ready' && participant.value);
+    assert.equal(participant.value.storageRef, attached.storageRef);
+    assert.equal(participant.value.attachmentGeneration, attached.attachmentGeneration);
+    assert.equal(participant.value.releaseProofRef, null);
+    await createNanoHostHarnessRuntime(owner, {
       adapterId: 'codex',
       adapterVersion: '0.166.0',
       harnessBindingRef: 'app-replacement-harness-binding',
       harnessCompatibilityKey: 'b'.repeat(64),
       harnessInstanceId: 'app-replacement-harness',
-      imageDigest: `sha256:${'f'.repeat(64)}`,
+      imageDigest,
       originPhysicalEpoch: target.physicalEpoch,
-      sandboxBindingRef: 'app-replacement-sandbox-binding',
-      sandboxCompatibilityKey: 'a'.repeat(64),
-      sandboxIntegrationBindingRef: 'app-replacement-idle-sandbox',
-      sandboxRuntimeId: 'app-replacement-sandbox',
-      runtimeTargetId: identityId,
-      timestamp: new Date().toISOString(),
+      sandboxBindingRef,
+      sandboxCompatibilityKey,
+      sandboxIntegrationBindingRef,
+      sandboxRuntimeId: original.sandboxRuntimeId,
+      runtimeTargetId: target.targetId,
+      timestamp,
     });
   });
 }
