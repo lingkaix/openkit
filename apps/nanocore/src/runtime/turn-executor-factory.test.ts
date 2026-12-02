@@ -166,6 +166,7 @@ import {
   DEMO_WORKSPACE_ID,
 } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import {
   currentAdmittedTestNanoHostOwner,
   currentAdmittedTestNanoHostStorage,
@@ -396,6 +397,10 @@ const resolveAgentEnvironmentPackage: typeof resolvePackage = (input) =>
   resolvePackage(preparedInput(input));
 const resolveAgentEnvironmentPackageMetadata: typeof resolveMetadata = (input) =>
   resolveMetadata(preparedInput(input));
+
+const factoryHostEpoch = testEntityId('hepoch', 'factory-original');
+const factorySuccessorEpoch = testEntityId('hepoch', 'factory-successor');
+const factoryPredecessorEpoch = testEntityId('hepoch', 'factory-predecessor');
 
 const fixtureDatabases: ReturnType<typeof openCoreDb>[] = [];
 afterAll(() => {
@@ -911,8 +916,7 @@ async function admitFactoryTurnJournal(
 async function anchorNanoHostMaterialization(
   coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
   backend: WorkerGovernanceBackend,
-  environmentPackage: AgentEnvironmentPackage,
-  nativeCoreOwner = false
+  environmentPackage: AgentEnvironmentPackage
 ): Promise<void> {
   const fixtureStore = new FsStore({ dataRoot: coreDb.dataRoot });
   try {
@@ -985,66 +989,23 @@ async function anchorNanoHostMaterialization(
     lease = { sandboxBindingRef };
   }
   await admitFactoryTurnJournal(coreDb, environmentPackage, leaseId, identity);
-  if (nativeCoreOwner) {
-    await recordWorkerBackendSessionMaterializing(coreDb, {
-      identity,
-      backendVersion: '0.0.99',
-      backendLineage:
-        environmentPackage.runtime.image.kind === 'reference'
-          ? { kind: 'reference', imageRef: environmentPackage.runtime.image.ref }
-          : {
-              kind: 'build',
-              buildArgumentsDigest: environmentPackage.runtime.image.argumentsDigest,
-              buildContextDigest: environmentPackage.runtime.image.contextDigest,
-              buildInputDigest: environmentPackage.runtime.image.input.digest,
-              resultingImageDigest: `sha256:${'c'.repeat(64)}`,
-            },
-      lineage: environmentPackage.scope,
-      sandboxBindingRef: lease.sandboxBindingRef,
-      now: () => environmentPackage.createdAt,
-    });
-    return;
-  }
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-    .prepare(
-      `INSERT INTO worker_backend_sessions (
-         attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
-         package_snapshot_id, backend_kind, deployment_id, backend_version,
-         backend_session_id, runtime_target_id, origin_physical_epoch,
-         backend_lineage_json, sandbox_binding_ref, staging_directory_ref,
-         transient_provider_instance_id, workspace_handoff_state, state,
-         created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '0.0.99', ?, ?, ?, ?, ?, ?, ?,
-         'pending', 'materializing', ?, ?)`
-    )
-    .run(
-      leaseId,
-      environmentPackage.scope.workspaceId,
-      environmentPackage.scope.threadId,
-      environmentPackage.scope.turnId,
-      identity.agentSessionId,
-      identity.packageSnapshotId,
-      identity.backendKind,
-      identity.deploymentId,
-      identity.backendSessionId,
-      identity.runtimeTargetId,
-      target.physicalEpoch,
-      JSON.stringify(
-        environmentPackage.runtime.image.kind === 'reference'
-          ? { imageRef: environmentPackage.runtime.image.ref }
-          : {
-              buildArgumentsDigest: environmentPackage.runtime.image.argumentsDigest,
-              buildContextDigest: environmentPackage.runtime.image.contextDigest,
-              buildInputDigest: environmentPackage.runtime.image.input.digest,
-              resultingImageDigest: `sha256:${'c'.repeat(64)}`,
-            }
-      ),
-      lease?.sandboxBindingRef ?? `lease-binding:${leaseId}`,
-      identity.stagingDirectoryRef,
-      identity.transientProviderInstanceId,
-      environmentPackage.createdAt,
-      environmentPackage.createdAt
-    ));
+  await recordWorkerBackendSessionMaterializing(coreDb, {
+    identity,
+    backendVersion: '0.0.99',
+    backendLineage:
+      environmentPackage.runtime.image.kind === 'reference'
+        ? { kind: 'reference', imageRef: environmentPackage.runtime.image.ref }
+        : {
+            kind: 'build',
+            buildArgumentsDigest: environmentPackage.runtime.image.argumentsDigest,
+            buildContextDigest: environmentPackage.runtime.image.contextDigest,
+            buildInputDigest: environmentPackage.runtime.image.input.digest,
+            resultingImageDigest: `sha256:${'c'.repeat(64)}`,
+          },
+    lineage: environmentPackage.scope,
+    sandboxBindingRef: lease.sandboxBindingRef,
+    now: () => environmentPackage.createdAt,
+  });
 }
 
 /**
@@ -1504,20 +1465,13 @@ async function failLivePartialSandboxActivation(
     },
     snapshotId: `aepsnap_${label}`,
   });
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-    .prepare(
-      `INSERT INTO nanohost_runtime_targets (
-         target_id, identity_id, deployment_id, connection_generation,
-         predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-       ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`
-    )
-    .run(
-      `target_${label}`,
-      `identity_${label}`,
-      `deployment_${label}`,
-      'a'.repeat(64),
-      environmentPackage.createdAt
-    ));
+  await recordTestNativeRuntimeTarget(coreDb, `target_${label}`, {
+    identityId: `identity_${label}`,
+    deploymentId: `deployment_${label}`,
+    physicalEpoch: factoryHostEpoch,
+    allocationAt: environmentPackage.createdAt,
+    readyAt: environmentPackage.createdAt,
+  });
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     coreDb,
@@ -1620,19 +1574,13 @@ async function prepareNonmemberAdminWorkerStorage(label: string) {
     },
     snapshotId: `aepsnap_${label}`,
   });
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-    .prepare(
-      `INSERT INTO nanohost_runtime_targets (
-         target_id, identity_id, deployment_id, connection_generation,
-         predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-       ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-    )
-    .run(
-      `target_${label}`,
-      `identity_${label}`,
-      `deployment_${label}`,
-      environmentPackage.createdAt
-    ));
+  await recordTestNativeRuntimeTarget(coreDb, `target_${label}`, {
+    identityId: `identity_${label}`,
+    deploymentId: `deployment_${label}`,
+    physicalEpoch: factoryHostEpoch,
+    allocationAt: environmentPackage.createdAt,
+    readyAt: environmentPackage.createdAt,
+  });
   await authorizeNanoHostPackage(coreDb, environmentPackage, {
     membership: false,
     ownerUserId,
@@ -3958,7 +3906,7 @@ it.each([
       });
     }
     const beforeMaterialization = vi.fn(() =>
-      anchorNanoHostMaterialization(coreDb, backend, next, true)
+      anchorNanoHostMaterialization(coreDb, backend, next)
     );
     const close = vi.spyOn(
       backend as unknown as { closeDurableAgentSession(): Promise<void> },
@@ -4808,7 +4756,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        factoryProviderReadiness(factoryHostEpoch),
         admittedReadinessTarget(runtimeTarget)
       );
 
@@ -4942,7 +4890,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        factoryProviderReadiness(factoryHostEpoch),
         admittedReadinessTarget(runtimeTarget)
       );
 
@@ -4985,9 +4933,9 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-pre-witness-cleanup',
         imageDigest: `sha256:${'1'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-pre-witness-cleanup',
-        sandboxCompatibilityKey,
+        sandboxCompatibilityKey: `sha256:${sandboxCompatibilityKey}`,
         sandboxIntegrationBindingRef: 'integration-pre-witness-cleanup',
         sandboxRuntimeId: 'sandbox-runtime-pre-witness-cleanup',
         runtimeTargetId: identity.runtimeTargetId,
@@ -5075,7 +5023,7 @@ describe('createConfiguredTurnExecutor', () => {
         ...first,
         freshEmpty: true,
         observedAt: '2026-08-21T00:00:01.000Z',
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: factoryHostEpoch,
         predecessorFenced: true,
         ready: true,
       });
@@ -5089,30 +5037,6 @@ describe('createConfiguredTurnExecutor', () => {
         stagingDirectoryRef: 'runtime-staging/epoch-race',
         transientProviderInstanceId: null,
       };
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO worker_backend_sessions (
-             attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
-             package_snapshot_id, backend_kind, deployment_id, backend_session_id,
-             runtime_target_id, origin_physical_epoch, backend_lineage_json,
-             sandbox_binding_ref, staging_directory_ref, workspace_handoff_state,
-             state, created_at, updated_at
-           ) VALUES ('${testEntityId('attempt', 'lease_epoch_race')}', 'ws_00000000-0000-75f7-b25a-09c4b172778e', 'th_00000000-0000-7f4f-88a5-4b398f8f889d',
-             'tu_00000000-0000-72bc-acff-63dafcde7826', ?, ?, 'openshell', ?, ?, ?, ?, ?,
-             'sandbox-binding-epoch-race', ?, 'pending', 'materializing', ?, ?)`
-        )
-        .run(
-          identity.agentSessionId,
-          identity.packageSnapshotId,
-          identity.deploymentId,
-          identity.backendSessionId,
-          identity.runtimeTargetId,
-          'a'.repeat(64),
-          JSON.stringify({ imageRef: 'openkit/worker:test' }),
-          identity.stagingDirectoryRef,
-          '2026-08-21T00:00:01.000Z',
-          '2026-08-21T00:00:01.000Z'
-        ));
       const epochPackage = await completeNanoHostPackage({
         scope: {
           agentSessionId: identity.agentSessionId,
@@ -5143,10 +5067,12 @@ describe('createConfiguredTurnExecutor', () => {
               operation: 'image.inspect',
               input: Readonly<Record<string, unknown>>
             ): Promise<Record<string, unknown>>;
+            planSession: WorkerGovernanceBackend['planSession'];
             requireAttemptId(packageSnapshotId: string): string;
           };
         }
       ).backend;
+      backend.planSession = () => identity;
       backend.requireAttemptId = () => testEntityId('attempt', 'lease_epoch_race');
       await anchorNanoHostMaterialization(
         coreDb,
@@ -5174,7 +5100,7 @@ describe('createConfiguredTurnExecutor', () => {
         ...replacement,
         freshEmpty: true,
         observedAt: '2026-08-21T00:00:03.000Z',
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: factorySuccessorEpoch,
         predecessorFenced: true,
         ready: true,
       });
@@ -5437,7 +5363,7 @@ describe('createConfiguredTurnExecutor', () => {
     await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
       ...firstGeneration,
       freshEmpty: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: factoryHostEpoch,
       predecessorFenced: true,
       ready: true,
       observedAt: '2026-08-21T00:00:01.000Z',
@@ -5449,9 +5375,9 @@ describe('createConfiguredTurnExecutor', () => {
       harnessCompatibilityKey: 'd'.repeat(64),
       harnessInstanceId: 'harness-unready-admission',
       imageDigest: `sha256:${'a'.repeat(64)}`,
-      originPhysicalEpoch: 'a'.repeat(64),
+      originPhysicalEpoch: factoryHostEpoch,
       sandboxBindingRef: 'sandbox-binding-unready-admission',
-      sandboxCompatibilityKey: 'b'.repeat(64),
+      sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
       sandboxIntegrationBindingRef: 'integration-sandbox-binding-unready-admission',
       sandboxRuntimeId: 'sandbox-runtime-unready-admission',
       runtimeTargetId: 'target-unready-admission',
@@ -5591,16 +5517,13 @@ describe('createConfiguredTurnExecutor', () => {
       vi.setSystemTime(new Date('2026-08-21T00:00:00.000Z'));
       const coreDb = await createFactoryCoreDb();
       try {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            `INSERT INTO nanohost_runtime_targets (
-               target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-             ) VALUES ('target_never_polled', 'identity_never_polled',
-                       'deployment_never_polled', 1, 1, 1, 1,
-                       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-          )
-          .run('2026-08-21T00:00:00.000Z'));
+        await recordTestNativeRuntimeTarget(coreDb, 'target_never_polled', {
+          identityId: 'identity_never_polled',
+          deploymentId: 'deployment_never_polled',
+          physicalEpoch: factoryHostEpoch,
+          allocationAt: '2026-08-21T00:00:00.000Z',
+          readyAt: '2026-08-21T00:00:00.000Z',
+        });
         await createNanoHostHarnessRuntime(coreDb, {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
@@ -5608,9 +5531,9 @@ describe('createConfiguredTurnExecutor', () => {
           harnessCompatibilityKey: 'd'.repeat(64),
           harnessInstanceId: 'harness-never-polled',
           imageDigest: `sha256:${'a'.repeat(64)}`,
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: factoryHostEpoch,
           sandboxBindingRef: 'sandbox-binding-never-polled',
-          sandboxCompatibilityKey: 'b'.repeat(64),
+          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
           sandboxIntegrationBindingRef: 'integration-never-polled',
           sandboxRuntimeId: 'sandbox-runtime-never-polled',
           runtimeTargetId: 'target_never_polled',
@@ -5733,7 +5656,7 @@ describe('createConfiguredTurnExecutor', () => {
     await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
       ...generation,
       freshEmpty: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: factoryHostEpoch,
       predecessorFenced: true,
       ready: true,
       observedAt: '2026-08-21T00:00:01.000Z',
@@ -5782,14 +5705,13 @@ describe('createConfiguredTurnExecutor', () => {
     const coreDb = await createFactoryCoreDb();
     const sandboxCompatibilityKey = 'a'.repeat(64);
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_factory_restore', 'identity_factory_restore', 'deployment_factory_restore', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-08-21T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_factory_restore', {
+        identityId: 'identity_factory_restore',
+        deploymentId: 'deployment_factory_restore',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-08-21T00:00:00.000Z',
+        readyAt: '2026-08-21T00:00:00.000Z',
+      });
       await createNanoHostHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
@@ -5797,9 +5719,9 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-factory-restore',
         imageDigest: `sha256:${'f'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-factory-restore',
-        sandboxCompatibilityKey,
+        sandboxCompatibilityKey: `sha256:${sandboxCompatibilityKey}`,
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-factory-restore',
         sandboxRuntimeId: 'sandbox-runtime-factory-restore',
         runtimeTargetId: 'target_factory_restore',
@@ -5982,7 +5904,7 @@ describe('createConfiguredTurnExecutor', () => {
         ...replacementGeneration,
         freshEmpty: true,
         observedAt: new Date().toISOString(),
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: factorySuccessorEpoch,
         predecessorFenced: true,
         ready: true,
       });
@@ -6146,20 +6068,12 @@ describe('createConfiguredTurnExecutor', () => {
     const workspaceId = options.scope?.workspaceId ?? testEntityId('ws', `workspace_${label}`);
     const threadId = options.scope?.threadId ?? testEntityId('th', `thread_${label}`);
     const agentSessionId = options.scope?.agentSessionId ?? testEntityId('as', `as_${label}`);
-    mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-      .prepare(
-        `INSERT INTO nanohost_runtime_targets (
-           target_id, identity_id, deployment_id, connection_generation,
-           predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-         ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`
-      )
-      .run(
-        `target_${label}`,
-        `identity_${label}`,
-        readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
-        'a'.repeat(64),
-        '2026-09-06T00:00:00.000Z'
-      ));
+    await recordTestNativeRuntimeTarget(coreDb, `target_${label}`, {
+      identityId: `identity_${label}`,
+      physicalEpoch: factoryHostEpoch,
+      allocationAt: '2026-09-06T00:00:00.000Z',
+      readyAt: '2026-09-06T00:00:00.000Z',
+    });
     const providerConfiguration =
       options.providerAccessShapes === undefined
         ? undefined
@@ -7741,11 +7655,11 @@ describe('createConfiguredTurnExecutor', () => {
       },
     };
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(`INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id,
-        connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count)
-        VALUES ('target_thread_root', 'identity_thread_root', 'deployment_thread_root', 1, 1, 1, 1, ?, ?, 1)`)
-        .run('a'.repeat(64), new Date().toISOString()));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_thread_root', {
+        identityId: 'identity_thread_root',
+        deploymentId: 'deployment_thread_root',
+        physicalEpoch: factoryHostEpoch,
+      });
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
@@ -7909,7 +7823,7 @@ describe('createConfiguredTurnExecutor', () => {
           ).sessionWorkspace.compatibilityKey.digest,
           now,
         });
-        await anchorNanoHostMaterialization(coreDb, backend, pkg, true);
+        await anchorNanoHostMaterialization(coreDb, backend, pkg);
         return { pkg, sandboxBindingRef, attemptId };
       };
 
@@ -8063,11 +7977,11 @@ describe('createConfiguredTurnExecutor', () => {
         },
       };
       try {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(`INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id,
-        connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count)
-        VALUES ('target_thread_root', 'identity_thread_root', 'deployment_thread_root', 1, 1, 1, 1, ?, ?, 1)`)
-          .run('a'.repeat(64), new Date().toISOString()));
+        await recordTestNativeRuntimeTarget(coreDb, 'target_thread_root', {
+          identityId: 'identity_thread_root',
+          deploymentId: 'deployment_thread_root',
+          physicalEpoch: factoryHostEpoch,
+        });
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: core,
           coreDb,
@@ -9716,7 +9630,7 @@ describe('createConfiguredTurnExecutor', () => {
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+          factoryProviderReadiness(factoryHostEpoch),
           admittedReadinessTarget({ ...target, coreDb })
         );
         // Project an already observed producer request; never re-run its completed private owner hooks.
@@ -11472,7 +11386,7 @@ describe('createConfiguredTurnExecutor', () => {
         // The outside peer proves a fenced predecessor and ready fresh Epoch B.
         const replacement = await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
           ...generation,
-          physicalEpoch: 'b'.repeat(64),
+          physicalEpoch: factorySuccessorEpoch,
           predecessorFenced: true,
           freshEmpty: true,
           ready: true,
@@ -13711,14 +13625,13 @@ describe('createConfiguredTurnExecutor', () => {
       },
     };
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_restart_same_epoch', 'identity_restart_same_epoch', 'deployment_restart_same_epoch', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-09-06T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_restart_same_epoch', {
+        identityId: 'identity_restart_same_epoch',
+        deploymentId: 'deployment_restart_same_epoch',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-09-06T00:00:00.000Z',
+        readyAt: '2026-09-06T00:00:00.000Z',
+      });
       const layout = {
         family: 'openkit-worker',
         gid: 1000,
@@ -14475,14 +14388,13 @@ describe('createConfiguredTurnExecutor', () => {
       };
 
       try {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_absent_cleanup', 'identity_absent_cleanup', 'deployment_absent_cleanup', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-          )
-          .run('2026-08-21T00:00:00.000Z'));
+        await recordTestNativeRuntimeTarget(coreDb, 'target_absent_cleanup', {
+          identityId: 'identity_absent_cleanup',
+          deploymentId: 'deployment_absent_cleanup',
+          physicalEpoch: factoryHostEpoch,
+          allocationAt: '2026-08-21T00:00:00.000Z',
+          readyAt: '2026-08-21T00:00:00.000Z',
+        });
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           coreDb,
@@ -14521,9 +14433,9 @@ describe('createConfiguredTurnExecutor', () => {
           harnessCompatibilityKey: 'd'.repeat(64),
           harnessInstanceId: 'harness-absent-cleanup',
           imageDigest: `sha256:${'a'.repeat(64)}`,
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: factoryHostEpoch,
           sandboxBindingRef: identity.backendSessionId,
-          sandboxCompatibilityKey: `${identity.backendSessionId.slice(3, 19)}${'b'.repeat(48)}`,
+          sandboxCompatibilityKey: `sha256:${identity.backendSessionId.slice(3, 19)}${'b'.repeat(48)}`,
           sandboxIntegrationBindingRef: 'integration-sandbox-binding-absent-cleanup',
           sandboxRuntimeId: 'sandbox-runtime-absent-cleanup',
           runtimeTargetId: 'target_absent_cleanup',
@@ -14633,15 +14545,13 @@ describe('createConfiguredTurnExecutor', () => {
       };
       try {
         const timestamp = '2026-08-21T00:00:00.000Z';
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            `INSERT INTO nanohost_runtime_targets (
-               target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-             ) VALUES ('target_pending_cleanup', 'identity_pending_cleanup',
-                       'deployment_pending_cleanup', 1, 1, 1, 1, ?, ?, 1)`
-          )
-          .run('a'.repeat(64), timestamp));
+        await recordTestNativeRuntimeTarget(coreDb, 'target_pending_cleanup', {
+          identityId: 'identity_pending_cleanup',
+          deploymentId: 'deployment_pending_cleanup',
+          physicalEpoch: factoryHostEpoch,
+          allocationAt: timestamp,
+          readyAt: timestamp,
+        });
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           coreDb,
@@ -14863,15 +14773,13 @@ describe('createConfiguredTurnExecutor', () => {
 
     try {
       const failureAt = '2026-08-21T00:00:00.000Z';
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_reserved_cleanup', 'identity_reserved_cleanup',
-                     'deployment_reserved_cleanup', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run(failureAt));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_reserved_cleanup', {
+        identityId: 'identity_reserved_cleanup',
+        deploymentId: 'deployment_reserved_cleanup',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: failureAt,
+        readyAt: failureAt,
+      });
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
@@ -15089,15 +14997,13 @@ describe('createConfiguredTurnExecutor', () => {
     };
 
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_post_fence', 'identity_post_fence',
-                     'deployment_post_fence', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-08-21T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_post_fence', {
+        identityId: 'identity_post_fence',
+        deploymentId: 'deployment_post_fence',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-08-21T00:00:00.000Z',
+        readyAt: '2026-08-21T00:00:00.000Z',
+      });
       const initialRuntime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
@@ -15141,9 +15047,9 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-post-fence',
         imageDigest: `sha256:${'1'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-post-fence',
-        sandboxCompatibilityKey,
+        sandboxCompatibilityKey: `sha256:${sandboxCompatibilityKey}`,
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-post-fence',
         sandboxRuntimeId: 'sandbox-runtime-post-fence',
         runtimeTargetId: identity.runtimeTargetId,
@@ -15174,9 +15080,9 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-post-fence-sibling',
         imageDigest: `sha256:${'3'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-post-fence-sibling',
-        sandboxCompatibilityKey: '4'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'4'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-post-fence-sibling',
         sandboxRuntimeId: 'sandbox-runtime-post-fence-sibling',
         runtimeTargetId: identity.runtimeTargetId,
@@ -15407,14 +15313,13 @@ describe('createConfiguredTurnExecutor', () => {
   it('findDurableSandboxBinding keeps exact projection, uniqueness, worker binding, and AgentSession lineage', async () => {
     const coreDb = await createFactoryCoreDb();
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_lookup', 'identity_lookup', 'deployment_lookup', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-08-21T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_lookup', {
+        identityId: 'identity_lookup',
+        deploymentId: 'deployment_lookup',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-08-21T00:00:00.000Z',
+        readyAt: '2026-08-21T00:00:00.000Z',
+      });
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
@@ -15438,7 +15343,7 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-lookup-a',
         imageDigest: `sha256:${'1'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-lookup-a',
         sandboxCompatibilityKey: `${projectingPrefix}${'c'.repeat(48)}`,
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-a',
@@ -15465,7 +15370,7 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-lookup-dup',
         imageDigest: `sha256:${'2'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-lookup-dup',
         sandboxCompatibilityKey: `${projectingPrefix}${'d'.repeat(48)}`,
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-dup',
@@ -15490,9 +15395,9 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-lookup-worker',
         imageDigest: `sha256:${'3'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-lookup-worker',
-        sandboxCompatibilityKey: 'b'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-worker',
         sandboxRuntimeId: 'sandbox-runtime-lookup-worker',
         runtimeTargetId: 'target_lookup',
@@ -15534,9 +15439,9 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-lookup-agent',
         imageDigest: `sha256:${'4'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-lookup-agent',
-        sandboxCompatibilityKey: '9'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'9'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-agent',
         sandboxRuntimeId: 'sandbox-runtime-lookup-agent',
         runtimeTargetId: 'target_lookup',
@@ -15582,14 +15487,13 @@ describe('createConfiguredTurnExecutor', () => {
   it('widens a Harness-unknown operation to the owning Sandbox reuse fence', async () => {
     const coreDb = await createFactoryCoreDb();
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_harness_unknown', 'identity_harness_unknown', 'deployment_harness_unknown', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-08-21T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_harness_unknown', {
+        identityId: 'identity_harness_unknown',
+        deploymentId: 'deployment_harness_unknown',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-08-21T00:00:00.000Z',
+        readyAt: '2026-08-21T00:00:00.000Z',
+      });
       await createNanoHostHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
@@ -15597,9 +15501,9 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'harness-unknown',
         imageDigest: `sha256:${'c'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-unknown',
-        sandboxCompatibilityKey: 'd'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-unknown',
         sandboxRuntimeId: 'sandbox-runtime-unknown',
         runtimeTargetId: 'target_harness_unknown',
@@ -15647,14 +15551,13 @@ describe('createConfiguredTurnExecutor', () => {
   it('isolates unproved co-residency while retaining static inputs and private Context namespaces', async () => {
     const coreDb = await createFactoryCoreDb();
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_factory_compatibility', 'identity_factory_compatibility', 'deployment_factory_compatibility', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-08-21T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_factory_compatibility', {
+        identityId: 'identity_factory_compatibility',
+        deploymentId: 'deployment_factory_compatibility',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-08-21T00:00:00.000Z',
+        readyAt: '2026-08-21T00:00:00.000Z',
+      });
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
@@ -16807,15 +16710,13 @@ describe('createConfiguredTurnExecutor', () => {
       },
     };
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_human_gate', 'identity_human_gate', 'deployment_human_gate',
-                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-09-03T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_human_gate', {
+        identityId: 'identity_human_gate',
+        deploymentId: 'deployment_human_gate',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-09-03T00:00:00.000Z',
+        readyAt: '2026-09-03T00:00:00.000Z',
+      });
       let environmentPackage = await completeNanoHostPackage({
         extensions: {
           openkit: {
@@ -17884,19 +17785,13 @@ describe('createConfiguredTurnExecutor', () => {
         throw new Error('Unexpected semantic route.');
       },
     };
-    mutateAdmittedTestNanoHost(factoryCoreDb, (sqlite) => sqlite
-      .prepare(
-        `INSERT INTO nanohost_runtime_targets (
-           target_id, identity_id, deployment_id, connection_generation,
-           predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-         ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-      )
-      .run(
-        'target_factory_pre_bridge_failure',
-        'identity_factory_pre_bridge_failure',
-        'deployment_factory_pre_bridge_failure',
-        '2026-08-10T00:00:00.000Z'
-      ));
+    await recordTestNativeRuntimeTarget(factoryCoreDb, 'target_factory_pre_bridge_failure', {
+      identityId: 'identity_factory_pre_bridge_failure',
+      deploymentId: 'deployment_factory_pre_bridge_failure',
+      physicalEpoch: factoryHostEpoch,
+      allocationAt: '2026-08-10T00:00:00.000Z',
+      readyAt: '2026-08-10T00:00:00.000Z',
+    });
     const runtime = createConfiguredWorkerLifecycleRuntime({
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       coreDb: factoryCoreDb,
@@ -17984,19 +17879,13 @@ describe('createConfiguredTurnExecutor', () => {
         throw new Error('Unexpected semantic route.');
       },
     };
-    mutateAdmittedTestNanoHost(factoryCoreDb, (sqlite) => sqlite
-      .prepare(
-        `INSERT INTO nanohost_runtime_targets (
-           target_id, identity_id, deployment_id, connection_generation,
-           predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-         ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-      )
-      .run(
-        'target_factory_reservation_failure',
-        'identity_factory_reservation_failure',
-        'deployment_factory_reservation_failure',
-        '2026-08-10T00:00:00.000Z'
-      ));
+    await recordTestNativeRuntimeTarget(factoryCoreDb, 'target_factory_reservation_failure', {
+      identityId: 'identity_factory_reservation_failure',
+      deploymentId: 'deployment_factory_reservation_failure',
+      physicalEpoch: factoryHostEpoch,
+      allocationAt: '2026-08-10T00:00:00.000Z',
+      readyAt: '2026-08-10T00:00:00.000Z',
+    });
     const runtime = createConfiguredWorkerLifecycleRuntime({
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       coreDb: factoryCoreDb,
@@ -18335,7 +18224,7 @@ describe('createConfiguredTurnExecutor', () => {
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+          factoryProviderReadiness(factoryHostEpoch),
           admittedReadinessTarget(target)
         );
         const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -18958,15 +18847,13 @@ describe('createConfiguredTurnExecutor', () => {
     const predecessorDigest = 'a'.repeat(64);
     const openedDigest = opened.repeat(64);
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_resume_open', 'identity_resume_open', 'deployment_resume_open',
-                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-09-06T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_resume_open', {
+        identityId: 'identity_resume_open',
+        deploymentId: 'deployment_resume_open',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-09-06T00:00:00.000Z',
+        readyAt: '2026-09-06T00:00:00.000Z',
+      });
       const createBackend = () => {
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -19131,15 +19018,13 @@ describe('createConfiguredTurnExecutor', () => {
       };
       const readyDigest = 'a'.repeat(64);
       try {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            `INSERT INTO nanohost_runtime_targets (
-               target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-             ) VALUES ('target_ready_open', 'identity_ready_open', 'deployment_ready_open',
-                       1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-          )
-          .run('2026-09-06T00:00:00.000Z'));
+        await recordTestNativeRuntimeTarget(coreDb, 'target_ready_open', {
+          identityId: 'identity_ready_open',
+          deploymentId: 'deployment_ready_open',
+          physicalEpoch: factoryHostEpoch,
+          allocationAt: '2026-09-06T00:00:00.000Z',
+          readyAt: '2026-09-06T00:00:00.000Z',
+        });
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           coreDb,
@@ -19317,15 +19202,13 @@ describe('createConfiguredTurnExecutor', () => {
     };
     const readyDigest = 'a'.repeat(64);
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_restored_proof', 'identity_restored_proof', 'deployment_restored_proof',
-                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-09-06T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_restored_proof', {
+        identityId: 'identity_restored_proof',
+        deploymentId: 'deployment_restored_proof',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-09-06T00:00:00.000Z',
+        readyAt: '2026-09-06T00:00:00.000Z',
+      });
       const createBackend = () => {
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -20979,7 +20862,7 @@ describe('createConfiguredTurnExecutor', () => {
           freshEmpty: true,
           predecessorFenced: true,
           ready: true,
-          physicalEpoch: 'f'.repeat(64),
+          physicalEpoch: factoryPredecessorEpoch,
           observedAt: new Date().toISOString(),
         });
         expect(fresh.physicalEpoch).not.toBe(target.physicalEpoch);
@@ -23060,7 +22943,7 @@ describe('createConfiguredTurnExecutor', () => {
               for (const mismatch of [
                 { attemptId: testEntityId('attempt', 'other_idle_delete') },
                 { sandboxBindingRef: `${retirementAnchor.sandboxBindingRef}-other` },
-                { originPhysicalEpoch: 'b'.repeat(64) },
+                { originPhysicalEpoch: factorySuccessorEpoch },
               ]) {
                 expect(
                   readConsumedIdleDelete(reopened, { ...retirementAnchor, ...mismatch })
@@ -23502,15 +23385,13 @@ describe('createConfiguredTurnExecutor', () => {
         },
       };
       try {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_idle_eviction', 'identity_idle_eviction', 'deployment_idle_eviction',
-                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-          )
-          .run('2026-09-06T00:00:00.000Z'));
+        await recordTestNativeRuntimeTarget(coreDb, 'target_idle_eviction', {
+          identityId: 'identity_idle_eviction',
+          deploymentId: 'deployment_idle_eviction',
+          physicalEpoch: factoryHostEpoch,
+          allocationAt: '2026-09-06T00:00:00.000Z',
+          readyAt: '2026-09-06T00:00:00.000Z',
+        });
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           coreDb,
@@ -24598,9 +24479,9 @@ describe('createConfiguredTurnExecutor', () => {
         harnessCompatibilityKey: 'c'.repeat(64),
         harnessInstanceId: 'harness-capacity-guard',
         imageDigest: `sha256:${'1'.repeat(64)}`,
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: factoryHostEpoch,
         sandboxBindingRef: 'sandbox-binding-capacity-guard',
-        sandboxCompatibilityKey: 'b'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-capacity-guard',
         sandboxRuntimeId: 'sandbox-runtime-capacity-guard',
         runtimeTargetId: 'target_capacity_guard',
@@ -25042,7 +24923,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           predecessorFenced: true,
           ready: true,
           freshEmpty: true,
-          physicalEpoch: 'b'.repeat(64),
+          physicalEpoch: factorySuccessorEpoch,
           observedAt: '2026-10-02T10:10:02.000Z',
         }));
         const nativeCommands: NonNullable<
@@ -25374,15 +25255,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       const coreDb = await createFactoryCoreDb();
       const effects: NanoHostSessionEffectRequest[] = [];
       try {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            `INSERT INTO nanohost_runtime_targets (
-               target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-             ) VALUES ('target_capacity_guard', 'identity_capacity_guard',
-                       'deployment_capacity_guard', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-          )
-          .run('2026-09-06T00:00:00.000Z'));
+        await recordTestNativeRuntimeTarget(coreDb, 'target_capacity_guard', {
+          identityId: 'identity_capacity_guard',
+          deploymentId: 'deployment_capacity_guard',
+          physicalEpoch: factoryHostEpoch,
+          allocationAt: '2026-09-06T00:00:00.000Z',
+          readyAt: '2026-09-06T00:00:00.000Z',
+        });
         await createNanoHostHarnessRuntime(coreDb, {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
@@ -25390,9 +25269,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           harnessCompatibilityKey: 'c'.repeat(64),
           harnessInstanceId: 'harness-capacity-guard',
           imageDigest: `sha256:${'1'.repeat(64)}`,
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: factoryHostEpoch,
           sandboxBindingRef: 'sandbox-binding-capacity-guard',
-          sandboxCompatibilityKey: 'b'.repeat(64),
+          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
           sandboxIntegrationBindingRef: 'integration-binding-capacity-guard',
           sandboxRuntimeId: 'sandbox-runtime-capacity-guard',
           runtimeTargetId: 'target_capacity_guard',
@@ -25596,15 +25475,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       const coreDb = await createFactoryCoreDb();
       const effects: NanoHostSessionEffectRequest[] = [];
       try {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            `INSERT INTO nanohost_runtime_targets (
-               target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-             ) VALUES ('target_capacity_guard', 'identity_capacity_guard',
-                       'deployment_capacity_guard', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-          )
-          .run('2026-09-06T00:00:00.000Z'));
+        await recordTestNativeRuntimeTarget(coreDb, 'target_capacity_guard', {
+          identityId: 'identity_capacity_guard',
+          deploymentId: 'deployment_capacity_guard',
+          physicalEpoch: factoryHostEpoch,
+          allocationAt: '2026-09-06T00:00:00.000Z',
+          readyAt: '2026-09-06T00:00:00.000Z',
+        });
         await createNanoHostHarnessRuntime(coreDb, {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
@@ -25612,9 +25489,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           harnessCompatibilityKey: 'c'.repeat(64),
           harnessInstanceId: 'harness-capacity-guard',
           imageDigest: `sha256:${'1'.repeat(64)}`,
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: factoryHostEpoch,
           sandboxBindingRef: 'sandbox-binding-capacity-guard',
-          sandboxCompatibilityKey: 'b'.repeat(64),
+          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
           sandboxIntegrationBindingRef: 'integration-binding-capacity-guard',
           sandboxRuntimeId: 'sandbox-runtime-capacity-guard',
           runtimeTargetId: 'target_capacity_guard',
@@ -25807,7 +25684,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             harnessCompatibilityKey: '8'.repeat(64),
             harnessInstanceId: 'harness-restart-unproved-other',
             imageDigest: harness.imageDigest,
-            originPhysicalEpoch: 'a'.repeat(64),
+            originPhysicalEpoch: factoryHostEpoch,
             runtimeTargetId: harness.runtimeTargetId,
             sandboxBindingRef: harness.sandboxBindingRef,
             sandboxCompatibilityKey: harness.sandboxCompatibilityKey,
@@ -26600,14 +26477,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       },
     } satisfies NanoHostSessionDispatch;
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_credentials', 'identity_credentials', 'deployment_credentials', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run('2026-08-21T00:00:00.000Z'));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_credentials', {
+        identityId: 'identity_credentials',
+        deploymentId: 'deployment_credentials',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-08-21T00:00:00.000Z',
+        readyAt: '2026-08-21T00:00:00.000Z',
+      });
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
@@ -26738,19 +26614,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     };
 
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (
-             target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
-        )
-        .run(
-          'target_factory_dns_sandbox',
-          'identity_factory_dns_sandbox',
-          'deployment_factory_dns_sandbox',
-          '2026-08-10T00:00:00.000Z'
-        ));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_factory_dns_sandbox', {
+        identityId: 'identity_factory_dns_sandbox',
+        deploymentId: 'deployment_factory_dns_sandbox',
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-08-10T00:00:00.000Z',
+        readyAt: '2026-08-10T00:00:00.000Z',
+      });
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
@@ -27932,7 +27802,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+          factoryProviderReadiness(anchor.originPhysicalEpoch),
           admittedReadinessTarget({ ...target, coreDb: f.coreDb })
         );
       }
@@ -28149,7 +28019,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       listener = routes();
       await dispatch.readiness!(
         physical!,
-        Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+        factoryProviderReadiness(anchor.originPhysicalEpoch),
         admittedReadinessTarget({ ...target, coreDb: currentDb })
       );
       const waitingEffects = vi.spyOn(dispatch, 'effect');
@@ -28361,7 +28231,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         listener = routes();
         await dispatch.readiness!(
           physical!,
-          Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+          factoryProviderReadiness(anchor.originPhysicalEpoch),
           admittedReadinessTarget({ ...target, coreDb: currentDb })
         );
         const contacts = vi.spyOn(dispatch, 'effect');
@@ -28503,7 +28373,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       listener = routes();
       await reopened.readiness!(
         physical!,
-        Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+        factoryProviderReadiness(anchor.originPhysicalEpoch),
         admittedReadinessTarget({ ...target, coreDb: cold })
       );
       await expect(reopened.result(physical!, 'bridge.close', result)).resolves.toBeUndefined();
@@ -30153,6 +30023,11 @@ function admittedReadinessTarget<Target extends { readonly coreDb: ReturnType<ty
 ) {
   const nativeStorage = currentAdmittedTestNanoHostStorage(target.coreDb);
   return nativeStorage ? { ...target, nativeStorage } : target;
+}
+
+/** Advertises the admitted fixture provider and its physical Epoch to the native readiness route. */
+function factoryProviderReadiness(physicalEpoch: string): Buffer {
+  return Buffer.from(JSON.stringify({ ...TEST_NANOHOST_PROVIDER_READINESS, physicalEpoch }));
 }
 
 /** The external Login fixture peer attests its provider scope on the admitted physical connection. */
