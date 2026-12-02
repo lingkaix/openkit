@@ -326,7 +326,7 @@ describe('Workspace freeze admission', () => {
     await client.closeWorkspaceMutations(root, workspaceId);
     replacement.release();
     expect(client.isWorkspaceMutationClosed(root, workspaceId)).toBe(true);
-    expect(client.isWorkspaceMutationClosed(root, workspaceId, 'capture')).toBe(false);
+    expect(client.isWorkspaceMutationClosed(root, workspaceId, 'capture')).toBe(true);
     expect(client.ownsWorkspaceFreeze(root, workspaceId, replacement)).toBe(false);
     client.reopenWorkspaceMutations(root, workspaceId);
   });

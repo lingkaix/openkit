@@ -16,7 +16,10 @@ import {
 } from '../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostCleanupEffectInput,
+} from '../runtime/nanohost-effect-identity.js';
 import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-harness-records.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
@@ -221,10 +224,8 @@ async function createIdleCleanupFixture() {
       )
       .run(original.placement.sandboxRuntimeId)
   );
-  const request = createNanoHostEffectRequest(identity, attemptId, 'sandbox.delete', {
-    attemptId,
-    sandboxId: original.placement.providerAddress,
-  });
+  const cleanupInput = nanoHostCleanupEffectInput(identity, attemptId);
+  const request = createNanoHostEffectRequest(identity, attemptId, 'sandbox.delete', cleanupInput);
   const deadline = BigInt(Date.now() + 60_000) * 1_000_000n;
   const span: ExecutionJournalIntent['span'] = {
     traceId: '1'.repeat(32),
@@ -305,7 +306,7 @@ async function createIdleCleanupFixture() {
     },
     originPhysicalEpoch: original.placement.originHostEpochId,
     sandboxBindingRef: original.sandboxBindingRef,
-    sandboxId: original.placement.providerAddress,
+    sandboxId: cleanupInput.sandboxId,
   };
   return {
     coreDb,

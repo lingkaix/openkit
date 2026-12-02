@@ -2419,7 +2419,7 @@ describe('FsStore canonical reload', () => {
             id: 'as_00000000-0000-7184-84d7-24a9f8287d62',
             agentId: 'agent_codex_host',
             workspaceId,
-            threadId: null,
+            threadId: testEntityId('th', 'th_missing_null_thread_agent_session'),
             status: 'idle',
             message: null,
             sandboxSummary: null,

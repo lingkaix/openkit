@@ -905,6 +905,36 @@ async function createAssignedTurn(
   });
 }
 
+/** Supplies consistent original Create facts for a fixture reservation; these facts are not delivery proof. */
+function fixtureStoragePlacement(
+  attemptId: string,
+  name: string,
+  sandboxBindingRef = `fixture-${name}-sandbox-binding`
+): NonNullable<AdmittedWorkerStorageAttachment['placement']> {
+  const digest = (kind: string) =>
+    `sha256:${createHash('sha256').update(`${attemptId}:${name}:${kind}`).digest('hex')}`;
+  return {
+    createOperationId: `fixture-${name}-create`,
+    createPayloadDigest: digest('create'),
+    createPrincipalRef: LOCAL_USER_ID,
+    createDeadline: '2099-01-01T00:00:00.000Z',
+    providerGatewayRef: `fixture-${name}-gateway`,
+    providerWorkspace: `fixture-${name}-workspace`,
+    providerMappingVersion: 1,
+    providerRequestUuid: null,
+    projection: {
+      sandboxBindingRef,
+      sandboxIntegrationBindingRef: `fixture-${name}-integration-binding`,
+      sandboxCompatibilityKey: digest('sandbox'),
+      imageDigest: digest('image'),
+      environmentClass: 'fixture',
+      maxOpenSessions: 2,
+      maxHarnesses: 2,
+      maxActiveTurns: 1,
+    },
+  };
+}
+
 /** Binds the historical reservation fixture to a real, undispatched Core preparation. */
 async function prepareFixtureStorageAttachment(
   coreDb: CoreDb,
@@ -934,6 +964,7 @@ async function prepareFixtureStorageAttachment(
     authorizeContributor: () => true,
     isCurrentAttempt: () =>
       attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+    placement: fixtureStoragePlacement(attemptId, name),
   } satisfies AdmittedWorkerStorageAttachment;
 }
 
@@ -5426,6 +5457,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
             authorizeContributor: selection.authorizeContributor,
             isCurrentAttempt: () =>
               attempts.requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+            placement: fixtureStoragePlacement(
+              attempt.attemptId,
+              `neutral-executor-${index}`,
+              context!.sandboxBindingRef!
+            ),
           } satisfies AdmittedWorkerStorageAttachment;
           binding = binding
             ? await reserveWorkerStorageAttachment(
@@ -5461,9 +5497,15 @@ describe('WorkerGovernanceTurnExecutor', () => {
             },
             attachment
           );
+          const participant = binding.contributors.find(
+            (contributor) =>
+              contributor.attachmentGeneration === binding.attachmentGeneration &&
+              contributor.threadId === turn.threadId
+          );
+          if (!participant) throw new Error('Executor storage participant is unavailable.');
           storage = {
             storageRef: binding.storageRef,
-            workSlotRef: binding.currentWorkSlotRef!,
+            workSlotRef: participant.workSlotRef,
             attachmentGeneration: binding.attachmentGeneration,
           };
           packages.push(pkg);
@@ -6990,7 +7032,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
           ...result,
           retainedStorage: {
             storageRef: active.storageRef,
-            workSlotRef: active.currentWorkSlotRef!,
+            workSlotRef: active.contributors.find(
+              (contributor) => contributor.attachmentGeneration === active.attachmentGeneration
+            )!.workSlotRef,
             attachmentGeneration: active.attachmentGeneration,
           },
         };

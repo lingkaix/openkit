@@ -18,7 +18,11 @@ import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture
 import { restoreNanoHostSandboxAdmissionIfSafe } from '../runtime/nanohost-harness.js';
 import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-harness-records.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
-import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
+import {
+  createAndReserveWorkerStorageAttachment,
+  getWorkerStorageParticipant,
+  workerStorageDefaultWorkSlotRef,
+} from '../runtime/worker-storage-bindings.js';
 import {
   publishWorkspaceCapture as acceptWorkspaceCapture,
   claimIdleWorkspaceCapture,
@@ -240,9 +244,20 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
       },
     }
   );
-  const workSlot = (pkg.extensions.openkit as { workerStorage: { workSlotRef: string } })
-    .workerStorage.workSlotRef;
-  expect(binding.currentWorkSlotRef).toBe(workSlot);
+  const participant = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    getWorkerStorageParticipant({ sqlite }, { admissionAttemptId: attempt.attemptId })
+  );
+  if (!participant) throw new Error('Worker storage original participant is unavailable.');
+  expect(participant).toMatchObject({
+    storageRef: binding.storageRef,
+    attachmentGeneration: binding.attachmentGeneration,
+    agentSessionId: pkg.scope.agentSessionId,
+    workspaceId: db.workspaceId,
+    threadId: pkg.scope.threadId,
+    workSlotRef: workerStorageDefaultWorkSlotRef(db.workspaceId, pkg.scope.threadId),
+    releaseProofRef: null,
+  });
+  const workSlot = participant.workSlotRef;
   await store.updateAgentSession(pkg.scope.agentSessionId, {
     retainedStorage: {
       storageRef: binding.storageRef,
