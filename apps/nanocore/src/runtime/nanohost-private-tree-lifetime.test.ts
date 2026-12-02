@@ -12,6 +12,10 @@ import {
 } from '../auth/nanohost-transport-session.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
@@ -68,7 +72,12 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
     });
     await dispatch.readiness!(
       physical,
-      Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+      Buffer.from(
+        JSON.stringify({
+          physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+        })
+      ),
       target
     );
     const bytes = Buffer.from([0, 255, 128, 13, 10, 42]);

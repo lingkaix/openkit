@@ -49,6 +49,8 @@ Publish a canonical AgentSession before a native Turn names its id. Await depend
 
 Its CA-as-leaf mode reproduces a server certificate that Rustls rejects although some other TLS clients accept it. A bounded pipe query observes HTTP requests, Token presentation and durable target absence after certificate rejection. These observations remain fixture-local and supply no runtime authority.
 
+`nanohost-provider-readiness.ts` supplies stable public provider facts and a typed Epoch for a scripted Native peer. Send the facts through the production readiness handler on the admitted physical connection. Do not use these facts to insert readiness, Sandbox placement, or provider authorization records.
+
 Run the tests that consume the changed fixture and the NanoCore package test suite.
 
 See [NanoCore README](../../README.md) for the package test model.

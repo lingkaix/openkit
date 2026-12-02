@@ -31,6 +31,10 @@ import {
   recordTestExecutionAttempt,
 } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
@@ -488,7 +492,10 @@ describe('Harness delivery localization through real Core and shim owners', () =
           (
             await post(
               '/api/nanohost/transport/session/readiness',
-              JSON.stringify({ physicalEpoch: 'e'.repeat(64) })
+              JSON.stringify({
+                physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+                ...TEST_NANOHOST_PROVIDER_READINESS,
+              })
             )
           ).status
         ).toBe(204);
@@ -501,7 +508,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
           harnessCompatibilityKey: 'b'.repeat(64),
           harnessInstanceId: 'diag-harness',
           imageDigest: `sha256:${'f'.repeat(64)}`,
-          originPhysicalEpoch: 'e'.repeat(64),
+          originPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
           sandboxBindingRef: 'diag-turn-binding',
           sandboxCompatibilityKey: 'a'.repeat(64),
           sandboxIntegrationBindingRef: 'diag-integration',

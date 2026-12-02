@@ -60,6 +60,10 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
+import {
   admitTestNativeEnvironmentForRoot,
   transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
@@ -563,7 +567,10 @@ async function faultFixture({
     return { status, body: Buffer.concat(chunks).toString() };
   };
   expect(
-    await post('/api/nanohost/transport/session/readiness', { physicalEpoch: DIGEST })
+    await post('/api/nanohost/transport/session/readiness', {
+      physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+      ...TEST_NANOHOST_PROVIDER_READINESS,
+    })
   ).toEqual({ status: 204, body: '' });
   // The real dispatcher requires the exact pending Turn and initiating native command receipt.
   const createdAt = new Date().toISOString();
@@ -856,7 +863,10 @@ async function faultFixture({
       generation = allocated.connectionGeneration;
       client = connectWorker();
       expect(
-        await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'f'.repeat(64) })
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch: 'hepoch_019af584-8888-7abc-8123-ffffffffffff',
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+        })
       ).toEqual({ status: 204, body: '' });
     },
     maintenance: () =>
@@ -4512,7 +4522,12 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
       }
       coldClient = connect(`http://127.0.0.1:${address.port}`);
       await beforeReadiness?.();
-      expect(await post('/api/nanohost/transport/session/readiness', { physicalEpoch })).toEqual({
+      expect(
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch,
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+        })
+      ).toEqual({
         status: 204,
         body: '',
       });
@@ -4541,7 +4556,7 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
 
     // The 409 ends the original Host epoch. Model the supervised fresh-empty epoch
     // after the provider has removed the old Sandbox, without inventing a Delete receipt.
-    await connectEpoch('c'.repeat(64), async () => {
+    await connectEpoch('hepoch_019af584-8888-7abc-8123-cccccccccccc', async () => {
       if (cut !== 'before Native FULL') return;
       await expect(
         nanoHostStorage.value.owner.recoverUndeliveredSuccessor(attempt, 'teardown')

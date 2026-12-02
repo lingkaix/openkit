@@ -26,6 +26,10 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -169,7 +173,10 @@ async function createFixture() {
     listener = getRequestListener(app.fetch);
     client = connectHttp2(origin);
     expect(
-      await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) })
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+      })
     ).toEqual({ status: 204, body: '' });
   };
   await boot();
@@ -254,7 +261,12 @@ async function createFixture() {
       physical = undefined;
       generation = await allocateGeneration();
       client = connectHttp2(origin);
-      expect(await post('/api/nanohost/transport/session/readiness', { physicalEpoch })).toEqual({
+      expect(
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch,
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+        })
+      ).toEqual({
         status: 204,
         body: '',
       });
@@ -368,7 +380,7 @@ describe('cleaned backend delete delivery discard', () => {
         });
         await rejected;
         await fixture.transition('cleanup-failed');
-        await fixture.successor('c'.repeat(64));
+        await fixture.successor('hepoch_019af584-8888-7abc-8123-cccccccccccc');
         await fixture.transition('cleanup-pending');
         await fixture.transition('physical-cleaned');
         await fixture.transition('cleaned');
@@ -561,7 +573,7 @@ describe('cleaned backend delete delivery discard', () => {
     try {
       await fixture.transition('physical-cleaned');
       const pending = fixture.dispatch.expectResultOnly!([
-        { kind: 'sandbox.delete', originPhysicalEpoch: 'a'.repeat(64), requestId },
+        { kind: 'sandbox.delete', originPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH, requestId },
       ]);
       expect(
         await fixture.post(`${deletePath}/result`, { ...retainedResult, extra: true })

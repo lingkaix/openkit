@@ -41,6 +41,10 @@ import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import {
   closeTestCoreDb,
@@ -578,10 +582,15 @@ it('closes native NanoHost effect delivery after real Token verification and phy
     mayCarryWork: true,
   });
   expect(authority.authoritativeGeneration(config.identityId)).toBe(1);
-  const physicalEpoch = randomBytes(32).toString('hex');
-  expect((await post('/api/nanohost/transport/session/readiness', { physicalEpoch })).status).toBe(
-    204
-  );
+  const physicalEpoch = TEST_NANOHOST_PHYSICAL_EPOCH;
+  expect(
+    (
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch,
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+      })
+    ).status
+  ).toBe(204);
   expect(createNanoHostCoreReads(storage.value.owner).readTarget(config.identityId)).toMatchObject({
     state: 'ready',
     value: { connectionGeneration: 1, physicalEpoch, ready: true },
