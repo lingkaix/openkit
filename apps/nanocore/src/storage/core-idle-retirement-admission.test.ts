@@ -65,7 +65,7 @@ import { applyMigrations } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 
 /** Creates the real admitted original claim; only the never-delivered preparation/drain is modeled. */
-async function createIdleCleanupFixture(bindNativeId = false) {
+async function createIdleCleanupFixture(bindNativeId = false, keepClosing = false) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-core-retire-admission-'));
   const coreDb = openCoreDb(dataRoot);
   onTestFinished(async () => {
@@ -238,18 +238,19 @@ async function createIdleCleanupFixture(bindNativeId = false) {
     attemptId,
     cause: 'turn-start-failed',
   });
-  attempts.closeSchedulerExecutionAttemptWithFence(coreDb, {
-    correlation: attempts.schedulerExecutionCorrelation(closing),
-    fenceRef: 'fixture-never-delivered-preparation',
-    proof: {
-      terminalHandoff: true,
-      output: true,
-      evidence: true,
-      outsideWorkspaceCollection: true,
-      integrationDrain: true,
-      routesRevoked: true,
-    },
-  });
+  if (!keepClosing)
+    attempts.closeSchedulerExecutionAttemptWithFence(coreDb, {
+      correlation: attempts.schedulerExecutionCorrelation(closing),
+      fenceRef: 'fixture-never-delivered-preparation',
+      proof: {
+        terminalHandoff: true,
+        output: true,
+        evidence: true,
+        outsideWorkspaceCollection: true,
+        integrationDrain: true,
+        routesRevoked: true,
+      },
+    });
   // Model the existing ingress-drain projection, not physical absence or writer release.
   mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
     sqlite
@@ -363,6 +364,31 @@ async function createIdleCleanupFixture(bindNativeId = false) {
     input,
   };
 }
+
+it('admits retirement for a fenced closing attempt but not an unfenced closing attempt', async () => {
+  const { coreDb, attemptId, input, readOriginal } = await createIdleCleanupFixture(false, true);
+  const readAttempt = () => attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+  expect(readAttempt()).toMatchObject({ phase: 'closing', fenceRef: null });
+  await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(
+    'Core idle cleanup has no exact closed resident provenance or current Epoch.'
+  );
+  expect(readOriginal().placement.releaseProofRef).toBeNull();
+
+  // The external preparation was never delivered. Commit its fence before attempt closure.
+  const fenceRef = 'fixture-never-delivered-preparation';
+  expect(
+    attempts.acceptSchedulerExecutionObservation(coreDb, {
+      ...attempts.schedulerExecutionCorrelation(readAttempt()),
+      disposition: 'not_accepted',
+      execution: 'terminal',
+      fenceRef,
+      outcomeRef: null,
+    })
+  ).toMatchObject({ phase: 'closing', fenceRef });
+  await expect(publishCoreJournal(coreDb, input)).resolves.toEqual(expect.any(String));
+  expect(readAttempt()).toMatchObject({ phase: 'closing', fenceRef });
+  expect(readOriginal().placement.releaseProofRef).toBeNull();
+});
 
 it('refuses idle cleanup when the original target deployment has conflicting registrations', async () => {
   const { coreDb, target, input } = await createIdleCleanupFixture();

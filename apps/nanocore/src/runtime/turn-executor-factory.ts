@@ -90,6 +90,7 @@ import {
   readNanoHostCleanupOnly,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,
+  readUnactivatedNanoHostCreate,
   verifyNanoHostPreparationCleanupPlacement,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
@@ -792,7 +793,8 @@ function createNanoHostWorkerLifecycleRuntime(
             now,
             finish,
             readyBinding,
-            unenqueued
+            unenqueued,
+            sharedStore
           );
         }
       : undefined;
@@ -4509,7 +4511,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
     else this.markProvedSandboxDeletion(sandboxBindingRef, originPhysicalEpoch);
     const { storage, participant } = this.readNanoHost((owner) => {
-      const storage = getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef });
+      const storage =
+        coveringAbsence && coveringAbsence.absence === 'unactivated-epoch'
+          ? getWorkerStorageBinding(owner, coveringAbsence.original.placement)
+          : getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef });
       return {
         storage,
         participant: refusal ? getHeldWorkerStorageParticipant(owner, storage, anchor) : null,
@@ -4753,7 +4758,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       : undefined;
   }
 
-  /** Joins current Host detachment to the exact old Core placement before acknowledging the result. */
+  /** Joins exact Core absence and, for activated storage, the current Host detachment. */
   private async releaseCoveredIdlePlacement(
     absence: ReturnType<typeof requireCorePlacementWriterAbsence>,
     attemptId: string,
@@ -4769,13 +4774,30 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (
       !owner ||
       !owner.releaseCoveredStorage ||
-      !dispatch ||
       !target.physicalEpoch ||
       binding.storageRef !== placement.storageRef ||
       binding.attachmentGeneration !== placement.writerGeneration
     )
       throw new NanoHostCleanupFencePendingError();
     const release = owner.releaseCoveredStorage;
+    const post = {
+      attemptId,
+      sandboxBindingRef,
+      proofRef,
+      expectedRevision: binding.revision,
+      attachmentGeneration: binding.attachmentGeneration,
+      storageRef: binding.storageRef,
+      target: {
+        identityId: target.identityId,
+        physicalEpoch: target.physicalEpoch,
+        connectionGeneration: target.connectionGeneration,
+      },
+    };
+    if (absence.absence === 'unactivated-epoch') {
+      await release({ ...post, inspection: null });
+      return;
+    }
+    if (!dispatch) throw new NanoHostCleanupFencePendingError();
     // An inspection can be repeated after interruption. A new observation must not replay a prior Host result.
     const requestId = workerEnvironmentEffectRequestId(randomUUID(), 'storage.inspect');
     let failure: unknown = new WorkerStorageBindingError(
@@ -4801,24 +4823,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       consumeResult: async (result, connection) => {
         if (connection?.connectionGeneration !== target.connectionGeneration) return;
         const { capacity: _capacity, ...inspection } = result;
-        const post = ControlWorkerStorageReleaseSchema.safeParse({
-          attemptId,
-          sandboxBindingRef,
-          proofRef,
-          expectedRevision: binding.revision,
-          attachmentGeneration: binding.attachmentGeneration,
-          storageRef: binding.storageRef,
-          target: {
-            identityId: target.identityId,
-            physicalEpoch: target.physicalEpoch,
-            connectionGeneration: target.connectionGeneration,
-          },
+        const observed = ControlWorkerStorageReleaseSchema.safeParse({
+          ...post,
           inspection: { ...inspection, requestId },
         });
         // The transport has admitted this read-only result. A refusal does not make that result unknown.
-        if (!post.success) return;
+        if (!observed.success) return;
         try {
-          await release(post.data);
+          await release(observed.data);
           failure = null;
         } catch (cause) {
           failure = cause;
@@ -5543,9 +5555,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         throw new Error('Worker storage selection changed before drain claim.');
     }
-    const originalStorageBinding = this.readNanoHost((owner) =>
-      getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef: eviction.sandboxBindingRef })
-    );
+    const originalStorageBinding = this.readNanoHost((owner) => {
+      const attached = getWorkerStorageBindingForSandbox(owner, {
+        sandboxBindingRef: eviction.sandboxBindingRef,
+      });
+      if (attached || !eviction.physicalAbsent || !eviction.retirementOwner) return attached;
+      const anchor = eviction.retirementOwner;
+      return readUnactivatedNanoHostCreate(
+        owner.sqlite,
+        requireSchedulerExecutionAttempt(this.coreDb, anchor.attemptId),
+        anchor
+      );
+    });
     if (
       authorizedReplacementBinding &&
       (originalStorageBinding?.storageRef !== authorizedReplacementBinding.storageRef ||
@@ -10464,8 +10485,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
       }
       fingerprint = actual;
-      // Only the authenticated callback can begin activation. An identical return or replay joins its FULL ACK.
-      if (createActivation) await createActivation.acknowledged;
+      // Pin a concurrent replay to the first bytes, but do not settle until Native acknowledges.
+      if (createActivation) {
+        try {
+          await createActivation.acknowledged;
+        } catch (error) {
+          // The first activation still owns this command. Its rejection leaves the step unknown.
+          fingerprint = undefined;
+          throw error;
+        }
+      }
       consumption ??= (async () => {
         const outcome = value.failureCode === 'effect_failed' ? 'failed' : 'completed';
         if (!workspaceScope) {
