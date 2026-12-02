@@ -942,6 +942,79 @@ export async function createNativeTaskAdmissionFixture(
   };
 }
 
+/** Models only external Volume inspection from actual Create and successful Delete effects. */
+export function modelNativeTaskVolumeInspection(
+  dispatch: NanoHostSessionDispatch,
+  connectionGeneration: number
+): NanoHostSessionDispatch['effect'] {
+  const volumes = new Map<
+    string,
+    {
+      attachment: { generation: number; sandboxId: string } | null;
+      generation: number;
+      scopeDigest: string;
+      layoutDigest: string;
+      targets: readonly object[];
+    }
+  >();
+  const effect = dispatch.effect.bind(dispatch);
+  return async (requestOrConnection: object, carried?: NanoHostSessionEffectRequest) => {
+    const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+    if (request.kind === 'storage.inspect') {
+      const storageRef = String(request.input.storageRef);
+      const volume = volumes.get(storageRef);
+      if (
+        !volume ||
+        volume.generation !== request.input.attachmentGeneration ||
+        !request.consumeResult
+      )
+        throw new Error('Host inspection does not name a modeled Create generation.');
+      const beforeWrite = await request.beforeDelivery?.();
+      const prove =
+        typeof beforeWrite === 'function'
+          ? beforeWrite
+          : beforeWrite?.kind === 'valid'
+            ? beforeWrite.value
+            : undefined;
+      if (prove?.()?.kind !== 'valid') throw new Error('Host inspection allowance changed.');
+      const { generation: _, ...retained } = volume;
+      const result = {
+        ...retained,
+        storageRef,
+        state: retained.attachment ? 'attached' : 'available',
+      };
+      await request.consumeResult(result, {
+        connectionGeneration,
+      });
+      return result;
+    }
+    const reply = await (carried ? effect(requestOrConnection, carried) : effect(request));
+    if (request.kind === 'sandbox.create') {
+      const { sandboxId, storage } = reply as {
+        sandboxId: string;
+        storage: {
+          storageRef: string;
+          attachmentGeneration: number;
+          scopeDigest: string;
+          layoutDigest: string;
+          targets: readonly object[];
+        };
+      };
+      volumes.set(storage.storageRef, {
+        generation: storage.attachmentGeneration,
+        scopeDigest: storage.scopeDigest,
+        layoutDigest: storage.layoutDigest,
+        targets: storage.targets,
+        attachment: { generation: storage.attachmentGeneration, sandboxId },
+      });
+    } else if (request.kind === 'sandbox.delete') {
+      for (const volume of volumes.values())
+        if (volume.attachment?.sandboxId === request.input.sandboxId) volume.attachment = null;
+    }
+    return reply;
+  };
+}
+
 /**
  * Observes the original executor's startup delivery acknowledgement without submitting another write.
  * @param store Store used by the real executor; install before starting its Turns.

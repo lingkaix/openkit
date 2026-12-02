@@ -13,8 +13,7 @@ vi.mock('./runtime/agent-environment.js', async (importOriginal) => {
 });
 
 describe('route B queued Task receipts', () => {
-  // CARRIED(t-release-min): held Work Slot release
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  it(
     'gives two independent Tasks 202 while only the first native Turn has started',
     independentTasksAdmissionOwnership
   );

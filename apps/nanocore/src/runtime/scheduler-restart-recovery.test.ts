@@ -4321,87 +4321,92 @@ describe('scheduler restart recovery', () => {
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
-  it
-    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
-    .each(['ordinary', 'release-failure'] as const)(
-    'FS-CORE T2a settles a lost unpublished handoff after the original Epoch fence: %s',
-    async (boundary) => {
-      const f = await createHeldHandoffFixture(
-        'fs_core_lost_handoff',
-        'pause-at-allocation',
-        'unpublished'
-      );
-      try {
-        if (boundary === 'release-failure')
-          vi.spyOn(f.input.executionBackend, 'release').mockRejectedValueOnce(
-            new Error('Injected lost release acknowledgement.')
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: FS-CORE T2a settles a lost unpublished handoff after the original Epoch fence: case',
+    () => {
+      it.each(['ordinary', 'release-failure'] as const)(
+        'FS-CORE T2a settles a lost unpublished handoff after the original Epoch fence: %s',
+        async (boundary) => {
+          const f = await createHeldHandoffFixture(
+            'fs_core_lost_handoff',
+            'pause-at-allocation',
+            'unpublished'
           );
-        expect(
-          readBlockers({
-            coreDb: f.coreDb,
-            store: f.store,
-            workspaceId: workspaceIdForOwner(f.turn.owner),
-          })
-        ).toContainEqual(expect.objectContaining({ kind: 'worker-attempt' }));
-        // First cold cleanup can retain a failed inspection; the next pass consumes its Epoch proof.
-        await Promise.allSettled([runNanoHostAttemptRecoveryMaintenance(f.coreDb, f.input)]);
-        await f.finishEpochFence?.();
-        if (boundary === 'release-failure') {
-          await expect(runNanoHostAttemptRecoveryMaintenance(f.coreDb, f.input)).rejects.toSatisfy(
-            (error: unknown) => hasRecoveryFailure(error, 'Injected lost release acknowledgement.')
-          );
-          expect(attempts.requireSchedulerExecutionAttempt(f.coreDb, f.attemptId).phase).toBe(
-            'closing'
-          );
-          expect(
-            readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-              getWorkerBackendSession({ sqlite }, f.attemptId)
-            )
-          ).toMatchObject({
-            state: 'cleaned',
-            workspaceHandoffState: 'complete',
-          });
+          try {
+            if (boundary === 'release-failure')
+              vi.spyOn(f.input.executionBackend, 'release').mockRejectedValueOnce(
+                new Error('Injected lost release acknowledgement.')
+              );
+            expect(
+              readBlockers({
+                coreDb: f.coreDb,
+                store: f.store,
+                workspaceId: workspaceIdForOwner(f.turn.owner),
+              })
+            ).toContainEqual(expect.objectContaining({ kind: 'worker-attempt' }));
+            // First cold cleanup can retain a failed inspection; the next pass consumes its Epoch proof.
+            await Promise.allSettled([runNanoHostAttemptRecoveryMaintenance(f.coreDb, f.input)]);
+            await f.finishEpochFence?.();
+            if (boundary === 'release-failure') {
+              await expect(
+                runNanoHostAttemptRecoveryMaintenance(f.coreDb, f.input)
+              ).rejects.toSatisfy((error: unknown) =>
+                hasRecoveryFailure(error, 'Injected lost release acknowledgement.')
+              );
+              expect(attempts.requireSchedulerExecutionAttempt(f.coreDb, f.attemptId).phase).toBe(
+                'closing'
+              );
+              expect(
+                readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+                  getWorkerBackendSession({ sqlite }, f.attemptId)
+                )
+              ).toMatchObject({
+                state: 'cleaned',
+                workspaceHandoffState: 'complete',
+              });
+            }
+            await expect(
+              runNanoHostAttemptRecoveryMaintenance(f.coreDb, f.input)
+            ).resolves.toBeUndefined();
+            expect(f.store.getTurnById(f.turnId)).toMatchObject({
+              status: 'interrupted',
+              error: { code: 'worker_governance_restart_recovery' },
+            });
+            expect(
+              observeAppUpdatePreflight({
+                coreDb: f.coreDb,
+                store: f.store,
+                inflightCommands: new WeakMap(),
+              }).state
+            ).toBe('idle');
+            expect(
+              readBlockers({
+                coreDb: f.coreDb,
+                store: f.store,
+                workspaceId: workspaceIdForOwner(f.turn.owner),
+              }).filter((blocker) => blocker.kind === 'worker-attempt')
+            ).toEqual([]);
+            expect(f.effects).toEqual([]);
+            expect(
+              readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+                getWorkerStorageBinding({ sqlite }, { storageRef: f.storage.storageRef })
+              )
+            ).toMatchObject({
+              state: 'idle',
+              storageRef: f.storage.storageRef,
+              targets: f.storage.targets,
+            });
+            expect(f.store.getAgentSession(f.agentSessionId).retainedStorage).toEqual({
+              storageRef: f.storage.storageRef,
+              workSlotRef: f.storage.contributors[0]!.workSlotRef,
+              attachmentGeneration: f.storage.attachmentGeneration,
+            });
+            await assertRecoveryClosedAndNextTurnAdmitted(f);
+          } finally {
+            f.coreDb.sqlite.close();
+          }
         }
-        await expect(
-          runNanoHostAttemptRecoveryMaintenance(f.coreDb, f.input)
-        ).resolves.toBeUndefined();
-        expect(f.store.getTurnById(f.turnId)).toMatchObject({
-          status: 'interrupted',
-          error: { code: 'worker_governance_restart_recovery' },
-        });
-        expect(
-          observeAppUpdatePreflight({
-            coreDb: f.coreDb,
-            store: f.store,
-            inflightCommands: new WeakMap(),
-          }).state
-        ).toBe('idle');
-        expect(
-          readBlockers({
-            coreDb: f.coreDb,
-            store: f.store,
-            workspaceId: workspaceIdForOwner(f.turn.owner),
-          }).filter((blocker) => blocker.kind === 'worker-attempt')
-        ).toEqual([]);
-        expect(f.effects).toEqual([]);
-        expect(
-          readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-            getWorkerStorageBinding({ sqlite }, { storageRef: f.storage.storageRef })
-          )
-        ).toMatchObject({
-          state: 'idle',
-          storageRef: f.storage.storageRef,
-          targets: f.storage.targets,
-        });
-        expect(f.store.getAgentSession(f.agentSessionId).retainedStorage).toEqual({
-          storageRef: f.storage.storageRef,
-          workSlotRef: f.storage.contributors[0]!.workSlotRef,
-          attachmentGeneration: f.storage.attachmentGeneration,
-        });
-        await assertRecoveryClosedAndNextTurnAdmitted(f);
-      } finally {
-        f.coreDb.sqlite.close();
-      }
+      );
     }
   );
 
@@ -5856,110 +5861,115 @@ describe('scheduler restart recovery', () => {
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
-    ['restart_workspace', ['repo']],
-    ['restart_zero_input', []],
-  ] as const)(
-    'projects %s cleanup once after its recovery decision permits teardown',
-    async (suffix, workspaceInputIds) => {
-      const coreDb = await createMigratedCoreDb();
-      const workspaceDb = openWorkspaceDb(
-        coreDb.dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
-      );
-
-      try {
-        applyScopedMigrations(workspaceDb);
-        dispatchLease(coreDb, suffix, undefined, false);
-        const environmentPackage = await recordTestAgentEnvironmentPackage(workspaceDb, {
-          suffix,
-          workspaceInputIds,
-        });
-        await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
-        await retainOriginalRecoveryPlacement(coreDb, suffix);
-        if (workspaceInputIds.length > 0) {
-          recordCanonicalWorkspaceHandoff(
-            workspaceDb,
-            environmentPackage,
-            '2026-07-05T00:00:10.000Z'
-          );
-        }
-
-        await fenceTestRecoveryEpoch(coreDb);
-        const boot = testClaimedRecovery(coreDb);
-        const cleanup = boot.physical;
-        const project = vi.fn(async () => ({ status: 'failed' as const }));
-        await runRestartRecoveryThroughMaintenance(coreDb, {
-          ...boot.input,
-          now: () => '2026-07-05T00:01:00.000Z',
-          projectRecoveredTurn: project,
-        });
-        if (workspaceInputIds.length > 0) {
-          expect(cleanup).not.toHaveBeenCalled();
-          expect(project).not.toHaveBeenCalled();
-          expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              getWorkerBackendSession({ sqlite }, testEntityId('attempt', `lease_${suffix}`))
-            )
-          ).toMatchObject({
-            physicalCleanedAt: null,
-          });
-          expect(
-            attempts.requireSchedulerExecutionAttempt(
-              coreDb,
-              testEntityId('attempt', `lease_${suffix}`)
-            )
-          ).toMatchObject({
-            phase: 'closing',
-            operationId: fixtureSubmitOperationId(suffix),
-            disposition: 'unknown',
-            fenceRef: null,
-          });
-          expect(
-            listWorkspaceRuntimeEvidence(
-              workspaceDb,
-              'ws_00000000-0000-7000-8000-000000000001'
-            ).filter((record) => record.phase === 'teardown')
-          ).toEqual([]);
-          abandonRetainedWorkspaceRecovery(workspaceDb, '2026-07-05T00:01:01.000Z');
-          await drainTestRecovery(coreDb, {
-            ...boot.input,
-            now: () => '2026-07-05T00:01:02.000Z',
-            projectRecoveredTurn: project,
-          });
-        }
-        expect(cleanup).toHaveBeenCalledTimes(1);
-        await recoverTestStartup(coreDb, {
-          ...boot.input,
-          now: () => '2026-07-05T00:02:00.000Z',
-          projectRecoveredTurn: async () => ({ status: 'failed' as const }),
-        });
-
-        expect(cleanup).toHaveBeenCalledTimes(1);
-        expect(boot.input.cleanupBackendSession).not.toHaveBeenCalled();
-        expect(
-          listBackendWorkspaceHandles(workspaceDb, 'ws_00000000-0000-7000-8000-000000000001')
-        ).toEqual(
-          workspaceInputIds.length > 0
-            ? [expect.objectContaining({ cleanupStatus: 'cleaned' })]
-            : []
-        );
-        expect(
-          listWorkspaceRuntimeEvidence(
-            workspaceDb,
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: projects case cleanup once after its recovery decision permits teardown',
+    () => {
+      it.each([
+        ['restart_workspace', ['repo']],
+        ['restart_zero_input', []],
+      ] as const)(
+        'projects %s cleanup once after its recovery decision permits teardown',
+        async (suffix, workspaceInputIds) => {
+          const coreDb = await createMigratedCoreDb();
+          const workspaceDb = openWorkspaceDb(
+            coreDb.dataRoot,
             'ws_00000000-0000-7000-8000-000000000001'
-          ).filter((record) => record.phase === 'teardown')
-        ).toEqual([
-          expect.objectContaining({
-            agentSessionId: testEntityId('as', `as_${suffix}`),
-            outcome: 'succeeded',
-            stopReason: 'completed',
-          }),
-        ]);
-      } finally {
-        workspaceDb.sqlite.close();
-        coreDb.sqlite.close();
-      }
+          );
+
+          try {
+            applyScopedMigrations(workspaceDb);
+            dispatchLease(coreDb, suffix, undefined, false);
+            const environmentPackage = await recordTestAgentEnvironmentPackage(workspaceDb, {
+              suffix,
+              workspaceInputIds,
+            });
+            await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+            await retainOriginalRecoveryPlacement(coreDb, suffix);
+            if (workspaceInputIds.length > 0) {
+              recordCanonicalWorkspaceHandoff(
+                workspaceDb,
+                environmentPackage,
+                '2026-07-05T00:00:10.000Z'
+              );
+            }
+
+            await fenceTestRecoveryEpoch(coreDb);
+            const boot = testClaimedRecovery(coreDb);
+            const cleanup = boot.physical;
+            const project = vi.fn(async () => ({ status: 'failed' as const }));
+            await runRestartRecoveryThroughMaintenance(coreDb, {
+              ...boot.input,
+              now: () => '2026-07-05T00:01:00.000Z',
+              projectRecoveredTurn: project,
+            });
+            if (workspaceInputIds.length > 0) {
+              expect(cleanup).not.toHaveBeenCalled();
+              expect(project).not.toHaveBeenCalled();
+              expect(
+                readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                  getWorkerBackendSession({ sqlite }, testEntityId('attempt', `lease_${suffix}`))
+                )
+              ).toMatchObject({
+                physicalCleanedAt: null,
+              });
+              expect(
+                attempts.requireSchedulerExecutionAttempt(
+                  coreDb,
+                  testEntityId('attempt', `lease_${suffix}`)
+                )
+              ).toMatchObject({
+                phase: 'closing',
+                operationId: fixtureSubmitOperationId(suffix),
+                disposition: 'unknown',
+                fenceRef: null,
+              });
+              expect(
+                listWorkspaceRuntimeEvidence(
+                  workspaceDb,
+                  'ws_00000000-0000-7000-8000-000000000001'
+                ).filter((record) => record.phase === 'teardown')
+              ).toEqual([]);
+              abandonRetainedWorkspaceRecovery(workspaceDb, '2026-07-05T00:01:01.000Z');
+              await drainTestRecovery(coreDb, {
+                ...boot.input,
+                now: () => '2026-07-05T00:01:02.000Z',
+                projectRecoveredTurn: project,
+              });
+            }
+            expect(cleanup).toHaveBeenCalledTimes(1);
+            await recoverTestStartup(coreDb, {
+              ...boot.input,
+              now: () => '2026-07-05T00:02:00.000Z',
+              projectRecoveredTurn: async () => ({ status: 'failed' as const }),
+            });
+
+            expect(cleanup).toHaveBeenCalledTimes(1);
+            expect(boot.input.cleanupBackendSession).not.toHaveBeenCalled();
+            expect(
+              listBackendWorkspaceHandles(workspaceDb, 'ws_00000000-0000-7000-8000-000000000001')
+            ).toEqual(
+              workspaceInputIds.length > 0
+                ? [expect.objectContaining({ cleanupStatus: 'cleaned' })]
+                : []
+            );
+            expect(
+              listWorkspaceRuntimeEvidence(
+                workspaceDb,
+                'ws_00000000-0000-7000-8000-000000000001'
+              ).filter((record) => record.phase === 'teardown')
+            ).toEqual([
+              expect.objectContaining({
+                agentSessionId: testEntityId('as', `as_${suffix}`),
+                outcome: 'succeeded',
+                stopReason: 'completed',
+              }),
+            ]);
+          } finally {
+            workspaceDb.sqlite.close();
+            coreDb.sqlite.close();
+          }
+        }
+      );
     }
   );
 
@@ -6290,75 +6300,80 @@ describe('scheduler restart recovery', () => {
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
-    ['before heartbeat', false, 'launching'],
-    ['after heartbeat', true, 'launching'],
-  ] as const)(
-    'cleans and terminalizes an anchored lease %s before releasing capacity',
-    async (_description, heartbeat, anchorState) => {
-      const coreDb = await createMigratedCoreDb();
-      const suffix = heartbeat ? 'restart_anchor_live' : 'restart_anchor_acquired';
-      const leaseId = testEntityId('attempt', `lease_${suffix}`);
-      const cleanupObservations: unknown[] = [];
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: cleans and terminalizes an anchored lease case before releasing capacity',
+    () => {
+      it.each([
+        ['before heartbeat', false, 'launching'],
+        ['after heartbeat', true, 'launching'],
+      ] as const)(
+        'cleans and terminalizes an anchored lease %s before releasing capacity',
+        async (_description, heartbeat, anchorState) => {
+          const coreDb = await createMigratedCoreDb();
+          const suffix = heartbeat ? 'restart_anchor_live' : 'restart_anchor_acquired';
+          const leaseId = testEntityId('attempt', `lease_${suffix}`);
+          const cleanupObservations: unknown[] = [];
 
-      try {
-        dispatchLease(coreDb, suffix, undefined, false);
-        await recordBackendSession(coreDb, suffix, anchorState, undefined, true);
-        await retainOriginalRecoveryPlacement(coreDb, suffix);
-        if (heartbeat) {
-          seedTestNanoHostHeartbeat(coreDb, {
-            heartbeatTimeoutMs: 900_000,
-            attemptId: testEntityId('attempt', `lease_${suffix}`),
-            now: () => '2026-07-05T00:00:10.000Z',
-            workerSequence: 1,
-          });
+          try {
+            dispatchLease(coreDb, suffix, undefined, false);
+            await recordBackendSession(coreDb, suffix, anchorState, undefined, true);
+            await retainOriginalRecoveryPlacement(coreDb, suffix);
+            if (heartbeat) {
+              seedTestNanoHostHeartbeat(coreDb, {
+                heartbeatTimeoutMs: 900_000,
+                attemptId: testEntityId('attempt', `lease_${suffix}`),
+                now: () => '2026-07-05T00:00:10.000Z',
+                workerSequence: 1,
+              });
+            }
+
+            await fenceTestRecoveryEpoch(coreDb);
+            const boot = testClaimedRecovery(coreDb);
+            const physical = boot.physical.getMockImplementation()!;
+            boot.physical.mockImplementation(async (session, carriage) => {
+              cleanupObservations.push({
+                anchor: readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                  getWorkerBackendSession({ sqlite }, leaseId)
+                ),
+                phase: attempts.requireSchedulerExecutionAttempt(coreDb, leaseId).phase,
+              });
+              return physical(session, carriage);
+            });
+            const original = requireNanoHostExecutionAttempt(coreDb, leaseId);
+            expect(Boolean(original.lastAcceptedHeartbeatAt)).toBe(heartbeat);
+            await runRestartRecoveryThroughMaintenance(coreDb, {
+              ...boot.input,
+              projectRecoveredTurn: async () => ({ status: 'failed' as const }),
+              now: () => '2026-07-05T00:01:00.000Z',
+            });
+
+            expect(boot.input.cleanupBackendSession).not.toHaveBeenCalled();
+            expect(requireNanoHostExecutionAttempt(coreDb, leaseId).lastAcceptedHeartbeatAt).toBe(
+              original.lastAcceptedHeartbeatAt
+            );
+            expect(cleanupObservations).toEqual([
+              {
+                anchor: expect.objectContaining({ state: 'cleanup-pending' }),
+                phase: 'closing',
+              },
+            ]);
+            expect(
+              readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                getWorkerBackendSession({ sqlite }, testEntityId('attempt', `lease_${suffix}`))
+              )
+            ).toMatchObject({
+              state: 'cleaned',
+            });
+            expect(
+              observeExecutionAttempts(coreDb).find(
+                (attempt) => attempt.attempt_id === testEntityId('attempt', `lease_${suffix}`)
+              )?.phase
+            ).toBe('closing');
+          } finally {
+            coreDb.sqlite.close();
+          }
         }
-
-        await fenceTestRecoveryEpoch(coreDb);
-        const boot = testClaimedRecovery(coreDb);
-        const physical = boot.physical.getMockImplementation()!;
-        boot.physical.mockImplementation(async (session, carriage) => {
-          cleanupObservations.push({
-            anchor: readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              getWorkerBackendSession({ sqlite }, leaseId)
-            ),
-            phase: attempts.requireSchedulerExecutionAttempt(coreDb, leaseId).phase,
-          });
-          return physical(session, carriage);
-        });
-        const original = requireNanoHostExecutionAttempt(coreDb, leaseId);
-        expect(Boolean(original.lastAcceptedHeartbeatAt)).toBe(heartbeat);
-        await runRestartRecoveryThroughMaintenance(coreDb, {
-          ...boot.input,
-          projectRecoveredTurn: async () => ({ status: 'failed' as const }),
-          now: () => '2026-07-05T00:01:00.000Z',
-        });
-
-        expect(boot.input.cleanupBackendSession).not.toHaveBeenCalled();
-        expect(requireNanoHostExecutionAttempt(coreDb, leaseId).lastAcceptedHeartbeatAt).toBe(
-          original.lastAcceptedHeartbeatAt
-        );
-        expect(cleanupObservations).toEqual([
-          {
-            anchor: expect.objectContaining({ state: 'cleanup-pending' }),
-            phase: 'closing',
-          },
-        ]);
-        expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            getWorkerBackendSession({ sqlite }, testEntityId('attempt', `lease_${suffix}`))
-          )
-        ).toMatchObject({
-          state: 'cleaned',
-        });
-        expect(
-          observeExecutionAttempts(coreDb).find(
-            (attempt) => attempt.attempt_id === testEntityId('attempt', `lease_${suffix}`)
-          )?.phase
-        ).toBe('closing');
-      } finally {
-        coreDb.sqlite.close();
-      }
+      );
     }
   );
 
@@ -7663,114 +7678,119 @@ describe('scheduler restart recovery', () => {
 
   describe('native orphan backend retirement tuple', () => {
     // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
-    it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
-      {
-        title:
-          'commits only the exact cleaned transition and original Server Audit, then reopens both',
-        auditFault: false,
-      },
-      {
-        title: 'rolls the cleaned transition and Audit back together on a real Audit SQL fault',
-        auditFault: true,
-      },
-    ])('$title', async ({ auditFault }) => {
-      const coreDb = await createMigratedCoreDb();
-      try {
-        const { lease } = await preparedOrphanRetirement(coreDb, 'orphan_tuple');
-        const native = () =>
-          readAdmittedTestNanoHost(
-            coreDb,
-            (sqlite) =>
-              sqlite
-                .prepare('SELECT * FROM worker_backend_sessions WHERE attempt_id=?')
-                .get(lease.attempt.attemptId) as Record<string, unknown>
-          );
-        const audits = () =>
-          coreDb.sqlite
-            .prepare('SELECT * FROM audit_events ORDER BY audit_event_id')
-            .all() as Record<string, unknown>[];
-        const original = native();
-        const before = audits();
-        const current = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostRecoveryLease(sqlite, lease)
-        );
-        const observedAt = '2026-07-05T00:01:01.000Z';
-        const input = {
-          kind: 'retire-orphan' as const,
-          lease,
-          expectedSession: current.session,
-          expectedRecovery: current.proof,
-          observedAt,
-        };
-        let boot = testClaimedRecovery(coreDb);
-        if (auditFault) {
-          coreDb.sqlite.exec(`CREATE TRIGGER reject_orphan_retirement_audit BEFORE INSERT ON audit_events
+    describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+      'Carried: native orphan backend retirement and Audit',
+      () => {
+        it.each([
+          {
+            title:
+              'commits only the exact cleaned transition and original Server Audit, then reopens both',
+            auditFault: false,
+          },
+          {
+            title: 'rolls the cleaned transition and Audit back together on a real Audit SQL fault',
+            auditFault: true,
+          },
+        ])('$title', async ({ auditFault }) => {
+          const coreDb = await createMigratedCoreDb();
+          try {
+            const { lease } = await preparedOrphanRetirement(coreDb, 'orphan_tuple');
+            const native = () =>
+              readAdmittedTestNanoHost(
+                coreDb,
+                (sqlite) =>
+                  sqlite
+                    .prepare('SELECT * FROM worker_backend_sessions WHERE attempt_id=?')
+                    .get(lease.attempt.attemptId) as Record<string, unknown>
+              );
+            const audits = () =>
+              coreDb.sqlite
+                .prepare('SELECT * FROM audit_events ORDER BY audit_event_id')
+                .all() as Record<string, unknown>[];
+            const original = native();
+            const before = audits();
+            const current = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              readNanoHostRecoveryLease(sqlite, lease)
+            );
+            const observedAt = '2026-07-05T00:01:01.000Z';
+            const input = {
+              kind: 'retire-orphan' as const,
+              lease,
+              expectedSession: current.session,
+              expectedRecovery: current.proof,
+              observedAt,
+            };
+            let boot = testClaimedRecovery(coreDb);
+            if (auditFault) {
+              coreDb.sqlite.exec(`CREATE TRIGGER reject_orphan_retirement_audit BEFORE INSERT ON audit_events
             WHEN NEW.action = 'scheduler.orphan-backend-retired'
             BEGIN SELECT RAISE(ABORT, 'orphan retirement Audit fault'); END`);
-          try {
+              try {
+                await expect(boot.recovery.commit(input)).resolves.toMatchObject({
+                  state: 'unavailable',
+                });
+                expect(boot.commitOrphanAudit).toHaveBeenCalledOnce();
+                await expect(boot.commitOrphanAudit.mock.results[0]!.value).rejects.toMatchObject({
+                  code: 'constraint',
+                  commit: 'not-committed',
+                });
+                expect(boot.retire).not.toHaveBeenCalled();
+                expect(native()).toEqual(original);
+                expect(audits()).toEqual(before);
+                await shutdownControlStoreWorkerClient();
+                await openAdmittedTestNanoHost(coreDb);
+                expect(native()).toEqual(original);
+                expect(audits()).toEqual(before);
+              } finally {
+                coreDb.sqlite.exec('DROP TRIGGER IF EXISTS reject_orphan_retirement_audit');
+              }
+              boot = testClaimedRecovery(coreDb);
+            }
             await expect(boot.recovery.commit(input)).resolves.toMatchObject({
-              state: 'unavailable',
+              state: 'ready',
+              value: { state: 'cleaned', updatedAt: observedAt },
             });
+            expect(native()).toEqual({ ...original, state: 'cleaned', updated_at: observedAt });
+            const after = audits();
+            expect(after).toHaveLength(before.length + 1);
+            expect(
+              after.filter(
+                (row) => !before.some((prior) => prior.audit_event_id === row.audit_event_id)
+              )
+            ).toEqual([
+              expect.objectContaining({
+                schema_version: 1,
+                action: 'scheduler.orphan-backend-retired',
+                category: 'system',
+                outcome: 'succeeded',
+                resource: `server:worker-backend-session:${lease.attempt.attemptId}`,
+                severity: 'warning',
+                summary: 'Unowned worker backend session physically cleaned and retired.',
+                workspace_id: lease.attempt.workspaceId,
+                thread_id: lease.attempt.threadId,
+                turn_id: lease.attempt.turnId,
+                agent_session_id: lease.attempt.agentSessionId,
+              }),
+            ]);
             expect(boot.commitOrphanAudit).toHaveBeenCalledOnce();
-            await expect(boot.commitOrphanAudit.mock.results[0]!.value).rejects.toMatchObject({
-              code: 'constraint',
-              commit: 'not-committed',
-            });
-            expect(boot.retire).not.toHaveBeenCalled();
-            expect(native()).toEqual(original);
-            expect(audits()).toEqual(before);
+            expect(boot.retire).toHaveBeenCalledOnce();
+            expect(boot.physical).not.toHaveBeenCalled();
+            expect(coreDb.sqlite.inTransaction).toBe(false);
+            const cleaned = native();
             await shutdownControlStoreWorkerClient();
             await openAdmittedTestNanoHost(coreDb);
-            expect(native()).toEqual(original);
-            expect(audits()).toEqual(before);
+            const replay = testClaimedRecovery(coreDb);
+            await drainTestRecovery(coreDb, replay.input);
+            expect(native()).toEqual(cleaned);
+            expect(audits()).toEqual(after);
+            expect(replay.commitOrphanAudit).not.toHaveBeenCalled();
+            expect(replay.physical).not.toHaveBeenCalled();
           } finally {
-            coreDb.sqlite.exec('DROP TRIGGER IF EXISTS reject_orphan_retirement_audit');
+            coreDb.sqlite.close();
           }
-          boot = testClaimedRecovery(coreDb);
-        }
-        await expect(boot.recovery.commit(input)).resolves.toMatchObject({
-          state: 'ready',
-          value: { state: 'cleaned', updatedAt: observedAt },
         });
-        expect(native()).toEqual({ ...original, state: 'cleaned', updated_at: observedAt });
-        const after = audits();
-        expect(after).toHaveLength(before.length + 1);
-        expect(
-          after.filter(
-            (row) => !before.some((prior) => prior.audit_event_id === row.audit_event_id)
-          )
-        ).toEqual([
-          expect.objectContaining({
-            schema_version: 1,
-            action: 'scheduler.orphan-backend-retired',
-            category: 'system',
-            outcome: 'succeeded',
-            resource: `server:worker-backend-session:${lease.attempt.attemptId}`,
-            severity: 'warning',
-            summary: 'Unowned worker backend session physically cleaned and retired.',
-            workspace_id: lease.attempt.workspaceId,
-            thread_id: lease.attempt.threadId,
-            turn_id: lease.attempt.turnId,
-            agent_session_id: lease.attempt.agentSessionId,
-          }),
-        ]);
-        expect(boot.commitOrphanAudit).toHaveBeenCalledOnce();
-        expect(boot.retire).toHaveBeenCalledOnce();
-        expect(boot.physical).not.toHaveBeenCalled();
-        expect(coreDb.sqlite.inTransaction).toBe(false);
-        const cleaned = native();
-        await shutdownControlStoreWorkerClient();
-        await openAdmittedTestNanoHost(coreDb);
-        const replay = testClaimedRecovery(coreDb);
-        await drainTestRecovery(coreDb, replay.input);
-        expect(native()).toEqual(cleaned);
-        expect(audits()).toEqual(after);
-        expect(replay.commitOrphanAudit).not.toHaveBeenCalled();
-        expect(replay.physical).not.toHaveBeenCalled();
-      } finally {
-        coreDb.sqlite.close();
       }
-    });
+    );
   });
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
@@ -10109,9 +10129,11 @@ describe('minimal scheduler reconnect contract', () => {
   );
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(['cleanup-pending'] as const)(
-    liveLifecycleOwnerName,
-    checkLiveLifecycleOwner
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: live lifecycle owner with cleanup pending',
+    () => {
+      it.each(['cleanup-pending'] as const)(liveLifecycleOwnerName, checkLiveLifecycleOwner);
+    }
   );
 
   it('keeps an accepted completed final-status closeout with its owner before listen', async () => {

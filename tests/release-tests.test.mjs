@@ -283,6 +283,70 @@ test('actual single coverage execution refuses a deliberate undeclared Vitest sk
   assert.match(result.stderr, /Test suite reported undeclared skip: subject.test.js > undeclared/);
 });
 
+test('actual partition collection retains a governed carry and refuses an undeclared skip', (t) => {
+  const fixture = vitestFixture(
+    t,
+    `test('runs', () => expect(value).toBe(1));
+// CARRIED(t-release-min): fixture verifies inventory without running the deferred case.
+ test.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')('carried', () => { throw Error('must stay skipped'); });`
+  );
+  const config = path.join(fixture.cwd, 'vitest.config.js');
+  writeFileSync(
+    config,
+    readFileSync(config, 'utf8').replace('subject.test.js', 'subject*.test.js')
+  );
+  const fixtureFile = path.join(fixture.cwd, 'subject.test.js');
+  const skippedOnlyFile = path.join(fixture.cwd, 'subject2.test.js');
+  writeFileSync(
+    skippedOnlyFile,
+    readFileSync(fixtureFile, 'utf8').replace("test('runs', () => expect(value).toBe(1));", '')
+  );
+  let skippedOnlyOptions;
+  for (const index of [1, 2]) {
+    const reportFile = path.join(fixture.cwd, `${index}-execution.report`);
+    const blobFile = path.join(fixture.cwd, `blobs/${index}.json`);
+    const options = { partition: { index, count: 2 }, reportFile, blobFile };
+    const result = runAdmissionFixture(
+      `coveredSuite(${JSON.stringify(fixture)}, ${JSON.stringify(options)});`
+    );
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /subject2?\.test\.js > carried # SKIP/);
+    const { expected } = JSON.parse(readFileSync(`${reportFile}.inventory`, 'utf8'));
+    if (expected[0].file === skippedOnlyFile) {
+      skippedOnlyOptions = options;
+      assert.deepEqual(expected, [{ file: skippedOnlyFile, name: 'carried', skipped: true }]);
+    } else {
+      assert.deepEqual(expected.map(({ name, skipped }) => [name, Boolean(skipped)]).sort(), [
+        ['carried', true],
+        ['runs', false],
+      ]);
+    }
+  }
+  assert.ok(skippedOnlyOptions);
+  const mergeOptions = {
+    count: 2,
+    directory: fixture.cwd,
+    reportFile: path.join(fixture.cwd, 'merged.report'),
+  };
+  const merged = runAdmissionFixture(
+    `mergeCoveredSuite(${JSON.stringify(fixture)}, ${JSON.stringify(mergeOptions)});`
+  );
+  assert.equal(merged.status, 0, merged.stdout + merged.stderr);
+  const selectedFile = skippedOnlyFile;
+  writeFileSync(
+    selectedFile,
+    `${readFileSync(selectedFile, 'utf8')}\ntest.skip('undeclared', () => {});\n`
+  );
+  const rejected = runAdmissionFixture(
+    `coveredSuite(${JSON.stringify(fixture)}, ${JSON.stringify(skippedOnlyOptions)});`
+  );
+  assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+  assert.match(
+    rejected.stderr,
+    /Test suite reported undeclared skip: subject2\.test\.js > undeclared/
+  );
+});
+
 /** A partition receipt preserves repeated case names while files remain disjoint. */
 function partitionReceipt(index, file, names = ['case', 'case']) {
   return {
@@ -339,6 +403,22 @@ test('coverage partition union rejects every missing, overlapping, extra and non
     ],
   ])
     assert.throws(() => verifyCoveragePartitions(members, files, 4));
+});
+test('coverage partition union preserves declared skip identities and rejects skip drift', () => {
+  const a = partitionReceipt(1, '/one.test.js');
+  const b = partitionReceipt(2, '/two.test.js');
+  a.expected[0].skipped = true;
+  a.report.testResults[0].assertionResults[0].status = 'skipped';
+  const files = [{ file: '/one.test.js' }, { file: '/two.test.js' }];
+  for (const entry of [a, b]) entry.partition.count = 2;
+  const cases = verifyCoveragePartitions([a, b], files, 2);
+  assert.equal(cases.length, 4);
+  assert.deepEqual(
+    cases.filter((entry) => entry.skipped),
+    [a.expected[0]]
+  );
+  a.report.testResults[0].assertionResults[1].status = 'skipped';
+  assert.throws(() => verifyCoveragePartitions([a, b], files, 2), /different test inventory/);
 });
 test('NanoCore partition admission caps collection and execution at two workers and defers only partial thresholds', (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), 'release-partition-command-'));

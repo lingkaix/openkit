@@ -917,9 +917,9 @@ describe('Worker storage bindings', () => {
     }
   });
 
-  // CARRIED(t-release-min)
+  // CARRIED(p1-b2): OPEN A6.4/A4.7: no rereadable original retirement proof; successor isolation requires A6.5.
   // Only post-retirement history is OPEN; all original history assertions remain below.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')(
     'OPEN A6.4: stores a host-verifiable layout and exposes only currently authorized candidates after retirement',
     async () => {
       const coreDb = await createCoreDb();
@@ -1030,9 +1030,9 @@ describe('Worker storage bindings', () => {
     }
   });
 
-  // CARRIED(t-release-min)
+  // CARRIED(p1-b2): OPEN A6.4/A4.7: no rereadable original retirement proof; successor isolation requires A6.5.
   // Only post-retirement history is OPEN; all original history assertions remain below.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')(
     'OPEN A6.4: rejects cross-Workspace, revoked-audience, and contributor-contaminated review reuse after retirement',
     async () => {
       const coreDb = await createCoreDb();
@@ -1124,9 +1124,9 @@ describe('Worker storage bindings', () => {
     }
   });
 
-  // CARRIED(t-release-min)
+  // CARRIED(p1-b2): OPEN A6.4/A4.7: no rereadable original retirement proof; successor isolation requires A6.5.
   // Only post-retirement history is OPEN; all original history assertions remain below.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')(
     'OPEN A6.4: does not disclose one user contributor history to another member of the same Workspace after retirement',
     async () => {
       const coreDb = await createCoreDb();
@@ -1315,9 +1315,9 @@ describe('Worker storage bindings', () => {
     }
   });
 
-  // CARRIED(t-release-min)
+  // CARRIED(p1-b2): OPEN A6.4/A4.7: no rereadable original retirement proof; successor isolation requires A6.5.
   // This genuine post-retirement arm remains red until the qualified A6.4 fixture exists.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')(
     'OPEN A6.4: successor generation and slot transfer after qualified detach',
     async () => {
       const coreDb = await createCoreDb();
@@ -1504,9 +1504,9 @@ describe('Worker storage bindings', () => {
     }
   });
 
-  // CARRIED(t-release-min)
+  // CARRIED(p1-b2): OPEN A6.4/A4.7: no rereadable original retirement proof; successor isolation requires A6.5.
   // This genuine post-retirement arm remains red until the qualified A6.4 fixture exists.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')(
     'OPEN A6.4: adds targets once and retains removed target identities across a compatible image change after qualified retirement',
     async () => {
       const coreDb = await createCoreDb();
@@ -1699,9 +1699,9 @@ describe('Worker storage bindings', () => {
       await closeCoreDb(coreDb);
     }
   });
-  // CARRIED(t-release-min)
+  // CARRIED(p1-b2): OPEN A6.4/A4.7: no rereadable original retirement proof; successor isolation requires A6.5.
   // This genuine post-retirement arm remains red until the qualified A6.4 fixture exists.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')(
     'OPEN A6.4: qualified release of an unknown holder preserves retirement semantics',
     async () => {
       const coreDb = await createCoreDb();
