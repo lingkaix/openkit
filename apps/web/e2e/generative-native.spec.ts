@@ -508,6 +508,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   await waitForBothPresentations();
   await page.goto(`${stack.webUrl}/chat/${workspaceId}/${threadId}`);
   const note = page.getByRole('textbox', { name: 'Local note', exact: true });
+  const noteCard = page.locator('.ok-card').filter({ has: note }).last();
   await expect(note).toHaveValue('Original local note');
   await note.fill('Browser committed note');
   await page.getByRole('button', { name: 'Save local note', exact: true }).click();
@@ -533,7 +534,8 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   );
   await page.getByRole('button', { name: 'Refresh local note', exact: true }).click();
   await refreshed;
-  await expect(page.getByText('Refreshed', { exact: true })).toBeVisible();
+  await expect(noteCard.getByText('Refreshed', { exact: true })).toBeVisible();
+  await expect(noteCard.locator('[data-observed-state="fresh"]')).toBeVisible();
   await expect(note).toHaveValue('Keep this unsaved draft');
 
   // A distinct owner write makes the displayed compare-and-set revision stale.
@@ -595,7 +597,8 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   );
   await page.getByRole('button', { name: 'Refresh local note', exact: true }).click();
   expect((await currentObservation).ok()).toBe(true);
-  await expect(page.getByText('Refreshed', { exact: true })).toBeVisible();
+  await expect(noteCard.getByText('Refreshed', { exact: true })).toBeVisible();
+  await expect(noteCard.locator('[data-observed-state="fresh"]')).toBeVisible();
   await expect(note).toHaveValue('Concurrent owner note');
   expect(
     (
