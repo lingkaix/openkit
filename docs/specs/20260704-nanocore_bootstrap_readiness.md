@@ -156,7 +156,6 @@ Boot loads the persistent agent-work pause before scheduling. New execution and 
 - Kernel-first boot and independent owner readiness - The v0.2.0 Core baseline gate, owner-root outage matrix, and stub repair proof await implementation - #755, #766
 
 - The control-store engine replaces the boot-only execution classifier - On main, phase 8 classification and the maintenance path still run beside the native execution pieces - #755
-- A later failed derived-index rebuild does not erase earlier completed rebuild observations - On main, a degraded or failed outcome replaces that subsystem's reason list and can omit an earlier informational rebuild - #755
 - A boot that fails before storage is writable is reconstructed on the next successful boot - On main, audit is best effort after Core storage is writable, and the next boot does not reconstruct that earlier failure - #755
 
 ## Decisions
