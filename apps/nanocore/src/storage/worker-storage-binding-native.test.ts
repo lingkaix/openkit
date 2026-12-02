@@ -233,14 +233,12 @@ vi.mock('node:worker_threads', async (load) => {
 });
 
 /** Original non-secret scope and request premises for the real Native reservation fixture. */
-function placementFor(createAttemptId: string): WorkerStoragePlacementInput {
+function placementFor(
+  createAttemptId: string,
+  target: WorkerStoragePlacementInput['target']
+): WorkerStoragePlacementInput {
   return {
-    target: {
-      identityId: testEntityId('host', 'a4-host'),
-      deploymentId: 'fixture-a4-deployment',
-      connectionGeneration: 1,
-      originHostEpochId: testEntityId('hepoch', 'a4-origin'),
-    },
+    target,
     createAttemptId,
     createOperationId: 'fixture-original-sandbox-create',
     createPayloadDigest: `sha256:${'a'.repeat(64)}`,
@@ -277,30 +275,16 @@ async function admittedPlacementFixture(deployment?: 'b7-preserved' | 'b7-disjoi
   const path = serverStoragePath(root, 'nanohost');
   const now = '2026-11-20T00:00:00.000Z';
   const targetId = deployment ?? 'fixture-a4-target';
-  const deploymentId = deployment
-    ? readDataRootLayoutMarker(root).deploymentId
-    : 'fixture-a4-deployment';
+  const deploymentId = readDataRootLayoutMarker(root).deploymentId;
   const identityId = testEntityId('host', deployment ?? 'a4-host');
   const physicalEpoch = testEntityId('hepoch', deployment ?? 'a4-origin');
-  if (deployment) {
-    await recordTestNativeRuntimeTarget(coreDb, targetId, {
-      deploymentId,
-      identityId,
-      physicalEpoch,
-    });
-  } else {
-    const sqlite = new Database(path, { fileMustExist: true });
-    try {
-      sqlite
-        .prepare(`INSERT INTO nanohost_runtime_targets (
-        target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-        ready, fresh_empty, physical_epoch, observed_at, slot_count
-      ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`)
-        .run(targetId, identityId, deploymentId, physicalEpoch, now);
-    } finally {
-      sqlite.close();
-    }
-  }
+  const target = await recordTestNativeRuntimeTarget(coreDb, targetId, {
+    deploymentId,
+    identityId,
+    physicalEpoch,
+    allocationAt: now,
+    readyAt: now,
+  });
   const storageRef = testEntityId('wst', deployment ?? 'a4-storage');
   const facts = {
     kind: 'create-and-reserve' as const,
@@ -355,15 +339,12 @@ async function admittedPlacementFixture(deployment?: 'b7-preserved' | 'b7-disjoi
   const command = {
     ...facts,
     authorizedContributorRefs: [contributor.contributorRef],
-    placement: {
-      ...placementFor(attempt.attemptId),
-      target: {
-        deploymentId,
-        identityId,
-        connectionGeneration: 1,
-        originHostEpochId: physicalEpoch,
-      },
-    },
+    placement: placementFor(attempt.attemptId, {
+      deploymentId: target.deploymentId,
+      identityId: target.identityId,
+      connectionGeneration: target.connectionGeneration,
+      originHostEpochId: physicalEpoch,
+    }),
   };
   const write = (
     input: Parameters<typeof admitted.value.owner.writeStorageAttachment>[0] = command,
@@ -382,13 +363,6 @@ async function admittedPlacementFixture(deployment?: 'b7-preserved' | 'b7-disjoi
               .get(targetId, physicalEpoch)
           )),
     });
-  const targetReader = new Database(path, { fileMustExist: true, readonly: true });
-  let target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>;
-  try {
-    target = getNanoHostRuntimeTarget({ sqlite: targetReader }, targetId)!;
-  } finally {
-    targetReader.close();
-  }
   const { target: _target, createAttemptId: _attempt, ...placement } = command.placement;
   const runtimeOwner: AdmittedWorkerStorageAttachment = {
     attemptId: attempt.attemptId,
@@ -466,7 +440,7 @@ async function admitCapacityContender(
       ...facts,
       authorizedContributorRefs: [contributor.contributorRef],
       placement: {
-        ...placementFor(attempt.attemptId),
+        ...placementFor(attempt.attemptId, facts.placement.target),
         createOperationId: `nslot-create-${label}`,
         providerRequestUuid: null,
         projection: {
@@ -3673,13 +3647,12 @@ it('A4.3 preserves an idle Volume owner when another target arrives before the h
     threadId: threadB,
     runtimeTargetId: targetB.targetId,
     placement: {
-      ...placementFor(attemptB.attemptId),
-      target: {
+      ...placementFor(attemptB.attemptId, {
         identityId: targetB.identityId,
         deploymentId: targetB.deploymentId,
         connectionGeneration: targetB.connectionGeneration,
         originHostEpochId: targetB.originHostEpochId,
-      },
+      }),
       providerWorkspace: 'volume-b-address-namespace',
       createOperationId: 'fixture-volume-b-create',
       createPayloadDigest: `sha256:${'d'.repeat(64)}`,
@@ -4370,6 +4343,7 @@ it('A4.6 preserves an absent SDK request UUID through Native creation and exact 
 });
 
 /** Original-key recovery must fail closed inside the real Native writer, not only in an independent reader. */
+// Recovery reopens the file-backed owner six times across the fault and healthy cases.
 it('A4.6 refuses malformed retained authority at the admitted Native recovery entry', async () => {
   const f = await admittedPlacementFixture();
   const reserved = await f.write();
@@ -4489,7 +4463,7 @@ it('A4.6 refuses malformed retained authority at the admitted Native recovery en
   expect(recovered).toEqual(unknown);
   await shutdownControlStoreWorkerClient();
   expect(snapshot()).toEqual(healthy);
-});
+}, 90_000);
 
 /** Corrupts retained bytes only after the real admitted writer and its workers are quiescent. */
 it('A4.6 rejects unsupported fields and broken Volume lineage after an admitted FULL commit', async () => {

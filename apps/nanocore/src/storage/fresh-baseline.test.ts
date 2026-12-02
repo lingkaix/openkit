@@ -233,42 +233,64 @@ describe('fresh Core and Workspace setup', () => {
     const sqlite = new Database(':memory:');
     try {
       applyNativeScopeMigrations(sqlite, 'workspace');
-      const workspaceDb = bindWorkspaceSqlite(sqlite, '', 'workspace-1');
+      const workspaceDb = bindWorkspaceSqlite(
+        sqlite,
+        '',
+        'ws_00000000-0000-7000-8000-000000000001'
+      );
       const insert = sqlite.prepare(`INSERT INTO capability_calls
         (call_id, workspace_id, capability_id, family, operation, status, redaction_class)
         VALUES (?, ?, ?, ?, ?, 'running', 'metadata-only')`);
       insert.run(
-        'call-llm',
+        'cap_00000000-0000-7000-8000-000000000001',
         workspaceDb.workspaceId,
         'llm.next-gateway-entry',
         'llm',
         'next-gateway-entry'
       );
-      insert.run('call-mcp', workspaceDb.workspaceId, 'mcp.call-tool', 'mcp', 'call-tool');
+      insert.run(
+        'cap_00000000-0000-7000-8000-000000000002',
+        workspaceDb.workspaceId,
+        'mcp.call-tool',
+        'mcp',
+        'call-tool'
+      );
       const systemPromptDigest = `sha256:${createHash('sha256').update('prompt').digest('hex')}`;
       const update = sqlite.prepare(
         'UPDATE capability_calls SET system_prompt_digest = ? WHERE call_id = ?'
       );
-      expect(update.run(systemPromptDigest, 'call-llm').changes).toBe(1);
-      expect(() => update.run(systemPromptDigest, 'call-mcp')).toThrow(
-        'CHECK constraint failed: capability_calls_system_prompt_digest_check'
-      );
+      expect(
+        update.run(systemPromptDigest, 'cap_00000000-0000-7000-8000-000000000001').changes
+      ).toBe(1);
+      expect(() =>
+        update.run(systemPromptDigest, 'cap_00000000-0000-7000-8000-000000000002')
+      ).toThrow('CHECK constraint failed: capability_calls_system_prompt_digest_check');
       expect(
         sqlite
           .prepare('SELECT call_id, system_prompt_digest FROM capability_calls ORDER BY call_id')
           .all()
       ).toEqual([
-        { call_id: 'call-llm', system_prompt_digest: systemPromptDigest },
-        { call_id: 'call-mcp', system_prompt_digest: null },
+        {
+          call_id: 'cap_00000000-0000-7000-8000-000000000001',
+          system_prompt_digest: systemPromptDigest,
+        },
+        { call_id: 'cap_00000000-0000-7000-8000-000000000002', system_prompt_digest: null },
       ]);
-      insert.run('call-gateway', workspaceDb.workspaceId, 'llm.responses', 'llm', 'responses');
+      insert.run(
+        'cap_00000000-0000-7000-8000-000000000003',
+        workspaceDb.workspaceId,
+        'llm.responses',
+        'llm',
+        'responses'
+      );
+      // RAW-SQL(corruption): retained format version 2; the owner writes version 1 only.
       sqlite
         .prepare('UPDATE capability_calls SET schema_version = 2 WHERE call_id = ?')
-        .run('call-gateway');
+        .run('cap_00000000-0000-7000-8000-000000000003');
       expect(() =>
         persistLlmCapabilityCallSystemPromptDigestInDb({
           workspaceDb,
-          callId: 'call-gateway',
+          callId: 'cap_00000000-0000-7000-8000-000000000003',
           systemPromptDigest,
         })
       ).toThrow('Unsupported retained record format.');
