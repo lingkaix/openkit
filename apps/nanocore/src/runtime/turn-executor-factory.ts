@@ -4597,8 +4597,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           incomingRetirementClaim
         );
       await this.idleCleanup.join(identity);
-      if (cleanupCarriage) return (await this.idleCleanup.inspect(identity)) ?? undefined;
-      return;
+      // The Core owner already released the attachment and retired the original placement.
+      // Return its exact completion even for ordinary cleanup so the caller does not remove
+      // the retained C1 history through the legacy writer.
+      const completed = await this.idleCleanup.inspect(identity);
+      if (!completed) throw new NanoHostCleanupFencePendingError();
+      return completed;
     }
     // A refused idle close can widen only through the Core reservation above.
     if (incomingRetirementClaim) this.unavailableNanoHostRuntime();

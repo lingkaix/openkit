@@ -3574,7 +3574,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'definite delete updates the durable Sandbox even without a process-local session', 'failed Turn cold definite delete', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3710,7 +3710,12 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     };
     let app = appOwner.createApp({ ...appOptions, mode: 'local', localUserId });
     const purgeApp = admin ? appOwner.createApp({ ...appOptions, mode: 'server' }) : app;
-    const complete = async (workspaceId: string, threadId: string, whileActive?: () => Promise<void>) => {
+    const complete = async (
+      workspaceId: string,
+      threadId: string,
+      whileActive?: () => Promise<void>,
+      outcome: 'completed' | 'failed' = 'completed'
+    ) => {
       const prior = admissions.mock.results.length;
       const firstEffect = native.effects.length;
       const response = await request(app, 'turn.start', { workspaceId, threadId, agentId: agent.id, input: 'Complete this Turn.' });
@@ -3748,7 +3753,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       } finally {
         if (watchdog) clearTimeout(watchdog);
       }
-      expect(store.getTurnById(turnId), 'Turn must complete').toMatchObject({ status: 'completed', error: null });
+      expect(store.getTurnById(turnId), 'Turn must settle').toMatchObject(
+        outcome === 'completed' ? { status: 'completed', error: null } : { status: 'failed' }
+      );
       const accepted = attempts.listSchedulerExecutionAttemptsForTurn(coreDb, { workspaceId, threadId, turnId });
       expect(accepted).toEqual([
         expect.objectContaining({ phase: 'closed', disposition: 'accepted', terminalCause: 'worker-final-status' }),
@@ -3824,6 +3831,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       }
       return;
     }
+    const failedFinal = scenario === 'failed Turn cold definite delete';
     const first = await complete(workspaceA, threadA1, scenario === 'busy resident' ? async () => {
       const held = readProjectAStorage()!.find(({ state }) => state === 'attached');
       expect(held).toBeDefined();
@@ -3844,10 +3852,79 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(readProjectAStorage()).toContainEqual(held);
       expect(volumes!.size).toBe(1);
       expect(volumes!.get(held!.storageRef)?.attachment?.generation).toBe(held!.attachmentGeneration);
-    } : undefined);
+    } : failedFinal ? async () => { native.peerFaults.failedFinal = true; } : undefined,
+      failedFinal ? 'failed' : 'completed');
     if (scenario === 'busy resident') return;
     const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
     expect(original).toBeDefined();
+    if (scenario === 'definite delete updates the durable Sandbox even without a process-local session' || failedFinal) {
+      const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
+      const { sandboxBindingRef, placement } = await expectOriginalPlacementClosure({
+        coreDb, target, first, original: original!, localUserId, outcome: 'drain-only',
+      });
+      const previous = native;
+      await previous.runtime.executionReconciler.stop();
+      await previous.restore();
+      dispatch.close();
+      await shutdownControlStoreWorkerClient();
+      dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      const enqueue = dispatch.effect.bind(dispatch);
+      native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => config, nanoHostSessionDispatch: dispatch,
+      }, previous.outside);
+      native.peerFaults.failedFinal = false;
+      // The idle Core owner needs the admitted original Workspace database on reopen.
+      const scope = nativeProductScope(coreDb.dataRoot, { kind: 'workspace', workspaceId: workspaceA });
+      await getControlStoreWorkerClient().open({
+        database: `workspace:${scope.path}`, path: scope.path, dataRoot: coreDb.dataRoot,
+        create: false, initialize: 'workspace', productOwner: scope.owner, contentMount: scope.contentMount,
+      });
+      await dispatch.readiness(physical, factoryLoginProviderReadiness(target.physicalEpoch), admittedReadinessTarget({ ...target, coreDb }));
+      installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, volumes);
+      app = appOwner.createApp({
+        ...appOptions, mode: 'local', localUserId,
+        nanoHostSessionDispatch: dispatch,
+        nanoHostStorage: { state: 'ready', value: currentAdmittedTestNanoHostStorage(coreDb)! },
+        fileAdmission: native.fileAdmission,
+        workerControlGateway: native.workerControlGateway,
+        turnExecutor: native.executor,
+      });
+      const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, first.attemptId)
+      );
+      if (!anchor || anchor.backendKind !== 'openshell') throw new Error('Missing original anchor.');
+      const identity = {
+        agentSessionId: anchor.agentSessionId,
+        backendKind: anchor.backendKind,
+        backendSessionId: anchor.backendSessionId,
+        deploymentId: anchor.deploymentId,
+        packageSnapshotId: anchor.packageSnapshotId,
+        runtimeTargetId: anchor.runtimeTargetId,
+        stagingDirectoryRef: anchor.stagingDirectoryRef,
+        transientProviderInstanceId: anchor.transientProviderInstanceId,
+      };
+      const before = native.effects.length;
+      await native.runtime.cleanupBackendSession(identity);
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => {
+        const owner = { sqlite };
+        return readOriginalNanoHostPlacementForAttempt(owner, getWorkerBackendSession(owner, first.attemptId)!, 'retained')?.placement;
+      })).toMatchObject({ sandboxRuntimeId: placement.sandboxRuntimeId, releaseProofRef: expect.any(String) });
+      expect(readProjectAStorage()).toContainEqual(expect.objectContaining({ storageRef: placement.storageRef, state: 'idle', currentSandboxBindingRef: null, revision: original!.revision + 1 }));
+      expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)?.state).toBe('completed');
+      const cleanupEffects = native.effects.slice(before).map(({ kind }) => kind);
+      expect(cleanupEffects.filter((kind) => kind === 'sandbox.delete')).toHaveLength(1);
+      await native.runtime.cleanupBackendSession(identity);
+      expect(native.effects.slice(before).map(({ kind }) => kind)).toEqual(cleanupEffects);
+      const successor = await complete(workspaceB, threadB1);
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, successor.attemptId)
+      )).toMatchObject({
+        deploymentId: target.deploymentId,
+        runtimeTargetId: target.targetId,
+        originPhysicalEpoch: target.physicalEpoch,
+      });
+      return;
+    }
     const unmarkedEpochRecovery =
       scenario === 'unmarked fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
     const twiceFenced =

@@ -45,7 +45,7 @@ export async function expectOriginalPlacementClosure(input: {
   readonly original: WorkerStorageBinding;
   readonly target: Awaited<ReturnType<typeof recordTestNativeRuntimeTarget>>;
   readonly localUserId: string;
-  readonly outcome: 'original' | 'foreign' | 'absent' | 'unknown-close';
+  readonly outcome: 'original' | 'foreign' | 'absent' | 'unknown-close' | 'drain-only';
 }) {
   const { coreDb, first, original, localUserId, target } = input;
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
@@ -122,6 +122,10 @@ export async function expectOriginalPlacementClosure(input: {
   const inspect = () => createNanoHostCoreReads(owner).readResident(sandboxBindingRef);
 
   const unknownClose = input.outcome === 'unknown-close';
+  if (input.outcome === 'drain-only') {
+    await drain();
+    return { sandboxBindingRef, placement };
+  }
   if (!unknownClose) {
     // The identical Native restore command must work before closure, but not after issuance.
     await drain();
