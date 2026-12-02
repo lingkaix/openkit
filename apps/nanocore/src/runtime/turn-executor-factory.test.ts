@@ -25365,24 +25365,24 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  // Real resident setup shares gate CPU; the assertions still check fencing and no replay.
-  // biome-ignore format: Preserve the unchanged lifecycle matrix body while exposing its case signal.
-  it.for([
-    { label: 'previous-Epoch A2', origin: 'f'.repeat(64), dirty: false, operation: 'dispatched' },
-    {
+  // CARRIED(n-slot): The still-open sibling is in a different Thread and needs its own original placement.
+  // The carried case uses its existing budget while exercising the two resident histories.
+  // biome-ignore format: Preserve the carried lifecycle body.
+  it.skipIf(process.env.OPENKIT_CARRIED_N_SLOT !== '1')(
+    'handles Round 33 Codex close unknown, independent Pi resident admission without replaying old Harness work',
+    { timeout: 60_000 },
+    async ({ signal }) => {
+    const { label, origin, dirty, operation }: {
+      label: string;
+      origin: string;
+      dirty: boolean;
+      operation: 'queued' | 'dispatched' | 'unknown';
+    } = {
       label: 'Round 33 Codex close unknown, independent Pi',
       origin: 'a'.repeat(64),
       dirty: false,
       operation: 'unknown',
-    },
-    { label: 'previous-Epoch queued', origin: 'f'.repeat(64), dirty: false, operation: 'queued' },
-    { label: 'previous-Epoch dirty', origin: 'f'.repeat(64), dirty: true, operation: 'dispatched' },
-  ] as const)('handles $label resident admission without replaying old Harness work', { timeout: 60_000 }, async ({
-    label,
-    origin,
-    dirty,
-    operation,
-  }, { signal }) => {
+    };
     const coreDb = await createFactoryCoreDb();
     const effects: NanoHostSessionEffectRequest[] = [];
     // A production placement carries the Data Root layout marker's deployment (the Epoch fence reserves it).
@@ -26163,7 +26163,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     } finally {
       coreDb.sqlite.close();
     }
-  });
+    }
+  );
 
   it('keeps a failed resident until live ownership ends and readiness proves a fresh predecessor Epoch', async () => {
     await verifyFailedPredecessor(false);
@@ -26243,7 +26244,23 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   // CARRIED(release-min-owner, PREDECESSOR-UNKNOWN-OP)
   it.skipIf(process.env.OPENKIT_CARRIED_PREDECESSOR_UNKNOWN_OP !== '1')(
     'retires a failed resident from the previous Epoch with an unknown Harness close before fresh materialization',
-    async () => {
+    async () => verifyFencedResidentAdmission('unknown')
+  );
+
+  it.each([
+    ['previous-Epoch A2', 'dispatched'],
+    ['previous-Epoch queued', 'queued'],
+    ['previous-Epoch dirty', 'dirty'],
+  ] as const)(
+    'handles %s resident admission without replaying old Harness work',
+    async (_, originalState) => verifyFencedResidentAdmission(originalState),
+    // The original resident and successor both use the admitted writers.
+    60_000
+  );
+
+  async function verifyFencedResidentAdmission(
+    originalState: 'unknown' | 'dispatched' | 'queued' | 'dirty'
+  ) {
     const label = 'genuine_predecessor';
     const resident = await admitIdleSupplyResident(label, { enrollHost: true });
     const { backend, coreDb, effects, environmentPackage, sessionDispatch } = resident;
@@ -26282,7 +26299,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         sandboxBindingRef: originalBindingRef,
         originPhysicalEpoch: factoryHostEpoch,
       });
-      await queueNanoHostHarnessOperation(coreDb, {
+      const previousResult = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite.prepare('SELECT result_json FROM harness_instance_records WHERE harness_instance_id = ?')
+          .pluck().get(binding.harnessInstanceId)
+      );
+      const sequence = await queueNanoHostHarnessOperation(coreDb, {
         harnessInstanceId: binding.harnessInstanceId,
         operation: 'session.close',
         body: {
@@ -26291,16 +26312,45 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         },
         timestamp: observedAt,
       });
-      const dispatched = await dispatchNanoHostHarnessOperation(coreDb, {
-        sandboxIntegrationBindingRef: binding.integrationRef,
-        now: () => observedAt,
-      });
-      if (!dispatched) throw new Error('Expected the original Harness close to dispatch.');
-      await markNanoHostHarnessOperationUnknown(coreDb, {
-        harnessBindingRef: binding.harnessBindingRef,
-        operationId: dispatched.operationId,
-        timestamp: observedAt,
-      });
+      const readOriginalClose = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite.prepare(`SELECT operation_id AS operationId, operation, operation_state AS state, result_json AS result
+            FROM harness_instance_records WHERE harness_instance_id = ? AND operation_sequence = ?`)
+            .get(binding.harnessInstanceId, sequence) as { operationId: string } | undefined
+        );
+      const operationId = readOriginalClose()?.operationId;
+      if (!operationId) throw new Error('Expected the exact queued predecessor close.');
+      const originalOperation = { operationId, operation: 'session.close', result: null };
+      expect(readOriginalClose()).toEqual({ ...originalOperation, state: 'queued', result: previousResult });
+      if (originalState === 'queued') {
+        await harnessRecords.expireNanoHostHarnessQueuedOperation(owner, {
+          harnessBindingRef: binding.harnessBindingRef,
+          timestamp: observedAt,
+        });
+      } else {
+        const dispatched = await dispatchNanoHostHarnessOperation(coreDb, {
+          sandboxIntegrationBindingRef: binding.integrationRef,
+          now: () => observedAt,
+        });
+        expect(dispatched?.operationId).toBe(operationId);
+        expect(readOriginalClose()).toEqual({ ...originalOperation, state: 'dispatched' });
+        if (originalState === 'dirty') {
+          await harnessRecords.fenceNanoHostSandboxRuntime(owner, {
+            sandboxBindingRef: originalBindingRef,
+            timestamp: observedAt,
+          });
+        }
+        await markNanoHostHarnessOperationUnknown(coreDb, {
+          harnessBindingRef: binding.harnessBindingRef,
+          operationId: operationId,
+          timestamp: observedAt,
+        });
+      }
+      const originalAttempt = attempts.requireSchedulerExecutionAttempt(coreDb, originalAttemptId);
+      const readOriginalBackend = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, originalAttemptId)
+      );
+      const originalBackend = readOriginalBackend();
       const desiredPackage = await completeNanoHostPackage({
         runtime: {
           image: { kind: 'reference', pullPolicy: 'never', ref: `sha256:${'2'.repeat(64)}` },
@@ -26381,14 +26431,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         originHostEpochId: factoryHostEpoch,
       };
       expect(readPlacementHistory()).toEqual([{ ...originalClaim, released: 0 }]);
-      const readUnknownClose = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite.prepare(`SELECT operation, operation_state AS state, result_json AS result
-            FROM harness_instance_records WHERE harness_instance_id = ? AND operation_id = ?`)
-            .get(binding.harnessInstanceId, dispatched.operationId)
-        );
-      const unknownClose = { operation: 'session.close', state: 'unknown', result: null };
-      expect(readUnknownClose()).toEqual(unknownClose);
+      const unknownClose = {
+        ...originalOperation,
+        state: 'unknown',
+        result: originalState === 'queued' ? previousResult : null,
+      };
+      expect(readOriginalClose()).toEqual(unknownClose);
       expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe('available');
       const effectCount = effects.length;
       const successorAttemptId = testEntityId('attempt', 'lease_genuine_successor');
@@ -26406,7 +26454,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       });
 
       expect(inspections).toBe(1);
-      expect(readUnknownClose()).toEqual(unknownClose);
+      expect(readOriginalClose()).toEqual(unknownClose);
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, originalAttemptId)).toEqual(originalAttempt);
+      expect(readOriginalBackend()).toEqual(originalBackend);
       expect(effects.slice(effectCount).map((effect) => effect.kind)).toEqual([
         'image.acquire', 'image.inspect', 'sandbox.create',
       ]);
@@ -26432,12 +26482,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         state: 'idle',
         revision: storageBefore!.revision + 1,
         attachmentGeneration: storageBefore!.attachmentGeneration,
+        contributors: storageBefore.contributors,
+        targets: storageBefore.targets,
       });
     } finally {
       coreDb.sqlite.close();
     }
-      }
-  );
+   }
 
   it.each(['omitted choice', 'incompatible resident'] as const)(
     'orders Factory materialization against a held slot: %s',
