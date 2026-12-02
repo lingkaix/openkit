@@ -21,6 +21,10 @@ import type {
   CommandRequestResponseKind,
   CommandRequestScope,
 } from '../lib/store.js';
+import {
+  isNanoHostPhysicalEpoch,
+  matchesNanoHostPhysicalEpoch,
+} from '../runtime/nanohost-physical-epoch.js';
 import type { AppDb } from './app-db.js';
 import { lightAppDbPath, openExistingAppDb } from './app-db.js';
 import {
@@ -219,19 +223,25 @@ export function vaultEpochMayAuthorizeWriter(db: CoreDb, placement?: VaultEpochP
         .get() === undefined
     );
   }
+  if (!isNanoHostPhysicalEpoch(placement.physicalEpoch)) return false;
   const key = storageRequestId(vaultEpochFenceOccurrence(placement));
   if (readKernelRequestRow(db, key)) return false;
-  return (
-    db.sqlite
-      .prepare(`SELECT 1 FROM idempotency_requests
-    WHERE command_name='fence-vault-epoch' AND response_id=?
-      AND (schema_version<>1 OR response_kind<>'storage-receipt' OR response_json IS NULL
-        OR json_extract(response_json, '$.intent.target.physicalEpoch') IS NULL
-        OR (json_extract(response_json, '$.intent.deploymentId')=?
-          AND json_extract(response_json, '$.intent.target.physicalEpoch')=?))
-    LIMIT 1`)
-      .get(placement.runtimeTargetId, placement.deploymentId, placement.physicalEpoch) === undefined
-  );
+  const rows = db.sqlite
+    .prepare(`SELECT request_key AS requestKey
+      FROM idempotency_requests
+      WHERE command_name='fence-vault-epoch' AND (response_id=? OR response_id IS NULL)`)
+    .all(placement.runtimeTargetId) as { requestKey: string }[];
+  for (const row of rows) {
+    const record = readNanoHostEpochFenceRecord(db, row.requestKey);
+    if (record.state !== 'reserved' && record.state !== 'settled') return false;
+    const intent = record.state === 'settled' ? record.receipt.intent : record.intent;
+    if (
+      intent.deploymentId === placement.deploymentId &&
+      matchesNanoHostPhysicalEpoch(intent.target.physicalEpoch, placement.physicalEpoch)
+    )
+      return false;
+  }
+  return true;
 }
 
 const retainedEpochReceiptSchema = z.strictObject({
@@ -253,6 +263,7 @@ function parseEpochFenceIntent(input: unknown): NanoHostEpochInvalidation | null
   const parsed = NanoHostEpochInvalidationSchema.safeParse(input);
   if (!parsed.success) return null;
   const candidate = parsed.data;
+  if (!isNanoHostPhysicalEpoch(candidate.target.physicalEpoch)) return null;
   const expected = vaultEpochFenceOccurrence({
     deploymentId: candidate.deploymentId,
     generation: candidate.expectedGeneration,
@@ -344,10 +355,12 @@ export function writeNanoHostEpochFenceReceipt(
   db: CoreDb,
   intent: NanoHostEpochInvalidation
 ): NanoHostEpochReceipt {
+  const valid = parseEpochFenceIntent(intent);
+  if (!valid) throw new Error('NanoHost Epoch census is outside its original occurrence.');
   const receipt = retainedEpochReceiptSchema.parse(
-    storageReceipt(intent, {
+    storageReceipt(valid, {
       disposition: 'applied',
-      result: { fencedHolderReceiptIds: intent.target.holderReceiptIds },
+      result: { fencedHolderReceiptIds: valid.target.holderReceiptIds },
     })
   );
   assertControlProductWriter(db.sqlite);

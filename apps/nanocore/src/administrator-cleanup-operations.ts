@@ -11,7 +11,6 @@ import {
   AdministratorCleanupWorkspaceDeletionItemSchema,
   AdministratorCleanupWorkspaceRegistryItemSchema,
 } from '@openkit/app-api-schemas';
-import { isEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import type { Actor } from './auth/identity.js';
 import {
@@ -33,6 +32,7 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from './runtime/execution-journal.js';
+import { isNanoHostPhysicalEpoch } from './runtime/nanohost-physical-epoch.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import type { CoreDb } from './storage/db.js';
 import {
@@ -354,7 +354,7 @@ function readRefusalJournalFence(
     target.allocationRef !== bindingRef ||
     fence.control.physicalFenceRefs.length !== 1 ||
     !epoch ||
-    !isEntityId('hepoch', epoch) ||
+    !isNanoHostPhysicalEpoch(epoch) ||
     fence.control.authorityRefs.length !== 1 ||
     !sandboxRuntimeId ||
     sandboxRuntimeId.length > 512 ||

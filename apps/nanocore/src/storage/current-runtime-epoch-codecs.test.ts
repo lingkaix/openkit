@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, canonicalIdentifierName } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -9,6 +12,11 @@ import {
   WorkerStoragePlacementInputSchema,
   WorkerStoragePlacementRecordSchema,
 } from '../runtime/worker-storage-binding-records.js';
+import {
+  readNanoHostEpochFenceRecord,
+  vaultEpochFenceOccurrence,
+  vaultEpochMayAuthorizeWriter,
+} from './command-request-records.js';
 import {
   CONTROL_WORKER_VERSION,
   isControlWorkerReply,
@@ -20,7 +28,10 @@ import {
   ControlNanoHostOrphanRetirementInputSchema,
   ControlNanoHostTerminalReleaseInputSchema,
 } from './core-journal-codecs.js';
+import { openCoreDb } from './db.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
 import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
+import { applyMigrations } from './migrate.js';
 import { NanoHostEpochPlacementSchema } from './nanohost-epoch-invalidation-codecs.js';
 import { inspectNanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-native.js';
 import {
@@ -32,7 +43,13 @@ import {
   NanoHostUnenqueuedTurnStartSchema,
 } from './nanohost-recovery-native.js';
 import { ControlRuntimeTargetResultSchema } from './runtime-target-codecs.js';
-import { HarnessLoginContextSchema, HarnessLoginRemovalSchema } from './vault-native-codecs.js';
+import { storageReceipt, storageRequestId } from './storage-owner.js';
+import {
+  ControlVaultInputSchema,
+  HarnessLoginContextSchema,
+  HarnessLoginRemovalSchema,
+  VaultCredentialWriterSchema,
+} from './vault-native-codecs.js';
 import { ControlBackendSessionResultSchema } from './worker-backend-session-codecs.js';
 
 const liveEpoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
@@ -171,6 +188,27 @@ function idleSandboxDrainInput(originPhysicalEpoch: string) {
       backendId: 'nanohost',
     },
     bindings: [],
+  };
+}
+
+/** Wraps one Vault reference-writer delegation command for live-epoch checks. */
+function vaultWriterDelegateInput(physicalEpoch: string) {
+  return {
+    kind: 'reference-writer' as const,
+    record: {
+      action: 'delegate' as const,
+      referenceId: allocateEntityId('vault'),
+      receiptId: 'holder-1',
+      expectedVersion: 1,
+      expectedGeneration: 0,
+      placement: {
+        deploymentId: 'deployment',
+        runtimeTargetId: 'target',
+        physicalEpoch,
+        generation: '1',
+      },
+      now,
+    },
   };
 }
 
@@ -392,6 +430,22 @@ it.each([
       }).success,
   ],
   [
+    'vault reference-writer command',
+    (physicalEpoch: string) =>
+      ControlVaultInputSchema.safeParse(vaultWriterDelegateInput(physicalEpoch)).success,
+  ],
+  [
+    'worker request vault reference-writer',
+    (physicalEpoch: string) =>
+      isControlWorkerRequest({
+        version: CONTROL_WORKER_VERSION,
+        id: 1,
+        operation: 'vault',
+        database: '/tmp/core.sqlite',
+        input: vaultWriterDelegateInput(physicalEpoch),
+      }),
+  ],
+  [
     'vault login context',
     (physicalEpoch: string) =>
       HarnessLoginContextSchema.safeParse({
@@ -602,6 +656,111 @@ it('rejects contradictory or malformed replayed transition results from retained
     }
   } finally {
     sqlite.close();
+  }
+});
+
+it('keeps retained VaultCredentialWriterSchema readable while rejecting invalid retained fence epochs in Core authorization', () => {
+  for (const retainedEpoch of ['pre-witness', digest, liveEpoch] as const) {
+    expect(
+      VaultCredentialWriterSchema.safeParse({
+        generation: 1,
+        mode: 'gateway',
+        holder: 'holder-1',
+        placement: {
+          deploymentId: 'deployment',
+          runtimeTargetId: 'target',
+          physicalEpoch: retainedEpoch,
+          generation: '1',
+        },
+        state: 'pending',
+      }).success,
+      retainedEpoch
+    ).toBe(true);
+  }
+
+  const secondEpoch = 'hepoch_019af584-8888-7abc-8123-cccccccccccc';
+  const root = mkdtempSync(join(tmpdir(), 'openkit-epoch-auth-reader-'));
+  const db = openCoreDb(root);
+  try {
+    applyMigrations(db);
+    const deploymentId = readDataRootLayoutMarker(root).deploymentId;
+    const canonicalPlacement = {
+      deploymentId,
+      runtimeTargetId: 'target',
+      physicalEpoch: secondEpoch,
+      generation: '2',
+    };
+    for (const invalid of ['pre-witness', digest] as const) {
+      expect(
+        vaultEpochMayAuthorizeWriter(db, { ...canonicalPlacement, physicalEpoch: invalid }),
+        invalid
+      ).toBe(false);
+    }
+
+    const seedFence = (physicalEpoch: string, settled: boolean) => {
+      db.sqlite
+        .prepare("DELETE FROM idempotency_requests WHERE command_name='fence-vault-epoch'")
+        .run();
+      const placement = {
+        deploymentId,
+        runtimeTargetId: 'target',
+        physicalEpoch,
+        generation: '1',
+      };
+      const occurrence = vaultEpochFenceOccurrence(placement);
+      const fenceTarget = {
+        runtimeTargetId: placement.runtimeTargetId,
+        physicalEpoch,
+        holderReceiptIds: [],
+      };
+      const intent = {
+        ...occurrence,
+        requestId: storageRequestId(occurrence),
+        expectedGeneration: placement.generation,
+        inputDigest: sha256CanonicalJson(fenceTarget),
+        target: fenceTarget,
+      };
+      const payload = settled
+        ? storageReceipt(intent, { disposition: 'applied', result: { fencedHolderReceiptIds: [] } })
+        : { state: 'reserved', intent };
+      db.sqlite
+        .prepare(`INSERT INTO idempotency_requests
+          (schema_version, request_key, command_name, request_id, scope_json, input_hash,
+           response_kind, response_id, response_json, created_at, expires_at)
+          VALUES (1, ?, 'fence-vault-epoch', ?, '{"coreId":"server"}', ?, 'storage-receipt', ?, ?, ?, NULL)`)
+        .run(
+          intent.requestId,
+          intent.requestId,
+          intent.inputDigest,
+          intent.target.runtimeTargetId,
+          canonicalIdentifierName(payload),
+          now
+        );
+      return intent.requestId;
+    };
+
+    for (const settled of [false, true] as const) {
+      for (const invalid of ['pre-witness', digest] as const) {
+        const requestId = seedFence(invalid, settled);
+        expect(readNanoHostEpochFenceRecord(db, requestId), `${invalid}:${settled}`).toEqual({
+          state: 'unknown',
+        });
+        expect(vaultEpochMayAuthorizeWriter(db, canonicalPlacement), `${invalid}:${settled}`).toBe(
+          false
+        );
+      }
+      const validRequestId = seedFence(liveEpoch, settled);
+      expect(readNanoHostEpochFenceRecord(db, validRequestId).state).toBe(
+        settled ? 'settled' : 'reserved'
+      );
+      expect(
+        vaultEpochMayAuthorizeWriter(db, { ...canonicalPlacement, physicalEpoch: liveEpoch })
+      ).toBe(false);
+      expect(vaultEpochMayAuthorizeWriter(db, canonicalPlacement)).toBe(true);
+    }
+  } finally {
+    db.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

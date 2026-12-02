@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { isEntityId, isSealedTurnTerminal, workspaceIdForOwner } from '@openkit/protocol';
+import { isSealedTurnTerminal, workspaceIdForOwner } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import type { z } from 'zod';
 import type { BootNanoHostRecovery } from '../bootstrap/nanohost-recovery.js';
@@ -60,6 +60,7 @@ import {
   type NanoHostExecutionAttemptRecord,
 } from './nanohost-attempt-records.js';
 import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
+import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -671,7 +672,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
             !target.ready ||
             !target.freshEmpty ||
             !target.physicalEpoch ||
-            !isEntityId('hepoch', target.physicalEpoch) ||
+            !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
             target.physicalEpoch === session.originPhysicalEpoch
           )
             continue;

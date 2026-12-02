@@ -1555,6 +1555,11 @@ export const VaultEpochPlacementSchema = z.strictObject({
 
 export type VaultEpochPlacement = z.infer<typeof VaultEpochPlacementSchema>;
 
+/** Live physical placement for new writer delegation; retained rows keep VaultEpochPlacementSchema. */
+const liveVaultEpochPlacementSchema = VaultEpochPlacementSchema.extend({
+  physicalEpoch: NanoHostPhysicalEpochSchema,
+});
+
 export const NanoHostEpochInvalidationSchema = z.strictObject({
   deploymentId: VaultEpochPlacementSchema.shape.deploymentId,
   sourceOwner: z.literal('nanohost'),
@@ -2248,7 +2253,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
           receiptId: z.string().min(1),
           expectedVersion: z.number().int().positive().safe(),
           expectedGeneration: z.number().int().nonnegative().safe(),
-          placement: VaultEpochPlacementSchema.optional(),
+          placement: liveVaultEpochPlacementSchema.optional(),
           // Core supplies this only for the same delivery refused before dispatch.
           neverSent: z
             .object({ receiptId: z.string().min(1) })

@@ -99,6 +99,7 @@ import {
   readOriginalNanoHostDeleteAddress,
   readOriginalNanoHostPlacementForAttempt,
 } from '../runtime/nanohost-harness-records.js';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   listWorkspaceRuntimeEvidence,
@@ -3836,7 +3837,7 @@ export function reserveCoreIdleCleanupInDb(
     !target.freshEmpty ||
     target.deploymentId !== anchor.deploymentId ||
     target.physicalEpoch !== input.originPhysicalEpoch ||
-    !isEntityId('hepoch', input.originPhysicalEpoch)
+    !isNanoHostPhysicalEpoch(input.originPhysicalEpoch)
   )
     throw new CoreJournalRefusal(
       'Core idle cleanup has no exact closed resident provenance or current Epoch.'
@@ -4307,7 +4308,7 @@ function requireReleaseRefusalHandoff(
     !target.predecessorFenced ||
     target.deploymentId !== anchor.deploymentId ||
     !target.physicalEpoch ||
-    !isEntityId('hepoch', target.physicalEpoch)
+    !isNanoHostPhysicalEpoch(target.physicalEpoch)
   )
     throw new CoreJournalRefusal('Sandbox handoff has no exact retirement authority.');
   if (target.physicalEpoch === anchor.originPhysicalEpoch) {
@@ -4761,7 +4762,7 @@ export function applyUndeliveredRefusalSuccessorInDb(
     !target.predecessorFenced ||
     target.deploymentId !== session.deploymentId ||
     !target.physicalEpoch ||
-    !isEntityId('hepoch', target.physicalEpoch) ||
+    !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
     target.physicalEpoch === session.originPhysicalEpoch
   )
     throw new ControlProductPreconditionError();

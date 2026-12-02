@@ -232,6 +232,7 @@ import {
   settleNanoHostHarnessOperation,
   type WriteNanoHostIdleSandboxLifecycle,
 } from './nanohost-harness.js';
+import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,
   NanoHostCleanupFencePendingError,
@@ -10593,7 +10594,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       runtimeTarget.ready !== 1 ||
       runtimeTarget.freshEmpty !== 1 ||
       !runtimeTarget.physicalEpoch ||
-      !isEntityId('hepoch', runtimeTarget.physicalEpoch) ||
+      !isNanoHostPhysicalEpoch(runtimeTarget.physicalEpoch) ||
       runtimeTarget.physicalEpoch === originPhysicalEpoch
     ) {
       // Only coherent same-Epoch exclusion is an expected wait; every other proof refusal stays ordinary.
@@ -10603,7 +10604,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         runtimeTarget.ready === 1 &&
         runtimeTarget.freshEmpty === 1 &&
         runtimeTarget.physicalEpoch &&
-        isEntityId('hepoch', runtimeTarget.physicalEpoch) &&
+        isNanoHostPhysicalEpoch(runtimeTarget.physicalEpoch) &&
         runtimeTarget.physicalEpoch === originPhysicalEpoch
       )
         throw new NanoHostCleanupFencePendingError();
@@ -10662,7 +10663,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       target.ready !== 1 ||
       target.freshEmpty !== 1 ||
       !target.physicalEpoch ||
-      !isEntityId('hepoch', target.physicalEpoch)
+      !isNanoHostPhysicalEpoch(target.physicalEpoch)
     ) {
       return null;
     }
@@ -10827,11 +10828,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         packageSnapshotId: environmentPackage.snapshotId,
         attemptId: attemptId,
         originPhysicalEpoch:
-          anchor && isEntityId('hepoch', anchor.originPhysicalEpoch)
+          anchor && isNanoHostPhysicalEpoch(anchor.originPhysicalEpoch)
             ? anchor.originPhysicalEpoch
             : null,
         attachmentPhysicalEpoch:
-          attachment && isEntityId('hepoch', attachment.originPhysicalEpoch)
+          attachment && isNanoHostPhysicalEpoch(attachment.originPhysicalEpoch)
             ? attachment.originPhysicalEpoch
             : null,
       });

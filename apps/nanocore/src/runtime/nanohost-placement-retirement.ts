@@ -2,6 +2,7 @@ import { isEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { ExecutionStepRef } from './execution-step-journal.js';
+import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import type { WorkerStoragePlacementRecord } from './worker-storage-binding-records.js';
 
 const requestIdPattern = /^[0-9a-f]{64}$/;
@@ -68,7 +69,7 @@ export function createNanoHostPlacementRetirementReceipt(
     !['bridge.close', 'sandbox.delete'].includes(binding.operation) ||
     values.slice(1, -1).some((value) => typeof value !== 'string' || value.length === 0) ||
     !isEntityId('sbxi', placement.sandboxRuntimeId) ||
-    !isEntityId('hepoch', placement.originHostEpochId) ||
+    !isNanoHostPhysicalEpoch(placement.originHostEpochId) ||
     !Number.isSafeInteger(placement.writerGeneration) ||
     placement.writerGeneration < 1
   )
