@@ -3068,7 +3068,7 @@ async function closeReleaseRefusalFixture(f: Awaited<ReturnType<typeof faultFixt
   await f.close();
 }
 
-/** Admits one real-writer Sandbox placement on a one-slot RuntimeTarget (no direct placement SQL). */
+/** Admits one real-writer Sandbox placement on the database's single configured one-slot RuntimeTarget. */
 async function admitTestSandboxPlacement(
   coreDb: CoreDb,
   input: {
@@ -3079,44 +3079,32 @@ async function admitTestSandboxPlacement(
     readonly attemptId: string;
     readonly sandboxBindingRef: string;
     readonly sandboxIntegrationBindingRef: string;
-    readonly seedIndependentTarget?: boolean;
     readonly sandboxCompatibilityKey?: string;
     readonly imageDigest?: string;
   }
 ): Promise<WorkerStoragePlacementRecord> {
-  if (!input.seedIndependentTarget) {
-    const existing = onNative(coreDb, (owner) => getNanoHostRuntimeTarget(owner, input.targetId));
-    if (!existing) {
-      const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
-        targetId: input.targetId,
-        deploymentId: input.deploymentId,
-        identityId: input.identityId,
-        observedAt: NOW,
-      });
-      await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
-        targetId: input.targetId,
-        deploymentId: input.deploymentId,
-        identityId: input.identityId,
-        connectionGeneration: allocated.connectionGeneration,
-        physicalEpoch: input.physicalEpoch,
-        observedAt: NOW,
-        predecessorFenced: true,
-        ready: true,
-        freshEmpty: true,
-      });
-    }
+  const existing = onNative(coreDb, (owner) => getNanoHostRuntimeTarget(owner, input.targetId));
+  if (!existing) {
+    const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+      targetId: input.targetId,
+      deploymentId: input.deploymentId,
+      identityId: input.identityId,
+      observedAt: NOW,
+    });
+    await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+      targetId: input.targetId,
+      deploymentId: input.deploymentId,
+      identityId: input.identityId,
+      connectionGeneration: allocated.connectionGeneration,
+      physicalEpoch: input.physicalEpoch,
+      observedAt: NOW,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+    });
   }
   return mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     const owner = { sqlite };
-    if (input.seedIndependentTarget) {
-      // Authenticated target facts for a disjoint one-slot target are fixture premises, keeping held <= 1 per target.
-      sqlite
-        .prepare(`INSERT INTO nanohost_runtime_targets (
-          target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-          ready, fresh_empty, physical_epoch, observed_at, slot_count
-        ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`)
-        .run(input.targetId, input.identityId, input.deploymentId, input.physicalEpoch, NOW);
-    }
     const target = getNanoHostRuntimeTarget(owner, input.targetId);
     if (!target?.ready || !target.physicalEpoch)
       throw new Error('Fixture target is not ready for real-writer Sandbox placement.');
@@ -3175,24 +3163,64 @@ async function admitTestSandboxPlacement(
   });
 }
 
+/** Opens a separate real NanoHost database and admits one Sandbox placement through product writers. */
+async function openForeignSandboxHost(input: {
+  readonly targetId: string;
+  readonly deploymentId: string;
+  readonly identityId: string;
+  readonly physicalEpoch: string;
+  readonly attemptId: string;
+  readonly sandboxBindingRef: string;
+  readonly sandboxIntegrationBindingRef: string;
+}) {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-foreign-sandbox-host-'));
+  const coreDb = openCoreDb(root);
+  onTestFinished(async () => {
+    await shutdownControlStoreWorkerClient();
+    coreDb.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  applyMigrations(coreDb);
+  const {
+    value: { owner },
+  } = await openAdmittedTestNanoHost(coreDb);
+  const placement = await admitTestSandboxPlacement(coreDb, input);
+  const createRuntime = (harness: string) =>
+    harnessRecords.createNanoHostHarnessRuntime(owner, {
+      adapterId: 'codex',
+      adapterVersion: 'fixture',
+      harnessBindingRef: `harness-binding-${harness}`,
+      harnessCompatibilityKey: createHash('sha256').update(harness).digest('hex'),
+      harnessInstanceId: `harness-${harness}`,
+      imageDigest: `sha256:${DIGEST}`,
+      originPhysicalEpoch: placement.originHostEpochId,
+      runtimeTargetId: placement.runtimeTargetId,
+      sandboxBindingRef: input.sandboxBindingRef,
+      sandboxCompatibilityKey: `sha256:${DIGEST}`,
+      sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
+      sandboxRuntimeId: placement.sandboxRuntimeId,
+      timestamp: NOW,
+    });
+  return { coreDb, owner, placement, createRuntime };
+}
+
 it('records one bound release refusal and leaves a foreign Sandbox untouched', async () => {
+  const otherTargetId = testEntityId('host', 'other-sandbox');
+  const foreign = await openForeignSandboxHost({
+    targetId: otherTargetId,
+    deploymentId: 'fault-deployment',
+    identityId: otherTargetId,
+    physicalEpoch: testEntityId('hepoch', 'other-sandbox'),
+    attemptId: testEntityId('attempt', 'other-sandbox'),
+    sandboxBindingRef: 'other-binding',
+    sandboxIntegrationBindingRef: 'other-integration',
+  });
   const f = await faultFixture({ orderReleaseRefusalRecycle: true });
   try {
     await f.waitQueued('session.open');
     const binding = onNative(f.coreDb, (owner) =>
       getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
     )!.sandboxBindingRef;
-    const otherTargetId = testEntityId('host', 'other-sandbox');
-    const otherPlacement = await admitTestSandboxPlacement(f.coreDb, {
-      targetId: otherTargetId,
-      deploymentId: 'fault-deployment',
-      identityId: otherTargetId,
-      physicalEpoch: testEntityId('hepoch', 'other-sandbox'),
-      attemptId: testEntityId('attempt', 'other-sandbox'),
-      sandboxBindingRef: 'other-binding',
-      sandboxIntegrationBindingRef: 'other-integration',
-      seedIndependentTarget: true,
-    });
     expect((await f.post(releaseRefusalPoll, mismatchedBuild, undefined, null)).status).toBe(409);
     for (const proof of [null, `${binding}, ${binding}`]) {
       expect(
@@ -3248,11 +3276,11 @@ it('records one bound release refusal and leaves a foreign Sandbox untouched', a
       f.nativeOwner.harnessTurnLifecycle.dispatch({ sandboxIntegrationBindingRef: integration })
     ).resolves.toBeNull();
     expect(
-      onNative(f.coreDb, ({ sqlite }) =>
+      onNative(foreign.coreDb, ({ sqlite }) =>
         sqlite
           .prepare(`SELECT drain_state FROM sandbox_runtime_records
       WHERE sandbox_runtime_id = ?`)
-          .get(otherPlacement.sandboxRuntimeId)
+          .get(foreign.placement.sandboxRuntimeId)
       )
     ).toEqual({ drain_state: 'accepting' });
     expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
@@ -3440,7 +3468,7 @@ function refuseNativeDrain(f: Awaited<ReturnType<typeof faultFixture>>) {
     );
 }
 
-async function bootRefusalFixture(options: { readonly includeSibling?: boolean } = {}) {
+async function bootRefusalFixture() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-release-refusal-boot-'));
   const coreDb = openCoreDb(root);
   onTestFinished(async () => {
@@ -3452,34 +3480,21 @@ async function bootRefusalFixture(options: { readonly includeSibling?: boolean }
   const {
     value: { owner },
   } = await openAdmittedTestNanoHost(coreDb);
-  const targets = {
-    original: {
-      targetId: 'refusal-boot-host',
-      deploymentId: 'refusal-deployment',
-      identityId: 'refusal-boot-host',
-      physicalEpoch: BOOT_REFUSAL_EPOCH,
-      connectionGeneration: 1,
-    },
-    sibling: {
-      targetId: 'refusal-boot-sibling',
-      deploymentId: 'refusal-deployment',
-      identityId: 'refusal-boot-sibling',
-      physicalEpoch: testEntityId('hepoch', 'boot-refusal-sibling'),
-      connectionGeneration: 1,
-    },
+  const target = {
+    targetId: 'refusal-boot-host',
+    deploymentId: 'refusal-deployment',
+    identityId: 'refusal-boot-host',
+    physicalEpoch: BOOT_REFUSAL_EPOCH,
+    connectionGeneration: 1,
   } as const;
-  const placements: Partial<Record<'original' | 'sibling', WorkerStoragePlacementRecord>> = {
-    original: await admitTestSandboxPlacement(coreDb, {
-      ...targets.original,
-      attemptId: testEntityId('attempt', 'boot-refusal-original'),
-      sandboxBindingRef: 'sandbox-binding-original',
-      sandboxIntegrationBindingRef: 'integration-original',
-    }),
-  };
-  const createRuntime = (key: 'original' | 'sibling', harness: string = key) => {
-    const placement = placements[key];
-    if (!placement) throw new Error(`Fixture placement ${key} has not been admitted.`);
-    return harnessRecords.createNanoHostHarnessRuntime(owner, {
+  const placement = await admitTestSandboxPlacement(coreDb, {
+    ...target,
+    attemptId: testEntityId('attempt', 'boot-refusal-original'),
+    sandboxBindingRef: 'sandbox-binding-original',
+    sandboxIntegrationBindingRef: 'integration-original',
+  });
+  const createRuntime = (harness = 'original') =>
+    harnessRecords.createNanoHostHarnessRuntime(owner, {
       adapterId: 'codex',
       adapterVersion: 'fixture',
       harnessBindingRef: `harness-binding-${harness}`,
@@ -3488,31 +3503,18 @@ async function bootRefusalFixture(options: { readonly includeSibling?: boolean }
       imageDigest: `sha256:${DIGEST}`,
       originPhysicalEpoch: placement.originHostEpochId,
       runtimeTargetId: placement.runtimeTargetId,
-      sandboxBindingRef: `sandbox-binding-${key}`,
+      sandboxBindingRef: 'sandbox-binding-original',
       sandboxCompatibilityKey: `sha256:${DIGEST}`,
-      sandboxIntegrationBindingRef: `integration-${key}`,
+      sandboxIntegrationBindingRef: 'integration-original',
       sandboxRuntimeId: placement.sandboxRuntimeId,
       timestamp: NOW,
     });
-  };
-  const admitSibling = async (sameTarget = false) => {
-    const target = sameTarget ? targets.original : targets.sibling;
-    placements.sibling = await admitTestSandboxPlacement(coreDb, {
-      ...target,
-      attemptId: testEntityId('attempt', 'boot-refusal-sibling'),
-      sandboxBindingRef: 'sandbox-binding-sibling',
-      sandboxIntegrationBindingRef: 'integration-sibling',
-      seedIndependentTarget: !sameTarget,
-    });
-    await createRuntime('sibling');
-  };
   await createRuntime('original');
-  if (options.includeSibling) await admitSibling(false);
   const integration = () => 'integration-original';
   const record = () =>
     owner.releaseRefusal.record({
       kind: 'sandbox-release-refusal',
-      target: targets.original,
+      target,
       integrationBindingRef: integration(),
       sandboxBindingRef: 'sandbox-binding-original',
     });
@@ -3521,11 +3523,21 @@ async function bootRefusalFixture(options: { readonly includeSibling?: boolean }
     const storage = await openAdmittedTestNanoHost(coreDb);
     return storage.value.owner;
   };
-  return { coreDb, owner, integration, record, reopen, createRuntime, admitSibling };
+  return { coreDb, owner, target, integration, record, reopen, createRuntime };
 }
 
 it('resumes a Core-only release refusal on admitted Boot without another poll', async () => {
-  const f = await bootRefusalFixture({ includeSibling: true });
+  const f = await bootRefusalFixture();
+  const foreign = await openForeignSandboxHost({
+    targetId: 'refusal-boot-sibling',
+    deploymentId: 'refusal-deployment',
+    identityId: 'refusal-boot-sibling',
+    physicalEpoch: testEntityId('hepoch', 'boot-refusal-sibling'),
+    attemptId: testEntityId('attempt', 'boot-refusal-sibling'),
+    sandboxBindingRef: 'sandbox-binding-sibling',
+    sandboxIntegrationBindingRef: 'integration-sibling',
+  });
+  await foreign.createRuntime('sibling');
   const before = releaseRefusalNativeState(f);
   const cut = cutRefusalRequest(coreRefusalPost, async (post) => {
     await post();
@@ -3537,10 +3549,8 @@ it('resumes a Core-only release refusal on admitted Boot without another poll', 
       { binding: 'sandbox-binding-original', state: 'intent', phase: 'open', drain: 'accepting' },
     ]);
     expect(releaseRefusalNativeState(f)).toEqual(before);
-    await expect(f.createRuntime('original', 'successor')).rejects.toThrow(
-      'not admitting a new Harness'
-    );
-    await expect(f.createRuntime('sibling', 'healthy')).resolves.toBeUndefined();
+    await expect(f.createRuntime('successor')).rejects.toThrow('not admitting a new Harness');
+    await expect(foreign.createRuntime('healthy')).resolves.toBeUndefined();
     expect(releaseRefusalNativeState(f)).toEqual(before);
   } finally {
     cut.mockRestore();
@@ -3733,20 +3743,63 @@ it('keeps the original release refusal held when its resident has disappeared', 
     cut.mockRestore();
   }
   mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+    // RAW-SQL(corruption): missing sandbox_runtime_records row; no product writer deletes a held original claim without release.
     sqlite
       .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_integration_binding_ref=?')
       .run(f.integration());
   });
-  await f.admitSibling(true);
   const owner = await f.reopen();
   expect(await owner.releaseRefusal.reconcile()).toEqual([]);
   expect(reopenReleaseRefusal(f.coreDb)).toEqual([
     { binding: 'sandbox-binding-original', state: 'intent', phase: 'open' },
   ]);
-  expect(releaseRefusalNativeState({ ...f, integration: () => 'integration-sibling' })).toEqual([
-    { drain: 'accepting', harnessDrain: 'accepting', harnessLife: 'open' },
-  ]);
 });
+
+// CARRIED(t-release-min): Error: Original Sandbox placement history requires qualified retirement.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'leaves a replacement Sandbox untouched when an original release refusal outlives retirement',
+  async () => {
+    const f = await bootRefusalFixture();
+    const cut = cutRefusalRequest(nativeRefusalPost, async () => {
+      throw new Error('Stopped before posting Native drain.');
+    });
+    try {
+      await expect(f.record()).rejects.toThrow('Stopped before posting Native drain');
+    } finally {
+      cut.mockRestore();
+    }
+    await harnessRecords.removeNanoHostSandboxRuntimeByBinding(f.owner, 'sandbox-binding-original');
+    const sibling = await admitTestSandboxPlacement(f.coreDb, {
+      ...f.target,
+      attemptId: testEntityId('attempt', 'boot-refusal-sibling'),
+      sandboxBindingRef: 'sandbox-binding-sibling',
+      sandboxIntegrationBindingRef: 'integration-sibling',
+    });
+    await harnessRecords.createNanoHostHarnessRuntime(f.owner, {
+      adapterId: 'codex',
+      adapterVersion: 'fixture',
+      harnessBindingRef: 'harness-binding-sibling',
+      harnessCompatibilityKey: createHash('sha256').update('sibling').digest('hex'),
+      harnessInstanceId: 'harness-sibling',
+      imageDigest: `sha256:${DIGEST}`,
+      originPhysicalEpoch: sibling.originHostEpochId,
+      runtimeTargetId: sibling.runtimeTargetId,
+      sandboxBindingRef: 'sandbox-binding-sibling',
+      sandboxCompatibilityKey: `sha256:${DIGEST}`,
+      sandboxIntegrationBindingRef: 'integration-sibling',
+      sandboxRuntimeId: sibling.sandboxRuntimeId,
+      timestamp: NOW,
+    });
+    const owner = await f.reopen();
+    expect(await owner.releaseRefusal.reconcile()).toEqual([]);
+    expect(reopenReleaseRefusal(f.coreDb)).toEqual([
+      { binding: 'sandbox-binding-original', state: 'intent', phase: 'open' },
+    ]);
+    expect(releaseRefusalNativeState({ ...f, integration: () => 'integration-sibling' })).toEqual([
+      { drain: 'accepting', harnessDrain: 'accepting', harnessLife: 'open' },
+    ]);
+  }
+);
 
 // CARRIED(t-release-min): Error: Original Sandbox placement history requires qualified retirement.
 it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
