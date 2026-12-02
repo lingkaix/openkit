@@ -26000,65 +26000,20 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   it.each(['busy', 'uncertain'] as const)(
     'reports one incompatible %s resident as saturated without a second Sandbox effect',
     async (residentState) => {
-      const coreDb = await createFactoryCoreDb();
+      const label = 'incompatible_resident_capacity';
+      const { coreDb } = await admitIdleSupplyResident(label, {
+        enrollHost: true,
+        finishAfterLiveCheck: residentState === 'busy',
+      });
       const effects: NanoHostSessionEffectRequest[] = [];
       try {
-        await recordTestNativeRuntimeTarget(coreDb, 'target_capacity_guard', {
-          identityId: 'identity_capacity_guard',
-          deploymentId: 'deployment_capacity_guard',
-          physicalEpoch: factoryHostEpoch,
-          allocationAt: '2026-09-06T00:00:00.000Z',
-          readyAt: '2026-09-06T00:00:00.000Z',
-        });
-        await createNanoHostHarnessRuntime(coreDb, {
-          adapterId: 'codex',
-          adapterVersion: '0.153.4',
-          harnessBindingRef: 'harness-binding-capacity-guard',
-          harnessCompatibilityKey: 'c'.repeat(64),
-          harnessInstanceId: 'harness-capacity-guard',
-          imageDigest: `sha256:${'1'.repeat(64)}`,
-          originPhysicalEpoch: factoryHostEpoch,
-          sandboxBindingRef: 'sandbox-binding-capacity-guard',
-          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
-          sandboxIntegrationBindingRef: 'integration-binding-capacity-guard',
-          sandboxRuntimeId: 'sandbox-runtime-capacity-guard',
-          runtimeTargetId: 'target_capacity_guard',
-          timestamp: '2026-09-06T00:00:00.000Z',
-        });
-        await openNanoHostAgentSessionBinding(coreDb, {
-          agentSessionCompatibilityKey: 'd'.repeat(64),
-          agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
-          agentSessionRuntimeBindingId: 'binding-capacity-guard',
-          effectiveSetupGeneration: 1,
-          harnessInstanceId: 'harness-capacity-guard',
-          threadId: 'th_00000000-0000-7e51-97fc-1eab919d6dc2',
-          timestamp: '2026-09-06T00:00:00.000Z',
-          workspaceId: 'ws_00000000-0000-7ba9-891a-e2ba53e69f41',
-        });
-        if (residentState === 'busy') {
-          mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare(
-              `UPDATE agent_session_runtime_bindings
-               SET lifecycle_state = 'active', current_turn_id = 'tu_00000000-0000-7c04-875c-717df339cee2',
-                   current_attempt_id = '${testEntityId('attempt', 'lease_busy')}'
-               WHERE agent_session_runtime_binding_id = 'binding-capacity-guard'`
-            )
-            .run());
-          mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare(
-              `UPDATE harness_instance_records SET active_turn_count = 1
-               WHERE harness_instance_id = 'harness-capacity-guard'`
-            )
-            .run());
-        } else {
-          mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare(
-              `UPDATE sandbox_runtime_records
-               SET lifecycle_state = 'failed', health_state = 'unknown',
-                   drain_state = 'draining', cleanup_state = 'unknown'
-               WHERE sandbox_runtime_id = 'sandbox-runtime-capacity-guard'`
-            )
-            .run());
+        if (residentState === 'uncertain') {
+          const owner = currentAdmittedTestNanoHostOwner(coreDb);
+          if (!owner) throw new Error('Expected the admitted resident writer.');
+          await harnessRecords.fenceNanoHostSandboxRuntime(owner, {
+            sandboxBindingRef: `sandbox-binding:${label}`,
+            timestamp: new Date().toISOString(),
+          });
         }
         const sessionDispatch: NanoHostSessionDispatch = {
           async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
