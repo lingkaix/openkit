@@ -22476,10 +22476,16 @@ describe('createConfiguredTurnExecutor', () => {
             // Keep controller construction outside the expected restore refusal.
             await stop();
             await expect(restart(), `cold controller before ${fault}`).resolves.toBeUndefined();
-            const damagedAnchor =
-              readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, first.attemptId)) ??
-              readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, wrongAttempt));
-            expect(damagedAnchor).toBeDefined();
+            const damaged = getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, first.attemptId) ??
+              getWorkerBackendSession({ sqlite }, wrongAttempt)
+            );
+            const readerRefusal = fault === 'worker_backend_sessions.origin_physical_epoch';
+            if (readerRefusal) {
+              expect(damaged, fault).toMatchObject({ state: 'unavailable', reason: 'recovery-required' });
+            } else if (damaged.state !== 'ready' || !damaged.value) {
+              throw new Error(`Expected to read the damaged anchor for ${fault}.`);
+            }
             if (afterRead) {
               const read = harnessRecords.inspectNanoHostAgentSessionContinuity;
               let injected = false;
@@ -22516,8 +22522,9 @@ describe('createConfiguredTurnExecutor', () => {
               } finally {
                 crossing.mockRestore();
               }
-            } else
-              await expect(native.runtime.restoreBackendSession(damagedAnchor!)).rejects.toThrow();
+            } else if (damaged.state === 'ready' && damaged.value) {
+              await expect(native.runtime.restoreBackendSession(damaged.value)).rejects.toThrow();
+            }
             expect(outside.effects).toEqual(effects);
             expect(commands).toEqual(sent);
             expect(store.getAgentSession(original!.id)).toEqual(proof);
@@ -22572,6 +22579,7 @@ describe('createConfiguredTurnExecutor', () => {
                 mutate();
                 return { table, field, value: altered };
               } : undefined);
+            // RAW-SQL(corruption): Alter the exact retained field after admitting the real original.
             } finally {
               writeField(rows[0]!.value);
             }
