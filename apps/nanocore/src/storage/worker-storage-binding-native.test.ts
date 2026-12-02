@@ -4343,6 +4343,7 @@ it('A4.6 preserves an absent SDK request UUID through Native creation and exact 
 });
 
 /** Original-key recovery must fail closed inside the real Native writer, not only in an independent reader. */
+// Recovery reopens the file-backed owner six times across the fault and healthy cases.
 it('A4.6 refuses malformed retained authority at the admitted Native recovery entry', async () => {
   const f = await admittedPlacementFixture();
   const reserved = await f.write();
@@ -4462,7 +4463,7 @@ it('A4.6 refuses malformed retained authority at the admitted Native recovery en
   expect(recovered).toEqual(unknown);
   await shutdownControlStoreWorkerClient();
   expect(snapshot()).toEqual(healthy);
-});
+}, 90_000);
 
 /** Corrupts retained bytes only after the real admitted writer and its workers are quiescent. */
 it('A4.6 rejects unsupported fields and broken Volume lineage after an admitted FULL commit', async () => {
