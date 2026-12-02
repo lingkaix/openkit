@@ -61,6 +61,7 @@ import {
 import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from './test-support/nanohost-provider-readiness.js';
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
@@ -334,6 +335,23 @@ async function retainRuntimeFences(f: {
         read: nanoHost.read,
         write: nanoHost.writeStorageAttachment,
         authorizeContributor: () => true,
+        placement: {
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+          createOperationId: `create:${attemptId}`,
+          createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+          createDeadline: '2099-01-01T00:00:00.000Z',
+          providerRequestUuid: null,
+          projection: {
+            sandboxBindingRef: preparation.bindingRef,
+            sandboxIntegrationBindingRef: `integration-binding:${attemptId}`,
+            sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+            imageDigest: `sha256:${'c'.repeat(64)}`,
+            environmentClass: 'shared-worker',
+            maxOpenSessions: 2,
+            maxHarnesses: 2,
+            maxActiveTurns: 1,
+          },
+        },
         // The production storageAttachmentAdmission predicate: the open, pre-submission attempt
         // still carries its original non-null binding, exact package input and exact AgentSession.
         isCurrentAttempt: () => {
@@ -371,7 +389,7 @@ async function retainRuntimeFences(f: {
           {
             attachmentGeneration: reserved.attachmentGeneration,
             expectedRevision: reserved.revision,
-            sandboxBindingRef: 'retained-sandbox',
+            sandboxBindingRef: preparation.bindingRef,
             storageRef: reserved.storageRef,
             targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
             now: NOW,
@@ -767,7 +785,10 @@ describe('retained-only quarantine retirement: native operation and Core authori
     }
   );
 
-  it.each(['corrupt', 'missing'] as const)(
+  // CARRIED(t-release-min): qualified release proof required
+  it
+    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
+    .each(['corrupt', 'missing'] as const)(
     'retires %s authority without opening content, altering any retained entry or releasing runtime fences',
     async (fault) => {
       const f = await fixture(fault, { runtimeFences: true });

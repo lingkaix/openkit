@@ -43,6 +43,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import {
   recordTestNativeRuntimeTarget,
   seedTestNativeImageSettlement,
@@ -969,6 +970,23 @@ async function createResidentFixture(): Promise<ResidentFixture> {
     read: owner.read,
     write: owner.writeStorageAttachment,
     authorizeContributor,
+    placement: {
+      ...TEST_NANOHOST_PROVIDER_READINESS,
+      createOperationId: `create:${attemptId}`,
+      createPayloadDigest: `sha256:${'e'.repeat(64)}`,
+      createDeadline: '2099-01-01T00:00:00.000Z',
+      providerRequestUuid: null,
+      projection: {
+        sandboxBindingRef: 'sandbox_binding_activation',
+        sandboxIntegrationBindingRef: 'sandbox_integration_activation',
+        sandboxCompatibilityKey: `sha256:${'f'.repeat(64)}`,
+        imageDigest: IMAGE_DIGEST,
+        environmentClass: 'shared-worker',
+        maxOpenSessions: 2,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    },
     isCurrentAttempt: () => requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
   };
   const reserved = await createAndReserveWorkerStorageAttachment(
@@ -1006,21 +1024,22 @@ async function createResidentFixture(): Promise<ResidentFixture> {
   });
 
   // Model a persisted resident from an unrecognized adapter; no live writer owns these rows.
+  // RAW-SQL(corruption): foreign unrecognized-adapter resident rows; no product writer owns them.
   mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const sandboxRuntimeId = sqlite
+      .prepare('SELECT sandbox_runtime_id FROM sandbox_runtime_records WHERE storage_ref = ?')
+      .pluck()
+      .get(attached.storageRef);
+    if (typeof sandboxRuntimeId !== 'string')
+      throw new Error('Activation fixture has no original Sandbox placement.');
     sqlite
       .prepare(
-        `INSERT INTO sandbox_runtime_records (
-           sandbox_runtime_id, runtime_target_id, sandbox_binding_ref,
-           sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, origin_physical_epoch,
-           environment_class, max_open_sessions, max_harnesses, max_active_turns,
-           lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
-         ) VALUES (
-           'sandbox_runtime_activation', 'target_activation', 'sandbox_binding_activation',
-           'sandbox_integration_activation', 'compatibility_activation', ?, ?,
-           'worker', 8, 8, 1, 'open', 'ready', 'accepting', 'clean', ?, ?
-         )`
+        `UPDATE sandbox_runtime_records
+         SET lifecycle_state = 'open', health_state = 'ready', drain_state = 'accepting',
+             cleanup_state = 'clean', updated_at = ?
+         WHERE sandbox_runtime_id = ?`
       )
-      .run(`sha256:${'f'.repeat(64)}`, 'a'.repeat(64), NOW, NOW);
+      .run(NOW, sandboxRuntimeId);
     sqlite
       .prepare(
         `INSERT INTO harness_instance_records (
@@ -1030,12 +1049,12 @@ async function createResidentFixture(): Promise<ResidentFixture> {
            open_session_count, active_turn_count, lifecycle_state, drain_state,
            next_sequence, operation_state, created_at, updated_at
          ) VALUES (
-           'harness_activation', 'sandbox_runtime_activation', 'harness_binding_activation',
+           'harness_activation', ?, 'harness_binding_activation',
            'harness_compatibility_activation', 'future-runtime', 'future-adapter', '1',
            1, '[]', 8, 1, 1, 0, 'open', 'accepting', 0, 'idle', ?, ?
          )`
       )
-      .run(NOW, NOW);
+      .run(sandboxRuntimeId, NOW, NOW);
     sqlite
       .prepare(
         `INSERT INTO agent_session_runtime_bindings (

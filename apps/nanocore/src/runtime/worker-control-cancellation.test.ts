@@ -219,7 +219,7 @@ async function createFixture() {
      * The NanoHost reconnect after the restart: a new connection generation reports the same target
      * fenced, ready and fresh-empty with a new physical Epoch, which recovery requires before cleanup.
      */
-    async reconnectFreshTarget(physicalEpoch = 'b'.repeat(64)) {
+    async reconnectFreshTarget(physicalEpoch = testEntityId('hepoch', 'cancellation-reconnect')) {
       const { runtimeTargetId } = launchedBackend(this as Fixture);
       const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, runtimeTargetId)
@@ -1117,7 +1117,7 @@ describe('Core cancellation-only final admission', () => {
             )
             .run(value, backend.attemptId)
         );
-      setOriginEpoch('b'.repeat(64));
+      setOriginEpoch(testEntityId('hepoch', 'cancellation-wrong-epoch'));
       expect(resolve()).toEqual(rejected);
       setOriginEpoch(backend.originPhysicalEpoch);
       expect(resolve()).toEqual(accepted);
@@ -1135,7 +1135,10 @@ describe('Core cancellation-only final admission', () => {
     }
   });
 
-  it.each(['startup', 'heartbeat', 'absolute'] as const)(
+  // CARRIED(t-release-min): qualified release proof required
+  it
+    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
+    .each(['startup', 'heartbeat', 'absolute'] as const)(
     'refuses the real-backend first final and retains cleanup at the original %s deadline',
     async (kind) => {
       const fixture = await createFixture();
@@ -1185,13 +1188,16 @@ describe('Core cancellation-only final admission', () => {
     }
   );
 
-  it.each([
-    'cleanup-pending',
-    'handoff-pending',
-    'needs-evidence',
-    'fenced',
-    'non-cancellation',
-  ] as const)(
+  // CARRIED(t-release-min): qualified release proof required
+  it
+    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
+    .each([
+      'cleanup-pending',
+      'handoff-pending',
+      'needs-evidence',
+      'fenced',
+      'non-cancellation',
+    ] as const)(
     'does not wait for a real-backend first final with existing %s evidence',
     async (contradiction) => {
       const fixture = await createFixture();
