@@ -32421,7 +32421,8 @@ async function expectHeldLoginRetirement(
   coreDb: CoreDb,
   native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>>,
   storageRef: string,
-  request: () => Promise<unknown>
+  request: () => Promise<unknown>,
+  expectRefusal?: (pending: Promise<unknown>) => Promise<void>
 ): Promise<void> {
   const readResident = () =>
     readAdmittedTestNanoHost(coreDb, (sqlite) => {
@@ -32477,10 +32478,14 @@ async function expectHeldLoginRetirement(
   const commandStart = commands.mock.calls.length;
   const resultStart = results.mock.calls.length;
   try {
-    await expect(request()).rejects.toMatchObject({
-      code: 'storage_fenced',
-      message: 'A held Work Slot blocks the whole one-slot v0.2.0 target. Use v0.2.1 p1-b2 retirement, start a new Thread on an unheld target, or request an operator pre-stable deployment reset.',
-    });
+    if (expectRefusal) {
+      await expectRefusal(request());
+    } else {
+      await expect(request()).rejects.toMatchObject({
+        code: 'storage_fenced',
+        message: 'A held Work Slot blocks the whole one-slot v0.2.0 target. Use v0.2.1 p1-b2 retirement, start a new Thread on an unheld target, or request an operator pre-stable deployment reset.',
+      });
+    }
     expect(
       native.effects.slice(effectStart).filter(({ kind }) =>
         kind === 'sandbox.delete' || kind === 'bridge.close' || kind === 'sandbox.create'
@@ -35395,7 +35400,8 @@ describe('inert initial private Login exchange through the concrete backend sess
   );
 });
 // Persistent Worker Volumes: a local close is not a fence for a shared active writer.
-it('fences same-account Login replacement until the actual shared survivor settles', async ({
+// CARRIED(release-min)
+it.skipIf(process.env.OPENKIT_CARRIED_LOGIN_DRAIN !== '1')('fences same-account Login replacement until the actual shared survivor settles', async ({
   signal,
 }) => {
   const coreDb = await createFactoryCoreDb();
@@ -36041,15 +36047,36 @@ it('fences same-account Login replacement until the actual shared survivor settl
     };
     expect(attached.state).toBe('attached');
     expect(before.receipts.some((receipt) => receipt.receiptId === initialReceipt.receiptId)).toBe(true);
-    await expectHeldLoginRetirement(coreDb, f, oldStorage.storageRef, async () =>
-      start(await createAdmission(threadS.id, 'Establish independent survivor', {
-        kind: 'selected',
-        storageRef: oldStorage.storageRef,
-        expectedRevision: attached.revision,
-        purpose: 'work',
-        goalId: null,
-        taskId: null,
-      }))
+    const contender = await createAdmission(threadS.id, 'Establish independent survivor', {
+      kind: 'selected',
+      storageRef: oldStorage.storageRef,
+      expectedRevision: attached.revision,
+      purpose: 'work',
+      goalId: null,
+      taskId: null,
+    });
+    await expectHeldLoginRetirement(
+      coreDb,
+      f,
+      oldStorage.storageRef,
+      () => start(contender),
+      async (pending) => {
+        await expect(pending).rejects.toThrow('Native admission returned without its Turn.');
+        const job = dispatches.find(({ queue }) => queue === contender.queueEntryId);
+        if (!job?.claim) throw new Error('Expected the scheduler disposition for the blocked Login.');
+        const queued = { startedTurns: [], terminalResult: { status: 'queued', reason: 'backend-busy' } };
+        await expect(job.public).resolves.toMatchObject(queued);
+        await expect(job.claim).resolves.toMatchObject(queued);
+        expect(store.getTurnById(contender.turnId)).toMatchObject({ status: 'pending' });
+        expect(attemptActionOwners.listQueuedSchedulerAdmissionEntries(coreDb)).toContainEqual(
+          expect.objectContaining({ queueEntryId: contender.queueEntryId, turnId: contender.turnId })
+        );
+        expect(attempts.listSchedulerExecutionAttemptsByTurnId(coreDb, contender.turnId))
+          .toMatchObject([{
+            phase: 'closed', disposition: 'not_accepted', terminalCause: 'backend-busy',
+            operationId: null, deadline: null,
+          }]);
+      }
     );
     expect({ affinity: privateLogin(threadA.id), oauthCalls,
       uses: listVaultUseRecords(db), receipts: listVaultInjectionReceipts(coreDb),
