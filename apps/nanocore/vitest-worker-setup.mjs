@@ -3,11 +3,6 @@ import { globSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  copyVerifiedFile,
-  ensureCanonicalDirectory,
-  writePrivateTextFileExclusive,
-} from '@openkit/storage';
 import { build } from 'esbuild';
 import { prepareNativeCredentialHelper } from '../../tests/support/native-credential-helper.mjs';
 import { buildControlStoreWorker } from './scripts/build-control-store-worker.mjs';
@@ -23,6 +18,8 @@ export default async function setup() {
     // Vitest's machine-readable inventory owns stdout; build diagnostics use stderr.
     { cwd: join(appRoot, '../..'), stdio: ['ignore', 2, 2] }
   );
+  const { copyVerifiedFile, ensureCanonicalDirectory, writePrivateTextFileExclusive } =
+    await import('@openkit/storage');
   const root = join(tmpdir(), 'nanocore-worker');
   mkdirSync(root);
   await writePrivateTextFileExclusive(join(root, 'package.json'), '{"type":"module"}\n');
