@@ -25255,11 +25255,83 @@ describe('createConfiguredTurnExecutor', () => {
     phase = 'complete';
   });
 
+  it('handles same-Epoch A2 resident admission without replaying old Harness work', async () => {
+    const label = 'same_epoch_a2';
+    const original = await admitIdleSupplyResident(label, { enrollHost: true });
+    const { backend, coreDb, effects, environmentPackage } = original;
+    try {
+      const attemptId = testEntityId('attempt', `lease_${label}`);
+      const placement = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+      );
+      if (!placement) throw new Error('Expected the original C1 placement.');
+      const readStorage = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef })
+      );
+      const retainedStorage = readStorage();
+      const binding = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite.prepare(`SELECT b.agent_session_runtime_binding_id AS runtimeBindingId,
+          h.harness_instance_id AS harnessInstanceId,
+          s.sandbox_integration_binding_ref AS integrationRef
+          FROM agent_session_runtime_bindings b
+          JOIN harness_instance_records h USING (harness_instance_id)
+          JOIN sandbox_runtime_records s USING (sandbox_runtime_id)
+          WHERE b.agent_session_id = ?`).get(environmentPackage.scope.agentSessionId)
+      ) as { runtimeBindingId: string; harnessInstanceId: string; integrationRef: string };
+      const timestamp = new Date().toISOString();
+      await queueNanoHostHarnessOperation(coreDb, {
+        harnessInstanceId: binding.harnessInstanceId,
+        operation: 'session.close',
+        body: {
+          agentSessionId: environmentPackage.scope.agentSessionId,
+          agentSessionRuntimeBindingId: binding.runtimeBindingId,
+        },
+        timestamp,
+      });
+      const close = await dispatchNanoHostHarnessOperation(coreDb, {
+        sandboxIntegrationBindingRef: binding.integrationRef,
+        now: () => timestamp,
+      });
+      expect(close?.operation).toBe('session.close');
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({ phase: 'closed' });
+      const next = await completeNanoHostPackage({
+        runtime: { image: { kind: 'reference', pullPolicy: 'never', ref: `sha256:${'2'.repeat(64)}` } },
+        scope: {
+          ...environmentPackage.scope,
+          agentSessionId: testEntityId('as', 'same_epoch_a2_next'),
+          threadId: testEntityId('th', 'same_epoch_a2_next'),
+          turnId: testEntityId('tu', 'same_epoch_a2_next'),
+        },
+        snapshotId: 'snapshot_same_epoch_a2_next',
+      });
+      await authorizeNanoHostPackage(coreDb, next);
+      const before = effects.length;
+      expect(await backend.inspectMaterializationCapacity?.(next)).toBe('capacity-saturated');
+      await anchorNanoHostMaterialization(coreDb, backend, next);
+      await expect(backend.materialize(next, {
+        workspaceRoots: [],
+        sandboxBindingRef: factoryPackageBinding(coreDb, next),
+      })).rejects.toMatchObject({
+        name: 'WorkerGovernanceCapacityUnavailableError',
+        message: 'NanoHost one-Sandbox capacity is occupied or unproved.',
+      });
+      expect(effects.slice(before)).toEqual([]);
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
+          'SELECT operation_id AS operationId, operation_state AS state FROM harness_instance_records'
+        ).all())
+      ).toEqual([{ operationId: close!.operationId, state: 'dispatched' }]);
+      expect(readStorage()).toEqual(retainedStorage);
+    } finally {
+      await original.runtime.executionReconciler.stop();
+      coreDb.sqlite.close();
+    }
+  });
+
   // Real resident setup shares gate CPU; the assertions still check fencing and no replay.
   // biome-ignore format: Preserve the unchanged lifecycle matrix body while exposing its case signal.
   it.for([
     { label: 'previous-Epoch A2', origin: 'f'.repeat(64), dirty: false, operation: 'dispatched' },
-    { label: 'same-Epoch A2', origin: 'a'.repeat(64), dirty: false, operation: 'dispatched' },
     {
       label: 'Round 33 Codex close unknown, independent Pi',
       origin: 'a'.repeat(64),
