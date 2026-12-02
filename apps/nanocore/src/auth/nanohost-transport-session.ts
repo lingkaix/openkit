@@ -19,7 +19,7 @@ export type NanoHostTransportSessionRole = 'authoritative' | 'candidate' | 'fenc
 
 /** One admitted NanoHost physical connection result. */
 export interface NanoHostTransportSessionAdmission {
-  /** Configured NanoHost identity id. */
+  /** Admitted Host identity. */
   readonly identityId: string;
   /** Authority-allocated connection generation. */
   readonly connectionGeneration: number;
@@ -102,7 +102,7 @@ export interface NanoHostTransportSessionAuthority {
   /**
    * Records that the predecessor generation is fenced for one identity.
    *
-   * @param identityId Configured NanoHost identity id.
+   * @param identityId Admitted Host identity.
    * @param predecessorGeneration Generation that must no longer carry work.
    */
   fencePredecessor(identityId: string, predecessorGeneration: number): void;
@@ -118,7 +118,7 @@ export interface NanoHostTransportSessionAuthority {
   /**
    * Returns the sole authoritative connection generation for an identity.
    *
-   * @param identityId Configured NanoHost identity id.
+   * @param identityId Admitted Host identity.
    * @returns Authoritative generation, or null when none is authoritative.
    */
   authoritativeGeneration(identityId: string): number | null;
@@ -139,7 +139,7 @@ export interface NanoHostTransportSessionAuthority {
    *
    * Used by rotation abort after the successor Token and slot are cleared.
    *
-   * @param identityId Configured NanoHost identity id.
+   * @param identityId Admitted Host identity.
    */
   discardPendingSuccessor(identityId: string): void;
 }

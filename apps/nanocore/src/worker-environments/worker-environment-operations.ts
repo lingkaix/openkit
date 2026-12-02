@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-
 import {
   type GetWorkerEnvironmentStatusResponse,
   GetWorkerEnvironmentStatusResponseSchema,
@@ -15,8 +14,8 @@ import {
   type WorkerEnvironmentSummary,
   WorkerEnvironmentSummarySchema,
 } from '@openkit/app-api-schemas';
-
 import { isSealedTurnTerminal } from '@openkit/protocol';
+import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import {
   isWorkspaceOperationAuthorized,
@@ -24,6 +23,8 @@ import {
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { FsStore } from '../lib/store.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { readEffectAuthority } from '../runtime/effect-read-decision.js';
 import {
   type InflightIdempotentCommand,
   runIdempotentCommand,
@@ -72,6 +73,15 @@ export class WorkerEnvironmentOperationError extends Error {
     super(message);
     this.name = 'WorkerEnvironmentOperationError';
   }
+}
+
+/** Classifies a proved product refusal without collapsing unavailable Native reads. */
+export function isWorkerEnvironmentAuthorityRefusal(cause: unknown): cause is Error {
+  return (
+    cause instanceof DeploymentAdminRequiredError ||
+    (cause instanceof WorkerEnvironmentOperationError &&
+      [WORKSPACE_ACCESS_DENIED.code, 'not_found', 'candidate_conflict'].includes(cause.code))
+  );
 }
 
 /** Returns a product refusal only after the admitted Native read finishes successfully. */
@@ -243,29 +253,30 @@ export function createWorkerEnvironmentOperations(
     async status(context, input) {
       const storageRef = input.storageRef;
       // The Host observation yields; current authority and the complete source audience must still hold.
-      const readCurrentBinding = () => {
-        requireOperationAuthority(dependencies.coreDb, context, false);
+      const readCurrentBinding = (strict = false) => {
+        requireOperationAuthority(dependencies.coreDb, context, false, strict);
         return readBinding(
           context.workspaceId,
           storageRef,
-          contributorAuthorizer(dependencies.store, context)
+          contributorAuthorizer(dependencies.store, context, strict)
         );
       };
       const binding = readCurrentBinding();
       const storage = await dependencies.runtimeEffects.inspectStorage({
-        authorize: () => {
-          try {
-            const current = readCurrentBinding();
-            return (
-              current.storageRef === binding.storageRef &&
-              current.attachmentGeneration === binding.attachmentGeneration &&
-              current.scopeDigest === binding.scopeDigest &&
-              current.layoutDigest === binding.layoutDigest
-            );
-          } catch {
-            return false;
-          }
-        },
+        authorize: () =>
+          readEffectAuthority(() => {
+            const current = readCurrentBinding(true);
+            if (
+              current.storageRef !== binding.storageRef ||
+              current.attachmentGeneration !== binding.attachmentGeneration ||
+              current.scopeDigest !== binding.scopeDigest ||
+              current.layoutDigest !== binding.layoutDigest
+            )
+              throw new WorkerEnvironmentOperationError(
+                'candidate_conflict',
+                'Worker storage original binding changed.'
+              );
+          }, isWorkerEnvironmentAuthorityRefusal),
         binding,
         commandRequestId: readRequestId('status', context, binding),
       });
@@ -316,18 +327,23 @@ export function createWorkerEnvironmentOperations(
           let outcome: 'purged' | 'retained' | 'unknown';
           try {
             const result = await dependencies.runtimeEffects.purgeStorage({
-              authorize: () => {
-                if (!hasOperationAuthority(dependencies.coreDb, context, true)) return false;
-                const current = observe((sqlite) =>
-                  getWorkerStorageBinding({ sqlite }, { storageRef: pending.storageRef })
-                );
-                return (
-                  current?.state === 'purge-pending' &&
-                  current.revision === pending.revision &&
-                  current.attachmentGeneration === pending.attachmentGeneration &&
-                  !hasSurvivingWork(dependencies, current)
-                );
-              },
+              authorize: () =>
+                readEffectAuthority(() => {
+                  requireOperationAuthority(dependencies.coreDb, context, true, true);
+                  const current = observe((sqlite) =>
+                    getWorkerStorageBinding({ sqlite }, { storageRef: pending.storageRef })
+                  );
+                  if (
+                    current?.state !== 'purge-pending' ||
+                    current.revision !== pending.revision ||
+                    current.attachmentGeneration !== pending.attachmentGeneration ||
+                    hasSurvivingWork(dependencies, current, true)
+                  )
+                    throw new WorkerEnvironmentOperationError(
+                      'candidate_conflict',
+                      'Worker storage original purge authority changed.'
+                    );
+                }, isWorkerEnvironmentAuthorityRefusal),
               binding: pending,
               commandRequestId: input.requestId,
             });
@@ -415,7 +431,8 @@ export function createWorkerEnvironmentOperations(
 /** Rechecks durable future-work references before the native purge reservation. */
 function hasSurvivingWork(
   dependencies: CreateWorkerEnvironmentOperationsInput,
-  binding: WorkerStorageBinding
+  binding: WorkerStorageBinding,
+  strict = false
 ): boolean {
   const entries = listSchedulerAdmissionEntriesForWorkspace(dependencies.coreDb, {
     statuses: ['queued', 'denied', 'admitted'],
@@ -431,7 +448,8 @@ function hasSurvivingWork(
       if (entry.status !== 'admitted') return true;
       try {
         return !isSealedTurnTerminal(dependencies.store.getTurnById(entry.turnId).status);
-      } catch {
+      } catch (cause) {
+        if (strict) throw cause;
         return true;
       }
     })
@@ -485,12 +503,22 @@ function projectBinding(binding: WorkerStorageBinding): WorkerEnvironmentSummary
 /** Builds the fail-closed current source-audience predicate used by every binding read. */
 function contributorAuthorizer(
   store: FsStore,
-  context: WorkerEnvironmentOperationContext
+  context: WorkerEnvironmentOperationContext,
+  strict = false
 ): (contributor: WorkerStorageContributor) => boolean {
   return (contributor) =>
     contributor.workspaceId === context.workspaceId &&
     contributor.responsibleUserId === context.actor.userId &&
-    isThreadIdVisible(store, context.workspaceId, contributor.threadId, context.actor.userId);
+    isThreadIdVisible(
+      store,
+      context.workspaceId,
+      contributor.threadId,
+      context.actor.userId,
+      false,
+      'thread.read',
+      undefined,
+      strict ? 'throw' : undefined
+    );
 }
 
 /** Reads one binding only after complete current audience admission. */
@@ -528,11 +556,13 @@ function requireThread(
 function requireOperationAuthority(
   coreDb: CoreDb,
   context: WorkerEnvironmentOperationContext,
-  mutating: boolean
+  mutating: boolean,
+  strict = false
 ): void {
   try {
     requireCurrentDeploymentAdmin(coreDb, context.actor);
-  } catch {
+  } catch (cause) {
+    if (strict && !(cause instanceof DeploymentAdminRequiredError)) throw cause;
     throw new WorkerEnvironmentOperationError(
       'workspace_access_denied',
       'Workspace access denied.'
@@ -542,6 +572,7 @@ function requireOperationAuthority(
     !isWorkspaceOperationAuthorized(coreDb, context.actor, context.workspaceId, {
       authentication: 'deployment-admin',
       mutating,
+      ...(strict ? { dependencyFailure: 'throw' } : {}),
       policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
     })
   ) {

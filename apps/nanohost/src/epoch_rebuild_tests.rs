@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::epoch_coordinator::{EpochCoordinator, EpochPlan};
+use crate::epoch_evidence::RebuildMarker;
 use crate::epoch_evidence::{self, EpochEvidenceWriter, EpochInvalidationTrigger};
 use crate::tests::loopback_session_inputs;
 
@@ -58,6 +59,9 @@ pub(crate) fn start_runtime(root: &std::path::Path) -> EpochCoordinator {
             plan.gateway_auth_path().to_path_buf(),
         ),
         EpochEvidenceWriter::new(root.join("reports")).unwrap(),
+        std::sync::Arc::new(RebuildMarker::new(
+            root.join("state/.rebuild-fence-started"),
+        )),
         &mut images,
         &mut docker,
         &mut volumes,
@@ -114,13 +118,145 @@ async fn sample_runtime_readiness(root: &std::path::Path, coordinator: EpochCoor
     epoch
 }
 
+/// Joins two admitted Core generations to the original operator's same-run pairing check.
+async fn sample_public_pairing(
+    root: &std::path::Path,
+    coordinator: EpochCoordinator,
+    unit: &std::path::Path,
+    properties: &str,
+) {
+    use crate::credential_slots::{
+        CredentialSelectionContext, CredentialSlot, SlotPairPaths, SlotWriteMaterial,
+        write_credential_slot,
+    };
+    use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
+    let epoch = coordinator.physical_epoch().to_owned();
+    let id = uuid::Uuid::parse_str(epoch.strip_prefix("hepoch_").expect("typed Host epoch"))
+        .expect("canonical Host UUIDv7");
+    assert_eq!(id.get_version_num(), 7);
+    assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+    for _ in 0..3 {
+        assert!(coordinator.physical_epoch() == epoch);
+    }
+    let cli = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("nanohost");
+    assert!(
+        cli.is_file(),
+        "build the same-SHA nanohost CLI before the real runtime witness"
+    );
+    let expected = crate::live_inspection::test_support::pairing_reference(
+        &coordinator
+            .inspection_state()
+            .expect("real start owns inspection state"),
+        unit,
+        properties,
+        &cli,
+    );
+    let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore");
+    let core_root = root.join("pair-core");
+    fs::create_dir(&core_root).unwrap();
+    let mut peer = crate::app_replacement_tests::AppPeer::start_pair(&core, &core_root);
+    let address = peer
+        .observation("pairing Core setup")
+        .await;
+    let url = format!("http://127.0.0.1:{}", address["port"].as_u64().unwrap());
+    let slots = SlotPairPaths {
+        slot_a_secret: root.join("pair-A"),
+        slot_a_companion: root.join("pair-A-meta"),
+        slot_b_secret: root.join("pair-B"),
+        slot_b_companion: root.join("pair-B-meta"),
+    };
+    let binding = CredentialSelectionContext {
+        identity_id: address["identityId"].as_str().unwrap().to_owned(),
+        deployment_id: address["deploymentId"].as_str().unwrap().to_owned(),
+    };
+    write_credential_slot(
+        &slots,
+        CredentialSlot::A,
+        &SlotWriteMaterial {
+            token_id: address["tokenId"].as_str().unwrap().to_owned(),
+            issuance_generation: 1,
+            identity_id: binding.identity_id.clone(),
+            deployment_id: binding.deployment_id.clone(),
+            secret: address["secret"].as_str().unwrap().to_owned(),
+        },
+    )
+    .unwrap();
+    let inputs = crate::NanoHostSessionInputs {
+        rebuild_marker: root.join("fence-started"),
+        transport: prepare_verified_session_transport(&url, &TlsTrustMaterial::Platform).unwrap(),
+        rendezvous_url: url,
+        slot_paths: slots,
+        selection_context: binding,
+    };
+    {
+        let host = crate::run_sessions(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(60),
+        );
+        tokio::pin!(host);
+        for generation in 1..=2 {
+            let ready = tokio::select! {
+                result = &mut host => panic!("runtime ended before paired readiness: {}", result.unwrap_err()),
+                ready = peer.observation("actual post-readiness poll") => ready,
+            };
+            assert_eq!(ready["runtimePairReady"], true);
+            assert_eq!(ready["generation"], generation);
+            assert!(
+                ready["epoch"].as_str() == Some(epoch.as_str()),
+                "Core stored epoch must equal this start's epoch"
+            );
+            if generation == 1 {
+                peer.command(&format!(
+                    "pair {}",
+                    serde_json::json!({"cli":cli,"expected":expected})
+                ))
+                .await;
+                let paired = tokio::select! {
+                    result = &mut host => panic!("runtime ended during public/inspection pairing: {}", result.unwrap_err()),
+                    paired = peer.observation("same-run original operator check") => paired,
+                };
+                assert_eq!(
+                    paired,
+                    serde_json::json!({"runtimePair":true,"inspectionEpochOnlyRefused":true,"restored":true})
+                );
+                eprintln!(
+                    "A2.1 same-run public/inspect/public pairing PASS; inspection-epoch-only counterproof REFUSED; original sample RESTORED"
+                );
+                peer.command("reconnect").await;
+            }
+        }
+    }
+    peer.stop().await;
+}
+
 /// A2.1 samples identity repeatedly from a real start, not the collection fixture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a2_1_real_runtime_issues_one_typed_epoch() {
     let root = FixtureRoot::new();
     let before = crate::epoch_coordinator::runtime_start_counts();
+    let unit = root.0.join("pairing-unit");
+    fs::write(
+        &unit,
+        b"[Service]\nType=simple\n# A2 actual coordinator test unit\n",
+    )
+    .unwrap();
+    let properties = crate::live_inspection_tests::unit_properties(std::process::id());
+    let observed = properties.clone();
+    let sources = crate::live_inspection::test_support::bind_coordinator_unit(
+        unit.clone(),
+        std::sync::Arc::new(move || Ok(observed.clone())),
+    );
     let coordinator = start_runtime(&root.0);
-    sample_runtime_readiness(&root.0, coordinator).await;
+    drop(sources);
+    sample_public_pairing(&root.0, coordinator, &unit, &properties).await;
     let after = crate::epoch_coordinator::runtime_start_counts();
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
     eprintln!(
@@ -244,6 +380,7 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
     let state = root.0.join("state");
     let run = root.0.join("run");
     let marker = root.0.join("fence-started");
+    let marker_owner = RebuildMarker::new(marker.clone());
     let prior = "epoch-prior";
     fs::create_dir_all(state.join(prior)).unwrap();
     fs::create_dir_all(run.join(prior)).unwrap();
@@ -260,7 +397,7 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
     let retained = root.0.join("retained-worker");
     fs::write(&retained, b"retained worker bytes").unwrap();
     let started = SystemTime::now() - Duration::from_secs(301);
-    epoch_evidence::record_fence_started_at(&marker, started).unwrap();
+    marker_owner.record_observed_start_at(started).unwrap();
     let old_marker = fs::read(&marker).unwrap();
     let reports = root.0.join("reports");
     let mut evidence = EpochEvidenceWriter::new(reports.clone()).unwrap();
@@ -270,11 +407,11 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
     let old_report_bytes = fs::read(&old_report.path).unwrap();
     let now = SystemTime::now();
     let (fence_started, deadline) =
-        crate::prepare_epoch_rebuild(&state, &run, &marker, &mut evidence, now)
+        crate::prepare_epoch_rebuild(&state, &run, &marker_owner, &mut evidence, now)
             .expect("expired interval must permit a new process attempt");
     assert_eq!(fence_started, Some(now));
     assert_eq!(
-        epoch_evidence::observe_recovery_at(&state, &marker)
+        epoch_evidence::observe_recovery_at(&state, &marker_owner)
             .unwrap()
             .fence_started,
         Some(now)
@@ -363,13 +500,16 @@ async fn invalid_rebuild_clock_keeps_prior_roots_and_marker() {
     let state = root.0.join("state");
     let run = root.0.join("run");
     let marker = root.0.join("fence-started");
+    let marker_owner = RebuildMarker::new(marker.clone());
     fs::create_dir_all(state.join("epoch-prior")).unwrap();
     fs::create_dir_all(run.join("epoch-prior")).unwrap();
     let now = SystemTime::now();
-    epoch_evidence::record_fence_started_at(&marker, now + Duration::from_secs(301)).unwrap();
+    marker_owner
+        .record_observed_start_at(now + Duration::from_secs(301))
+        .unwrap();
     let before = fs::read(&marker).unwrap();
     let mut evidence = EpochEvidenceWriter::new(root.0.join("reports")).unwrap();
-    assert!(crate::prepare_epoch_rebuild(&state, &run, &marker, &mut evidence, now).is_err());
+    assert!(crate::prepare_epoch_rebuild(&state, &run, &marker_owner, &mut evidence, now).is_err());
     assert!(state.join("epoch-prior").is_dir());
     assert!(run.join("epoch-prior").is_dir());
     assert_eq!(fs::read(&marker).unwrap(), before);
@@ -382,6 +522,7 @@ async fn startup_core_outage_across_three_processes_recovers_after_400_seconds()
     let state = root.0.join("state");
     let run = root.0.join("run");
     let marker = root.0.join("fence-started");
+    let marker_owner = RebuildMarker::new(marker.clone());
     fs::create_dir_all(state.join("epoch-initial")).unwrap();
     fs::create_dir_all(&run).unwrap();
     let mut evidence = EpochEvidenceWriter::new(root.0.join("reports")).unwrap();
@@ -402,7 +543,7 @@ async fn startup_core_outage_across_three_processes_recovers_after_400_seconds()
         let (fence, deadline) = crate::prepare_epoch_rebuild(
             &state,
             &run,
-            &marker,
+            &marker_owner,
             &mut evidence,
             wall_start + Duration::from_secs(at),
         )
@@ -468,6 +609,7 @@ async fn expired_rebuild_with_unproved_runtime_root_stays_held() {
     let state = root.0.join("state");
     let run = root.0.join("run");
     let marker = root.0.join("fence-started");
+    let marker_owner = RebuildMarker::new(marker.clone());
     fs::create_dir_all(state.join("epoch-prior")).unwrap();
     fs::create_dir_all(&run).unwrap();
     let unrelated = root.0.join("unrelated");
@@ -475,10 +617,12 @@ async fn expired_rebuild_with_unproved_runtime_root_stays_held() {
     fs::write(unrelated.join("bytes"), b"keep").unwrap();
     symlink(&unrelated, run.join("epoch-prior")).unwrap();
     let now = SystemTime::now();
-    epoch_evidence::record_fence_started_at(&marker, now - Duration::from_secs(301)).unwrap();
+    marker_owner
+        .record_observed_start_at(now - Duration::from_secs(301))
+        .unwrap();
     let before = fs::read(&marker).unwrap();
     let mut evidence = EpochEvidenceWriter::new(root.0.join("reports")).unwrap();
-    assert!(crate::prepare_epoch_rebuild(&state, &run, &marker, &mut evidence, now).is_err());
+    assert!(crate::prepare_epoch_rebuild(&state, &run, &marker_owner, &mut evidence, now).is_err());
     assert_eq!(fs::read(&marker).unwrap(), before);
     assert!(state.join("epoch-prior").is_dir());
     assert_eq!(fs::read(unrelated.join("bytes")).unwrap(), b"keep");
@@ -491,6 +635,7 @@ async fn expired_rebuild_resumes_partial_custody_and_bounds_completed_sets() {
     let state = root.0.join("state");
     let run = root.0.join("run");
     let marker = root.0.join("fence-started");
+    let marker_owner = RebuildMarker::new(marker.clone());
     let now = SystemTime::now();
     let started = now - Duration::from_secs(301);
     let set = format!(
@@ -517,10 +662,10 @@ async fn expired_rebuild_resumes_partial_custody_and_bounds_completed_sets() {
         fs::create_dir_all(custody.join("rebuild-1").join("epoch-older")).unwrap();
         fs::write(custody.join("unrelated"), b"keep unrelated").unwrap();
     }
-    epoch_evidence::record_fence_started_at(&marker, started).unwrap();
+    marker_owner.record_observed_start_at(started).unwrap();
     let mut evidence = EpochEvidenceWriter::new(root.0.join("reports")).unwrap();
     let (fence, _) =
-        crate::prepare_epoch_rebuild(&state, &run, &marker, &mut evidence, now).unwrap();
+        crate::prepare_epoch_rebuild(&state, &run, &marker_owner, &mut evidence, now).unwrap();
     assert_eq!(fence, Some(now));
     assert_eq!(
         fs::read(
@@ -552,6 +697,7 @@ async fn expired_rebuild_with_absent_runtime_parent_still_custodies_persistent_r
     let state = root.0.join("state");
     let run = root.0.join("absent-volatile-parent/run");
     let marker = root.0.join("fence-started");
+    let marker_owner = RebuildMarker::new(marker.clone());
     fs::create_dir_all(state.join("epoch-prior")).unwrap();
     fs::write(
         state.join("epoch-prior").join("proof"),
@@ -560,10 +706,10 @@ async fn expired_rebuild_with_absent_runtime_parent_still_custodies_persistent_r
     .unwrap();
     let now = SystemTime::now();
     let started = now - Duration::from_secs(301);
-    epoch_evidence::record_fence_started_at(&marker, started).unwrap();
+    marker_owner.record_observed_start_at(started).unwrap();
     let mut evidence = EpochEvidenceWriter::new(root.0.join("reports")).unwrap();
     let (fence, _) =
-        crate::prepare_epoch_rebuild(&state, &run, &marker, &mut evidence, now).unwrap();
+        crate::prepare_epoch_rebuild(&state, &run, &marker_owner, &mut evidence, now).unwrap();
     assert_eq!(fence, Some(now));
     let set = format!(
         "rebuild-{}",

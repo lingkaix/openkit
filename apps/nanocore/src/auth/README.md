@@ -1,5 +1,7 @@
 # Authentication And Authorization
 
+Worker-environment first-write checks request strict Workspace and Thread reads. A missing or inaccessible Thread still fails closed. A dependency fault is preserved for the NanoHost retry decision.
+
 `nanohost-transport-session.ts` exposes the original admitted Host for an exact physical connection through `connectionIdentityId`. The read uses the existing session record; equal generation numbers on different Hosts are not identity evidence. Fencing does not change the original identity, and unknown connections return null. Callers must separately repeat current work permission and durable target checks; this identity read alone grants no delivery authority.
 
 `better-auth.ts` enables the SDK source limiter for sign-in (50 attempts per 15 minutes) and the auth facade reserves at most ten attempts per normalized account in that window. Refusals carry `Retry-After`. Only the socket peer supplies the source by default; optional `auth.trustedProxyHops` selects the exact rightmost forwarded hop at startup. Sign-in failure crossings publish the original `auth.failure-threshold` facts. Exact presented revoked, expired or out-of-grace rotated Tokens publish `auth.revoked-credential-presented` inside the native verification transaction; unknown hashes create no claimed Token identity.
@@ -132,7 +134,7 @@ Startup ENSURE uses its native Core owner; Main retains the separate operator em
 
 The Core-confirmed Login quarantine Kernel rule retains the actual Worker credential and responsible human. It admits only the exact active User Login, reviewed runtime-token grant and generation correlated by the Core refresh owner. It grants no general User administration or release authority. Ordinary User owner/admin operations retain their existing predicates.
 
-`nanohost-operations.ts` submits revocation and decommission directly, then fences through `fenceNanoHostTransportAuthority`. An unknown commit fences only the addressed identity and preserves the original uncertainty even if durable readiness closure fails.
+`nanohost-operations.ts` submits revocation and decommission directly, then fences through `fenceNanoHostTransportAuthority`. Decommission requires the enrolled Host identity before submission. An unknown commit fences only the addressed identity and preserves the original uncertainty even if durable readiness closure fails.
 
 `credential-operations.ts` composes one redacted `credential.list` and exact-kind `credential.revoke` over the original Token, BetterAuth, Discord, Worker Gateway and NanoHost owners. Human callers see their own Tokens, AuthSessions, pairing revision and live run coordinates; current server administrators additionally see other users’ Tokens and NanoHost credentials. Native revocation rechecks current authority, uses original rotation-family closure and physical fencing, and awaits the existing lifecycle Audit. Run revocation uses the original Turn interruption receipt and reports cleanup still ending. AuthSession currentness uses its exact original record, independently of a derived administrator Token.
 

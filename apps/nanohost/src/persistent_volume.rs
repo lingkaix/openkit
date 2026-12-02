@@ -363,6 +363,9 @@ pub struct PersistentVolumeStore {
     verified_associations: BTreeMap<String, Arc<File>>,
     #[cfg(test)]
     attach_fixture: AttachFixture,
+    /// Runs in a fixture at the last point before a retained write of this owner.
+    #[cfg(test)]
+    pub(crate) fixture_before_write: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl PersistentVolumeStore {
@@ -416,6 +419,8 @@ impl PersistentVolumeStore {
             verified_associations: BTreeMap::new(),
             #[cfg(test)]
             attach_fixture: AttachFixture::default(),
+            #[cfg(test)]
+            fixture_before_write: None,
         })
     }
 
@@ -437,6 +442,14 @@ impl PersistentVolumeStore {
                 VerifiedVolume::capture(Arc::clone(&self.verified_root), directory)
                     .expect("fixture directory identity"),
             ),
+        }
+    }
+
+    /// Lets a fixture pause or observe at the last point before a retained write.
+    #[cfg(test)]
+    fn fixture_write_boundary(&self) {
+        if let Some(hook) = &self.fixture_before_write {
+            hook();
         }
     }
 
@@ -830,6 +843,8 @@ impl PersistentVolumeStore {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let (leaf, parents) = components.split_last().ok_or(invalid)?;
+            #[cfg(test)]
+            self.fixture_write_boundary();
             for parent in parents {
                 let created =
                     unsafe { libc::mkdirat(directory.as_raw_fd(), parent.as_ptr(), 0o700) } == 0;
@@ -1147,6 +1162,8 @@ impl PersistentVolumeStore {
             };
             let source_name = CString::new(key.as_bytes()).expect("hex ref hash");
             let tomb_name = CString::new(format!(".purging-{key}")).expect("hex ref hash");
+            #[cfg(test)]
+            self.fixture_write_boundary();
             // The root lock excludes every Host entry writer until the last unlink and sync.
             if unsafe {
                 libc::renameat2(
@@ -1172,6 +1189,8 @@ impl PersistentVolumeStore {
         {
             return json!({"storageRef": storage_ref, "state": "unknown"});
         }
+        #[cfg(test)]
+        self.fixture_write_boundary();
         let state = if self.remove_association(&root, &tomb, &approved).is_ok()
             && root.sync_all().is_ok()
         {
@@ -1762,6 +1781,8 @@ impl PersistentVolumeStore {
                 *failure = Some(remaining - 1);
             }
         }
+        #[cfg(test)]
+        self.fixture_write_boundary();
         let temporary = association.join(".identity.tmp");
         if temporary.exists() {
             let stale = fs::symlink_metadata(&temporary)
@@ -6838,6 +6859,7 @@ pub(crate) mod tests {
             verified_root: Arc::new(File::open(&root).unwrap()),
             verified_associations: BTreeMap::new(),
             attach_fixture: AttachFixture::default(),
+            fixture_before_write: None,
         };
         let layout = ImageStorageLayout {
             release_identity: Value::Null,

@@ -97,6 +97,7 @@ import {
   type RunNanoHostAttemptRecoveryInput,
   runNanoHostAttemptRecoveryMaintenance,
 } from './runtime/nanohost-attempt-recovery.js';
+import { readConfiguredNanoHostResidentTurnLimit } from './runtime/nanohost-runtime-target.js';
 import { createProductionNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import { recoverPendingRequestsAtBoot } from './runtime/pending-request-flow.js';
 import { prepareRecurringOccurrence } from './runtime/recurring-schedule-preparation.js';
@@ -226,6 +227,7 @@ const fileAdmission = new FileStorageAdmission(dataRoot, () => BigInt(readFileRe
 getControlStoreWorkerClient().setFileStorageAdmission(dataRoot, fileAdmission);
 const nanoHostSessionDispatch = createProductionNanoHostSessionDispatch({
   fileAdmission,
+  shutdownSignal: processShutdownAbort.signal,
   get coreDb() {
     return coreDb;
   },
@@ -848,16 +850,22 @@ const providerCredentialConfigured = createProviderCredentialConfigured({
   coreDb,
   fallback: resolveEnvSecretRef,
 });
-const bootNanoHostIdentity = runtimeConfigSnapshot.openKitConfig.nanohost?.identityId;
+const bootNanoHostConfig =
+  mode === 'server' ? runtimeConfigSnapshot.openKitConfig.nanohost : undefined;
 const runtimeConfigManager = createRuntimeConfigManager({
   captureCoverage: requireBootValue(sharedStore, 'Shared Workspace store was not initialized.'),
   checkListenerTlsChange,
   dataRoot,
   initialSnapshot: runtimeConfigSnapshot,
   readNanoHostResidentTurnLimit: () =>
-    bootNanoHostIdentity &&
-    nanohostTransportSessionAuthority.authoritativeGeneration(bootNanoHostIdentity) !== null
-      ? (workerLifecycleRuntime?.readNanoHostResidentTurnLimit() ?? null)
+    nanoHostStorage.state === 'ready'
+      ? readConfiguredNanoHostResidentTurnLimit({
+          nanoHostConfig: bootNanoHostConfig,
+          readNanoHostTarget: nanoHostStorage.value.owner.readRuntimeTarget,
+          authority: nanohostTransportSessionAuthority,
+          readResidentTurnLimit: () =>
+            workerLifecycleRuntime?.readNanoHostResidentTurnLimit() ?? null,
+        })
       : null,
   subscriptionAccounts: providerSubscriptionAccountManager,
   providerCredentialConfigured,

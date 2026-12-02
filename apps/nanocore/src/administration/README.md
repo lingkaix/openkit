@@ -1,5 +1,7 @@
 # Private Administration Entry
 
+Worker-environment preparation uses the strict investigation Policy read for first carriage. An absent or revoked grant denies admission. An unavailable dependency keeps the original image queued.
+
 `server-mcp-operations.test.ts` covers the public Server MCP operations with the real Vault backend and native storage writer, including refusal after a committed writer ownership ABA transition.
 
 Administration waits for the native terminal acknowledgement before it accepts Stop. Its original conversation receipt and Audit join the waiting Stop receipt and Audit in that transaction; a refusal commits neither command tuple and returns recovery_required.

@@ -1,5 +1,7 @@
 # Product Policy Bridge
 
+Strict administration reads preserve an unavailable Policy change or quarantine journal read. An admitted Policy refusal remains a definite authorization decision.
+
 The Policy agent participant refuses new execution while `security.pauseAgentWork` is set. Its current model boundary repeats the check immediately before the first Provider submission; ordinary interception retains its existing failure/escalation behavior.
 
 This directory owns NanoCore's product Policy projection, authored Policy admission, I16 mediation and pending-request admission.

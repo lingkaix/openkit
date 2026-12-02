@@ -442,7 +442,11 @@ it.each(['wall', 'monotonic'] as const)(
       kind: 'image.acquire',
       requestId: REQUEST_ID,
       input: { imageReference: 'openkit:test' },
-      imageExecution: { actor, workId: turn.id, authorize: () => true },
+      imageExecution: {
+        actor,
+        workId: turn.id,
+        authorize: () => ({ kind: 'valid', value: undefined }),
+      },
       imageSettlement: {
         authoredArtifactId: testEntityId('ar', 'first_carriage'),
         authoredArtifactVersion: 1,
@@ -976,7 +980,7 @@ it('delivers preparation image.acquire through the production constructor', asyn
   const prepared = effects.prepareImage({
     actor,
     workId: turn.id,
-    authorize: () => true,
+    authorize: () => ({ kind: 'valid', value: undefined }),
     candidate: {
       artifactId: testEntityId('ar', 'production_prepare'),
       artifactVersion: 1,
@@ -1058,7 +1062,7 @@ it('delivers preparation image.acquire through the production constructor', asyn
     heldEffects.prepareImage({
       actor,
       workId: turn.id,
-      authorize: () => true,
+      authorize: () => ({ kind: 'valid', value: undefined }),
       candidate: {
         artifactId: testEntityId('ar', 'held_prepare'),
         artifactVersion: 1,

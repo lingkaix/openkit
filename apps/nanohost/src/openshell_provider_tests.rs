@@ -612,7 +612,7 @@ async fn provider_sdk_errors_are_closed_for_all_dormant_native_effects() {
                 ..Default::default()
             };
             assert_no_secrets(
-                dormant_provider_import(&client, "deployment", profile)
+                dormant_provider_import(&client, "default", "deployment", profile)
                     .await
                     .unwrap_err(),
             );
@@ -625,7 +625,7 @@ async fn provider_sdk_errors_are_closed_for_all_dormant_native_effects() {
                 ..Default::default()
             };
             assert_no_secrets(
-                dormant_provider_create(&client, "deployment", provider)
+                dormant_provider_create(&client, "default", "deployment", provider)
                     .await
                     .unwrap_err(),
             );
@@ -752,6 +752,7 @@ async fn provider_sdk_foreign_deployment_identifiers_refuse_before_native_reques
         assert_eq!(
             dormant_provider_import(
                 &client,
+                "default",
                 "deployment",
                 ProviderProfile {
                     id: "okp-foreign-generic-v1".into(),
@@ -769,6 +770,7 @@ async fn provider_sdk_foreign_deployment_identifiers_refuse_before_native_reques
             assert_eq!(
                 dormant_provider_create(
                     &client,
+                    "default",
                     "deployment",
                     Provider {
                         metadata: Some(ObjectMeta {

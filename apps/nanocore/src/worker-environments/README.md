@@ -1,5 +1,9 @@
 # Worker Environment Operations
 
+Preparation, activation inspection, storage inspection and purge use tri-state authority at first carriage. A proved change can end the original wait. An unavailable reader returns HTTP 503 without command bytes and keeps the original deadline.
+
+Worker environment authority errors use the shared Workspace denial code. Preparation keeps its operation-specific Policy refusal message.
+
 This directory owns the bounded App API and in-process administration operations for retained Worker environments. It projects Core-owned `WorkerStorageBinding` records and delegates fixed host observations and effects to `WorkerEnvironmentRuntimeEffects`.
 
 Every operation rechecks the initiating user's current usable deployment-administrator authority and current target Workspace policy. Source-audience admission requires every contributor to belong to the current user and its source Thread to remain visible to that user in the same Workspace. Selection also requires current visibility of the exact target Thread; missing, foreign and inaccessible targets share the same not-found result. These guards use the shared Thread audience predicate and run before host inspection or purge effects.

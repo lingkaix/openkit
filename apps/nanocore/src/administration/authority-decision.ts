@@ -3,13 +3,17 @@ import type { PolicyBindingV1, PolicySubjectV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { isCurrentServerPolicyAuthor } from '../auth/operation-authorizer.js';
-import { readAdmittedPolicyDocument } from '../policy/configuration.js';
+import { PolicyDocumentNotAdmitted, readAdmittedPolicyDocument } from '../policy/configuration.js';
 import {
   type RecordPermissionDecisionInput,
   recordPermissionDecision,
   recordProductPermissionDecision,
 } from '../policy/permission-decisions.js';
-import { EMPTY_POLICY_DOCUMENT, readPolicyAgentPrincipal } from '../policy/statements.js';
+import {
+  EMPTY_POLICY_DOCUMENT,
+  PolicyAgentPrincipalRefusal,
+  readPolicyAgentPrincipal,
+} from '../policy/statements.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import type { CoreDb } from '../storage/db.js';
 
@@ -22,7 +26,8 @@ export function readAdministrationPolicyContext(
   sourceSubject: z.infer<typeof PolicySubjectV1Schema>,
   operation: string,
   sourceDocument: unknown,
-  now = Date.now()
+  now = Date.now(),
+  dependencyFailure?: 'throw'
 ) {
   const resource = {
     kind: 'container',
@@ -39,7 +44,7 @@ export function readAdministrationPolicyContext(
   const anchorCurrent = (anchor: PolicyBindingV1['lifetime']['anchor']) =>
     anchor.owner.kind === 'server' && anchor.kind === 'server' && anchor.id === 'server';
   try {
-    document = readAdmittedPolicyDocument(coreDb, sourceDocument);
+    document = readAdmittedPolicyDocument(coreDb, sourceDocument, dependencyFailure);
     if (
       subject.principal.kind !== 'agent' ||
       subject.actor.kind !== 'agent' ||
@@ -49,11 +54,12 @@ export function readAdministrationPolicyContext(
       subject.responsibleHumanId !== subject.onBehalfOf ||
       !subject.process
     )
-      throw new Error('The native initiating human is unavailable.');
+      throw new PolicyAgentPrincipalRefusal('The native initiating human is unavailable.');
     const declaration = document.statements.find(
       (entry) => entry.kind === 'agent-principal' && entry.agentId === subject.principal.id
     );
-    if (!declaration) throw new Error('The current agent declaration is unavailable.');
+    if (!declaration)
+      throw new PolicyAgentPrincipalRefusal('The current agent declaration is unavailable.');
     const current = readPolicyAgentPrincipal({
       document,
       participant: { kind: 'agent', id: subject.principal.id, version: policyDigest(declaration) },
@@ -69,7 +75,13 @@ export function readAdministrationPolicyContext(
       responsibleHumanId: current.responsibleHumanId,
       actor: { ...subject.actor, responsibleUserId: current.responsibleHumanId },
     };
-  } catch {
+  } catch (cause) {
+    if (
+      dependencyFailure === 'throw' &&
+      !(cause instanceof PolicyAgentPrincipalRefusal) &&
+      !(cause instanceof PolicyDocumentNotAdmitted)
+    )
+      throw cause;
     // Missing/unadmitted/revoked declarations have no grant, not an implicit role fallback.
   }
   const facts = {

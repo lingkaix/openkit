@@ -1,8 +1,11 @@
+import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
+import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
+import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
-import type * as records from './nanohost-runtime-target-records.js';
+import * as records from './nanohost-runtime-target-records.js';
 
 export {
   type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
@@ -18,6 +21,30 @@ export {
   requireStoredNanoHostPhysicalEpoch,
   type UpsertNanoHostRuntimeTargetInput,
 } from './nanohost-runtime-target-records.js';
+
+/** Reports a comparable resident limit only for the selected target's current admitted Host. */
+export function readConfiguredNanoHostResidentTurnLimit(input: {
+  readonly nanoHostConfig: Pick<OpenKitNanoHostConfig, 'identityId' | 'deploymentId'> | undefined;
+  readonly readNanoHostTarget: NanoHostCoreReads['readTarget'];
+  readonly authority: Pick<NanoHostTransportSessionAuthority, 'authoritativeGeneration'>;
+  readonly readResidentTurnLimit: () => number | null;
+}): number | null {
+  if (!input.nanoHostConfig) return null;
+  const target = records.readConfiguredNanoHostRuntimeTargetStatus({
+    coreDb: undefined,
+    mode: 'server',
+    nanoHostConfig: input.nanoHostConfig,
+    readNanoHostTarget: input.readNanoHostTarget,
+  });
+  if (
+    !target.ok ||
+    !target.status.ready ||
+    input.authority.authoritativeGeneration(target.status.identityId) !==
+      target.status.connectionGeneration
+  )
+    return null;
+  return input.readResidentTurnLimit();
+}
 
 /** Captures exact coordinates before posting to the existing physical Core owner. */
 async function publishRuntimeTarget(db: CoreDb, input: ControlRuntimeTargetInput) {

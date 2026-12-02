@@ -454,7 +454,7 @@ impl Drop for FixtureRoot {
 }
 
 /// Owns one native Core process and reads its bounded observations.
-struct AppPeer {
+pub(crate) struct AppPeer {
     process: Child,
     lines: Lines<BufReader<ChildStdout>>,
     /// Bounds fixture preparation, not the product operation or renewal deadline.
@@ -510,14 +510,26 @@ impl AppPeer {
     }
 
     fn start(core: &Path, root: &Path, port: Option<u16>) -> Self {
+        Self::start_argument(core, root, port.map(|port| port.to_string()))
+    }
+
+    /// Starts the Native listener without a resident Harness for the public pairing witness.
+    pub(crate) fn start_pair(core: &Path, root: &Path) -> Self {
+        let mut peer = Self::start_argument(core, root, Some("runtime-pair".to_owned()));
+        peer.setup_timeout = Duration::from_secs(30);
+        peer
+    }
+
+    /// Starts the same fixture with its selected listener mode.
+    fn start_argument(core: &Path, root: &Path, argument: Option<String>) -> Self {
         let mut command = Command::new("node");
         command
             .arg("--import")
             .arg(core.join("node_modules/tsx/dist/loader.mjs"))
             .arg(core.join("src/test-support/nanohost-app-replacement-peer.ts"))
             .arg(root);
-        if let Some(port) = port {
-            command.arg(port.to_string());
+        if let Some(argument) = argument {
+            command.arg(argument);
         }
         let mut process = command
             .kill_on_drop(true)
@@ -533,7 +545,32 @@ impl AppPeer {
         }
     }
 
-    async fn observation(&mut self, stage: &str) -> Value {
+    /// Sends a command over this fixture's private pipe.
+    pub(crate) async fn command(&mut self, command: &str) {
+        let stdin = self.process.stdin.as_mut().unwrap();
+        stdin.write_all(command.as_bytes()).await.unwrap();
+        stdin.write_all(b"\n").await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    /// Joins the graceful shutdown of this fixture's own Core process.
+    pub(crate) async fn stop(&mut self) {
+        // SAFETY: signal only the child process owned by this fixture.
+        assert_eq!(
+            unsafe { libc::kill(self.process.id().unwrap() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        assert!(
+            tokio::time::timeout(self.setup_timeout, self.process.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+
+    /// Reads one bounded observation without logging the private pipe.
+    pub(crate) async fn observation(&mut self, stage: &str) -> Value {
         let line = tokio::time::timeout(self.setup_timeout, self.lines.next_line())
             .await
             .unwrap_or_else(|_| panic!("App observation timed out at {stage}"))

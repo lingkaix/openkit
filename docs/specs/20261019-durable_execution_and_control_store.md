@@ -208,7 +208,7 @@ Unreadable, unsupported, or contradictory Workspace SQLite authority, missing re
 
 ## Implementation Gaps
 
-- Core image acquisition hold exit: the closure issuer must prove the original Epoch fence for all four held states (`t-a8-closure`, after A2 C1).
+- Core image acquisition hold exit: the closure issuer must prove the original Epoch fence for all four held states (`t-a8-closure`, after A2 C1). - #951
 
 - Cross-owner command settlement and kernel input proof - The v0.2.0 receipt protocol, input obligations, work-owner publication gate and scoped release qualification await implementation - #947, #767
 

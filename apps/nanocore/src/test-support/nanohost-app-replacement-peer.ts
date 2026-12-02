@@ -1,5 +1,6 @@
 /** Native Core listener for the idle Harness App replacement regression. */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer, type Http2ServerRequest } from 'node:http2';
 import { createInterface } from 'node:readline';
@@ -28,14 +29,19 @@ import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
-import { openAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import {
+  enrollAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+  reopenAdmittedTestNanoHost,
+} from './admitted-nanohost.js';
 
-const [root, successorPort] = process.argv.slice(2);
+const [root, peerMode] = process.argv.slice(2);
+const pairing = peerMode === 'runtime-pair';
+const successorPort = pairing ? undefined : peerMode;
 assert(root);
 const coreDb = successorPort === undefined ? openCoreDb(root) : openCoreReadDb(root);
-const identityId = 'nanohost-a';
+let identityId = 'nanohost-a';
 const { deploymentId } = readDataRootLayoutMarker(root);
-const nanoHostConfig = { identityId, deploymentId };
 const now = new Date();
 const releaseIdentity = { sourceCommit: 'a'.repeat(40), releaseTag: 'v0.1.0' };
 if (successorPort === undefined) {
@@ -63,7 +69,15 @@ const observeTarget = () => {
   return observed.value;
 };
 let secret: string | undefined;
-if (successorPort === undefined) {
+let tokenId: string | undefined;
+let readPublicTarget: (() => Promise<unknown>) | undefined;
+if (pairing) {
+  const token = await enrollAdmittedTestNanoHost(coreDb, nativeStorage);
+  identityId = token.identityId;
+  tokenId = token.record.tokenId;
+  secret = token.secret;
+  readPublicTarget = token.readRuntimeTarget;
+} else if (successorPort === undefined) {
   const token = await enrollNanoHostTransportIdentity(nativeStorage.value, {
     deploymentId,
     expiresAt: new Date(now.getTime() + 60_000).toISOString(),
@@ -87,7 +101,7 @@ const authority = createNanoHostTransportSessionAuthority();
 const pollCanDispatch = Promise.withResolvers<void>();
 const closeCanPublish = Promise.withResolvers<void>();
 const originalAdmit = authority.admit;
-if (successorPort === undefined) {
+if (successorPort === undefined && !pairing) {
   // Hold the real close publisher until the resident poll observes the shutdown boundary.
   authority.admit = (input) =>
     originalAdmit({
@@ -102,7 +116,7 @@ if (successorPort === undefined) {
 }
 
 const app = new Hono<{ Variables: AuthVariables }>();
-if (successorPort === undefined) {
+if (successorPort === undefined && !pairing) {
   app.use('/api/nanohost/transport/session/readiness', async (context, next) => {
     await next();
     assert.equal(context.res.status, 204);
@@ -123,6 +137,18 @@ if (successorPort === undefined) {
       runtimeTargetId: identityId,
       timestamp: new Date().toISOString(),
     });
+  });
+}
+let pairGeneration = 0;
+if (pairing) {
+  app.use('/api/nanohost/transport/effects/*', async (_context, next) => {
+    // Arrival proves the coordinator received readiness ACK; an empty poll can remain held.
+    const target = observeTarget();
+    if (target?.ready && target.connectionGeneration !== pairGeneration) {
+      pairGeneration = target.connectionGeneration;
+      emit({ runtimePairReady: true, generation: pairGeneration, epoch: target.physicalEpoch });
+    }
+    await next();
   });
 }
 let polls = 0;
@@ -161,7 +187,7 @@ registerNanoHostSessionSemanticRoutes({
   app,
   coreDb,
   dispatch,
-  nanoHostConfig,
+  nanoHostConfig: { identityId, deploymentId },
   nativeStorage,
   nativeHarnessLifecycle: {
     async dispatch(query) {
@@ -191,7 +217,49 @@ const address = server.address();
 assert(address && typeof address !== 'string');
 
 const commands = createInterface({ input: process.stdin });
-commands.on('line', (line) => {
+commands.on('line', async (line) => {
+  if (pairing && line === 'reconnect') {
+    await authority.closeAllPhysicalConnections();
+    return;
+  }
+  if (pairing && line.startsWith('pair ')) {
+    const readRuntimeTarget = readPublicTarget;
+    assert(readRuntimeTarget);
+    const { cli, expected } = JSON.parse(line.slice(5));
+    // The original operator owns all nonce, digest and three-observation joins.
+    const { observeOperatorHost, admitHostObservation } = await import(
+      new URL('../../../../scripts/host-worker-update/host-observation.mjs', import.meta.url).href
+    );
+    const host = await observeOperatorHost('https://runtime-pair.invalid', expected, {
+      call: async (operation: string, input: unknown) => {
+        assert.equal(operation, 'nanohost.runtime-target');
+        assert.deepEqual(input, {});
+        return readRuntimeTarget();
+      },
+      runOperator: async (_target: string, request: { stdin: string; timeoutMs: number }) => {
+        const result = spawnSync(cli, ['inspect'], {
+          input: request.stdin,
+          encoding: 'utf8',
+          timeout: request.timeoutMs,
+          maxBuffer: 16384,
+        });
+        return {
+          exitCode: result.status,
+          signal: result.signal,
+          timedOut: (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT',
+          stdout: result.stdout,
+          stderr: result.stderr,
+        };
+      },
+    });
+    const changed = structuredClone(host);
+    const epoch = changed.inspection.physicalEpoch;
+    changed.inspection.physicalEpoch = epoch.slice(0, -1) + (epoch.endsWith('0') ? '1' : '0');
+    assert.throws(() => admitHostObservation(changed, expected), /Host observation unavailable/);
+    admitHostObservation(host, expected);
+    emit({ runtimePair: true, inspectionEpochOnlyRefused: true, restored: true });
+    return;
+  }
   assert.equal(line, 'publish-close');
   closeCanPublish.resolve();
 });
@@ -210,4 +278,9 @@ process.once('SIGTERM', async () => {
   process.stdin.destroy();
 });
 // The attempt-local credential is available only to the Rust caller's private pipe.
-emit({ port: address.port, deploymentId, secret });
+emit({
+  port: address.port,
+  deploymentId,
+  secret,
+  ...(pairing ? { identityId, tokenId } : {}),
+});

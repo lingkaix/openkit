@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deserialize, serialize } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import { getRequestListener } from '@hono/node-server';
 import type {
   PrepareWorkerEnvironmentRequest,
   WorkerEnvironmentImageDeclaration,
@@ -15,13 +20,33 @@ import {
   EMPTY_BUILD_CONTEXT_DIGEST,
   EMPTY_BUILD_CONTEXT_REF,
 } from '@openkit/config-schema';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Hono } from 'hono';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { settlePreparedNanoHostImage } from '../app.js';
 import type { Actor } from '../auth/identity.js';
+import type { AuthVariables } from '../auth/middleware.js';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
 import { FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
+import * as journalOwner from '../runtime/core-journal-owner.js';
+import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
 import { commandInputHash, IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
-import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
+import {
+  createNanoHostSessionDispatch,
+  registerNanoHostSessionEffectRoutes,
+} from '../runtime/nanohost-session-dispatch.js';
+import {
+  createWorkerEnvironmentRuntimeEffects,
+  type WorkerEnvironmentRuntimeEffects,
+} from '../runtime/worker-environment-runtime-effects.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
 import { createWorkerEnvironmentOperationImplementations } from './worker-environment-operation-implementations.js';
 import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
@@ -131,7 +156,7 @@ async function createFixture() {
     inspectStorage: vi.fn(),
     prepareImage: vi.fn(async (input) => {
       order.push('prepare');
-      if (!input.authorize()) throw new Error('authorization lost');
+      if (input.authorize().kind !== 'valid') throw new Error('authorization lost');
       return {
         imageDigest,
         environmentDefaults: {
@@ -193,6 +218,7 @@ async function createFixture() {
 
   return {
     configuration,
+    coreDb,
     createService,
     dataRoot,
     order,
@@ -478,7 +504,7 @@ describe('Worker environment preparation', () => {
   it('refuses B publication when administrator or private-home authority is revoked', async () => {
     const fixture = await createFixture();
     vi.mocked(fixture.runtimeEffects.prepareImage).mockImplementationOnce(async (input) => {
-      expect(input.authorize()).toBe(true);
+      expect(input.authorize().kind).toBe('valid');
       fixture.state.administrator = false;
       return {
         imageDigest,
@@ -525,7 +551,7 @@ describe('Worker environment preparation', () => {
       },
     };
     vi.mocked(fixture.runtimeEffects.prepareImage).mockImplementationOnce(async (input) => {
-      expect(input.authorize()).toBe(true);
+      expect(input.authorize().kind).toBe('valid');
       fixture.state.affectedRevision = 8;
       return {
         imageDigest,
@@ -830,3 +856,675 @@ describe('E7 environment refusal native evidence', () => {
     }
   );
 });
+
+const operationalImageCases = [
+  'healthy',
+  'callbackException',
+  'journalRecovery',
+  'journalRetry',
+  'journalCleanControl',
+] as const;
+
+const imageBoundaryCases = [
+  'retirementRetry',
+  'retirementClean',
+  'retirementProducer',
+  'retirementRecovery',
+  'buildExposureRetry',
+  'queuedSnapshot',
+  'queuedSnapshotControl',
+  'queuedCustomRecord',
+  'queuedCallbackReceivers',
+  'queuedAndDirectRecordRefusal',
+  'retirementPollRetry',
+  'retirementClose',
+  'retirementEarlyTimer',
+] as const;
+
+const dataRecordCases = [
+  'recordNullControl',
+  'recordPlainControl',
+  'recordForeignControl',
+  'recordNodeControl',
+  'recordDictionary',
+  'recordBorrowedConstructor',
+  'recordClass',
+  'recordNested',
+] as const;
+
+for (const [title, cases] of [
+  ['r2d preparation reader outage across image poll', ['healthy', 'administrator', 'privateHome']],
+  ['review r2e operational image', operationalImageCases],
+  ['review r2i image boundary', imageBoundaryCases],
+  ['review r2k data records', dataRecordCases],
+] as const) {
+  it.each(cases)(`${title}: %s`, async (failure) => {
+    const original = await createFixture();
+    const { coreDb, dataRoot } = original;
+    const storage = await openAdmittedTestNanoHost(coreDb);
+    const authority = createNanoHostTransportSessionAuthority();
+    const target = {
+      coreDb,
+      deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+      identityId: 'fixture',
+      targetId: 'fixture',
+      nativeStorage: storage.value,
+    };
+    const shutdown = new AbortController();
+    const effectHandler = vi.fn(async () => ({ digest: imageDigest }));
+    const dispatch = createNanoHostSessionDispatch({
+      coreDb,
+      sessionAuthority: authority,
+      settlePreparedImage: (result) => settlePreparedNanoHostImage(coreDb, storage, result),
+      shutdownSignal: shutdown.signal,
+      effectHandler,
+    });
+    onTestFinished(() => dispatch.close?.());
+    const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
+      kind: 'allocate',
+      targetId: target.targetId,
+      identityId: target.identityId,
+      deploymentId: target.deploymentId,
+      observedAt: new Date().toISOString(),
+    });
+    if (allocated.state !== 'ready' || !allocated.value)
+      throw new Error('Fixture RuntimeTarget allocation unavailable.');
+    const app = new Hono<{ Variables: AuthVariables }>();
+    let buildExposureUnavailable = false;
+    registerNanoHostSessionEffectRoutes({
+      app,
+      dispatch,
+      exposureAvailable(entry) {
+        if (buildExposureUnavailable && entry.endsWith('/image.build/input')) {
+          buildExposureUnavailable = false;
+          throw new Error('Temporary exposure read failure.');
+        }
+        return true;
+      },
+    });
+    const listening = getRequestListener(app.fetch);
+    const admitted = Promise.withResolvers<object>();
+    const server = createServer((request, response) => {
+      if (request.url === '/') {
+        admitted.resolve(readNanoHostPhysicalConnectionContext(request)!);
+        response.end();
+      } else {
+        void listening(request, response);
+      }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Fixture failed to listen.');
+    const client = connect(`http://127.0.0.1:${address.port}`);
+    onTestFinished(async () => {
+      client.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const probe = client.request({ ':path': '/' });
+    probe.resume();
+    probe.end();
+    const physical = await admitted.promise;
+    authority.admit({
+      physicalConnection: physical,
+      identityId: target.identityId,
+      connectionGeneration: allocated.value.connectionGeneration,
+    });
+    await dispatch.readiness!(
+      physical,
+      Buffer.from(
+        JSON.stringify({
+          physicalEpoch: testEntityId('hepoch', 'r2d-image'),
+          providerGatewayRef: `sha256:${'a'.repeat(64)}`,
+          providerWorkspace: 'default',
+          providerMappingVersion: 1,
+          createPrincipalRef: `sha256:${'b'.repeat(64)}`,
+        })
+      ),
+      target
+    );
+
+    const post = async (path: string, headers?: Record<string, string>) => {
+      const stream = client.request({
+        ':method': 'POST',
+        ':path': `/api/nanohost/transport/effects/${path}`,
+        ...headers,
+      });
+      const response = once(stream, 'response');
+      stream.end('{}');
+      const [received] = await response;
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      return { status: received[':status'], body: Buffer.concat(chunks) };
+    };
+    const poll = async () => {
+      const { status, body } = await post('image.acquire');
+      return {
+        status,
+        requestId: status === 200 ? JSON.parse(body.toString()).requestId : undefined,
+      };
+    };
+    const requestId = 'c'.repeat(64);
+    if (failure === 'buildExposureRetry') {
+      const dockerfile = 'FROM scratch\n';
+      void dispatch
+        .effect({
+          kind: 'image.build',
+          requestId,
+          input: {
+            dockerfile,
+            dockerfileDigest: sha256(dockerfile),
+            contextDigest: EMPTY_BUILD_CONTEXT_DIGEST,
+          },
+          beforeDelivery: () => () => {},
+        })
+        .catch(() => undefined);
+      expect((await post('image.build')).status).toBe(200);
+      const headers = { 'content-type': 'application/json', 'x-openkit-request-id': requestId };
+      buildExposureUnavailable = true;
+      const unavailable = await post('image.build/input', headers);
+      const recovered = await post('image.build/input', headers);
+      const duplicate = await post('image.build/input', headers);
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.body.includes(dockerfile)).toBe(false);
+      expect(recovered).toEqual({ status: 200, body: Buffer.from(dockerfile) });
+      expect(duplicate.status).toBe(409);
+      expect(duplicate.body.includes(dockerfile)).toBe(false);
+      await dispatch.result(physical, 'image.build', { requestId, digest: imageDigest });
+      return;
+    }
+
+    if (
+      failure.startsWith('queued') ||
+      failure.startsWith('retirement') ||
+      failure.startsWith('record')
+    ) {
+      const publish = journalOwner.publishCoreJournal;
+      const actor = { kind: 'user' as const, id: testEntityId('usr', 'r2i-original') };
+      let refuse = false;
+      const effect = {
+        kind: 'image.acquire' as const,
+        requestId,
+        input: { imageReference: 'example:original' },
+        imageSettlement: {
+          authoredArtifactId: testEntityId('ar', 'r2i-image'),
+          authoredArtifactVersion: 1 as const,
+          authoredContentDigest: sha256('candidate'),
+          inputDigest: sha256('image'),
+        },
+        imageExecution: {
+          actor,
+          workId: 'r2i-work',
+          authorize: () =>
+            refuse
+              ? { kind: 'invalid' as const, error: new Error('Original image authority ended.') }
+              : { kind: 'valid' as const, value: undefined },
+        },
+      };
+      if (failure.startsWith('record')) {
+        const constructorRead = vi.fn(() => Object);
+        const dictionary = Object.create(null);
+        if (failure === 'recordBorrowedConstructor') dictionary.constructor = Object;
+        else Object.defineProperty(dictionary, 'constructor', { get: constructorRead });
+        class Candidate {
+          constructor(data: typeof effect.imageSettlement) {
+            Object.assign(this, data);
+          }
+        }
+        const prepared = effect.imageSettlement;
+        const candidate =
+          failure === 'recordNullControl'
+            ? Object.assign(Object.create(null), prepared)
+            : failure === 'recordPlainControl'
+              ? { ...prepared }
+              : failure === 'recordForeignControl'
+                ? runInNewContext('JSON.parse(value)', { value: JSON.stringify(prepared) })
+                : failure === 'recordNodeControl'
+                  ? deserialize(serialize(prepared))
+                  : failure === 'recordClass'
+                    ? new Candidate(prepared)
+                    : Object.assign(Object.create(dictionary), prepared);
+        const testEffect =
+          failure === 'recordNested'
+            ? { ...effect, input: { imageReference: candidate } }
+            : { ...effect, imageSettlement: candidate };
+        const coldId = 'e'.repeat(64);
+        const recover = () =>
+          dispatch.expectResultOnly!([
+            {
+              kind: 'image.build',
+              requestId: coldId,
+              imageSettlement:
+                failure === 'recordNested' ? { ...prepared, inputDigest: candidate } : candidate,
+            },
+          ]);
+        if (failure.endsWith('Control') && failure !== 'recordForeignControl') {
+          await expect(dispatch.effect(physical, testEffect)).resolves.toEqual({
+            digest: imageDigest,
+          });
+          expect(effectHandler).toHaveBeenCalledTimes(1);
+          const queued = dispatch.effect(testEffect);
+          void queued.catch(() => undefined);
+          await vi.waitFor(async () => expect(await poll()).toEqual({ status: 200, requestId }));
+          await dispatch.result(physical, 'image.acquire', { requestId, digest: imageDigest });
+          await expect(queued).resolves.toMatchObject({ digest: imageDigest });
+          const retained = recover();
+          await dispatch.result(physical, 'image.build', {
+            requestId: coldId,
+            digest: imageDigest,
+          });
+          await expect(retained).resolves.toMatchObject({ result: { digest: imageDigest } });
+        } else {
+          const submit = (call: () => Promise<unknown>) =>
+            Promise.race([
+              Promise.resolve()
+                .then(call)
+                .then(
+                  () => 'accepted',
+                  (error) => error.status
+                ),
+              new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+            ]);
+          const actual = await Promise.all([
+            submit(() => dispatch.effect(physical, testEffect)),
+            submit(() => dispatch.effect(testEffect)),
+            submit(recover),
+          ]);
+          expect(actual).toEqual([400, 400, 400]);
+          expect(effectHandler).toHaveBeenCalledTimes(0);
+          expect(await post('image.acquire')).toEqual({ status: 204, body: Buffer.alloc(0) });
+          expect(
+            coreDb.sqlite
+              .prepare(
+                `SELECT 1 FROM control_execution_steps WHERE json_extract(control_json, '$.workId') = ?`
+              )
+              .get('r2i-work')
+          ).toBeUndefined();
+        }
+        expect(constructorRead).toHaveBeenCalledTimes(0);
+        return;
+      }
+      if (failure === 'queuedAndDirectRecordRefusal') {
+        const candidate = Object.setPrototypeOf(effect.imageSettlement, { inherited: true });
+        const status = async (submit: () => Promise<unknown>) =>
+          Promise.race([
+            Promise.resolve()
+              .then(submit)
+              .then(
+                () => 200,
+                (error) => error.status
+              ),
+            new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+          ]);
+        const readiness = await Promise.all([
+          status(() => dispatch.effect(physical, effect)),
+          status(() => dispatch.effect(effect)),
+          status(() =>
+            dispatch.expectResultOnly!([
+              { kind: 'image.acquire', requestId, imageSettlement: candidate },
+            ])
+          ),
+        ]);
+        expect(readiness).toEqual([400, 400, 400]);
+        expect(await post('image.acquire')).toEqual({ status: 204, body: Buffer.alloc(0) });
+        return;
+      }
+      if (failure === 'queuedCallbackReceivers') {
+        const provenance = {
+          ...effect.imageExecution,
+          checks: 0,
+          authorize() {
+            expect(this).toBe(provenance);
+            this.checks++;
+            return { kind: 'valid' as const, value: undefined };
+          },
+        };
+        const request = {
+          ...effect,
+          imageExecution: provenance,
+          preparations: 0,
+          results: [] as unknown[],
+          beforeDelivery() {
+            expect(this).toBe(request);
+            this.preparations++;
+            return () => {};
+          },
+          async consumeResult(result: Readonly<Record<string, unknown>>) {
+            expect(this).toBe(request);
+            this.results.push(result);
+          },
+        };
+        const result = dispatch.effect(request);
+        void result.catch(() => undefined);
+        await vi.waitFor(async () => expect(await poll()).toEqual({ status: 200, requestId }));
+        await dispatch.result(physical, 'image.acquire', { requestId, digest: imageDigest });
+        await expect(result).resolves.toMatchObject({ digest: imageDigest });
+        expect(provenance.checks).toBe(3);
+        expect(request.preparations).toBe(1);
+        expect(request.results).toEqual([{ digest: imageDigest }]);
+        return;
+      }
+      if (failure === 'queuedCustomRecord') {
+        Object.setPrototypeOf(effect.input, { inherited: true });
+        const disposition = await Promise.race([
+          dispatch.effect(effect).catch((error: unknown) => error),
+          new Promise((resolve) => setImmediate(() => resolve('pending'))),
+        ]);
+        expect(disposition).toMatchObject({ status: 400 });
+        return;
+      }
+      if (failure === 'queuedSnapshot' || failure === 'queuedSnapshotControl') {
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const acknowledgement = vi.spyOn(storage.value.owner, 'afterWorkerControlAcknowledgement');
+        acknowledgement.mockImplementationOnce(async (read) => {
+          entered.resolve();
+          await release.promise;
+          return read();
+        });
+        const settled = dispatch.effect(effect);
+        void settled.catch(() => undefined);
+        await entered.promise;
+        const originalActor = { ...actor };
+        const originalCandidate = { ...effect.imageSettlement };
+        if (failure === 'queuedSnapshot') {
+          effect.input.imageReference = 'example:replacement';
+          Reflect.set(effect.imageSettlement, 'authoredArtifactVersion', 2);
+          actor.id = testEntityId('usr', 'r2i-replacement');
+        }
+        release.resolve();
+        acknowledgement.mockRestore();
+        const queued = await vi.waitFor(async () => {
+          const response = await post('image.acquire');
+          expect(response.status).toBe(200);
+          return JSON.parse(response.body.toString());
+        });
+        expect(queued).toMatchObject({ requestId, imageReference: 'example:original' });
+        const intent = coreDb.sqlite
+          .prepare(
+            `SELECT control_json FROM control_execution_steps WHERE json_extract(control_json, '$.workId') = ?`
+          )
+          .get('r2i-work') as {
+          control_json: string;
+        };
+        expect(JSON.parse(intent.control_json).actor).toEqual(originalActor);
+        await dispatch.result(physical, 'image.acquire', { requestId, digest: imageDigest });
+        await expect(settled).resolves.toMatchObject({ digest: imageDigest });
+        const retained = await dispatch.expectResultOnly!([
+          { kind: 'image.acquire', requestId, imageSettlement: originalCandidate },
+        ]);
+        expect(retained.result).toMatchObject({ digest: imageDigest });
+        return;
+      }
+
+      const firstFailure = Promise.withResolvers<void>();
+      let abandonWrites = 0;
+      const writer = vi
+        .spyOn(journalOwner, 'publishCoreJournal')
+        .mockImplementation(async (...args) => {
+          if (
+            args[1].kind === 'image-abandon' &&
+            ++abandonWrites === 1 &&
+            failure !== 'retirementClean' &&
+            failure !== 'retirementEarlyTimer'
+          ) {
+            firstFailure.resolve();
+            throw new Error('Temporary journal failure.');
+          }
+          return publish(...args);
+        });
+      onTestFinished(() => writer.mockRestore());
+      const scheduled = Promise.withResolvers<() => void>();
+      const rescheduled = Promise.withResolvers<{ delay: number; fire: () => void }>();
+      let captureReschedule = false;
+      const schedule = globalThis.setTimeout;
+      const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+        callback,
+        delay,
+        ...args
+      ) => {
+        const timer = schedule(callback, delay, ...args);
+        const fire = () => {
+          clearTimeout(timer);
+          callback(...args);
+        };
+        if (captureReschedule && delay !== undefined) {
+          rescheduled.resolve({ delay, fire });
+        } else if (delay && delay > 850_000 && delay <= 900_000) {
+          scheduled.resolve(fire);
+        }
+        return timer;
+      }) as typeof setTimeout);
+      onTestFinished(() => timers.mockRestore());
+      let originalRejected = false;
+      const pollRetirement = failure === 'retirementPollRetry' || failure === 'retirementClose';
+      const originalWaiter = dispatch.effect(effect).catch(() => {
+        originalRejected = true;
+      });
+      const deadline = await scheduled.promise;
+      if (pollRetirement) {
+        timers.mockRestore();
+        refuse = true;
+        expect((await poll()).status).toBe(503);
+        expect(abandonWrites).toBe(1);
+        if (failure === 'retirementClose') {
+          shutdown.abort();
+          await originalWaiter;
+          await new Promise<void>((resolve) => schedule(resolve, 250));
+          expect(abandonWrites).toBe(1);
+          expect((await post('image.acquire')).status).toBe(503);
+          return;
+        }
+      } else if (failure === 'retirementEarlyTimer') {
+        const row = coreDb.sqlite
+          .prepare(
+            `SELECT json_extract(control_json, '$.deadlineUnixNano') AS deadline FROM control_execution_steps WHERE json_extract(control_json, '$.workId') = ?`
+          )
+          .get('r2i-work') as { deadline: string };
+        const expiry = Number(BigInt(row.deadline) / 1_000_000n);
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(expiry - 1);
+        try {
+          captureReschedule = true;
+          deadline();
+          const retry = await Promise.race([
+            rescheduled.promise,
+            new Promise<null>((resolve) => setImmediate(() => resolve(null))),
+          ]);
+          expect(retry?.delay).toBe(1);
+          expect(abandonWrites).toBe(0);
+          timers.mockRestore();
+          clock.mockReturnValue(expiry);
+          retry!.fire();
+        } finally {
+          clock.mockRestore();
+        }
+      } else {
+        timers.mockRestore();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 900_001);
+        try {
+          deadline();
+        } finally {
+          clock.mockRestore();
+        }
+      }
+      const nextRequest = 'd'.repeat(64);
+      const nextEffect = () =>
+        dispatch.effect({
+          kind: 'image.acquire',
+          requestId: nextRequest,
+          input: { imageReference: 'example:next' },
+          beforeDelivery: () => () => {},
+        });
+      if (failure === 'retirementProducer' || failure === 'retirementRecovery') {
+        await firstFailure.promise;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (failure === 'retirementRecovery') {
+          const next = dispatch.expectResultOnly!([
+            { kind: 'image.acquire', requestId: nextRequest },
+          ]);
+          void next.catch(() => undefined);
+          await vi.waitFor(() => expect(originalRejected).toBe(true));
+          await dispatch.result(physical, 'image.acquire', {
+            requestId: nextRequest,
+            digest: imageDigest,
+          });
+          await expect(next).resolves.toMatchObject({ result: { digest: imageDigest } });
+          return;
+        }
+        const next = nextEffect();
+        void next.catch(() => undefined);
+        await vi.waitFor(() => expect(originalRejected).toBe(true));
+      } else {
+        await vi.waitFor(() => expect(originalRejected).toBe(true), { timeout: 1_500 });
+        await originalWaiter;
+        expect(abandonWrites).toBe(
+          failure === 'retirementClean' || failure === 'retirementEarlyTimer' ? 1 : 2
+        );
+        void nextEffect().catch(() => undefined);
+      }
+      expect(await poll()).toEqual({ status: 200, requestId: nextRequest });
+      await dispatch.result(physical, 'image.acquire', {
+        requestId: nextRequest,
+        digest: imageDigest,
+      });
+      return;
+    }
+
+    const effects = createWorkerEnvironmentRuntimeEffects(dispatch, TEST_WORKER_RELEASE_IDENTITY);
+    const afterJournal = Promise.withResolvers<void>();
+    let arm = false;
+    let outages = 0;
+    if (failure === 'administrator' || failure === 'privateHome') {
+      Object.defineProperty(original.state, failure, {
+        get() {
+          if (arm) {
+            arm = false;
+            outages += 1;
+            throw new Error('temporary reader failure');
+          }
+          return true;
+        },
+      });
+    }
+    const retire =
+      failure === 'journalRecovery' ||
+      failure === 'journalRetry' ||
+      failure === 'journalCleanControl';
+    const publish = journalOwner.publishCoreJournal;
+    type Abandon = Extract<Parameters<typeof publish>[1], { kind: 'image-abandon' }>;
+    let refusedCleanup: Abandon | undefined;
+    let journalWrites = 0;
+    if (retire) {
+      const writer = vi
+        .spyOn(journalOwner, 'publishCoreJournal')
+        .mockImplementation(async (...args) => {
+          const input = args[1];
+          if (input.kind === 'image-abandon') {
+            journalWrites += 1;
+            if (failure !== 'journalCleanControl' && !refusedCleanup) {
+              refusedCleanup = input;
+              throw Object.assign(new Error('journal unavailable'), { status: 503 });
+            }
+          }
+          return publish(...args);
+        });
+      onTestFinished(() => writer.mockRestore());
+    }
+    vi.mocked(original.runtimeEffects.prepareImage).mockImplementationOnce((request) => {
+      let reads = 0;
+      return effects.prepareImage({
+        ...request,
+        authorize: () => {
+          if (arm && (failure === 'callbackException' || retire)) {
+            arm = false;
+            outages += 1;
+            if (failure === 'callbackException') throw new Error('temporary reader failure');
+            original.state.privateHome = false;
+          }
+          const result = request.authorize();
+          if (++reads === 3) afterJournal.resolve();
+          return result;
+        },
+      });
+    });
+    let waiter = 'pending';
+    const result = original
+      .createService()
+      .prepare({ actor }, prepareRequest(original.thread.id, original.configuration))
+      .then(
+        () => {
+          waiter = 'settled';
+        },
+        () => {
+          waiter = 'rejected';
+        }
+      );
+    await Promise.race([
+      afterJournal.promise,
+      result.then(() => {
+        throw new Error('Preparation ended before first carriage.');
+      }),
+    ]);
+    arm = failure !== 'healthy';
+    const first = await poll();
+    if (retire) {
+      if (failure === 'journalRecovery') {
+        expect(refusedCleanup?.accepted).toBe(false);
+        await publish(coreDb, refusedCleanup!);
+        expect(readExecutionJournalInvocation(coreDb, refusedCleanup!.ref).state).not.toBe(
+          'intent'
+        );
+      }
+      const recovered = await poll();
+      const nextRequest = 'c'.repeat(64);
+      const nextWaiter = dispatch.effect({
+        kind: 'image.acquire',
+        input: { imageReference: 'example:latest' },
+        requestId: nextRequest,
+        beforeDelivery: () => () => {},
+      });
+      const nextState = nextWaiter.then(
+        () => 'settled',
+        () => 'rejected'
+      );
+      const next = await poll();
+      const nextDisposition = await Promise.race([
+        nextState,
+        new Promise((resolve) => setImmediate(() => resolve('pending'))),
+      ]);
+      await Promise.race([result, new Promise((resolve) => setTimeout(resolve, 250))]);
+      expect([
+        first.status,
+        recovered.status,
+        next.status,
+        next.requestId,
+        nextDisposition,
+        waiter,
+        journalWrites,
+      ]).toEqual([
+        failure === 'journalCleanControl' ? 204 : 503,
+        204,
+        200,
+        nextRequest,
+        'pending',
+        'rejected',
+        failure === 'journalRetry' ? 2 : 1,
+      ]);
+      return;
+    }
+    const second = await poll();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect([
+      first.status,
+      Boolean(first.requestId),
+      second.status,
+      Boolean(second.requestId),
+      waiter,
+      outages,
+    ]).toEqual(
+      failure === 'healthy'
+        ? [200, true, 204, false, 'pending', 0]
+        : [503, false, 200, true, 'pending', 1]
+    );
+  });
+}

@@ -14,6 +14,8 @@ pub(crate) struct StaticProviderBinding {
     pub(crate) provider_name: String,
     pub(crate) deployment: String,
     pub(crate) workspace: String,
+    /// Original Gateway workspace from the live Sandbox binding, separate from the Core namespace.
+    pub(crate) provider_workspace: Option<String>,
     pub(crate) grant: String,
     pub(crate) base_policy: SandboxPolicy,
     pub(crate) expires_at_ms: Option<i64>,
@@ -143,6 +145,7 @@ pub(crate) fn prepare_static_binding(
         provider_name: format!("oki-{deployment}-{workspace}-{grant}"),
         deployment,
         workspace,
+        provider_workspace: None,
         grant,
         base_policy,
         expires_at_ms,

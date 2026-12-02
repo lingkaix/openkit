@@ -476,6 +476,9 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
       deploymentId: testEntityId('dep', 'deployment-test'),
       identityId: 'nanohost-test',
     };
+    // This projection test treats the registered Host as a premise, not issuance evidence.
+    const hostId = testEntityId('host', 'runtime-target-public-host');
+    expect(hostId).not.toBe(config.identityId);
     expect(
       readConfiguredNanoHostRuntimeTargetStatus({
         coreDb: undefined,
@@ -506,6 +509,7 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
 
     const allocated = await allocateTarget(owner, {
       ...config,
+      identityId: hostId,
       observedAt: '2026-08-10T00:00:00.000Z',
       targetId: config.identityId,
     });
@@ -521,7 +525,7 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
         connectionGeneration: allocated.connectionGeneration,
         deploymentId: config.deploymentId,
         freshEmpty: false,
-        identityId: config.identityId,
+        identityId: hostId,
         observedAt: '2026-08-10T00:00:00.000Z',
         physicalEpoch: null,
         predecessorFenced: false,
@@ -549,7 +553,7 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
         connectionGeneration: allocated.connectionGeneration,
         deploymentId: config.deploymentId,
         freshEmpty: true,
-        identityId: config.identityId,
+        identityId: hostId,
         observedAt: '2026-08-10T00:00:01.000Z',
         physicalEpoch: physicalEpochA,
         predecessorFenced: true,
@@ -558,6 +562,16 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
     });
     expect(JSON.stringify(ready)).toContain('physicalEpoch');
     expect(JSON.stringify(ready)).toContain(physicalEpochA);
+    const original = readNanoHostTarget(config.identityId);
+    if (original.state !== 'ready' || !original.value) throw new Error('Expected stored target');
+    const stored = original.value;
+    expect(
+      readConfiguredNanoHostRuntimeTargetStatus({
+        readNanoHostTarget: () => ({ ...original, value: { ...stored, targetId: 'wrong-target' } }),
+        mode: 'server',
+        nanoHostConfig: config,
+      })
+    ).toMatchObject({ ok: false, code: 'nanohost_runtime_target_not_found', httpStatus: 404 });
 
     owner.setup((sqlite) =>
       sqlite

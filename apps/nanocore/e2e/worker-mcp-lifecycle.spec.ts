@@ -193,7 +193,7 @@ async function runPublicWorkerMcpLifecycle() {
       callFile,
       'Public Worker MCP lifecycle'
     );
-    await publicOperation(
+    const registration = await publicOperation<{ identityId: string; deploymentId: string }>(
       app,
       'nanohost.enroll',
       {
@@ -207,9 +207,18 @@ async function runPublicWorkerMcpLifecycle() {
     const firstPeer = await connectWorkerPeer({
       port: nanoHostPort,
       secret: nanoHostSecret,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     });
     h2 = firstPeer.h2;
+    const initialTarget = NanoHostRuntimeTargetStatusResponseSchema.parse(
+      await publicOperation(app, 'nanohost.runtime-target', {})
+    );
+    assert.notEqual(registration.identityId, 'nanohost-worker-mcp-smoke');
+    assert.equal(initialTarget.identityId, registration.identityId);
+    assert.equal(initialTarget.identityId, firstPeer.identityId);
+    assert.equal(initialTarget.deploymentId, registration.deploymentId);
+    assert.equal(initialTarget.connectionGeneration, firstPeer.connectionGeneration);
+    assert.equal(initialTarget.physicalEpoch, 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa');
     ({ build: workerReleaseIdentity } = await publicOperation<{ build: unknown }>(
       app,
       'diagnostics.app',
@@ -272,7 +281,7 @@ async function runPublicWorkerMcpLifecycle() {
     const secondPeer = await connectWorkerPeer({
       port: nanoHostPort,
       secret: nanoHostSecret,
-      physicalEpoch: 'b'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
       async pollDuringAdmission() {
         await waitForHeldWorkerAcknowledgement(fixtureRoot, 'restart-admit');
         const [samples, credentials, enrollment, diagnostics] = await Promise.all([
@@ -430,11 +439,23 @@ async function connectWorkerPeer(input: {
       h2,
       'POST',
       '/api/nanohost/transport/session/readiness',
-      JSON.stringify({ physicalEpoch: input.physicalEpoch }),
+      JSON.stringify({
+        physicalEpoch: input.physicalEpoch,
+        providerGatewayRef: `sha256:${'a'.repeat(64)}`,
+        providerWorkspace: 'default',
+        providerMappingVersion: 1,
+        createPrincipalRef: `sha256:${'b'.repeat(64)}`,
+      }),
       { 'content-type': 'application/json' }
     );
     assert.equal(readiness.status, 204, responseFailure('NanoHost readiness', readiness));
-    return { h2, closed: h2Closed };
+    const binding = pickJson(admission, ['identityId', 'connectionGeneration']);
+    return {
+      h2,
+      closed: h2Closed,
+      identityId: binding.identityId,
+      connectionGeneration: binding.connectionGeneration,
+    };
   } catch (error) {
     h2.destroy();
     throw error;

@@ -3601,9 +3601,13 @@ struct RegistryFixture {
 #[cfg(test)]
 static REGISTRY_FIXTURE: std::sync::Mutex<Option<RegistryFixture>> = std::sync::Mutex::new(None);
 
+/// Held by every test that installs the process-wide registry fixture: installation and cleanup must not overlap.
+#[cfg(test)]
+pub(crate) static REGISTRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Installs manifest and blob bytes for one acquisition test.
 #[cfg(test)]
-fn install_registry_fixture(
+pub(crate) fn install_registry_fixture(
     manifests: BTreeMap<String, Vec<u8>>,
     blobs: BTreeMap<String, Vec<u8>>,
 ) {
@@ -3615,11 +3619,19 @@ fn install_registry_fixture(
     });
 }
 
-/// Removes the acquisition test registry.
+/// Removes the acquisition test registry and a pause that no download consumed.
 #[cfg(test)]
-fn clear_registry_fixture() {
+pub(crate) fn clear_registry_fixture() {
     *REGISTRY_FIXTURE.lock().expect("registry fixture lock") = None;
+    *REGISTRY_BLOB_PAUSE.lock().expect("registry pause lock") = None;
 }
+
+/// Runs once, on the acquiring thread, before the fixture serves its next blob.
+///
+/// A test uses it to act while an acquisition is in flight: after its registry contact and before its publication in the Image Store.
+#[cfg(test)]
+pub(crate) static REGISTRY_BLOB_PAUSE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(test)]
 /// Reports how many blob bodies the fixture has served.
@@ -3671,6 +3683,13 @@ fn fixture_manifest(digest: &str) -> Result<Vec<u8>, AcquisitionError> {
 
 #[cfg(test)]
 fn fixture_blob(digest: &str, expected_size: u64) -> Result<Vec<u8>, AcquisitionError> {
+    let pause = REGISTRY_BLOB_PAUSE
+        .lock()
+        .expect("registry pause lock")
+        .take();
+    if let Some(pause) = pause {
+        pause();
+    }
     let mut fixture_lock = REGISTRY_FIXTURE.lock().expect("registry fixture lock");
     let fixture = fixture_lock
         .as_mut()
@@ -3711,9 +3730,9 @@ mod tests {
     use super::{
         AcquisitionError, AcquisitionTrigger, BUILD_MAX_OUTPUT_BYTES, BUILD_MAX_TIME,
         BuildCapabilities, BuildDefinition, BuildPlan, ImageEffectEvidence, ImageEffectRequest,
-        RegistryAcquisition, acquisition_error_for_store, archived_layout_digest,
-        clear_registry_fixture, install_registry_fixture, retained_store_read,
-        select_host_platform_manifest, stage_registry_layout,
+        REGISTRY_TEST_LOCK, RegistryAcquisition, acquisition_error_for_store,
+        archived_layout_digest, clear_registry_fixture, install_registry_fixture,
+        retained_store_read, select_host_platform_manifest, stage_registry_layout,
     };
     #[cfg(target_os = "linux")]
     use super::{
@@ -3725,8 +3744,6 @@ mod tests {
     use crate::image_store::{ImageStore, StoreLineage};
 
     static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(0);
-    // Fixture installation and cleanup must not overlap between acquisition tests.
-    static REGISTRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     const EMPTY_CONTEXT_REF: &str = "build-context://empty/v1";
     const EMPTY_CONTEXT_DIGEST: &str =
         "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

@@ -402,7 +402,7 @@ export function getNanoHostRuntimeTarget(
 /**
  * Reads the startup-configured NanoHost RuntimeTarget as the redacted readiness observation shared by the canonical JSON operation and internal administration Tool.
  *
- * @param input Startup mode, configured identity, and selected NanoHost reader.
+ * @param input Startup mode, configured target key and deployment, and selected NanoHost reader.
  * @returns Ready or unready status fields, or the configured observation's missing, configuration, storage or server-mode failure.
  */
 export function readConfiguredNanoHostRuntimeTargetStatus(input: {
@@ -442,7 +442,7 @@ export function readConfiguredNanoHostRuntimeTargetStatus(input: {
     : getNanoHostRuntimeTarget(input.coreDb!, input.nanoHostConfig.identityId);
   if (
     !target ||
-    target.identityId !== input.nanoHostConfig.identityId ||
+    target.targetId !== input.nanoHostConfig.identityId ||
     target.deploymentId !== input.nanoHostConfig.deploymentId
   ) {
     return {

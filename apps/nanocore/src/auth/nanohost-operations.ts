@@ -322,7 +322,29 @@ export function createNanoHostOperationImplementations({
     return result.value;
   }
 
-  /** Resolves auth lifecycle identity from the registration, never from a configured name. */
+  /** Resolves lifecycle authority from the deployment enrollment. */
+  function readRegisteredNanoHostConfig(
+    storage: AdmittedNanoHostTransportStorage,
+    config: OpenKitNanoHostConfig
+  ): OpenKitNanoHostConfig | undefined {
+    const registrations = readTokenStore(
+      storage,
+      (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ? LIMIT 2'
+          )
+          .all(config.deploymentId) as { identity_id: string }[]
+    );
+    // The current profile accepts one registration. Storage does not select an authority.
+    const registration = registrations[0];
+    if (!registration) return undefined;
+    if (registrations.length > 1 || !isEntityId('host', registration.identity_id))
+      return failure('NanoHost registration binding conflicts.', 'nanohost_binding_conflict', 409);
+    return { ...config, identityId: registration.identity_id };
+  }
+
+  /** Reads configured sinks and resolves enrollment when the Token operation needs it. */
   function requireNanoHostConfig(resolveRegistration = true): OpenKitNanoHostConfig {
     if (!nanoHostConfig?.credentialSlots)
       failure(
@@ -333,20 +355,7 @@ export function createNanoHostOperationImplementations({
     const config = nanoHostConfig as OpenKitNanoHostConfig;
     const storage = administratorTransport?.storage ?? nanoHostEnrollment?.storage;
     if (!resolveRegistration || storage?.state !== 'ready') return config;
-    const registrations = readTokenStore(
-      storage.value,
-      (sqlite) =>
-        sqlite
-          .prepare(
-            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ? LIMIT 2'
-          )
-          .all(config.deploymentId) as { identity_id: string }[]
-    );
-    // The current profile accepts one registration. Storage does not select an authority.
-    const registration = registrations[0];
-    if (registrations.length > 1 || (registration && !isEntityId('host', registration.identity_id)))
-      return failure('NanoHost registration binding conflicts.', 'nanohost_binding_conflict', 409);
-    return registration ? { ...config, identityId: registration.identity_id } : config;
+    return readRegisteredNanoHostConfig(storage.value, config) ?? config;
   }
 
   /** Returns the configured sink for one named slot. */
@@ -857,7 +866,7 @@ export function createNanoHostOperationImplementations({
     'nanohost.decommission': async (_input, context) => {
       const actor = context.actorRef;
       const { storage, writer } = requireNanoHostEnvironment();
-      const config = requireNanoHostConfig();
+      const configured = requireNanoHostConfig(false);
       if (!sessionAuthority) {
         return failure(
           'NanoHost session authority is unavailable.',
@@ -865,6 +874,11 @@ export function createNanoHostOperationImplementations({
           503
         );
       }
+      const config = readRegisteredNanoHostConfig(storage, configured);
+      if (!config)
+        throw new Error(
+          'NanoHost decommission requires the exact active identity and deployment pair.'
+        );
       const snapshot = { deploymentId: config.deploymentId, identityId: config.identityId };
       const admin = { ...publicOperationActor(context) };
       const beforeSubmit = context.recheckAdmission;

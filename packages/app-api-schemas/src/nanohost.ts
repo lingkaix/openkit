@@ -1,4 +1,8 @@
-import { DeploymentIdSchema, NanoHostTransportTokenIdSchema } from '@openkit/protocol';
+import {
+  DeploymentIdSchema,
+  entityIdPattern,
+  NanoHostTransportTokenIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 
 import { addRawSecretIssues } from './raw-secrets.js';
@@ -26,16 +30,24 @@ export const NanoHostRuntimeTargetStatusResponseSchema = z
     identityId: z.string().min(1),
     deploymentId: DeploymentIdSchema,
     connectionGeneration: z.number().int().positive(),
-    physicalEpoch: z
-      .string()
-      .regex(/^[a-f0-9]{64}$/)
-      .nullable(),
+    physicalEpoch: z.string().regex(entityIdPattern('hepoch')).nullable(),
     predecessorFenced: z.boolean(),
     ready: z.boolean(),
     freshEmpty: z.boolean(),
     observedAt: z.string().datetime(),
   })
-  .strict();
+  .strict()
+  .refine((target) => target.ready === (target.physicalEpoch !== null), {
+    message: 'RuntimeTarget readiness and runtime epoch must agree.',
+  })
+  .meta({
+    // Zod refinements are opaque to JSON Schema; keep the wire predicate explicit.
+    // Cross-validator tests bind these declarations to the runtime refinement.
+    anyOf: [
+      { type: 'object', properties: { ready: { const: true }, physicalEpoch: { type: 'string' } } },
+      { type: 'object', properties: { ready: { const: false }, physicalEpoch: { type: 'null' } } },
+    ],
+  });
 
 /**
  * Redacted proof that one named slot received secret and companion writes.
