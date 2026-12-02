@@ -14,17 +14,27 @@ import {
   openNanoHostAgentSessionBinding,
   prepareNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   admitWorkerImageEnvironment,
   insertWorkerImageSettlementInTransaction,
 } from '../runtime/worker-image-settlements-records.js';
+import {
+  activateWorkerStorageAttachment,
+  getWorkerStorageBinding,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-binding-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import {
+  openNanoHostTestOwner,
+  reserveTestNanoHostSandbox,
+} from '../test-support/nanohost-owner.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createAgentNativeEnvironmentService } from './agent-native-environment.js';
@@ -50,6 +60,47 @@ const actor = { kind: 'local' as const, userId: 'usr_00000000-0000-7000-8000-000
 const imageDigest = `sha256:${'d'.repeat(64)}`;
 const values = { DEFAULT: 'image', EMPTY: '', HOME: '/managed/image-home' };
 const defaultsDigest = `sha256:${createHash('sha256').update(canonicalNativeEnvironment(values)).digest('hex')}`;
+
+/** Promotes a reserved original so Harness admission sees a ready Sandbox. */
+function admittingSandboxActivation(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  connectionGeneration: number,
+  sandboxBindingRef: string,
+  now: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now,
+    createSuccess: {
+      original,
+      connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
 
 /** Real Core admission, file revision/CAS and safe reload; no native or image effect. */
 async function fixture() {
@@ -218,26 +269,60 @@ describe('Agent public native environment administration', () => {
       freshEmpty: true,
       ready: true,
     });
-    f.native.setup((sqlite) =>
-      createNanoHostHarnessRuntime(
-        { sqlite },
-        {
-          adapterId: 'pi',
-          adapterVersion: 'test',
-          harnessInstanceId: 'harness-native',
-          harnessBindingRef: 'harness-binding-native',
-          harnessCompatibilityKey: 'a'.repeat(64),
-          sandboxRuntimeId: 'sandbox-native',
-          sandboxBindingRef: 'sandbox-binding-native',
+    const sandboxBindingRef = 'sandbox-binding-native';
+    const sandboxCompatibilityKey = `sha256:${'b'.repeat(64)}`;
+    f.native.setup((sqlite) => {
+      const owner = { sqlite };
+      const admitted = getNanoHostRuntimeTarget(owner, 'target-native');
+      if (!admitted?.physicalEpoch)
+        throw new Error('Native environment fixture has no admitted RuntimeTarget.');
+      const placement = reserveTestNanoHostSandbox(sqlite, {
+        target: admitted,
+        attemptId: testEntityId('attempt', 'native-environment'),
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        threadId: thread.id,
+        agentSessionId: testEntityId('as', 'native-environment'),
+        now,
+        projection: {
+          sandboxBindingRef,
           sandboxIntegrationBindingRef: 'integration-native',
-          sandboxCompatibilityKey: 'b'.repeat(64),
-          originPhysicalEpoch: physicalEpoch,
+          sandboxCompatibilityKey,
           imageDigest,
-          runtimeTargetId: 'target-native',
-          timestamp: now,
-        }
-      )
-    );
+          environmentClass: 'fixture',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      });
+      const stored = getWorkerStorageBinding(owner, { storageRef: placement.storageRef });
+      if (!stored)
+        throw new Error('Native environment fixture reservation has no storage binding.');
+      activateWorkerStorageAttachment(
+        owner,
+        admittingSandboxActivation(
+          placement,
+          stored,
+          admitted.connectionGeneration,
+          sandboxBindingRef,
+          now
+        )
+      );
+      createNanoHostHarnessRuntime(owner, {
+        adapterId: 'pi',
+        adapterVersion: 'test',
+        harnessInstanceId: 'harness-native',
+        harnessBindingRef: 'harness-binding-native',
+        harnessCompatibilityKey: 'a'.repeat(64),
+        sandboxRuntimeId: placement.sandboxRuntimeId,
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef: 'integration-native',
+        sandboxCompatibilityKey,
+        originPhysicalEpoch: physicalEpoch,
+        imageDigest,
+        runtimeTargetId: 'target-native',
+        timestamp: now,
+      });
+    });
     const environment = f.service.view(actor, f.fileId).desired;
     expect(() =>
       f.native.setup((sqlite) =>

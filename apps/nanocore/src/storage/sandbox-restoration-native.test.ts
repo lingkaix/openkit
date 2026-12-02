@@ -14,7 +14,13 @@ import {
   restoreNanoHostSandboxAdmissionIfSafe,
 } from '../runtime/nanohost-harness.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
-import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
+import {
+  activateWorkerStorageAttachment,
+  createAndReserveWorkerStorageAttachment,
+  getWorkerStoragePlacement,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-bindings.js';
 import { recordWorkspaceCaptureRecovery } from '../runtime/workspace-reconciliation-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
@@ -29,22 +35,59 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from './control-store-worker-client.js';
+import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, type WorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
-import { nativeProductScope } from './workspace-file-records.js';
 
 const roots: string[] = [];
 const handles: (CoreDb | WorkspaceDb)[] = [];
 const timestamp = '2098-08-21T00:00:00.000Z';
 const physicalEpoch = testEntityId('hepoch', 'epoch-e');
-const sandboxRuntimeId = 'restore-sandbox';
 const sandboxBindingRef = 'restore-sandbox-binding';
 const compatibility = 'a'.repeat(64);
+const sandboxCompatibilityKey = `sha256:${compatibility}`;
+const imageDigest = `sha256:${'f'.repeat(64)}`;
+
+/** Promotes the reserved original to the admitting Sandbox state the Harness writer requires. */
+function residentActivation(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  connectionGeneration: number,
+  sandboxBindingRef: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now: timestamp,
+    createSuccess: {
+      original,
+      connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
 
 afterEach(async () => {
   await shutdownControlStoreWorkerClient();
@@ -137,53 +180,68 @@ async function fixture(capture = false, drain = true, idle = false) {
   const workspace = openWorkspaceDb(root, workspaceId);
   handles.push(workspace);
   applyScopedMigrations(workspace);
-  if (capture) {
-    const scope = nativeProductScope(root, { kind: 'workspace', workspaceId });
-    await getControlStoreWorkerClient().open({
-      database: `workspace:${scope.path}`,
-      path: scope.path,
-      dataRoot: root,
-      create: false,
-      initialize: 'workspace',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    const layout = {
-      family: null,
-      version: null,
-      uid: 1000,
-      gid: 1000,
-      workingDirectory: '/workspace',
-      platform: { architecture: 'arm64', os: 'linux' },
-      targets: [{ target: '/workspace' }],
-    };
-    const authorizeContributor: NonNullable<
-      Parameters<typeof createAndReserveWorkerStorageAttachment>[2]
-    >['authorizeContributor'] = (contributor) =>
-      contributor.workspaceId === workspaceId && contributor.responsibleUserId === ownerUserId;
-    const reserved = await createAndReserveWorkerStorageAttachment(
-      db,
-      {
-        deploymentId: target.deploymentId,
-        runtimeTargetId: target.targetId,
-        agentSessionId,
-        workspaceId,
-        threadId,
-        responsibleUserId: ownerUserId,
-        purpose: 'work',
-        layout,
-        now: timestamp,
-        authorizeContributor,
+  const layout = {
+    family: null,
+    version: null,
+    uid: 1000,
+    gid: 1000,
+    workingDirectory: '/workspace',
+    platform: { architecture: 'arm64' as const, os: 'linux' as const },
+    targets: [{ target: '/workspace' }],
+  };
+  const authorizeContributor: NonNullable<
+    Parameters<typeof createAndReserveWorkerStorageAttachment>[2]
+  >['authorizeContributor'] = (contributor) =>
+    contributor.workspaceId === workspaceId && contributor.responsibleUserId === ownerUserId;
+  const storageOwner = {
+    attemptId,
+    target,
+    read: owner.read,
+    write: owner.writeStorageAttachment,
+    authorizeContributor,
+    isCurrentAttempt: () => requireSchedulerExecutionAttempt(db, attemptId).phase !== 'closed',
+    placement: {
+      createOperationId: `create:${attemptId}`,
+      createPayloadDigest: `sha256:${'e'.repeat(64)}`,
+      createPrincipalRef: 'restore-principal',
+      createDeadline: '2098-08-21T00:01:00.000Z',
+      providerGatewayRef: 'restore-gateway',
+      providerWorkspace: 'restore-workspace',
+      providerMappingVersion: 1 as const,
+      providerRequestUuid: null,
+      projection: {
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef: 'restore-integration',
+        sandboxCompatibilityKey,
+        imageDigest,
+        environmentClass: 'fixture',
+        maxOpenSessions: 2,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
       },
-      {
-        attemptId,
-        target,
-        read: owner.read,
-        write: owner.writeStorageAttachment,
-        authorizeContributor,
-        isCurrentAttempt: () => requireSchedulerExecutionAttempt(db, attemptId).phase !== 'closed',
-      }
-    );
+    },
+  };
+  const reserved = await createAndReserveWorkerStorageAttachment(
+    db,
+    {
+      deploymentId: target.deploymentId,
+      runtimeTargetId: target.targetId,
+      agentSessionId,
+      workspaceId,
+      threadId,
+      responsibleUserId: ownerUserId,
+      purpose: 'work',
+      layout,
+      now: timestamp,
+      authorizeContributor,
+    },
+    storageOwner
+  );
+  const original = readAdmittedTestNanoHost(db, (sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+  );
+  if (!original) throw new Error('Restore fixture has no retained original placement.');
+  if (capture) {
     recordWorkspaceCaptureRecovery(
       workspace,
       anchor,
@@ -197,7 +255,8 @@ async function fixture(capture = false, drain = true, idle = false) {
         collectionId: `release-${createHash('sha256').update(packageSnapshotId).digest('hex')}`,
         storageRef: reserved.storageRef,
         scopeDigest: reserved.scopeDigest,
-        workSlot: reserved.currentWorkSlotRef!,
+        workSlot: reserved.contributors.find((contributor) => contributor.threadId === threadId)!
+          .workSlotRef,
         attachmentGeneration: reserved.attachmentGeneration,
       },
       null
@@ -205,6 +264,12 @@ async function fixture(capture = false, drain = true, idle = false) {
   }
   if (capture) workspace.sqlite.pragma('wal_checkpoint(TRUNCATE)');
   workspace.sqlite.close();
+  await activateWorkerStorageAttachment(
+    db,
+    residentActivation(original, reserved, target.connectionGeneration, sandboxBindingRef),
+    storageOwner
+  );
+  const sandboxRuntimeId = original.sandboxRuntimeId;
   await createNanoHostHarnessRuntime(owner, {
     adapterId: 'codex',
     adapterVersion: '0.153.4',
@@ -212,11 +277,11 @@ async function fixture(capture = false, drain = true, idle = false) {
     harnessBindingRef: 'restore-harness-binding',
     harnessCompatibilityKey: 'd'.repeat(64),
     harnessInstanceId: 'restore-harness',
-    imageDigest: `sha256:${'f'.repeat(64)}`,
+    imageDigest,
     originPhysicalEpoch: physicalEpoch,
     runtimeTargetId: target.targetId,
     sandboxBindingRef,
-    sandboxCompatibilityKey: compatibility,
+    sandboxCompatibilityKey,
     sandboxIntegrationBindingRef: 'restore-integration',
     sandboxRuntimeId,
     timestamp,
@@ -233,7 +298,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   const claim = {
     sandboxRuntimeId,
     sandboxBindingRef,
-    sandboxCompatibilityKey: compatibility,
+    sandboxCompatibilityKey,
     runtimeTargetId: target.targetId,
     originPhysicalEpoch: physicalEpoch,
     physicalAbsent: false,
@@ -327,7 +392,11 @@ it('publishes only both admission fields through native Core and preserves them 
     harness: before.harness.map((row) => ({ ...(row as object), drain_state: 'accepting' })),
   };
   await expect(
-    restoreNanoHostSandboxAdmissionIfSafe(f.db, { sandboxRuntimeId }, f.restoreJoin)
+    restoreNanoHostSandboxAdmissionIfSafe(
+      f.db,
+      { sandboxRuntimeId: f.claim.sandboxRuntimeId },
+      f.restoreJoin
+    )
   ).resolves.toBeUndefined();
   expect(tuple(f.db)).toEqual(expected);
   expect(await coldTuple(f)).toEqual(expected);
@@ -340,7 +409,11 @@ it('keeps both drains when the anchored Workspace has an unrecovered capture', a
   const path = workspaceDbPath(f.root, f.workspaceId);
   const workspaceBytes = readFileSync(path);
   await expect(
-    restoreNanoHostSandboxAdmissionIfSafe(f.db, { sandboxRuntimeId }, f.restoreJoin)
+    restoreNanoHostSandboxAdmissionIfSafe(
+      f.db,
+      { sandboxRuntimeId: f.claim.sandboxRuntimeId },
+      f.restoreJoin
+    )
   ).resolves.toBeUndefined();
   expect(tuple(f.db)).toEqual(before);
   expect(await coldTuple(f)).toEqual(before);
@@ -353,7 +426,11 @@ it('refuses a missing anchored Workspace without creating a replacement', async 
   const path = workspaceDbPath(f.root, f.workspaceId);
   rmSync(path);
   await expect(
-    restoreNanoHostSandboxAdmissionIfSafe(f.db, { sandboxRuntimeId }, f.restoreJoin)
+    restoreNanoHostSandboxAdmissionIfSafe(
+      f.db,
+      { sandboxRuntimeId: f.claim.sandboxRuntimeId },
+      f.restoreJoin
+    )
   ).resolves.toBeUndefined();
   expect(tuple(f.db)).toEqual(before);
   expect(await coldTuple(f)).toEqual(before);
@@ -367,7 +444,11 @@ it('refuses an unreadable anchored Workspace without changing either drain', asy
   const damaged = Buffer.from('unreadable anchored Workspace');
   writeFileSync(path, damaged);
   await expect(
-    restoreNanoHostSandboxAdmissionIfSafe(f.db, { sandboxRuntimeId }, f.restoreJoin)
+    restoreNanoHostSandboxAdmissionIfSafe(
+      f.db,
+      { sandboxRuntimeId: f.claim.sandboxRuntimeId },
+      f.restoreJoin
+    )
   ).resolves.toBeUndefined();
   expect(tuple(f.db)).toEqual(before);
   expect(await coldTuple(f)).toEqual(before);
@@ -384,7 +465,11 @@ it('rolls back the Sandbox update when the Harness update fails in the actual wo
       BEGIN SELECT RAISE(ABORT, 'restore harness update fault'); END`)
   );
   await expect(
-    restoreNanoHostSandboxAdmissionIfSafe(f.db, { sandboxRuntimeId }, f.restoreJoin)
+    restoreNanoHostSandboxAdmissionIfSafe(
+      f.db,
+      { sandboxRuntimeId: f.claim.sandboxRuntimeId },
+      f.restoreJoin
+    )
   ).rejects.toMatchObject({ code: 'constraint', commit: 'not-committed' });
   expect(tuple(f.db)).toEqual(before);
   // The schema admission on reopen must see the shipped schema, not the injected fault.

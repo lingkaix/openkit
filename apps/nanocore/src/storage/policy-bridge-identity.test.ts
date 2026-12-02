@@ -17,6 +17,7 @@ import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from '../runtime/agent-environment.js';
+import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import {
   createNanoHostHarnessRuntime,
@@ -25,6 +26,13 @@ import {
   queueNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness.js';
 import type { TurnExecutor } from '../runtime/types.js';
+import {
+  activateWorkerStorageAttachment,
+  createAndReserveWorkerStorageAttachment,
+  getWorkerStoragePlacement,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { currentAdmittedTestNanoHostOwner } from '../test-support/admitted-nanohost.js';
 import {
@@ -397,6 +405,47 @@ async function assertStillReserved(
   await expect(close).resolves.toMatchObject({ state: 'closed' });
 }
 /** Owner-produced synthetic metadata, not a claim about remote Login delivery or reviewed sharing. */
+/** Promotes a reserved original so Harness admission sees a ready Sandbox. */
+function admittingSandboxActivation(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  connectionGeneration: number,
+  sandboxBindingRef: string,
+  now: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now,
+    createSuccess: {
+      original,
+      connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
+
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'policy-bridge-entry-'));
   const core = createTestCoreDb(root);
@@ -561,6 +610,81 @@ async function fixture() {
   // Harness records live in the admitted NanoHost file; the fixture writes through its owner, as production does.
   const nanoHost = currentAdmittedTestNanoHostOwner(core);
   if (!nanoHost) throw new Error('The policy bridge fixture has no admitted NanoHost owner.');
+  const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
+  const imageDigest = `sha256:${'a'.repeat(64)}`;
+  const authorizeContributor: NonNullable<
+    Parameters<typeof createAndReserveWorkerStorageAttachment>[2]
+  >['authorizeContributor'] = (contributor) =>
+    contributor.workspaceId === workspaceId && contributor.responsibleUserId === userId;
+  const storageOwner = {
+    attemptId: attempt.attemptId,
+    target: ready,
+    read: nanoHost.read,
+    write: nanoHost.writeStorageAttachment,
+    authorizeContributor,
+    isCurrentAttempt: () =>
+      requireSchedulerExecutionAttempt(core, attempt.attemptId).phase !== 'closed',
+    placement: {
+      createOperationId: `create:${attempt.attemptId}`,
+      createPayloadDigest: `sha256:${'e'.repeat(64)}`,
+      createPrincipalRef: 'policy-bridge-principal',
+      createDeadline: new Date(Date.parse(timestamp) + 60_000).toISOString(),
+      providerGatewayRef: 'policy-bridge-gateway',
+      providerWorkspace: 'policy-bridge-workspace',
+      providerMappingVersion: 1 as const,
+      providerRequestUuid: null,
+      projection: {
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef: integrationRef,
+        sandboxCompatibilityKey,
+        imageDigest,
+        environmentClass: 'fixture',
+        maxOpenSessions: 2,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    },
+  };
+  const reserved = await createAndReserveWorkerStorageAttachment(
+    core,
+    {
+      deploymentId: ready.deploymentId,
+      runtimeTargetId: ready.targetId,
+      agentSessionId,
+      workspaceId,
+      threadId: thread.id,
+      responsibleUserId: userId,
+      purpose: 'work',
+      layout: {
+        family: null,
+        version: null,
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'arm64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+      },
+      now: timestamp,
+      authorizeContributor,
+    },
+    storageOwner
+  );
+  const placed = nanoHost.read((sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+  );
+  if (placed.state !== 'ready' || !placed.value)
+    throw new Error('Policy bridge fixture has no retained original placement.');
+  await activateWorkerStorageAttachment(
+    core,
+    admittingSandboxActivation(
+      placed.value,
+      reserved,
+      ready.connectionGeneration,
+      sandboxBindingRef,
+      timestamp
+    ),
+    storageOwner
+  );
   await createNanoHostHarnessRuntime(nanoHost, {
     maxActiveTurns: 1,
     adapterId: 'codex',
@@ -568,12 +692,12 @@ async function fixture() {
     harnessBindingRef: `harness-binding:${randomUUID()}`,
     harnessInstanceId,
     harnessCompatibilityKey: 'd'.repeat(64),
-    imageDigest: `sha256:${'a'.repeat(64)}`,
+    imageDigest,
     originPhysicalEpoch: physicalEpoch,
     sandboxBindingRef,
-    sandboxCompatibilityKey: 'a'.repeat(64),
+    sandboxCompatibilityKey,
     sandboxIntegrationBindingRef: integrationRef,
-    sandboxRuntimeId: `sandbox:${randomUUID()}`,
+    sandboxRuntimeId: placed.value.sandboxRuntimeId,
     runtimeTargetId: target.targetId,
     timestamp,
   });
