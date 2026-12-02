@@ -111,11 +111,11 @@ import {
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { admitTestNanoHostSandbox, openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import {
-  openNanoHostTestOwner,
-  reserveTestNanoHostSandbox,
-} from '../test-support/nanohost-owner.js';
-import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
+  retainPreparedTestNanoHostSubmission,
+  submitTestNanoHostWorkerLease,
+} from '../test-support/nanohost-worker-lease.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
@@ -184,7 +184,11 @@ import {
   createNanoHostHarnessRuntime,
   drainNanoHostSandboxAdmission,
 } from './nanohost-harness-records.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
+import {
+  allocateNanoHostRuntimeTargetConnectionGeneration,
+  getNanoHostRuntimeTarget,
+  upsertNanoHostRuntimeTarget,
+} from './nanohost-runtime-target-records.js';
 import {
   markWorkerBackendWorkspaceHandoffComplete,
   recordWorkerBackendSessionMaterializing,
@@ -2619,7 +2623,7 @@ describe('persisted execution journal contracts', () => {
     expect(readExecutionJournalInvocation(db, delayed.ref).state).toBe('intent');
   });
 
-  function idleCleanupFixture() {
+  async function idleCleanupFixture() {
     const f = journalFixture();
     const native = openNanoHostTestOwner();
     const workspaceId = testEntityId('ws', 'idle-reservation');
@@ -2641,24 +2645,29 @@ describe('persisted execution journal contracts', () => {
     });
     const sandboxBindingRef = 'idle-sandbox-binding';
     const packageSnapshotId = 'idle-original-package';
-    const attempt = submitTestNanoHostWorkerLease(
-      f.db,
+    const createdAt = new Date().toISOString();
+    const now = () => createdAt;
+    const { attemptId } = createSchedulerExecutionAttempt(f.db, {
       entry,
-      sandboxBindingRef,
-      {
-        agentSessionId,
-        packageSnapshotId,
-        workerControlTokenHash: 'a'.repeat(64),
-        workerInferenceTokenHash: 'b'.repeat(64),
-        workerCapabilityTokenHash: 'c'.repeat(64),
-      },
-      { nativePath: native.sqlite.name }
-    );
-    const { attemptId, createdAt } = attempt;
+      preparationInput: {},
+      now,
+    });
+    bindSchedulerExecutionAttemptSession(f.db, { attemptId, agentSessionId, now });
+    const prepared = finalizeSchedulerExecutionAttemptInput(f.db, {
+      attemptId,
+      inputRef: packageSnapshotId,
+      bindingRef: sandboxBindingRef,
+      now,
+    });
     const sandboxKey = '8'.repeat(64);
     const sandboxId = `nh-${sandboxKey.slice(0, 16)}`;
-    const target = getNanoHostRuntimeTarget(native, `test-target-${turnId}`)!;
-    const originPhysicalEpoch = target.physicalEpoch!;
+    const originPhysicalEpoch = testEntityId('hepoch', 'idle-reservation');
+    const target = {
+      targetId: 'idle-target',
+      identityId: testEntityId('host', 'idle-reservation'),
+      deploymentId: 'idle-deployment',
+      observedAt: createdAt,
+    };
     const identity = {
       agentSessionId,
       backendKind: 'openshell' as const,
@@ -2669,11 +2678,41 @@ describe('persisted execution journal contracts', () => {
       stagingDirectoryRef: `fixture-staging-${attemptId}`,
       transientProviderInstanceId: null,
     };
-    const hostId = testEntityId('host', 'idle-reservation');
+    await native.storage.owner.transport({
+      kind: 'enroll',
+      record: {
+        tokenId: 'idle-transport',
+        tokenHash: `sha256:${'9'.repeat(64)}`,
+        ownerNanoHostIdentityId: target.identityId,
+        deploymentId: target.deploymentId,
+        responsibleServerAdminActorId: userId,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        now: new Date(createdAt),
+      },
+    });
     native.setup((sqlite) => {
-      sqlite
-        .prepare('UPDATE worker_backend_sessions SET backend_session_id = ? WHERE attempt_id = ?')
-        .run(identity.backendSessionId, attemptId);
+      const owner = { sqlite };
+      const allocated = allocateNanoHostRuntimeTargetConnectionGeneration(owner, target);
+      upsertNanoHostRuntimeTarget(owner, {
+        ...target,
+        connectionGeneration: allocated.connectionGeneration,
+        physicalEpoch: originPhysicalEpoch,
+        predecessorFenced: true,
+        freshEmpty: true,
+        ready: true,
+      });
+      recordWorkerBackendSessionMaterializing(
+        f.db,
+        {
+          identity,
+          backendLineage: { kind: 'reference', imageRef: 'registry.example/worker' },
+          backendVersion: null,
+          lineage: { workspaceId, threadId, turnId },
+          sandboxBindingRef,
+          now,
+        },
+        { attempt: prepared, owner }
+      );
       const projection = {
         sandboxBindingRef,
         sandboxIntegrationBindingRef: 'idle-integration',
@@ -2684,8 +2723,8 @@ describe('persisted execution journal contracts', () => {
         maxHarnesses: 2,
         maxActiveTurns: 1,
       };
-      const placement = reserveTestNanoHostSandbox(sqlite, {
-        target,
+      const { placement } = admitTestNanoHostSandbox(sqlite, {
+        runtimeTargetId: target.targetId,
         attemptId,
         workspaceId,
         threadId,
@@ -2693,41 +2732,26 @@ describe('persisted execution journal contracts', () => {
         projection,
         now: createdAt,
       });
-      sqlite
-        .prepare(
-          `UPDATE sandbox_runtime_records
-           SET health_state = 'ready', drain_state = 'accepting', cleanup_state = 'clean'
-           WHERE sandbox_runtime_id = ?`
-        )
-        .run(placement.sandboxRuntimeId);
-      createNanoHostHarnessRuntime(
-        { sqlite },
-        {
-          adapterId: 'codex',
-          adapterVersion: 'version',
-          harnessInstanceId: 'fixture-harness',
-          harnessBindingRef: 'idle-harness-binding',
-          harnessCompatibilityKey: '1'.repeat(64),
-          sandboxRuntimeId: placement.sandboxRuntimeId,
-          sandboxBindingRef,
-          sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
-          sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
-          imageDigest: projection.imageDigest,
-          originPhysicalEpoch: placement.originHostEpochId,
-          runtimeTargetId: target.targetId,
-          timestamp: createdAt,
-        }
-      );
-      drainNanoHostSandboxAdmission({ sqlite }, { sandboxBindingRef, originPhysicalEpoch });
-      sqlite
-        .prepare('UPDATE nanohost_runtime_targets SET identity_id = ? WHERE target_id = ?')
-        .run(hostId, target.targetId);
-      sqlite
-        .prepare(
-          `INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
-           VALUES (?, ?, 'active', ?)`
-        )
-        .run(hostId, target.deploymentId, createdAt);
+      createNanoHostHarnessRuntime(owner, {
+        ...projection,
+        adapterId: 'codex',
+        adapterVersion: 'version',
+        harnessInstanceId: 'fixture-harness',
+        harnessBindingRef: 'idle-harness-binding',
+        harnessCompatibilityKey: '1'.repeat(64),
+        sandboxRuntimeId: placement.sandboxRuntimeId,
+        originPhysicalEpoch,
+        runtimeTargetId: target.targetId,
+        timestamp: createdAt,
+      });
+      drainNanoHostSandboxAdmission(owner, { sandboxBindingRef, originPhysicalEpoch });
+    });
+    retainPreparedTestNanoHostSubmission(f.db, {
+      admission: entry,
+      attemptId,
+      targetId: target.targetId,
+      generation: '1',
+      observedAt: createdAt,
     });
     const closing = markSchedulerExecutionAttemptClosing(f.db, {
       attemptId,
@@ -2850,62 +2874,61 @@ describe('persisted execution journal contracts', () => {
   // CARRIED(t-release-min): Core idle cleanup has no exact original placement.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'reserves the exact draining Core idle scope only with admitted vacant Native placement',
-    () => {
-      const { f, native, effect, reserve, sandboxBindingRef, originPhysicalEpoch } =
-        idleCleanupFixture();
+    async () => {
+      const { native, effect, reserve } = await idleCleanupFixture();
       const bridge = effect('bridge.close');
       expect(() => reserve(bridge.input, false)).toThrow(
         'Idle cleanup requires an original Core scope reservation.'
       );
-      native.setup((sqlite) =>
+      native.setup((sqlite) => {
+        // RAW-SQL(corruption): the held incarnation points to a foreign binding; the writer retains the original binding.
         sqlite
           .prepare("UPDATE sandbox_runtime_records SET sandbox_binding_ref = 'different-resident'")
-          .run()
-      );
-      expect(() => reserve(bridge.input)).toThrow(
-        'Core idle cleanup resident is stale or has live work.'
-      );
-      native.setup((sqlite) =>
-        sqlite
-          .prepare(
-            'UPDATE sandbox_runtime_records SET sandbox_binding_ref = ?, origin_host_epoch_id = ?'
-          )
-          .run(sandboxBindingRef, testEntityId('hepoch', 'idle-resident-not-original'))
-      );
-      expect(() => reserve(bridge.input)).toThrow(
-        'Core idle cleanup resident is stale or has live work.'
-      );
-      native.setup((sqlite) => {
-        sqlite
-          .prepare('UPDATE sandbox_runtime_records SET origin_host_epoch_id = ?')
-          .run(originPhysicalEpoch);
-        sqlite.prepare('UPDATE harness_instance_records SET active_turn_count = 1').run();
+          .run();
       });
       expect(() => reserve(bridge.input)).toThrow(
         'Core idle cleanup resident is stale or has live work.'
       );
-      expect(
-        f.db.sqlite
-          .prepare('SELECT 1 FROM control_executions WHERE id=?')
-          .get(bridge.ref.execution.executionId)
-      ).toBeUndefined();
-      native.setup((sqlite) =>
-        sqlite.prepare('UPDATE harness_instance_records SET active_turn_count = 0').run()
+
+      const stale = await idleCleanupFixture();
+      stale.native.setup((sqlite) => {
+        // RAW-SQL(corruption): the held incarnation points to a foreign Epoch; the writer retains the original Epoch.
+        sqlite
+          .prepare('UPDATE sandbox_runtime_records SET origin_host_epoch_id = ?')
+          .run(testEntityId('hepoch', 'idle-resident-not-original'));
+      });
+      expect(() => stale.reserve(stale.effect('bridge.close').input)).toThrow(
+        'Core idle cleanup resident is stale or has live work.'
       );
 
+      const busy = await idleCleanupFixture();
+      busy.native.setup((sqlite) => {
+        // RAW-SQL(corruption): the Harness count claims a turn with no matching binding; dispatch records both.
+        sqlite.prepare('UPDATE harness_instance_records SET active_turn_count = 1').run();
+      });
+      expect(() => busy.reserve(busy.effect('bridge.close').input)).toThrow(
+        'Core idle cleanup resident is stale or has live work.'
+      );
+      expect(
+        busy.f.db.sqlite
+          .prepare('SELECT 1 FROM control_executions WHERE id=?')
+          .get(busy.effect('bridge.close').ref.execution.executionId)
+      ).toBeUndefined();
+
+      const clean = await idleCleanupFixture();
       const siblingWorkspace = testEntityId('ws', 'idle-live-sibling');
       const siblingThread = testEntityId('th', 'idle-live-sibling');
       const siblingTurn = testEntityId('tu', 'idle-live-sibling');
       const siblingSession = testEntityId('as', 'idle-live-sibling');
-      const actor = bridge.input.package.triggerActor;
+      const actor = clean.effect('bridge.close').input.package.triggerActor;
       recordWorkspaceOwnerMembership({
-        coreDb: f.db,
+        coreDb: clean.f.db,
         workspaceId: siblingWorkspace,
         ownerUserId: actor.id,
       });
-      const admission = createSchedulerAdmissionEntry(f.db, {
+      const admission = createSchedulerAdmissionEntry(clean.f.db, {
         queueEntryId: 'idle-live-sibling-queue',
-        backendId: bridge.input.backendId,
+        backendId: clean.effect('bridge.close').input.backendId,
         triggerActor: actor,
         workspaceId: siblingWorkspace,
         threadId: siblingThread,
@@ -2913,22 +2936,22 @@ describe('persisted execution journal contracts', () => {
         inputRef: schedulerFixtureInput(siblingWorkspace, siblingTurn, 'Live sibling'),
         requestedAgentId: 'agent_worker',
       });
-      const sibling = createSchedulerExecutionAttempt(f.db, {
+      const sibling = createSchedulerExecutionAttempt(clean.f.db, {
         entry: admission,
         preparationInput: {},
       });
-      bindSchedulerExecutionAttemptSession(f.db, {
+      bindSchedulerExecutionAttemptSession(clean.f.db, {
         attemptId: sibling.attemptId,
         agentSessionId: siblingSession,
       });
-      const prepared = finalizeSchedulerExecutionAttemptInput(f.db, {
+      const prepared = finalizeSchedulerExecutionAttemptInput(clean.f.db, {
         attemptId: sibling.attemptId,
         inputRef: 'sibling-package',
         bindingRef: 'sibling-attempt-binding',
       });
-      native.setup((sqlite) =>
+      clean.native.setup((sqlite) =>
         recordWorkerBackendSessionMaterializing(
-          f.db,
+          clean.f.db,
           {
             backendLineage: { kind: 'reference', imageRef: 'registry.example/worker' },
             backendVersion: '1.0.0',
@@ -2939,35 +2962,55 @@ describe('persisted execution journal contracts', () => {
               turnId: siblingTurn,
             },
             identity: {
-              ...bridge.input.identity,
+              ...clean.effect('bridge.close').input.identity,
               agentSessionId: siblingSession,
               packageSnapshotId: 'sibling-package',
-              backendSessionId: `${bridge.input.sandboxId}-${'1'.repeat(16)}`,
+              backendSessionId: `${clean.effect('bridge.close').input.sandboxId}-${'1'.repeat(16)}`,
               stagingDirectoryRef: 'sibling-staging',
             },
           },
           { attempt: prepared, owner: { sqlite } }
         )
       );
-      expect(() => reserve(bridge.input)).toThrow(
+      expect(() => clean.reserve(clean.effect('bridge.close').input)).toThrow(
         'Core idle cleanup resident is stale or has live work.'
       );
-      native.setup((sqlite) =>
-        sqlite
-          .prepare('UPDATE worker_backend_sessions SET backend_session_id=? WHERE attempt_id=?')
-          .run(`nh-${'2'.repeat(16)}-${'1'.repeat(16)}`, sibling.attemptId)
-      );
 
-      reserve(bridge.input);
-      const root = readExecutionJournalRoot(f.db, bridge.ref.execution);
+      retainPreparedTestNanoHostSubmission(clean.f.db, {
+        admission,
+        attemptId: sibling.attemptId,
+        targetId: clean.target.targetId,
+        generation: '1',
+        observedAt: new Date().toISOString(),
+      });
+      const closing = markSchedulerExecutionAttemptClosing(clean.f.db, {
+        attemptId: sibling.attemptId,
+        cause: 'turn-completed',
+      });
+      closeSchedulerExecutionAttemptWithFence(clean.f.db, {
+        correlation: schedulerExecutionCorrelation(closing),
+        fenceRef: 'sibling-idle-fence',
+        proof: {
+          terminalHandoff: true,
+          output: true,
+          evidence: true,
+          outsideWorkspaceCollection: true,
+          integrationDrain: true,
+          routesRevoked: true,
+        },
+      });
+
+      const restoredBridge = clean.effect('bridge.close');
+      clean.reserve(restoredBridge.input);
+      const root = readExecutionJournalRoot(clean.f.db, restoredBridge.ref.execution);
       expect(root).toMatchObject({
         phase: 'open',
-        exclusionRefs: [sandboxBindingRef, originPhysicalEpoch],
-        openSteps: [bridge.ref],
+        exclusionRefs: [clean.sandboxBindingRef, clean.originPhysicalEpoch],
+        openSteps: [restoredBridge.ref],
       });
-      expect(readExecutionJournalInvocation(f.db, bridge.ref)).toMatchObject({
+      expect(readExecutionJournalInvocation(clean.f.db, restoredBridge.ref)).toMatchObject({
         state: 'intent',
-        carriage: bridge.intent.carriage,
+        carriage: restoredBridge.intent.carriage,
       });
     }
   );
@@ -2976,7 +3019,7 @@ describe('persisted execution journal contracts', () => {
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'recovers an idle ACK result-only and admits delete only after the exact consumed bridge result',
     async () => {
-      const { f, native, effect, reserve, settle } = idleCleanupFixture();
+      const { f, native, effect, reserve, settle } = await idleCleanupFixture();
       const bridge = effect('bridge.close');
       const deletion = effect('sandbox.delete');
       reserve(bridge.input);
@@ -3017,6 +3060,7 @@ describe('persisted execution journal contracts', () => {
       const restoreConsumption = new Error('Restore the original consumption fixture.');
       expect(() =>
         f.db.sqlite.transaction(() => {
+          // RAW-SQL(corruption): a consumed bridge result loses its committed witness; no journal transition removes it.
           f.db.sqlite
             .prepare('DELETE FROM control_execution_steps WHERE execution_id=? AND step_id=?')
             .run(bridge.ref.execution.executionId, `${bridge.ref.stepId}:consume`);

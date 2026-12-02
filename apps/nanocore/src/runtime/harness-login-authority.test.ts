@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { createDefaultWorkerControlGateway } from '../app.js';
 import {
@@ -36,6 +35,7 @@ import {
   dispatchNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
 } from '../test-support/nanohost-harness.js';
+import { admitTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import {
   retainPreparedTestNanoHostSubmission,
   seedTestNanoHostCompletedWorkspaceHandoff,
@@ -84,63 +84,8 @@ import {
   workerBackendLineageFromRuntimeImage,
 } from './worker-backend-sessions.js';
 import { WorkerGovernanceTurnExecutor } from './worker-governance-turn-executor.js';
-import { createWorkerStorageBinding } from './worker-storage-binding-records.js';
 
 const timestamp = '2098-08-21T00:00:00.000Z';
-
-/** Inserts the admitted Sandbox row a Harness create now requires. */
-function insertAdmittedSandbox(
-  sqlite: Database.Database,
-  input: {
-    sandboxRuntimeId: string;
-    runtimeTargetId: string;
-    originPhysicalEpoch: string;
-    sandboxBindingRef: string;
-    sandboxIntegrationBindingRef: string;
-    sandboxCompatibilityKey: string;
-    imageDigest: string;
-    timestamp: string;
-    storageRef: string;
-  }
-): void {
-  sqlite
-    .prepare(
-      `INSERT INTO sandbox_runtime_records (
-        sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
-        schema_version, provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version,
-        create_attempt_id, create_operation_id, create_payload_digest, create_principal_ref, create_deadline,
-        provider_request_uuid, provider_native_id, release_proof_ref,
-        sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
-        environment_class, max_open_sessions, max_harnesses, max_active_turns,
-        lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
-      ) VALUES (
-        ?, ?, ?, ?, 1,
-        1, 'fixture-gateway', ?, 'nh-fixtureaddress01', 1,
-        ?, ?, ?, 'fixture-principal', ?,
-        NULL, NULL, NULL,
-        ?, ?, ?, ?,
-        'fixture', 8, 2, 1,
-        'open', 'ready', 'accepting', 'clean', ?, ?
-      )`
-    )
-    .run(
-      input.sandboxRuntimeId,
-      input.runtimeTargetId,
-      input.originPhysicalEpoch,
-      input.storageRef,
-      input.sandboxBindingRef,
-      `create:${input.sandboxBindingRef}`,
-      `operation:${input.sandboxBindingRef}`,
-      `sha256:${'0'.repeat(64)}`,
-      input.timestamp,
-      input.sandboxBindingRef,
-      input.sandboxIntegrationBindingRef,
-      input.sandboxCompatibilityKey,
-      input.imageDigest,
-      input.timestamp,
-      input.timestamp
-    );
-}
 
 /**
  * Composes actual preparation, immutable package, native pending command and token-hash owners.
@@ -385,44 +330,28 @@ async function fixture(
   const harnessInstanceId = `harness:${randomUUID()}`;
   const bindingId = `session-binding:${randomUUID()}`;
   const integrationRef = `integration:${randomUUID()}`;
-  const sandboxRuntimeId = `sandbox:${randomUUID()}`;
   const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
   const imageDigest = `sha256:${'a'.repeat(64)}`;
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-    const deploymentId = sqlite
-      .prepare('SELECT deployment_id FROM nanohost_runtime_targets WHERE target_id = ?')
-      .pluck()
-      .get(target.targetId) as string;
-    const storage = createWorkerStorageBinding(
-      { sqlite },
-      {
-        deploymentId,
-        layout: {
-          family: 'worker',
-          version: '1',
-          uid: 1000,
-          gid: 1000,
-          workingDirectory: '/workspace',
-          platform: { architecture: 'amd64', os: 'linux' },
-          targets: [{ target: '/workspace' }],
-        },
-        now: timestamp,
-        runtimeTargetId: target.targetId,
-        workspaceId: workspace.id,
-      }
-    );
-    insertAdmittedSandbox(sqlite, {
-      storageRef: storage.storageRef,
-      sandboxRuntimeId,
+  const { placement: admittedSandbox } = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    admitTestNanoHostSandbox(sqlite, {
+      attemptId: preparedAttempt.attemptId,
+      workspaceId: workspace.id,
+      threadId: environmentPackage.scope.threadId,
+      agentSessionId,
       runtimeTargetId: target.targetId,
-      originPhysicalEpoch: physicalEpoch,
-      sandboxBindingRef,
-      sandboxIntegrationBindingRef: integrationRef,
-      sandboxCompatibilityKey,
-      imageDigest,
-      timestamp,
-    });
-  });
+      now: timestamp,
+      projection: {
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef: integrationRef,
+        sandboxCompatibilityKey,
+        imageDigest,
+        environmentClass: 'fixture',
+        maxOpenSessions: 8,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    })
+  );
   await createNanoHostHarnessRuntime(nativeStorage.owner, {
     maxActiveTurns: 1,
     adapterId: 'codex',
@@ -435,7 +364,7 @@ async function fixture(
     sandboxBindingRef,
     sandboxCompatibilityKey,
     sandboxIntegrationBindingRef: integrationRef,
-    sandboxRuntimeId,
+    sandboxRuntimeId: admittedSandbox.sandboxRuntimeId,
     runtimeTargetId: target.targetId,
     timestamp,
   });
