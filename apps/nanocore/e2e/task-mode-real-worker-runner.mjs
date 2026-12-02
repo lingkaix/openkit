@@ -14,6 +14,7 @@ import {
   waitForChildOrDeadline,
   writeExclusiveEvidenceFile,
 } from './_lib/real-codex-support.mjs';
+import { openTaskModeWorkerThread } from './_lib/task-mode-worker-thread.mjs';
 
 // L3 layer owner: docs/specs/20260529-test_strategy.md.
 // Task and provenance behavior owners: docs/specs/20260704-task_mode_worker_delegation.md and
@@ -504,21 +505,11 @@ async function executeTaskModeRealWorkerTest({
     diagnostics.boot?.acceptingProductWork === true,
     'Target NanoCore is not accepting product work.'
   );
-  const acceptanceWorkspace = await clients.core.operations['workspace.create']({
-    name: 'Task Mode real worker acceptance',
-  });
-  const workspaceId = acceptanceWorkspace.id;
-  assert(
-    typeof workspaceId === 'string' && workspaceId.length > 0,
-    'Workspace id was not returned.'
+  const { workspaceId, threadId } = await openTaskModeWorkerThread(
+    (operation, input) => clients.core.operations[operation](input),
+    'Task Mode real worker acceptance',
+    'Task Mode real worker release'
   );
-  const thread = await clients.core.operations['thread.create']({
-    name: 'Task Mode real worker release',
-    workspaceId,
-  });
-  const threadId = thread.id;
-
-  assert(typeof threadId === 'string' && threadId.length > 0, 'Thread id was not returned.');
 
   const catalogCreate = await clients.admin.operations['runtime.file-create']({
     content: `${JSON.stringify(

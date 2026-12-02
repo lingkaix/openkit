@@ -3,6 +3,10 @@ name: Golden path (deterministic real Worker)
 on:
   workflow_dispatch:
     inputs:
+      progress_witness:
+        description: Run the opt-in N=1 Create recovery witness on the built artifacts
+        type: boolean
+        default: false
       images:
         description: Build this commit or test exact published digests
         type: choice
@@ -109,6 +113,10 @@ jobs:
             sudo apt-get update -o Acquire::Retries=5
             sudo apt-get install -y -o Acquire::Retries=5 slirp4netns
           fi
+
+      - name: Run the N=1 Create recovery witness
+        if: inputs.progress_witness
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_TEMP,IMAGES,APP_DIGEST,WORKER_DIGEST,NANOHOST_RELEASE,ARCHITECTURE setsid -w nice -n 19 "$(command -v node)" tests/support/golden-path.mjs run-progress-witness
 
       - name: Fresh install, first Worker Turn, restart, second Turn
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_TEMP,IMAGES,APP_DIGEST,WORKER_DIGEST,NANOHOST_RELEASE,ARCHITECTURE "$(command -v node)" tests/support/golden-path.mjs run

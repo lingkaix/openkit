@@ -2,7 +2,7 @@
 /** Hosted-only real-artifact L3 proof. Only the external model is scripted. */
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -21,10 +21,12 @@ const appOrigin = 'http://127.0.0.1:18080';
 const hostOrigin = 'http://127.0.0.1:18081';
 const filename = 'golden-path.txt';
 const marker = 'golden-path-persistent-file-v1';
+const witnessSelection = path.join(root, 'run-progress-witness');
 const secrets = [];
 let bearer;
 let selector;
 let phase = 'setup';
+let witnessReply;
 let calls = 0;
 const observedThreads = [];
 const observedTurns = [];
@@ -285,6 +287,7 @@ async function stub() {
       let text;
       let toolResult;
       if (phase === 'administration') text = 'Golden path setup ready.';
+      else if (phase === 'progress-witness') text = witnessReply;
       else {
         const result = body.messages.findLast((message) => message.role === 'tool');
         if (step > 0) {
@@ -403,7 +406,7 @@ async function stub() {
 }
 
 /** Install and configure only fresh runner-owned state, as in the operator procedure. */
-async function install(providerPort) {
+async function install(providerPort, witness) {
   for (const location of [
     '/var/lib/openkit/nanohost',
     '/var/lib/openkit/nanohost-images',
@@ -425,7 +428,7 @@ async function install(providerPort) {
     mode: 'server',
     defaults: { defaultAgentId: 'agent_pi' },
     nanohost: {
-      bind: { host: '127.0.0.1', port: 18081 },
+      bind: { host: '127.0.0.1', port: witness?.corePort ?? 18081 },
       credentialRef: 'nanohost-transport:golden-path',
       credentialSlots: { A: slot('A'), B: slot('B') },
       identityId: 'golden-path',
@@ -527,10 +530,9 @@ async function install(providerPort) {
   );
   // One failure must stay observable; a manager retry cannot conceal a seed failure.
   await fs.mkdir('/etc/systemd/system/openkit-nanohost.service.d', { recursive: true });
-  await fs.writeFile(
-    '/etc/systemd/system/openkit-nanohost.service.d/golden-path.conf',
-    '[Service]\nRestart=no\n'
-  );
+  const hostOverride = '/etc/systemd/system/openkit-nanohost.service.d/golden-path.conf';
+  await fs.writeFile(hostOverride, '[Service]\nRestart=no\n');
+  if (witness) await installProgressGateway(witness.control, hostOverride);
   await command('daemon-reload', 'systemctl', ['daemon-reload']);
   const bootstrap = await fs.readFile(
     path.join(data, 'server/files/auth/bootstrap-token.txt'),
@@ -574,6 +576,31 @@ async function install(providerPort) {
   }
   await command('host-start', 'systemctl', ['start', 'openkit-nanohost.service']);
   await readiness();
+}
+
+/** Bind the test relay only inside the service, after the real installer verifies the stock Gateway. */
+async function installProgressGateway(control, hostOverride) {
+  const stock = path.join(root, 'bundle/openshell-gateway');
+  const wrapper = path.join(control, 'gateway');
+  const relay = path.resolve('tests/support/progress-witness-gateway.mts');
+  assert.ok(
+    [stock, wrapper, relay, control, process.execPath].every((value) => /^\/[\w./-]+$/.test(value))
+  );
+  await fs.writeFile(
+    wrapper,
+    [
+      '#!/bin/sh',
+      'set -eu',
+      `if [ "\${1:-}" = generate-certs ]; then exec '${stock}' "$@"; fi`,
+      `exec '${process.execPath}' '${relay}' '${stock}' '${control}' "$@"`,
+      '',
+    ].join('\n'),
+    { mode: 0o700, flag: 'wx' }
+  );
+  await fs.appendFile(
+    hostOverride,
+    `BindReadOnlyPaths=${wrapper}:/usr/lib/openkit/openshell-gateway\n`
+  );
 }
 
 /** Wait for App boot without treating an unavailable boot response as product success. */
@@ -799,41 +826,73 @@ try {
   ]);
 }
 
+/** Use the same public preparation and activation in both hosted fixtures. */
+async function activateWorkerImage(administration) {
+  const file = await operation('runtime.file-read', { id: 'agents/pi.agent.jsonc' });
+  const prepared = await operation('worker-environment.prepare', {
+    administrationThreadId: administration.receivingThreadId,
+    requestId: randomUUID(),
+    target: { kind: 'agent', agentId: 'agent_pi' },
+    configuration: { fileId: file.file.id, expectedRevision: file.file.revision },
+    declaration: {
+      kind: 'reference',
+      ref: `ghcr.io/lingkaix/openkit-worker-runtimes@${process.env.WORKER_DIGEST}`,
+      pullPolicy: 'if-not-present',
+    },
+  });
+  await operation('worker-environment.activate', {
+    requestId: randomUUID(),
+    confirmation: prepared.activationConfirmation,
+    ...Object.fromEntries(
+      ['affectedStorage', 'configuration', 'replaceNow', 'resolvedCandidate', 'target'].map(
+        (name) => [name, prepared[name]]
+      )
+    ),
+  });
+}
+
+/** Create the accepted administration Thread used to activate the real Worker. */
+async function prepareAdministration() {
+  phase = 'administration';
+  return operation('administration.conversation-submit', {
+    requestId: randomUUID(),
+    input: 'Reply with Golden path setup ready.',
+  });
+}
+
 /** Prove the fresh path and then real retained association reuse across both process restarts. */
-async function run() {
+async function run(witness = false) {
   const server = await stub();
   let failure;
   try {
     await command('disk-before', 'df', ['-B1', root, '/var/lib']);
+    if (witness) {
+      const { runProgressWitness, witnessCorePort } = await import('./progress-witness.mjs');
+      await runProgressWitness({
+        root,
+        evidence,
+        secrets,
+        command,
+        operation,
+        health,
+        async install(control) {
+          await install(server.address().port, { control, corePort: witnessCorePort });
+          await observeEpochMounts();
+          await activateWorkerImage(await prepareAdministration());
+        },
+        setReply(reply) {
+          witnessReply = reply;
+          phase = 'progress-witness';
+        },
+      });
+      console.log('N=1 Create recovery witness finished. See progress-witness.json.');
+      return;
+    }
     await install(server.address().port);
     await observeEpochMounts();
-    phase = 'administration';
-    const administration = await operation('administration.conversation-submit', {
-      requestId: randomUUID(),
-      input: 'Reply with Golden path setup ready.',
-    });
+    const administration = await prepareAdministration();
     const w1 = await workspace('Golden path W1 before activation');
-    const file = await operation('runtime.file-read', { id: 'agents/pi.agent.jsonc' });
-    const prepared = await operation('worker-environment.prepare', {
-      administrationThreadId: administration.receivingThreadId,
-      requestId: randomUUID(),
-      target: { kind: 'agent', agentId: 'agent_pi' },
-      configuration: { fileId: file.file.id, expectedRevision: file.file.revision },
-      declaration: {
-        kind: 'reference',
-        ref: `ghcr.io/lingkaix/openkit-worker-runtimes@${process.env.WORKER_DIGEST}`,
-        pullPolicy: 'if-not-present',
-      },
-    });
-    await operation('worker-environment.activate', {
-      requestId: randomUUID(),
-      confirmation: prepared.activationConfirmation,
-      ...Object.fromEntries(
-        ['affectedStorage', 'configuration', 'replaceNow', 'resolvedCandidate', 'target'].map(
-          (name) => [name, prepared[name]]
-        )
-      ),
-    });
+    await activateWorkerImage(administration);
     const w2 = await workspace('Golden path W2 after activation');
     selector = w1;
     await fileObservation(await turn('first-turn', 'GOLDEN FIRST OK'));
@@ -1210,6 +1269,16 @@ if (mode === 'self-check') {
 } else {
   validate();
   if (mode === 'package') await bundle();
-  else if (mode === 'run') await run();
-  else assert.equal(mode, 'validate', 'Expected validate, package or run');
+  else if (mode === 'run-progress-witness') {
+    assert.equal(
+      process.env.IMAGES,
+      'build',
+      'The progress witness requires exact-source build mode'
+    );
+    await fs.writeFile(witnessSelection, '', { flag: 'wx', mode: 0o600 });
+    await run(true);
+  } else if (mode === 'run') {
+    if (existsSync(witnessSelection)) console.log('The opt-in progress witness used this fixture.');
+    else await run();
+  } else assert.equal(mode, 'validate', 'Expected validate, package, run-progress-witness or run');
 }
