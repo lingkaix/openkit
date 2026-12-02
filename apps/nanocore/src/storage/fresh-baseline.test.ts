@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
-import { persistLlmCapabilityCallSystemPromptDigestInDb } from '../capability/usage-ledger-native.js';
+import {
+  persistLlmCapabilityCallSystemPromptDigestInDb,
+  startCapabilityCallInDb,
+} from '../capability/usage-ledger-native.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
@@ -203,26 +207,20 @@ describe('K8 exact Core and NanoHost schema', () => {
 });
 
 describe('fresh Core and Workspace setup', () => {
-  it('stores a permanent receipt for a new service verb on the single Core baseline', () => {
+  it('permits new receipt verbs and null expiry on the single Core baseline', () => {
     const sqlite = new Database(':memory:');
     try {
       applyNativeScopeMigrations(sqlite, 'core');
-      sqlite
-        .prepare(`INSERT INTO idempotency_requests
-          (request_key, command_name, request_id, scope_json, input_hash, response_kind,
-           response_id, response_json, created_at, expires_at)
-          VALUES (?, ?, ?, '{"coreId":"server"}', ?, 'storage-receipt', ?, '{}', ?, NULL)`)
-        .run(
-          'request-1',
-          'record-service-effect',
-          'request-1',
-          'input-hash',
-          'effect-1',
-          '2026-12-03T00:00:00.000Z'
-        );
-      expect(
-        sqlite.prepare('SELECT command_name, expires_at FROM idempotency_requests').get()
-      ).toEqual({ command_name: 'record-service-effect', expires_at: null });
+      const receiptSql = sqlite
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'idempotency_requests'"
+        )
+        .pluck()
+        .get() as string;
+      const ddl = compactSchemaSql(receiptSql);
+      expect(ddl).toContain('command_name text NOT NULL,');
+      expect(ddl).toContain('expires_at text,');
+      expect(ddl).not.toMatch(/\bCHECK\(/iu);
       expect(sqlite.prepare('SELECT count(*) FROM __drizzle_migrations').pluck().get()).toBe(1);
     } finally {
       sqlite.close();
@@ -233,43 +231,58 @@ describe('fresh Core and Workspace setup', () => {
     const sqlite = new Database(':memory:');
     try {
       applyNativeScopeMigrations(sqlite, 'workspace');
-      const workspaceDb = bindWorkspaceSqlite(sqlite, '', 'workspace-1');
-      const insert = sqlite.prepare(`INSERT INTO capability_calls
-        (call_id, workspace_id, capability_id, family, operation, status, redaction_class)
-        VALUES (?, ?, ?, ?, ?, 'running', 'metadata-only')`);
-      insert.run(
-        'call-llm',
-        workspaceDb.workspaceId,
-        'llm.next-gateway-entry',
-        'llm',
-        'next-gateway-entry'
-      );
-      insert.run('call-mcp', workspaceDb.workspaceId, 'mcp.call-tool', 'mcp', 'call-tool');
+      const workspaceDb = bindWorkspaceSqlite(sqlite, '', testEntityId('ws', 'fresh-digest'));
+      const actor = { kind: 'user', id: testEntityId('usr', 'fresh-digest') } as const;
+      const start = (family: 'llm' | 'mcp') =>
+        startCapabilityCallInDb({
+          workspaceDb,
+          workspaceId: workspaceDb.workspaceId,
+          authorityActor: actor,
+          family,
+          capabilityId: family === 'llm' ? 'llm.responses' : 'mcp.call-tool',
+          operation: family === 'llm' ? 'responses.create' : 'mcp.call-tool',
+          redactionClass: 'metadata-only',
+        }).id;
+      const llmId = start('llm');
+      const mcpId = start('mcp');
       const systemPromptDigest = `sha256:${createHash('sha256').update('prompt').digest('hex')}`;
-      const update = sqlite.prepare(
+      const capabilitySql = sqlite
+        .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'capability_calls'")
+        .pluck()
+        .get() as string;
+      expect(compactSchemaSql(capabilitySql)).toContain(
+        "CONSTRAINT capability_calls_system_prompt_digest_check CHECK(system_prompt_digest IS NULL OR family = 'llm')"
+      );
+      persistLlmCapabilityCallSystemPromptDigestInDb({
+        workspaceDb,
+        callId: llmId,
+        systemPromptDigest,
+      });
+      expect(sqlite.prepare('SELECT changes()').pluck().get()).toBe(1);
+      // RAW-SQL(corruption): prompt digest on an MCP row; the Workspace writer rejects it before SQLite can check it.
+      const updateMcpDigest = sqlite.prepare(
         'UPDATE capability_calls SET system_prompt_digest = ? WHERE call_id = ?'
       );
-      expect(update.run(systemPromptDigest, 'call-llm').changes).toBe(1);
-      expect(() => update.run(systemPromptDigest, 'call-mcp')).toThrow(
+      expect(() => updateMcpDigest.run(systemPromptDigest, mcpId)).toThrow(
         'CHECK constraint failed: capability_calls_system_prompt_digest_check'
       );
       expect(
         sqlite
-          .prepare('SELECT call_id, system_prompt_digest FROM capability_calls ORDER BY call_id')
+          .prepare('SELECT call_id, system_prompt_digest FROM capability_calls ORDER BY family')
           .all()
       ).toEqual([
-        { call_id: 'call-llm', system_prompt_digest: systemPromptDigest },
-        { call_id: 'call-mcp', system_prompt_digest: null },
+        { call_id: llmId, system_prompt_digest: systemPromptDigest },
+        { call_id: mcpId, system_prompt_digest: null },
       ]);
-      insert.run('call-gateway', workspaceDb.workspaceId, 'llm.responses', 'llm', 'responses');
+      const gatewayId = start('llm');
       // RAW-SQL(corruption): retained format version 2; the owner writes version 1 only.
       sqlite
         .prepare('UPDATE capability_calls SET schema_version = 2 WHERE call_id = ?')
-        .run('call-gateway');
+        .run(gatewayId);
       expect(() =>
         persistLlmCapabilityCallSystemPromptDigestInDb({
           workspaceDb,
-          callId: 'call-gateway',
+          callId: gatewayId,
           systemPromptDigest,
         })
       ).toThrow('Unsupported retained record format.');
