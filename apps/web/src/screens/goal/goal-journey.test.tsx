@@ -174,6 +174,15 @@ it('shows current cards, exact proposed commitment, and linked Task completion w
   );
   expect(screen.getByText('Open')).toBeVisible();
 });
+
+it('withholds over-cap plan bytes inline', async () => {
+  const data = view();
+  const large = 'x'.repeat(1_000_001);
+  data.versions[0] = { ...data.versions[0]!, bytes: large };
+  mount(data);
+  expect(await screen.findByText('This output is over 1 MB.')).toBeInTheDocument();
+  expect(screen.queryByText(large)).not.toBeInTheDocument();
+});
 it('distinguishes a granted request from consumption and shows the actual deciding actor', async () => {
   const data = view();
   data.requests[0] = {

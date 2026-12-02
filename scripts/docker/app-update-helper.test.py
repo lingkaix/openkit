@@ -1601,7 +1601,7 @@ def assert_fresh_root(test: unittest.TestCase, result: dict) -> None:
     error = result.get("error") or {}
     test.assertEqual(error.get("code"), "app_update_invalid_request", result)
     test.assertIn("fresh Data Root", error.get("message", ""))
-    test.assertIn("paired predecessor recovery", error.get("message", ""))
+    test.assertNotIn("paired predecessor recovery", error.get("message", ""))
 
 
 def assert_digest_refusal(test: unittest.TestCase, result: dict) -> None:

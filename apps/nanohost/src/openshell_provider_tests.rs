@@ -587,6 +587,64 @@ async fn sdk_peer(
     (client, server)
 }
 
+/// Fixed protobuf fields from pinned openshell.proto: response status=1, version=2.
+fn health_wire(status: u8, version: &str) -> Vec<u8> {
+    assert!(version.len() < 128);
+    [
+        vec![0x08, status, 0x12, version.len() as u8],
+        version.as_bytes().to_vec(),
+    ]
+    .concat()
+}
+
+#[tokio::test]
+async fn provider_release_identity_comes_from_observed_gateway_health() {
+    use crate::epoch_coordinator::EpochFault;
+    use crate::openshell_client::observed_release_identity;
+
+    let pinned = crate::openshell_release::version().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (client, server) = sdk_peer(
+            vec!["/openshell.v1.OpenShell/Health"],
+            "0",
+            health_wire(1, &pinned),
+        )
+        .await;
+        assert_eq!(observed_release_identity(&client).await, Ok(pinned.clone()));
+        drop(client);
+        server.await.unwrap();
+
+        let mismatched = format!("{pinned}.0");
+        let (client, server) = sdk_peer(
+            vec!["/openshell.v1.OpenShell/Health"],
+            "0",
+            health_wire(1, &mismatched),
+        )
+        .await;
+        assert_eq!(
+            observed_release_identity(&client).await,
+            Err(EpochFault::IdentityMismatch)
+        );
+        drop(client);
+        server.await.unwrap();
+
+        let (client, server) = sdk_peer(
+            vec!["/openshell.v1.OpenShell/Health"],
+            "0",
+            health_wire(2, &pinned),
+        )
+        .await;
+        assert_eq!(
+            observed_release_identity(&client).await,
+            Err(EpochFault::PartialStart)
+        );
+        drop(client);
+        server.await.unwrap();
+    })
+    .await
+    .expect("native release identity fixture exceeded its bound");
+}
+
 #[tokio::test]
 async fn provider_sdk_errors_are_closed_for_all_dormant_native_effects() {
     use crate::openshell_client::{

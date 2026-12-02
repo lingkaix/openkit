@@ -20,6 +20,7 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
+import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import { threadPath, threadRouteState } from '../chat/data';
 import { ThreadStream } from '../chat/ThreadStream';
 import { runStatusLabel, timelineCopy } from '../chat/timeline/copy';
@@ -376,9 +377,12 @@ export function GoalScreen() {
               {version ? (
                 <>
                   <p>Version {version.sequence}</p>
-                  <pre className="whitespace-pre-wrap break-words rounded-ok bg-sunken p-4">
-                    {version.bytes}
-                  </pre>
+                  {capInlineOutput(
+                    utf8ByteLength(version.bytes),
+                    <pre className="whitespace-pre-wrap break-words rounded-ok bg-sunken p-4">
+                      {version.bytes}
+                    </pre>
+                  )}
                 </>
               ) : (
                 <p>None</p>

@@ -458,16 +458,22 @@ export class KnowledgeNotebook {
     const record = this.decodeCommit(revision, text);
     const blobs = objects.map((bytes, index) => this.decodeBlob(selected.objects[index]!, bytes));
     if (selected.missing) throw new NotebookError('invalid_request');
-    return {
-      record: {
-        revision,
-        parentRevision: record.parentRevision,
-        entries,
-        metadata: record.metadata,
-      },
-      tree,
-      blobs,
+    const inspectedRecord = {
+      revision,
+      parentRevision: record.parentRevision,
+      entries,
+      metadata: record.metadata,
     };
+    // A prepared reader is request-local immutable storage: retain exact objects it has
+    // already verified so overlapping authority checks do not spawn the same Git reads.
+    if (this.preparedReads) {
+      this.assertPreparedRoot();
+      this.preparedReads.revisions.set(revision, { tree, record: inspectedRecord });
+      selected.objects.forEach((object, index) => {
+        this.preparedReads!.blobs.set(object, blobs[index]!);
+      });
+    }
+    return { record: inspectedRecord, tree, blobs };
   }
 
   /** Stops at the same first absent path as the sequential reader; omitted objects are never loaded. */
@@ -709,7 +715,14 @@ export class KnowledgeNotebook {
     }
     if (selected.missing) throw new NotebookError('invalid_request');
     this.assertPreparedRoot();
-    return { record: { ...record, entries }, tree, blobs };
+    const inspectedRecord = { ...record, entries };
+    if (this.preparedReads) {
+      this.preparedReads.revisions.set(revision, { tree, record: inspectedRecord });
+      selected.objects.forEach((object, index) => {
+        this.preparedReads!.blobs.set(object, blobs[index]!);
+      });
+    }
+    return { record: inspectedRecord, tree, blobs };
   }
 
   /** Loads the original selected Page/Source set in a single asynchronous object batch. */

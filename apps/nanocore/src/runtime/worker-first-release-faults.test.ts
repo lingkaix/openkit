@@ -777,6 +777,8 @@ async function faultFixture({
       try {
         // Join without rethrowing expected negative-case errors; running retains its raw rejection.
         await Promise.allSettled([running]);
+        // Reconciliation wakes outside the Turn promise; join it before closing its storage owners.
+        await Promise.allSettled([runtime.executionReconciler.stop()]);
       } finally {
         // Attempt every resource disposal after the full join, even if joining or disposal fails.
         for (const dispose of [

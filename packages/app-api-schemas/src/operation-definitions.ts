@@ -252,6 +252,7 @@ export const GoalTaskPolicyWriteInputSchema = z
     grant: z
       .object({
         id: PolicyPermissionV1Schema.shape.id,
+        effect: PolicyPermissionV1Schema.shape.effect.exclude(['require_approval']),
         scope: PolicyPermissionV1Schema.shape.scope,
         lifetime: PolicyPermissionV1Schema.shape.lifetime,
         rationale: PolicyWriteProposalV1Schema.shape.rationale,
@@ -274,7 +275,7 @@ const NATIVE_OPERATION_DEFINITIONS = {
     stability: 'release-coupled',
     binding: 'native',
     description:
-      'Apply an exact human-confirmed Policy candidate or a bounded Goal Coordinator Task grant through the existing configuration owner.',
+      'Apply an exact human-confirmed Policy candidate or a bounded Goal Coordinator Task permission exception through the existing configuration owner.',
     inputSchema: z.union([PolicyWriteProposalV1Schema, GoalTaskPolicyWriteInputSchema]),
     outputSchema: z.union([PolicyWriteOutcomeV1Schema, GoalTaskPolicyWriteOutputSchema]),
     policyOperation: 'workspace.configure',

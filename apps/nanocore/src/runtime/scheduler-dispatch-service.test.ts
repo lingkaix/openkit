@@ -349,6 +349,9 @@ describe('scheduler dispatch service', () => {
                   enabled: true,
                   id: 'echo',
                   pinnedSchemaSnapshotId: null,
+                  componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+                  bindingRevision: 1,
+                  lineage: { pluginMemberKey: null, pluginVersionDigest: null },
                   schemaPolicy: 'tracking',
                   timeoutMs: 60_000,
                   transport: {

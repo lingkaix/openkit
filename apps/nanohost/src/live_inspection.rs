@@ -727,6 +727,9 @@ const UNIT_PROPERTIES: [&str; 40] = [
 ];
 const UNIT_BINDING: [&str; 4] = ["MainPID", "ActiveState", "SubState", "NeedDaemonReload"];
 
+/// systemd 259 and later can omit these properties when their values are empty.
+const UNIT_ABSENT_WHEN_EMPTY: [&str; 2] = ["ExecStop", "DeviceAllow"];
+
 /// Invokes only a fixed read, with a bounded nonblocking stdout and killed child on error.
 fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
     check_deadline(deadline).map_err(|_| Failure::UnitUnavailable)?;
@@ -801,7 +804,11 @@ fn unit_observation(raw: &str, pid: u32) -> Result<String, Failure> {
             return Err(Failure::UnitUnavailable);
         }
     }
-    if properties.len() != UNIT_PROPERTIES.len() + UNIT_BINDING.len()
+    let absent_empty = UNIT_ABSENT_WHEN_EMPTY
+        .into_iter()
+        .filter(|key| !properties.contains_key(*key))
+        .count();
+    if properties.len() + absent_empty != UNIT_PROPERTIES.len() + UNIT_BINDING.len()
         || properties.get("MainPID") != Some(&pid.to_string().as_str())
         || properties.get("ActiveState") != Some(&"active")
         || properties.get("SubState") != Some(&"running")
@@ -811,7 +818,11 @@ fn unit_observation(raw: &str, pid: u32) -> Result<String, Failure> {
     }
     let mut canonical = BTreeMap::new();
     for key in UNIT_PROPERTIES {
-        let value = properties.get(key).ok_or(Failure::UnitUnavailable)?;
+        let value = match properties.get(key) {
+            Some(value) => *value,
+            None if UNIT_ABSENT_WHEN_EMPTY.contains(&key) => "",
+            None => return Err(Failure::UnitUnavailable),
+        };
         let normalized = match key {
             "ExecStart" | "ExecStop" | "ExecStopPost" => normalize_execution(key, value)?,
             "UnsetEnvironment" | "PassEnvironment"

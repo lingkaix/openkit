@@ -420,7 +420,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       const subject = statement.scope.subjects[0];
       const workspaceId = anchor.owner.kind === 'workspace' ? anchor.owner.workspaceId : null;
       if (
-        statement.effect !== 'allow' ||
+        (statement.effect !== 'allow' && statement.effect !== 'prohibit') ||
         statement.author.kind !== 'agent' ||
         statement.author.id !== 'goal-coordinator' ||
         statement.scope.subjects.length !== 1 ||

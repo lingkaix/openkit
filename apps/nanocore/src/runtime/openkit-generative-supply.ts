@@ -79,6 +79,10 @@ export const OPENKIT_GENERATIVE_CATALOG_DIGEST = `sha256:${createHash('sha256')
 export function createOpenkitGenerativeMcpSupply(): AgentEnvironmentPackage['supply']['mcpServers'][number] {
   return {
     id: OPENKIT_GENERATIVE_MCP_ID,
+    bindingRevision: null,
+    bindingScope: null,
+    componentVersionDigest: null,
+    lineage: { pluginMemberKey: null, pluginVersionDigest: null },
     catalogDigest: OPENKIT_GENERATIVE_CATALOG_DIGEST,
     allowedTools: OPENKIT_GENERATIVE_TOOLS.map((tool) => tool.name),
     schemaPolicy: 'pinned',

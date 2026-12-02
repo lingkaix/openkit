@@ -6555,6 +6555,7 @@ describe('createConfiguredTurnExecutor', () => {
               vaultReferenceId: referenceId,
               materialVersion: 1,
               mappingVersion: 1,
+              openshellRelease: '0.1.10',
               profileDigest: createHash('sha256').update(JSON.stringify(shape)).digest('hex'),
               expectedPolicyDigest: policyDigest,
               observedPolicyDigest: fault === 'wrong-policy' ? '0'.repeat(64) : policyDigest,
@@ -7049,6 +7050,7 @@ describe('createConfiguredTurnExecutor', () => {
             vaultReferenceId: referenceId,
             materialVersion: 1,
             mappingVersion: 1,
+            openshellRelease: '0.1.10',
             profileDigest: createHash('sha256')
               .update(JSON.stringify(binding.accessShape))
               .digest('hex'),
@@ -13454,6 +13456,10 @@ describe('createConfiguredTurnExecutor', () => {
                     id: 'added-mcp',
                     allowedTools: ['echo'],
                     catalogDigest: selected.catalogDigest,
+                    componentVersionDigest: selected.componentVersionDigest,
+                    bindingRevision: selected.bindingRevision,
+                    bindingScope: selected.scope === 'server' ? 'server' : 'workspace',
+                    lineage: selected.lineage,
                     pinnedSchemaSnapshotId: null,
                     schemaPolicy: 'tracking',
                   },

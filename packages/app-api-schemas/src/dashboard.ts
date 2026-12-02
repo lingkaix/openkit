@@ -97,7 +97,6 @@ export const WorkerCheckpointContextAssemblySchema = z.object({
 export const WorkerRecoveryStageSchema = z.enum([
   'preparing',
   'running_worker',
-  'waiting_for_user',
   'completed',
   'failed',
   'aborted',

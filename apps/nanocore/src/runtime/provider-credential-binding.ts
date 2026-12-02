@@ -13,6 +13,10 @@ const identity = z
     [...value].every((character) => character.charCodeAt(0) > 31 && character.charCodeAt(0) !== 127)
   );
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const openShellRelease = z
+  .string()
+  .max(1024)
+  .regex(/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/);
 
 /** Transient projection of a configuration-owned static bearer access shape. */
 export const WorkerProviderAccessShapeSchema = z
@@ -102,6 +106,7 @@ export const WorkerProviderProtectionProofSchema = z
     vaultReferenceId: identity,
     materialVersion: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     mappingVersion: z.literal(1),
+    openshellRelease: openShellRelease,
     profileDigest: digest,
     expectedPolicyDigest: digest,
     observedPolicyDigest: digest,

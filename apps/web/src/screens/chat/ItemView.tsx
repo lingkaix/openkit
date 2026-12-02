@@ -10,6 +10,11 @@ import {
   TextField,
   UserMessage,
 } from '../../primitives';
+import {
+  capInlineOutput,
+  outputExceedsInlineOutputCap,
+  utf8ByteLength,
+} from '../../primitives/inline-output';
 import { useSteerController } from '../../primitives/steer-context';
 import { ArtifactReference } from '../artifacts/ArtifactReference';
 import type { ThreadItem } from './data';
@@ -385,25 +390,29 @@ export function ItemView({
   holdReason,
 }: ItemViewProps) {
   const bodyRef = useDisplayedMessageBody(item.id);
+  const withholdReceipt = (text: string) => outputExceedsInlineOutputCap(utf8ByteLength(text));
   const steer = useSteerController();
   const steerReceipt = steer?.receipt(item.id) ?? null;
   switch (item.type) {
     case 'user-message': {
       // Core retains exact outcome input for S39 verification; S59 publishes its human decision separately.
       if (item.actor.kind === 'system' && item.actor.id === 'nanocore-pending-request') return null;
-      const body = requestObjective ? (
-        <p className="ok-prose">{requestObjective}</p>
-      ) : item.actor.kind === 'user' ? (
-        <p>{item.text}</p>
-      ) : (
-        item.text
-      );
+      const shown = requestObjective ?? item.text;
+      const body = requestObjective
+        ? capInlineOutput(
+            utf8ByteLength(requestObjective),
+            <p className="ok-prose">{requestObjective}</p>
+          )
+        : item.actor.kind === 'user'
+          ? capInlineOutput(utf8ByteLength(item.text), <p>{item.text}</p>)
+          : capInlineOutput(utf8ByteLength(item.text), item.text);
+      const receiptRef = withholdReceipt(shown) ? undefined : bodyRef;
       return item.actor.kind === 'user' ? (
         <>
           <UserMessage
             author={authorName ?? item.actor.id}
             isSelf={item.actor.id === viewerUserId}
-            bodyRef={bodyRef}
+            bodyRef={receiptRef}
           >
             {body}
           </UserMessage>
@@ -414,7 +423,7 @@ export function ItemView({
           hue="scout"
           initials="AI"
           author={authorName ?? item.actor.id}
-          bodyRef={bodyRef}
+          bodyRef={receiptRef}
         >
           {body}
         </AssistantMessage>
@@ -427,9 +436,13 @@ export function ItemView({
           hue="scout"
           initials="AI"
           author={authorName ?? 'Agent'}
-          bodyRef={bodyRef}
+          bodyRef={item.text && withholdReceipt(item.text) ? undefined : bodyRef}
         >
-          {item.text || <span className="text-fg-muted">…</span>}
+          {item.text ? (
+            capInlineOutput(utf8ByteLength(item.text), item.text)
+          ) : (
+            <span className="text-fg-muted">…</span>
+          )}
         </AssistantMessage>
       );
 
@@ -440,7 +453,10 @@ export function ItemView({
           title="Continuation summary"
           meta={contextSummaryCopy(item.sourceRange.itemCount)}
         >
-          <p className="whitespace-pre-wrap">{item.text}</p>
+          {capInlineOutput(
+            utf8ByteLength(item.text),
+            <p className="whitespace-pre-wrap">{item.text}</p>
+          )}
           <details className="mt-2">
             <summary>Covered history range</summary>
             <p>{item.sourceRange.itemCount} earlier messages are in this range.</p>
@@ -467,7 +483,7 @@ export function ItemView({
               <summary>Full reasoning</summary>
               {detailParts.map((part, index) => (
                 <p key={detailPartKeys[index]} className="whitespace-pre-wrap">
-                  {part}
+                  {capInlineOutput(utf8ByteLength(part), part)}
                 </p>
               ))}
             </details>
@@ -500,7 +516,13 @@ export function ItemView({
       );
     }
 
-    case 'approval-request':
+    case 'approval-request': {
+      const approvalEffectOversized =
+        approvalEffect?.status === 'available' &&
+        (outputExceedsInlineOutputCap(utf8ByteLength(approvalEffect.summary)) ||
+          outputExceedsInlineOutputCap(utf8ByteLength(approvalEffect.detail)));
+      const approvalEffectAvailable =
+        approvalEffect?.status === 'available' && !approvalEffectOversized;
       return (
         <div aria-live="polite" className="flex flex-col gap-2">
           <p className="text-xs font-bold text-fg">
@@ -523,7 +545,7 @@ export function ItemView({
                   pending={Boolean(approvalPending)}
                   pendingDecision={pendingDecision}
                   holdReason={holdReason}
-                  canApprove={approvalEffect?.status === 'available'}
+                  canApprove={approvalEffectAvailable}
                   emphasizePrimary={emphasizePrimary}
                   onApprove={() =>
                     onApprovalDecision?.(item.approvalRequestId, item.turnId, 'granted')
@@ -549,19 +571,29 @@ export function ItemView({
             {!resolvedApproval &&
               !readOnly &&
               !approvalUnavailableReason &&
-              (approvalEffect?.status === 'available' ? (
+              (approvalEffectAvailable ? (
                 <section aria-label="Complete exact effect">
-                  <p>{approvalEffect.summary}</p>
-                  <pre className="overflow-auto whitespace-pre-wrap break-all">
-                    {approvalEffect.detail}
-                  </pre>
+                  <p>
+                    {capInlineOutput(
+                      utf8ByteLength(approvalEffect.summary),
+                      approvalEffect.summary
+                    )}
+                  </p>
+                  {capInlineOutput(
+                    utf8ByteLength(approvalEffect.detail),
+                    <pre className="overflow-auto whitespace-pre-wrap break-all">
+                      {approvalEffect.detail}
+                    </pre>
+                  )}
                 </section>
               ) : (
                 <p>
                   Exact effect unavailable; approval disabled
-                  {approvalEffect?.status === 'unavailable'
-                    ? `: ${approvalEffect.reason}`
-                    : ': Complete detail has not been loaded.'}
+                  {approvalEffectOversized
+                    ? ': The complete effect is over 1 MB.'
+                    : approvalEffect?.status === 'unavailable'
+                      ? `: ${approvalEffect.reason}`
+                      : ': Complete detail has not been loaded.'}
                 </p>
               ))}
             {approvalPending && pendingDecision !== 'granted' ? (
@@ -576,6 +608,7 @@ export function ItemView({
           </ItemCard>
         </div>
       );
+    }
 
     case 'approval-decision':
       return (
@@ -655,7 +688,7 @@ export function ItemView({
               {summary ? (
                 <>
                   <span> · </span>
-                  <span>{summary}</span>
+                  <span>{capInlineOutput(utf8ByteLength(summary), summary)}</span>
                 </>
               ) : null}
             </p>
@@ -676,7 +709,7 @@ export function ItemView({
               {summary ? (
                 <>
                   <span> · </span>
-                  <span>{summary}</span>
+                  <span>{capInlineOutput(utf8ByteLength(summary), summary)}</span>
                 </>
               ) : null}
             </p>

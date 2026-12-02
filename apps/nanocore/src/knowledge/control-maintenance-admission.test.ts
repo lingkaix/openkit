@@ -523,6 +523,73 @@ describe('native Knowledge maintenance admission', () => {
     expect(await f.sql('SELECT count(*) AS count FROM control_turns')).toEqual([{ count: 2 }]);
   }, 30_000);
 
+  it('keeps retained conversation maintenance replayable and admits new runs only in a Knowledge Manager Thread', async () => {
+    const f = fixture();
+    const legacy = f.input();
+    await f.apply(legacy);
+    await f.exec(
+      `UPDATE control_threads SET record_json=json_set(record_json,'$.entryPath','conversation') WHERE id='${legacy.threadId}'`
+    );
+    const legacyThread = await f.sql(`SELECT * FROM control_threads WHERE id='${legacy.threadId}'`);
+
+    const skipped = f.input();
+    await expect(f.apply(skipped)).resolves.toMatchObject({
+      threadId: skipped.threadId,
+      turnId: skipped.turnId,
+      busy: true,
+      replayed: false,
+    });
+    expect(skipped.threadId).not.toBe(legacy.threadId);
+
+    await f.exec(
+      `UPDATE control_turns SET status='completed', record_json=json_set(record_json,'$.status','completed','$.completedAt','${timestamp}','$.durationMs',1) WHERE id='${legacy.turnId}'`
+    );
+    const legacyTurn = await f.sql(`SELECT * FROM control_turns WHERE id='${legacy.turnId}'`);
+    const next = f.input();
+    await expect(f.apply(next)).resolves.toMatchObject({
+      threadId: skipped.threadId,
+      turnId: next.turnId,
+      busy: false,
+      replayed: false,
+    });
+
+    const replay = { ...legacy, threadId: allocateEntityId('th'), turnId: allocateEntityId('tu') };
+    await expect(f.apply(replay)).resolves.toMatchObject({
+      threadId: legacy.threadId,
+      turnId: legacy.turnId,
+      busy: false,
+      replayed: true,
+    });
+    expect(
+      await f.sql(
+        `SELECT json_extract(record_json,'$.entryPath') AS entryPath FROM control_threads WHERE id='${legacy.threadId}'`
+      )
+    ).toEqual([{ entryPath: 'conversation' }]);
+    expect(
+      await f.sql(
+        `SELECT json_extract(record_json,'$.entryPath') AS entryPath FROM control_threads WHERE id='${skipped.threadId}'`
+      )
+    ).toEqual([{ entryPath: 'knowledge-manager' }]);
+    expect(await f.sql(`SELECT * FROM control_threads WHERE id='${legacy.threadId}'`)).toEqual(
+      legacyThread
+    );
+    expect(await f.sql(`SELECT * FROM control_turns WHERE id='${legacy.turnId}'`)).toEqual(
+      legacyTurn
+    );
+    expect(
+      await f.sql(
+        `SELECT thread_id AS threadId,status FROM control_turns WHERE id='${skipped.turnId}'`
+      )
+    ).toEqual([{ threadId: skipped.threadId, status: 'completed' }]);
+    expect(
+      await f.sql(
+        `SELECT thread_id AS threadId,status FROM control_turns WHERE id='${next.turnId}'`
+      )
+    ).toEqual([{ threadId: skipped.threadId, status: 'running' }]);
+    expect(await f.sql('SELECT count(*) AS count FROM control_threads')).toEqual([{ count: 2 }]);
+    expect(await f.sql('SELECT count(*) AS count FROM control_turns')).toEqual([{ count: 3 }]);
+  }, 30_000);
+
   it('refuses unknown required semantics before writes and does not lose extension data', async () => {
     const f = fixture();
     const first = f.input();

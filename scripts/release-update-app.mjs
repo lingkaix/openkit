@@ -67,10 +67,7 @@ export function validateUpdate(target, p, deployment) {
   const m = p.manifest;
   requireFact(m?.schemaVersion === 1, 'unknown release manifest core');
   validateReleaseManifest(m);
-  requireFact(
-    m.assertions.recovery !== 'fresh-root-paired-restore',
-    'fresh Data Root installation and paired predecessor recovery required'
-  );
+  requireFact(m.tag !== 'v0.2.0', 'fresh Data Root installation required');
   requireFact(
     !m.assertions.forwardMigration,
     'forward migration requires the separate manual backup and update procedure'

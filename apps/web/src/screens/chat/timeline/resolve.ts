@@ -9,7 +9,6 @@ import { timelineNotices } from './notices';
  */
 export const RESOLVE_READ_GAPS = [
   'No connection read lists one connection by connectionRef. Shared MCP selects a server id and Vault lists credential references, so the reference stays text.',
-  'A knowledge page and revision have no URL anchor.',
   'The environment has no user surface; it stays in the inspector.',
   'Attention rows do not say whether the viewer sent the latest message.',
 ] as const;
@@ -346,12 +345,23 @@ function resolveAttention(
   );
 }
 
-function resolveKnowledge(): Resolved {
+function resolveKnowledge(ref: Extract<ObjectRef, { kind: 'knowledge' }>): Resolved {
+  if (!ref.revision) {
+    return {
+      path: '/knowledge',
+      search: '',
+      focus: null,
+      notice: timelineNotices.opensKnowledge,
+    };
+  }
+  const params = new URLSearchParams();
+  params.set('workspace', ref.workspaceId);
+  params.set('revision', ref.revision);
   return {
     path: '/knowledge',
-    search: '',
+    search: params.toString(),
     focus: null,
-    notice: timelineNotices.opensKnowledge,
+    notice: null,
   };
 }
 
@@ -414,7 +424,7 @@ const RESOLVERS: Record<ObjectRef['kind'], Resolver> = {
   audit: (ref) => (ref.kind === 'audit' ? resolveAudit(ref) : unreachable()),
   attention: (ref, facts) =>
     ref.kind === 'attention' ? resolveAttention(ref, facts) : unreachable(),
-  knowledge: () => resolveKnowledge(),
+  knowledge: (ref) => (ref.kind === 'knowledge' ? resolveKnowledge(ref) : unreachable()),
   material: (ref, facts) => (ref.kind === 'material' ? resolveMaterial(ref, facts) : unreachable()),
   connection: () => resolveConnection(),
   gateway: (ref) => (ref.kind === 'gateway' ? resolveGateway(ref) : unreachable()),

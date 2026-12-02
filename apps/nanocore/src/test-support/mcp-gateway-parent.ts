@@ -21,6 +21,9 @@ const server = resolveWorkspaceMcpServer({
         enabled: true,
         id: 'echo',
         pinnedSchemaSnapshotId: null,
+        componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+        bindingRevision: 1,
+        lineage: { pluginMemberKey: null, pluginVersionDigest: null },
         schemaPolicy: 'tracking',
         timeoutMs: 2_000,
         transport: {

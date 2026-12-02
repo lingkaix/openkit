@@ -334,6 +334,7 @@ import {
   admitNanoHostFirstSubmissionInDb,
   admitNanoHostWorkerFinalInDb,
   applyControlCoreJournal,
+  applyCoreNanoHostAttemptAbandonmentInDb,
   applyCoreNanoHostRecoveryReleaseInDb,
   applyUndeliveredRefusalSuccessorInDb,
   commitCoreNanoHostOrphanAuditInDb,
@@ -4885,13 +4886,12 @@ function flush(owner: OwnedDatabase): void {
             const userDb = nativeUserDb(owner, userId);
             const itemIds = request.preparedThreadReadItemIds;
             if (!itemIds) throw new ControlProductPreconditionError();
-            const stored = applyControlThreadReadReceipt(userDb, workspaceId, threadId, itemIds);
+            applyControlThreadReadReceipt(userDb, workspaceId, threadId, itemIds);
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,
               status: 'ok',
               operation: 'thread-read-membership',
-              itemIds: stored,
             };
           } else if (request.operation === 'vault') {
             if (
@@ -4969,16 +4969,24 @@ function flush(owner: OwnedDatabase): void {
               status: 'ok',
               operation: 'nanohost-terminal-release',
               result: withNanoHostDecisionPeers(owner, request, (core, native, workspace) =>
-                ('recoveryExpectedRevision' in request.input &&
-                  request.input.recoveryExpectedRevision !== undefined) ||
-                !('workspaceSteps' in request.input)
-                  ? applyCoreNanoHostRecoveryReleaseInDb(core, request.input, { native, workspace })
-                  : releaseCoreNanoHostTerminalInDb(core, request.input, {
+                'scopes' in request.input
+                  ? applyCoreNanoHostAttemptAbandonmentInDb(core, request.input, {
                       native,
                       workspace,
-                      verifyDrainAndRevocation: (lease) =>
-                        verifyNanoHostTerminalDrainAndRevocation(native, lease),
                     })
+                  : ('recoveryExpectedRevision' in request.input &&
+                        request.input.recoveryExpectedRevision !== undefined) ||
+                      !('workspaceSteps' in request.input)
+                    ? applyCoreNanoHostRecoveryReleaseInDb(core, request.input, {
+                        native,
+                        workspace,
+                      })
+                    : releaseCoreNanoHostTerminalInDb(core, request.input, {
+                        native,
+                        workspace,
+                        verifyDrainAndRevocation: (lease) =>
+                          verifyNanoHostTerminalDrainAndRevocation(native, lease),
+                      })
               ),
             };
           } else if (request.operation === 'repair-kernel') {

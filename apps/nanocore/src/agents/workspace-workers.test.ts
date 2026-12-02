@@ -214,6 +214,10 @@ async function recordWorkerPackage(
         {
           allowedTools: ['list_issues'],
           catalogDigest: digest,
+          componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+          bindingRevision: 1,
+          bindingScope: 'workspace',
+          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
           id: 'github',
           pinnedSchemaSnapshotId: null,
           schemaPolicy: 'pinned',

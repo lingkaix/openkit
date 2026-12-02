@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
@@ -293,6 +293,109 @@ describe('ensureLayout', () => {
       }
     }
   );
+
+  it.each([
+    [
+      'data-root-backup',
+      ['server', 'exports', 'data-root-backup', 'openkit-data-root-backup.json'],
+      'drb_00000000-0000-7000-8000-000000000001',
+    ],
+    [
+      'source',
+      ['server', 'sources', 'registry', 'ks_00000000-0000-7000-8000-000000000001.json'],
+      'ks_00000000-0000-7000-8000-000000000001',
+    ],
+    [
+      'thread',
+      ['server', 'threads', 'th_00000000-0000-7000-8000-000000000001', 'thread.json'],
+      'th_00000000-0000-7000-8000-000000000001',
+    ],
+    [
+      'workspace-deletion-closure',
+      [
+        'server',
+        'exports',
+        'workspace-closures',
+        'ws_00000000-0000-7000-8000-000000000001',
+        'wsclose_00000000-0000-7000-8000-000000000001',
+        'workspace-closure.json',
+      ],
+      'wsclose_00000000-0000-7000-8000-000000000001',
+    ],
+    [
+      'workspace-export',
+      ['server', 'exports', 'workspace-export', 'openkit-workspace-export.json'],
+      'wsexp_00000000-0000-7000-8000-000000000001',
+    ],
+  ] as const)(
+    'refuses a server-held %s envelope with an unsupported organization owner scope',
+    async (recordType, pathSegments, id) => {
+      const root = await mkdtemp(join(tmpdir(), `openkit-layout-${recordType}-owner-`));
+      const path = join(root, ...pathSegments);
+      try {
+        mkdirSync(dirname(path), { recursive: true });
+        const content = JSON.stringify({
+          schemaVersion: 1,
+          recordType,
+          id,
+          ownerScope: 'organization',
+          lineage: {},
+          createdAt: '2026-10-19T00:00:00.000Z',
+          updatedAt: '2026-10-19T00:00:00.000Z',
+          contentDigest: `sha256:${recordType}`,
+          redactionLevel: 'none',
+          sensitivity: 'internal',
+          requiredFeatures: [],
+          extensions: {},
+        });
+        writeFileSync(path, content);
+        expect(() => ensureLayout(root)).toThrow(pathSegments.join('/'));
+        expect(readFileSync(path, 'utf8')).toBe(content);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('quarantines only the Workspace whose Source envelope uses organization scope', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'openkit-layout-workspace-owner-'));
+    const badId = 'ws_00000000-0000-7000-8000-0000000000ba';
+    const goodId = 'ws_00000000-0000-7000-8000-000000000060';
+    const writeSource = (workspaceId: string, ownerScope: string, recordId: string) => {
+      const directory = join(root, 'workspaces', workspaceId, 'sources', 'registry');
+      mkdirSync(directory, { recursive: true });
+      const path = join(directory, `${recordId}.json`);
+      const content = JSON.stringify({
+        schemaVersion: 1,
+        recordType: 'source',
+        id: recordId,
+        ownerScope,
+        lineage: { workspaceId },
+        createdAt: '2026-10-19T00:00:00.000Z',
+        updatedAt: '2026-10-19T00:00:00.000Z',
+        contentDigest: 'sha256:source',
+        redactionLevel: 'none',
+        sensitivity: 'internal',
+        requiredFeatures: [],
+        extensions: {},
+      });
+      writeFileSync(path, content);
+      return { path, content };
+    };
+    try {
+      const bad = writeSource(badId, 'organization', 'ks_00000000-0000-7000-8000-0000000000ba');
+      const good = writeSource(goodId, 'workspace', 'ks_00000000-0000-7000-8000-000000000060');
+      expect(() => ensureLayout(root)).not.toThrow();
+      expect(isScopeAdmitted(root, 'workspace', badId)).toBe(false);
+      expect(isScopeAdmitted(root, 'workspace', goodId)).toBe(true);
+      expect(() => ensureWorkspaceLayout(root, badId)).toThrow('quarantined; check=layout');
+      expect(() => ensureWorkspaceLayout(root, goodId)).not.toThrow();
+      expect(readFileSync(bad.path, 'utf8')).toBe(bad.content);
+      expect(readFileSync(good.path, 'utf8')).toBe(good.content);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it('creates v0.0.3 runtime directories', async () => {
     const root = await mkdtemp(join(tmpdir(), 'openkit-layout-'));

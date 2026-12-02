@@ -694,6 +694,84 @@ describe('Administration', () => {
     expect(screen.queryByText('No current attachment.')).not.toBeInTheDocument();
   });
 
+  it('retains marked Sandbox host capacity after a failed inspection refresh', async () => {
+    const user = userEvent.setup();
+    const hostStatus = {
+      environment: ENVIRONMENT,
+      storage: {
+        attachment: null,
+        capacity: { availableBytes: 4_000, totalBytes: 8_000 },
+        layoutDigest: ENVIRONMENT.layoutDigest,
+        scopeDigest: `sha256:${'c'.repeat(64)}`,
+        state: 'available' as const,
+        storageRef: STORAGE_REF,
+        targets: [],
+      },
+    };
+    const getWorkerEnvironmentStatus = vi
+      .fn()
+      .mockResolvedValueOnce(hostStatus)
+      .mockRejectedValueOnce(new ApiCallError(500, 'private-host-canary'));
+    const client = makeClient({
+      'worker-environment.list': vi
+        .fn()
+        .mockResolvedValue({ items: [ENVIRONMENT], nextCursor: null }),
+      'worker-environment.status': getWorkerEnvironmentStatus,
+    });
+    renderScreen(client);
+
+    await user.click(await screen.findByRole('button', { name: 'Refresh status' }));
+    expect(await screen.findByText('Available capacity 4K byte of 8K byte.')).toBeInTheDocument();
+    expect(screen.getByText('Fresh')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+    expect(await screen.findByText("Couldn't inspect that environment.")).toBeInTheDocument();
+    expect(screen.getByText('Available capacity 4K byte of 8K byte.')).toBeInTheDocument();
+    expect(screen.getByText('Retained')).toBeInTheDocument();
+    expect(screen.queryByText(/private-host-canary/)).not.toBeInTheDocument();
+  });
+
+  it.each([401, 403])(
+    'hides a retained Sandbox inspection after a %s refresh denial',
+    async (status) => {
+      const user = userEvent.setup();
+      const hostStatus = {
+        environment: ENVIRONMENT,
+        storage: {
+          attachment: null,
+          capacity: { availableBytes: 4_000, totalBytes: 8_000 },
+          layoutDigest: ENVIRONMENT.layoutDigest,
+          scopeDigest: `sha256:${'c'.repeat(64)}`,
+          state: 'available' as const,
+          storageRef: STORAGE_REF,
+          targets: [],
+        },
+      };
+      const getWorkerEnvironmentStatus = vi
+        .fn()
+        .mockResolvedValueOnce(hostStatus)
+        .mockRejectedValueOnce(new ApiCallError(status, 'private-host-denial'));
+      const client = makeClient({
+        'worker-environment.list': vi
+          .fn()
+          .mockResolvedValue({ items: [ENVIRONMENT], nextCursor: null }),
+        'worker-environment.status': getWorkerEnvironmentStatus,
+      });
+      renderScreen(client);
+
+      await user.click(await screen.findByRole('button', { name: 'Refresh status' }));
+      expect(await screen.findByText('Available capacity 4K byte of 8K byte.')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+
+      expect(
+        await screen.findByText(/Access denied\. Sandbox status stays hidden/)
+      ).toBeInTheDocument();
+      expect(screen.queryByText('Available capacity 4K byte of 8K byte.')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Observed at/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/private-host-denial/)).not.toBeInTheDocument();
+    }
+  );
+
   it('states an unknown host result and offers inspection instead of replaying an effect', async () => {
     const user = userEvent.setup();
     const getWorkerEnvironmentStatus = vi.fn().mockResolvedValue({

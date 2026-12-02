@@ -353,7 +353,6 @@ export function TimelineScroll({
     const onScroll = () => {
       if (restoreLock.current) {
         if (!correcting.current) reapplyRestore.current();
-        writeTimelineHistory(window.history, { scrollTop: scroller.scrollTop });
         return;
       }
       const next = isFollowing(distanceFromEnd(scroller));

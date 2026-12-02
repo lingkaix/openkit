@@ -1,6 +1,10 @@
 {
   "schemaVersion": 1,
   "operations": {
+    "administration.attempt-abandon": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "administration.cleanup-read": {
       "stability": "settled",
       "state": "active",
@@ -147,7 +151,7 @@
     "artifact.review.select": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:52eaf39a263b6cf21a8c0784b8a9f33a749a015baf996f905348c71540726ae6"
+      "digest": "sha256:8c20d63b1e0b8447e0bf2e2eca48219bc639bffde5f595310fe810b87735701a"
     },
     "artifact.version-commit": {
       "stability": "settled",
@@ -774,7 +778,7 @@
     "material.revision-read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:4364433117ddf8cc9f0cb4f292f0306d961932907b060c9beee44963d8405044"
+      "digest": "sha256:19ea99f87aaf7c4059ed16f16e78c07859b8132df6ac051d1653b9351bda0569"
     },
     "material.revision-save": {
       "stability": "settled",
@@ -1121,7 +1125,7 @@
     "task.start": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:60990ae48490d195e8478d038ca47b3f4cb443b302138c90fe84dd40ed5b1e49"
+      "digest": "sha256:0540c9892ccffbe0ee9e8ad9c4e96c00f8ea75ae29df91be2324dc66c43a212e"
     },
     "task.steer": {
       "stability": "settled",
@@ -1270,12 +1274,12 @@
     "vault.grant-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1c5b5361440c3c036a33d65ec42a1776752c023ddabf6c602c0c38b85f881ef9"
+      "digest": "sha256:ad063e6c56432f85a7dca304755093bf34dd4c43bb6bc9513ba8ca57054039db"
     },
     "vault.grant-narrow": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:534a8c6624e4e0573de1755ad20c016620b8d9a5555f374ce6e79b97a39900ee"
+      "digest": "sha256:abd49dd0317d65ce3940d6ae395ab906ee397cedf6db5c8cc4f75eb3ffb5602c"
     },
     "vault.grant-request": {
       "stability": "settled",
@@ -1290,7 +1294,7 @@
     "vault.grant-revoke": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:b2e76ceb8dca0f2c6c00fc5b80add779cad2609e5985150740fea7f04e696933"
+      "digest": "sha256:c3adb2b941b998086e41ee71fa45163a9c2b7c05ac3fc8c00e4b9e38f4248372"
     },
     "vault.grant-withdraw": {
       "stability": "release-coupled",
@@ -1410,6 +1414,10 @@
       "stability": "settled",
       "state": "active",
       "digest": "sha256:807a59a918f77c2c376c25fe824f7ba1ef2017afe39dbca22ea574a249c6b24f"
+    },
+    "worker-environment.idle-stop": {
+      "stability": "release-coupled",
+      "state": "retired"
     },
     "worker-environment.list": {
       "stability": "settled",

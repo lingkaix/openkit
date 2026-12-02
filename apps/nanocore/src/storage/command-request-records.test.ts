@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EntityKind } from '@openkit/protocol';
@@ -249,6 +249,17 @@ describe('kind-named command response pointers', () => {
       }
     }
   );
+
+  it('refuses the removed pending-user-turn response kind at the input boundary', () => {
+    const untrusted = {
+      kind: 'pending_user_turn',
+      id: testEntityId('tu', 'pending-user-turn'),
+    } as unknown as CommandRequestResponse;
+
+    expect(() => normalizeCommandRequestResponse('task.start', untrusted)).toThrow(
+      'kind is unsupported'
+    );
+  });
 
   it.each(['future-core-kind', 'knowledge_observation', 'knowledge_claim', 'knowledge_conflict'])(
     'refuses unsupported Core response kind %s instead of treating it as an opaque owner',

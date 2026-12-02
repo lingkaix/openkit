@@ -16,6 +16,7 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { ArtifactReviewDecisionSchema } from './action-center.js';
+import { EvaluationNoteSchema } from './evaluation.js';
 import { JudgementRecordReaderSchema } from './evaluation-readers.js';
 import { ArtifactReviewRangeFeedbackSchema } from './material-range.js';
 
@@ -385,7 +386,7 @@ export const SelectArtifactReviewCandidateRequestSchema = z
   .object({
     requestId: requestIdSchema,
     contentDigest: contentDigestSchema,
-    reason: z.string().min(1).optional(),
+    reason: EvaluationNoteSchema.optional(),
   })
   .strict();
 

@@ -287,7 +287,7 @@ A Goal-dispatched Task is an ordinary worker Turn on this envelope. This envelop
 
 ### Runtime Checkpoint
 
-NanoCore persists an app-local runtime checkpoint before a non-idempotent or long-running boundary. The retained record is `WorkerCheckpointRecord` in `apps/nanocore/src/runtime/worker-checkpoints.ts`. The accepted stages remain the five stages named above. That artifact also admits `waiting_for_user`. Linking the artifact does not add that stage to this contract. The extra stored value remains [#726](https://github.com/lingkaix/openkit/issues/726).
+NanoCore persists an app-local runtime checkpoint before a non-idempotent or long-running boundary. The retained record is `WorkerCheckpointRecord` in `apps/nanocore/src/runtime/worker-checkpoints.ts`. The accepted stages remain the five stages named above.
 
 `requestId` and `requestInputHash` are required on every checkpoint because this envelope is limited to accepted worker commands, including a Goal-dispatched Task. `goalId` may name the Goal that authorized that Task and may be absent. `taskId` stays absent because a Task has no separate task record. A non-null `taskId` is not this contract. A missing Goal removed by the accepted deletion is known absence, not `recovery_required`. A contradictory non-Goal owner still returns `recovery_required`. Any future checkpointed system operation requires its own accepted design and must not reuse this envelope through nullable command identity. These fields bind partial-failure inspection to the original command without storing the prompt or full request.
 
@@ -354,7 +354,6 @@ No test is required for deferred multi-process, multi-target, fairness, hot-fail
 - Original context-package recovery - Recovery does not restore the original package - #132
 - Interrupted-worker guidance and disabled-resume projection - Those recovery actions are not projected - #733
 - Worker package policy summaries and Knowledge descriptors - Those package contents are absent - #565
-- Checkpoint stages are exactly the five accepted stages - The stored schema still admits unproduced `waiting_for_user` - #726
 
 ## Decisions
 

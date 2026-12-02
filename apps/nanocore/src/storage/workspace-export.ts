@@ -108,6 +108,11 @@ export const UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS = [
   'records/knowledge-observations.jsonl',
   'records/knowledge-claims.jsonl',
   'records/knowledge-conflicts.jsonl',
+  'records/knowledge-proposals.jsonl',
+  'records/knowledge-proposal-reviews.jsonl',
+  'records/workspace.json',
+  'workspace.json',
+  'workspace-files/workspace.json',
   'workspace-files/imports/recurrence-history.json',
 ] as const;
 
@@ -1097,6 +1102,13 @@ export function verifyWorkspaceExportTree(
   ) {
     throw new Error('Workspace export is missing records/agent-resource-catalog.json.');
   }
+  if (
+    !manifest.contentInventory.some(
+      (entry) => entry.path === 'workspace-files/config/workspace.jsonc'
+    )
+  ) {
+    throw new Error('Workspace export is missing workspace-files/config/workspace.jsonc.');
+  }
   if (manifest.contentDigest !== digestText(JSON.stringify(originalManifest.contentInventory))) {
     throw new Error('Workspace export manifest content digest does not match its inventory.');
   }
@@ -1152,6 +1164,38 @@ export function verifyWorkspaceExportTree(
         throw new Error(`Invalid UTF-8 canonical export file: ${entry.path}`);
       fileContents.set(entry.path, text);
     }
+  }
+  const workspaceRecordText = fileContents.get('records/workspace-record.json');
+  if (workspaceRecordText !== undefined) {
+    const workspaceRecord: unknown = JSON.parse(workspaceRecordText);
+    if (!isRecord(workspaceRecord)) {
+      throw new Error('Workspace export system record must be an object.');
+    }
+    if (
+      'name' in workspaceRecord ||
+      'defaultAgentId' in workspaceRecord ||
+      'defaults' in workspaceRecord
+    ) {
+      throw new Error(
+        'Workspace export system record must not contain moved name, defaultAgentId, or defaults fields.'
+      );
+    }
+  }
+  const workspaceConfigText = fileContents.get('workspace-files/config/workspace.jsonc');
+  if (workspaceConfigText !== undefined) {
+    const parsedConfig = parseJsoncObject(
+      workspaceConfigText,
+      'workspace-files/config/workspace.jsonc'
+    );
+    const configWorkspace: unknown = parsedConfig.workspace;
+    if (
+      !isRecord(configWorkspace) ||
+      typeof configWorkspace.name !== 'string' ||
+      configWorkspace.name.trim().length === 0
+    ) {
+      throw new Error('Workspace export config must contain the required workspace name.');
+    }
+    readRetainedV1(parsedConfig, (record) => WorkspaceConfigSchema.parse(record));
   }
   // Check required semantics before Thread payload projections can strip them.
   for (const row of fileContents.has('records/threads.jsonl')

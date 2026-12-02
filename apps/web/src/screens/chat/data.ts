@@ -44,6 +44,7 @@ import {
   isCursorExpired,
   lostUpdateSameCount,
   readRetryAfterSeconds,
+  retryAfterDelayMs,
 } from './timeline/degraded';
 import {
   cursorInput,
@@ -1193,7 +1194,7 @@ export function useLiveThreadItems(
           } else if (isBusyStatus(error)) {
             const seconds = readRetryAfterSeconds(error);
             report(owner, retry, 'busy', seconds);
-            retryTimer = setTimeout(retry, seconds * 1000);
+            retryTimer = setTimeout(retry, Math.max(1_000, retryAfterDelayMs(seconds)));
           } else {
             report(owner, retry, 'reconnecting');
             retryTimer = setTimeout(retry, backoffDelayMs(attempt));

@@ -194,6 +194,27 @@ describe('exact Artifact candidate comparison', () => {
     expect(screen.queryByText('private transport failure')).not.toBeInTheDocument();
   });
 
+  it('withholds an over-1 MB candidate original and keeps its exact download action', async () => {
+    const largeBody = 'x'.repeat(1_000_001);
+    list.mockResolvedValue({ items: [set] });
+    versionRead.mockImplementation(({ artifactVersion }: { artifactVersion: number }) => {
+      const exact = version(artifactVersion === 1 ? first : second);
+      if (artifactVersion === 1)
+        exact.artifact.content = { format: 'markdown', body: largeBody } as never;
+      return Promise.resolve(exact);
+    });
+    mount();
+    await userEvent.click(
+      await screen.findByRole('button', { name: `Open comparison ${set.candidateSetId}` })
+    );
+    await screen.findByRole('link', { name: 'Open output' });
+    expect(screen.queryByText(largeBody)).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open output' })).toHaveAttribute(
+      'href',
+      '/download/1'
+    );
+  });
+
   it('hides protected originals and choices when the current comparison read fails', async () => {
     list.mockResolvedValue({ items: [set] });
     const { client } = mount();

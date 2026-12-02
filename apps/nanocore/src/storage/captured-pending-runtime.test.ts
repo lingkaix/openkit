@@ -629,6 +629,9 @@ const nativeCatalog = {
       allowedTools: ['create-thread'],
       credentialBindings: [],
       pinnedSchemaSnapshotId: null,
+      componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+      bindingRevision: 1,
+      lineage: { pluginMemberKey: null, pluginVersionDigest: null },
       schemaPolicy: 'tracking' as const,
       timeoutMs: 2000,
       transport: {

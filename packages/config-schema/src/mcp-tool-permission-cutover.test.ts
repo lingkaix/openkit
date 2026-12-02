@@ -23,7 +23,15 @@ const shapes = [
   {
     name: 'AEP supply',
     schema: AgentEnvironmentMcpServerSchema,
-    input: { ...supply, id: 'echo', catalogDigest: `sha256:${'1'.repeat(64)}` },
+    input: {
+      ...supply,
+      id: 'echo',
+      catalogDigest: `sha256:${'1'.repeat(64)}`,
+      componentVersionDigest: `sha256:${'2'.repeat(64)}`,
+      bindingRevision: 1,
+      bindingScope: 'workspace',
+      lineage: { pluginMemberKey: null, pluginVersionDigest: null },
+    },
   },
 ];
 

@@ -3549,34 +3549,58 @@ describe('app api schemas', () => {
       artifactIds: ['ar_00000000-0000-71b9-88b9-1f73be293bf4'],
       reviewIds: ['swr_task_result'],
     });
-    expect(TaskModeAttemptStateSchema.parse('cancelled')).toBe('cancelled');
     expect(() => TaskModeAttemptStateSchema.parse('needs-review')).toThrow();
+    for (const state of [
+      'queued',
+      'running',
+      'completed',
+      'awaiting-human',
+      'blocked',
+      'cancelled',
+      'failed',
+    ]) {
+      expect(TaskModeAttemptStateSchema.parse(state)).toBe(state);
+    }
+    expect(TaskModeAttemptStateSchema.safeParse('escalated-to-goal').success).toBe(false);
+    const escalation = {
+      targetMode: 'goal',
+      goalId: 'goal_1',
+      reason: 'The request needs explicit Goal Mode planning.',
+    };
+    const escalationTurn = {
+      id: 'tu_00000000-0000-7ae2-b8ad-bd9415f8e874',
+      owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+      threadId: 'th_00000000-0000-7000-8000-000000000001',
+      triggerActor: { kind: 'user', id: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b' },
+      items: [],
+      status: 'completed',
+      configVersion: null,
+      feedback: null,
+      error: null,
+      startedAt: timestamp,
+      completedAt: timestamp,
+      durationMs: 1,
+    };
     expect(
-      StartTaskModeResponseSchema.parse({
+      StartTaskModeResponseSchema.safeParse({
         state: 'escalated-to-goal',
-        escalation: {
-          targetMode: 'goal',
-          goalId: 'goal_1',
-          reason: 'The request needs explicit Goal Mode planning.',
-        },
+        escalation,
         evidence: {
           itemIds: ['it_00000000-0000-7af7-a15f-76f69a2469cb'],
           artifactIds: [],
         },
-        turn: {
-          id: 'tu_00000000-0000-7ae2-b8ad-bd9415f8e874',
-          owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-          threadId: 'th_00000000-0000-7000-8000-000000000001',
-          triggerActor: { kind: 'user', id: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b' },
-          items: [],
-          status: 'completed',
-          configVersion: null,
-          feedback: null,
-          error: null,
-          startedAt: timestamp,
-          completedAt: timestamp,
-          durationMs: 1,
+        turn: escalationTurn,
+      }).success
+    ).toBe(false);
+    expect(
+      StartTaskModeResponseSchema.parse({
+        state: 'completed',
+        escalation,
+        evidence: {
+          itemIds: ['it_00000000-0000-7af7-a15f-76f69a2469cb'],
+          artifactIds: [],
         },
+        turn: escalationTurn,
       }).escalation?.goalId
     ).toBe('goal_1');
   });
@@ -4706,7 +4730,13 @@ describe('app api schemas', () => {
         { kind: 'thread', id: 'th_00000000-0000-7000-8000-000000000001' },
       ],
     });
-    for (const unownedStage of ['reviewing', 'verifying', 'saving', 'recovering']) {
+    for (const unownedStage of [
+      'reviewing',
+      'verifying',
+      'saving',
+      'recovering',
+      'waiting_for_user',
+    ]) {
       expect(WorkerRecoveryStageSchema.safeParse(unownedStage).success).toBe(false);
     }
     expect(WorkerRecoveryStageSchema.parse('failed')).toBe('failed');

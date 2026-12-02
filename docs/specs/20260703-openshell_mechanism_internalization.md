@@ -41,7 +41,7 @@ This specification owns the internalization boundary between NanoCore's canonica
 - NanoCore MUST be able to regenerate every OpenShell provider profile, provider instance definition, and derived policy artifact from `VaultReference`, `VaultGrant`, `VaultInjectionPlan`, `PermissionDecision`, AEP snapshot, and Workspace records alone (`apps/nanocore/src/runtime/provider-credential-binding.ts`, `apps/nanohost/src/openshell_provider.rs`, `apps/nanohost/src/openshell_policy.rs`). NanoCore-owned provider access shape definitions (credential declaration, endpoint policy, binaries, refresh strategy selection) are configuration-schema records referenced by Vault references and AEP snapshots and replace reading OpenShell built-in profiles as product truth.
 - Generated OpenShell artifacts MUST NOT be edited in place on the Gateway to change OpenKit behavior; the change path is to update NanoCore records, regenerate, and re-derive.
 - Public App API, remote MCP, administrator CLI, Web UI, and Action Center surfaces MUST expose only NanoCore record IDs and redacted summaries, never OpenShell profile IDs, instance names, policy YAML, Gateway internals, or placeholder variable values.
-- The mapping layer that renders NanoCore records into OpenShell artifacts and imports OpenShell evidence back MUST carry an explicit mapping version (current `mappingMajor` is `1` in `apps/nanohost/src/openshell_provider_delivery.rs`), and every derived artifact and imported record MUST record that mapping version and the actual OpenShell release identity used by the runtime (#809).
+- The mapping layer that renders NanoCore records into OpenShell artifacts and imports OpenShell evidence back MUST carry an explicit mapping version (current `mappingMajor` is `1` in `apps/nanohost/src/openshell_provider_delivery.rs`), and every derived artifact and imported record MUST record that mapping version and the actual OpenShell release identity used by the runtime. Each native static Provider protection proof carries that identity in its required `openshellRelease` string field as the Gateway health-reported release version observed by NanoHost during the producing operation.
 
 ### Derivation Contract
 
@@ -158,7 +158,6 @@ Rules:
 
 - Static Provider in-place replacement, delegated refresh runtime projection/collection and real-OpenShell qualification - Native writer ownership and human-authored delegation authority are implemented, but static `replace` refuses, `oauth2_refresh_token` remains blocked without whole-family recovery, and production refresh projection/collection and real-OpenShell qualification remain incomplete - #604
 - Fine-grained NGAC `PermissionDecision` row compilation for every individual OpenShell policy fragment - Launch binds to NanoCore policy snapshot lineage and durable gateway/vault/worker `PermissionDecision` rows, without a separate decision row per derived policy fragment - #373
-- Explicit OpenShell release identity field on each native static Provider protection proof object - Native proof records mapping version, `profile_digest`, and effective-policy digest while the OpenShell release pin is enforced at the runtime boundary (`apps/nanohost/openshell/release.json`) - #809
 
 ## Decisions
 

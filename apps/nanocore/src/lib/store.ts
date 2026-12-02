@@ -158,7 +158,7 @@ import {
 } from '../config/runtime-config.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { unresolvedNotebookSubjects } from '../knowledge/conflicts.js';
-import { KnowledgeNotebook, validateNotebookFiles } from '../knowledge/notebook.js';
+import { type KnowledgeNotebook, validateNotebookFiles } from '../knowledge/notebook.js';
 import { NotebookError } from '../knowledge/notebook-error.js';
 import {
   initializeWorkspaceNotebook,
@@ -417,9 +417,8 @@ interface PreparedKnowledgeProposalFacts {
   readonly knowledgeIds?: ReadonlySet<string>;
 }
 
-/** Exact previously inspected candidate material for the same creation projection. */
-interface PreparedKnowledgeProposalProjection {
-  readonly notebook: KnowledgeNotebook;
+/** Exact candidate bytes and Workspace selection; current authority is checked again at projection. */
+interface PreparedKnowledgeProposalProjection extends WorkspaceNotebookSelection {
   readonly candidate: Awaited<ReturnType<KnowledgeNotebook['retainedCandidateAsync']>>;
 }
 
@@ -662,7 +661,6 @@ export type CommandRequestResponseKind =
   | 'goal'
   | 'goal_plan'
   | 'goal_review'
-  | 'pending_user_turn'
   | 'steering_terminal_outcome'
   | 'material'
   | 'material_revision'
@@ -2435,7 +2433,12 @@ export class FsStore {
       if (actual !== expected) {
         throw knowledgeProposalAuthorityError('recovery_required');
       }
-      const notebook = prepared?.notebook ?? this.proposalNotebook(proposal.workspaceId);
+      // Reuse a matching selection, but read current authority again after Review advances the head.
+      const currentNotebook = readWorkspaceNotebookSelection({
+        ...this.workspaceKnowledgeSelectionInput(proposal.workspaceId),
+        ...(prepared ? { preparedSelection: prepared } : {}),
+      }).notebook;
+      const notebook = prepared?.notebook ?? currentNotebook;
       const candidate = prepared?.candidate ?? notebook.retainedCandidate(proposal.id);
       const content = proposal.canonicalPageBytes;
       const baseFiles = notebook.readContent(proposal.baseRevision);
@@ -9216,11 +9219,9 @@ export class FsStore {
         getWorkspaceProductReadHandle(scope.path, { kind: 'workspace', workspaceId }).sqlite;
       const db = { scope: 'workspace' as const, workspaceId, sqlite };
       const root = this.workspaceRootPath(workspaceId);
-      const rows = prepared
-        ? [...prepared.keys()].map((proposal_id) => ({ proposal_id }))
-        : (sqlite
-            .prepare('SELECT proposal_id FROM knowledge_notebook_proposals ORDER BY proposal_id')
-            .all() as { proposal_id: string }[]);
+      const rows = sqlite
+        .prepare('SELECT proposal_id FROM knowledge_notebook_proposals ORDER BY proposal_id')
+        .all() as { proposal_id: string }[];
       const proposals: KnowledgeProposalRecord[] = [];
       const reviews: KnowledgeProposalReviewRecord[] = [];
       for (const row of rows) {
@@ -9271,7 +9272,7 @@ export class FsStore {
   }
 
   /** Prepares the original inventory snapshot's immutable facts; current SQL tuples are re-read later. */
-  private async prepareKnowledgeProposalProjectionReads(
+  public async prepareKnowledgeProposalProjectionReads(
     workspaceId: string
   ): Promise<ReadonlyMap<string, PreparedKnowledgeProposalProjection>> {
     try {
@@ -9293,14 +9294,13 @@ export class FsStore {
       });
       const prepared = new Map<string, PreparedKnowledgeProposalProjection>();
       if (!records.length) return prepared;
-      const notebook = await new KnowledgeNotebook({
-        repositoryPath: join(this.workspaceRootPath(workspaceId), 'knowledge', 'notebook.git'),
-      }).withPreparedReadsAsync([
+      const selection = await this.prepareWorkspaceKnowledgeProposalReads(workspaceId, [
         ...new Set(records.flatMap((record) => [record.baseRevision, record.candidateRevision])),
       ]);
+      const notebook = selection.notebook;
       for (const record of records) {
         prepared.set(record.proposalId, {
-          notebook,
+          ...selection,
           candidate: await notebook.retainedCandidateAsync(record.proposalId),
         });
       }
@@ -9717,10 +9717,11 @@ export class FsStore {
    */
   public projectKnowledgeProposalDecision(
     workspaceId: string,
-    reviewId: string
+    reviewId: string,
+    preparedReads?: ReadonlyMap<string, PreparedKnowledgeProposalProjection>
   ): SubmitKnowledgeProposalDecisionResponse {
     this.getWorkspace(workspaceId);
-    this.refreshKnowledgeProposalInventory(workspaceId);
+    this.refreshKnowledgeProposalInventory(workspaceId, preparedReads);
     const review = [...this.knowledgeProposalReviews.values()]
       .flat()
       .find(
@@ -9730,13 +9731,15 @@ export class FsStore {
     if (!review || !proposal || proposal.workspaceId !== workspaceId) {
       throw knowledgeProposalAuthorityError('recovery_required');
     }
-    const proposalBytes = this.verifiedKnowledgeProposalBytes(proposal);
+    const prepared = preparedReads?.get(review.proposalId);
+    const proposalBytes = this.verifiedKnowledgeProposalBytes(proposal, prepared);
     this.verifiedKnowledgeProposalReview(proposal, review.reviewId, proposalBytes);
 
     let application: KnowledgeProposalApplication | null = null;
     if (review.decision === 'accepted') {
-      const notebook = this.proposalNotebook(workspaceId);
-      notebook.history({ revision: proposal.candidateRevision, limit: 1 });
+      const currentNotebook = this.proposalNotebook(workspaceId);
+      currentNotebook.history({ revision: proposal.candidateRevision, limit: 1 });
+      const notebook = prepared?.notebook ?? currentNotebook;
       const pageBytes = notebook.readRevision(proposal.candidateRevision).files[
         `${proposal.knowledgePageId}.md`
       ];

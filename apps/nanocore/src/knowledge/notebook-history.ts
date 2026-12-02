@@ -1,8 +1,10 @@
+import { join } from 'node:path';
 import {
   KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES,
   type KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS,
   RestoreKnowledgeNotebookResponseSchema,
 } from '@openkit/app-api-schemas';
+import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import {
   type AdmittedOperationContext,
@@ -19,9 +21,13 @@ import {
 } from '../retrieval-knowledge-adapter.js';
 import { notebookOperationWritingContext } from '../security/notebook-influence.js';
 import { type KnowledgeNotebook, NotebookError } from './notebook.js';
+import type { WorkspaceNotebookRead } from './notebook-index-source.js';
 import { humanPageBytes, publishWorkspaceNotebook } from './notebook-publication.js';
 import { readWorkspaceNotebookPublicationFacts } from './notebook-workspace-owner.js';
-import type { WorkspaceNotebookSelection } from './notebook-workspace-selection.js';
+import {
+  prepareWorkspaceNotebookReads,
+  type WorkspaceNotebookSelection,
+} from './notebook-workspace-selection.js';
 import { parseSourcePointer } from './source-pointers.js';
 
 /** Existing native authority and publication dependencies; no history-owned state is retained. */
@@ -88,6 +94,30 @@ export class AuthorizedHistory {
     this.read(notebook.publishedRevision(), []);
   }
 
+  /** Carries request-local immutable bytes into the synchronous authority boundary without carrying its grant. */
+  private notebookRead(revision: string, paths: readonly string[]): WorkspaceNotebookRead {
+    const selectedInspection = this.notebook.inspectRevision(revision);
+    const pagePaths = paths.filter((path) => !path.startsWith('@sources/'));
+    const files = this.notebook.readRevision(
+      revision,
+      pagePaths.filter((path) => Object.hasOwn(selectedInspection.entries, path))
+    ).files;
+    const selected = { ...selectedInspection, files };
+    const currentRevision = this.workspaceSelection.head.notebookCommit;
+    return {
+      workspaceRoot: this.workspaceSelection.workspaceRoot,
+      notebook: this.notebook,
+      selection: this.workspaceSelection,
+      current:
+        revision === currentRevision
+          ? selected
+          : { ...this.notebook.inspectRevision(currentRevision), files: {} },
+      selected,
+      scopeSchemaText: this.workspaceSelection.scopeSchemaText,
+      schemaContentDigest: this.workspaceSelection.head.schemaContent.reference.contentDigest,
+    };
+  }
+
   /** Read each selected existing path under current source and destination authority. */
   private read(revision: string, paths: readonly string[]): Map<string, string> {
     const result = readAuthorizedWorkspaceNotebookPages({
@@ -95,6 +125,7 @@ export class AuthorizedHistory {
       workspaceId: this.workspaceId,
       access: this.access,
       notebookRevision: revision,
+      notebookRead: this.notebookRead(revision, paths),
       pageIds: paths
         .filter((path) => !path.startsWith('@sources/'))
         .map((path) => path.slice(0, -3)),
@@ -232,30 +263,56 @@ export function createNotebookHistoryOperations(
   failure: (error: unknown) => never
 ): Handlers {
   const { store, coreDb } = dependencies;
-  const open = (workspaceId: string, context: AdmittedOperationContext) => {
+  const open = async (workspaceId: string, context: AdmittedOperationContext) => {
     const dataRoot = store?.getDataRoot();
     if (!store || !coreDb || !dataRoot || !dependencies.repositoryWorkspaceDb)
       throw new OperationError('recovery_required', 'Notebook storage is unavailable.', 503);
-    const selection = (() => {
-      const workspaceDb = dependencies.repositoryWorkspaceDb!(workspaceId);
-      try {
-        return readCurrentWorkspaceNotebookSelection({
-          workspaceDb,
+    const workspaceDb = dependencies.repositoryWorkspaceDb(workspaceId);
+    try {
+      const selection = await prepareWorkspaceNotebookReads({
+        workspaceDb,
+        workspaceRoot: join(dataRoot, 'workspaces', workspaceId),
+        knowledgeBaseId: readDefaultKnowledgeBaseId({
           dataRoot,
-          workspaceId,
-        });
-      } finally {
-        workspaceDb.sqlite.close();
-      }
-    })();
-    return new AuthorizedHistory(selection.notebook, dataRoot, workspaceId, selection, {
-      store,
-      coreDb,
-      actor: context.actorRef,
-      requestActor: publicOperationActor(context),
-      outputThreadId: context.queryContext?.threadId,
-      outputTurnId: context.queryContext?.turnId,
-    });
+          scope: { kind: 'workspace', workspaceId },
+        }),
+        readPaths: [],
+        sources: false,
+      });
+      return new AuthorizedHistory(selection.notebook, dataRoot, workspaceId, selection, {
+        store,
+        coreDb,
+        actor: context.actorRef,
+        requestActor: publicOperationActor(context),
+        outputThreadId: context.queryContext?.threadId,
+        outputTurnId: context.queryContext?.turnId,
+      });
+    } finally {
+      workspaceDb.sqlite.close();
+    }
+  };
+  const openFresh = (workspaceId: string, context: AdmittedOperationContext) => {
+    const dataRoot = store?.getDataRoot();
+    if (!store || !coreDb || !dataRoot || !dependencies.repositoryWorkspaceDb)
+      throw new OperationError('recovery_required', 'Notebook storage is unavailable.', 503);
+    const workspaceDb = dependencies.repositoryWorkspaceDb(workspaceId);
+    try {
+      const selection = readCurrentWorkspaceNotebookSelection({
+        workspaceDb,
+        dataRoot,
+        workspaceId,
+      });
+      return new AuthorizedHistory(selection.notebook, dataRoot, workspaceId, selection, {
+        store,
+        coreDb,
+        actor: context.actorRef,
+        requestActor: publicOperationActor(context),
+        outputThreadId: context.queryContext?.threadId,
+        outputTurnId: context.queryContext?.turnId,
+      });
+    } finally {
+      workspaceDb.sqlite.close();
+    }
   };
   const run = async <T>(action: () => T | Promise<T>): Promise<T> => {
     try {
@@ -266,20 +323,20 @@ export function createNotebookHistoryOperations(
   };
   return {
     'knowledge.notebook.history': async (input, context) =>
-      run(() => open(input.workspaceId, context).history(input)),
+      run(async () => (await open(input.workspaceId, context)).history(input)),
     'knowledge.notebook.diff': async (input, context) =>
-      run(() => ({
+      run(async () => ({
         baseRevision: input.baseRevision,
         fromRevision: input.fromRevision,
         forRestore: input.forRestore === true,
         ...boundedNotebookDiff(
-          open(input.workspaceId, context).diff(input, input.forRestore),
+          (await open(input.workspaceId, context)).diff(input, input.forRestore),
           input.forRestore === true
         ),
       })),
     'knowledge.notebook.restore': async (input, context) =>
       run(async () => {
-        const history = open(input.workspaceId, context);
+        const history = openFresh(input.workspaceId, context);
         const { changes } = boundedNotebookDiff(history.diff(input, true), true);
         const actor = context.actorRef;
         const { runtimeConfigManager, repositoryWorkspaceDb, inflightCommands } = dependencies;

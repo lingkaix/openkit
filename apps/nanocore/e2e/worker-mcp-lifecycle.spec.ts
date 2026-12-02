@@ -43,7 +43,7 @@ import {
   TurnReadProjectionSchema,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { describe, it } from 'vitest';
+import { describe, it, onTestFailed, onTestFinished } from 'vitest';
 import transportRevision from '../dist/auth/nanohost-transport-revision.json' with { type: 'json' };
 import {
   type WorkerStoragePlacementRecord,
@@ -78,6 +78,82 @@ let workerReleaseIdentity: unknown = null;
 interface PublicApp {
   baseUrl: string;
   administratorToken: string;
+}
+
+interface LifecycleStageLog {
+  record(stage: string): void;
+  describe(): string;
+}
+
+/** Aggregates only fixed stage names and their counts; request bytes, secrets and paths are never retained. */
+function createLifecycleStageLog(): LifecycleStageLog {
+  const counts = new Map<string, number>();
+  let last = 'none';
+  return {
+    record(stage) {
+      if (!/^[a-z][a-z0-9.-]{1,79}$/.test(stage)) return;
+      last = stage;
+      if (!counts.has(stage) && counts.size >= 64) return;
+      counts.set(stage, (counts.get(stage) ?? 0) + 1);
+    },
+    describe() {
+      return describeLifecycleStageCounts(last, counts);
+    },
+  };
+}
+
+let activeLifecycleStageLog: LifecycleStageLog | undefined;
+
+function recordLifecycleStage(stage: string): void {
+  activeLifecycleStageLog?.record(stage);
+}
+
+function lifecycleStageFailure(error: unknown, stages: LifecycleStageLog): Error {
+  const suffix = `Lifecycle stages: ${stages.describe()}.`;
+  if (error instanceof Error) {
+    if (!error.message.includes('Lifecycle stages:')) error.message += `\n${suffix}`;
+    return error;
+  }
+  return new Error(`${String(error)}\n${suffix}`);
+}
+
+function describeLifecycleStageCounts(last: string, counts: ReadonlyMap<string, number>): string {
+  const counted = [...counts.entries()].map(([stage, count]) => `${stage}:${count}`).join(', ');
+  return `last=${last}; counts=${counted || 'none'}`;
+}
+
+interface LifecycleCaseResources {
+  dataRoot?: string;
+  fixtureRoot?: string;
+  h2?: ClientHttp2Session;
+  harness?: NanoCoreHarness;
+  provider?: Awaited<ReturnType<typeof startInferenceProvider>>;
+  mcpServerPids: Set<number>;
+  cleaned: boolean;
+  bodySettled: boolean;
+}
+
+/** Best-effort, exactly-once case cleanup shared by normal settlement and Vitest's timeout hook. */
+async function cleanupLifecycleCaseResources(
+  resources: LifecycleCaseResources,
+  force = false
+): Promise<void> {
+  if (resources.cleaned) return;
+  resources.cleaned = true;
+  resources.h2?.destroy();
+  if (resources.harness)
+    await (force ? resources.harness.kill() : resources.harness.stop()).catch(() => {});
+  await resources.provider?.close().catch(() => {});
+  for (const pid of resources.mcpServerPids) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {}
+  }
+  resources.mcpServerPids.clear();
+  if (resources.fixtureRoot)
+    await rm(resources.fixtureRoot, { force: true, recursive: true }).catch(() => {});
+  if (resources.dataRoot)
+    await rm(resources.dataRoot, { force: true, recursive: true }).catch(() => {});
 }
 
 interface Http2Response {
@@ -139,26 +215,58 @@ interface ContextManifest {
  * The NanoHost/Worker peer supplies external protocol effects; it is not a native Worker runtime.
  */
 async function runPublicWorkerMcpLifecycle() {
+  const stages = createLifecycleStageLog();
+  const resources: LifecycleCaseResources = {
+    bodySettled: false,
+    cleaned: false,
+    mcpServerPids: new Set(),
+  };
+  activeLifecycleStageLog = stages;
+  onTestFailed(({ task }) => {
+    const suffix = `Lifecycle stages: ${stages.describe()}.`;
+    const errors = task.result?.errors ?? [];
+    for (const error of errors) {
+      if (!error.message.includes('Lifecycle stages:')) error.message += `\n${suffix}`;
+    }
+    if (errors.length === 0) console.error(suffix);
+  });
+  onTestFinished(async () => {
+    await cleanupLifecycleCaseResources(resources, !resources.bodySettled);
+  });
+  try {
+    await runPublicWorkerMcpLifecycleBody(resources);
+  } catch (error) {
+    throw lifecycleStageFailure(error, stages);
+  } finally {
+    activeLifecycleStageLog = undefined;
+  }
+}
+
+async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources) {
   const nanoHostPort = await findOpenPort();
   const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-public-worker-mcp-'));
+  resources.dataRoot = dataRoot;
   const fixtureRoot = await mkdtemp(join(tmpdir(), 'openkit-public-worker-mcp-fixture-'));
+  resources.fixtureRoot = fixtureRoot;
   const callFile = join(fixtureRoot, 'mcp-calls.txt');
   let harness: NanoCoreHarness | undefined;
   let provider: Awaited<ReturnType<typeof startInferenceProvider>> | undefined;
   let h2: ClientHttp2Session | undefined;
-  const mcpServerPids = new Set<number>();
+  const mcpServerPids = resources.mcpServerPids;
   try {
     // The existing administration owner creates its private Thread before any model is configured.
-    harness = await startNanoCoreHarness({
+    harness = resources.harness = await startNanoCoreHarness({
       coreMode: 'server',
       dataRoot,
       seedDemoWorkspace: false,
       useSimulator: false,
     });
+    recordLifecycleStage('server.start');
     const administratorToken = requireString(
       await completeServerBootstrap(harness),
       'Bootstrap administrator access'
     );
+    recordLifecycleStage('server.bootstrap');
     const initialApp: PublicApp = { baseUrl: harness.baseUrl, administratorToken };
     const administration = SubmitAdministrationConversationResponseSchema.parse(
       await publicOperation(initialApp, 'administration.conversation-submit', {
@@ -171,11 +279,11 @@ async function runPublicWorkerMcpLifecycle() {
       'Administration Thread'
     );
     await harness.stop();
-    provider = await startInferenceProvider();
+    provider = resources.provider = await startInferenceProvider();
     await writeFixtureConfiguration(dataRoot, fixtureRoot, nanoHostPort, provider.origin);
     let appPort = await findOpenPort();
     while (appPort === nanoHostPort) appPort = await findOpenPort();
-    harness = await startNanoCoreHarness({
+    harness = resources.harness = await startNanoCoreHarness({
       coreMode: 'server',
       dataRoot,
       env: {
@@ -186,6 +294,7 @@ async function runPublicWorkerMcpLifecycle() {
       seedDemoWorkspace: false,
       useSimulator: false,
     });
+    recordLifecycleStage('server.start');
     const app: PublicApp = { baseUrl: harness.baseUrl, administratorToken };
     const validated = await publicOperation<{ valid: boolean; diagnostics: unknown[] }>(
       app,
@@ -224,7 +333,7 @@ async function runPublicWorkerMcpLifecycle() {
       secret: nanoHostSecret,
       physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     });
-    h2 = firstPeer.h2;
+    h2 = resources.h2 = firstPeer.h2;
     const initialTarget = NanoHostRuntimeTargetStatusResponseSchema.parse(
       await publicOperation(app, 'nanohost.runtime-target', {})
     );
@@ -281,7 +390,7 @@ async function runPublicWorkerMcpLifecycle() {
     mcpServerPids.clear();
     await assertPortClosed(nanoHostPort);
 
-    harness = await startNanoCoreHarness({
+    harness = resources.harness = await startNanoCoreHarness({
       coreMode: 'server',
       dataRoot,
       env: {
@@ -293,6 +402,7 @@ async function runPublicWorkerMcpLifecycle() {
       seedDemoWorkspace: false,
       useSimulator: false,
     });
+    recordLifecycleStage('server.start');
     const secondPeer = await connectWorkerPeer({
       port: nanoHostPort,
       secret: nanoHostSecret,
@@ -328,7 +438,7 @@ async function runPublicWorkerMcpLifecycle() {
         }
       },
     });
-    h2 = secondPeer.h2;
+    h2 = resources.h2 = secondPeer.h2;
     const secondTurn = await runPublicWorkerMcpTurn({
       app: { baseUrl: harness.baseUrl, administratorToken },
       peer: secondPeer,
@@ -348,18 +458,8 @@ async function runPublicWorkerMcpLifecycle() {
     mcpServerPids.clear();
     await assertPortClosed(nanoHostPort);
   } finally {
-    h2?.destroy();
-    await harness?.stop();
-    await provider?.close();
-    for (const pid of mcpServerPids) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {}
-    }
-    await rm(fixtureRoot, { force: true, recursive: true });
-    await rm(dataRoot, { force: true, recursive: true });
-    assert.equal(existsSync(fixtureRoot), false);
-    assert.equal(existsSync(dataRoot), false);
+    await cleanupLifecycleCaseResources(resources);
+    resources.bodySettled = true;
   }
 }
 
@@ -536,6 +636,7 @@ async function runPublicWorkerMcpTurn(input: {
   });
   void taskPromise.then(
     async (response) => {
+      recordLifecycleStage('operation.task.start');
       if (response.status !== 202) {
         taskFailure = await publicOperationFailure('task.start', response.clone());
       }
@@ -671,7 +772,7 @@ async function runPublicWorkerMcpTurn(input: {
         });
       } else if (metadata.slot === 'context') {
         assert.ok(environmentPackage, 'NanoHost imported Context before the canonical AEP.');
-        const contextPrefix = `${environmentPackage.scope.agentSessionId}/context/`;
+        const contextPrefix: string = `${environmentPackage.scope.agentSessionId}/context/`;
         assert.ok(metadata.relativePath.startsWith(contextPrefix));
         contextFiles.set(metadata.relativePath.slice(contextPrefix.length), imported.bodyBytes);
       } else {
@@ -1388,6 +1489,7 @@ async function publicOperation<T = unknown>(
       ...(typeof body.requestId === 'string' ? { 'x-openkit-request-id': body.requestId } : {}),
     },
   });
+  recordLifecycleStage(`operation.${operation}`);
   if (response.status !== status) throw await publicOperationFailure(operation, response);
   return (await response.json()) as T;
 }
@@ -1770,10 +1872,18 @@ async function waitForEffect(
 }
 
 /** Polls one fixed NanoHost effect on the admitted HTTP/2 connection. */
-function pollEffect(client: ClientHttp2Session, operation: string) {
-  return requestHttp2(client, 'POST', `/api/nanohost/transport/effects/${operation}`, '{}', {
-    'content-type': 'application/json',
-  });
+async function pollEffect(client: ClientHttp2Session, operation: string) {
+  const response = await requestHttp2(
+    client,
+    'POST',
+    `/api/nanohost/transport/effects/${operation}`,
+    '{}',
+    {
+      'content-type': 'application/json',
+    }
+  );
+  if (response.status === 200) recordLifecycleStage(`effect.${operation}`);
+  return response;
 }
 
 /** Waits for one exact private Harness operation. */
@@ -1830,8 +1940,8 @@ async function settleEmptyWorkspaceCollection(
 }
 
 /** Projects both original bridge bindings onto the private Harness poll, as NanoHost does. */
-function pollHarness(client: ClientHttp2Session, binding: string, sandboxBindingRef: string) {
-  return requestHttp2(
+async function pollHarness(client: ClientHttp2Session, binding: string, sandboxBindingRef: string) {
+  const response = await requestHttp2(
     client,
     'POST',
     '/worker-control/harness/poll',
@@ -1842,6 +1952,9 @@ function pollHarness(client: ClientHttp2Session, binding: string, sandboxBinding
       'x-openkit-sandbox-binding': sandboxBindingRef,
     }
   );
+  if (response.status === 200)
+    recordLifecycleStage(`harness.${parseJson(response, 'Harness command').operation}`);
+  return response;
 }
 
 /** Settles one private Harness command. */
@@ -1902,6 +2015,20 @@ function h2Fetch(client: ClientHttp2Session): typeof fetch {
   };
 }
 
+function lifecycleH2Stage(path: string): string | null {
+  const stages: Record<string, string> = {
+    '/api/nanohost/transport/session/admit': 'nanohost.session.admit',
+    '/api/nanohost/transport/session/readiness': 'nanohost.session.readiness',
+    '/capabilities/mcp/echo': 'worker.mcp.echo',
+    '/capabilities/mcp/openkit-work': 'worker.mcp.openkit-work',
+    '/inference/v1/chat/completions': 'worker.inference',
+    '/worker-control/events/append': 'worker.event-append',
+    '/worker-control/final-status': 'worker.final-status',
+    '/worker-control/heartbeat': 'worker.heartbeat',
+  };
+  return Object.hasOwn(stages, path) ? stages[path]! : null;
+}
+
 /** Sends one bounded request over the dedicated native HTTP/2 listener. */
 function requestHttp2(
   client: ClientHttp2Session,
@@ -1926,6 +2053,8 @@ function requestHttp2(
     request.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
     request.on('end', () => {
       const bodyBytes = Buffer.concat(chunks);
+      const stage = lifecycleH2Stage(path);
+      if (stage) recordLifecycleStage(stage);
       resolveRequest({
         body: bodyBytes.toString('utf8'),
         bodyBytes,

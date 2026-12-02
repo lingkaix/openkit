@@ -15,6 +15,10 @@ type BorrowedAep = {
     mcpServers: {
       id: string;
       catalogDigest: string;
+      componentVersionDigest: string | null;
+      bindingRevision: number | null;
+      bindingScope: 'workspace' | 'server' | null;
+      lineage: { pluginMemberKey: string | null; pluginVersionDigest: string | null };
       allowedTools: string[];
       schemaPolicy: 'pinned' | 'tracking';
       pinnedSchemaSnapshotId: string | null;
@@ -39,6 +43,10 @@ const DIGEST = `sha256:${createHash('sha256').update(JSON.stringify(TOOLS)).dige
 const SUPPLY: BorrowedAep['supply']['mcpServers'][number] = {
   id: 'openkit-security',
   catalogDigest: DIGEST,
+  componentVersionDigest: null,
+  bindingRevision: null,
+  bindingScope: null,
+  lineage: { pluginMemberKey: null, pluginVersionDigest: null },
   allowedTools: ['security_admin_export'],
   schemaPolicy: 'pinned',
   pinnedSchemaSnapshotId: null,

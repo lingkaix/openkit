@@ -399,6 +399,16 @@ describe('resource catalog operations', () => {
         requestId: crypto.randomUUID(),
       });
       expect(enabled.status, await enabled.clone().text()).toBe(200);
+      closeIdle.mockClear();
+      const unchanged = await postCatalog(f.app, 'catalog.mcp-binding', {
+        ...binding,
+        allowedTools: ['echo'],
+        expectedRevision: 2,
+        bindingRevision: 2,
+        requestId: crypto.randomUUID(),
+      });
+      expect(unchanged.status, await unchanged.clone().text()).toBe(200);
+      expect(closeIdle).not.toHaveBeenCalled();
       const before = f.runtimeConfigManager.current();
       const configRoot = join(f.dataRoot, 'config');
       mkdirSync(configRoot, { recursive: true });
@@ -410,21 +420,21 @@ describe('resource catalog operations', () => {
       const failed = await postCatalog(f.app, 'catalog.mcp-binding', {
         ...binding,
         allowedTools: ['changed'],
-        expectedRevision: 2,
-        bindingRevision: 2,
+        expectedRevision: 3,
+        bindingRevision: 3,
         requestId: crypto.randomUUID(),
       });
       expect(failed.status).toBe(409);
       expect(ApiErrorSchema.parse(await failed.json())).toMatchObject({
         code: 'mcp_config_saved_activation_failed',
         details: {
-          savedRevision: 3,
+          savedRevision: 4,
           auditAcknowledged: true,
           reloadStatus: 'failed',
           activeRuntimeVersion: before.version,
         },
       });
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspace.id).revision).toBe(3);
+      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspace.id).revision).toBe(4);
       expect(f.runtimeConfigManager.current()).toBe(before);
       expect(closeIdle).not.toHaveBeenCalled();
       expect(closeWorkspace).not.toHaveBeenCalled();
@@ -605,6 +615,38 @@ describe('resource catalog operations', () => {
       await f.close();
     }
   }, 30_000);
+
+  it('retires the active MCP session when its replacement binding is disabled', async () => {
+    const f = await openActiveMcpFixture();
+    const closeIdle = vi.spyOn(f.workerMcpGateway, 'closeServerIfIdle');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const disabled = await postCatalog(f.app, 'catalog.mcp-binding', {
+        workspaceId: f.workspace.id,
+        mcpId: 'echo',
+        enabled: false,
+        schemaPolicy: 'tracking',
+        allowedTools: ['base'],
+        expectedRevision: 2,
+        bindingRevision: 2,
+        requestId: crypto.randomUUID(),
+      });
+      expect(disabled.status, await disabled.clone().text()).toBe(200);
+      await vi.waitFor(() => expect(closeIdle).toHaveBeenCalledTimes(1));
+      expect(closeIdle).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceId: f.workspace.id,
+          server: expect.objectContaining({ id: 'echo', enabled: true }),
+        }),
+        { exactCatalog: true }
+      );
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      closeIdle.mockRestore();
+      await f.close();
+    }
+  });
 
   it('retires each immediately preceding installation when reloads overlap', async () => {
     const tls = Promise.withResolvers<boolean>();

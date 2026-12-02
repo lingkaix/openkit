@@ -8,10 +8,13 @@ import {
   Card,
   EmptyState,
   InlineAlert,
+  isObservedAccessDenied,
+  ObservedState,
   Page,
   PageHeader,
   Skeleton,
   StatusLight,
+  useObservedQuery,
 } from '../../primitives';
 import { accountChannelsKey } from '../account/session';
 import { attentionSentence, isAttention, LongList, matchesLoadedRow } from './LongList';
@@ -79,20 +82,37 @@ export function ChannelsScreen() {
   const queries = useQueryClient();
   const { failed: disconnected } = useConnection();
   const [challenge, setChallenge] = useState<{ challenge: string; expiresAt: number } | null>(null);
-  const status = useQuery({
-    queryKey: channelKey,
-    queryFn: () => client.operations['channel.discord.status']({}),
-    retry: false,
-  });
+  const [actionError, setActionError] = useState<Error | null>(null);
+  const status = useObservedQuery(
+    {
+      queryKey: channelKey,
+      queryFn: () => client.operations['channel.discord.status']({}),
+      retry: false,
+    },
+    {
+      staleAfterMs: 5 * 60_000,
+      externalError: isObservedAccessDenied(actionError) ? actionError : null,
+    }
+  );
   const deliveries = useNotificationDeliveries();
+  const clearActionDenial = () => {
+    setActionError(null);
+    pair.reset();
+    revoke.reset();
+  };
   const refresh = () => {
+    clearActionDenial();
     void queries.invalidateQueries({ queryKey: channelKey });
     void queries.invalidateQueries({ queryKey: notificationKey });
   };
   const pair = useMutation({
     mutationKey: [...accountChannelsKey, 'pair'],
     mutationFn: () => client.operations['channel.discord.pair']({}),
-    onSuccess: setChallenge,
+    onError: setActionError,
+    onSuccess: (next) => {
+      setActionError(null);
+      setChallenge(next);
+    },
   });
   const credentials = useQuery({
     queryKey: ['settings', 'access-tokens'],
@@ -106,13 +126,19 @@ export function ChannelsScreen() {
       if (!binding) throw new Error('Current pairing is unavailable.');
       return client.operations['credential.revoke']({ kind: 'discord-pairing', id: binding.id });
     },
+    onError: setActionError,
     onSuccess: () => {
+      setActionError(null);
       void queries.invalidateQueries({ queryKey: ['settings', 'access-tokens'] });
       setChallenge(null);
       pair.reset();
       refresh();
     },
   });
+  useEffect(() => {
+    if (status.kind === 'denied') setChallenge(null);
+  }, [status.kind]);
+  const discord = status.kind === 'observed' ? status.data : undefined;
   const send = useMutation({
     mutationKey: [...accountChannelsKey, 'send'],
     mutationFn: (input: { deliveryId: string; expectedAttemptId: number | null }) =>
@@ -120,12 +146,12 @@ export function ChannelsScreen() {
     onSettled: refresh,
   });
   useEffect(() => {
-    if (status.data?.binding) {
+    if (discord?.binding) {
       void queries.invalidateQueries({ queryKey: ['settings', 'access-tokens'] });
       setChallenge(null);
       pair.reset();
     }
-  }, [status.data?.binding, pair.reset, queries]);
+  }, [discord?.binding, pair.reset, queries]);
   useEffect(() => {
     if (!challenge) return;
     const timeout = setTimeout(
@@ -138,6 +164,8 @@ export function ChannelsScreen() {
     return () => clearTimeout(timeout);
   }, [challenge, pair.reset]);
   const busy = pair.isPending || revoke.isPending || send.isPending;
+  const statusDenied = status.kind === 'denied';
+  const statusRetained = status.kind === 'observed' && status.retained;
 
   return (
     <Page>
@@ -154,17 +182,46 @@ export function ChannelsScreen() {
       {disconnected ? (
         <StatusLight tone="notice">Disconnected. Changes are disabled.</StatusLight>
       ) : null}
-      {status.isLoading ? (
+      {status.kind === 'loading' ? (
         <Skeleton lines={4} />
-      ) : status.isError ? (
+      ) : statusDenied ? (
+        <EmptyState
+          icon="key"
+          title="Access denied"
+          hint="Discord settings require current account authority."
+          action={
+            <Button
+              onPress={() => {
+                clearActionDenial();
+                void status.refetch();
+              }}
+            >
+              Retry
+            </Button>
+          }
+        />
+      ) : status.kind === 'failed' ? (
         <InlineAlert
           message="Could not load your Discord settings."
           onRetry={() => void status.refetch()}
         />
       ) : (
         <Card className="flex flex-col gap-3">
+          {statusRetained ? (
+            <InlineAlert
+              message="Could not refresh your Discord settings. Retained values stay visible below."
+              onRetry={() => void status.refetch()}
+            />
+          ) : null}
           <h2 className="text-sm font-bold text-fg-strong">Discord</h2>
-          {!status.data?.configured ? (
+          {status.kind === 'observed' ? (
+            <ObservedState
+              observedAt={status.observedAt}
+              retained={status.retained}
+              staleAfterMs={5 * 60_000}
+            />
+          ) : null}
+          {!discord?.configured ? (
             <p>Discord is not configured on this deployment.</p>
           ) : (
             <>
@@ -172,13 +229,13 @@ export function ChannelsScreen() {
                 Pairing permits attention links to your private direct messages. Discord membership
                 grants no Workspace access. Approval grants stay in OpenKit.
               </p>
-              {!status.data.sendingAvailable ? (
+              {!discord?.sendingAvailable ? (
                 <p className="text-sm text-fg-muted">
                   Sending is unavailable. Pairing and request responses can still be used.
                 </p>
               ) : null}
-              {status.data.binding ? (
-                <p className="text-sm">Paired account: {status.data.binding.discordUserId}</p>
+              {discord?.binding ? (
+                <p className="text-sm">Paired account: {discord?.binding.discordUserId}</p>
               ) : (
                 <Button isDisabled={disconnected || busy} onPress={() => pair.mutate()}>
                   Pair Discord account
@@ -198,7 +255,7 @@ export function ChannelsScreen() {
               ) : null}
             </>
           )}
-          {status.data?.binding || challenge ? (
+          {discord?.binding || challenge ? (
             <Button
               variant="secondary"
               isDisabled={disconnected || busy}
@@ -285,7 +342,7 @@ export function ChannelsScreen() {
                       >
                         Inspect request
                       </Link>
-                      {status.data?.configured && status.data.binding ? (
+                      {discord?.configured && discord?.binding ? (
                         <div className="flex flex-col gap-2">
                           <p className="text-sm text-fg-muted">
                             Copy this command to a private message with the bot:
@@ -305,10 +362,7 @@ export function ChannelsScreen() {
                         <Button
                           size="sm"
                           isDisabled={
-                            disconnected ||
-                            busy ||
-                            !status.data?.binding ||
-                            !status.data.sendingAvailable
+                            disconnected || busy || !discord?.binding || !discord?.sendingAvailable
                           }
                           onPress={() =>
                             send.mutate({

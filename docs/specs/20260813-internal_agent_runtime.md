@@ -270,7 +270,7 @@ These exclusions have no creation, update, termination, retry, or recovery lifec
 
 - Independent Server work and governed repair - The owner-isolated normal path and kernel-only repair acceptance are not implemented - #766
 
-- The profile stores conversational objectives, requires the deadline to be at least four times the settled-answer objective, and reports a missed objective as degraded performance - the profile schema has limits only and no objective comparison - #526
+- The profile stores conversational objectives and reports a missed objective as degraded performance - newly admitted configuration writes enforce the fixed four-times settled-answer deadline floor, but the profile still has no objective fields, retained shorter authored deadlines remain readable without a carry-forward decision, and missed objectives are not reported - #526
 
 ## Decisions
 

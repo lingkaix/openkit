@@ -141,7 +141,7 @@ export interface OperationInvocationDependencies {
   readonly providerSubscriptionOperations?: Parameters<
     typeof createProviderSubscriptionOperationImplementations
   >[0];
-  /** Boot-bound owners for public Worker environment commands. */
+  /** Boot-bound environment owners. Standalone idle-stop is not a v0.2.0 operation. */
   readonly workerEnvironmentServices?: Parameters<
     typeof createWorkerEnvironmentOperationImplementations
   >[0];
@@ -149,7 +149,10 @@ export interface OperationInvocationDependencies {
   readonly administrationServices?: Omit<
     Parameters<typeof createAdministrationOperationImplementations>[0],
     'createOperationInvocation' | 'store' | 'repositoryWorkspaceDb'
-  >;
+  > & {
+    /** Narrow admitted owner method used only by administrator scoped abandonment. */
+    readonly attemptAbandonment?: import('./storage/control-store-worker-client.js').NanoHostOwnerBinding['abandonTerminalScopes'];
+  };
   /** Restricted App-update host adapter and audit database. */
   readonly appUpdateServices?: Parameters<typeof createAppUpdateOperationImplementations>[0];
 

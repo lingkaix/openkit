@@ -2,7 +2,7 @@ import type { AppDiagnosticsResponse, ProviderRegistryEntry } from '@openkit/app
 import { ProviderApiKeyProfileIdSchema } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { writeRetainedV1 } from '@openkit/protocol';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
 import { type Ref, useEffect, useRef, useState } from 'react';
 import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
@@ -14,18 +14,22 @@ import {
   Dialog,
   EmptyState,
   InlineAlert,
+  isObservedAccessDenied,
   Modal,
+  ObservedState,
   Picker,
   Skeleton,
   StatusLight,
   Switch,
   TextField,
+  useObservedQuery,
 } from '../../primitives';
 import type { ConnectedAppProviderRow } from './data';
 import { settingsKeys } from './data';
 import { projectSafeValue } from './secret-safe';
 
 type Gateway = AppDiagnosticsResponse['gateway'];
+const PROVIDER_READINESS_STALE_AFTER_MS = 5 * 60_000;
 type ClientAppDiagnostics = Awaited<ReturnType<CoreClient['operations']['diagnostics.app']>>;
 type FileRead = Awaited<ReturnType<CoreClient['operations']['runtime.file-read']>>;
 
@@ -187,7 +191,13 @@ function failureMessage(error: unknown, action: string): string {
 }
 
 /** Shared public header within each Provider card. */
-export function ProviderHeader({ profile }: { profile: ProviderRegistryEntry }) {
+export function ProviderHeader({
+  profile,
+  retained = false,
+}: {
+  profile: ProviderRegistryEntry;
+  retained?: boolean;
+}) {
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -202,6 +212,13 @@ export function ProviderHeader({ profile }: { profile: ProviderRegistryEntry }) 
           ? ` · ${profile.subscriptionAccount.subscriptionProviderId} / ${profile.subscriptionAccount.accountSlotId}`
           : ''}
       </p>
+      {profile.readiness ? (
+        <ObservedState
+          observedAt={profile.readiness.checkedAt ?? null}
+          retained={retained}
+          staleAfterMs={PROVIDER_READINESS_STALE_AFTER_MS}
+        />
+      ) : null}
       <p className="text-xs text-fg-muted">Authored models</p>
       <ul className="flex flex-wrap gap-2 text-xs text-fg">
         {profile.models.map((model) => (
@@ -289,12 +306,14 @@ export function KeyProviderCard({
   affected,
   disconnected,
   onChanged,
+  retained = false,
 }: {
   client: CoreClient;
   profile: ProviderRegistryEntry;
   affected: string[];
   disconnected: boolean;
   onChanged: () => void;
+  retained?: boolean;
 }) {
   const [key, setKey] = useState('');
   const save = useMutation({
@@ -311,7 +330,7 @@ export function KeyProviderCard({
   return (
     <Card>
       <section aria-label={profile.displayName} className="flex min-w-0 flex-col gap-3">
-        <ProviderHeader profile={profile} />
+        <ProviderHeader profile={profile} retained={retained} />
         <p className="text-sm text-fg">Used by: {affected.join(', ') || 'None'}</p>
         {['direct', 'llm-gateway', 'custom'].includes(profile.kind) ? (
           <>
@@ -395,9 +414,14 @@ export function GuidedSubscriptionSetup({
   const [completed, setCompleted] = useState(0);
   const [failedStep, setFailedStep] = useState<number | null>(null);
   const [revision, setRevision] = useState<string | null>(null);
-  const [login, setLogin] = useState<Awaited<
-    ReturnType<CoreClient['operations']['provider-subscription.account-status']>
-  > | null>(null);
+  const queryClient = useQueryClient();
+  const [loginSubject, setLoginSubject] = useState<{
+    provider: keyof typeof VENDORS;
+    slot: string;
+  } | null>(null);
+  const loginStatusKey = loginSubject
+    ? [...settingsKeys.aiInterface, 'status', loginSubject.provider, loginSubject.slot]
+    : [...settingsKeys.aiInterface, 'status', 'guided-setup', 'none'];
   const nextStep = useRef(0);
   const setup = useMutation({
     mutationFn: async (input: SetupRequest) => {
@@ -436,15 +460,21 @@ export function GuidedSubscriptionSetup({
             accountSlotId: input.slot,
             mode: 'device_code',
           });
-          setLogin(result);
-        }
-        if (step === 3)
-          setLogin(
-            await client.operations['provider-subscription.account-status']({
-              subscriptionProviderId: input.provider,
-              accountSlotId: input.slot,
-            })
+          queryClient.setQueryData(
+            [...settingsKeys.aiInterface, 'status', input.provider, input.slot],
+            result
           );
+        }
+        if (step === 3) {
+          const result = await client.operations['provider-subscription.account-status']({
+            subscriptionProviderId: input.provider,
+            accountSlotId: input.slot,
+          });
+          queryClient.setQueryData(
+            [...settingsKeys.aiInterface, 'status', input.provider, input.slot],
+            result
+          );
+        }
         nextStep.current = step + 1;
         setCompleted(step + 1);
         setFailedStep(null);
@@ -452,6 +482,24 @@ export function GuidedSubscriptionSetup({
       }
     },
   });
+  const loginObservation = useObservedQuery(
+    {
+      queryKey: loginStatusKey,
+      queryFn: () =>
+        client.operations['provider-subscription.account-status']({
+          subscriptionProviderId: loginSubject?.provider as keyof typeof VENDORS,
+          accountSlotId: loginSubject?.slot as string,
+        }),
+      enabled: false,
+      gcTime: 0,
+      retry: false,
+    },
+    {
+      staleAfterMs: PROVIDER_READINESS_STALE_AFTER_MS,
+      externalError: isObservedAccessDenied(setup.error) ? setup.error : null,
+    }
+  );
+  const login = loginObservation.kind === 'observed' ? loginObservation.data : null;
   const frozen = request !== null;
   return (
     <div id="guided-subscription-setup" tabIndex={-1} className="outline-none">
@@ -576,6 +624,7 @@ export function GuidedSubscriptionSetup({
                 existing,
               };
               setRequest(input);
+              setLoginSubject({ provider: input.provider, slot: input.slot });
               setup.mutate(input);
             }}
           >
@@ -591,9 +640,9 @@ export function GuidedSubscriptionSetup({
               setCompleted(0);
               setFailedStep(null);
               setRevision(null);
-              setLogin(null);
               nextStep.current = 0;
               setup.reset();
+              setLoginSubject(null);
             }}
           >
             Start another setup
@@ -1313,14 +1362,22 @@ export function LocalSmallLlmCard({
   disconnected: boolean;
   onChanged: () => void;
 }) {
-  const status = useQuery({
-    queryKey: [...settingsKeys.aiInterface, 'local-ai'],
-    queryFn: () => client.operations['local-ai.status']({}),
-    retry: false,
-  });
+  const [actionError, setActionError] = useState<Error | null>(null);
+  const status = useObservedQuery(
+    {
+      queryKey: [...settingsKeys.aiInterface, 'local-ai'],
+      queryFn: () => client.operations['local-ai.status']({}),
+      retry: false,
+    },
+    {
+      staleAfterMs: PROVIDER_READINESS_STALE_AFTER_MS,
+      externalError: isObservedAccessDenied(actionError) ? actionError : null,
+    }
+  );
   const [accepted, setAccepted] = useState(false);
   const [modelId, setModelId] = useState<string>(LLM_MODELS[0].id);
   const refresh = () => {
+    setActionError(null);
     onChanged();
     void status.refetch();
   };
@@ -1331,26 +1388,51 @@ export function LocalSmallLlmCard({
         acceptLicense: true,
         modelId,
       }),
+    onError: setActionError,
     onSuccess: refresh,
   });
   const disable = useMutation({
     mutationFn: () => client.operations['local-ai.disable']({ backendId: 'llama-cpp' }),
+    onError: setActionError,
     onSuccess: refresh,
   });
-  const llm = status.data?.backends.find((backend) => backend.backendId === 'llama-cpp');
+  const llm =
+    status.kind === 'observed'
+      ? status.data.backends.find((backend) => backend.backendId === 'llama-cpp')
+      : undefined;
+  const statusError =
+    status.kind === 'denied' || status.kind === 'failed'
+      ? status.error
+      : status.kind === 'observed'
+        ? status.refreshError
+        : null;
   const busy = enable.isPending || disable.isPending;
+  const retryStatus = () => {
+    setActionError(null);
+    enable.reset();
+    disable.reset();
+    void status.refetch();
+  };
   return (
     <Card className="flex min-w-0 flex-col gap-2">
       <h3 className="text-base font-bold text-fg-strong">Local Small LLM</h3>
-      {status.isLoading ? <Skeleton lines={2} /> : null}
-      {status.isError ? (
+      {status.kind === 'loading' ? <Skeleton lines={2} /> : null}
+      {statusError ? (
         <InlineAlert
-          message={failureMessage(status.error, 'Local Small LLM status')}
-          onRetry={() => status.refetch()}
+          message={failureMessage(statusError, 'Local Small LLM status')}
+          onRetry={retryStatus}
         />
       ) : null}
       {llm ? (
         <>
+          {status.kind === 'observed' ? (
+            <ObservedState
+              observedAt={status.observedAt}
+              retained={status.retained}
+              staleAfterMs={PROVIDER_READINESS_STALE_AFTER_MS}
+              label="Local LLM observed"
+            />
+          ) : null}
           <p className="text-sm text-fg">
             {llm.phase}
             {llm.selectedModelId ? ` · ${llm.selectedModelId}` : ''}
@@ -1506,13 +1588,21 @@ export function LocalSpeechCard({
   disconnected: boolean;
   onChanged: () => void;
 }) {
-  const status = useQuery({
-    queryKey: [...settingsKeys.aiInterface, 'local-ai'],
-    queryFn: () => client.operations['local-ai.status']({}),
-    retry: false,
-  });
+  const [actionError, setActionError] = useState<Error | null>(null);
+  const status = useObservedQuery(
+    {
+      queryKey: [...settingsKeys.aiInterface, 'local-ai'],
+      queryFn: () => client.operations['local-ai.status']({}),
+      retry: false,
+    },
+    {
+      staleAfterMs: PROVIDER_READINESS_STALE_AFTER_MS,
+      externalError: isObservedAccessDenied(actionError) ? actionError : null,
+    }
+  );
   const [accepted, setAccepted] = useState(false);
   const refresh = () => {
+    setActionError(null);
     onChanged();
     void status.refetch();
   };
@@ -1522,26 +1612,51 @@ export function LocalSpeechCard({
         backendId: 'sherpa-onnx-asr',
         acceptLicense: true,
       }),
+    onError: setActionError,
     onSuccess: refresh,
   });
   const disable = useMutation({
     mutationFn: () => client.operations['local-ai.disable']({ backendId: 'sherpa-onnx-asr' }),
+    onError: setActionError,
     onSuccess: refresh,
   });
-  const speech = status.data?.backends.find((backend) => backend.backendId === 'sherpa-onnx-asr');
+  const speech =
+    status.kind === 'observed'
+      ? status.data.backends.find((backend) => backend.backendId === 'sherpa-onnx-asr')
+      : undefined;
+  const statusError =
+    status.kind === 'denied' || status.kind === 'failed'
+      ? status.error
+      : status.kind === 'observed'
+        ? status.refreshError
+        : null;
   const busy = enable.isPending || disable.isPending;
+  const retryStatus = () => {
+    setActionError(null);
+    enable.reset();
+    disable.reset();
+    void status.refetch();
+  };
   return (
     <Card className="flex min-w-0 flex-col gap-2">
       <h3 className="text-base font-bold text-fg-strong">Local speech</h3>
-      {status.isLoading ? <Skeleton lines={2} /> : null}
-      {status.isError ? (
+      {status.kind === 'loading' ? <Skeleton lines={2} /> : null}
+      {statusError ? (
         <InlineAlert
-          message={failureMessage(status.error, 'Local speech status')}
-          onRetry={() => status.refetch()}
+          message={failureMessage(statusError, 'Local speech status')}
+          onRetry={retryStatus}
         />
       ) : null}
       {speech ? (
         <>
+          {status.kind === 'observed' ? (
+            <ObservedState
+              observedAt={status.observedAt}
+              retained={status.retained}
+              staleAfterMs={PROVIDER_READINESS_STALE_AFTER_MS}
+              label="Local speech observed"
+            />
+          ) : null}
           <p className="text-sm text-fg">
             {speech.phase}
             {speech.selectedModelId ? ` · ${speech.selectedModelId}` : ''}

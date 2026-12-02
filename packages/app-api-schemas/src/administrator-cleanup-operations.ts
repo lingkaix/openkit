@@ -4,6 +4,40 @@ import type { OperationDefinition } from './operation-contract.js';
 
 const sandboxHoldRef = z.string().regex(/^sandbox-release-refusal:sha256:[a-f0-9]{64}$/u);
 
+const attemptAbandonmentScope = z
+  .object({
+    scopeRef: z.string().min(1).max(512),
+    missingHandoffRefs: z.array(z.string().min(1).max(512)).max(4),
+  })
+  .strict();
+
+/** Explicit scoped abandonment input; the server derives every proof from its owning records. */
+export const AdministratorAttemptAbandonInputSchema = z
+  .object({
+    attemptId: z.string().min(1).max(256),
+    expectedRevision: z.number().int().positive().safe(),
+    scopes: z.array(attemptAbandonmentScope).min(1).max(5),
+  })
+  .strict();
+
+/** Public receipt projection; internal proof and cleanup evidence never leave the owning records. */
+export const AdministratorAttemptAbandonOutputSchema = z
+  .object({
+    receipt: z
+      .object({
+        execution: z
+          .object({
+            owner: z.object({ kind: z.literal('server') }).strict(),
+            executionId: z.string().min(1).max(128),
+          })
+          .strict(),
+        stepId: z.string().min(1).max(160),
+      })
+      .strict(),
+    remainingScopeRefs: z.array(z.string().min(1).max(512)).max(5),
+  })
+  .strict();
+
 /** Current administrator-only observations; source owners retain all cleanup authority. */
 export const ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS = {
   'administration.cleanup-read': {
@@ -19,6 +53,24 @@ export const ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS = {
     target: { kind: 'server' },
     policyOperation: 'audit.read',
     mutating: false,
+  },
+  'administration.attempt-abandon': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description: 'Abandon a fenced execution attempt for explicitly selected scopes.',
+    inputSchema: AdministratorAttemptAbandonInputSchema,
+    outputSchema: AdministratorAttemptAbandonOutputSchema,
+    credentials: ['local-user', 'user-session', 'deployment-administrator'],
+    scope: {
+      kind: 'opaque-child-workspace',
+      childOwner: 'scheduler-attempt',
+      childField: 'attemptId',
+    },
+    target: { kind: 'server', family: 'administration' },
+    policyOperation: 'deployment.recover',
+    mutating: true,
   },
   'administration.sandbox-hold-read': {
     stability: 'release-coupled',

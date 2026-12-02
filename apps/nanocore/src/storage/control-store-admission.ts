@@ -488,6 +488,39 @@ export function applyControlAdmission(
         'missing_task',
         'A missing linked Task remains unresolved; it cannot authorize a duplicate.'
       );
+    const existingRow = db.sqlite
+      .prepare(
+        'SELECT schema_version AS schemaVersion,thread_id,goal_id,card_id,payload_json FROM goal_card_tasks WHERE thread_id=?'
+      )
+      .get(threadId) as
+      | {
+          schemaVersion: unknown;
+          thread_id: string;
+          goal_id: string;
+          card_id: string;
+          payload_json: string;
+        }
+      | undefined;
+    if (existingRow) {
+      const existing = readRetainedV1(existingRow, () =>
+        StoredGoalCardTaskV1Schema.parse(JSON.parse(existingRow.payload_json))
+      );
+      // A later Turn cites the same association; validate its identity without inserting another link.
+      if (
+        existing.threadId !== threadId ||
+        existing.goalId !== goal.goalId ||
+        existing.cardId !== card.cardId ||
+        existing.planVersionId !== plan.planVersionId ||
+        existingRow.thread_id !== threadId ||
+        existingRow.goal_id !== goal.goalId ||
+        existingRow.card_id !== card.cardId
+      )
+        throw new GoalCommandError(
+          'admission_conflict',
+          'The selected Task is linked to another Goal, card or Plan.'
+        );
+      return;
+    }
     const link = StoredGoalCardTaskV1Schema.parse({
       goalId: goal.goalId,
       cardId: card.cardId,
@@ -818,7 +851,7 @@ type Turn = ReturnType<FsStore['getTurnById']>;
 /**
  * Selects and admits complete Knowledge work against current native scope state in the caller's savepoint.
  *
- * Workspace/User maintenance serializes on its existing notebook Thread. Queries always create a fresh Thread. User Memory receipts remain in User SQLite and cannot join this Workspace transaction. No file effects, callback or commit occurs here. User-home admission reads its Core binding through the existing read-only view; it writes only this scope.
+ * Workspace/User maintenance serializes all retained scope runs and admits new work only to its knowledge-manager Thread. Queries always create a fresh Thread. User Memory receipts remain in User SQLite and cannot join this Workspace transaction. No file effects, callback or commit occurs here. User-home admission reads its Core binding through the existing read-only view; it writes only this scope.
  */
 function admitKnowledgeWork(
   db: CoreDb | WorkspaceDb,
@@ -952,7 +985,18 @@ function admitKnowledgeWork(
                 trigger?.summary === 'Knowledge Manager scheduled maintenance.')
           );
         });
-  const ids = new Set(priorRuns.map(({ record }) => record.threadId as string));
+  const threadEntryPaths = new Map(
+    threads.map(({ record }) => [record.id as string, record.entryPath])
+  );
+  if (priorRuns.some(({ record }) => !threadEntryPaths.has(record.threadId as string)))
+    throw new NotebookError('recovery_required');
+  const ids = new Set(
+    priorRuns
+      .filter(
+        ({ record }) => threadEntryPaths.get(record.threadId as string) === 'knowledge-manager'
+      )
+      .map(({ record }) => record.threadId as string)
+  );
   if (input.ownerScope.kind === 'server' && input.purpose === 'maintenance')
     for (const thread of threads)
       if (thread.record.entryPath === 'knowledge-manager') ids.add(thread.record.id as string);
@@ -973,7 +1017,7 @@ function admitKnowledgeWork(
     if (input.ownerScope.kind !== 'user' && parent.record.visibility === 'workspace')
       visibility = 'workspace';
   }
-  // Exact retained maintenance scope owns Thread selection; older runs can use a conversation entry path.
+  // New maintenance belongs only to a knowledge-manager Thread; retained conversation Threads remain readable history.
   if (
     existing &&
     (existing.record.status !== 'active' ||
@@ -985,10 +1029,7 @@ function admitKnowledgeWork(
   const threadId = existingId ?? input.threadId;
   const busy =
     input.purpose === 'maintenance' &&
-    turns.some(
-      ({ record }) =>
-        record.threadId === threadId && (record.status === 'running' || record.status === 'pending')
-    );
+    priorRuns.some(({ record }) => record.status === 'running' || record.status === 'pending');
   const title =
     input.purpose === 'query'
       ? 'Knowledge question'

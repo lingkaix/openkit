@@ -1607,6 +1607,12 @@ function effectiveMcpServer(
     enabled: binding.enabled,
     id: binding.entryId,
     packageRootDigest: version.packageRootDigest,
+    componentVersionDigest: version.digest,
+    bindingRevision: binding.revision,
+    lineage: {
+      pluginMemberKey: version.provenance.pluginMemberKey,
+      pluginVersionDigest: version.pluginVersionDigest,
+    },
     pinnedSchemaSnapshotId: binding.pinnedSchemaSnapshotId,
     schemaPolicy: binding.schemaPolicy,
     timeoutMs: binding.timeoutMs,

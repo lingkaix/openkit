@@ -259,7 +259,8 @@ describe('Vault backend administration', () => {
     for (const button of screen.getAllByRole('button')) expect(button).toBeDisabled();
     await act(async () => fail());
     await screen.findByRole('alert');
-    expect(screen.queryByText('Vault is locked.')).not.toBeInTheDocument();
+    expect(screen.getByText('Vault is locked.')).toBeInTheDocument();
+    expect(screen.getByText('Retained')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
     await screen.findByText('Vault is locked.');
     expect(client.operations['vault.unlock']).toHaveBeenCalledTimes(1);
@@ -329,4 +330,30 @@ it('blocks Vault lock during a pending shared-MCP material write', async () => {
   await act(async () => finish());
   await waitFor(() => expect(screen.getByRole('button', { name: 'Lock' })).toBeEnabled());
   expectSafeCaches(queryClient);
+});
+
+it('keeps retained Vault status marked with the original fetch time after failure, then hides it on denial', async () => {
+  const client = makeClient();
+  const status = vi.mocked(client.operations['vault.status']);
+  const { container } = renderScreen(client);
+  await screen.findByText('Vault is locked.');
+  const first = container.querySelector('time')?.getAttribute('dateTime');
+  expect(first).toBeTruthy();
+  expect(screen.getByText('Fresh')).toBeInTheDocument();
+
+  status.mockRejectedValueOnce(new ApiCallError(500, 'private'));
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+  expect(
+    await screen.findByText("Couldn't refresh Vault backend status.", { exact: false })
+  ).toBeInTheDocument();
+  expect(screen.getByText('Vault is locked.')).toBeInTheDocument();
+  expect(screen.getByText('Retained')).toBeInTheDocument();
+  expect(container.querySelector('time')?.getAttribute('dateTime')).toBe(first);
+
+  status.mockRejectedValueOnce(new ApiCallError(403, 'denied'));
+  await userEvent.click(screen.getAllByRole('button', { name: 'Try again' })[0]!);
+  expect(await screen.findByText('Access denied')).toBeInTheDocument();
+  expect(screen.queryByText('Vault is locked.')).not.toBeInTheDocument();
+  expect(screen.queryByText('Retained')).not.toBeInTheDocument();
+  expect(screen.queryByText('Fresh')).not.toBeInTheDocument();
 });

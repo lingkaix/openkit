@@ -62,6 +62,11 @@ export {
 } from './Message';
 export { NavRow, type NavRowProps, useFullWidthRows } from './NavRow';
 export {
+  isObservedAccessDenied,
+  ObservedState,
+  observedAtFromMillis,
+} from './ObservedState';
+export {
   Card,
   type CardProps,
   Eyebrow,
@@ -108,3 +113,8 @@ export { TextField, type TextFieldProps } from './TextField';
 export { type QueuedToast, Toast, type ToastProps, ToastProvider, toastQueue } from './Toast';
 export { Tooltip, withTitle } from './Tooltip';
 export { TurnSeparator, type TurnSeparatorProps } from './TurnSeparator';
+export {
+  type ObservedQuery,
+  useObservedQueries,
+  useObservedQuery,
+} from './useObservedQuery';

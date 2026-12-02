@@ -520,6 +520,32 @@ export function recoverRunningCapabilityCalls(
 }
 
 /**
+ * Lists capability calls linked to one exact Workspace Turn through its covering ledger index.
+ *
+ * @param workspaceDb Workspace database that owns the ledger rows.
+ * @param input Exact Workspace, Thread, Turn, and capability-family lineage.
+ * @returns Capability call records in stable storage order.
+ */
+export function listWorkspaceTurnCapabilityCalls(
+  workspaceDb: WorkspaceDb,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly family: CapabilityCallFamily;
+  }
+): CapabilityCallLedgerRecord[] {
+  return workspaceDb.sqlite
+    .prepare(
+      `SELECT * FROM capability_calls INDEXED BY capability_calls_turn_family_idx
+       WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND family = ?
+       ORDER BY started_at, call_id`
+    )
+    .all(input.workspaceId, input.threadId, input.turnId, input.family)
+    .map((row) => capabilityCallFromRow(row));
+}
+
+/**
  * Lists workspace capability calls as exportable records.
  *
  * @param workspaceDb Workspace database that owns the ledger rows.

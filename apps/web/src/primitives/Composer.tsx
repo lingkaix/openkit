@@ -9,6 +9,7 @@ import {
   type KeyboardEvent,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -25,6 +26,12 @@ import {
   Text,
 } from 'react-aria-components';
 import { setUnsentDraft } from '../pwa/unsent-draft';
+import {
+  discardComposerSeed,
+  discardedDraftUndo,
+  restoreComposerSeed,
+  restoreDiscardedDraft,
+} from '../screens/chat/timeline/draft-undo';
 import { SteerOutcome } from '../screens/chat/timeline/SteerOutcome';
 import { steerCopy } from '../screens/chat/timeline/steer';
 import { Button } from './Button';
@@ -126,7 +133,23 @@ export interface ComposerWorkerEnvironments {
   threadId?: string | null;
 }
 
+/** Fields undo puts back. The request id is restored, not minted again. */
+interface DraftUndoSnapshot {
+  draftKey: string;
+  value: string;
+  targetRef: string;
+  logicalModelId: string;
+  effortChoice: { logicalModelId: string; value?: ReasoningEffort } | null;
+  effortSubmitted: boolean;
+  selectedArtifacts: ComposerArtifactOption[];
+  selectedEnvironment: SelectedEnvironment | null;
+  files: File[];
+  requestId: string;
+}
+
 export interface ComposerProps {
+  /** Workspace-and-surface key. It keeps undo and a refused-draft discard inside that draft. */
+  draftKey?: string;
   /** Restores a pending request or seeds only agent/model preferences after acceptance. */
   initialDraft?: Partial<ComposerDraft>;
   /** Pending state from the existing submission mutation, including another screen's observer. */
@@ -190,6 +213,7 @@ export interface ComposerProps {
 
 /** Shared target-aware Composer used by starter and active Thread surfaces. */
 export function Composer({
+  draftKey = '',
   initialDraft,
   isSubmitting = false,
   completedRequestId,
@@ -208,6 +232,7 @@ export function Composer({
   phoneRun,
   liveInput,
 }: ComposerProps) {
+  const undoDescriptionId = useId();
   const [value, setValue] = useState(initialDraft?.input ?? '');
   const [targetRef, setTargetRef] = useState(initialDraft?.targetRef ?? '');
   const [logicalModelId, setLogicalModelId] = useState(initialDraft?.logicalModelId ?? '');
@@ -255,6 +280,22 @@ export function Composer({
   );
   const [importFailed, setImportFailed] = useState(false);
   const [requestId, setRequestId] = useState(() => initialDraft?.requestId ?? crypto.randomUUID());
+  const [draftUndo, setDraftUndo] = useState<ReturnType<
+    typeof discardedDraftUndo<DraftUndoSnapshot>
+  > | null>(null);
+  useEffect(() => {
+    setDraftUndo((current) => (current && current.draft.draftKey !== draftKey ? null : current));
+  }, [draftKey]);
+  useEffect(() => {
+    if (!draftUndo) return;
+    const delay = draftUndo.expiresAt - Date.now();
+    if (delay <= 0) {
+      setDraftUndo(null);
+      return;
+    }
+    const timer = setTimeout(() => setDraftUndo(null), delay);
+    return () => clearTimeout(timer);
+  }, [draftUndo]);
   useEffect(() => {
     const draft = value.trim().length > 0 || files.length > 0 || selectedArtifacts.length > 0;
     setUnsentDraft(draft);
@@ -342,6 +383,58 @@ export function Composer({
     !steerExtras &&
     Boolean(value.trim());
 
+  /** A keystroke, selection, or model change after discard is a newer draft. Undo must leave it. */
+  function noteReplacementDraft() {
+    setDraftUndo(null);
+  }
+
+  function discardCurrentDraft() {
+    const discardedRequestId = requestId;
+    discardComposerSeed(draftKey, discardedRequestId);
+    setDraftUndo(
+      discardedDraftUndo(
+        {
+          draftKey,
+          value,
+          targetRef,
+          logicalModelId,
+          effortChoice,
+          effortSubmitted,
+          selectedArtifacts,
+          selectedEnvironment,
+          files,
+          requestId: discardedRequestId,
+        },
+        Date.now()
+      )
+    );
+    setValue('');
+    setFiles([]);
+    setSelectedArtifacts([]);
+    setSelectedEnvironment(null);
+    setEffortChoice(null);
+    setEffortSubmitted(false);
+    setImportFailed(false);
+    setRequestId(crypto.randomUUID());
+  }
+
+  function undoDiscard() {
+    if (!draftUndo) return;
+    const draft = restoreDiscardedDraft(draftUndo, Date.now());
+    setDraftUndo(null);
+    if (!draft || draft.draftKey !== draftKey) return;
+    restoreComposerSeed(draftKey, draft.requestId);
+    setValue(draft.value);
+    setTargetRef(draft.targetRef);
+    setLogicalModelId(draft.logicalModelId);
+    setEffortChoice(draft.effortChoice);
+    setEffortSubmitted(draft.effortSubmitted);
+    setSelectedArtifacts(draft.selectedArtifacts);
+    setSelectedEnvironment(draft.selectedEnvironment);
+    setFiles(draft.files);
+    setRequestId(draft.requestId);
+  }
+
   function clearSteerExtras() {
     setFiles([]);
     setSelectedArtifacts([]);
@@ -361,6 +454,7 @@ export function Composer({
     setSelectedEnvironment(null);
     setEffortChoice(null);
     setEffortSubmitted(false);
+    setDraftUndo(null);
     setRequestId(crypto.randomUUID());
   }, []);
 
@@ -403,6 +497,7 @@ export function Composer({
   }, [value]);
 
   function selectTarget(nextTargetRef: string) {
+    noteReplacementDraft();
     const nextTarget = targetCatalog?.targets.find((target) => target.targetRef === nextTargetRef);
     setTargetRef(nextTargetRef);
     setLogicalModelId((current) =>
@@ -416,6 +511,7 @@ export function Composer({
 
   /** Reprojects the Thread preference for an explicitly selected logical model. */
   function selectModel(nextModelId: string) {
+    noteReplacementDraft();
     setLogicalModelId(nextModelId);
     setEffortChoice(null);
     setEffortSubmitted(false);
@@ -530,6 +626,7 @@ export function Composer({
 
   /** Retains ordered unsent selections locally, with no read or server publication. */
   function selectFiles(selected: File[]) {
+    noteReplacementDraft();
     const next = [...files, ...selected];
     if (
       next.length > 10_000 ||
@@ -557,7 +654,10 @@ export function Composer({
         // to the page (and on a phone close the keyboard) on every Send.
         disabled={Boolean(disabledReason) || fileHandoff !== null}
         readOnly={isSubmitting || pending || steerPending}
-        onChange={(event) => setValue(event.target.value)}
+        onChange={(event) => {
+          noteReplacementDraft();
+          setValue(event.target.value);
+        }}
         onKeyDown={handleKeyDown}
         placeholder={disabledReason ?? placeholder}
         aria-label="Message"
@@ -565,6 +665,32 @@ export function Composer({
         style={{ minHeight: 60, maxHeight: 'min(240px, 40vh)' }}
         className="w-full resize-none overflow-y-auto bg-transparent text-sm text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
       />
+      {!isSubmitting &&
+      !pending &&
+      !steerPending &&
+      fileHandoff === null &&
+      (value.trim().length > 0 || files.length > 0 || selectedArtifacts.length > 0) ? (
+        <button
+          type="button"
+          className="min-h-11 self-start underline"
+          onClick={discardCurrentDraft}
+        >
+          Discard draft
+        </button>
+      ) : null}
+      {draftUndo ? (
+        <p className="flex flex-wrap items-center gap-2 text-base leading-normal">
+          <span id={undoDescriptionId}>Draft discarded. Undo within 10 s.</span>
+          <button
+            type="button"
+            aria-describedby={undoDescriptionId}
+            onClick={undoDiscard}
+            className="min-h-11 font-bold underline"
+          >
+            Undo
+          </button>
+        </p>
+      ) : null}
       {selectedArtifacts.length ? (
         <fieldset
           className="mt-2 flex flex-wrap gap-1.5 border-0 p-0"
@@ -575,11 +701,12 @@ export function Composer({
               key={`${artifact.id}:${artifact.version}`}
               type="button"
               disabled={disabled}
-              onClick={() =>
+              onClick={() => {
+                noteReplacementDraft();
                 setSelectedArtifacts((current) =>
                   current.filter((candidate) => candidate.id !== artifact.id)
-                )
-              }
+                );
+              }}
               className="rounded-full bg-overlay px-2 py-1 text-xs text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
               aria-label={`Remove ${artifact.label}`}
             >
@@ -596,7 +723,10 @@ export function Composer({
               key={ordinal}
               type="button"
               isDisabled={disabled}
-              onPress={() => setFiles((current) => current.filter((_, index) => index !== ordinal))}
+              onPress={() => {
+                noteReplacementDraft();
+                setFiles((current) => current.filter((_, index) => index !== ordinal));
+              }}
               className="rounded-full bg-overlay px-2 py-1 text-xs text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
               aria-label={`Remove file ${file.name}`}
             >
@@ -627,6 +757,7 @@ export function Composer({
                       (candidate) => candidate.id === artifact.id
                     )}
                     onClick={() => {
+                      noteReplacementDraft();
                       setSelectedArtifacts((current) =>
                         current.some((candidate) => candidate.id === artifact.id)
                           ? current.filter((candidate) => candidate.id !== artifact.id)
@@ -673,7 +804,10 @@ export function Composer({
                 <WorkerEnvironmentPicker
                   environments={workerEnvironments}
                   selected={selectedEnvironment}
-                  onSelect={setSelectedEnvironment}
+                  onSelect={(environment) => {
+                    noteReplacementDraft();
+                    setSelectedEnvironment(environment);
+                  }}
                 />
               ) : null}
             </Dialog>
@@ -730,6 +864,7 @@ export function Composer({
             }
             onChange={(level) => {
               if (!effortLevels.length) return;
+              noteReplacementDraft();
               setEffortChoice({ logicalModelId, value: level as ReasoningEffort });
               setEffortSubmitted(false);
             }}
@@ -740,7 +875,10 @@ export function Composer({
             transcribe={voice.transcribe}
             unavailableReason={voice.unavailableReason}
             onBusyChange={onVoiceBusy}
-            onText={(text) => setValue((current) => appendTranscript(current, text))}
+            onText={(text) => {
+              noteReplacementDraft();
+              setValue((current) => appendTranscript(current, text));
+            }}
           />
         ) : (
           <span
@@ -935,7 +1073,10 @@ export function Composer({
           </p>
           <button
             type="button"
-            onClick={() => setSelectedEnvironment(null)}
+            onClick={() => {
+              noteReplacementDraft();
+              setSelectedEnvironment(null);
+            }}
             className="text-xs font-bold text-accent outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
             Use a fresh Sandbox

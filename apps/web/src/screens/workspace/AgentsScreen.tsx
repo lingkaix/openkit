@@ -8,6 +8,7 @@ import {
   EmptyState,
   Eyebrow,
   InlineAlert,
+  ObservedState,
   Page,
   PageHeader,
   Skeleton,
@@ -30,6 +31,9 @@ import {
   type WorkspaceWorkerRow,
 } from './data';
 
+const WORKER_OBSERVATION_STALE_AFTER_MS = 60_000;
+const AGENT_OBSERVATION_STALE_AFTER_MS = 5 * 60_000;
+
 /**
  * Agents surface (WP-6, board 08).
  *
@@ -38,14 +42,19 @@ import {
 export function AgentsScreen() {
   const workspaceId = useCurrentWorkspaceId();
   const workspaces = useWorkspaces();
-  const agents = useAgents(workspaceId);
-  const workers = useWorkspaceWorkers(workspaceId);
   const refresh = useRefreshAgentHealth();
+  const failedRefreshWorkspaceId = refresh.isError ? refresh.variables : undefined;
+  const refreshError =
+    refresh.isError && failedRefreshWorkspaceId === workspaceId ? refresh.error : null;
+  const agents = useAgents(workspaceId, refreshError);
+  const workers = useWorkspaceWorkers(workspaceId);
   const { checking, failed: disconnected } = useConnection();
   const healthRefreshBlocked =
     checking || disconnected || !workspaceId || refresh.isPending || agents.isFetching;
   const workersRefreshBlocked = checking || disconnected || !workspaceId || workers.isFetching;
-  const failedRefreshWorkspaceId = refresh.isError ? refresh.variables : undefined;
+  const workerItems = workers.kind === 'observed' ? workers.data.items : undefined;
+  const agentItems = agents.kind === 'observed' ? agents.data : undefined;
+  const agentsRetained = agents.kind === 'observed' && agents.retained;
 
   /** Refetches the selected Workspace Worker read without touching catalog health. */
   function refreshWorkers() {
@@ -106,23 +115,44 @@ export function AgentsScreen() {
       ) : (
         <>
           <section className="flex flex-col gap-3" aria-label="Workers">
-            <Eyebrow>Workers</Eyebrow>
+            <div className="flex flex-wrap items-center gap-2">
+              <Eyebrow>Workers</Eyebrow>
+              {workerItems ? (
+                <ObservedState
+                  observedAt={workers.kind === 'observed' ? workers.observedAt : null}
+                  retained={workers.kind === 'observed' && workers.retained}
+                  staleAfterMs={WORKER_OBSERVATION_STALE_AFTER_MS}
+                  label="Workers observed"
+                />
+              ) : null}
+            </div>
+            {workspaceId != null && workers.kind === 'observed' && workers.retained ? (
+              <InlineAlert
+                message="Couldn't refresh workers. Retained values stay visible below."
+                onRetry={() => void workers.refetch()}
+              />
+            ) : null}
             {workspaceId == null ? (
               <p className="text-sm text-fg-muted">Select a Workspace to see current workers.</p>
-            ) : workers.isLoading ? (
+            ) : workers.kind === 'loading' ? (
               <Skeleton lines={3} />
-            ) : workers.isError ? (
+            ) : workers.kind === 'denied' ? (
+              <InlineAlert
+                message="Access denied. Current workers stay hidden until authority is restored."
+                onRetry={() => void workers.refetch()}
+              />
+            ) : workers.kind === 'failed' ? (
               <fieldset disabled={workersRefreshBlocked} className="contents">
                 <InlineAlert
                   message="Couldn't load workers."
                   onRetry={() => void workers.refetch()}
                 />
               </fieldset>
-            ) : (workers.data?.items.length ?? 0) === 0 ? (
+            ) : (workerItems?.length ?? 0) === 0 ? (
               <p className="text-sm text-fg-muted">No current workers</p>
             ) : (
               <div className="flex flex-col gap-3">
-                {workers.data?.items.map((worker, index) => (
+                {workerItems?.map((worker, index) => (
                   <WorkerCard
                     key={worker.threadId}
                     hueIndex={index}
@@ -135,12 +165,35 @@ export function AgentsScreen() {
           </section>
 
           <section className="flex flex-col gap-3" aria-label="Configured agents">
-            <Eyebrow>Configured agents</Eyebrow>
-            {agents.isLoading ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Eyebrow>Configured agents</Eyebrow>
+              {agentItems ? (
+                <ObservedState
+                  observedAt={agents.kind === 'observed' ? agents.observedAt : null}
+                  retained={agentsRetained}
+                  staleAfterMs={AGENT_OBSERVATION_STALE_AFTER_MS}
+                  label="Agents observed"
+                />
+              ) : null}
+            </div>
+            {agents.kind === 'observed' &&
+            agents.retained &&
+            agents.refreshError !== refreshError ? (
+              <InlineAlert
+                message="Couldn't refresh agents. Retained values stay visible below."
+                onRetry={() => void agents.refetch()}
+              />
+            ) : null}
+            {agents.kind === 'loading' ? (
               <Skeleton lines={5} />
-            ) : agents.isError ? (
+            ) : agents.kind === 'denied' ? (
+              <InlineAlert
+                message="Access denied. Configured agents stay hidden until authority is restored."
+                onRetry={() => void agents.refetch()}
+              />
+            ) : agents.kind === 'failed' ? (
               <InlineAlert message="Couldn't load agents." onRetry={() => void agents.refetch()} />
-            ) : (agents.data?.length ?? 0) === 0 ? (
+            ) : (agentItems?.length ?? 0) === 0 ? (
               <EmptyState
                 icon="agents"
                 title="No agents yet"
@@ -148,12 +201,13 @@ export function AgentsScreen() {
               />
             ) : (
               <div className="grid gap-3 sm:grid-cols-2">
-                {agents.data?.map((agent, index) => (
+                {agentItems?.map((agent, index) => (
                   <AgentCard
                     key={agent.id}
                     agent={agent}
                     hueIndex={index}
                     workspaceId={workspaceId}
+                    parentRetained={agentsRetained}
                   />
                 ))}
               </div>
@@ -251,14 +305,17 @@ function AgentCard({
   agent,
   hueIndex,
   workspaceId,
+  parentRetained = false,
 }: {
   agent: AgentEntry;
   hueIndex: number;
   workspaceId: string | null;
+  parentRetained?: boolean;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const detail = useAgent(workspaceId, agent.id, detailsOpen);
-  const shown = detail.isSuccess ? detail.data : agent;
+  const detailData = detail.kind === 'observed' ? detail.data : undefined;
+  const shown = detailData ?? agent;
   const readiness = readinessLabel(agent);
   return (
     <Card>
@@ -294,14 +351,19 @@ function AgentCard({
         <summary className="cursor-pointer text-xs font-bold text-accent outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus">
           View details
         </summary>
-        {detailsOpen && detail.isError ? (
+        {detailsOpen && (detail.kind === 'failed' || detail.kind === 'denied') ? (
           <div className="mt-2">
             <InlineAlert
-              message="Couldn't load agent details."
+              message={
+                detail.kind === 'denied'
+                  ? 'Access denied. Agent details stay hidden until authority is restored.'
+                  : "Couldn't load agent details."
+              }
               onRetry={() => void detail.refetch()}
             />
           </div>
-        ) : (
+        ) : null}
+        {detail.kind === 'failed' || detail.kind === 'denied' ? null : (
           <dl className="mt-2 space-y-1 text-xs text-fg-muted">
             <div className="flex min-w-0 gap-2">
               <dt className="shrink-0 font-bold text-fg">Health</dt>
@@ -332,7 +394,14 @@ function AgentCard({
               <div className="flex min-w-0 gap-2">
                 <dt className="font-bold text-fg">Checked</dt>
                 <dd className="min-w-0 break-words">
-                  {new Date(shown.health.checkedAt).toLocaleString()}
+                  <ObservedState
+                    observedAt={
+                      detail.kind === 'observed' ? detail.observedAt : shown.health.checkedAt
+                    }
+                    retained={parentRetained || (detail.kind === 'observed' && detail.retained)}
+                    staleAfterMs={AGENT_OBSERVATION_STALE_AFTER_MS}
+                    label="Agent health checked"
+                  />
                 </dd>
               </div>
             ) : null}

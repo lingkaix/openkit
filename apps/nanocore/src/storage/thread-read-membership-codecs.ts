@@ -6,10 +6,6 @@ export const THREAD_READ_RECEIPT_INVALID = 'Thread read receipt storage content 
 /** Exact canonical identities; membership has no ordinal or per-Thread count cap. */
 export const ThreadReadItemIdsSchema = ItemIdSchema.array();
 
-/** The native result is a unique, code-unit ordered membership set. */
-export const ThreadReadMembershipResultSchema = ThreadReadItemIdsSchema.refine((ids) =>
-  ids.every((id, index) => index === 0 || ids[index - 1]! < id)
-);
 /** Closed User-owned membership envelope; identifiers use the existing binary byte account. */
 export const ControlThreadReadMembershipWireSchema = z
   .object({

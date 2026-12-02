@@ -38,7 +38,6 @@ export const TaskModeAttemptStateSchema = z.enum([
   'awaiting-human',
   'blocked',
   'failed',
-  'escalated-to-goal',
 ]);
 
 /** Source context reference selected by Workflow Coordinator for a Task Mode worker. */

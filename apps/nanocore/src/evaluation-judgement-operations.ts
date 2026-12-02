@@ -9,6 +9,7 @@ import { appendArtifactJudgement, readArtifactJudgement } from './artifact-judge
 import { isWorkspaceOperationAuthorized } from './auth/operation-authorizer.js';
 import {
   appendCandidateSetJudgement,
+  assertEvaluationJudgementInputBounds,
   type CandidateSetCommands,
   readCandidateSet,
 } from './evaluation-candidates.js';
@@ -164,6 +165,7 @@ export function createEvaluationJudgementOperationImplementations(
   return {
     'evaluation.judgement-add': (input, context) =>
       withWorkspace(input.workspaceId, 'evaluation.judgement-add', context, async (access) => {
+        assertEvaluationJudgementInputBounds(input.judgement);
         if (
           context.delivery === 'model' &&
           input.judgement.target.kind === 'material-range' &&

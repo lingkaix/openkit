@@ -571,10 +571,7 @@ The prompt-cap test passes and the package trace records the digest. Delivery of
 
 - Original retained delivery disposition - The v0.2.0 per-input proof linkage and projection-loss acceptance are not qualified - #947
 
-- Discarding a draft can be undone for 10 seconds - no timed discard undo exists - #791
-- Busy retry honors HTTP `Retry-After` - the client reads `error.details.retryAfter` only - #791
-- Outputs over 1 MB never render inline - no common media-size guard enforces that cap - #791
-- Knowledge revision and Connection references resolve to their surfaces - those two destinations are unavailable - #791
+- Connection references resolve to their surfaces - no per-connection destination exists - #791
 
 ## Decisions
 

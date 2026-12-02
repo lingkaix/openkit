@@ -12,7 +12,7 @@ Knowledge Proposal rows read the saved candidate through the Core Client before 
 
 The Web UI is a product surface over NanoCore and App API contracts, and it consumes the server only through the composed `@openkit/core-client` sub-clients. Its shared schema and client imports must remain browser-safe through every transitive package export; the complete `@openkit/config-schema` root includes Node-only modules and cannot enter this graph.
 
-[`docs/specs/20260628-web_product_surface_projection.md`](../../docs/specs/20260628-web_product_surface_projection.md) owns that posture, ordinary-user inclusion and dispositions, and the current implementation projection. [`docs/specs/20260710-web_ui_rebuild_stack.md`](../../docs/specs/20260710-web_ui_rebuild_stack.md) owns the implementation stack, the token bridge, the separation of server state and UI state, and the shared Composer component boundary.
+[`docs/specs/20260628-web_product_surface_projection.md`](../../docs/specs/20260628-web_product_surface_projection.md) owns that posture, ordinary-user inclusion and dispositions, and the current implementation projection. The callable `administration.attempt-abandon` operation has a roadmap disposition under #954; it has no published Web control. [`docs/specs/20260710-web_ui_rebuild_stack.md`](../../docs/specs/20260710-web_ui_rebuild_stack.md) owns the implementation stack, the token bridge, the separation of server state and UI state, and the shared Composer component boundary.
 
 [`DESIGN.md`](../../DESIGN.md) owns:
 
@@ -99,6 +99,8 @@ Run `pnpm --filter @openkit/web exec playwright test e2e/names-routes-search.spe
 The local simulator fixture seeds only the current native RuntimeTarget readiness evidence after Core startup; retired scheduler baseline and capacity rows are not fixture prerequisites. Scheduler fixtures use the current FIFO admission schema and its closed denial reasons.
 
 Local Web specs that require an Assistant reply pass `withAssistant: true` to `startIsolatedWebStack`. The fixture confirms the context Policy as the local owner and serves a deterministic reply through a loopback Provider.
+
+The Material handoff self-check retains the digest from its bounded `turn.read` delivery-proof wait for the immutable package checks. A later unguarded read is not a stable completion signal: the strict live projection can return null while a proof owner is busy.
 
 Run alongside NanoCore for the product loop:
 
@@ -239,7 +241,7 @@ Account quota windows retain supplied periods and exact reset times with inspect
 
 ### General settings and Configuration
 
-General Workspace settings share the Settings shell under Workspace, read only the selected Workspace, offer display-name editing and a Knowledge entry, and never request deployment diagnostics or runtime config.
+General Workspace settings share the Settings shell under Workspace, read only the selected Workspace, offer display-name editing, a Knowledge entry, and governed lifecycle deletion with typed-name confirmation plus immediate original-identity recovery from the deletion outcome, and never request deployment diagnostics or runtime config. The deletion outcome retains its exact request identity only in the live mutation projection; a user who leaves or reloads that outcome cannot rediscover a deleted Workspace in Web because the public contract exposes no deleted-Workspace collection.
 
 Configuration keeps a collapsible, keyboard-navigable relative-path file tree beside the editor on wider screens and above it on narrow screens. **Hide files** expands the editor workspace without losing the current draft or folder expansion state; the full selected path stays visible in the editor heading. Everyday configuration is directed to NanoCore’s **Server Operation Agent** in Administration (`administration.conversation-submit`) with user-granted permissions; the generic file editor remains available for inspection and careful manual edits. The apply result displays any server-returned safe-reload warnings beside the reload outcome. Its **Show schema** control reads `client.operations['runtime.schemas']()` on demand and displays the selected file kind's server-owned JSON Schema in a scrollable reference. Schema failures offer explicit retry while preserving the configuration draft; an absent kind is shown as unavailable.
 
@@ -347,7 +349,7 @@ The Thread Side panel indexes each referenced Artifact version once, even when m
 
 ### Primitives and lenses
 
-Primitive status pairs are owned by `src/primitives/status.ts`; CountBadge and PhaseStepper reuse those pairs while retaining their distinct accent and foreground-only states. Workspace Overview uses its live attention and conversation queries, and Portability hooks infer result shapes from the Core Client.
+Primitive status pairs are owned by `src/primitives/status.ts`; CountBadge and PhaseStepper reuse those pairs while retaining their distinct accent and foreground-only states. `src/primitives/ObservedState.tsx` is the shared freshness presentation for externally observed state: it shows the observation instant and Fresh, Stale, or Retained status, with server observation time preferred and the client last-successful-fetch time used only where the API has no observation field. Workspace Overview uses its live attention and conversation queries, and Portability hooks infer result shapes from the Core Client.
 
 ### Thread runtime activity
 

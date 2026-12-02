@@ -249,6 +249,24 @@ it('exposes which Workspace Material is selected', async () => {
   expect(screen.getByRole('button', { name: 'Release notes', pressed: false })).toBeInTheDocument();
 });
 
+it('withholds an over-1 MB Material revision body inline', async () => {
+  const user = userEvent.setup();
+  const large = 'x'.repeat(1_000_001);
+  renderMaterial(
+    makeClient({
+      operations: {
+        'material.revision-read': vi.fn().mockResolvedValue({
+          revision: { ...REVISION_2, content: large },
+        }),
+      },
+    })
+  );
+  await user.click(await screen.findByText(REVISION_2.revisionId));
+  const opened = await screen.findByLabelText(new RegExp(REVISION_2.revisionId));
+  expect(opened).toHaveTextContent('This output is over 1 MB.');
+  expect(opened.textContent).not.toBe(large);
+});
+
 describe('Material route identity', () => {
   it.each(['plain', '/?#%', '%2F%3F%23%25'])(
     'preserves owner identifiers when selecting a Material with %s identifiers',
@@ -1678,7 +1696,8 @@ function renderProposal(
       download,
       import: vi.fn(),
       commitVersion: vi.fn(),
-      browserDownloadUrl: vi.fn(),
+      browserDownloadUrl: (input: { artifactId: string; artifactVersion: number }) =>
+        `/download/${input.artifactId}/${input.artifactVersion}`,
     },
   };
   const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -1731,6 +1750,17 @@ describe('exact Material proposal text', () => {
       'Inline proposal'
     );
     expect(download).toHaveBeenCalledOnce();
+  });
+
+  it('withholds an over-1 MB reviewed proposal and keeps its exact artifact download', async () => {
+    const fixture = proposalFixture();
+    fixture.artifact.content = { format: 'text', body: 'x'.repeat(1_000_001) };
+    renderProposal(vi.fn(), fixture);
+    expect(await screen.findByRole('link', { name: 'Open output' })).toHaveAttribute(
+      'href',
+      `/download/${fixture.artifact.id}/1`
+    );
+    expect(screen.queryByText('x'.repeat(1_000_001))).not.toBeInTheDocument();
   });
 
   it('hides the previous version while loading and refuses changed original bytes', async () => {

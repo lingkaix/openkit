@@ -636,6 +636,9 @@ async function fixture(
           enabled: true,
           credentialBindings: [],
           allowedTools: ['read'],
+          componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+          bindingRevision: 1,
+          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
           schemaPolicy: 'tracking' as const,
           pinnedSchemaSnapshotId: null,
           timeoutMs: 2000,
@@ -1462,6 +1465,7 @@ describe('Goal Coordinator missing Task grant routing', () => {
       expectedPolicyRevision: f.services.goalDomain.currentRevision(),
       grant: {
         id: 'one-issue-read-after-escalation',
+        effect: 'allow',
         scope: {
           subjects: [{ kind: 'agent', id: f.agentId }],
           actions: ['tool.use'],

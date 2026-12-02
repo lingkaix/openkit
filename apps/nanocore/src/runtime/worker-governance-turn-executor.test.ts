@@ -5152,6 +5152,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
               enabled: true,
               allowedTools: ['echo'],
               credentialBindings: [],
+              componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+              bindingRevision: 1,
+              lineage: { pluginMemberKey: null, pluginVersionDigest: null },
               schemaPolicy: 'tracking',
               pinnedSchemaSnapshotId: null,
               packageRootDigest: null,
@@ -13478,7 +13481,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
         );
         expect((await history.next()).done).toBe(false);
         previewed = true;
-      }, 60_000);
+        // CI 46271878210 exhausted 60s while creating and proving a separate completed Task and previewing a live Task.
+        // Use the adjacent schema case's 185s integration budget; real Kernel, Git, S39 and Review setup is not a product latency assertion.
+      }, 185_000);
       afterAll(async () => {
         try {
           // Also release the owned live Task if preview failed or application was not reached.
@@ -15021,6 +15026,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
                   enabled: true,
                   id: 'github',
                   pinnedSchemaSnapshotId: null,
+                  componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+                  bindingRevision: 1,
+                  lineage: { pluginMemberKey: null, pluginVersionDigest: null },
                   schemaPolicy: 'tracking',
                   timeoutMs: 60_000,
                   transport: {
@@ -16043,6 +16051,7 @@ class FakeWorkerGovernanceBackend implements WorkerGovernanceBackend {
       vaultReferenceId: binding.vaultReferenceId,
       materialVersion,
       mappingVersion: 1,
+      openshellRelease: '0.1.10',
       profileDigest: digest,
       expectedPolicyDigest: digest,
       observedPolicyDigest: digest,

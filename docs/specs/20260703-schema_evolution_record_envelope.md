@@ -232,8 +232,6 @@ Evidence bundle readers MUST NOT promote unknown evidence kinds into canonical i
 
 - Frozen retained versions - Producers and readers for the v0.2.0 baseline tag reset and missing-marker refusal await implementation - #619
 
-- Common envelope `ownerScope` closed set (`server`, `user`, `workspace`) - `RecordOwnerScopeSchema` in `packages/config-schema/src/schema-evolution.ts` admits `organization` without an accepted organization scope owner - #761
-
 ## Decisions
 
 - [Control Kernel And Service Storage](../decisions/20261120-control_kernel_and_service_storage.md)

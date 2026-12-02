@@ -61,10 +61,11 @@ const CoordinatorTaskInputSchema = z
     withinPermittedAdjustments: z.boolean(),
     rationale: z.string().min(1),
     agentId: z.string().min(1),
+    threadId: z.string().min(1).optional(),
     request: StructuredWorkerDelegationRequestSchema.omit({ reporting: true }),
   })
   .strict();
-/** Uses ordinary Task preparation, reservation, scheduler, checkpoint and worker ownership. */
+/** Uses ordinary Task admission owners, including their per-Turn worker checkpoint. */
 export function createCoordinatorTaskTool(options: {
   readonly store: FsStore;
   readonly coreDb: CoreDb | undefined;
@@ -83,7 +84,7 @@ export function createCoordinatorTaskTool(options: {
   return {
     name: 'goal.task.dispatch',
     description:
-      'Admit an ordinary bounded Task on current intent and the active Plan. Supply your explicit permitted-adjustment judgment and the exact intent/card revisions read. Return after ordinary Task Turn admission; do not wait for completion. A retained Plan/card citation alone is an unadmitted reservation with null admittedAt. On recovery_required inspect the existing Thread, checkpoint and scheduler owners; never automatically retry uncertain work.',
+      'Admit an ordinary bounded Task on current intent and the active Plan. Supply your explicit permitted-adjustment judgment and the exact intent/card revisions read. Omit threadId to create a Task Thread, or supply the threadId of an admitted Task already linked to this Goal to continue it on a new Turn. Return after ordinary Task Turn admission; do not wait for completion. A retained Plan/card citation alone is an unadmitted reservation with null admittedAt. On recovery_required inspect the existing Thread, checkpoint and scheduler owners; never automatically retry uncertain work.',
     inputSchema,
     execute: async (value) => {
       const input = CoordinatorTaskInputSchema.parse(value);
@@ -92,7 +93,8 @@ export function createCoordinatorTaskTool(options: {
       const db = options.openWorkspace(workspaceIdForOwner(coordinator.owner));
       let receivingThreadId: string | undefined;
       try {
-        const goal = readGoalView(options.store, db, options.goalId).goal;
+        const view = readGoalView(options.store, db, options.goalId);
+        const goal = view.goal;
         if (
           !goal ||
           goal.threadId !== coordinator.threadId ||
@@ -155,8 +157,27 @@ export function createCoordinatorTaskTool(options: {
         };
         // Refuse before creating a Task; asynchronous preparation must not preserve stale bounds.
         assertGoalTaskCitation();
+        const continuation = input.threadId
+          ? view.tasks.find((task) => task.threadId === input.threadId)
+          : undefined;
+        if (input.threadId) {
+          if (!continuation || continuation.missing)
+            throw new OperationError('not_found', 'Goal Task not found.', 404);
+          if (!continuation.admittedAt)
+            throw new TurnStartValidationError(
+              'task_admission_failed',
+              'The selected Goal Task has no admitted Turn.',
+              409
+            );
+          if (continuation.cardId !== input.cardId)
+            throw new TurnStartValidationError(
+              'admission_conflict',
+              'The selected Goal Task is linked to another card.',
+              409
+            );
+        }
         const requestId = randomUUID();
-        const threadId = deriveEntityId('th', ['task', requestId]);
+        const threadId = input.threadId ?? deriveEntityId('th', ['task', requestId]);
         receivingThreadId = threadId;
         const prompt = serializeStructuredWorkerDelegationRequest(workerRequest);
         const turnId = deriveEntityId('tu', {
@@ -176,26 +197,28 @@ export function createCoordinatorTaskTool(options: {
           responseKind: 'turn',
           responseId: (turn) => turn.id,
           execute: async (commandReceipt): Promise<Awaited<ReturnType<FsStore['createTurn']>>> => {
-            const initialName = workerRequest.objective.slice(0, 100);
-            await options.store.createThread(
-              goal.workspaceId,
-              initialName,
-              threadId,
-              'conversation',
-              {
-                visibility: 'workspace',
-                threadSource: 'worker',
-                parentThreadId: coordinator.threadId,
-              }
-            );
-            scheduleThreadTitle({
-              store: options.store,
-              workspaceId: goal.workspaceId,
-              threadId,
-              initialName,
-              sourceText: workerRequest.objective,
-              actor: { kind: 'user', id: actor.userId },
-            });
+            if (!continuation) {
+              const initialName = workerRequest.objective.slice(0, 100);
+              await options.store.createThread(
+                goal.workspaceId,
+                initialName,
+                threadId,
+                'conversation',
+                {
+                  visibility: 'workspace',
+                  threadSource: 'worker',
+                  parentThreadId: coordinator.threadId,
+                }
+              );
+              scheduleThreadTitle({
+                store: options.store,
+                workspaceId: goal.workspaceId,
+                threadId,
+                initialName,
+                sourceText: workerRequest.objective,
+                actor: { kind: 'user', id: actor.userId },
+              });
+            }
             let resolveAccepted!: (turn: Awaited<ReturnType<FsStore['createTurn']>>) => void;
             let rejectAccepted!: (reason: unknown) => void;
             const accepted = new Promise<Awaited<ReturnType<FsStore['createTurn']>>>(
@@ -267,6 +290,20 @@ export function createCoordinatorTaskTool(options: {
                   reservedTurnId: turnId,
                   onTurnCreated: async (created, agentSessionId) => {
                     await onAdmitted(created, agentSessionId);
+                    const at = created.startedAt ?? new Date().toISOString();
+                    await options.store.createItem({
+                      id: deriveEntityId('it', ['goal-task-handoff', created.id]),
+                      owner: coordinator.owner,
+                      threadId: coordinator.threadId,
+                      turnId: coordinator.id,
+                      type: 'agent-handoff',
+                      status: 'completed',
+                      fromAgentId: 'goal-coordinator',
+                      toAgentId: input.agentId,
+                      reason: `Work directed to Thread ${created.threadId}.`,
+                      createdAt: at,
+                      completedAt: at,
+                    });
                     resolveAccepted(created);
                   },
                 });

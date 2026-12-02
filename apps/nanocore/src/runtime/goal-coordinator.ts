@@ -506,7 +506,7 @@ export function createGoalTools(input: {
     policyTools.push({
       name: 'policy.write',
       description:
-        'Grant one current Task Worker a bounded permission inside this Goal domain. Use the current Policy revision and typed domain from native context. This neither changes the Goal envelope nor approves an external effect.',
+        'Allow or prohibit one current Task Worker permission inside this Goal domain. Use the current Policy revision and typed domain from native context. This neither changes the Goal envelope nor approves an external effect.',
       inputSchema: schema,
       async execute(value) {
         try {

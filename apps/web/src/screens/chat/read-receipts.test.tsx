@@ -16,6 +16,89 @@ afterEach(() => {
 });
 
 describe('displayed conversation receipts', () => {
+  it('does not attach a read observer to an oversized replacement notice', async () => {
+    const observers: Array<{ callback: IntersectionObserverCallback; targets: Set<Element> }> = [];
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        private state: (typeof observers)[number];
+        constructor(callback: IntersectionObserverCallback) {
+          this.state = { callback, targets: new Set() };
+          observers.push(this.state);
+        }
+        observe(target: Element) {
+          this.state.targets.add(target);
+        }
+        disconnect() {
+          this.state.targets.clear();
+        }
+        unobserve(target: Element) {
+          this.state.targets.delete(target);
+        }
+      }
+    );
+    const large = 'x'.repeat(1_000_001);
+    const read = vi.fn(async () => ({
+      scope: 'window',
+      readItemIds: [],
+      unreadItemIds: ['large'],
+    }));
+    const mark = vi.fn(async () => ({ scope: 'window' as const, acknowledgedItemIds: ['large'] }));
+    const client = {
+      core: { meta: async () => ({}) },
+      operations: {
+        'thread.items': async () => ({
+          items: [
+            {
+              id: 'large',
+              owner: { kind: 'workspace', workspaceId: 'workspace' },
+              threadId: 'thread',
+              turnId: 'turn-large',
+              type: 'assistant-message',
+              status: 'completed',
+              text: large,
+            },
+          ],
+          nextCursor: null,
+        }),
+        'thread.dashboard': async () => ({ viewerUserId: 'viewer', turns: [], participants: [] }),
+        'conversation.navigation': async () => ({ items: [], nextCursor: null }),
+        'thread.read-state': read,
+        'thread.mark-read': mark,
+      },
+    } as unknown as CoreClient;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <ThreadStream workspaceId="workspace" threadId="thread" />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    await screen.findByText('This output is over 1 MB.');
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    expect(screen.queryByText(large)).not.toBeInTheDocument();
+    const observedNotice = observers.some((observer) =>
+      [...observer.targets].some((element) =>
+        element.textContent?.includes('This output is over 1 MB.')
+      )
+    );
+    expect(observedNotice).toBe(false);
+    act(() => {
+      for (const observer of observers) {
+        for (const target of observer.targets) {
+          observer.callback(
+            [{ target, isIntersecting: true, intersectionRatio: 1 } as IntersectionObserverEntry],
+            {} as IntersectionObserver
+          );
+        }
+      }
+    });
+    expect(mark).not.toHaveBeenCalled();
+  });
+
   it('keeps prefetch and hidden or offscreen bodies unread, then records a visible body or explicit Mark read', async () => {
     const observers: Array<{ callback: IntersectionObserverCallback; targets: Set<Element> }> = [];
     vi.stubGlobal(

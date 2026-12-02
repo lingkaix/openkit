@@ -342,7 +342,7 @@ it('keeps exact public Timeline membership, run and message projections through 
   expect(acks('open', f.database).length).toBeGreaterThan(0);
   const membershipAck = acks('thread-read-membership', f.database);
   expect(membershipAck).toHaveLength(1);
-  expect(membershipAck[0]!.message.itemIds).toEqual([boundary.id]);
+  expect(membershipAck[0]!.message).not.toHaveProperty('itemIds');
   const incoming = await f.message('One actual message after the displayed boundary.'),
     items = [earlier, boundary, incoming];
   const warm = await f.timeline({ anchor: { kind: 'catch-up' } });

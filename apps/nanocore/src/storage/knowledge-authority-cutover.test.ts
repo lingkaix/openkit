@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { listSqliteAuditEvents } from '../audit-events.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
 import { FsStore } from '../lib/store.js';
@@ -47,7 +47,20 @@ it('selects the SQL Knowledge authority across stale projections and cold replay
   const requestId = authorityRequestId(reviewLabel);
   // Exact command replay reuses immutable client input, never server admission or a receipt.
   const input = decisionInput(f, f.proposal, 'accepted', reviewLabel);
+  // Pass-through observers prove that mutating draft revalidation and Review construction
+  // do not receive the request-local immutable-read cache; they change no return value.
+  const draftProjection = vi.spyOn(f.store, 'projectKnowledgeProposalDraft');
+  const reviewDecision = vi.spyOn(f.store, 'prepareKnowledgeProposalReviewDecision');
   const accepted = await call(f, 'knowledge.proposal.decide', input);
+  const nonemptyPrepared = (value: unknown) => value instanceof Map && value.size > 0;
+  expect(draftProjection).toHaveBeenCalled();
+  expect(reviewDecision).toHaveBeenCalled();
+  expect(
+    draftProjection.mock.calls.filter((call) => nonemptyPrepared((call as unknown[])[2])).length
+  ).toBe(0);
+  expect(
+    reviewDecision.mock.calls.filter((call) => nonemptyPrepared((call as unknown[])[1])).length
+  ).toBe(0);
   const selectedRevision = f.proposal.candidateRevision;
   const head = readControlKnowledgeHead(db, knowledgeBaseId);
   const proposal = readControlKnowledgeProposal(db, f.proposal.id);
@@ -135,4 +148,33 @@ it('selects the SQL Knowledge authority across stale projections and cold replay
     code: 'recovery_required',
   });
   expect(db.sqlite.serialize()).toEqual(beforeRefusal);
-}, 60_000);
+}, 30_000);
+
+it('rejects a lost native head after immutable Proposal projection preparation', async () => {
+  const f = await createFixture('proposal-projection-lost-head');
+  const db = openWorkspaceDb(f.dataRoot, f.workspaceId);
+  onTestFinished(() => db.sqlite.close());
+  const retained = db.sqlite
+    .prepare('SELECT * FROM knowledge_notebook_proposals WHERE proposal_id = ?')
+    .get(f.proposal.id);
+  expect(retained).toBeDefined();
+  const original = f.store.prepareKnowledgeProposalProjectionReads.bind(f.store);
+  const preparation = vi
+    .spyOn(f.store, 'prepareKnowledgeProposalProjectionReads')
+    .mockImplementation(async (workspaceId) => {
+      const prepared = await original(workspaceId);
+      db.sqlite.prepare('DELETE FROM knowledge_notebook_heads').run();
+      return prepared;
+    });
+  onTestFinished(() => preparation.mockRestore());
+
+  await expect(
+    f.store.projectKnowledgeProposalDraftAsync(f.workspaceId, f.proposal.id)
+  ).rejects.toMatchObject({ code: 'recovery_required' });
+  expect(db.sqlite.prepare('SELECT COUNT(*) FROM knowledge_notebook_heads').pluck().get()).toBe(0);
+  expect(
+    db.sqlite
+      .prepare('SELECT * FROM knowledge_notebook_proposals WHERE proposal_id = ?')
+      .get(f.proposal.id)
+  ).toEqual(retained);
+});

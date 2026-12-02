@@ -1,6 +1,7 @@
 import { ItemSchema } from '@openkit/protocol';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { INLINE_OUTPUT_BYTE_CAP } from '../../../primitives/inline-output';
 import { DecisionRowSheet, DecisionSheet } from './decision-sheet';
 import { TimelineNowProvider } from './time';
 
@@ -96,6 +97,24 @@ describe('decision sheet', () => {
     expect(approve).toBeDisabled();
     expect(approve).toHaveAccessibleDescription(/Exact effect unavailable/);
     expect(screen.getByRole('button', { name: 'Next decision (2 more) ›' })).toBeInTheDocument();
+  });
+
+  it('withholds an over-cap exact effect and keeps Approve disabled', () => {
+    if (approval.type !== 'approval-request') throw new Error('expected an approval');
+    const large = 'x'.repeat(INLINE_OUTPUT_BYTE_CAP + 1);
+    render(
+      <DecisionSheet
+        item={approval}
+        actor="Worker"
+        blocking={false}
+        effectText={large}
+        more={0}
+        onClose={() => {}}
+      />
+    );
+    expect(screen.queryByText(large)).not.toBeInTheDocument();
+    expect(screen.getByText(/Exact effect unavailable/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
   });
 
   it('shows an attention row when its request is not loaded', () => {

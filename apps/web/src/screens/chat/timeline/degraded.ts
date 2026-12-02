@@ -163,26 +163,71 @@ export function backoffDelayMs(attempt: number, random = Math.random()): number 
   return Math.round(seconds * jitter * 1000);
 }
 
+/** RFC 9110 delay-seconds: digits only, never scientific notation, hex, or a sign. */
+const RETRY_AFTER_DELTA_SECONDS = /^\d+$/;
+
+/** RFC 9110 IMF-fixdate, the preferred HTTP-date form. */
+const IMF_FIXDATE = new RegExp(
+  `^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\\d{2}) (${HTTP_MONTH_PATTERN}) (\\d{4}) (\\d{2}):(\\d{2}):(\\d{2}) GMT$`
+);
+
+/** setTimeout delays above this overflow to 1 ms. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/** Seconds, a digit delay, or an HTTP-date. Null when the value is not a valid delay. */
+function parseRetryAfterValue(value: unknown, now: number): number | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) return null;
+    return Math.ceil(value);
+  }
+  if (typeof value !== 'string') return null;
+  if (RETRY_AFTER_DELTA_SECONDS.test(value)) {
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds)) return Math.ceil(MAX_TIMER_DELAY_MS / 1000);
+    return seconds;
+  }
+  const obsoleteDate = obsoleteHttpDateMs(value, now);
+  const imf = obsoleteDate === undefined ? IMF_FIXDATE.exec(value) : null;
+  const date =
+    obsoleteDate !== undefined
+      ? obsoleteDate
+      : imf
+        ? httpUtcMs(
+            Number(imf[3]),
+            imf[2],
+            Number(imf[1]),
+            Number(imf[4]),
+            Number(imf[5]),
+            Number(imf[6])
+          )
+        : null;
+  if (date !== null && Number.isFinite(date)) {
+    return Math.max(0, Math.ceil((date - now) / 1000));
+  }
+  return null;
+}
+
+/** A delay that would overflow setTimeout stays at the timer maximum. */
+export function retryAfterDelayMs(seconds: number): number {
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+  const ms = seconds * 1000;
+  if (!Number.isFinite(ms)) return MAX_TIMER_DELAY_MS;
+  return Math.min(Math.floor(ms), MAX_TIMER_DELAY_MS);
+}
+
 /**
- * Retry delay from an error body. The obsolete HTTP-date forms are explicit because
- * Date.parse reads asctime in local time. RFC 9110 requires recipients to accept both.
- * // TB6: HTTP Retry-After is not on ApiCallError, so only details.retryAfter is honored.
+ * Retry delay from the exact response, then the error body, then 20 seconds.
+ * The obsolete HTTP-date forms are explicit because Date.parse reads asctime in
+ * local time. RFC 9110 requires recipients to accept all three HTTP-date forms.
  */
 export function readRetryAfterSeconds(error: unknown, now = Date.now()): number {
-  if (error instanceof ApiCallError && error.details && typeof error.details === 'object') {
+  if (!(error instanceof ApiCallError)) return 20;
+  const header = parseRetryAfterValue(error.retryAfter, now);
+  if (header !== null) return header;
+  if (error.details && typeof error.details === 'object') {
     const value = (error.details as { retryAfter?: unknown }).retryAfter;
-    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.ceil(value);
-    if (typeof value === 'string') {
-      const asNumber = Number(value);
-      if (value.trim() !== '' && Number.isFinite(asNumber) && asNumber >= 0) {
-        return Math.ceil(asNumber);
-      }
-      const obsoleteDate = obsoleteHttpDateMs(value, now);
-      const date = obsoleteDate === undefined ? Date.parse(value) : obsoleteDate;
-      if (date !== null && Number.isFinite(date)) {
-        return Math.max(0, Math.ceil((date - now) / 1000));
-      }
-    }
+    const details = parseRetryAfterValue(value, now);
+    if (details !== null) return details;
   }
   return 20;
 }

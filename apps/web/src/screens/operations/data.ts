@@ -1,6 +1,7 @@
 import { ApiCallError, createRequestId } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
+import { useObservedQuery } from '../../primitives';
 import { threadPath, useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import { projectSafeValue } from '../settings/secret-safe';
 
@@ -176,65 +177,57 @@ export function pathForSearchHit(hit: AppSearchHit): string {
  */
 export function useInterruptedWorkers(workspaceId: string | null) {
   const client = useCoreClient();
-  const queryClient = useQueryClient();
   const queryKey = operationsKeys.workers(workspaceId ?? '');
-  return useQuery({
-    queryKey,
-    queryFn: async ({ signal }): Promise<RecoveryWorkerRow[]> => {
-      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
-      try {
-        const payload = await client.operations['recovery.worker-list']({});
-        signal.throwIfAborted();
-        return payload.items.flatMap((item) => {
-          const checkpointId = safeText(item.checkpointId);
-          const rowWorkspaceId = safeText(item.workspaceId);
-          const threadId = safeText(item.threadId);
-          const turnId = safeText(item.turnId);
-          if (!checkpointId || rowWorkspaceId !== workspaceId || !threadId || !turnId) return [];
-          const choices = (item.choices ?? []).flatMap((choice) => {
-            const label = safeText(choice.label);
-            if (!label) return [];
-            return [{ kind: choice.kind, label }];
+  return useObservedQuery(
+    {
+      queryKey,
+      queryFn: async ({ signal }): Promise<RecoveryWorkerRow[]> => {
+        try {
+          const payload = await client.operations['recovery.worker-list']({});
+          signal.throwIfAborted();
+          return payload.items.flatMap((item) => {
+            const checkpointId = safeText(item.checkpointId);
+            const rowWorkspaceId = safeText(item.workspaceId);
+            const threadId = safeText(item.threadId);
+            const turnId = safeText(item.turnId);
+            if (!checkpointId || rowWorkspaceId !== workspaceId || !threadId || !turnId) return [];
+            const choices = (item.choices ?? []).flatMap((choice) => {
+              const label = safeText(choice.label);
+              if (!label) return [];
+              return [{ kind: choice.kind, label }];
+            });
+            return [
+              {
+                checkpointId,
+                workspaceId: rowWorkspaceId,
+                threadId,
+                turnId,
+                diagnosticsSummary: safeText(item.diagnosticsSummary),
+                stage: safeText(item.stage),
+                contextDigest: safeText(item.contextDigest),
+                stopReason: safeText(item.stopReason),
+                choices,
+                canInspect: choices.some((choice) => choice.kind === 'inspect'),
+                canRetry: choices.some((choice) => choice.kind === 'retry'),
+              },
+            ];
           });
-          return [
-            {
-              checkpointId,
-              workspaceId: rowWorkspaceId,
-              threadId,
-              turnId,
-              diagnosticsSummary: safeText(item.diagnosticsSummary),
-              stage: safeText(item.stage),
-              contextDigest: safeText(item.contextDigest),
-              stopReason: safeText(item.stopReason),
-              choices,
-              canInspect: choices.some((choice) => choice.kind === 'inspect'),
-              canRetry: choices.some((choice) => choice.kind === 'retry'),
-            },
-          ];
-        });
-      } catch (error) {
-        signal.throwIfAborted();
-        if (
-          error instanceof ApiCallError &&
-          (error.status === 401 || error.status === 403) &&
-          query &&
-          queryClient.getQueryCache().find({ queryKey, exact: true }) === query
-        ) {
-          // Discard denied observations without touching frozen command owners or replacement reads.
-          queryClient.setQueryData<RecoveryWorkerRow[]>(queryKey, []);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof ApiCallError) {
+            throw new ApiCallError(error.status, "Couldn't load interrupted workers.", {
+              code: error.code ?? undefined,
+            });
+          }
+          throw new Error("Couldn't load interrupted workers.");
         }
-        if (error instanceof ApiCallError) {
-          throw new ApiCallError(error.status, "Couldn't load interrupted workers.", {
-            code: error.code ?? undefined,
-          });
-        }
-        throw new Error("Couldn't load interrupted workers.");
-      }
+      },
+      enabled: Boolean(workspaceId),
+      retry: false,
+      staleTime: 0,
     },
-    enabled: Boolean(workspaceId),
-    retry: false,
-    staleTime: 0,
-  });
+    { staleAfterMs: 60_000 }
+  );
 }
 
 /**
@@ -245,51 +238,43 @@ export function useInterruptedWorkers(workspaceId: string | null) {
  */
 export function useSchedulerAdmissions(workspaceId: string | null) {
   const client = useCoreClient();
-  const queryClient = useQueryClient();
   const queryKey = operationsKeys.admissions(workspaceId ?? '');
-  return useQuery({
-    queryKey,
-    queryFn: async ({ signal }): Promise<RecoveryAdmissionRow[]> => {
-      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
-      try {
-        const payload = await client.operations['scheduler.list']({
-          workspaceId: workspaceId as string,
-        });
-        signal.throwIfAborted();
-        return payload.items.flatMap((item) => {
-          if (item.status !== 'queued' && item.status !== 'denied') return [];
-          return [
-            {
-              queueEntryId: safeText(item.queueEntryId),
-              workspaceId: safeText(item.workspaceId),
-              requestedAgentId: safeText(item.requestedAgentId),
-              status: item.status,
-            },
-          ];
-        });
-      } catch (error) {
-        signal.throwIfAborted();
-        if (
-          error instanceof ApiCallError &&
-          (error.status === 401 || error.status === 403) &&
-          query &&
-          queryClient.getQueryCache().find({ queryKey, exact: true }) === query
-        ) {
-          // Discard denied observations without touching frozen command owners or replacement reads.
-          queryClient.setQueryData<RecoveryAdmissionRow[]>(queryKey, []);
-        }
-        if (error instanceof ApiCallError) {
-          throw new ApiCallError(error.status, "Couldn't load scheduler admissions.", {
-            code: error.code ?? undefined,
+  return useObservedQuery(
+    {
+      queryKey,
+      queryFn: async ({ signal }): Promise<RecoveryAdmissionRow[]> => {
+        try {
+          const payload = await client.operations['scheduler.list']({
+            workspaceId: workspaceId as string,
           });
+          signal.throwIfAborted();
+          return payload.items.flatMap((item) => {
+            if (item.status !== 'queued' && item.status !== 'denied') return [];
+            return [
+              {
+                queueEntryId: safeText(item.queueEntryId),
+                workspaceId: safeText(item.workspaceId),
+                requestedAgentId: safeText(item.requestedAgentId),
+                status: item.status,
+              },
+            ];
+          });
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof ApiCallError) {
+            throw new ApiCallError(error.status, "Couldn't load scheduler admissions.", {
+              code: error.code ?? undefined,
+            });
+          }
+          throw new Error("Couldn't load scheduler admissions.");
         }
-        throw new Error("Couldn't load scheduler admissions.");
-      }
+      },
+      enabled: Boolean(workspaceId),
+      retry: false,
+      staleTime: 0,
     },
-    enabled: Boolean(workspaceId),
-    retry: false,
-    staleTime: 0,
-  });
+    { staleAfterMs: 60_000 }
+  );
 }
 
 /**

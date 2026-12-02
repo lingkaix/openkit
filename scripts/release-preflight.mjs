@@ -22,12 +22,12 @@ const hasExactKeys = (value, keys) =>
   keys.every((key) => Object.hasOwn(value, key));
 
 /**
- * Validates release identity, portable inputs, image manifest, and optional main-branch ancestry.
+ * Validates release identity, portable inputs, image manifest, and optional release ancestry.
  *
  * @param {object} input Validation input.
  * @param {string} input.repoRoot Repository root.
  * @param {string} input.tag Git tag name such as v0.0.1.
- * @param {boolean} [input.requireMain] Whether the tag commit must be contained in mainRef.
+ * @param {boolean} [input.requireMain] Whether the tag commit must be contained in mainRef and descend from the previous stable release tag.
  * @param {string} [input.mainRef] Git ref that represents main.
  * @param {string} [input.sha] Commit sha for main ancestry validation.
  * @param {boolean} [input.requirePrerelease] Whether the tag must identify a prerelease.
@@ -47,7 +47,7 @@ export function validateReleasePreflight(input, { predecessor = readPublishedPre
   const version = parseVersionTag(input.tag);
 
   if (input.requireMain) {
-    assertTagOnMain(repoRoot, input.sha, input.mainRef ?? 'origin/main');
+    assertTagOnMain(repoRoot, input.sha, input.mainRef ?? 'origin/main', input.tag);
   }
   if (input.promotionSourceTag && version.includes('-'))
     throw Error('Release Management: a promotion target must be stable');
@@ -203,15 +203,21 @@ export function compatibleTransitionFacts(facts) {
   );
 }
 
-/** Admit the exact cutover separately from compatible updates and historical prerelease resets. */
+/** The v0.2.0 fresh install names no recovery value and binds no predecessor image. */
+export function isFreshInstallRelease(tag) {
+  return tag === 'v0.2.0';
+}
+
+/** Admit the v0.2.0 fresh install separately from compatible updates and historical prerelease resets. */
 export function admittedTransitionFacts(facts, tag) {
-  if (tag === 'v0.2.0')
+  if (isFreshInstallRelease(tag))
     return (
-      facts?.recovery === 'fresh-root-paired-restore' &&
-      facts.migrationFree === false &&
+      facts?.migrationFree === false &&
       typeof facts.configurationCompatible === 'boolean' &&
       facts.retainedDataCompatible === false &&
-      !Object.hasOwn(facts, 'forwardMigration')
+      !Object.hasOwn(facts, 'forwardMigration') &&
+      !Object.hasOwn(facts, 'previousAppImageId') &&
+      !Object.hasOwn(facts, 'recovery')
     );
   if (compatibleTransitionFacts(facts)) return facts.forwardMigration?.previousTag !== tag;
   const [core, prerelease] = parseVersionTag(tag).split(/-(.*)/su);
@@ -460,6 +466,21 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
     fail('declared from/to counts differ from the tagged source range');
 }
 
+/** Closed assessment fields. v0.2.0 omits the predecessor image and any recovery name. */
+function assessmentFieldKeys(facts, tag) {
+  if (isFreshInstallRelease(tag))
+    return ['migrationFree', 'configurationCompatible', 'retainedDataCompatible', 'provenance'];
+  return [
+    'previousAppImageId',
+    'migrationFree',
+    'configurationCompatible',
+    'retainedDataCompatible',
+    'recovery',
+    'provenance',
+    ...(facts?.recovery === 'restore-pre-update-backup' ? ['forwardMigration'] : []),
+  ];
+}
+
 /** Admit only reviewed compatibility facts; source and published digest are joined by the producer. */
 export function readReleaseAssessment(repoRoot, tag, sourceCommit) {
   if (!parseVersionTag(tag).includes('-') && !isDirectStableTag(tag))
@@ -480,16 +501,9 @@ export function readReleaseAssessment(repoRoot, tag, sourceCommit) {
   );
   noSecrets(facts);
   if (
-    !hasExactKeys(facts, [
-      'previousAppImageId',
-      'migrationFree',
-      'configurationCompatible',
-      'retainedDataCompatible',
-      'recovery',
-      'provenance',
-      ...(facts?.recovery === 'restore-pre-update-backup' ? ['forwardMigration'] : []),
-    ]) ||
-    !/^sha256:[a-f0-9]{64}$/u.test(facts.previousAppImageId ?? '') ||
+    !hasExactKeys(facts, assessmentFieldKeys(facts, tag)) ||
+    (!isFreshInstallRelease(tag) &&
+      !/^sha256:[a-f0-9]{64}$/u.test(facts.previousAppImageId ?? '')) ||
     !admittedTransitionFacts(facts, tag) ||
     !/^[a-z0-9-]+$/u.test(facts.provenance ?? '')
   )
@@ -499,13 +513,10 @@ export function readReleaseAssessment(repoRoot, tag, sourceCommit) {
   return facts;
 }
 
-/** Require the independently reviewed reports on C. The reset's restore must use its reviewed predecessor. */
+/** Require the independently reviewed reports on C. v0.2.0 binds the assessment digest and no paired restore. */
 export function validateCandidateQualification(qualification, { tag, source, assessment }) {
-  const reset = tag === 'v0.2.0';
-  const reports = [
-    'workerReadiness',
-    ...(reset ? ['storageSchema', 'storageDegraded', 'pairedRestore'] : []),
-  ];
+  const reset = isFreshInstallRelease(tag);
+  const reports = ['workerReadiness', ...(reset ? ['storageSchema', 'storageDegraded'] : [])];
   if (
     !hasExactKeys(qualification, [...reports, ...(reset ? ['assessmentSha256'] : [])]) ||
     (reset &&
@@ -515,19 +526,12 @@ export function validateCandidateQualification(qualification, { tag, source, ass
     throw Error('Exact candidate qualification and reviewed recovery assessment required');
   for (const name of reports) {
     const report = qualification[name];
-    const restore = name === 'pairedRestore';
     if (
-      !hasExactKeys(report, [
-        'sourceCommit',
-        'conclusion',
-        'evidenceSha256',
-        ...(restore ? ['previousAppImageId'] : []),
-      ]) ||
+      !hasExactKeys(report, ['sourceCommit', 'conclusion', 'evidenceSha256']) ||
       report.sourceCommit !== source ||
       report.conclusion !== 'success' ||
       typeof report.evidenceSha256 !== 'string' ||
-      !/^[a-f0-9]{64}$/u.test(report.evidenceSha256) ||
-      (restore && report.previousAppImageId !== assessment.previousAppImageId)
+      !/^[a-f0-9]{64}$/u.test(report.evidenceSha256)
     )
       throw Error(`Exact candidate qualification refused: ${name}`);
   }
@@ -1028,13 +1032,69 @@ function assertRelativeExistingPath(repoRoot, value, label) {
 }
 
 /**
- * Verifies that the release commit is reachable from the main branch ref.
+ * Compares two dotted numeric version cores without fixed-width integer conversion.
+ *
+ * @param {string} left Left version core.
+ * @param {string} right Right version core.
+ * @returns {number} Negative when left precedes right, zero when equal, positive when left follows right.
+ */
+function compareVersionCores(left, right) {
+  const a = left.split('.');
+  const b = right.split('.');
+  for (let index = 0; index < 3; index += 1) {
+    if (a[index].length !== b[index].length) return a[index].length - b[index].length;
+    if (a[index] !== b[index]) return a[index] < b[index] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Determines whether a stable version semantically precedes the intended release version.
+ *
+ * @param {string} stableVersion Stable version without a prerelease suffix.
+ * @param {string} targetVersion Intended release version.
+ * @returns {boolean} Whether the stable version is lower.
+ */
+function stableVersionPrecedes(stableVersion, targetVersion) {
+  const order = compareVersionCores(stableVersion, targetVersion.split('-')[0]);
+  return order < 0 || (order === 0 && targetVersion.includes('-'));
+}
+
+/**
+ * Selects the highest existing stable release tag below the intended release version.
+ *
+ * @param {string} repoRoot Repository root.
+ * @param {string} tag Intended release tag.
+ * @returns {string | undefined} Previous stable release tag, if one exists.
+ */
+function previousStableReleaseTag(repoRoot, tag) {
+  const target = parseVersionTag(tag);
+  const result = spawnSync('git', ['tag', '--list', 'v*'], { cwd: repoRoot, encoding: 'utf8' });
+  if (result.status !== 0) throw Error('Release lineage requires readable release tag history.');
+  let previous;
+  for (const candidate of result.stdout.split('\n').filter(Boolean)) {
+    let version;
+    try {
+      version = parseVersionTag(candidate);
+    } catch {
+      continue;
+    }
+    if (version.includes('-') || !stableVersionPrecedes(version, target)) continue;
+    if (!previous || compareVersionCores(version, previous.version) > 0)
+      previous = { tag: candidate, version };
+  }
+  return previous?.tag;
+}
+
+/**
+ * Verifies that the release commit is reachable from main and descends from the previous stable release tag.
  *
  * @param {string} repoRoot Repository root.
  * @param {string | undefined} sha Commit sha.
  * @param {string} mainRef Main branch ref.
+ * @param {string} tag Intended release tag.
  */
-function assertTagOnMain(repoRoot, sha, mainRef) {
+function assertTagOnMain(repoRoot, sha, mainRef, tag) {
   if (!sha) {
     throw new Error('Release preflight requires --sha when --require-main is set.');
   }
@@ -1044,6 +1104,17 @@ function assertTagOnMain(repoRoot, sha, mainRef) {
   });
   if (result.status !== 0) {
     throw new Error(`Release commit ${sha} is not contained in ${mainRef}.`);
+  }
+  const previous = previousStableReleaseTag(repoRoot, tag);
+  if (!previous) return;
+  const lineage = spawnSync('git', ['merge-base', '--is-ancestor', `refs/tags/${previous}`, sha], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  if (lineage.status !== 0) {
+    throw new Error(
+      `release_not_descendant_of_previous_tag: release commit ${sha} for ${tag} does not descend from previous release tag ${previous}.`
+    );
   }
 }
 

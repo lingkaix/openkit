@@ -231,6 +231,7 @@ type Administer = (input: {
   expectedPolicyRevision: string;
   grant: {
     id: string;
+    effect: 'allow' | 'prohibit';
     scope: Permission['scope'];
     lifetime: Permission['lifetime'];
     rationale: string;
@@ -238,7 +239,7 @@ type Administer = (input: {
 }) => Promise<{ statement: Permission; policyRevision: string }>;
 
 /** Real joint approval, linked Task and prepared scheduler package; no backend execution is claimed. */
-async function fixture() {
+async function fixture(options: { readonly extendedDomain?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'goal-domain-admin-'));
   const coreDb = openCoreDb(root);
   applyMigrations(coreDb);
@@ -318,6 +319,7 @@ async function fixture() {
     serverId: 'issues',
     toolName: 'read',
   };
+  const writeResource = { ...resource, toolName: 'write' };
   const domainExpiry = new Date(Date.now() + 3_600_000).toISOString();
   const proposed = await executeGoalOperation(
     'goal.plan.propose',
@@ -328,9 +330,14 @@ async function fixture() {
       goalDomain: {
         id: 'issue-goal-domain',
         scope: {
-          subjects: [{ kind: 'agent', id: 'issue-worker' }],
+          subjects: options.extendedDomain
+            ? [
+                { kind: 'agent', id: 'issue-worker' },
+                { kind: 'agent', id: 'issue-worker-2' },
+              ]
+            : [{ kind: 'agent', id: 'issue-worker' }],
           actions: ['tool.use'],
-          resources: [resource],
+          resources: options.extendedDomain ? [resource, writeResource] : [resource],
         },
         lifetime: {
           anchor: {
@@ -375,132 +382,136 @@ async function fixture() {
     expectedPolicyRevision: policyDigest(EMPTY_POLICY_DOCUMENT),
   });
 
-  const requestId = randomUUID();
-  const thread = await store.createThread(
-    workspace.id,
-    'Issue review',
-    deriveEntityId('th', ['task', requestId]),
-    'conversation',
-    { visibility: 'workspace', threadSource: 'worker' }
-  );
-  db.sqlite.transaction(() =>
-    applyControlAdmission(
-      db,
-      {
-        goalTaskCitation: {
-          goalId: goal.goalId,
-          cardId: card.cardId,
-          planVersionId: plan.planVersionId,
-          cardRevision: 0,
-          intentRevision: 0,
-          withinCurrentIntent: true,
-          withinPermittedAdjustments: true,
-          rationale: 'Review the issue',
+  async function createLinkedTask(agentId: string) {
+    const requestId = randomUUID();
+    const thread = await store.createThread(
+      workspace.id,
+      'Issue review',
+      deriveEntityId('th', ['task', requestId]),
+      'conversation',
+      { visibility: 'workspace', threadSource: 'worker' }
+    );
+    db.sqlite.transaction(() =>
+      applyControlAdmission(
+        db,
+        {
+          goalTaskCitation: {
+            goalId: goal.goalId,
+            cardId: card.cardId,
+            planVersionId: plan.planVersionId,
+            cardRevision: 0,
+            intentRevision: 0,
+            withinCurrentIntent: true,
+            withinPermittedAdjustments: true,
+            rationale: 'Review the issue',
+          },
+          threadId: thread.id,
         },
-        threadId: thread.id,
-      },
-      store
-    )
-  )();
-  // Missing typed Task resources is the real safe gap; the immutable request must remain unchanged.
-  const request = createStructuredWorkerDelegationRequest({
-    objective: 'Review issue',
-    acceptanceCriteria: ['Review complete'],
-    contextRefs: [
-      { kind: 'workspace', id: workspace.id },
-      { kind: 'thread', id: thread.id },
-    ],
-    resources: [],
-    expectedArtifacts: [],
-    constraints: { maxContextTokens: 12_000, maxWorkerIterations: 1 },
-    verification: [{ kind: 'manual', description: 'Inspect review' }],
-    reviewPolicy: { required: false, reviewers: ['human'], instructions: 'Inspect review' },
-    escalationConditions: [],
-    reviewContext: null,
-  });
-  const turnInput = serializeStructuredWorkerDelegationRequest(request);
-  const agentSessionId = allocateEntityId('as');
-  const fixtureSessionStartedAt247 = new Date().toISOString();
-  await store.createAgentSession({
-    id: agentSessionId,
-    agentId: 'issue-worker',
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    status: 'busy',
-    message: null,
-    createdAt: fixtureSessionStartedAt247,
-    updatedAt: fixtureSessionStartedAt247,
-  });
-  const turn = await store.createTurn(
-    workspace.id,
-    thread.id,
-    turnInput,
-    { kind: 'user', id: userId },
-    null,
-    {
-      startedAt: fixtureSessionStartedAt247,
-      executorKind: 'worker',
-      agentId: 'issue-worker',
+        store
+      )
+    )();
+    // Missing typed Task resources is the real safe gap; the immutable request must remain unchanged.
+    const request = createStructuredWorkerDelegationRequest({
+      objective: 'Review issue',
+      acceptanceCriteria: ['Review complete'],
+      contextRefs: [
+        { kind: 'workspace', id: workspace.id },
+        { kind: 'thread', id: thread.id },
+      ],
+      resources: [],
+      expectedArtifacts: [],
+      constraints: { maxContextTokens: 12_000, maxWorkerIterations: 1 },
+      verification: [{ kind: 'manual', description: 'Inspect review' }],
+      reviewPolicy: { required: false, reviewers: ['human'], instructions: 'Inspect review' },
+      escalationConditions: [],
+      reviewContext: null,
+    });
+    const turnInput = serializeStructuredWorkerDelegationRequest(request);
+    const agentSessionId = allocateEntityId('as');
+    const fixtureSessionStartedAt247 = new Date().toISOString();
+    await store.createAgentSession({
+      id: agentSessionId,
+      agentId,
+      workspaceId: workspace.id,
+      threadId: thread.id,
+      status: 'busy',
+      message: null,
+      createdAt: fixtureSessionStartedAt247,
+      updatedAt: fixtureSessionStartedAt247,
+    });
+    const turn = await store.createTurn(
+      workspace.id,
+      thread.id,
+      turnInput,
+      { kind: 'user', id: userId },
+      null,
+      {
+        startedAt: fixtureSessionStartedAt247,
+        executorKind: 'worker',
+        agentId,
+        agentSessionId,
+        turnId: deriveEntityId('tu', {
+          command: 'task.start',
+          actorId: userId,
+          workspaceId: workspace.id,
+          threadId: thread.id,
+          requestId,
+        }),
+      }
+    );
+    await store.createItem({
+      id: deriveEntityId('it', ['task-user', turn.id]),
+      owner: { kind: 'workspace', workspaceId: workspace.id },
+      threadId: thread.id,
+      turnId: turn.id,
+      type: 'user-message',
+      status: 'completed',
+      actor: turn.triggerActor,
+      text: turnInput,
+      createdAt: turn.startedAt!,
+      completedAt: turn.startedAt!,
+    });
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue_${requestId}`,
+      requestId,
+      triggerActor: turn.triggerActor,
+      workspaceId: workspace.id,
+      threadId: thread.id,
+      turnId: turn.id,
+      text: turnInput,
+      requestedAgentId: agentId,
+    });
+    recordTestExecutionAttempt(coreDb, {
+      entry,
+      attemptId: allocateEntityId('attempt'),
       agentSessionId,
-      turnId: deriveEntityId('tu', {
-        command: 'task.start',
-        actorId: userId,
-        workspaceId: workspace.id,
-        threadId: thread.id,
-        requestId,
-      }),
-    }
-  );
-  await store.createItem({
-    id: deriveEntityId('it', ['task-user', turn.id]),
-    owner: { kind: 'workspace', workspaceId: workspace.id },
-    threadId: thread.id,
-    turnId: turn.id,
-    type: 'user-message',
-    status: 'completed',
-    actor: turn.triggerActor,
-    text: turnInput,
-    createdAt: turn.startedAt!,
-    completedAt: turn.startedAt!,
-  });
-  const entry = await createTestQueueEntry(coreDb, {
-    backendId: 'nanohost',
-    queueEntryId: `queue_${requestId}`,
-    requestId,
-    triggerActor: turn.triggerActor,
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    turnId: turn.id,
-    text: turnInput,
-    requestedAgentId: 'issue-worker',
-  });
-  recordTestExecutionAttempt(coreDb, {
-    entry,
-    attemptId: allocateEntityId('attempt'),
-    agentSessionId,
-    inputRef: 'issue-package',
-    bindingRef: `issue-binding:${requestId}`,
-    sessionCompatibilityKey: 'issue-review',
-    now: () => new Date().toISOString(),
-  });
-  await upsertWorkerCheckpoint(db, {
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    turnId: turn.id,
-    requestId,
-    requestInputHash: commandInputHash({ input: turnInput }),
-    stage: 'running_worker',
-    iteration: 0,
-    workerSessionId: agentSessionId,
-    contextDigest: commandInputHash(request),
-  });
-  const taskLineage: SchedulerExecutionLineage = {
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    turnId: turn.id,
-    agentSessionId,
-    packageSnapshotId: 'issue-package',
-  };
+      inputRef: 'issue-package',
+      bindingRef: `issue-binding:${requestId}`,
+      sessionCompatibilityKey: 'issue-review',
+      now: () => new Date().toISOString(),
+    });
+    await upsertWorkerCheckpoint(db, {
+      workspaceId: workspace.id,
+      threadId: thread.id,
+      turnId: turn.id,
+      requestId,
+      requestInputHash: commandInputHash({ input: turnInput }),
+      stage: 'running_worker',
+      iteration: 0,
+      workerSessionId: agentSessionId,
+      contextDigest: commandInputHash(request),
+    });
+    const taskLineage: SchedulerExecutionLineage = {
+      workspaceId: workspace.id,
+      threadId: thread.id,
+      turnId: turn.id,
+      agentSessionId,
+      packageSnapshotId: 'issue-package',
+    };
+    return { thread, turn, taskLineage };
+  }
+  const { thread, turn, taskLineage } = await createLinkedTask('issue-worker');
   const subject = {
     principal: { kind: 'agent' as const, id: 'issue-worker' },
     onBehalfOf: null,
@@ -530,6 +541,7 @@ async function fixture() {
   };
   const grant: Parameters<Administer>[0]['grant'] = {
     id: 'issue-task-extension',
+    effect: 'allow',
     scope: { subjects: [subject.principal], actions: ['tool.use'], resources: [resource] },
     lifetime: {
       anchor: {
@@ -618,6 +630,7 @@ async function fixture() {
     actor,
     coordinatorTurn,
     turn,
+    createLinkedTask,
     administer,
     pipeline,
     domainExpiry,
@@ -887,6 +900,204 @@ describe('bounded native Goal-domain administration', () => {
     expect(f.context()!.resources).toEqual([]);
     expect(() => f.administer()).toThrow(/revision|stale/i);
     expect(writes).toHaveBeenCalledTimes(1);
+  });
+
+  it('publishes and enforces a Coordinator prohibition inside the Goal envelope', async () => {
+    const f = await fixture();
+    const allowance = await f.administer();
+    const before = f.tasks.evaluateTask(f.effect)!;
+    expect(before.kernel.effect).toBe('allow');
+    expect(before.kernel.trace.matchedAssociations).toEqual(
+      expect.arrayContaining(['goal-envelope', 'goal-task'])
+    );
+    const decisionsBefore = listServerPermissionDecisions(f.coreDb).length;
+    const auditsBefore = listServerAuditEvents(f.coreDb).length;
+    const result = await f.administer({
+      expectedPolicyRevision: allowance.policyRevision,
+      grant: {
+        ...f.grant,
+        id: 'issue-task-prohibition',
+        effect: 'prohibit',
+        rationale: 'Stop this Worker reading the issue inside the approved Goal',
+      },
+    });
+    expect(result.statement).toMatchObject({
+      id: 'issue-task-prohibition',
+      kind: 'permission',
+      state: 'active',
+      effect: 'prohibit',
+      grant: { kind: 'ordinary' },
+      author: { kind: 'agent', id: 'goal-coordinator' },
+      authority: {
+        kind: 'delegation',
+        statement: { id: f.activation.statement.id, digest: policyDigest(f.activation.statement) },
+      },
+      scope: f.grant.scope,
+      lifetime: f.grant.lifetime,
+    });
+    const current = f.manager.current().openKitConfig.policy!.mediation!;
+    expect(result.policyRevision).toBe(policyDigest(current));
+    expect(listServerPermissionDecisions(f.coreDb)).toHaveLength(decisionsBefore + 1);
+    expect(listServerAuditEvents(f.coreDb)).toHaveLength(auditsBefore + 1);
+    expect(current.statements).toContainEqual(result.statement);
+    expect(current.statements).toContainEqual(f.activation.statement);
+    const after = f.tasks.evaluateTask(f.effect)!;
+    expect(after.kernel.effect).toBe('deny');
+    expect(after.kernel.reasons).toEqual([
+      { code: 'restriction', prohibitionId: result.statement.id },
+    ]);
+    expect(after.kernel.trace.matchedProhibitions).toContain(result.statement.id);
+    expect(after.escalation).toBeUndefined();
+    expect(after.authorizationRevision).not.toBe(before.authorizationRevision);
+  });
+
+  it('refuses to overwrite a prohibition across narrowing, Worker, lifetime or allow', async () => {
+    const f = await fixture({ extendedDomain: true });
+    const secondTask = await f.createLinkedTask('issue-worker-2');
+    const decisionsBefore = listServerPermissionDecisions(f.coreDb).length;
+    const auditsBefore = listServerAuditEvents(f.coreDb).length;
+    const overwriteScope = {
+      ...f.grant.scope,
+      resources: [f.effect.resource, { ...f.effect.resource, toolName: 'write' }],
+    };
+    const baseGrant: Parameters<Administer>[0]['grant'] = {
+      ...f.grant,
+      id: 'issue-task-overwrite-prohibition',
+      effect: 'prohibit',
+      scope: overwriteScope,
+      rationale: 'Stop this Worker using the issue tools inside the approved Goal',
+    };
+    const allowance = await f.administer();
+    const prohibition = await f.administer({
+      expectedPolicyRevision: allowance.policyRevision,
+      grant: baseGrant,
+    });
+    expect(listServerPermissionDecisions(f.coreDb)).toHaveLength(decisionsBefore + 2);
+    expect(listServerAuditEvents(f.coreDb)).toHaveLength(auditsBefore + 2);
+    const original = readFileSync(f.path, 'utf8');
+    const originalDenial = () => {
+      const evaluation = f.tasks.evaluateTask(f.effect)!;
+      expect(evaluation.kernel.effect).toBe('deny');
+      expect(evaluation.kernel.reasons).toEqual([
+        { code: 'restriction', prohibitionId: prohibition.statement.id },
+      ]);
+    };
+    originalDenial();
+    const writes = vi.spyOn(f.files, 'updateFile');
+    const reloads = f.reload.mock.calls.length;
+    const variants: Array<[string, Partial<Parameters<Administer>[0]>]> = [
+      [
+        'narrower scope',
+        {
+          expectedPolicyRevision: prohibition.policyRevision,
+          grant: {
+            ...baseGrant,
+            scope: { ...baseGrant.scope, resources: [f.effect.resource] },
+          },
+        },
+      ],
+      [
+        'other Worker',
+        {
+          expectedPolicyRevision: prohibition.policyRevision,
+          taskLineage: secondTask.taskLineage,
+          grant: {
+            ...baseGrant,
+            scope: {
+              ...baseGrant.scope,
+              subjects: [{ kind: 'agent', id: 'issue-worker-2' }],
+            },
+          },
+        },
+      ],
+      [
+        'shorter lifetime anchor',
+        {
+          expectedPolicyRevision: prohibition.policyRevision,
+          grant: {
+            ...baseGrant,
+            lifetime: {
+              ...baseGrant.lifetime,
+              anchor: {
+                owner: { kind: 'workspace', workspaceId: f.scope.workspaceId },
+                kind: 'turn',
+                id: f.turn.id,
+              },
+            },
+          },
+        },
+      ],
+      [
+        'allow overwrite',
+        {
+          expectedPolicyRevision: prohibition.policyRevision,
+          grant: { ...baseGrant, effect: 'allow' },
+        },
+      ],
+      [
+        'other Worker over an allow',
+        {
+          expectedPolicyRevision: prohibition.policyRevision,
+          taskLineage: secondTask.taskLineage,
+          grant: {
+            ...baseGrant,
+            id: allowance.statement.id,
+            scope: {
+              ...baseGrant.scope,
+              subjects: [{ kind: 'agent', id: 'issue-worker-2' }],
+              resources: [f.effect.resource],
+            },
+          },
+        },
+      ],
+    ];
+    for (const [, variant] of variants) {
+      expect(() => f.administer(variant)).toThrow(
+        'Goal permission exceeds its current delegation, Task identity or lifetime.'
+      );
+      expect(readFileSync(f.path, 'utf8')).toBe(original);
+      originalDenial();
+      expect(listServerPermissionDecisions(f.coreDb)).toHaveLength(decisionsBefore + 2);
+      expect(listServerAuditEvents(f.coreDb)).toHaveLength(auditsBefore + 2);
+    }
+    expect(writes).not.toHaveBeenCalled();
+    expect(f.reload).toHaveBeenCalledTimes(reloads);
+  });
+
+  it('refuses a widening prohibition with the existing refusal and keeps the envelope unchanged', async () => {
+    const f = await fixture();
+    const allowance = await f.administer();
+    const original = readFileSync(f.path, 'utf8');
+    const originalPolicy = structuredClone(f.manager.current().openKitConfig.policy!.mediation!);
+    const originalRevision = policyDigest(originalPolicy);
+    const before = f.tasks.evaluateTask(f.effect)!;
+    expect(before.kernel.effect).toBe('allow');
+    const writes = vi.spyOn(f.files, 'updateFile');
+    const reloads = f.reload.mock.calls.length;
+    const decisionsBefore = listServerPermissionDecisions(f.coreDb).length;
+    const auditsBefore = listServerAuditEvents(f.coreDb).length;
+    expect(() =>
+      f.administer({
+        expectedPolicyRevision: allowance.policyRevision,
+        grant: {
+          ...f.grant,
+          id: 'issue-task-widening-prohibition',
+          effect: 'prohibit',
+          scope: { ...f.grant.scope, resources: [{ ...f.effect.resource, toolName: 'delete' }] },
+        },
+      })
+    ).toThrow('Goal permission exceeds its current delegation, Task identity or lifetime.');
+    expect(readFileSync(f.path, 'utf8')).toBe(original);
+    expect(f.manager.current().openKitConfig.policy!.mediation).toEqual(originalPolicy);
+    expect(policyDigest(f.manager.current().openKitConfig.policy!.mediation!)).toBe(
+      originalRevision
+    );
+    expect(f.domains.read(f.scope)).toEqual(f.activation.statement);
+    expect(f.tasks.evaluateTask(f.effect)!.kernel.effect).toBe('allow');
+    expect(listServerPermissionDecisions(f.coreDb)).toHaveLength(decisionsBefore);
+    expect(listServerAuditEvents(f.coreDb)).toHaveLength(auditsBefore);
+    expect(writes).not.toHaveBeenCalled();
+    expect(f.reload).toHaveBeenCalledTimes(reloads);
   });
 
   it('refuses scope, lifetime, identity and stale-revision widening before a file effect', async () => {

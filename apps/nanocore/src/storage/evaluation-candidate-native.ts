@@ -3,6 +3,7 @@ import {
   type CandidateSetRecord,
   CandidateSetRecordReaderSchema,
   CandidateSetRecordSchema,
+  EVALUATION_CANDIDATE_SET_MAX_JUDGEMENTS,
 } from '@openkit/app-api-schemas';
 import { commandRequestKey } from '../lib/store.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
@@ -172,6 +173,11 @@ export function applyControlEvaluationCandidate(
         );
       throw recovery();
     }
+    if (record.judgements.length >= EVALUATION_CANDIDATE_SET_MAX_JUDGEMENTS)
+      throw new EvaluationCandidateCommandError(
+        'invalid_request',
+        'The candidate-set judgement history is full.'
+      );
     result = CandidateSetRecordSchema.parse({
       ...record,
       judgements: [...record.judgements, judgement!],

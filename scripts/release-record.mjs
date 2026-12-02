@@ -16,6 +16,7 @@ import { createReleaseNotes, parseReleaseNotesInput } from './release-notes.mjs'
 import {
   admittedTransitionFacts,
   isDirectStableTag,
+  isFreshInstallRelease,
   parseVersionTag,
   readReleaseAssessment,
 } from './release-preflight.mjs';
@@ -107,32 +108,27 @@ export function createReleaseManifest({ repository, tag, sha, images, checksums,
   )
     fail('complete unique portable asset set');
   const app = projected.find((i) => i.id === 'app');
+  const freshInstall = isFreshInstallRelease(tag);
   if (
     !assertions ||
     assertions.sourceCommit !== sha ||
     assertions.appDigest !== app.digest ||
-    !SHA256.test(assertions.previousAppImageId ?? '') ||
+    (!freshInstall && !SHA256.test(assertions.previousAppImageId ?? '')) ||
     !admittedTransitionFacts(assertions, tag) ||
     typeof assertions.provenance !== 'string' ||
     !/^[a-z0-9-]+$/u.test(assertions.provenance)
   )
     fail('explicit bound compatibility/recovery assertions');
-  if (
-    Object.keys(assertions).some(
-      (k) =>
-        ![
-          'sourceCommit',
-          'appDigest',
-          'previousAppImageId',
-          'migrationFree',
-          'configurationCompatible',
-          'retainedDataCompatible',
-          'recovery',
-          'provenance',
-          'forwardMigration',
-        ].includes(k)
-    )
-  )
+  const assertionFields = [
+    'sourceCommit',
+    'appDigest',
+    'migrationFree',
+    'configurationCompatible',
+    'retainedDataCompatible',
+    'provenance',
+    ...(freshInstall ? [] : ['previousAppImageId', 'recovery', 'forwardMigration']),
+  ];
+  if (Object.keys(assertions).some((k) => !assertionFields.includes(k)))
     fail('unknown authority-bearing assertion');
   return {
     schemaVersion: 1,

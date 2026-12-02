@@ -1,8 +1,9 @@
 import type { TimelineRunEntry } from '@openkit/app-api-schemas';
 import type { TurnErrorPresentation } from '@openkit/protocol';
-import type { ReactNode, Ref } from 'react';
+import { Fragment, type ReactNode, type Ref } from 'react';
 import { Link } from 'react-router-dom';
 import { ActionButton, Icon } from '../../../primitives';
+import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-output';
 import type { ThreadItem } from '../data';
 import { ItemView } from '../ItemView';
 import { timelineCopy } from './copy';
@@ -169,7 +170,9 @@ export function Inspector({
           {artifactCards(items).map((item) => (
             <ItemView key={item.id} item={item} />
           ))}
-          {items.map((item) => rawOutput(item))}
+          {items.map((item) => (
+            <Fragment key={item.id}>{rawOutput(item)}</Fragment>
+          ))}
         </div>
       </section>
       <p className="mt-4 text-sm">
@@ -243,33 +246,31 @@ function artifactCards(items: readonly ThreadItem[]): ThreadItem[] {
   });
 }
 
+function rawPre(key: string, text: string): ReactNode {
+  return capInlineOutput(
+    utf8ByteLength(text),
+    <pre key={key} className="whitespace-pre-wrap break-words text-xs text-fg">
+      {text}
+    </pre>
+  );
+}
+
 function rawOutput(item: ThreadItem): ReactNode {
-  if (item.type === 'user-message') {
-    return (
-      <pre key={item.id} className="whitespace-pre-wrap break-words text-xs text-fg">
-        {item.text}
-      </pre>
-    );
-  }
+  if (item.type === 'user-message') return rawPre(item.id, item.text);
   if (item.type === 'tool-call' && (item.result || item.error)) {
-    return (
-      <pre key={item.id} className="whitespace-pre-wrap break-words text-xs text-fg">
-        {item.error ?? item.result}
-      </pre>
-    );
+    return rawPre(item.id, item.error ?? item.result ?? '');
   }
-  if (item.type === 'command-execution' && item.output) {
-    return (
-      <pre key={item.id} className="whitespace-pre-wrap break-words text-xs text-fg">
-        {item.output}
-      </pre>
-    );
-  }
+  if (item.type === 'command-execution' && item.output) return rawPre(item.id, item.output);
   if (item.type === 'status') {
     return (
       <p key={item.id} className="text-xs text-fg">
-        {item.title}
-        {item.summary ? ` — ${item.summary}` : ''}
+        {capInlineOutput(utf8ByteLength(item.title), item.title)}
+        {item.summary ? (
+          <>
+            {' — '}
+            {capInlineOutput(utf8ByteLength(item.summary), item.summary)}
+          </>
+        ) : null}
       </p>
     );
   }

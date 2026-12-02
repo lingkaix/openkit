@@ -225,4 +225,76 @@ describe('evaluation retained shapes', () => {
       }).success
     ).toBe(false);
   });
+
+  it('bounds retained membership, history, notes and descriptive extensions at exact byte and count limits', () => {
+    const candidates = Array.from({ length: 32 }, (_, index) => ({
+      ...candidate,
+      artifactVersion: index + 1,
+    }));
+    const boundedNote = 'é'.repeat(2048);
+    const boundedExtensions = { k: 'x'.repeat(4088) };
+    expect(new TextEncoder().encode(boundedNote).byteLength).toBe(4096);
+    expect(new TextEncoder().encode(JSON.stringify(boundedExtensions)).byteLength).toBe(4096);
+    const boundedJudgement = {
+      ...judgement,
+      note: boundedNote,
+      extensions: boundedExtensions,
+    };
+    expect(JudgementRecordSchema.safeParse(boundedJudgement).success).toBe(true);
+    expect(
+      JudgementRecordSchema.safeParse({ ...boundedJudgement, note: `${boundedNote}x` }).success
+    ).toBe(false);
+    expect(
+      JudgementRecordSchema.safeParse({
+        ...boundedJudgement,
+        extensions: { k: 'x'.repeat(4089) },
+      }).success
+    ).toBe(false);
+    const judgements = Array.from({ length: 128 }, (_, index) => ({
+      ...judgement,
+      requestId: `bounded-history-${index}`,
+    }));
+    const set = {
+      schemaVersion: 1,
+      workspaceId,
+      candidateSetId: 'comparison-one',
+      createdBy: actor,
+      createdAt: judgement.recordedAt,
+      candidates,
+      judgements,
+      extensions: boundedExtensions,
+    };
+    expect(CandidateSetRecordSchema.safeParse(set).success).toBe(true);
+    expect(CandidateSetRecordReaderSchema.safeParse(set).success).toBe(true);
+    expect(
+      CandidateSetRecordSchema.safeParse({
+        ...set,
+        candidates: [...candidates, { ...candidate, artifactVersion: 33 }],
+      }).success
+    ).toBe(false);
+    expect(
+      CandidateSetRecordSchema.safeParse({
+        ...set,
+        judgements: [...judgements, { ...judgement, requestId: 'bounded-history-128' }],
+      }).success
+    ).toBe(false);
+    expect(
+      CandidateSetRecordReaderSchema.safeParse({
+        ...set,
+        judgements: [...judgements, { ...judgement, requestId: 'bounded-history-128' }],
+      }).success
+    ).toBe(false);
+    expect(
+      CandidateSetRecordReaderSchema.safeParse({
+        ...set,
+        candidates: [...candidates, { ...candidate, artifactVersion: 33 }],
+      }).success
+    ).toBe(false);
+    expect(
+      CandidateSetRecordSchema.safeParse({
+        ...set,
+        extensions: { k: 'x'.repeat(4089) },
+      }).success
+    ).toBe(false);
+  });
 });

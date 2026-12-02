@@ -1187,9 +1187,10 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     artifactVersion?: number;
     text?: string;
   }> = [];
-  // 202 admits the Turn. The Worker request Item is published at emitStartedEnvelope (simulator.ts:852);
-  // turn.read digest exists only after acceptPreparedWorkerTurnContextPackage (simulator.ts:931).
-  // Knowledge overview/page views on that path use a 30s source-view bound, so readiness has its own budget.
+  // 202 and the Worker request Item precede accepted Context Package delivery.
+  // S39's turn.read digest requires live proof and can be null while an owner is busy.
+  // Keep the successful bounded observation for the immutable trace checks below.
+  let deliveredContextPackageDigest: string | null = null;
   await expect(async () => {
     const snapshot = await getJson<{ contextPackageDigest: string | null }>(
       '/api/app/operations/turn.read',
@@ -1200,6 +1201,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
       }
     );
     expect(snapshot.contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
+    deliveredContextPackageDigest = snapshot.contextPackageDigest;
   }).toPass({ timeout: 30_000 });
   await expect(async () => {
     nextItems = (
@@ -1234,15 +1236,6 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
       }),
     ])
   );
-  const deliveredTurn = await getJson<{ contextPackageDigest: string | null }>(
-    '/api/app/operations/turn.read',
-    {
-      workspaceId: nextTurn.receivingWorkspaceId,
-      threadId: nextTurn.receivingThreadId,
-      turnId: nextTurn.turn.id,
-    }
-  );
-  expect(deliveredTurn.contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
   const [{ readFile }, { join }, { parseWorkerContextPackageTrace }] = await Promise.all([
     import('node:fs/promises'),
     import('node:path'),
@@ -1265,7 +1258,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     workspaceId: nextTurn.receivingWorkspaceId,
     threadId: nextTurn.receivingThreadId,
     turnId: nextTurn.turn.id,
-    contextPackageDigest: deliveredTurn.contextPackageDigest,
+    contextPackageDigest: deliveredContextPackageDigest,
     workerRequestItemId: workerRequest!.id,
     workerRequestDigest: `sha256:${createHash('sha256').update(workerRequest!.text!).digest('hex')}`,
   });

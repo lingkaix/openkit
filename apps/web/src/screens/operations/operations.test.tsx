@@ -91,10 +91,10 @@ const INSPECT_WORKER = interruptedWorker({
   workspaceId: WORKSPACE.id,
   threadId: 'th_00000000-0000-7981-8f46-bdf4a09392f0',
   turnId: 'tu_00000000-0000-7db5-a7e5-822779119567',
-  stage: 'waiting_for_user',
-  diagnosticsSummary: 'Waiting for a human decision.',
+  stage: 'failed',
+  diagnosticsSummary: 'Interrupted after a worker failure.',
   contextDigest: 'sha256:inspect-context-digest',
-  stopReason: 'aborted',
+  stopReason: 'error',
   choices: [
     { kind: 'inspect', label: 'Inspect interrupted worker evidence', recommended: true },
     { kind: 'request_human', label: 'Ask the user how to recover this worker turn' },

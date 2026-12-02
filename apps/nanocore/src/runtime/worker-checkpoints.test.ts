@@ -22,6 +22,7 @@ import {
   updateWorkerCheckpoint,
   upsertWorkerCheckpoint,
 } from './worker-checkpoints.js';
+import { WORKER_TURN_STAGES } from './worker-stage.js';
 
 /**
  * Opens a migrated workspace database for worker checkpoint tests.
@@ -37,6 +38,43 @@ async function createWorkspaceDb(): Promise<WorkspaceDb> {
 }
 
 describe('worker checkpoint storage', () => {
+  it('owns exactly the accepted worker checkpoint stages', () => {
+    expect(WORKER_TURN_STAGES).toEqual([
+      'preparing',
+      'running_worker',
+      'completed',
+      'failed',
+      'aborted',
+    ]);
+  });
+
+  it('refuses the retired waiting checkpoint stage at the input boundary without a write', async () => {
+    const workspaceDb = await createWorkspaceDb();
+    const scope = {
+      workspaceId: workspaceDb.workspaceId,
+      threadId: testEntityId('th', 'retired-stage'),
+      turnId: testEntityId('tu', 'retired-stage'),
+    };
+
+    try {
+      await expect(
+        upsertWorkerCheckpoint(workspaceDb, {
+          ...scope,
+          requestId: 'req_retired_stage',
+          requestInputHash: 'sha256:retired_stage',
+          stage: 'waiting_for_user' as never,
+          iteration: 0,
+        })
+      ).rejects.toThrow('Invalid option: expected one of');
+      expect(
+        getWorkerCheckpoint(workspaceDb, scope.workspaceId, scope.threadId, scope.turnId)
+      ).toBeNull();
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(workspaceDb);
+    }
+  });
+
   it('preserves the exact terminal checkpoint and refuses contradictory promotions', async () => {
     const workspaceDb = await createWorkspaceDb();
     const scope = {

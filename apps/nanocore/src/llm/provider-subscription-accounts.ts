@@ -3056,7 +3056,7 @@ function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[])
 }
 
 /**
- * Returns bounded lowercase diagnostic text from one error chain without exposing it.
+ * Returns original diagnostic text from one error chain without exposing it.
  *
  * @param error Caught updater failure.
  * @returns Internal classifier input with bounded cause depth.
@@ -3080,7 +3080,37 @@ function refreshFailureText(error: unknown): string {
     if (typeof candidate.code === 'string') parts.push(candidate.code);
     current = candidate.cause;
   }
-  return parts.join('\n').toLowerCase();
+  return parts.join('\n');
+}
+
+/**
+ * Separates the primary OAuth code from its description before diagnostic normalization.
+ *
+ * @param text Original refresh failure text.
+ * @returns Case-exact top-level JSON fields, or the fields retained by the xAI adapter.
+ */
+function refreshFailureDetails(text: string): {
+  readonly primaryError?: string | undefined;
+  readonly description?: string | undefined;
+} {
+  const failure =
+    /(xAI OAuth|OpenAI Codex) token refresh failed \((?:HTTP )?\d{3}\): ([\s\S]*)/.exec(text);
+  const body = failure?.[2]?.trim();
+  if (!body) return {};
+  try {
+    const response: unknown = JSON.parse(body);
+    if (!isRecord(response)) return {};
+    return {
+      primaryError: typeof response.error === 'string' ? response.error : undefined,
+      description:
+        typeof response.error_description === 'string' ? response.error_description : undefined,
+    };
+  } catch {
+    if (failure?.[1] !== 'xAI OAuth') return {};
+    // Known limit: stock xAI joins code and description, so description-only codes are ambiguous.
+    const detail = /^([a-z][a-z0-9_-]*)(?:: ([\s\S]*))?$/.exec(body);
+    return { primaryError: detail?.[1], description: detail?.[2] };
+  }
 }
 
 /**
@@ -3090,23 +3120,27 @@ function refreshFailureText(error: unknown): string {
  * @returns Safe refresh failure class.
  */
 function classifyRefreshFailure(error: unknown): ProviderSubscriptionRefreshErrorClass {
-  const text = refreshFailureText(error);
+  const originalText = refreshFailureText(error);
+  const { primaryError, description } = refreshFailureDetails(originalText);
+  const text = originalText.toLowerCase();
   const status = /(?:\bhttp\s*(\d{3})\b|\((\d{3})\))/.exec(text)?.slice(1).find(Boolean);
-  const primaryError =
-    /"error"\s*:\s*"([a-z0-9_-]+)"/.exec(text)?.[1] ??
-    /\)\s*:\s*([a-z][a-z0-9_-]*)(?=\s|$)/.exec(text)?.[1];
   if (status === '503' || primaryError === 'temporarily_unavailable') return 'network';
-  if (/(?:refresh token\s+(?:reused|reuse|already used)|token\s+reused)/.test(text)) {
-    return 'reused';
+  if (primaryError === 'expired_token') return 'expired';
+  // Only the separate description can refine a confirmed primary grant rejection.
+  if (primaryError === 'invalid_grant') {
+    const detail = description?.toLowerCase() ?? '';
+    if (/(?:refresh token\s+(?:reused|reuse|already used)|token\s+reused)/.test(detail)) {
+      return 'reused';
+    }
+    if (
+      /(?:expired_token|(?:refresh\s+|access\s+|oauth\s+)?token\s+(?:is\s+|has\s+)?expired)/.test(
+        detail
+      )
+    ) {
+      return 'expired';
+    }
+    return 'invalid_grant';
   }
-  if (
-    /(?:expired_token|(?:refresh\s+|access\s+|oauth\s+)?token\s+(?:is\s+|has\s+)?expired)/.test(
-      text
-    )
-  ) {
-    return 'expired';
-  }
-  if (text.includes('invalid_grant')) return 'invalid_grant';
   if (
     /(?:fetch failed|network|timed out|timeout|timeouterror|deadline|temporarily_unavailable|http 503|socket|econnreset|econnrefused|enotfound|etimedout|eai_again|und_err)/.test(
       text

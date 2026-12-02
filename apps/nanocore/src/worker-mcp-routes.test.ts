@@ -386,6 +386,9 @@ describe('worker MCP routes', () => {
             allowedTools: ['echo', 'valid-sibling'],
             credentialBindings: [],
             pinnedSchemaSnapshotId: null,
+            componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+            bindingRevision: 1,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking' as const,
             timeoutMs: 2_000,
             transport: { kind: 'http' as const, endpoint: upstream.url },
@@ -649,6 +652,9 @@ describe('worker MCP routes', () => {
             ],
             schemaPolicy: 'tracking' as const,
             pinnedSchemaSnapshotId: null,
+            componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+            bindingRevision: 1,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             timeoutMs: 2000,
             transport: { kind: 'http' as const, endpoint: 'https://i16.invalid/mcp' },
           },
@@ -1742,7 +1748,8 @@ describe('worker MCP routes', () => {
       const statelessTools = await statelessClient.listTools();
       expect(sessionTools.tools.map((tool) => tool.name)).toContain('kernel_apps_list');
       expect(statelessTools.tools.map((tool) => tool.name)).toContain('kernel_apps_list');
-      expect((await workClient.listTools()).tools.map((tool) => tool.name)).toEqual([
+      const workTools = (await workClient.listTools()).tools;
+      expect(workTools.map((tool) => tool.name)).toEqual([
         operationToolName('automation.event-admit'),
         operationToolName('knowledge.ask'),
         operationToolName('knowledge.tell'),
@@ -1754,6 +1761,12 @@ describe('worker MCP routes', () => {
         'work_source_view',
         'work_artifact_submit',
       ]);
+      const artifactTool = workTools.find((tool) => tool.name === 'work_artifact_submit')!;
+      const eligibleRoot = `/openkit/sessions/${environmentPackage.scope.agentSessionId}/outputs`;
+      expect(artifactTool.description).toContain(
+        'Before writing, choose one of the exact eligible roots appended to this Tool description and write the file inside it.'
+      );
+      expect(artifactTool.description?.endsWith(`Eligible roots: ${eligibleRoot}.`)).toBe(true);
       const delivered = await workClient.callTool({
         name: operationToolName('knowledge.ask'),
         arguments: { question: 'What is known?' },
@@ -3091,6 +3104,10 @@ describe('worker MCP routes', () => {
         ];
         const expectedSelection = {
           id: 'openkit-security',
+          bindingRevision: null,
+          bindingScope: null,
+          componentVersionDigest: null,
+          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
           catalogDigest: `sha256:${createHash('sha256').update(JSON.stringify(declaration)).digest('hex')}`,
           allowedTools: ['security_admin_export'],
           schemaPolicy: 'pinned',
@@ -3546,6 +3563,10 @@ describe('worker MCP routes', () => {
         if (selected)
           expect(source).toStrictEqual({
             id: 'openkit-security',
+            bindingRevision: null,
+            bindingScope: null,
+            componentVersionDigest: null,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             catalogDigest: digest,
             allowedTools: ['security_admin_export'],
             schemaPolicy: 'pinned',
@@ -4116,6 +4137,9 @@ describe('worker MCP routes', () => {
           allowedTools: ['echo', 'review-echo'],
           credentialBindings: [],
           pinnedSchemaSnapshotId: null,
+          componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+          bindingRevision: 1,
+          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
           schemaPolicy: 'tracking' as const,
           timeoutMs: 2_000,
           transport: {
@@ -4799,6 +4823,9 @@ describe('worker MCP routes', () => {
             enabled: true,
             id: 'echo',
             pinnedSchemaSnapshotId: null,
+            componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+            bindingRevision: 1,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking' as const,
             timeoutMs: 2_000,
             transport: {
@@ -5310,6 +5337,9 @@ describe('worker MCP routes', () => {
             allowedTools: ['echo'],
             credentialBindings: [],
             pinnedSchemaSnapshotId: null,
+            componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+            bindingRevision: 1,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking' as const,
             timeoutMs: 2_000,
             transport: { kind: 'http' as const, endpoint: upstream.url },
@@ -5592,6 +5622,9 @@ describe('worker MCP routes', () => {
               },
             ],
             pinnedSchemaSnapshotId: null,
+            componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+            bindingRevision: 1,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking' as const,
             timeoutMs: 2_000,
             transport: {
@@ -6174,6 +6207,9 @@ describe('worker MCP routes', () => {
       enabled: true,
       id,
       pinnedSchemaSnapshotId: schemaPolicy === 'pinned' ? 'mcpsnap_expected' : null,
+      componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+      bindingRevision: 1,
+      lineage: { pluginMemberKey: null, pluginVersionDigest: null },
       schemaPolicy,
       timeoutMs: 100,
       transport: { args: [], command: process.execPath, environment: {}, kind: 'stdio' as const },
@@ -7439,6 +7475,9 @@ describe('worker MCP routes', () => {
             enabled: true,
             id: 'http-echo',
             pinnedSchemaSnapshotId: null,
+            componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+            bindingRevision: 1,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking' as const,
             // This fixture proves Vault admission and secrecy; no assertion needs a timeout.
             timeoutMs: 10_000,
@@ -8717,6 +8756,9 @@ async function createMcpCommitFixture(
         allowedTools: ['echo'],
         credentialBindings: [],
         pinnedSchemaSnapshotId: null,
+        componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+        bindingRevision: 1,
+        lineage: { pluginMemberKey: null, pluginVersionDigest: null },
         schemaPolicy: 'tracking' as const,
         timeoutMs: 2000,
         transport: { kind: 'stdio' as const, command: process.execPath, args: [], environment: {} },

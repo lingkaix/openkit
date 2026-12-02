@@ -22,6 +22,7 @@ import {
   useSendTurn,
   useWorkspaces,
 } from './data';
+import { composerDraftKey } from './timeline/draft-undo';
 import { composerVoice } from './voice';
 
 /**
@@ -150,6 +151,7 @@ export function ChatStarter() {
       ) : null}
 
       <Composer
+        draftKey={composerDraftKey(workspaceId ?? '', 'starter')}
         variant="assistant"
         holdSubmit={
           !workspaceId || disconnected || targets.isError

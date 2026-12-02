@@ -1,4 +1,4 @@
-import type { CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
@@ -285,5 +285,62 @@ describe('Discord settings', () => {
     expect(await screen.findByText(/A delivery failed/)).toBeInTheDocument();
     expect(list).toHaveBeenCalledWith({ limit: 50, cursor: 'cursor-2' });
     expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+  });
+});
+
+describe('Discord settings observation freshness', () => {
+  it('keeps retained settings marked with the original fetch time after failure, then hides them on denial', async () => {
+    const value = client();
+    const status = vi.mocked(value.operations['channel.discord.status']);
+    const { container } = show(value);
+    await screen.findByText('Pairing permits attention links', { exact: false });
+    const first = container.querySelector('time')?.getAttribute('dateTime');
+    expect(first).toBeTruthy();
+    expect(screen.getByText('Fresh')).toBeInTheDocument();
+
+    status.mockRejectedValueOnce(new ApiCallError(500, 'private'));
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(
+      await screen.findByText('Could not refresh your Discord settings.', { exact: false })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('Pairing permits attention links', { exact: false })
+    ).toBeInTheDocument();
+    expect(screen.getByText('Retained')).toBeInTheDocument();
+    expect(screen.queryByText('Fresh')).not.toBeInTheDocument();
+    expect(container.querySelector('time')?.getAttribute('dateTime')).toBe(first);
+
+    status.mockRejectedValueOnce(new ApiCallError(403, 'denied'));
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Access denied')).toBeInTheDocument();
+    expect(
+      screen.queryByText('Pairing permits attention links', { exact: false })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Retained')).not.toBeInTheDocument();
+    expect(screen.queryByText('Fresh')).not.toBeInTheDocument();
+  });
+  it('hides retained Discord status after pair denial', async () => {
+    const user = userEvent.setup();
+    const pair = vi.fn().mockRejectedValue(new ApiCallError(403, 'private pair denial'));
+    show(client({ 'channel.discord.pair': pair }));
+    expect(
+      await screen.findByText('Pairing permits attention links', { exact: false })
+    ).toBeInTheDocument();
+    expect(screen.getByText('Fresh')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Pair Discord account' }));
+    expect(await screen.findByText('Access denied')).toBeInTheDocument();
+    expect(
+      screen.queryByText('Pairing permits attention links', { exact: false })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Fresh')).not.toBeInTheDocument();
+    expect(screen.queryByText('Retained')).not.toBeInTheDocument();
+    expect(screen.queryByText(/private pair denial/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(
+      await screen.findByText('Pairing permits attention links', { exact: false })
+    ).toBeInTheDocument();
+    expect(screen.getByText('Fresh')).toBeInTheDocument();
+    expect(screen.queryByText('Access denied')).not.toBeInTheDocument();
   });
 });

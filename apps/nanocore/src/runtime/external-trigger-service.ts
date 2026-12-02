@@ -22,7 +22,11 @@ import {
   readExternalTriggerPollSource,
 } from './external-trigger-source.js';
 import { TurnStartValidationError } from './orchestrator.js';
-import { startProductTurn } from './product-turn-start.js';
+import {
+  checkAgentReadinessForAdmission,
+  resolveAgentForProductTurn,
+  startProductTurn,
+} from './product-turn-start.js';
 import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
 
 /** Authenticated package lineage; none of these fields may come from model arguments. */
@@ -77,6 +81,14 @@ export async function admitExternalTriggerEvent(
     const duplicate = readAdmission(schedule.id, eventKey.data);
     if (duplicate) return await duplicateResult(duplicate);
 
+    checkAgentReadinessForAdmission(
+      resolveAgentForProductTurn({
+        snapshot: input.snapshot,
+        workspaceId: schedule.workspaceId,
+        responsibleUserId: schedule.responsibleUserId,
+        requestedAgentId: schedule.agentId ?? null,
+      })
+    );
     const threadId = allocateEntityId('th');
     const reservedTurnId = allocateEntityId('tu');
     await input.store.createThread(

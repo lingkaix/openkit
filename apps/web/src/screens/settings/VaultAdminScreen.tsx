@@ -1,14 +1,18 @@
 import { ApiCallError } from '@openkit/core-client';
-import { useIsMutating, useMutation, useQuery } from '@tanstack/react-query';
+import { useIsMutating, useMutation } from '@tanstack/react-query';
+import { useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import {
   Button,
   Card,
   EmptyState,
   InlineAlert,
+  isObservedAccessDenied,
+  ObservedState,
   Page,
   PageHeader,
   Skeleton,
+  useObservedQuery,
 } from '../../primitives';
 import { useCurrentWorkspaceId } from './data';
 import { ServerVaultSecretsPanel } from './ServerVaultSecretsPanel';
@@ -27,18 +31,25 @@ function vaultRequestError(error: unknown) {
 export function VaultAdminScreen() {
   const client = useCoreClient();
   const secretWrites = useIsMutating({ mutationKey: ['vault-admin-secret'] });
-  const status = useQuery({
-    queryKey: ['settings', 'vault-admin'],
-    queryFn: async () => {
-      try {
-        const { backendKind, state, diagnostic } = await client.operations['vault.status']({});
-        return { backendKind, state, diagnostic: redactSecretShapedText(diagnostic) };
-      } catch (error) {
-        throw vaultRequestError(error);
-      }
+  const [operationError, setOperationError] = useState<Error | null>(null);
+  const status = useObservedQuery(
+    {
+      queryKey: ['settings', 'vault-admin'],
+      queryFn: async () => {
+        try {
+          const { backendKind, state, diagnostic } = await client.operations['vault.status']({});
+          return { backendKind, state, diagnostic: redactSecretShapedText(diagnostic) };
+        } catch (error) {
+          throw vaultRequestError(error);
+        }
+      },
+      retry: false,
     },
-    retry: false,
-  });
+    {
+      staleAfterMs: 60_000,
+      externalError: isObservedAccessDenied(operationError) ? operationError : null,
+    }
+  );
   const operation = useMutation({
     mutationFn: async (action: 'unlock' | 'lock') => {
       try {
@@ -52,22 +63,23 @@ export function VaultAdminScreen() {
       }
     },
     retry: false,
+    onError: (error) => setOperationError(error),
     onSuccess: async () => {
+      setOperationError(null);
       await status.refetch();
     },
   });
-  const denied = [status.error, operation.error].some(
-    (error) => error instanceof ApiCallError && (error.status === 401 || error.status === 403)
-  );
+  const denied = status.kind === 'denied' || isObservedAccessDenied(operation.error);
+  const statusRetained = status.kind === 'observed' && status.retained;
   const busy = status.isFetching || operation.isPending || secretWrites > 0;
-  const canUnlock =
-    !busy && !status.isError && !operation.isError && status.data?.state === 'locked';
-  const canLock =
-    !busy && !status.isError && !operation.isError && status.data?.state === 'available';
+  const vault = status.kind === 'observed' ? status.data : undefined;
+  const canUnlock = !busy && !statusRetained && !operation.isError && vault?.state === 'locked';
+  const canLock = !busy && !statusRetained && !operation.isError && vault?.state === 'available';
 
   /** Recheck current authority and state without replaying a prior mutation. */
   function retry() {
     operation.reset();
+    setOperationError(null);
     void status.refetch();
   }
 
@@ -78,7 +90,7 @@ export function VaultAdminScreen() {
         title="Vault backend"
         subtitle="Inspect and control the deployment Vault. Locking makes Vault-dependent operations unavailable until unlocked."
       />
-      {status.isFetching && !operation.isPending ? (
+      {status.kind === 'loading' || (status.isFetching && !operation.isPending && !vault) ? (
         <Skeleton lines={6} />
       ) : denied ? (
         <EmptyState
@@ -91,7 +103,7 @@ export function VaultAdminScreen() {
             </Button>
           }
         />
-      ) : status.isError ? (
+      ) : status.kind === 'failed' ? (
         <InlineAlert message="Couldn't load Vault backend status." onRetry={retry} />
       ) : (
         <>
@@ -101,15 +113,28 @@ export function VaultAdminScreen() {
               onRetry={retry}
             />
           ) : null}
-          {status.data ? (
+          {statusRetained ? (
+            <InlineAlert
+              message="Couldn't refresh Vault backend status. Retained values stay visible below."
+              onRetry={retry}
+            />
+          ) : null}
+          {vault ? (
             <Card className="flex flex-col gap-3">
+              {status.kind === 'observed' ? (
+                <ObservedState
+                  observedAt={status.observedAt}
+                  retained={status.retained}
+                  staleAfterMs={60_000}
+                />
+              ) : null}
               <dl className="grid grid-cols-2 gap-2 text-sm text-fg">
                 <dt>Backend kind</dt>
-                <dd>{status.data.backendKind}</dd>
+                <dd>{vault.backendKind}</dd>
                 <dt>State</dt>
-                <dd>{status.data.state}</dd>
+                <dd>{vault.state}</dd>
                 <dt>Diagnostic</dt>
-                <dd>{status.data.diagnostic}</dd>
+                <dd>{vault.diagnostic}</dd>
               </dl>
             </Card>
           ) : null}
@@ -139,9 +164,9 @@ export function VaultAdminScreen() {
               Refresh status
             </Button>
           </Card>
-          {status.data?.state === 'available' &&
+          {vault?.state === 'available' &&
           !status.isFetching &&
-          !status.isError &&
+          !statusRetained &&
           !operation.isPending &&
           !operation.isError ? (
             <>

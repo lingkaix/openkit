@@ -5,6 +5,8 @@ import {
   ActivateWorkerEnvironmentRequestSchema,
   ActivateWorkerEnvironmentResponseSchema,
   GetWorkerEnvironmentStatusResponseSchema,
+  IdleStopWorkerEnvironmentRequestSchema,
+  IdleStopWorkerEnvironmentResponseSchema,
   ListWorkerEnvironmentsResponseSchema,
   PrepareWorkerEnvironmentRequestSchema,
   PrepareWorkerEnvironmentResponseSchema,
@@ -57,6 +59,41 @@ const environment = {
 };
 
 describe('Worker environment App API schemas', () => {
+  it('requires an exact idle-stop request without purge, cancellation or replacement authority', () => {
+    const request = { requestId: REQUEST_ID, storageRef: STORAGE_REF, expectedRevision: 4 };
+    expect(IdleStopWorkerEnvironmentRequestSchema.parse(request)).toEqual(request);
+    for (const field of ['requestId', 'storageRef', 'expectedRevision']) {
+      const incomplete: Record<string, unknown> = { ...request };
+      delete incomplete[field];
+      expect(IdleStopWorkerEnvironmentRequestSchema.safeParse(incomplete).success).toBe(false);
+    }
+    for (const extra of [{ purge: true }, { cancel: true }, { replaceNow: {} }]) {
+      expect(
+        IdleStopWorkerEnvironmentRequestSchema.safeParse({ ...request, ...extra }).success
+      ).toBe(false);
+    }
+  });
+
+  it('keeps idle-stop results bound to the original revision with bounded affected work', () => {
+    const response = {
+      requestId: REQUEST_ID,
+      storageRef: STORAGE_REF,
+      expectedRevision: 4,
+      affectedThreadIds: [environment.contributors[0]!.threadId],
+      outcome: 'stopped',
+    };
+    expect(IdleStopWorkerEnvironmentResponseSchema.parse(response)).toEqual(response);
+    expect(
+      IdleStopWorkerEnvironmentResponseSchema.safeParse({ ...response, outcome: 'purged' }).success
+    ).toBe(false);
+    expect(
+      IdleStopWorkerEnvironmentResponseSchema.safeParse({
+        ...response,
+        affectedThreadIds: Array(1001).fill(response.affectedThreadIds[0]),
+      }).success
+    ).toBe(false);
+  });
+
   it('accepts only exact explicit fresh or selected ordinary-work storage choices', () => {
     expect(WorkerEnvironmentStorageChoiceSchema.parse({ kind: 'fresh' })).toEqual({
       kind: 'fresh',

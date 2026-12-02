@@ -377,7 +377,7 @@ function acknowledgedArtifactId(
 }
 
 describe('synchronous Worker file submission', () => {
-  it('names only the binding’s current eligible root after a stale-root submission', async () => {
+  it('names the binding’s current eligible root and correction after a stale-root submission', async () => {
     const fixture = await submissionFixture();
     const outputs = fixture.environmentPackage.workspace.outputs;
     const eligible = outputs[0]!;
@@ -396,7 +396,7 @@ describe('synchronous Worker file submission', () => {
       fixture.submit('stale-root', { path: `${staleRoot}/report.md` })
     ).rejects.toMatchObject({
       code: 'invalid_request',
-      message: `Choose one canonical file strictly inside an eligible output root. Eligible roots: ${eligible.path}.`,
+      message: `Choose one canonical file strictly inside an eligible output root. Eligible roots: ${eligible.path}. When the file is outside every eligible root, copy or rewrite it into one exact eligible root and resubmit that path with a new requestId.`,
       status: 400,
     });
     expect(fixture.captureArtifact).not.toHaveBeenCalled();

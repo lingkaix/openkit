@@ -62,6 +62,10 @@ export interface GoalDomainAdministrationInput {
   readonly expectedPolicyRevision: string;
   readonly grant: {
     readonly id: string;
+    readonly effect: Exclude<
+      z.infer<typeof PolicyPermissionV1Schema>['effect'],
+      'require_approval'
+    >;
     readonly scope: z.infer<typeof PolicyPermissionV1Schema>['scope'];
     readonly lifetime: z.infer<typeof PolicyPermissionV1Schema>['lifetime'];
     readonly rationale: string;
@@ -376,7 +380,7 @@ function createGoalDomainPolicyReadOwner(deps: GoalDomainPolicyDependencies) {
         if (
           value.kind !== 'permission' ||
           value.state !== 'active' ||
-          value.effect !== 'allow' ||
+          (value.effect !== 'allow' && value.effect !== 'prohibit') ||
           value.grant.kind !== 'ordinary' ||
           value.authority.kind !== 'delegation' ||
           policyDigest(value.authority.statement) !== policyDigest(reference) ||
@@ -652,7 +656,7 @@ function createGoalDomainPolicyWriter(
         id: grant.id,
         kind: 'permission',
         state: 'active',
-        effect: 'allow',
+        effect: grant.effect,
         grant: { kind: 'ordinary' },
         author: domain.delegate,
         authority: {
@@ -665,11 +669,28 @@ function createGoalDomainPolicyWriter(
       });
       const currentCandidate = (currentAuthority: ReturnType<typeof coordinatorAuthority>) => {
         const { context, domain } = currentAuthority;
+        const previous = currentAuthority.current.document.statements.find(
+          ({ id }) => id === permission.id
+        );
+        const sameDelegationPrevious =
+          previous?.kind === 'permission' &&
+          previous.authority.kind === 'delegation' &&
+          policyDigest(previous.authority) === policyDigest(permission.authority) &&
+          policyDigest(previous.author) === policyDigest(permission.author)
+            ? previous
+            : undefined;
+        const previousSubject = sameDelegationPrevious?.scope.subjects[0];
+        const previousSubjectId =
+          previousSubject?.kind === 'agent' ? previousSubject.id : undefined;
         if (
           !grant.rationale.trim() ||
+          (permission.effect !== 'allow' && permission.effect !== 'prohibit') ||
           permission.scope.subjects.length !== 1 ||
           permission.scope.subjects[0]?.kind !== 'agent' ||
           permission.scope.subjects[0].id !== context.agentId ||
+          (sameDelegationPrevious !== undefined &&
+            (sameDelegationPrevious.effect === 'prohibit' ||
+              previousSubjectId !== context.agentId)) ||
           !policyScopeContains(domain.scope, permission.scope) ||
           !permissionAnchorCurrent(permission, context) ||
           (permission.lifetime.notAfter &&

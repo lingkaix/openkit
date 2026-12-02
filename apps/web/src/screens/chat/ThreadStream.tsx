@@ -27,6 +27,7 @@ import {
   TurnSeparator,
   toastQueue,
 } from '../../primitives';
+import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 import { openHrefForRow } from '../workspace/data';
 import {
   type ThreadItem,
@@ -2395,6 +2396,11 @@ function approvalEffectText(
   effect: { status?: string; summary?: string | null; detail?: string | null } | null | undefined
 ): string | null {
   if (!effect || effect.status !== 'available') return null;
+  if (
+    outputExceedsInlineOutputCap(utf8ByteLength(effect.summary ?? '')) ||
+    outputExceedsInlineOutputCap(utf8ByteLength(effect.detail ?? ''))
+  )
+    return null;
   const text = [effect.summary, effect.detail]
     .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
     .join('\n');

@@ -178,7 +178,7 @@ export type RequiredFeatureId = keyof typeof REQUIRED_FEATURE_REGISTRY;
 /**
  * Owner scope for canonical file-backed records.
  */
-export const RecordOwnerScopeSchema = z.enum(['server', 'user', 'workspace', 'organization']);
+export const RecordOwnerScopeSchema = z.enum(['server', 'user', 'workspace']);
 
 /**
  * Record lineage carried by the common envelope.

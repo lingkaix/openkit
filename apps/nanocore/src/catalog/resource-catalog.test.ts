@@ -1536,6 +1536,9 @@ describe('workspace resource catalog', () => {
                 allowedTools: ['echo'],
                 credentialBindings: [],
                 pinnedSchemaSnapshotId: null,
+                componentVersionDigest: `sha256:${'6'.repeat(64)}`,
+                bindingRevision: 1,
+                lineage: { pluginMemberKey: null, pluginVersionDigest: null },
                 schemaPolicy: 'tracking',
                 timeoutMs: 1000,
                 transport: {

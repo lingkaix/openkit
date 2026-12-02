@@ -185,6 +185,7 @@ pub(crate) fn expected_static_policy(
 pub(crate) fn static_protection_proof(
     binding: &StaticProviderBinding,
     policy_digest: &str,
+    openshell_release: &str,
 ) -> Result<Value, ProviderRefusal> {
     Ok(json!({
         "declarationId": binding.metadata["declarationId"],
@@ -194,6 +195,7 @@ pub(crate) fn static_protection_proof(
         "vaultReferenceId": binding.metadata["vaultReferenceId"],
         "materialVersion": binding.metadata["materialVersion"],
         "mappingVersion": 1,
+        "openshellRelease": openshell_release,
         "profileDigest": profile_digest(&binding.profile)?,
         "expectedPolicyDigest": policy_digest,
         "observedPolicyDigest": policy_digest,
@@ -247,11 +249,12 @@ mod tests {
         let digest =
             crate::openshell_provider_policy::verify_effective_policy(&expected, &expected)
                 .unwrap();
-        let proof = static_protection_proof(&binding, &digest).unwrap();
+        let proof = static_protection_proof(&binding, &digest, "0.1.10").unwrap();
         assert_eq!(proof["receiptId"], "receipt");
         assert_eq!(proof["materialVersion"], 1);
+        assert_eq!(proof["openshellRelease"], "0.1.10");
         assert_eq!(proof["expectedPolicyDigest"], proof["observedPolicyDigest"]);
-        assert_eq!(proof.as_object().unwrap().len(), 12);
+        assert_eq!(proof.as_object().unwrap().len(), 13);
         let mut widened = expected.clone();
         widened
             .network_policies

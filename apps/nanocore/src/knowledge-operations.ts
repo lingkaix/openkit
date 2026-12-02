@@ -1504,6 +1504,7 @@ export function createKnowledgeOperationImplementations(
         summary: proposal.rationale,
       };
       return withGovernedNotebook(request, context, async (owner) => {
+        const proposalReads = await store.prepareKnowledgeProposalProjectionReads(workspaceId);
         const reviewId = deriveEntityId('kr', {
           ownerScope: { kind: 'workspace', workspaceId },
           proposalId,
@@ -1593,7 +1594,7 @@ export function createKnowledgeOperationImplementations(
             },
             request
           );
-          return store.projectKnowledgeProposalDecision(workspaceId, reviewId);
+          return store.projectKnowledgeProposalDecision(workspaceId, reviewId, proposalReads);
         }
         const response = await runIdempotentCommand<
           Awaited<ReturnType<FsStore['projectKnowledgeProposalDecision']>>
@@ -1643,7 +1644,7 @@ export function createKnowledgeOperationImplementations(
                 revalidatePublication: current,
               });
               current();
-              return store.projectKnowledgeProposalDecision(workspaceId, reviewId);
+              return store.projectKnowledgeProposalDecision(workspaceId, reviewId, proposalReads);
             } finally {
               release();
             }
@@ -1661,7 +1662,7 @@ export function createKnowledgeOperationImplementations(
               }) !== 1
             )
               throw new NotebookError('recovery_required');
-            return store.projectKnowledgeProposalDecision(workspaceId, reviewId);
+            return store.projectKnowledgeProposalDecision(workspaceId, reviewId, proposalReads);
           },
         });
         current();

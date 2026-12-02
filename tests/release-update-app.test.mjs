@@ -81,11 +81,11 @@ function params(releaseTag = tag) {
     assertions: {
       sourceCommit: sha,
       appDigest: digest,
-      previousAppImageId: previous,
+      ...(releaseTag === 'v0.2.0' ? {} : { previousAppImageId: previous }),
       migrationFree: releaseTag !== 'v0.2.0',
       configurationCompatible: true,
       retainedDataCompatible: releaseTag !== 'v0.2.0',
-      recovery: releaseTag === 'v0.2.0' ? 'fresh-root-paired-restore' : 'previous-image-compatible',
+      ...(releaseTag === 'v0.2.0' ? {} : { recovery: 'previous-image-compatible' }),
       provenance: 'synthetic-assessment',
     },
   });
@@ -495,9 +495,22 @@ test('missing target, production and unassessed compatibility refuse before effe
 
 test('the bounded App path admits a compatible stable patch and refuses the fresh-root release', () => {
   assert.doesNotThrow(() => validateUpdate(target, params('v0.2.1'), deployment));
+  const mismatched = params('v0.2.1');
+  mismatched.expectedCurrentImageId = `sha256:${'f'.repeat(64)}`;
   assert.throws(
-    () => validateUpdate(target, params('v0.2.0'), deployment),
-    /fresh Data Root installation and paired predecessor recovery required/
+    () => validateUpdate(target, mismatched, deployment),
+    /assessment\/current-image mismatch/
+  );
+  const fresh = params('v0.2.0');
+  assert.equal(Object.hasOwn(fresh.manifest.assertions, 'recovery'), false);
+  assert.equal(Object.hasOwn(fresh.manifest.assertions, 'previousAppImageId'), false);
+  assert.throws(
+    () => validateUpdate(target, fresh, deployment),
+    (error) => {
+      assert.match(error.message, /fresh Data Root installation required/);
+      assert.equal(error.message.includes('paired predecessor recovery'), false);
+      return true;
+    }
   );
 });
 

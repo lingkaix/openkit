@@ -222,6 +222,8 @@ import {
   ControlCoreJournalRefusalSchema,
   ControlCoreNanoHostAcceptedFinalResultSchema,
   ControlCoreNanoHostFinalDecisionSchema,
+  type ControlNanoHostAttemptAbandonmentInput,
+  ControlNanoHostAttemptAbandonmentInputSchema,
   type ControlNanoHostFirstSubmissionInput,
   ControlNanoHostFirstSubmissionInputSchema,
   type ControlNanoHostFirstSubmissionResult,
@@ -339,7 +341,6 @@ import {
   type ControlThreadReadMembershipWire,
   ControlThreadReadMembershipWireSchema,
   THREAD_READ_RECEIPT_INVALID,
-  ThreadReadMembershipResultSchema,
 } from './thread-read-membership-codecs.js';
 import {
   type ControlVaultInput,
@@ -1316,7 +1317,11 @@ const nanoHostTerminalReleaseResult = z.union([
       stepId: z.string().min(1).max(128),
     }),
   }),
-  z.strictObject({ state: z.enum(['conflict', 'unknown']) }),
+  z.strictObject({
+    state: z.literal('conflict'),
+    refusal: z.enum(['idempotency_key_conflict', 'revision_conflict']).optional(),
+  }),
+  z.strictObject({ state: z.literal('unknown') }),
 ]);
 
 const nanoHostCoreReadPeer = z.strictObject({
@@ -1821,6 +1826,7 @@ export type ControlWorkerCommand =
           readonly openingRequestId: number;
           readonly input:
             | ControlNanoHostTerminalReleaseInput
+            | ControlNanoHostAttemptAbandonmentInput
             | ControlNanoHostPreparationReleaseInput
             | ControlNanoHostUnusedPreparationReleaseInput
             | ControlNanoHostReadyBindingPreparationReleaseInput;
@@ -2384,11 +2390,7 @@ export type ControlWorkerReply = {
       readonly operation: 'provenance';
       readonly result: z.infer<typeof ControlProvenanceResultSchema>;
     }
-  | {
-      readonly status: 'ok';
-      readonly operation: 'thread-read-membership';
-      readonly itemIds: string[];
-    }
+  | { readonly status: 'ok'; readonly operation: 'thread-read-membership' }
   | {
       readonly status: 'ok';
       readonly operation: 'evaluation-candidate';
@@ -2972,7 +2974,7 @@ export function isControlWorkerReply(value: unknown): value is ControlWorkerRepl
       ControlAppResultSchema.safeParse(reply.result).success
     );
   if (reply.operation === 'thread-read-membership')
-    return ThreadReadMembershipResultSchema.safeParse(reply.itemIds).success;
+    return exactFields(reply, ['version', 'id', 'status', 'operation']);
   if (reply.operation === 'generative-presentation')
     return typeof reply.presentationId === 'string';
   if (reply.operation === 'provenance')
@@ -3597,6 +3599,7 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
         ? ControlNanoHostFirstSubmissionInputSchema
         : z.union([
             ControlNanoHostTerminalReleaseInputSchema,
+            ControlNanoHostAttemptAbandonmentInputSchema,
             ControlNanoHostPreparationReleaseInputSchema,
             ControlNanoHostUnusedPreparationReleaseInputSchema,
             ControlNanoHostReadyBindingPreparationReleaseInputSchema,

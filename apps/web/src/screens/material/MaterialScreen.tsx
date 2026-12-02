@@ -17,6 +17,7 @@ import {
   Skeleton,
   ToggleButton,
 } from '../../primitives';
+import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import {
   type MaterialKind,
@@ -405,7 +406,10 @@ function MaterialDetail({
                 className="mt-3 max-h-72 overflow-auto rounded-ok border border-border bg-sunken p-3"
               >
                 <pre className="whitespace-pre-wrap font-mono text-xs text-fg">
-                  {selectedRevision.content}
+                  {capInlineOutput(
+                    utf8ByteLength(selectedRevision.content),
+                    selectedRevision.content
+                  )}
                 </pre>
               </section>
             </>

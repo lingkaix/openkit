@@ -11,8 +11,10 @@ import {
   AdministratorCleanupWorkspaceDeletionItemSchema,
   AdministratorCleanupWorkspaceRegistryItemSchema,
 } from '@openkit/app-api-schemas';
-import { isEntityId } from '@openkit/protocol';
+import { isEntityId, RequestIdSchema } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import { listServerAuditEvents } from './audit-events.js';
+import { requireCurrentDeploymentAdmin } from './auth/access-token-store.js';
 import type { Actor } from './auth/identity.js';
 import {
   DeploymentAdminRequiredError,
@@ -33,6 +35,7 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from './runtime/execution-journal.js';
+import type { ExecutionStepRef } from './runtime/execution-step-journal.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import type { CoreDb } from './storage/db.js';
 import {
@@ -45,10 +48,87 @@ import { getWorkspaceRegistryLifecycleFact } from './workspace-sharing.js';
 export function createAdministratorCleanupOperationImplementations(
   dependencies: Pick<
     OperationInvocationDependencies,
-    'coreDb' | 'dataRoot' | 'nanoHostCleanupOwner'
+    'coreDb' | 'dataRoot' | 'nanoHostCleanupOwner' | 'administrationServices'
   >
 ) {
   return {
+    'administration.attempt-abandon': async (input, context) => {
+      const actor = publicOperationActor(context);
+      const coreDb = dependencies.coreDb;
+      const abandon = dependencies.administrationServices?.attemptAbandonment;
+      if (!coreDb || !abandon) throw operationStorageUnavailable();
+      if (!context.publicRequestId || !RequestIdSchema.safeParse(context.publicRequestId).success)
+        throw new OperationError('invalid_request', 'Invalid operation input.', 400);
+      const scopeRefs = input.scopes.map(({ scopeRef }) => scopeRef);
+      if (
+        new Set(scopeRefs).size !== scopeRefs.length ||
+        input.scopes.some(
+          ({ missingHandoffRefs }) => new Set(missingHandoffRefs).size !== missingHandoffRefs.length
+        )
+      )
+        throw new OperationError('invalid_request', 'Invalid operation input.', 400);
+      let result: Awaited<ReturnType<NonNullable<typeof abandon>>>;
+      try {
+        result = await abandon({
+          attemptId: input.attemptId,
+          expectedRevision: input.expectedRevision,
+          scopes: input.scopes,
+          actor,
+          requestId: context.publicRequestId,
+        });
+      } catch (error) {
+        if (error instanceof OperationError) throw error;
+        if (error instanceof DeploymentAdminRequiredError)
+          throw new OperationError(
+            'deployment_admin_required',
+            'Current deployment administrator authority is required.',
+            403,
+            { cause: error }
+          );
+        try {
+          requireCurrentDeploymentAdmin(coreDb, actor);
+        } catch (authorityError) {
+          if (authorityError instanceof DeploymentAdminRequiredError)
+            throw new OperationError(
+              'deployment_admin_required',
+              'Current deployment administrator authority is required.',
+              403,
+              { cause: authorityError }
+            );
+        }
+        throw operationStorageUnavailable(error);
+      }
+      if (result.state === 'settled') {
+        if (result.receipt.execution.owner.kind !== 'server') throw operationStorageUnavailable();
+        return {
+          receipt: {
+            execution: {
+              owner: { kind: 'server' as const },
+              executionId: result.receipt.execution.executionId,
+            },
+            stepId: result.receipt.stepId,
+          },
+          remainingScopeRefs: readAbandonmentRemainingScopes(coreDb, result.receipt),
+        };
+      }
+      if (result.state === 'conflict' && result.refusal === 'idempotency_key_conflict')
+        throw new OperationError(
+          'idempotency_key_conflict',
+          'Request identity conflicts with a different command.',
+          409
+        );
+      if (result.state === 'conflict' && result.refusal === 'revision_conflict')
+        throw new OperationError(
+          'revision_conflict',
+          'Execution attempt revision conflicts with the current record.',
+          409
+        );
+      throw new OperationError(
+        'recovery_required',
+        'Execution attempt abandonment requires recovery inspection.',
+        409
+      );
+    },
     'administration.sandbox-hold-read': ({ cursor }, context) => {
       const actor = publicOperationActor(context);
       const coreDb = dependencies.coreDb;
@@ -259,6 +339,34 @@ export function createAdministratorCleanupOperationImplementations(
       return AdministratorCleanupReadResponseSchema.parse(result);
     },
   } satisfies FamilyImplementations<typeof ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS>;
+}
+
+/** Returns operation storage failure without exposing private owner details. */
+function operationStorageUnavailable(cause?: unknown): OperationError {
+  return new OperationError(
+    'operation_storage_unavailable',
+    'Operation authority storage is unavailable.',
+    503,
+    { cause }
+  );
+}
+
+/** Replays the remaining refs recorded with the original decision, not a later mutable projection. */
+function readAbandonmentRemainingScopes(coreDb: CoreDb, receipt: ExecutionStepRef): string[] {
+  const invocation = readExecutionJournalInvocation(coreDb, receipt);
+  const audit = listServerAuditEvents(coreDb).find(
+    (event) =>
+      event.action === 'scheduler.scoped-abandonment' &&
+      invocation.control.outputRefs.includes(event.id)
+  );
+  if (!audit) throw operationStorageUnavailable();
+  const summary = JSON.parse(audit.summary) as { remaining?: unknown };
+  if (
+    !Array.isArray(summary.remaining) ||
+    summary.remaining.some((scopeRef) => typeof scopeRef !== 'string')
+  )
+    throw operationStorageUnavailable();
+  return summary.remaining;
 }
 
 /** Reads one page from Core alone, including when the original resident is gone. */

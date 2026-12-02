@@ -582,6 +582,22 @@ function utf8ByteLength(value: string): number | null {
   return bytes;
 }
 
+/** Standalone idle-stop request; it grants no purge, cancellation or successor admission. */
+export const IdleStopWorkerEnvironmentRequestSchema = z
+  .object({
+    expectedRevision: z.number().int().positive(),
+    requestId: RequestIdSchema,
+    storageRef: WorkerEnvironmentStorageRefSchema,
+  })
+  .strict();
+
+/** Original idle-stop result with only audience-admitted affected Thread identities. */
+export const IdleStopWorkerEnvironmentResponseSchema =
+  IdleStopWorkerEnvironmentRequestSchema.extend({
+    affectedThreadIds: z.array(ThreadIdSchema).max(1_000),
+    outcome: z.enum(['stopped', 'busy', 'recovery_required']),
+  }).strict();
+
 /** Explicit whole-environment purge request bound to one exact association revision. */
 export const PurgeWorkerEnvironmentRequestSchema = z
   .object({
@@ -682,6 +698,14 @@ export type ActivateWorkerEnvironmentRequest = z.infer<
 /** Worker environment activation response. */
 export type ActivateWorkerEnvironmentResponse = z.infer<
   typeof ActivateWorkerEnvironmentResponseSchema
+>;
+/** Exact standalone idle-stop request. */
+export type IdleStopWorkerEnvironmentRequest = z.infer<
+  typeof IdleStopWorkerEnvironmentRequestSchema
+>;
+/** Original idle-stop outcome, not a read of the current resident. */
+export type IdleStopWorkerEnvironmentResponse = z.infer<
+  typeof IdleStopWorkerEnvironmentResponseSchema
 >;
 /** Whole-environment purge request. */
 export type PurgeWorkerEnvironmentRequest = z.infer<typeof PurgeWorkerEnvironmentRequestSchema>;

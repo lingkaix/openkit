@@ -7,6 +7,7 @@ import {
 import { parseReferenceScope } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
+import { useObservedQuery } from '../../primitives';
 import { chatKeys, threadPath, useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import { attentionRefFromRow, resolve } from '../chat/timeline/resolve';
 
@@ -190,15 +191,18 @@ export function useHumanAttention(workspaceId: string | null) {
 }
 
 /** List product-visible agents for one selected Workspace. */
-export function useAgents(workspaceId: string | null) {
+export function useAgents(workspaceId: string | null, externalError: Error | null = null) {
   const client = useCoreClient();
-  return useQuery({
-    queryKey: workspaceKeys.agents(workspaceId ?? ''),
-    queryFn: async () =>
-      (await client.operations['workspace.resources']({ workspaceId: workspaceId as string }))
-        .agents,
-    enabled: Boolean(workspaceId),
-  });
+  return useObservedQuery(
+    {
+      queryKey: workspaceKeys.agents(workspaceId ?? ''),
+      queryFn: async () =>
+        (await client.operations['workspace.resources']({ workspaceId: workspaceId as string }))
+          .agents,
+      enabled: Boolean(workspaceId),
+    },
+    { staleAfterMs: 5 * 60_000, externalError }
+  );
 }
 
 /**
@@ -209,12 +213,15 @@ export function useAgents(workspaceId: string | null) {
  */
 export function useWorkspaceWorkers(workspaceId: string | null) {
   const client = useCoreClient();
-  return useQuery({
-    queryKey: workspaceKeys.workers(workspaceId ?? ''),
-    queryFn: () => client.operations['worker.list']({ workspaceId: workspaceId as string }),
-    enabled: Boolean(workspaceId),
-    retry: false,
-  });
+  return useObservedQuery(
+    {
+      queryKey: workspaceKeys.workers(workspaceId ?? ''),
+      queryFn: () => client.operations['worker.list']({ workspaceId: workspaceId as string }),
+      enabled: Boolean(workspaceId),
+      retry: false,
+    },
+    { staleAfterMs: 60_000 }
+  );
 }
 
 /**
@@ -227,12 +234,18 @@ export function useWorkspaceWorkers(workspaceId: string | null) {
  */
 export function useAgent(workspaceId: string | null, agentId: string, enabled: boolean) {
   const client = useCoreClient();
-  return useQuery({
-    queryKey: [...workspaceKeys.agents(workspaceId ?? ''), agentId],
-    queryFn: () => client.operations['agent.read']({ agentId }),
-    enabled: Boolean(workspaceId) && enabled,
-    retry: false,
-  });
+  return useObservedQuery(
+    {
+      queryKey: [...workspaceKeys.agents(workspaceId ?? ''), agentId],
+      queryFn: () => client.operations['agent.read']({ agentId }),
+      enabled: Boolean(workspaceId) && enabled,
+      retry: false,
+    },
+    {
+      staleAfterMs: 60_000,
+      observedAt: (agent) => agent.health.checkedAt ?? null,
+    }
+  );
 }
 
 /** @returns Mutation that refreshes agent health for one selected Workspace. */

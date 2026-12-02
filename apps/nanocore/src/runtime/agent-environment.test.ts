@@ -22,8 +22,11 @@ import {
 } from '../auth/access-token-store.js';
 import {
   createMcpConfig,
+  importWorkspacePlugin,
   importWorkspaceSkill,
   loadResourceCatalog,
+  projectEffectiveWorkspaceMcpCatalog,
+  selectMcpVersion,
   setSharedMcpDisabled,
   setWorkspaceSkillPin,
   updateMcpBinding,
@@ -40,8 +43,8 @@ import {
 } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
+import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { importWorkspaceVaultGrants } from '../storage/test-support/vault-retained-fixtures.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
@@ -70,14 +73,18 @@ import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { listVaultInjectionPlans } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import {
+  recordAgentEnvironmentPackageSnapshot,
+  requireAgentEnvironmentPackageSnapshot,
+} from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage as resolvePackageWithoutFixture } from './agent-environment.js';
+import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import { markSchedulerExecutionAttemptClosing } from './execution-attempt-records.js';
 import { resolveNanoHostAttemptTokenBinding } from './nanohost-attempt-records.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import type { PublicNetworkConfiguration } from './public-network-grants.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import type { PrepareAgentSessionForTurnInput } from './types.js';
-import { DeterministicAgentPreparationError } from './types.js';
 
 const USER_TRIGGER_ACTOR = {
   kind: 'user',
@@ -173,6 +180,27 @@ function createTestSetup(
       ],
     },
   };
+}
+
+/** Writes one minimal Plugin package with one stdio MCP member. */
+function writeMcpLineagePluginPackage(packageRoot: string): void {
+  mkdirSync(join(packageRoot, 'scripts'), { recursive: true });
+  writeFileSync(
+    join(packageRoot, 'plugin.json'),
+    JSON.stringify({
+      $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+      name: 'lineage-pack',
+      version: '1.0.0',
+    })
+  );
+  writeFileSync(join(packageRoot, 'scripts', 'run.sh'), 'console.log("echo");\n');
+  writeFileSync(
+    join(packageRoot, 'mcp.json'),
+    JSON.stringify({
+      $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
+      mcpServers: { echo: { type: 'stdio', args: ['scripts/run.sh'], command: 'node' } },
+    })
+  );
 }
 
 /**
@@ -544,6 +572,46 @@ describe('agent environment package resolver', () => {
     }
   );
 
+  it('refuses an unresolved selected profile instruction reference before runtime effects', async () => {
+    const setup = createTestSetup();
+    const baseProfile = setup.manifest.profiles?.[0];
+    if (!baseProfile) throw new Error('Expected the fixture to declare a profile.');
+    setup.manifest.profiles = [
+      { ...baseProfile, id: 'default', instructionsRef: 'unused-instructions' },
+      { ...baseProfile, id: 'review', instructionsRef: 'review-instructions' },
+    ];
+    setup.profileId = 'review';
+    const input = {
+      agentSetup: setup,
+      agentSessionId: 'as_00000000-0000-7168-a7ac-cf385a3594a5',
+      backend: { kind: 'openshell' as const },
+      turn: await createTurnFixture('Resolve an owned profile instruction reference'),
+      triggerActor: USER_TRIGGER_ACTOR,
+      workspaceRoots: [],
+    };
+    for (const resolve of [
+      resolveAgentEnvironmentPackageMetadata,
+      resolveAgentSessionCompatibilityKey,
+    ]) {
+      expect(() => resolve(input)).toThrow(DeterministicAgentPreparationError);
+      expect(() => resolve(input)).toThrow(
+        'Agent profile review declares an instructionsRef that cannot be traced to the selected Worker runtime supply.'
+      );
+    }
+    await expect(
+      async () =>
+        await resolveAgentEnvironmentPackage({
+          ...input,
+          captureCoverage: { scope: 'server', value: 'off' },
+        })
+    ).rejects.toThrow(DeterministicAgentPreparationError);
+
+    setup.manifest.profiles[1]!.instructionsRef = setup.manifest.runtime.adapter;
+    const preview = resolveAgentEnvironmentPackageMetadata(input);
+    expect(preview.control.adapter.targetRuntime).toBe(setup.manifest.runtime.adapter);
+    expect(preview.agent.instructions).toEqual([]);
+  });
+
   it('resolves the shipped DeepSeek template with its authored dsh binary', async () => {
     const loaded = loadAgentManifests(
       fileURLToPath(new URL('../../data-templates/', import.meta.url))
@@ -751,6 +819,9 @@ describe('agent environment package resolver', () => {
             credentialBindings: [],
             enabled: true,
             pinnedSchemaSnapshotId: null,
+            componentVersionDigest: `sha256:${'4'.repeat(64)}`,
+            bindingRevision: 1,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
             schemaPolicy: 'tracking' as const,
             timeoutMs: 60_000,
             transport: {
@@ -1467,6 +1538,9 @@ describe('agent environment package resolver', () => {
               enabled: true,
               id: 'github',
               pinnedSchemaSnapshotId: null,
+              componentVersionDigest: `sha256:${'4'.repeat(64)}`,
+              bindingRevision: 1,
+              lineage: { pluginMemberKey: null, pluginVersionDigest: null },
               schemaPolicy: 'tracking',
               timeoutMs: 60_000,
               transport: {
@@ -1485,11 +1559,19 @@ describe('agent environment package resolver', () => {
         expect.objectContaining({
           allowedTools: ['echo'],
           catalogDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+          componentVersionDigest: `sha256:${'4'.repeat(64)}`,
+          bindingRevision: 1,
+          bindingScope: 'workspace',
+          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
           id: 'github',
           schemaPolicy: 'tracking',
         }),
         expect.objectContaining({
           catalogDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+          componentVersionDigest: null,
+          bindingRevision: null,
+          bindingScope: null,
+          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
           id: 'openkit-generative',
           schemaPolicy: 'pinned',
         }),
@@ -1507,6 +1589,10 @@ describe('agent environment package resolver', () => {
             'work_artifact_submit',
           ],
           catalogDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+          componentVersionDigest: null,
+          bindingRevision: null,
+          bindingScope: null,
+          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
           id: 'openkit-work',
           schemaPolicy: 'pinned',
         }),
@@ -1522,6 +1608,145 @@ describe('agent environment package resolver', () => {
       expect(resolved).not.toHaveProperty('providers');
     }
   );
+
+  it('refuses catalog MCP supply when the effective entry does not carry lineage facts', async () => {
+    const turn = await createTurnFixture('Require MCP lineage');
+    await expect(
+      resolveAgentEnvironmentPackage({
+        captureCoverage: { scope: 'server', value: 'off' },
+        agentSetup: createTestSetup({ mcpIds: ['github'], skillIds: [] }),
+        agentSessionId: 'as_00000000-0000-7f35-9988-c2c92f2f9101',
+        backend: { kind: 'openshell' },
+        createdAt: '2026-11-30T00:03:00.000Z',
+        requestId: 'req_mcp_lineage_missing',
+        turn,
+        triggerActor: USER_TRIGGER_ACTOR,
+        workspaceCwd: '/workspace/repo',
+        workspaceMcpServerCatalog: {
+          schemaVersion: 1,
+          servers: [
+            {
+              allowedTools: ['echo'],
+              credentialBindings: [],
+              enabled: true,
+              id: 'github',
+              pinnedSchemaSnapshotId: null,
+              schemaPolicy: 'tracking',
+              timeoutMs: 60_000,
+              transport: { args: [], command: 'node', environment: {}, kind: 'stdio' },
+            },
+          ],
+        },
+        workspaceRoots: [],
+      })
+    ).rejects.toThrow(/Workspace MCP server lineage is required/);
+  });
+
+  it('retains explicit MCP component, binding, and original Plugin-member lineage through snapshot write and read', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'agent-environment-mcp-lineage-'));
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
+    applyScopedMigrations(workspaceDb);
+    try {
+      const treeRoot = join(dataRoot, 'plugin-source');
+      writeMcpLineagePluginPackage(treeRoot);
+      const imported = importWorkspacePlugin({
+        createdAt: '2026-11-30T00:00:00.000Z',
+        dataRoot,
+        expectedRevision: 0,
+        install: true,
+        producer: { id: USER_TRIGGER_ACTOR.id, kind: 'user' },
+        treeRoot,
+        workspaceId,
+      });
+      const member = imported.version.members.find(
+        (candidate) => candidate.kind === 'mcp' && candidate.catalogId === 'echo'
+      );
+      expect(member).toBeDefined();
+      const selected = selectMcpVersion({
+        dataRoot,
+        digest: member!.versionDigest,
+        entryId: 'echo',
+        expectedRevision: imported.catalog.revision,
+        owner: { kind: 'workspace', workspaceId },
+      });
+      const binding = {
+        allowedTools: ['echo'],
+        credentialBindings: [],
+        enabled: true,
+        pinnedSchemaSnapshotId: null,
+        schemaPolicy: 'tracking' as const,
+        timeoutMs: 60_000,
+      };
+      const firstBound = updateMcpBinding({
+        binding: { ...binding, revision: 0 },
+        dataRoot,
+        entryId: 'echo',
+        expectedRevision: selected.revision,
+        owner: { kind: 'workspace', workspaceId },
+      });
+      const rebound = updateMcpBinding({
+        binding: { ...binding, revision: firstBound.mcp.bindings[0]!.revision },
+        dataRoot,
+        entryId: 'echo',
+        expectedRevision: firstBound.revision,
+        owner: { kind: 'workspace', workspaceId },
+      });
+      const bindingRevision = rebound.mcp.bindings[0]!.revision;
+      expect(bindingRevision).toBe(firstBound.mcp.bindings[0]!.revision + 1);
+
+      const turn = await createTurnFixture('Use a Plugin MCP server');
+      const environmentPackage = await resolveAgentEnvironmentPackage({
+        captureCoverage: { scope: 'server', value: 'off' },
+        agentSetup: createTestSetup({ mcpIds: ['echo'], skillIds: [] }),
+        agentSessionId: 'as_00000000-0000-7a5f-95b7-b78f592ed501',
+        backend: { kind: 'openshell' },
+        createdAt: '2026-11-30T00:01:00.000Z',
+        requestId: 'req_mcp_lineage',
+        turn,
+        triggerActor: USER_TRIGGER_ACTOR,
+        workspaceCwd: '/workspace/repo',
+        workspaceMcpServerCatalog: projectEffectiveWorkspaceMcpCatalog(rebound),
+        workspaceRoots: [],
+      });
+      const expectedLineage = {
+        bindingRevision,
+        bindingScope: 'workspace',
+        componentVersionDigest: member!.versionDigest,
+        lineage: {
+          pluginMemberKey: member!.packageKey,
+          pluginVersionDigest: imported.version.digest,
+        },
+      };
+      expect(
+        environmentPackage.supply.mcpServers.find((server) => server.id === 'echo')
+      ).toMatchObject(expectedLineage);
+
+      const recorded = recordAgentEnvironmentPackageSnapshot(workspaceDb, {
+        createdAt: '2026-11-30T00:02:00.000Z',
+        environmentPackage,
+      });
+      const reread = requireAgentEnvironmentPackageSnapshot(
+        workspaceDb,
+        workspaceId,
+        recorded.snapshotId
+      );
+      expect(
+        reread.snapshot.supply.mcpServers.find((server) => server.id === 'echo')
+      ).toMatchObject(expectedLineage);
+      expect(
+        reread.snapshot.supply.mcpServers.find((server) => server.id === 'openkit-work')
+      ).toMatchObject({
+        bindingRevision: null,
+        bindingScope: null,
+        componentVersionDigest: null,
+        lineage: { pluginMemberKey: null, pluginVersionDigest: null },
+      });
+    } finally {
+      workspaceDb.sqlite.close();
+      rmSync(dataRoot, { force: true, recursive: true });
+    }
+  });
 
   it('projects one prepared worker Context Package through the existing generated context slot', async () => {
     const turn = await createTurnFixture('Use the prepared Context Package');
@@ -2755,7 +2980,7 @@ describe('public network AEP admission', () => {
         expectedRevision: 0,
         createdAt: new Date().toISOString(),
       });
-      updateMcpBinding({
+      const sharedBinding = updateMcpBinding({
         dataRoot,
         owner: { kind: 'server' },
         entryId: 'shared',
@@ -2774,7 +2999,13 @@ describe('public network AEP admission', () => {
         readRuntimeConfig: () => current,
       };
       expect(resolveAgentEnvironmentPackageMetadata(input).supply.mcpServers).toEqual(
-        expect.arrayContaining([expect.objectContaining({ id: 'shared' })])
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'shared',
+            bindingRevision: sharedBinding.mcp.bindings[0]!.revision,
+            bindingScope: 'server',
+          }),
+        ])
       );
       const overlap = createTestSetup({
         network: [{ ...network[0]!, host: 'shared.example.com' }],

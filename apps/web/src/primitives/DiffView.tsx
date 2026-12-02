@@ -1,3 +1,5 @@
+import { capInlineOutput, utf8ByteLength } from './inline-output';
+
 /** Inputs for one labelled exact-text view. */
 export interface CodeViewProps {
   /** Visible and accessible label for the exact text. */
@@ -17,7 +19,7 @@ export function CodeView({ label, value }: CodeViewProps) {
         aria-label={label}
         className="min-h-32 overflow-auto rounded-ok border border-border bg-sunken p-3 font-mono text-xs text-fg"
       >
-        <code>{value}</code>
+        <code>{capInlineOutput(utf8ByteLength(value), value)}</code>
       </pre>
     </div>
   );

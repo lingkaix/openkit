@@ -493,6 +493,10 @@ function makeClient(operations: OperationOverrides = {}, core: CoreOverrides = {
 
       ...core,
     },
+    artifactFiles: {
+      browserDownloadUrl: (input: { artifactId: string; artifactVersion: number }) =>
+        `/download/${input.artifactId}/${input.artifactVersion}`,
+    },
     operations: {
       'sync.review-list': vi.fn().mockResolvedValue({ items: [PENDING_REVIEW, REJECTED_REVIEW] }),
       'sync.review-read': vi.fn().mockResolvedValue(PENDING_REVIEW),
@@ -1191,6 +1195,35 @@ describe('Workspace changes', () => {
     ).toBeInTheDocument();
     expect(within(recovery).queryByRole('button', { name: 'Resume collection' })).toBeNull();
     expect(within(recovery).queryByRole('button', { name: 'Quarantine' })).toBeNull();
+  });
+
+  it('withholds an over-1 MB pending patch and opens the exact review artifact version', async () => {
+    const user = userEvent.setup();
+    const largePatch = `diff --git a/docs/large.md b/docs/large.md\n${'+'.repeat(1_000_001)}`;
+    const largeReview = WorkspaceSyncReviewItemSchema.parse({
+      ...PREVIEW_REVIEW,
+      patchPayload: {
+        mediaType: 'text/x-diff',
+        text: largePatch,
+        digest: 'sha256:large-patch',
+        bytes: new TextEncoder().encode(largePatch).byteLength,
+      },
+    });
+    const client = makeClient({
+      'sync.review-list': vi.fn().mockResolvedValue({ items: [largeReview] }),
+      'sync.review-read': vi.fn().mockResolvedValue(largeReview),
+      'sync.change-set-list': vi.fn().mockResolvedValue({ items: [PREVIEW_CHANGE_SET] }),
+      'sync.staged-review-list': vi.fn().mockResolvedValue({ items: [PREVIEW_STAGED_REVIEW] }),
+    });
+    renderApp('/workspace-changes', client);
+    const reviews = await screen.findByRole('region', { name: 'Reviews' });
+    const viewDiff = namedDisclosures('View diff', reviews)[0]!;
+    await expandDisclosure(user, viewDiff);
+    expect(viewDiff.textContent).not.toContain(largePatch);
+    expect(within(viewDiff).getByRole('link', { name: 'Open output' })).toHaveAttribute(
+      'href',
+      `/download/${largeReview.artifactId}/1`
+    );
   });
 
   it('exposes every effect-bearing pending review field and an inspect affordance', async () => {

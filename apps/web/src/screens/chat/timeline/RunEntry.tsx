@@ -2,6 +2,7 @@ import type { ThreadDashboardResponse } from '@openkit/app-api-schemas';
 import { Fragment, type ReactNode, type Ref, useState } from 'react';
 import { useOptionalCoreClient } from '../../../app/core-client';
 import { ActionButton } from '../../../primitives';
+import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-output';
 import { type ThreadItem, useThreadDashboard } from '../data';
 import { ItemView } from '../ItemView';
 import { digestsCarriedWith } from './argument-digest';
@@ -393,7 +394,7 @@ function RunEntryBody({
       .filter((preview) => preview.placement === placement && preview.afterItemId === afterItemId)
       .map((preview) => (
         <div key={preview.id} className="ok-prose" data-preview={preview.id}>
-          <p>{preview.text}</p>
+          {capInlineOutput(utf8ByteLength(preview.text), <p>{preview.text}</p>)}
           {preview.truncated && onShowFullText ? (
             <ActionButton isQuiet size="sm" onPress={() => onShowFullText(preview)}>
               {timelineCopy.showFullText}
@@ -513,7 +514,7 @@ function RunEntryBody({
         <OwnerRunError presentation={entry.errorPresentation} />
       ) : entry.outcome && !entry.errorPresentation && turn?.status !== 'failed' ? (
         <p data-voice="fact" data-invariant="true" className="ok-voice-fact ok-outcome">
-          {entry.outcome.text}
+          {capInlineOutput(utf8ByteLength(entry.outcome.text), entry.outcome.text)}
         </p>
       ) : null}
       {steps.length > 0 || entry.stats.stepCount > 0 ? (

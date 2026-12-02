@@ -37,7 +37,7 @@ export interface GoalTaskAccessInput {
   readonly domain: GoalDomainStatement | null;
   /** Existing Goal class stays mandatory unless the native Task owner proves no Goal. */
   readonly goalRequired?: boolean;
-  /** Current native delegated allows; they can extend only the Task association. */
+  /** Current native delegated exceptions; allows extend and prohibitions narrow the Task association. */
   readonly permissions?: readonly z.infer<typeof PolicyPermissionV1Schema>[];
   /** Actual agent principal, actor and process restored by the Worker lineage owner. */
   readonly subject: z.infer<typeof PolicySubjectV1Schema>;
@@ -65,7 +65,7 @@ export interface GoalTaskAccessResult {
   readonly inGoalEnvelope: boolean;
   /** Include in existing currentness checks; do not create another retained revision owner. */
   readonly authorizationRevision: string;
-  /** The one selected exception, absent when original Task resources suffice. */
+  /** The selected positive exception, absent when original Task resources suffice. */
   readonly permission?: z.infer<typeof PolicyPermissionV1Schema>;
 }
 
@@ -73,7 +73,8 @@ export interface GoalTaskAccessResult {
  * Projects native Task selectors and their optional Goal envelope into existing NGAC classes.
  * Linked Tasks require both associations; standalone Tasks retain their Task class and human Kernel.
  * Current domain/credential/lifecycle and Task identity reads stay with their existing owners.
- * Current delegated allows extend only the Task class; the approved Goal and human Kernel stay mandatory.
+ * Current delegated allows extend only the Task class; delegated prohibitions narrow it.
+ * The approved Goal and human Kernel stay mandatory.
  */
 export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAccessResult {
   const subject = PolicySubjectV1Schema.parse(input.subject);
@@ -111,14 +112,13 @@ export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAcce
   const selectedByTask =
     (goalRequired || standaloneSubject) &&
     resources.some((value) => policyDigest(value) === resourceDigest);
-  const permission =
-    selectedByTask || !domain || !goalRequired
-      ? undefined
-      : input.permissions?.find((value) => {
+  const exceptions =
+    !domain || !goalRequired
+      ? []
+      : (input.permissions ?? []).flatMap((value) => {
           const candidate = PolicyPermissionV1Schema.parse(value);
-          return (
-            candidate.state === 'active' &&
-            candidate.effect === 'allow' &&
+          return candidate.state === 'active' &&
+            (candidate.effect === 'allow' || candidate.effect === 'prohibit') &&
             candidate.grant.kind === 'ordinary' &&
             candidate.author.kind === 'agent' &&
             candidate.author.id === domain.delegate.id &&
@@ -131,8 +131,13 @@ export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAcce
             ) &&
             candidate.scope.actions.includes(input.operation) &&
             candidate.scope.resources.some((value) => policyDigest(value) === resourceDigest)
-          );
+            ? [candidate]
+            : [];
         });
+  const prohibitions = exceptions.filter((candidate) => candidate.effect === 'prohibit');
+  const permission = selectedByTask
+    ? undefined
+    : exceptions.find((candidate) => candidate.effect === 'allow');
   const kernel = evaluatePolicyKernel({
     operation: input.operation,
     goal: {
@@ -142,6 +147,7 @@ export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAcce
       goalRequired,
       selectedByTask: selectedByTask || Boolean(permission),
       humanKernel: input.humanKernel,
+      prohibitions: prohibitions.map((statement) => ({ id: statement.id })),
     },
   });
   return {
@@ -172,6 +178,14 @@ export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAcce
       goalRequired,
       resources,
       permission: permission ? { id: permission.id, digest: policyDigest(permission) } : null,
+      ...(prohibitions.length > 0
+        ? {
+            prohibitions: prohibitions.map((statement) => ({
+              id: statement.id,
+              digest: policyDigest(statement),
+            })),
+          }
+        : {}),
       operation: input.operation,
       resource,
       humanKernel: input.humanKernel,
@@ -325,6 +339,8 @@ export function evaluatePolicyKernel(
               readonly goalRequired?: boolean;
               readonly selectedByTask: boolean;
               readonly humanKernel: PolicyDecision;
+              /** Exact delegated restriction identifiers selected by the owning Goal/Task adapter. */
+              readonly prohibitions?: readonly { readonly id: string }[];
             }
           | {
               /** Current prepared admission has no Worker process or effect credential yet. */
@@ -705,6 +721,7 @@ export function compilePolicyGraph(
             ),
             humanKernel: native.humanKernel,
           };
+    const goalProhibitions = 'user' in native ? (native.prohibitions ?? []) : [];
     const operation = Object.hasOwn(PRODUCT_OPERATION_ACCESS_RIGHTS, input.operation)
       ? (input.operation as ProductOperation)
       : null;
@@ -739,6 +756,17 @@ export function compilePolicyGraph(
           targetAttribute: `oa:${id}`,
           accessRights,
         })),
+      ...(accessRights.length > 0 && goalProhibitions.length > 0
+        ? {
+            prohibitions: goalProhibitions.map((prohibition) => ({
+              id: prohibition.id,
+              kind: 'user' as const,
+              subject: user,
+              accessRights,
+              range: { type: 'disjunctive' as const, include: ['oa:goal-task'] },
+            })),
+          }
+        : {}),
       ...(goal.process ? { processUsers: [{ process: goal.process, user }] } : {}),
     };
     return {

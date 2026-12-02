@@ -51,7 +51,7 @@ RELEASE_IDENTITY_LIMIT_BYTES = 4096
 AD1_RUNNING_SERIES = (0, 1)
 AD1_TARGET_SERIES = (0, 2)
 FRESH_ROOT_RELEASE_MESSAGE = (
-    "A 0.1.x to 0.2.x App update requires a fresh Data Root installation and paired predecessor recovery."
+    "A 0.1.x to 0.2.x App update requires a fresh Data Root installation."
 )
 LOCAL_DIGEST_MISMATCH_MESSAGE = (
     "Local image RepoDigests do not contain the published release digest."
