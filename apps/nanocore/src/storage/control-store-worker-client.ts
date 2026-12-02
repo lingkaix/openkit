@@ -474,7 +474,10 @@ import type {
   ControlWorkerRecordResult,
 } from './worker-control-record-codecs.js';
 import type { ControlWorkerImageInput } from './worker-image-codecs.js';
-import type { ControlWorkerStorageInput } from './worker-storage-binding-codecs.js';
+import type {
+  ControlWorkerStorageInput,
+  ControlWorkerStorageRelease,
+} from './worker-storage-binding-codecs.js';
 import type { ControlWorkspaceApplyPlan } from './workspace-apply-plan-codecs.js';
 import {
   type ControlWorkspaceDeletionInput,
@@ -836,6 +839,10 @@ export interface NanoHostOwnerBinding
   workerStorageBinding(input: NanoHostLocalWorkerStorageInput): Promise<WorkerStorageBinding>;
   /** Reserves one purge after the Core Scheduler census holds in the same Native commit. */
   readonly reserveStoragePurge: WriteNanoHostStoragePurge;
+  /** Consumes the live authenticated storage inspection against the exact original Core proof. */
+  readonly releaseCoveredStorage: (
+    input: ControlWorkerStorageRelease
+  ) => Promise<WorkerStorageBinding>;
   readonly writeStorageAttachment: WriteNanoHostStorageAttachment;
   /** Returns this Native invocation's provenance after FULL ACK; content equality alone is insufficient. */
   readonly writeStorageReservation: (
@@ -3651,6 +3658,7 @@ class ControlStoreWorkerClient {
                 }
                 break;
               case 'worker-storage-binding':
+              case 'worker-storage-release':
               case 'worker-storage-purge':
                 throw new WorkerStorageBindingError(
                   domain.code as WorkerStorageBindingError['code'],
@@ -5223,6 +5231,14 @@ class ControlStoreWorkerClient {
           },
           workerStorageBinding: async (input) =>
             (await write({ kind: 'worker-storage-binding', input })).value.binding,
+          releaseCoveredStorage: (input) => {
+            const original = structuredClone(input);
+            return withCoreHold(
+              async (coreIdentity) =>
+                (await write({ kind: 'worker-storage-release', input: original, coreIdentity }))
+                  .value.binding
+            );
+          },
           reserveStoragePurge: (input, authorizePurge) => {
             const original = structuredClone(input);
             return withCoreHold(async (coreIdentity) => {
@@ -8797,6 +8813,19 @@ class ControlStoreWorkerClient {
         release = this.enterScope(owner, workspaceId, 'capture') ?? undefined;
         if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
       }
+      // The existing scope gate keeps a chosen Workspace opening stable through this peer read.
+      const idleWorkspace =
+        input.kind === 'idle-intent' && workspaceId
+          ? this.openings.get(`workspace:${workspaceDbPath(opening.command.dataRoot, workspaceId)}`)
+          : undefined;
+      const workspaceOwnerIdentity =
+        idleWorkspace?.acknowledged &&
+        idleWorkspace.command.productOwner?.kind === 'workspace' &&
+        idleWorkspace.command.productOwner.workspaceId === workspaceId &&
+        !idleWorkspace.host.failed &&
+        !idleWorkspace.retirement
+          ? idleWorkspace.identity
+          : undefined;
       const nativeDatabase = `server-owner:${serverStoragePath(opening.command.dataRoot, 'nanohost')}`;
       if (
         input.kind === 'idle-intent' ||
@@ -8835,6 +8864,7 @@ class ControlStoreWorkerClient {
             database,
             input,
             ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
+            ...(workspaceOwnerIdentity ? { workspaceOwnerIdentity } : {}),
           });
           return (reply as Extract<Success, { operation: 'core-journal' }>).result;
         },

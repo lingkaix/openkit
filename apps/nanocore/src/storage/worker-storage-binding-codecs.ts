@@ -22,6 +22,39 @@ const layout = z
 const target = z
   .object({ active: z.boolean(), initialized: z.boolean(), target: identity, volumeRef: identity })
   .strict();
+/** Process-local release post from the authenticated storage inspection consumer. */
+export const ControlWorkerStorageReleaseSchema = z.strictObject({
+  attemptId: identity,
+  sandboxBindingRef: identity,
+  proofRef: identity,
+  expectedRevision: revision.positive(),
+  attachmentGeneration: revision.positive(),
+  storageRef: identity,
+  target: z.strictObject({
+    identityId: identity,
+    physicalEpoch: identity,
+    connectionGeneration: revision.positive(),
+  }),
+  inspection: z.strictObject({
+    requestId: identity,
+    storageRef: identity,
+    state: z.literal('available'),
+    attachment: z.null(),
+    scopeDigest: identity,
+    layoutDigest: identity,
+    targets: z
+      .array(
+        z.strictObject({
+          initialized: z.literal(true),
+          target: identity,
+          volumeRef: identity,
+        })
+      )
+      .nonempty(),
+  }),
+});
+export type ControlWorkerStorageRelease = z.infer<typeof ControlWorkerStorageReleaseSchema>;
+
 const contributor = z
   .object({
     attachmentGeneration: revision,
