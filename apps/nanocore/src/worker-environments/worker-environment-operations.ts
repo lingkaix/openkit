@@ -23,6 +23,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { FsStore } from '../lib/store.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readEffectAuthority } from '../runtime/effect-read-decision.js';
 import {
   type InflightIdempotentCommand,
@@ -79,7 +80,7 @@ export function isWorkerEnvironmentAuthorityRefusal(cause: unknown): cause is Er
   return (
     cause instanceof DeploymentAdminRequiredError ||
     (cause instanceof WorkerEnvironmentOperationError &&
-      ['workspace_access_denied', 'not_found', 'candidate_conflict'].includes(cause.code))
+      [WORKSPACE_ACCESS_DENIED.code, 'not_found', 'candidate_conflict'].includes(cause.code))
   );
 }
 

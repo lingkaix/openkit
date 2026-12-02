@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
 import { isEntityId } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { ExecutionStepRef } from './execution-step-journal.js';
 import type { WorkerStoragePlacementRecord } from './worker-storage-binding-records.js';
@@ -76,7 +76,7 @@ export function createNanoHostPlacementRetirementReceipt(
   return {
     version: 1,
     placementRef: placement.sandboxRuntimeId,
-    digest: createHash('sha256').update(JSON.stringify(values), 'utf8').digest('hex'),
+    digest: sha256Hex(JSON.stringify(values)),
   };
 }
 

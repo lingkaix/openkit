@@ -41,7 +41,7 @@ import type { Actor } from '../auth/identity.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { FsStore } from '../lib/store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readEffectAuthority } from '../runtime/effect-read-decision.js';
 import {
   IdempotencyKeyConflictError,
@@ -640,7 +640,7 @@ export function createWorkerEnvironmentPreparation(
               );
               if (policy && policy.decision.effect !== 'allow')
                 throw new WorkerEnvironmentOperationError(
-                  'workspace_access_denied',
+                  WORKSPACE_ACCESS_DENIED.code,
                   'Worker environment operation is not authorized.'
                 );
               requirePrivateHome(context.actor, workspaceId, authoredArtifact, true);
@@ -656,7 +656,7 @@ export function createWorkerEnvironmentPreparation(
             (error): error is Error =>
               error instanceof DeploymentAdminRequiredError ||
               (error instanceof WorkerEnvironmentOperationError &&
-                (error.code === 'workspace_access_denied' || error.code === 'not_found'))
+                (error.code === WORKSPACE_ACCESS_DENIED.code || error.code === 'not_found'))
           ),
         candidate: authoredRef,
         image: materializeRuntimeImage(authored.declaration),
