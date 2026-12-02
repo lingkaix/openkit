@@ -21381,6 +21381,7 @@ describe('createConfiguredTurnExecutor', () => {
       const authorities: string[] = [];
       const observations: Array<() => void> = [];
       const joins: Array<() => Promise<void>> = [];
+      let unexpectedSuccessorActivity: ReturnType<typeof Promise.withResolvers<string>> | undefined;
       let original: ReturnType<FsStore['getAgentSession']> | undefined;
       let originalPackage: AgentEnvironmentPackage | undefined;
       let originalAttemptId: string | undefined;
@@ -21397,7 +21398,8 @@ describe('createConfiguredTurnExecutor', () => {
         .spyOn(outside.effects, 'push')
         .mockImplementation((...requests) => {
           const length = push(...requests);
-          for (const request of requests)
+          for (const request of requests) {
+            unexpectedSuccessorActivity?.resolve(request.kind);
             if (['bridge.close', 'sandbox.delete'].includes(request.kind)) {
               if (!original) throw new Error('Retirement preceded acknowledged native proof.');
               expect(store.getAgentSession(original.id)).toMatchObject({
@@ -21405,6 +21407,7 @@ describe('createConfiguredTurnExecutor', () => {
                 retainedStorage: original!.retainedStorage,
               });
             }
+          }
           return length;
         });
       /** Observes every actual command, keeping credentials only as scoped equality hashes. */
@@ -21417,6 +21420,7 @@ describe('createConfiguredTurnExecutor', () => {
           .spyOn(native.runtime, 'acceptNanoHostHarnessCommand')
           .mockImplementation(async (request) => {
             const wire = await accept(request);
+            unexpectedSuccessorActivity?.resolve(wire.operation);
             commands.push({
               ...wire,
               body: Object.fromEntries(
@@ -22626,7 +22630,23 @@ describe('createConfiguredTurnExecutor', () => {
               })
             );
           } else {
-            const observations = await dispatch(second);
+            const unexpected = preNamingRecorded ? Promise.withResolvers<string>() : undefined;
+            unexpectedSuccessorActivity = unexpected;
+            const dispatching = dispatch(second);
+            const observations = await (unexpected
+              ? Promise.race([dispatching, unexpected.promise])
+              : dispatching);
+            unexpectedSuccessorActivity = undefined;
+            if (typeof observations === 'string') {
+              // A successor can publish its final result only after the peer accepts turn.start.
+              joins.push(async () => {
+                const { launched, completion } = native.executionFor(second.entry.turnId);
+                await Promise.race([dispatching, launched.promise.catch(() => undefined)]);
+                completion.resolve();
+                await dispatching;
+              });
+              throw new Error(`Pre-0.2 AEP refusal allowed successor activity: ${observations}.`);
+            }
             if (preNamingRecorded) {
               const refusal = observations.find(({ status }) => status === 'rejected');
               expect(refusal?.reason).toBeInstanceOf(TurnStartValidationError);
