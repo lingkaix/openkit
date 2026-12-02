@@ -31007,7 +31007,7 @@ async function buildRetirementCheckpoint(): Promise<RetirementCheckpoint> {
   };
 }
 
-/** Observes the original slot and detects any forbidden retirement command on the actual fixture ports. */
+/** Observes the original slot and detects forbidden commands, results and receipt changes. */
 async function expectHeldLoginRetirement(
   coreDb: CoreDb,
   native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>>,
@@ -31029,7 +31029,21 @@ async function expectHeldLoginRetirement(
         .get(storage.currentSandboxBindingRef);
       return { storage, original, held, sandbox };
     });
+  const readCloseReceipts = () =>
+    readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      sqlite.prepare(`SELECT harness_instance_id, harness_binding_ref, operation_id,
+        operation_sequence, result_json, result_fingerprint FROM harness_instance_records
+        WHERE operation = 'session.close' AND result_json IS NOT NULL
+        ORDER BY harness_instance_id`).all()
+    );
+  const readHarnessConsumptions = () => coreDb.sqlite.prepare(`SELECT e.id, e.phase, e.revision,
+      s.step_id, s.state, s.control_json, s.invocation_json
+      FROM control_executions e LEFT JOIN control_execution_steps s ON s.execution_id = e.id
+      WHERE e.definition_version = ? ORDER BY e.id, s.step_id`)
+    .all(journalOwners.CORE_HARNESS_CONSUME_EXECUTION_DEFINITION);
   const before = readResident();
+  const closeReceiptsBefore = readCloseReceipts();
+  const consumptionsBefore = readHarnessConsumptions();
   expect(before.storage.state).toBe('attached');
   expect(before.original?.placement.releaseProofRef).toBeNull();
   expect(before.held).not.toHaveLength(0);
@@ -31037,8 +31051,14 @@ async function expectHeldLoginRetirement(
   const accept = runtime.acceptNanoHostHarnessCommand;
   const existing = vi.isMockFunction(accept);
   const commands = existing ? vi.mocked(accept) : vi.spyOn(runtime, 'acceptNanoHostHarnessCommand');
+  const acceptResult = runtime.acceptNanoHostHarnessResult;
+  const existingResult = vi.isMockFunction(acceptResult);
+  const results = existingResult
+    ? vi.mocked(acceptResult)
+    : vi.spyOn(runtime, 'acceptNanoHostHarnessResult');
   const effectStart = native.effects.length;
   const commandStart = commands.mock.calls.length;
+  const resultStart = results.mock.calls.length;
   try {
     await expect(request()).rejects.toMatchObject({
       code: 'storage_fenced',
@@ -31052,8 +31072,14 @@ async function expectHeldLoginRetirement(
     expect(
       commands.mock.calls.slice(commandStart).filter(([command]) => command.operation === 'session.close')
     ).toEqual([]);
+    // No original work is in flight here. Observe all incoming results, including close replay
+    // or refusal without a corresponding command or successful `closed` result body.
+    expect(results.mock.calls.slice(resultStart)).toEqual([]);
+    expect(readCloseReceipts()).toEqual(closeReceiptsBefore);
+    expect(readHarnessConsumptions()).toEqual(consumptionsBefore);
     expect(readResident()).toEqual(before);
   } finally {
+    if (!existingResult) results.mockRestore();
     if (!existing) commands.mockRestore();
   }
 }
