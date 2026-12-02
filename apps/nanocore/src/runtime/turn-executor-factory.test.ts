@@ -11771,8 +11771,20 @@ describe('createConfiguredTurnExecutor', () => {
         expect(retained).toMatchObject({
           attachmentGeneration: storageBefore.attachmentGeneration,
           currentSandboxBindingRef: storageBefore.currentSandboxBindingRef,
-          currentWorkSlotRef: storageBefore.currentWorkSlotRef,
           targets: storageBefore.targets,
+        });
+        expect(
+          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            storageOwners.getWorkerStorageParticipant({ sqlite }, {
+              storageRef: retained.storageRef,
+              attachmentGeneration: retained.attachmentGeneration,
+              agentSessionId,
+            })
+          )
+        ).toMatchObject({
+          workspaceId: entry.workspaceId,
+          threadId: entry.threadId,
+          workSlotRef: retainedSession.retainedStorage!.workSlotRef,
         });
         expect(['attached', 'unknown']).toContain(retained.state);
         expect(coldStore.getAgentSession(agentSessionId)).toMatchObject({
@@ -23033,6 +23045,16 @@ describe('createConfiguredTurnExecutor', () => {
         if (result.kind !== 'queue') throw new Error('Expected a native scheduler queue entry.');
         return result.entry;
       };
+      const readParticipant = (
+        binding: NonNullable<ReturnType<typeof getWorkerStorageBinding>>,
+        agentSessionId: string
+      ) => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        storageOwners.getWorkerStorageParticipant({ sqlite }, {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          agentSessionId,
+        })
+      );
       let priorPackage: AgentEnvironmentPackage | undefined;
       let predecessor: ReturnType<FsStore['getAgentSession']> | undefined;
       let selected: ReturnType<typeof getWorkerStorageBinding> | undefined;
@@ -23353,10 +23375,14 @@ describe('createConfiguredTurnExecutor', () => {
                   storageRef: selected!.storageRef,
                   targets: selected!.targets,
                   attachmentGeneration: selected!.attachmentGeneration,
-                  currentWorkSlotRef: selected!.currentWorkSlotRef,
                   currentSandboxBindingRef: selected!.currentSandboxBindingRef,
                   state: deleteFails ? 'unknown' : 'attached',
                   revision: selected!.revision + Number(deleteFails),
+                });
+                expect(readParticipant(retained, predecessor!.id)).toMatchObject({
+                  workspaceId,
+                  threadId,
+                  workSlotRef: workerStorageDefaultWorkSlotRef(workspaceId, threadId),
                 });
                 expect(failedDeletes).toHaveLength(deleteFails ? 1 : 0);
                 expect(
@@ -23559,9 +23585,11 @@ describe('createConfiguredTurnExecutor', () => {
             priorPackage = admitted.pkg;
             predecessor = current;
             selected = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, current.retainedStorage!))!;
-            expect(selected).toMatchObject({
-              state: 'attached',
-              currentWorkSlotRef: workerStorageDefaultWorkSlotRef(workspaceId, threadId),
+            expect(selected).toMatchObject({ state: 'attached' });
+            expect(readParticipant(selected, agentSessionId)).toMatchObject({
+              workspaceId,
+              threadId,
+              workSlotRef: workerStorageDefaultWorkSlotRef(workspaceId, threadId),
             });
             choice = {
               kind: 'selected',
@@ -23703,7 +23731,11 @@ describe('createConfiguredTurnExecutor', () => {
                 attachmentGeneration: 1,
                 revision: 3,
               });
-              expect(reattached.currentWorkSlotRef).toBe(current.retainedStorage!.workSlotRef);
+              expect(readParticipant(reattached, agentSessionId)).toMatchObject({
+                workspaceId,
+                threadId: entry.threadId,
+                workSlotRef: current.retainedStorage!.workSlotRef,
+              });
               expect(reattached.targets.map(({ volumeRef }) => volumeRef)).not.toEqual(
                 selected!.targets.map(({ volumeRef }) => volumeRef)
               );
@@ -23713,7 +23745,11 @@ describe('createConfiguredTurnExecutor', () => {
                 storageRef: selected!.storageRef,
                 targets: selected!.targets,
                 attachmentGeneration: selected!.attachmentGeneration + 1,
-                currentWorkSlotRef: predecessor!.retainedStorage!.workSlotRef,
+              });
+              expect(readParticipant(reattached, agentSessionId)).toMatchObject({
+                workspaceId,
+                threadId: entry.threadId,
+                workSlotRef: predecessor!.retainedStorage!.workSlotRef,
               });
               expect(reattached.revision).toBeGreaterThan(released.revision);
             }
