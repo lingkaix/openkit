@@ -15962,7 +15962,7 @@ describe('createConfiguredTurnExecutor', () => {
           sqlite
             .prepare(
               `SELECT sandbox_binding_ref AS sandboxBindingRef,
-                      origin_physical_epoch AS originPhysicalEpoch, drain_state AS drainState
+                      origin_host_epoch_id AS originPhysicalEpoch, drain_state AS drainState
                FROM sandbox_runtime_records ORDER BY sandbox_runtime_id`
             )
             .all()
@@ -21170,7 +21170,7 @@ describe('createConfiguredTurnExecutor', () => {
                 .prepare(
                   `SELECT sandbox_runtime_id AS id, sandbox_binding_ref AS binding,
                       sandbox_compatibility_key AS compatibility, runtime_target_id AS target,
-                      origin_physical_epoch AS epoch
+                      origin_host_epoch_id AS epoch
                FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?`
                 )
                 .get(anchor.sandboxBindingRef)) as {
