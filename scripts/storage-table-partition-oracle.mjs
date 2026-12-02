@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Report-mode table-partition oracle.
+ * Repository gate for the table partition.
  *
  * Applies each signed owner journal to a fresh in-memory database and compares
- * application tables with Appendix A. Only a real sqlite_ prefix is metadata.
+ * application tables with the v0.2.0 owner partition.
  * Destination journals may include one <owner>_intents table. Kernel DDL fails
  * when a table, column, check, seed, index, or index predicate names discord,
- * guild, or a retired product predicate. A failing report still exits 0.
+ * guild, or a retired product predicate.
  */
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -14,6 +14,7 @@ import { evaluatePartition, formatPartition } from './lib/storage-fitness-oracle
 
 const USAGE = `Usage: node scripts/storage-table-partition-oracle.mjs [--root REPOSITORY]\n`;
 
+/** Prints the report and returns the gate exit code. */
 export function main(
   argv = process.argv.slice(2),
   stdout = process.stdout,
@@ -28,8 +29,9 @@ export function main(
     stderr.write(`${parsed.error}\n${USAGE}`);
     return 2;
   }
-  stdout.write(formatPartition(evaluatePartition(parsed.root)));
-  return 0;
+  const report = evaluatePartition(parsed.root);
+  stdout.write(formatPartition(report));
+  return report.verdict === 'PASS' ? 0 : 1;
 }
 
 function parseArgs(argv) {
