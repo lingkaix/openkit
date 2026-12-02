@@ -55,6 +55,7 @@ import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { controlStoreFor } from './control-store.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -461,7 +462,7 @@ it('admits typed canonical retirement once and returns its first actual ref afte
       },
     })
   ).rejects.toThrow('Incoming retirement claim changed before idle cleanup.');
-  for (const peerKind of ['unresolved', 'same-resident'] as const) {
+  for (const peerKind of ['unresolved', 'same-resident', 'contradictory-resident'] as const) {
     const peerSuffix = `canonical_retire_${peerKind}_peer`;
     const peerSuffixEntry = createSchedulerAdmissionEntry(coreDb, {
       backendId: 'nanohost',
@@ -480,9 +481,7 @@ it('admits typed canonical retirement once and returns its first actual ref afte
       now: () => new Date(Date.now() - 5_000).toISOString(),
     });
     const peerAgentSessionId =
-      peerKind === 'same-resident'
-        ? attempt.agentSessionId!
-        : testEntityId('as', `as_${peerSuffix}`);
+      peerKind === 'unresolved' ? testEntityId('as', `as_${peerSuffix}`) : attempt.agentSessionId!;
     recordTestExecutionAttempt(coreDb, {
       entry: peerSuffixEntry,
       attemptId: testEntityId('attempt', `lease_${peerSuffix}`),
@@ -501,7 +500,7 @@ it('admits typed canonical retirement once and returns its first actual ref afte
         ...identity,
         agentSessionId: peer.agentSessionId!,
         packageSnapshotId: peer.inputRef!,
-        backendSessionId: `nh-${'c'.repeat(16)}-${(peerKind === 'same-resident' ? '1' : '0').repeat(16)}`,
+        backendSessionId: `nh-${(peerKind === 'contradictory-resident' ? 'd' : 'c').repeat(16)}-${(peerKind === 'same-resident' ? '1' : '0').repeat(16)}`,
         stagingDirectoryRef: `canonical-retire-${peerKind}-peer-staging`,
       },
       lineage: { workspaceId: peer.workspaceId, threadId: peer.threadId, turnId: peer.turnId },
@@ -512,19 +511,28 @@ it('admits typed canonical retirement once and returns its first actual ref afte
     await expect(peerMaterialization).resolves.toMatchObject({ attemptId: peer.attemptId });
     // Neither an exact same-resident peer nor unresolved lineage permits retirement.
     expect(peer.bindingRef).not.toBe(original.sandboxBindingRef);
-    expect(
-      readAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const readPeer = () =>
+      readAdmittedTestNanoHostRefusing(coreDb, (sqlite) => {
         const owner = { sqlite };
         return readOriginalNanoHostPlacementForAttempt(
           owner,
           getWorkerBackendSession(owner, peer.attemptId)!,
           'retained'
         );
-      })
-    ).toEqual(peerKind === 'same-resident' ? original : null);
-    await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(
-      'Core idle cleanup resident is stale or has live work.'
-    );
+      });
+    if (peerKind === 'contradictory-resident') {
+      // The same participant survives, but the peer's resident correlation contradicts it.
+      // A raw attempt-binding lookup mistakes this conflict for an ordinary unresolved peer.
+      expect(readPeer).toThrow('Original NanoHost placement disagrees with its backend lineage.');
+      await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(
+        'Control database writer operation failed.'
+      );
+    } else {
+      expect(readPeer()).toEqual(peerKind === 'same-resident' ? original : null);
+      await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(
+        'Core idle cleanup resident is stale or has live work.'
+      );
+    }
     expect(
       hasIdleCleanupExecution(
         coreDb,

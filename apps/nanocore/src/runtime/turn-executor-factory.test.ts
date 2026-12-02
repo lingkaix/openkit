@@ -361,6 +361,7 @@ import {
 import {
   acceptWorkspaceBaseline,
   authorizeWorkspaceBaselineInitialization,
+  readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
 } from './workspace-snapshot-chain.js';
 
@@ -2498,6 +2499,34 @@ async function observeOriginalCreateReservation(
                     { ...anchor, backendKind: 'openshell' }, attemptId, 'sandbox.delete', input
                   );
                   expect(wasConsumed()).toBe(true);
+                  // Workspace uses distinct consume-step IDs. A second exact proof is ambiguous,
+                  // even when the original link, request, digest and writer control all match.
+                  const readLinked = journalOwners.readExecutionJournalLinkedInspections;
+                  const duplicates = vi
+                    .spyOn(journalOwners, 'readExecutionJournalLinkedInspections')
+                    .mockImplementation((workspace, ref) => {
+                      const linked = readLinked(workspace, ref);
+                      expect(linked).toHaveLength(1);
+                      const proof = linked[0]!;
+                      expect(proof.inspection.control.kind).toBe('consume-receipt');
+                      return [
+                        proof,
+                        {
+                          ...proof,
+                          inspection: {
+                            ...proof.inspection,
+                            ref: { ...proof.inspection.ref, stepId: randomUUID() },
+                          },
+                        },
+                      ];
+                    });
+                  try {
+                    expect(wasConsumed()).toBe(false);
+                    expect(duplicates).toHaveBeenCalledTimes(1);
+                  } finally {
+                    duplicates.mockRestore();
+                  }
+                  expect(wasConsumed()).toBe(true);
                 } else {
                   await expect(
                     backend.effect(
@@ -3540,6 +3569,7 @@ it('keeps attempt consumers on the participant placement reader', () => {
     'nanohost-session-dispatch.ts',
     'execution-reconciler.ts',
     'worker-governance-turn-executor.ts',
+    '../storage/core-journal-native.ts',
   ]) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8');
     expect(source, file).not.toContain('readNanoHostOriginalSandboxBinding');
@@ -3547,9 +3577,9 @@ it('keeps attempt consumers on the participant placement reader', () => {
   }
   const storage = readFileSync(new URL('../storage/core-journal-native.ts', import.meta.url), 'utf8');
   expect(storage).not.toMatch(/\bb\.sandbox_binding_ref\s+AS\s+bindingRef\b/iu);
-  expect(storage).not.toMatch(/readNanoHostOriginalSandboxBinding\(\s*nanoHost,\s*(?:peer|session)\./u);
   const native = readFileSync(new URL('nanohost-harness-records.ts', import.meta.url), 'utf8');
-  expect(native).not.toMatch(/readNanoHostOriginalSandboxBinding\(owner,\s*\w+\.sandboxBindingRef\)/);
+  // The declaration and its participant-tuple call may stay; no second internal caller may use it.
+  expect(native.match(/\breadNanoHostOriginalSandboxBinding\(/gu)).toHaveLength(2);
 });
 
 /** Sets up original Native ownership without requiring the separate bridge/import pairing. */
@@ -3558,8 +3588,18 @@ async function createHeldFactoryRouteFixture(label: string) {
   const target = await recordTestNativeRuntimeTarget(coreDb);
   const effects: NanoHostSessionEffectRequest[] = [];
   const sessionDispatch = createFactoryNanoHostDispatch(effects, {
-    async onExport() {
-      throw new Error('Fixture stops at the original export delivery.');
+    async onExport(request) {
+      if (request.input.purpose !== 'artifact-submission') {
+        throw new Error('Fixture stops at the original export delivery.');
+      }
+      const bytes = Buffer.from('Reused resident Artifact.');
+      const stagingPath = join(mkdtempSync(join(coreDb.dataRoot, 'reused-export-')), 'complete');
+      writeFileSync(stagingPath, bytes);
+      return {
+        stagingPath,
+        byteLength: bytes.length,
+        sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+      };
     },
   });
   const openBackend = () => {
@@ -3592,7 +3632,24 @@ async function createHeldFactoryRouteFixture(label: string) {
     agentSessionId: testEntityId('as', `held_routes_${label}`),
     turnId: testEntityId('tu', `held_routes_${label}`),
   };
-  const environmentPackage = await completeNanoHostPackage({ snapshotId: `held_${label}`, scope });
+  const environmentPackage = await completeNanoHostPackage({
+    snapshotId: `held_${label}`,
+    scope,
+    ...(label === 'same_session'
+      ? {
+          workspace: {
+            outputs: [
+              {
+                id: 'reused-output',
+                path: `${workerSessionInputPaths(scope.agentSessionId).root}/outputs`,
+                registerAsArtifacts: true,
+                retention: 'sync-on-turn-end',
+              },
+            ],
+          },
+        }
+      : {}),
+  });
   await authorizeNanoHostPackage(coreDb, environmentPackage);
   const attemptId = testEntityId('attempt', `held_routes_${label}`);
   const sandboxBindingRef = `held-binding:${attemptId}`;
@@ -3776,8 +3833,12 @@ it.each([
     const reusable = route === 'same session' || route === 'existing binding restore';
     const sameSession = reusable || unknownVolume;
     const reusedDigest = 'e'.repeat(64);
+    const outputRoot = `${workerSessionInputPaths(environmentPackage.scope.agentSessionId).root}/outputs`;
     const next = await completeNanoHostPackage({
       snapshotId: `next_held_${label}`,
+      ...(route === 'same session'
+        ? { workspace: { outputs: environmentPackage.workspace.outputs } }
+        : {}),
       scope: {
         ...environmentPackage.scope,
         agentSessionId: sameSession
@@ -3963,22 +4024,89 @@ it.each([
             expect(operation).toBe('session.inspect');
             return { state: 'open', cleanupState: 'clean', nativeHandleState: 'ready', nativeHandleDigest: reusedDigest };
           });
+          const baselineIdentity = {
+            workspaceId: next.scope.workspaceId,
+            agentSessionId: next.scope.agentSessionId,
+            threadId: next.scope.threadId,
+            turnId: next.scope.turnId,
+            packageSnapshotId: next.snapshotId,
+            collectionId: 'baseline',
+            sandboxId: storage.sandboxId,
+            storageRef: storage.storageRef,
+            scopeDigest: storage.scopeDigest,
+            attachmentGeneration: storage.attachmentGeneration,
+            workSlot: storage.contributors[0]!.workSlotRef,
+          };
           try {
-            authorizeWorkspaceBaselineInitialization(workspace, {
-              workspaceId: next.scope.workspaceId,
-              agentSessionId: next.scope.agentSessionId,
-              threadId: next.scope.threadId,
-              turnId: next.scope.turnId,
-              packageSnapshotId: next.snapshotId,
-              collectionId: 'baseline',
-              sandboxId: storage.sandboxId,
-              storageRef: storage.storageRef,
-              scopeDigest: storage.scopeDigest,
-              attachmentGeneration: storage.attachmentGeneration,
-              workSlot: storage.contributors[0]!.workSlotRef,
-            });
+            authorizeWorkspaceBaselineInitialization(workspace, baselineIdentity);
             await backend.prepareLaunch(result.value!, workspace);
             await backend.bindNativeHandleRecorder!(next.snapshotId, () => {});
+            // This fixture owns the resident, not Worker-control submission. Control only the
+            // separate live-lease and credential checks; keep public capture and its delivery real.
+            const artifactBackend = backend as WorkerGovernanceBackend & {
+              captureArtifact: WorkerArtifactCapture;
+              resolveLiveWorkerBinding(input: unknown): unknown;
+              transcriptCredentialCheckValues(...args: unknown[]): Promise<unknown>;
+            };
+            const live = vi.spyOn(artifactBackend, 'resolveLiveWorkerBinding').mockImplementation((input) => {
+              expect(input).toMatchObject({
+                lineage: { packageSnapshotId: next.snapshotId },
+                sandboxBindingRef: `incoming-binding:${attemptId}`,
+              });
+              return { status: 'accepted', attempt: { attemptId } };
+            });
+            const credentials = vi.spyOn(artifactBackend, 'transcriptCredentialCheckValues').mockResolvedValue({
+              sensitiveValues: [],
+              loopbackDigests: ['a'.repeat(64), 'b'.repeat(64)],
+              routeTokenHashes: {
+                workerControl: 'c'.repeat(64),
+                inference: 'd'.repeat(64),
+                capability: 'e'.repeat(64),
+              },
+            });
+            try {
+              const artifact = await artifactBackend.captureArtifact({
+                packageSnapshotId: next.snapshotId,
+                path: `${outputRoot}/report`,
+                requestId: randomUUID(),
+                maxByteLength: 1024,
+                workspaceDb: workspace,
+              });
+              try {
+                const chunks: Buffer[] = [];
+                for await (const chunk of artifact.source) chunks.push(Buffer.from(chunk));
+                expect(Buffer.concat(chunks).toString()).toBe('Reused resident Artifact.');
+              } finally {
+                await artifact.remove();
+              }
+            } finally {
+              credentials.mockRestore();
+              live.mockRestore();
+            }
+            await expect(backend.collectWorkspaceChanges(next.snapshotId, true)).resolves.toEqual([]);
+            const captures = effects.filter(({ kind, input }) => kind === 'workspace.collect' && input.mode === 'capture');
+            expect(captures).toHaveLength(1);
+            const capture = captures[0]!;
+            expect(capture.input).toMatchObject({
+              sandboxId: original.providerAddress,
+              storageRef: storage.storageRef,
+              workSlot: baselineIdentity.workSlot,
+              attachmentGeneration: storage.attachmentGeneration,
+            });
+            const reopened = openWorkspaceDb(coreDb.dataRoot, next.scope.workspaceId);
+            try {
+              const retained = { ...baselineIdentity, collectionId: String(capture.input.collectionId) };
+              expect(readWorkspaceCollection(reopened, retained)).toMatchObject({
+                identity: retained, result: { outcome: 'no_new_head' },
+              });
+              expect(() => readWorkspaceCollection(reopened, {
+                ...retained, sandboxId: original.providerAddress,
+              })).toThrow('Workspace collection identity conflicts with its committed receipt.');
+            } finally {
+              reopened.sqlite.close();
+            }
+            expect(effects.filter(({ kind, input }) => kind === 'file.export' && input.purpose === 'artifact-submission'))
+              .toEqual([expect.objectContaining({ input: expect.objectContaining({ sandboxId: original.providerAddress }) })]);
             await expect(backend.collectTranscript(next.snapshotId, true, workspace)).rejects.toThrow(
               'Fixture stops at the original export delivery.'
             );
