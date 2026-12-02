@@ -1160,7 +1160,7 @@ async function nativeImageBinding(
         ...target,
         freshEmpty: true,
         observedAt: now(),
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: testEntityId('hepoch', 'epoch-a'),
         predecessorFenced: true,
         ready: true,
       });

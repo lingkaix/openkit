@@ -3167,7 +3167,7 @@ async function fenceTestRecoveryEpoch(
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
-    physicalEpoch: 'b'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-b'),
   });
 }
 
@@ -4032,7 +4032,7 @@ async function createHeldHandoffFixture(
         predecessorFenced: true,
         ready: true,
         observedAt: '2026-07-05T00:01:01.000Z',
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: testEntityId('hepoch', 'epoch-b'),
       });
     if (fenced === true) await finishEpochFence();
   }
@@ -4580,7 +4580,7 @@ describe('scheduler restart recovery', () => {
         freshEmpty: true,
         identityId: 'identity-test',
         observedAt: sameCoordinatorReadyAt,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: testEntityId('hepoch', 'epoch-a'),
         predecessorFenced: true,
         ready: true,
         targetId: runtimeTargetId,
@@ -4661,7 +4661,7 @@ describe('scheduler restart recovery', () => {
           freshEmpty: true,
           identityId: 'identity-test',
           observedAt: successorObservedAt(offsetMs),
-          physicalEpoch: 'b'.repeat(64),
+          physicalEpoch: testEntityId('hepoch', 'epoch-b'),
           predecessorFenced: true,
           ready: true,
           targetId: runtimeTargetId,
@@ -4973,7 +4973,7 @@ describe('scheduler restart recovery', () => {
             targetId: allocated.targetId,
             freshEmpty: true,
             observedAt: '2026-10-08T04:30:38.000Z',
-            physicalEpoch: 'b'.repeat(64),
+            physicalEpoch: testEntityId('hepoch', 'epoch-b'),
             predecessorFenced: true,
             ready: true,
           });
@@ -5117,7 +5117,7 @@ describe('scheduler restart recovery', () => {
           targetId: allocated.targetId,
           freshEmpty: true,
           observedAt: '2026-10-08T04:30:02.000Z',
-          physicalEpoch: 'b'.repeat(64),
+          physicalEpoch: testEntityId('hepoch', 'epoch-b'),
           predecessorFenced: true,
           ready: true,
         });
@@ -8409,7 +8409,7 @@ describe('minimal scheduler reconnect contract', () => {
         targetId: differentGeneration.targetId,
         freshEmpty: true,
         observedAt: at('2026-07-05T00:01:03.000Z'),
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: testEntityId('hepoch', 'epoch-b'),
         predecessorFenced: true,
         ready: true,
       });
@@ -8442,7 +8442,7 @@ describe('minimal scheduler reconnect contract', () => {
         targetId: sameGeneration.targetId,
         freshEmpty: true,
         observedAt: at('2026-07-05T00:01:06.000Z'),
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: testEntityId('hepoch', 'epoch-a'),
         predecessorFenced: true,
         ready: true,
       });

@@ -209,7 +209,7 @@ async function fixture(
     identityId: 'fixture-identity',
     allocationAt: '2026-10-06T00:00:00.000Z',
     readyAt: '2026-10-06T00:00:00.000Z',
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-a'),
   });
   const controlGateway = createDefaultWorkerControlGateway(db, undefined, nanoHostStorage);
   const cleanupSession = vi.fn(async () => undefined);
@@ -832,7 +832,7 @@ describe('execution backend port through real Core coordination', () => {
         ...placement,
       });
       expect(allocated.connectionGeneration).toBeGreaterThan(connectionGeneration);
-      const newEpoch = 'b'.repeat(64);
+      const newEpoch = testEntityId('hepoch', 'epoch-b');
       expect(newEpoch).not.toBe(anchor.value.originPhysicalEpoch);
       const ready = await transitionTestNativeRuntimeTarget(f.db, {
         kind: 'ready',

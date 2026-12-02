@@ -22,6 +22,7 @@ import {
   reopenAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
 import { retainPreparedTestNanoHostSubmission } from './nanohost-worker-lease.js';
+import { recordTestNativeRuntimeTarget } from './native-environment.js';
 
 type AdmittedOwner = NonNullable<ReturnType<typeof currentAdmittedTestNanoHostOwner>>;
 type BackendSessionInput = Parameters<AdmittedOwner['backendSession']>[0];
@@ -101,7 +102,7 @@ export function readAdmittedTestNanoHostRefusing<Value>(
  * acknowledged Native launching anchor, as the configured Harness does after K8. The shared
  * submit fixture creates its own attempt; this one keeps the caller's preparation.
  */
-export function submitPreparedTestNanoHostLease(
+export async function submitPreparedTestNanoHostLease(
   coreDb: CoreDb,
   input: {
     readonly admission: CoreSchedulerQueueEntry;
@@ -116,11 +117,18 @@ export function submitPreparedTestNanoHostLease(
 ) {
   const { admission, attemptId, tokens, observedAt } = input;
   const targetId = `test-target-${admission.turnId}`;
+  const target = await recordTestNativeRuntimeTarget(coreDb, targetId, {
+    identityId: targetId,
+    allocationAt: observedAt,
+    readyAt: observedAt,
+  });
+  const { deploymentId, physicalEpoch } = target;
+  if (!target.ready || !physicalEpoch) throw new Error('Prepared fixture requires a ready target.');
   const { grant } = retainPreparedTestNanoHostSubmission(coreDb, {
     admission,
     attemptId,
     targetId,
-    generation: '1',
+    generation: String(target.connectionGeneration),
     observedAt,
   });
   if (!grant.deadline) throw new Error('Prepared fixture has no submitted grant.');
@@ -128,24 +136,8 @@ export function submitPreparedTestNanoHostLease(
   const { agentSessionId, inputRef, bindingRef } = attempt;
   if (!agentSessionId || !inputRef || !bindingRef)
     throw new Error('Prepared fixture requires its original coordinates.');
-  const deploymentId = 'test-worker-deployment';
-  const epoch = 'a'.repeat(64);
   const startupDeadline = nanoHostStartupDeadline({ createdAt: observedAt });
   mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-    sqlite
-      .prepare(`INSERT INTO nanohost_runtime_targets (
-        target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-        ready, fresh_empty, physical_epoch, observed_at, slot_count, last_fresh_ready_at
-      ) VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, 1, ?)`)
-      .run(
-        targetId,
-        targetId,
-        deploymentId,
-        Number(grant.generation),
-        epoch,
-        observedAt,
-        observedAt
-      );
     sqlite
       .prepare(`INSERT INTO worker_backend_sessions (
         attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
@@ -168,7 +160,7 @@ export function submitPreparedTestNanoHostLease(
         observedAt,
         observedAt,
         targetId,
-        epoch,
+        physicalEpoch,
         '{"imageRef":"registry.example/worker"}',
         bindingRef,
         canonicalJsonText({

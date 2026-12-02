@@ -211,7 +211,7 @@ const turnId = testEntityId('tu', 'admitted-native-recovery');
 const agentSessionId = testEntityId('as', 'admitted-native-recovery');
 const deploymentId = testEntityId('dep', 'admitted-native-recovery');
 const targetId = 'recovery-target';
-const physicalEpoch = 'a'.repeat(64);
+const physicalEpoch = testEntityId('hepoch', 'epoch-a');
 const processKeyHash = 'b'.repeat(43);
 const inputRef = 'admitted-recovery-package';
 const bindingRef = 'admitted-recovery-binding';
@@ -519,7 +519,7 @@ it('reopens the original recovery window, refuses changed process authority and 
     input: { ...reconnect.input, reconnectProcessKeyHash: processKeyHash },
   };
   await expect(f.send(exact)).rejects.toThrow('exact reconnect authority');
-  setTargetEpoch('f'.repeat(64));
+  setTargetEpoch(testEntityId('hepoch', 'epoch-f'));
   await expect(f.send(exact)).rejects.toThrow('exact reconnect authority');
   setTargetEpoch(physicalEpoch);
   await expect(f.send(reconnect)).rejects.toThrow('exact reconnect authority');
@@ -1547,7 +1547,7 @@ it('r1 refuses an absence proof for another backend before entering lifecycle cl
     kind: 'ready',
     observedAt: classifiedAt,
     connectionGeneration: 2,
-    physicalEpoch: 'b'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-b'),
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
@@ -1847,7 +1847,7 @@ it('joins the original orphan Audit after a lost acknowledgement and refuses cha
     kind: 'ready',
     observedAt: classifiedAt,
     connectionGeneration: 2,
-    physicalEpoch: 'b'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-b'),
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
@@ -3738,8 +3738,8 @@ it('compares the current Core Scheduler rows before purging the exact Native ass
   const idle = getWorkerStorageBinding(f.owner, { storageRef })!;
   const earlier = workerStorageSchedulerRows(core, storageRef, workspaceId);
   expect(earlier).toEqual([]);
-  const mark = () =>
-    f.send({
+  const mark = async () => {
+    const acknowledgement = await f.send({
       kind: 'storage-purge',
       dataRoot: root,
       input: {
@@ -3750,6 +3750,8 @@ it('compares the current Core Scheduler rows before purging the exact Native ass
         now: created,
       },
     });
+    return acknowledgement.binding;
+  };
   const entry = createSchedulerAdmissionEntry(core, {
     queueEntryId: 'after-purge-absence',
     backendId: 'nanohost',

@@ -1808,7 +1808,7 @@ describe('agent environment package resolver', () => {
       coreDb.sqlite
         .prepare('UPDATE scheduler_execution_attempts SET input_ref = ? WHERE turn_id = ?')
         .run(`aepsnap_${turn.id}_session_direct_1`, turn.id);
-      submitPreparedTestNanoHostLease(coreDb, {
+      await submitPreparedTestNanoHostLease(coreDb, {
         admission: requireSchedulerAdmissionEntry(coreDb, `queue_${turn.id}`),
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
         tokens: { control: 'c'.repeat(64), inference: 'd'.repeat(64), capability: 'e'.repeat(64) },

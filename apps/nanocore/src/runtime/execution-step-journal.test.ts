@@ -113,6 +113,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
+import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { createVaultReference, revokeVaultReference } from '../vault/vault-references.js';
@@ -1588,16 +1589,22 @@ describe('persisted execution journal contracts', () => {
       const { grant } = lease;
       // The original lease precedes this authenticated fresh Epoch. Its absence is a real
       // receipt input to the current Native writer, independently of the Core release fixture.
-      mutateAdmittedTestNanoHost(f.db, (sqlite) =>
-        sqlite
-          .prepare(`UPDATE nanohost_runtime_targets
-          SET connection_generation=connection_generation+1, physical_epoch=?
-          WHERE target_id=?`)
-          .run('f'.repeat(64), `test-target-${turnId}`)
-      );
-      const target = readAdmittedTestNanoHost(f.db, (sqlite) =>
+      const originalTarget = readAdmittedTestNanoHost(f.db, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, `test-target-${turnId}`)
-      )!;
+      );
+      if (!originalTarget) throw new Error('The original fixture RuntimeTarget is missing.');
+      const allocated = await transitionTestNativeRuntimeTargetFields('allocate', f.db, {
+        ...originalTarget,
+        observedAt,
+      });
+      const target = await transitionTestNativeRuntimeTargetFields('ready', f.db, {
+        ...allocated,
+        observedAt,
+        physicalEpoch: testEntityId('hepoch', 'epoch-f'),
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+      });
       const cleanup = async () => {
         for (const stage of [
           { kind: 'transition', toState: 'cleanup-pending', target },
@@ -1812,7 +1819,7 @@ describe('persisted execution journal contracts', () => {
       runtimeTargetId: 'first-submit-target',
       identityId: 'first-submit-identity',
       deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
       connectionGeneration: 1,
     };
     const target = {
@@ -2040,7 +2047,11 @@ describe('persisted execution journal contracts', () => {
         identityId: 'fixture-selected-target',
         deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
       };
-      const target = { ...identity, connectionGeneration: 1, physicalEpoch: 'c'.repeat(64) };
+      const target = {
+        ...identity,
+        connectionGeneration: 1,
+        physicalEpoch: testEntityId('hepoch', 'epoch-c'),
+      };
       const admit = async (selectedTarget: typeof target) => {
         const observedAt = new Date().toISOString();
         await expect(
@@ -3083,7 +3094,7 @@ describe('persisted execution journal contracts', () => {
       identityId: 'materialization-identity',
       deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
       connectionGeneration: 1,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
     };
     const { connectionGeneration: _generation, physicalEpoch: _epoch, ...targetIdentity } = target;
     await native.transition({ ...targetIdentity, kind: 'allocate', observedAt: startedAt });
@@ -3278,7 +3289,7 @@ describe('persisted execution journal contracts', () => {
         targetId: 'original-orphan-target',
         identityId: 'original-orphan-identity',
         deploymentId: 'fixture-deployment',
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: testEntityId('hepoch', 'epoch-b'),
         connectionGeneration: 1,
       },
       observationHash: `sha256:${'d'.repeat(64)}`,

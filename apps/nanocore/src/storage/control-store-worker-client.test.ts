@@ -88,6 +88,7 @@ import {
 } from '../scheduler-records.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
@@ -1421,7 +1422,7 @@ const nanoHostReady = {
   predecessorFenced: true,
   ready: true,
   freshEmpty: true,
-  physicalEpoch: 'a'.repeat(64),
+  physicalEpoch: testEntityId('hepoch', 'epoch-a'),
 } as const;
 const nanoHostPlacement = {
   deploymentId: nanoHostTarget.deploymentId,
@@ -2908,7 +2909,7 @@ describe('admitted NanoHost owner worker', () => {
     const successorReady = await prepareNanoHostTarget(reopened.value, {
       ...nanoHostReady,
       connectionGeneration: 2,
-      physicalEpoch: 'c'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-c'),
     });
     await expect(
       reopened.value.transitionRuntimeTarget(kernel, successorReady)

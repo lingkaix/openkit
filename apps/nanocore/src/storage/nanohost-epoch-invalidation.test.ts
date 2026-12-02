@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it, vi } from 'vitest';
+import { testEntityId } from '../test-support/entity-ids.js';
 import type { ControlKernelStore } from './control-kernel-port.js';
 import {
   fenceNanoHostEpochBeforeSuccessor,
@@ -25,7 +26,7 @@ import { type StorageResult, storageRequestId } from './storage-owner.js';
 
 const target = {
   runtimeTargetId: 'fixture-target',
-  physicalEpoch: 'b'.repeat(64),
+  physicalEpoch: testEntityId('hepoch', 'epoch-b'),
   holderReceiptIds: ['holder-a', 'holder-b'],
 };
 const generation = '8';
@@ -351,7 +352,7 @@ describe('native no-Turn epoch fence', () => {
           const transition = original => transitionNanoHostRuntimeTarget(store, kernel, original);
           const makeReady = generation => ({
             ...allocation, kind: 'ready', connectionGeneration: generation, predecessorFenced: true,
-            ready: true, freshEmpty: true, physicalEpoch: 'e'.repeat(64),
+            ready: true, freshEmpty: true, physicalEpoch: workerData.successorPhysicalEpoch,
           });
           const reopen = () => {
             db.close();
@@ -575,6 +576,7 @@ describe('native no-Turn epoch fence', () => {
             placement,
             intent,
             receipt,
+            successorPhysicalEpoch: testEntityId('hepoch', 'epoch-e'),
             sqlite: require.resolve('better-sqlite3'),
             fenceModule: new URL(
               '../../dist/storage/nanohost-epoch-invalidation-native.js',

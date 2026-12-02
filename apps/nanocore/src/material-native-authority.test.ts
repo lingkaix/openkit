@@ -67,6 +67,7 @@ import {
   openAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from './test-support/agent-environment.js';
+import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { transitionTestNativeRuntimeTargetFields } from './test-support/native-environment.js';
@@ -593,7 +594,7 @@ async function preparedMaterial(
     ...target,
     freshEmpty: true,
     observedAt: timestamp,
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-a'),
     predecessorFenced: true,
     ready: true,
   });

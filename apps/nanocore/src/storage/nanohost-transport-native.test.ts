@@ -42,6 +42,7 @@ import {
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -790,13 +791,13 @@ describe('NanoHost native credential ownership', () => {
       predecessorFenced: true,
       ready: true,
       freshEmpty: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
       observedAt: new Date().toISOString(),
     });
     expect(ready).toMatchObject({
       connectionGeneration: 1,
       ready: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
     });
     expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toEqual(ready);
     expect(allocatePosts()).toBe(1);
@@ -871,7 +872,7 @@ describe('NanoHost native credential ownership', () => {
       predecessorFenced: true,
       ready: true,
       freshEmpty: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
       observedAt: new Date().toISOString(),
     });
     arm(f, 5);
@@ -2231,7 +2232,7 @@ it.each(['before close preparation', 'after close preparation'] as const)(
   async (successorAt) => {
     const { writer, f, admission, commands, releaseAllocation, waitForClose } =
       await disconnectedAllocation();
-    const physicalEpoch = 'b'.repeat(64);
+    const physicalEpoch = testEntityId('hepoch', 'epoch-b');
     const successor = {
       connectionGeneration: 2,
       ready: true,
