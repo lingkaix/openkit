@@ -520,11 +520,13 @@ async fn invalid_rebuild_clock_keeps_prior_roots_and_marker() {
 /// A 400-second Core outage spans three bounded process attempts without a permanent refusal.
 #[test]
 fn startup_core_outage_across_three_processes_recovers_after_400_seconds() {
+    use crate::openshell_client::tests::ProviderTlsFixture;
+
     let outage_clock = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (_root, marker, gateway, mut host, listener, identity, physical_epoch, deadline) =
+    let (_root, marker, gateway, mut host, listener, identity, expected_readiness, deadline) =
         outage_clock.block_on(async {
             let root = FixtureRoot::new();
             let state = root.0.join("state");
@@ -542,7 +544,20 @@ fn startup_core_outage_across_three_processes_recovers_after_400_seconds() {
             // TCP retries and deadlines. Keep the final synthetic wall time in the past
             // so the unmodified real readiness measurement still sees a valid interval.
             let (mut recovered, _) = EpochCoordinator::collection_fixture(&root.0.join("process-2"));
-            let gateway = crate::tests::bind_session_fixture_provider(&mut recovered).await;
+            let tls = ProviderTlsFixture::new();
+            let gateway = tls.receiver("provider-readiness", None).await;
+            let workspace = "default";
+            let mut provider = tls.provider(workspace);
+            tls.connect(&mut provider, &gateway).await.unwrap();
+            recovered.fixture_bound_gateway(provider);
+            // Check the full wire object against the fixture identities, not the wire encoder.
+            let expected_readiness = serde_json::json!({
+                "physicalEpoch": recovered.physical_epoch(),
+                "providerGatewayRef": tls.gateway_ref,
+                "providerWorkspace": workspace,
+                "providerMappingVersion": 1,
+                "createPrincipalRef": tls.principal_ref,
+            });
             let mut recovered = Some(recovered);
             let wall_start = SystemTime::now() - Duration::from_secs(400);
             tokio::time::pause();
@@ -567,7 +582,6 @@ fn startup_core_outage_across_three_processes_recovers_after_400_seconds() {
                     EpochCoordinator::collection_fixture(&root.0.join(format!("process-{attempt}"))).0
                 };
                 coordinator.fixture_invalidation_reports(&root.0);
-                let physical_epoch = coordinator.physical_epoch().to_owned();
                 let identity = inputs.selection_context.identity_id.clone();
                 let mut host = Box::pin(crate::run_sessions(inputs, coordinator, fence, deadline));
                 if attempt < 2 {
@@ -605,7 +619,7 @@ fn startup_core_outage_across_three_processes_recovers_after_400_seconds() {
                     host,
                     listener,
                     identity,
-                    physical_epoch,
+                    expected_readiness,
                     std::time::Instant::now() + remaining,
                 );
             }
@@ -638,9 +652,7 @@ fn startup_core_outage_across_three_processes_recovers_after_400_seconds() {
                     result = &mut host => panic!("Host ended before fresh readiness: {}", result.unwrap_err()),
                     ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
                 };
-                assert_eq!(ready["physicalEpoch"], physical_epoch);
-                assert_eq!(ready["providerWorkspace"], "default");
-                assert_eq!(ready["providerMappingVersion"], 1);
+                assert_eq!(ready, expected_readiness);
                 assert!(std::time::Instant::now() <= deadline);
                 assert!(!marker.exists());
                 peer.abort();
