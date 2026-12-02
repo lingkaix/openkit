@@ -8940,9 +8940,15 @@ describe('createConfiguredTurnExecutor', () => {
           const prepareFault = vi.spyOn(backend, 'prepareLaunch').mockImplementation(async () => {
             faultEffects = native.effects.length;
             if (fault === 'pre-submit-stale-generation') {
-              mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(`UPDATE worker_storage_bindings
-                SET attachment_generation=attachment_generation+1 WHERE current_agent_session_id=?`)
-                .run(resident.id));
+              const retained = resident.retainedStorage;
+              if (!retained) throw new Error('Stale-generation fixture requires retained storage.');
+              // RAW-SQL(corruption): Violate the exact generation pinned by the resident attempt.
+              const updated = mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
+                .prepare(`UPDATE worker_storage_bindings
+                  SET attachment_generation=attachment_generation+1
+                  WHERE storage_ref=? AND attachment_generation=?`)
+                .run(retained.storageRef, retained.attachmentGeneration));
+              if (updated.changes !== 1) throw new Error('Stale-generation fixture did not change its binding.');
             }
             throw refusal;
           });
