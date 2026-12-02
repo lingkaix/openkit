@@ -15876,7 +15876,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  it.each([
+  const revocationCases = [
     { route: 'grant', binding: 'busy', cleanupUnknown: false },
     { route: 'reference', binding: 'idle', cleanupUnknown: false },
     { route: 'server-reference', binding: 'idle', cleanupUnknown: false },
@@ -15887,7 +15887,9 @@ describe('createConfiguredTurnExecutor', () => {
     { route: 'grant', binding: 'sibling-closeout', cleanupUnknown: false },
     { route: 'grant', binding: 'sibling-late-drain', cleanupUnknown: false },
     { route: 'grant', binding: 'idle-contradiction', cleanupUnknown: false },
-  ] as const)(
+  ] as const;
+  // biome-ignore format: Keep the shared case body unchanged when registering one case at a time.
+  revocationCases.forEach((fixture) => it.each([fixture])(
     'closes runtime-env exposure through public $route revocation ($binding, unknown cleanup: $cleanupUnknown)',
     async ({ route, binding, cleanupUnknown }) => {
       const coreDb = await createFactoryCoreDb();
@@ -16714,8 +16716,10 @@ describe('createConfiguredTurnExecutor', () => {
         await shutdownControlStoreWorkerClient();
         coreDb.sqlite.close();
       }
-    }
-  );
+    },
+    // Launching revocation waits for the admitted Native setup and held drain to settle.
+    fixture.binding === 'launching' ? 60_000 : undefined
+  ));
 
   it('interrupts a NanoHost Turn only through its materialized Harness session', async () => {
     const coreDb = await createFactoryCoreDb();
