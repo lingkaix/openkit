@@ -284,4 +284,43 @@ describe('boot phase runner', () => {
       reasons: [degraded, informational],
     });
   });
+
+  it('keeps the highest severity and all reasons across successive storage phases', async () => {
+    const rebuilt = { code: 'storage.index-rebuilt', message: 'Rebuilt one index.', blocks: [] };
+    const failed = { code: 'storage.failed', message: 'Storage failed.', blocks: ['product_work'] };
+    const degraded = {
+      code: 'storage.communication_unavailable',
+      message: 'Communication storage is unavailable.',
+      blocks: [],
+    };
+    const result = await runBootPhases({
+      bootId: 'boot_storage_reasons',
+      phases: [
+        {
+          name: 'migrations',
+          subsystem: 'storage',
+          critical: true,
+          run: () => ({ status: 'ok', reasons: [rebuilt] }),
+        },
+        {
+          name: 'storage-check',
+          subsystem: 'storage',
+          critical: false,
+          run: () => ({ status: 'failed', reason: failed }),
+        },
+        {
+          name: 'communication-admission',
+          subsystem: 'storage',
+          critical: false,
+          run: () => ({ status: 'degraded', reason: degraded }),
+        },
+      ],
+    });
+
+    expect(result.readiness.subsystems.storage).toEqual({
+      state: 'failed',
+      reasons: [rebuilt, failed, degraded],
+    });
+    expect(result.readiness.acceptingProductWork).toBe(false);
+  });
 });
