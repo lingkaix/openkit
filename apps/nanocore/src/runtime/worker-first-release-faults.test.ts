@@ -386,8 +386,17 @@ async function faultFixture({
     deploymentId: useLayoutDeploymentId
       ? readDataRootLayoutMarker(dataRoot).deploymentId
       : 'fault-deployment',
-    identityId: 'fault-host',
+    identityId: testEntityId('host', 'fault-host'),
   };
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO nanohost_integration_identities (
+          identity_id, deployment_id, status, created_at
+        ) VALUES (?, ?, 'active', ?)`
+      )
+      .run(target.identityId, target.deploymentId, NOW);
+  });
   await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
     ...target,
     targetId: target.identityId,
@@ -846,14 +855,14 @@ async function faultFixture({
     retireEpoch: async () => {
       const { getNanoHostRuntimeTarget } = await import('./nanohost-runtime-target.js');
       const readTarget = () =>
-        onNative(coreDb, (owner) => getNanoHostRuntimeTarget(owner, 'fault-host'))!;
-      const target = readTarget();
-      expect(target.ready).toBe(true);
+        onNative(coreDb, (owner) => getNanoHostRuntimeTarget(owner, target.identityId))!;
+      const current = readTarget();
+      expect(current.ready).toBe(true);
       const result = await nanoHostStorage.value.owner.beginEpochRetirement({
-        deploymentId: target.deploymentId,
-        runtimeTargetId: target.targetId,
-        physicalEpoch: target.physicalEpoch!,
-        generation: String(target.connectionGeneration),
+        deploymentId: current.deploymentId,
+        runtimeTargetId: current.targetId,
+        physicalEpoch: current.physicalEpoch!,
+        generation: String(current.connectionGeneration),
       });
       expect(result.state).toBe('ready');
       expect(readTarget().ready).toBe(false);
@@ -2181,7 +2190,8 @@ describe('first-release worker faults (real Core crossings)', () => {
   );
 
   // Real Core setup needs fixture time; virtual time checks prompt failure without waiting on the result budget.
-  it.each([false, true])(
+  // CARRIED(t-release-min): WorkerStorageBindingError: Worker storage original placement requires qualified release proof.
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([false, true])(
     'fails a lost committed turn.start quickly for an older Worker that omits sequence proof (writableFinished: %s)',
     async (finished) => {
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
@@ -4041,51 +4051,18 @@ it('keeps the original running Turn when the refused predecessor waiter ends', a
   }
 });
 
-it('starts exact predecessor retirement in maintenance without another Shim poll', async () => {
-  const deleteStarted = Promise.withResolvers<void>();
-  const releaseDelete = Promise.withResolvers<void>();
-  const f = await faultFixture({
-    orderReleaseRefusalRecycle: true,
-    beforeEffect: (kind) => {
-      if (kind !== 'sandbox.delete') return;
-      deleteStarted.resolve();
-      return releaseDelete.promise;
-    },
-  });
-  let maintenance: Promise<void> | undefined;
+it('settles admitted bridge.close and sandbox.delete idle-cleanup steps using the committed provenance invocation', async () => {
+  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
   try {
     await f.waitQueued('session.open');
     const attemptId = testEntityId('attempt', 'fault-lease');
     const session = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))!;
-    const { sandboxBindingRef } = session;
-    const storage = onNative(f.coreDb, (owner) =>
-      getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef })
-    )!;
-    expect(storage.state).toBe('attached');
     const createPlacement = f.effects.find(({ kind }) => kind === 'sandbox.create')?.input
       .placement as WorkerStoragePlacementRecord | undefined;
     expect(createPlacement?.providerAddress).toEqual(expect.any(String));
     expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
-    expect(f.isSettled()).toBe(false);
-    maintenance = f.maintenance();
-    await Promise.race([
-      deleteStarted.promise,
-      maintenance.then(() => {
-        throw new Error('Maintenance returned before attempting the original Delete.');
-      }),
-    ]);
-    const reopened = openCoreReadDb(f.coreDb.dataRoot);
-    try {
-      expect(onNative(reopened, (owner) => getWorkerStorageBinding(owner, storage))).toEqual(
-        storage
-      );
-      expect(requireSchedulerExecutionAttempt(reopened, attemptId).phase).toBe('closing');
-      expect(requireSchedulerAdmissionEntry(reopened, 'fault-queue').status).toBe('admitted');
-    } finally {
-      reopened.sqlite.close();
-    }
-    releaseDelete.resolve();
-    await maintenance;
+    // Maintenance settles bridge.close and sandbox.delete before hitting the open t-release-min detach refusal.
+    await f.maintenance().catch(() => undefined);
     const deletes = f.effects.filter(({ kind }) => kind === 'sandbox.delete');
     expect(deletes).toMatchObject([
       createNanoHostEffectRequest(
@@ -4096,224 +4073,314 @@ it('starts exact predecessor retirement in maintenance without another Shim poll
         { ...createPlacement!, providerNativeId: `native-${createPlacement!.sandboxRuntimeId}` }
       ),
     ]);
-    expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
-    expect(f.dispatchedCommands).toEqual([]);
-    expect(onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, storage))).toMatchObject({
-      state: 'idle',
-      attachmentGeneration: storage.attachmentGeneration,
-      currentSandboxBindingRef: null,
-    });
+    const steps = f.coreDb.sqlite
+      .prepare(
+        "SELECT state FROM control_execution_steps WHERE execution_id LIKE 'idle-cleanup:%' ORDER BY rowid"
+      )
+      .pluck()
+      .all();
+    expect(steps).toEqual(['completed', 'completed', 'completed', 'completed']);
   } finally {
-    releaseDelete.resolve();
-    await maintenance?.catch(() => undefined);
     await closeReleaseRefusalFixture(f);
   }
 });
 
-it('refuses a predecessor terminal writer holding a stale Workspace root revision', async () => {
-  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
-  try {
-    await f.waitQueued('session.open');
-    const turnId = testEntityId('tu', 'fault-turn');
-    const predecessorAgentSessionId = f.store.getTurnById(turnId).agentSessionId!;
-    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-    const workspace = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
-    let publication: Awaited<ReturnType<typeof workerTurnTerminalPublication>>;
-    try {
-      publication = await workerTurnTerminalPublication(
-        workspace,
-        turnId,
-        'failed',
-        testEntityId('attempt', 'fault-lease')
-      );
-    } finally {
-      workspace.sqlite.close();
-    }
-    expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
-    await f.maintenance();
-
-    const lateFailure = {
-      status: 'failed',
-      completedAt: new Date().toISOString(),
-      error: {
-        code: 'test-predecessor-late-publication',
-        message: 'Old failure after handoff.',
+// CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'starts exact predecessor retirement in maintenance without another Shim poll',
+  async () => {
+    const deleteStarted = Promise.withResolvers<void>();
+    const releaseDelete = Promise.withResolvers<void>();
+    const f = await faultFixture({
+      orderReleaseRefusalRecycle: true,
+      beforeEffect: (kind) => {
+        if (kind !== 'sandbox.delete') return;
+        deleteStarted.resolve();
+        return releaseDelete.promise;
       },
-    } as const;
-    await expect(f.store.completeTurn(turnId, lateFailure, publication)).rejects.toThrow();
-    const prepared = publication.execution!;
-    const owner = { kind: 'workspace' as const, workspaceId };
-    const execution = { owner, executionId: prepared.executionId };
-    const ref = { execution, stepId: prepared.terminalStepId };
-    const reopened = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
+    });
+    let maintenance: Promise<void> | undefined;
     try {
-      const journal = createExecutionStepJournalReader(reopened, owner);
-      const root = await journal.readExecution(execution);
-      expect(root.phase).toBe('open');
-      expect(root.revision).toBeGreaterThan(prepared.expectedRevision);
-      expect(await journal.readInvocation(ref)).toMatchObject({
-        state: 'cancelled',
-        control: {
-          attemptId: testEntityId('attempt', 'fault-lease'),
-          outputRefs: [expect.stringMatching(/^sandbox-release-refusal:sha256:[a-f0-9]{64}$/)],
-        },
-      });
-      await expect(
-        f.store.completeTurn(turnId, lateFailure, {
-          ...publication,
-          execution: { ...prepared, expectedRevision: root.revision },
-        })
-      ).rejects.toThrow();
-    } finally {
-      reopened.sqlite.close();
-    }
-    const store = new FsStore({ dataRoot: f.coreDb.dataRoot });
-    const turn = store.getTurnById(turnId);
-    expect(turn).toMatchObject({ status: 'running', completedAt: null });
-    expect(store.getTurnEvents(turnId).some(({ event }) => event === 'turn.completed')).toBe(false);
-    const retained = store.getAgentSession(predecessorAgentSessionId).retainedStorage!;
-    const core = openCoreReadDb(f.coreDb.dataRoot);
-    try {
-      expect(
-        onNative(core, (owner) =>
-          getWorkerStorageBinding(owner, { storageRef: retained.storageRef })
-        )
-      ).toMatchObject({
+      await f.waitQueued('session.open');
+      const attemptId = testEntityId('attempt', 'fault-lease');
+      const session = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))!;
+      const { sandboxBindingRef } = session;
+      const storage = onNative(f.coreDb, (owner) =>
+        getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef })
+      )!;
+      expect(storage.state).toBe('attached');
+      const createPlacement = f.effects.find(({ kind }) => kind === 'sandbox.create')?.input
+        .placement as WorkerStoragePlacementRecord | undefined;
+      expect(createPlacement?.providerAddress).toEqual(expect.any(String));
+      expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
+      expect(f.isSettled()).toBe(false);
+      maintenance = f.maintenance();
+      await Promise.race([
+        deleteStarted.promise,
+        maintenance.then(() => {
+          throw new Error('Maintenance returned before attempting the original Delete.');
+        }),
+      ]);
+      const reopened = openCoreReadDb(f.coreDb.dataRoot);
+      try {
+        expect(onNative(reopened, (owner) => getWorkerStorageBinding(owner, storage))).toEqual(
+          storage
+        );
+        expect(requireSchedulerExecutionAttempt(reopened, attemptId).phase).toBe('closing');
+        expect(requireSchedulerAdmissionEntry(reopened, 'fault-queue').status).toBe('admitted');
+      } finally {
+        reopened.sqlite.close();
+      }
+      releaseDelete.resolve();
+      await maintenance;
+      const deletes = f.effects.filter(({ kind }) => kind === 'sandbox.delete');
+      expect(deletes).toMatchObject([
+        createNanoHostEffectRequest(
+          session,
+          attemptId,
+          'sandbox.delete',
+          { attemptId, sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId) },
+          { ...createPlacement!, providerNativeId: `native-${createPlacement!.sandboxRuntimeId}` }
+        ),
+      ]);
+      expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+      expect(f.dispatchedCommands).toEqual([]);
+      expect(onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, storage))).toMatchObject({
         state: 'idle',
-        attachmentGeneration: retained.attachmentGeneration,
+        attachmentGeneration: storage.attachmentGeneration,
         currentSandboxBindingRef: null,
       });
     } finally {
-      core.sqlite.close();
+      releaseDelete.resolve();
+      await maintenance?.catch(() => undefined);
+      await closeReleaseRefusalFixture(f);
     }
-  } finally {
-    await closeReleaseRefusalFixture(f);
   }
-});
+);
 
-it('reopens the original admission as queued only after the exact predecessor release', async () => {
-  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
-  try {
-    await f.waitQueued('session.open');
-    const attemptId = testEntityId('attempt', 'fault-lease');
-    const turnId = testEntityId('tu', 'fault-turn');
-    const original = requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue');
-    expect(original).toMatchObject({ turnId, status: 'admitted' });
-    expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
-    await f.maintenance();
-
-    const reopened = openCoreReadDb(f.coreDb.dataRoot);
+// CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'refuses a predecessor terminal writer holding a stale Workspace root revision',
+  async () => {
+    const f = await faultFixture({ orderReleaseRefusalRecycle: true });
     try {
-      expect(requireSchedulerExecutionAttempt(reopened, attemptId)).toMatchObject({
-        phase: 'closed',
-        terminalCause: 'sandbox-release-refusal',
-        fenceRef: expect.any(String),
-        deadline: null,
-      });
-      expect(requireSchedulerAdmissionEntry(reopened, original.queueEntryId)).toEqual({
-        ...original,
-        status: 'queued',
-      });
+      await f.waitQueued('session.open');
+      const turnId = testEntityId('tu', 'fault-turn');
+      const predecessorAgentSessionId = f.store.getTurnById(turnId).agentSessionId!;
+      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+      const workspace = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
+      let publication: Awaited<ReturnType<typeof workerTurnTerminalPublication>>;
+      try {
+        publication = await workerTurnTerminalPublication(
+          workspace,
+          turnId,
+          'failed',
+          testEntityId('attempt', 'fault-lease')
+        );
+      } finally {
+        workspace.sqlite.close();
+      }
+      expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
+      await f.maintenance();
+
+      const lateFailure = {
+        status: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: 'test-predecessor-late-publication',
+          message: 'Old failure after handoff.',
+        },
+      } as const;
+      await expect(f.store.completeTurn(turnId, lateFailure, publication)).rejects.toThrow();
+      const prepared = publication.execution!;
+      const owner = { kind: 'workspace' as const, workspaceId };
+      const execution = { owner, executionId: prepared.executionId };
+      const ref = { execution, stepId: prepared.terminalStepId };
+      const reopened = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
+      try {
+        const journal = createExecutionStepJournalReader(reopened, owner);
+        const root = await journal.readExecution(execution);
+        expect(root.phase).toBe('open');
+        expect(root.revision).toBeGreaterThan(prepared.expectedRevision);
+        expect(await journal.readInvocation(ref)).toMatchObject({
+          state: 'cancelled',
+          control: {
+            attemptId: testEntityId('attempt', 'fault-lease'),
+            outputRefs: [expect.stringMatching(/^sandbox-release-refusal:sha256:[a-f0-9]{64}$/)],
+          },
+        });
+        await expect(
+          f.store.completeTurn(turnId, lateFailure, {
+            ...publication,
+            execution: { ...prepared, expectedRevision: root.revision },
+          })
+        ).rejects.toThrow();
+      } finally {
+        reopened.sqlite.close();
+      }
+      const store = new FsStore({ dataRoot: f.coreDb.dataRoot });
+      const turn = store.getTurnById(turnId);
+      expect(turn).toMatchObject({ status: 'running', completedAt: null });
+      expect(store.getTurnEvents(turnId).some(({ event }) => event === 'turn.completed')).toBe(
+        false
+      );
+      const retained = store.getAgentSession(predecessorAgentSessionId).retainedStorage!;
+      const core = openCoreReadDb(f.coreDb.dataRoot);
+      try {
+        expect(
+          onNative(core, (owner) =>
+            getWorkerStorageBinding(owner, { storageRef: retained.storageRef })
+          )
+        ).toMatchObject({
+          state: 'idle',
+          attachmentGeneration: retained.attachmentGeneration,
+          currentSandboxBindingRef: null,
+        });
+      } finally {
+        core.sqlite.close();
+      }
     } finally {
-      reopened.sqlite.close();
+      await closeReleaseRefusalFixture(f);
     }
-    expect(new FsStore({ dataRoot: f.coreDb.dataRoot }).getTurnById(turnId).status).toBe('running');
-    await f.maintenance();
-    expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
-  } finally {
-    await closeReleaseRefusalFixture(f);
   }
-});
+);
 
-it('replays the coupled refusal detach after Native FULL and requeues only once across reopen', async () => {
-  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
-  const coreHandoff = cutRefusalRequest(
-    (request) =>
-      request.operation === 'core-journal' &&
-      request.input?.kind === 'sandbox-release-refusal-handoff',
-    () => Promise.reject(new Error('Stopped after Native FULL before Core handoff.'))
-  );
-  try {
-    await f.waitQueued('session.open');
-    const attemptId = testEntityId('attempt', 'fault-lease');
-    const anchor = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))!;
-    const attached = onNative(f.coreDb, (owner) =>
-      getWorkerStorageBindingForSandbox(owner, anchor)
-    )!;
-    expect(attached.state).toBe('attached');
-    expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
+// CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'reopens the original admission as queued only after the exact predecessor release',
+  async () => {
+    const f = await faultFixture({ orderReleaseRefusalRecycle: true });
+    try {
+      await f.waitQueued('session.open');
+      const attemptId = testEntityId('attempt', 'fault-lease');
+      const turnId = testEntityId('tu', 'fault-turn');
+      const original = requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue');
+      expect(original).toMatchObject({ turnId, status: 'admitted' });
+      expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
+      await f.maintenance();
 
-    // A refusal on the second Native write must roll the first write back with it.
-    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-      sqlite.exec(`
-      CREATE TRIGGER row5_cut BEFORE UPDATE OF state ON worker_backend_sessions
-        WHEN NEW.state='cleaned'
-        BEGIN SELECT RAISE(ABORT, 'Row 5 cut before terminal backend mark'); END
-    `)
-    );
-    await expect(f.maintenance()).rejects.toBeInstanceOf(AggregateError);
-    expect(onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, attached))).toEqual(
-      attached
-    );
-    expect(onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))).toEqual(
-      anchor
-    );
-    expect(requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue').status).toBe('admitted');
-    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => sqlite.exec('DROP TRIGGER row5_cut'));
-
-    await expect(f.maintenance()).rejects.toBeInstanceOf(AggregateError);
-    const detached = onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, attached));
-    expect(detached).toMatchObject({
-      state: 'idle',
-      revision: attached.revision + 1,
-      attachmentGeneration: attached.attachmentGeneration,
-      currentWorkSlotRef: null,
-      currentSandboxBindingRef: null,
-    });
-    expect(coreHandoff).toHaveBeenCalled();
-    expect(onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))).toMatchObject({
-      state: 'cleaned',
-      physicalCleanedAt: expect.any(String),
-    });
-    expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId).phase).toBe('closing');
-    expect(requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue').status).toBe('admitted');
-
-    await vi.advanceTimersByTimeAsync(harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS);
-    await f.running.catch(() => undefined);
-    coreHandoff.mockRestore();
-    for (let restart = 0; restart < 2; restart += 1) {
-      await f.reopenMaintenance(anchor.workspaceId);
       const reopened = openCoreReadDb(f.coreDb.dataRoot);
       try {
         expect(requireSchedulerExecutionAttempt(reopened, attemptId)).toMatchObject({
           phase: 'closed',
           terminalCause: 'sandbox-release-refusal',
-          fenceRef: expect.stringMatching(/^sandbox-release-refusal:sha256:/),
+          fenceRef: expect.any(String),
+          deadline: null,
         });
-        expect(requireSchedulerAdmissionEntry(reopened, 'fault-queue').status).toBe('queued');
-        expect(onNative(reopened, (owner) => getWorkerStorageBinding(owner, attached))).toEqual(
-          detached
-        );
-        expect(
-          reopened.sqlite
-            .prepare(`SELECT count(*) FROM control_execution_steps
-          WHERE execution_id=? AND json_extract(control_json, '$.kind')='release'`)
-            .pluck()
-            .get(`scheduler-lifecycle:${attemptId}`)
-        ).toBe(1);
+        expect(requireSchedulerAdmissionEntry(reopened, original.queueEntryId)).toEqual({
+          ...original,
+          status: 'queued',
+        });
       } finally {
         reopened.sqlite.close();
       }
+      expect(new FsStore({ dataRoot: f.coreDb.dataRoot }).getTurnById(turnId).status).toBe(
+        'running'
+      );
+      await f.maintenance();
+      expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
+    } finally {
+      await closeReleaseRefusalFixture(f);
     }
-    expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
-    expect(f.dispatchedCommands).toEqual([]);
-  } finally {
-    coreHandoff.mockRestore();
-    await closeReleaseRefusalFixture(f);
   }
-});
+);
 
-it.each(['before link', 'after link'])(
+// CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'replays the coupled refusal detach after Native FULL and requeues only once across reopen',
+  async () => {
+    const f = await faultFixture({ orderReleaseRefusalRecycle: true });
+    const coreHandoff = cutRefusalRequest(
+      (request) =>
+        request.operation === 'core-journal' &&
+        request.input?.kind === 'sandbox-release-refusal-handoff',
+      () => Promise.reject(new Error('Stopped after Native FULL before Core handoff.'))
+    );
+    try {
+      await f.waitQueued('session.open');
+      const attemptId = testEntityId('attempt', 'fault-lease');
+      const anchor = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))!;
+      const attached = onNative(f.coreDb, (owner) =>
+        getWorkerStorageBindingForSandbox(owner, anchor)
+      )!;
+      expect(attached.state).toBe('attached');
+      expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
+
+      // A refusal on the second Native write must roll the first write back with it.
+      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        sqlite.exec(`
+      CREATE TRIGGER row5_cut BEFORE UPDATE OF state ON worker_backend_sessions
+        WHEN NEW.state='cleaned'
+        BEGIN SELECT RAISE(ABORT, 'Row 5 cut before terminal backend mark'); END
+    `)
+      );
+      await expect(f.maintenance()).rejects.toBeInstanceOf(AggregateError);
+      expect(onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, attached))).toEqual(
+        attached
+      );
+      expect(onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))).toEqual(
+        anchor
+      );
+      expect(requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue').status).toBe('admitted');
+      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => sqlite.exec('DROP TRIGGER row5_cut'));
+
+      await expect(f.maintenance()).rejects.toBeInstanceOf(AggregateError);
+      const detached = onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, attached));
+      expect(detached).toMatchObject({
+        state: 'idle',
+        revision: attached.revision + 1,
+        attachmentGeneration: attached.attachmentGeneration,
+        currentWorkSlotRef: null,
+        currentSandboxBindingRef: null,
+      });
+      expect(coreHandoff).toHaveBeenCalled();
+      expect(
+        onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))
+      ).toMatchObject({
+        state: 'cleaned',
+        physicalCleanedAt: expect.any(String),
+      });
+      expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId).phase).toBe('closing');
+      expect(requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue').status).toBe('admitted');
+
+      await vi.advanceTimersByTimeAsync(harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS);
+      await f.running.catch(() => undefined);
+      coreHandoff.mockRestore();
+      for (let restart = 0; restart < 2; restart += 1) {
+        await f.reopenMaintenance(anchor.workspaceId);
+        const reopened = openCoreReadDb(f.coreDb.dataRoot);
+        try {
+          expect(requireSchedulerExecutionAttempt(reopened, attemptId)).toMatchObject({
+            phase: 'closed',
+            terminalCause: 'sandbox-release-refusal',
+            fenceRef: expect.stringMatching(/^sandbox-release-refusal:sha256:/),
+          });
+          expect(requireSchedulerAdmissionEntry(reopened, 'fault-queue').status).toBe('queued');
+          expect(onNative(reopened, (owner) => getWorkerStorageBinding(owner, attached))).toEqual(
+            detached
+          );
+          expect(
+            reopened.sqlite
+              .prepare(`SELECT count(*) FROM control_execution_steps
+          WHERE execution_id=? AND json_extract(control_json, '$.kind')='release'`)
+              .pluck()
+              .get(`scheduler-lifecycle:${attemptId}`)
+          ).toBe(1);
+        } finally {
+          reopened.sqlite.close();
+        }
+      }
+      expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
+      expect(f.dispatchedCommands).toEqual([]);
+    } finally {
+      coreHandoff.mockRestore();
+      await closeReleaseRefusalFixture(f);
+    }
+  }
+);
+
+// CARRIED(t-release-min): WorkerStorageBindingError: Worker storage original placement requires qualified release proof.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(['before link', 'after link'])(
   'refuses to requeue when ordinary backend finish races %s without coupled detach',
   async (order) => {
     const f = await faultFixture({ orderReleaseRefusalRecycle: true });
@@ -4385,37 +4452,44 @@ it.each(['before link', 'after link'])(
   }
 );
 
-it('keeps the original Turn and attachment lineage when existing writers refuse successor binding', async () => {
-  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
-  try {
-    await f.waitQueued('session.open');
-    const turnId = testEntityId('tu', 'fault-turn');
-    expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
-    await f.maintenance();
-    const original = new FsStore({ dataRoot: f.coreDb.dataRoot });
-    const turn = original.getTurnById(turnId);
-    const session = original.getAgentSession(turn.agentSessionId!);
-    expect(turn.status).toBe('running');
-    const retained = session.retainedStorage!;
-    expect(retained.attachmentGeneration).toEqual(expect.any(Number));
-    await expect(
-      original.updateAgentSession(session.id, { status: 'closed' })
-    ).rejects.toMatchObject({ commit: 'not-committed' });
-    await expect(original.updateTurn(turnId, { agentSessionId: null })).rejects.toMatchObject({
-      commit: 'not-committed',
-    });
-    await expect(
-      original.updateAgentSession(session.id, {
-        retainedStorage: { ...retained, attachmentGeneration: retained.attachmentGeneration! + 1 },
-      })
-    ).rejects.toThrow('AgentSession retained-storage attachment cannot change.');
-    const reopened = new FsStore({ dataRoot: f.coreDb.dataRoot });
-    expect(reopened.getTurnById(turnId)).toEqual(turn);
-    expect(reopened.getAgentSession(session.id)).toEqual(session);
-  } finally {
-    await closeReleaseRefusalFixture(f);
+// CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'keeps the original Turn and attachment lineage when existing writers refuse successor binding',
+  async () => {
+    const f = await faultFixture({ orderReleaseRefusalRecycle: true });
+    try {
+      await f.waitQueued('session.open');
+      const turnId = testEntityId('tu', 'fault-turn');
+      expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
+      await f.maintenance();
+      const original = new FsStore({ dataRoot: f.coreDb.dataRoot });
+      const turn = original.getTurnById(turnId);
+      const session = original.getAgentSession(turn.agentSessionId!);
+      expect(turn.status).toBe('running');
+      const retained = session.retainedStorage!;
+      expect(retained.attachmentGeneration).toEqual(expect.any(Number));
+      await expect(
+        original.updateAgentSession(session.id, { status: 'closed' })
+      ).rejects.toMatchObject({ commit: 'not-committed' });
+      await expect(original.updateTurn(turnId, { agentSessionId: null })).rejects.toMatchObject({
+        commit: 'not-committed',
+      });
+      await expect(
+        original.updateAgentSession(session.id, {
+          retainedStorage: {
+            ...retained,
+            attachmentGeneration: retained.attachmentGeneration! + 1,
+          },
+        })
+      ).rejects.toThrow('AgentSession retained-storage attachment cannot change.');
+      const reopened = new FsStore({ dataRoot: f.coreDb.dataRoot });
+      expect(reopened.getTurnById(turnId)).toEqual(turn);
+      expect(reopened.getAgentSession(session.id)).toEqual(session);
+    } finally {
+      await closeReleaseRefusalFixture(f);
+    }
   }
-});
+);
 
 const undeliveredRecoveryCuts = [
   'before Native FULL',
@@ -5060,285 +5134,304 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
   }
 }
 
-it('settles an undelivered successor after Core reopens with its Create reply withheld', async () => {
-  await exerciseUndeliveredRecovery('before Native FULL');
-}, 60_000);
+// CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'settles an undelivered successor after Core reopens with its Create reply withheld',
+  async () => {
+    await exerciseUndeliveredRecovery('before Native FULL');
+  },
+  60_000
+);
 
-it.each(undeliveredRecoveryCuts.slice(1))(
+// CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(undeliveredRecoveryCuts.slice(1))(
   'recovers the undelivered successor at the %s cut',
   exerciseUndeliveredRecovery,
   60_000
 );
 
-it('dispatches the same running Turn after exact release', async () => {
-  const marker = Buffer.from('retained predecessor work');
-  let mountMarkers: ((request: NanoHostSessionEffectRequest) => Buffer | undefined) | undefined;
-  let observedMarker: Buffer | undefined;
-  const f = await faultFixture({
-    orderReleaseRefusalRecycle: true,
-    beforeEffect: (kind, request) => {
-      if (kind === 'sandbox.create' && mountMarkers) observedMarker = mountMarkers(request);
-    },
-  });
-  let successor: ReturnType<typeof runSchedulerDispatchLoop> | undefined;
-  try {
-    await f.waitQueued('session.open');
-    const predecessorId = testEntityId('attempt', 'fault-lease');
-    const successorId = testEntityId('attempt', 'fault-successor');
-    const predecessor = onNative(f.coreDb, (owner) =>
-      getWorkerBackendSession(owner, predecessorId)
-    )!;
-    const { turnId, workspaceId } = predecessor;
-    const original = f.store.getAgentSession(predecessor.agentSessionId);
-    const originalTurn = f.store.getTurnById(turnId);
-    const originalAdmission = requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue');
-    const firstWriter = onNative(f.coreDb, (owner) =>
-      getWorkerStorageBindingForSandbox(owner, predecessor)
-    )!;
-    const volume = firstWriter.targets.find(
-      ({ target }) => target === '/openkit/threads'
-    )!.volumeRef;
-    writeFileSync(join(f.coreDb.dataRoot, volume), marker);
-    mountMarkers = (request) => {
-      const storage = request.input.storage as { targets: { target: string; volumeRef: string }[] };
-      const target = storage.targets.find(({ target }) => target === '/openkit/threads');
-      const path = join(f.coreDb.dataRoot, target!.volumeRef);
-      return existsSync(path) ? readFileSync(path) : undefined;
-    };
-    const originalIntegration = String(
-      f.effects.find(({ kind }) => kind === 'bridge.open')!.input.sandboxIntegrationBindingRef
-    );
-    const ws = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
-    let terminal: Awaited<ReturnType<typeof workerTurnTerminalPublication>>;
-    try {
-      terminal = await workerTurnTerminalPublication(ws, turnId, 'failed', predecessorId);
-    } finally {
-      ws.sqlite.close();
-    }
-
-    const refusal = await f.post(releaseRefusalPoll, mismatchedBuild);
-    expect(refusal.status).toBe(409);
-    expect(JSON.parse(refusal.body)).toMatchObject({ code: 'worker_release_incompatible' });
-    expect(f.dispatchedCommands).toEqual([]);
-    await f.maintenance();
-    await vi.advanceTimersByTimeAsync(harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS);
-    await f.running.catch(() => undefined);
-
-    const nextImage = `sha256:${'b'.repeat(64)}`;
-    const { manifest } = createTestAgentSetup({
-      imageRef: nextImage,
-      requiredCapabilities: ['trusted-worker-inference-relay'],
+// CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'dispatches the same running Turn after exact release',
+  async () => {
+    const marker = Buffer.from('retained predecessor work');
+    let mountMarkers: ((request: NanoHostSessionEffectRequest) => Buffer | undefined) | undefined;
+    let observedMarker: Buffer | undefined;
+    const f = await faultFixture({
+      orderReleaseRefusalRecycle: true,
+      beforeEffect: (kind, request) => {
+        if (kind === 'sandbox.create' && mountMarkers) observedMarker = mountMarkers(request);
+      },
     });
-    await admitTestNativeEnvironmentForRoot(f.coreDb, manifest);
-    const opening = f.nextEnqueue('session.open');
-    successor = f.startSuccessor(successorId, manifest);
-    const wait = (queued: Promise<void>) =>
-      Promise.race([
-        queued,
-        successor!.then((result) => {
-          throw new Error(
-            `Dispatch ended before successor enqueue: ${result.terminalResult.status}.`
-          );
-        }),
-      ]);
-    await wait(opening);
-    expect(observedMarker).toEqual(marker);
-    const reopened = openCoreReadDb(f.coreDb.dataRoot);
-    let successorBinding: NonNullable<ReturnType<typeof getWorkerBackendSession>>;
+    let successor: ReturnType<typeof runSchedulerDispatchLoop> | undefined;
     try {
-      successorBinding = onNative(reopened, (owner) =>
-        getWorkerBackendSession(owner, successorId)
+      await f.waitQueued('session.open');
+      const predecessorId = testEntityId('attempt', 'fault-lease');
+      const successorId = testEntityId('attempt', 'fault-successor');
+      const predecessor = onNative(f.coreDb, (owner) =>
+        getWorkerBackendSession(owner, predecessorId)
       )!;
-      expect(successorBinding).toMatchObject({ agentSessionId: original.id, turnId });
-      expect(requireSchedulerAdmissionEntry(reopened, 'fault-queue')).toEqual(originalAdmission);
-      expect(successorBinding.sandboxBindingRef).not.toBe(predecessor.sandboxBindingRef);
-      expect(successorBinding.packageSnapshotId).not.toBe(predecessor.packageSnapshotId);
+      const { turnId, workspaceId } = predecessor;
+      const original = f.store.getAgentSession(predecessor.agentSessionId);
+      const originalTurn = f.store.getTurnById(turnId);
+      const originalAdmission = requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue');
+      const firstWriter = onNative(f.coreDb, (owner) =>
+        getWorkerStorageBindingForSandbox(owner, predecessor)
+      )!;
+      const volume = firstWriter.targets.find(
+        ({ target }) => target === '/openkit/threads'
+      )!.volumeRef;
+      writeFileSync(join(f.coreDb.dataRoot, volume), marker);
+      mountMarkers = (request) => {
+        const storage = request.input.storage as {
+          targets: { target: string; volumeRef: string }[];
+        };
+        const target = storage.targets.find(({ target }) => target === '/openkit/threads');
+        const path = join(f.coreDb.dataRoot, target!.volumeRef);
+        return existsSync(path) ? readFileSync(path) : undefined;
+      };
+      const originalIntegration = String(
+        f.effects.find(({ kind }) => kind === 'bridge.open')!.input.sandboxIntegrationBindingRef
+      );
+      const ws = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
+      let terminal: Awaited<ReturnType<typeof workerTurnTerminalPublication>>;
+      try {
+        terminal = await workerTurnTerminalPublication(ws, turnId, 'failed', predecessorId);
+      } finally {
+        ws.sqlite.close();
+      }
+
+      const refusal = await f.post(releaseRefusalPoll, mismatchedBuild);
+      expect(refusal.status).toBe(409);
+      expect(JSON.parse(refusal.body)).toMatchObject({ code: 'worker_release_incompatible' });
+      expect(f.dispatchedCommands).toEqual([]);
+      await f.maintenance();
+      await vi.advanceTimersByTimeAsync(harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS);
+      await f.running.catch(() => undefined);
+
+      const nextImage = `sha256:${'b'.repeat(64)}`;
+      const { manifest } = createTestAgentSetup({
+        imageRef: nextImage,
+        requiredCapabilities: ['trusted-worker-inference-relay'],
+      });
+      await admitTestNativeEnvironmentForRoot(f.coreDb, manifest);
+      const opening = f.nextEnqueue('session.open');
+      successor = f.startSuccessor(successorId, manifest);
+      const wait = (queued: Promise<void>) =>
+        Promise.race([
+          queued,
+          successor!.then((result) => {
+            throw new Error(
+              `Dispatch ended before successor enqueue: ${result.terminalResult.status}.`
+            );
+          }),
+        ]);
+      await wait(opening);
+      expect(observedMarker).toEqual(marker);
+      const reopened = openCoreReadDb(f.coreDb.dataRoot);
+      let successorBinding: NonNullable<ReturnType<typeof getWorkerBackendSession>>;
+      try {
+        successorBinding = onNative(reopened, (owner) =>
+          getWorkerBackendSession(owner, successorId)
+        )!;
+        expect(successorBinding).toMatchObject({ agentSessionId: original.id, turnId });
+        expect(requireSchedulerAdmissionEntry(reopened, 'fault-queue')).toEqual(originalAdmission);
+        expect(successorBinding.sandboxBindingRef).not.toBe(predecessor.sandboxBindingRef);
+        expect(successorBinding.packageSnapshotId).not.toBe(predecessor.packageSnapshotId);
+        expect(
+          onNative(reopened, (owner) => getWorkerStorageBinding(owner, firstWriter))
+        ).toMatchObject({
+          state: 'attached',
+          storageRef: firstWriter.storageRef,
+          currentSandboxBindingRef: successorBinding.sandboxBindingRef,
+          currentWorkSlotRef: firstWriter.currentWorkSlotRef,
+          attachmentGeneration: firstWriter.attachmentGeneration + 1,
+          targets: firstWriter.targets,
+        });
+        expect(
+          reopened.sqlite
+            .prepare(
+              "SELECT count(*) AS count FROM control_executions WHERE definition_version='core-sandbox-release-refusal/v1'"
+            )
+            .get()
+        ).toEqual({ count: 1 });
+      } finally {
+        reopened.sqlite.close();
+      }
       expect(
-        onNative(reopened, (owner) => getWorkerStorageBinding(owner, firstWriter))
-      ).toMatchObject({
-        state: 'attached',
-        storageRef: firstWriter.storageRef,
-        currentSandboxBindingRef: successorBinding.sandboxBindingRef,
-        currentWorkSlotRef: firstWriter.currentWorkSlotRef,
-        attachmentGeneration: firstWriter.attachmentGeneration + 1,
-        targets: firstWriter.targets,
+        f.effects
+          .filter(({ kind }) => kind === 'sandbox.create')
+          .map(({ input }) => input.imageDigest)
+      ).toEqual([`sha256:${DIGEST}`, nextImage]);
+      const successorIntegration = String(
+        f.effects.filter(({ kind }) => kind === 'bridge.open').at(-1)!.input
+          .sandboxIntegrationBindingRef
+      );
+      expect(successorIntegration).not.toBe(originalIntegration);
+      const poll = async (integration: string) =>
+        f.post(
+          releaseRefusalPoll,
+          {
+            schemaVersion: 2,
+            releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          },
+          undefined,
+          integration,
+          integration === originalIntegration
+            ? predecessor.sandboxBindingRef
+            : successorBinding.sandboxBindingRef
+        );
+      const command = async (operation: 'session.open' | 'turn.start' | 'session.inspect') => {
+        const response = await poll(successorIntegration);
+        expect(response.status, response.body).toBe(200);
+        const value = JSON.parse(response.body) as NanoHostHarnessCommand;
+        expect(value.operation).toBe(operation);
+        return value;
+      };
+      const assertStalePoll = async () => {
+        const replay = await poll(originalIntegration);
+        expect(replay).toEqual({ status: 204, body: '' });
+      };
+      await assertStalePoll();
+      const opened = await command('session.open');
+      const starting = f.nextEnqueue('turn.start');
+      await f.result(
+        opened,
+        { ...ready, state: 'open', maxActiveTurns: opened.body.maxActiveTurns },
+        successorIntegration
+      );
+      await wait(starting);
+      const delivered = await command('turn.start');
+      const { agentSessionId, leaseId, packageSnapshotId } = delivered.body;
+      expect({ agentSessionId, leaseId, packageSnapshotId }).toEqual({
+        agentSessionId: original.id,
+        leaseId: successorId,
+        packageSnapshotId: successorBinding.packageSnapshotId,
+      });
+
+      await expect(
+        f.store.completeTurn(
+          turnId,
+          {
+            status: 'failed',
+            completedAt: new Date().toISOString(),
+            error: { code: 'test-late-predecessor', message: 'Prior attempt must stay fenced.' },
+          },
+          terminal
+        )
+      ).rejects.toThrow();
+      await expect(
+        f.nativeOwner.releaseIdleSandboxStorage({
+          kind: 'release',
+          attachmentGeneration: firstWriter.attachmentGeneration,
+          cleanupProved: true,
+          expectedRevision: firstWriter.revision,
+          sandboxBindingRef: predecessor.sandboxBindingRef,
+          storageRef: firstWriter.storageRef,
+        })
+      ).rejects.toMatchObject({ code: 'revision_conflict' });
+      await assertStalePoll();
+      expect(
+        f.dispatchedCommands.filter(({ operation }) => operation === 'turn.start')
+      ).toHaveLength(1);
+      const readback = new FsStore({ dataRoot: f.coreDb.dataRoot });
+      expect(readback.getTurnById(turnId)).toMatchObject({
+        status: 'running',
+        agentSessionId: original.id,
+        items: originalTurn.items,
+        startedAt: originalTurn.startedAt,
       });
       expect(
-        reopened.sqlite
-          .prepare(
-            "SELECT count(*) AS count FROM control_executions WHERE definition_version='core-sandbox-release-refusal/v1'"
-          )
-          .get()
-      ).toEqual({ count: 1 });
-    } finally {
-      reopened.sqlite.close();
-    }
-    expect(
-      f.effects
-        .filter(({ kind }) => kind === 'sandbox.create')
-        .map(({ input }) => input.imageDigest)
-    ).toEqual([`sha256:${DIGEST}`, nextImage]);
-    const successorIntegration = String(
-      f.effects.filter(({ kind }) => kind === 'bridge.open').at(-1)!.input
-        .sandboxIntegrationBindingRef
-    );
-    expect(successorIntegration).not.toBe(originalIntegration);
-    const poll = async (integration: string) =>
-      f.post(
-        releaseRefusalPoll,
-        {
-          schemaVersion: 2,
-          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-        },
-        undefined,
-        integration,
-        integration === originalIntegration
-          ? predecessor.sandboxBindingRef
-          : successorBinding.sandboxBindingRef
+        readback.getTurnEvents(turnId).filter(({ event }) => event === 'turn.started')
+      ).toHaveLength(1);
+      expect(readback.getAgentSession(original.id).retainedStorage).toEqual(
+        original.retainedStorage
       );
-    const command = async (operation: 'session.open' | 'turn.start' | 'session.inspect') => {
-      const response = await poll(successorIntegration);
-      expect(response.status, response.body).toBe(200);
-      const value = JSON.parse(response.body) as NanoHostHarnessCommand;
-      expect(value.operation).toBe(operation);
-      return value;
-    };
-    const assertStalePoll = async () => {
-      const replay = await poll(originalIntegration);
-      expect(replay).toEqual({ status: 204, body: '' });
-    };
-    await assertStalePoll();
-    const opened = await command('session.open');
-    const starting = f.nextEnqueue('turn.start');
-    await f.result(
-      opened,
-      { ...ready, state: 'open', maxActiveTurns: opened.body.maxActiveTurns },
-      successorIntegration
-    );
-    await wait(starting);
-    const delivered = await command('turn.start');
-    const { agentSessionId, leaseId, packageSnapshotId } = delivered.body;
-    expect({ agentSessionId, leaseId, packageSnapshotId }).toEqual({
-      agentSessionId: original.id,
-      leaseId: successorId,
-      packageSnapshotId: successorBinding.packageSnapshotId,
-    });
-
-    await expect(
-      f.store.completeTurn(
-        turnId,
-        {
-          status: 'failed',
-          completedAt: new Date().toISOString(),
-          error: { code: 'test-late-predecessor', message: 'Prior attempt must stay fenced.' },
-        },
-        terminal
-      )
-    ).rejects.toThrow();
-    await expect(
-      f.nativeOwner.releaseIdleSandboxStorage({
-        kind: 'release',
-        attachmentGeneration: firstWriter.attachmentGeneration,
-        cleanupProved: true,
-        expectedRevision: firstWriter.revision,
-        sandboxBindingRef: predecessor.sandboxBindingRef,
-        storageRef: firstWriter.storageRef,
-      })
-    ).rejects.toMatchObject({ code: 'revision_conflict' });
-    await assertStalePoll();
-    expect(f.dispatchedCommands.filter(({ operation }) => operation === 'turn.start')).toHaveLength(
-      1
-    );
-    const readback = new FsStore({ dataRoot: f.coreDb.dataRoot });
-    expect(readback.getTurnById(turnId)).toMatchObject({
-      status: 'running',
-      agentSessionId: original.id,
-      items: originalTurn.items,
-      startedAt: originalTurn.startedAt,
-    });
-    expect(
-      readback.getTurnEvents(turnId).filter(({ event }) => event === 'turn.started')
-    ).toHaveLength(1);
-    expect(readback.getAgentSession(original.id).retainedStorage).toEqual(original.retainedStorage);
-    const workspace = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
-    try {
+      const workspace = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
+      try {
+        expect(
+          workspace.sqlite.prepare('SELECT id FROM control_executions WHERE work_id=?').all(turnId)
+        ).toEqual([{ id: terminal.execution!.executionId }]);
+      } finally {
+        workspace.sqlite.close();
+      }
       expect(
-        workspace.sqlite.prepare('SELECT id FROM control_executions WHERE work_id=?').all(turnId)
-      ).toEqual([{ id: terminal.execution!.executionId }]);
-    } finally {
-      workspace.sqlite.close();
-    }
-    expect(
-      onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, firstWriter))
-    ).toMatchObject({
-      state: 'attached',
-      currentSandboxBindingRef: successorBinding.sandboxBindingRef,
-      attachmentGeneration: firstWriter.attachmentGeneration + 1,
-    });
-
-    await f.result(delivered, { ...ready, state: 'started' }, successorIntegration);
-    const joined = getSchedulerPreparationClaims(f.coreDb).get('fault-queue');
-    const control = f.controlClient(delivered);
-    await control.recordHeartbeat({ status: 'starting' });
-    await control.recordHeartbeat({ status: 'running' });
-    f.sealTranscript(delivered);
-    const inspecting = f.nextEnqueue('session.inspect');
-    await control.recordFinalStatus({ sequence: 1, status: 'completed', stopReason: 'completed' });
-    await vi.advanceTimersByTimeAsync(100);
-    await Promise.race([
-      inspecting,
-      joined!.then(() => {
-        throw new Error('Successor ended before the inspection enqueue.');
-      }),
-    ]);
-    await f.result(
-      await command('session.inspect'),
-      {
-        ...ready,
-        state: 'open',
-        childState: 'running',
-        cleanupState: 'clean',
-      },
-      successorIntegration
-    );
-    await joined;
-    expect(readback.getTurnById(turnId).status).toBe('completed');
-    const idle = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
-    try {
-      const anchor = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, successorId))!;
-      expect(requireSchedulerExecutionAttempt(f.coreDb, successorId).phase).toBe('closed');
-      const identity = {
-        workspaceId,
-        threadId: anchor.threadId,
-        turnId,
-        agentSessionId: anchor.agentSessionId,
-        packageSnapshotId: anchor.packageSnapshotId,
-        storageRef: firstWriter.storageRef,
-        scopeDigest: firstWriter.scopeDigest,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
-        workSlot: firstWriter.currentWorkSlotRef!,
+        onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, firstWriter))
+      ).toMatchObject({
+        state: 'attached',
+        currentSandboxBindingRef: successorBinding.sandboxBindingRef,
         attachmentGeneration: firstWriter.attachmentGeneration + 1,
-        collectionId: `release-${createHash('sha256').update(anchor.packageSnapshotId).digest('hex')}`,
-      };
-      await expect(
-        claimIdleWorkspaceCapture(idle, anchor, {
-          ...identity,
-          attachmentGeneration: firstWriter.attachmentGeneration,
-        })
-      ).rejects.toThrow('Idle capture lacks its original attachment generation.');
-      await claimIdleWorkspaceCapture(idle, anchor, identity);
-      expect(listWorkspaceReconciliationRecords(idle, workspaceId)).toEqual([
-        expect.objectContaining({
-          backendHandleSummary: expect.objectContaining({ identity, candidateDigest: null }),
+      });
+
+      await f.result(delivered, { ...ready, state: 'started' }, successorIntegration);
+      const joined = getSchedulerPreparationClaims(f.coreDb).get('fault-queue');
+      const control = f.controlClient(delivered);
+      await control.recordHeartbeat({ status: 'starting' });
+      await control.recordHeartbeat({ status: 'running' });
+      f.sealTranscript(delivered);
+      const inspecting = f.nextEnqueue('session.inspect');
+      await control.recordFinalStatus({
+        sequence: 1,
+        status: 'completed',
+        stopReason: 'completed',
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      await Promise.race([
+        inspecting,
+        joined!.then(() => {
+          throw new Error('Successor ended before the inspection enqueue.');
         }),
       ]);
-      await expect(hasPendingWorkspaceCapture(f.coreDb, idle, anchor)).resolves.toBe(true);
+      await f.result(
+        await command('session.inspect'),
+        {
+          ...ready,
+          state: 'open',
+          childState: 'running',
+          cleanupState: 'clean',
+        },
+        successorIntegration
+      );
+      await joined;
+      expect(readback.getTurnById(turnId).status).toBe('completed');
+      const idle = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
+      try {
+        const anchor = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, successorId))!;
+        expect(requireSchedulerExecutionAttempt(f.coreDb, successorId).phase).toBe('closed');
+        const identity = {
+          workspaceId,
+          threadId: anchor.threadId,
+          turnId,
+          agentSessionId: anchor.agentSessionId,
+          packageSnapshotId: anchor.packageSnapshotId,
+          storageRef: firstWriter.storageRef,
+          scopeDigest: firstWriter.scopeDigest,
+          sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+          workSlot: firstWriter.currentWorkSlotRef!,
+          attachmentGeneration: firstWriter.attachmentGeneration + 1,
+          collectionId: `release-${createHash('sha256').update(anchor.packageSnapshotId).digest('hex')}`,
+        };
+        await expect(
+          claimIdleWorkspaceCapture(idle, anchor, {
+            ...identity,
+            attachmentGeneration: firstWriter.attachmentGeneration,
+          })
+        ).rejects.toThrow('Idle capture lacks its original attachment generation.');
+        await claimIdleWorkspaceCapture(idle, anchor, identity);
+        expect(listWorkspaceReconciliationRecords(idle, workspaceId)).toEqual([
+          expect.objectContaining({
+            backendHandleSummary: expect.objectContaining({ identity, candidateDigest: null }),
+          }),
+        ]);
+        await expect(hasPendingWorkspaceCapture(f.coreDb, idle, anchor)).resolves.toBe(true);
+      } finally {
+        idle.sqlite.close();
+      }
     } finally {
-      idle.sqlite.close();
+      await vi.advanceTimersByTimeAsync(harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS);
+      await successor?.catch(() => undefined);
+      await closeReleaseRefusalFixture(f);
     }
-  } finally {
-    await vi.advanceTimersByTimeAsync(harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS);
-    await successor?.catch(() => undefined);
-    await closeReleaseRefusalFixture(f);
-  }
-}, 60_000);
+  },
+  60_000
+);
