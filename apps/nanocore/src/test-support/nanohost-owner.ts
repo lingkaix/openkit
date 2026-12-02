@@ -19,6 +19,7 @@ import {
   getWorkerStoragePlacement,
   prepareWorkerStorageContributor,
   reserveWorkerStoragePlacement,
+  type WorkerStoragePlacementInput,
 } from '../runtime/worker-storage-binding-records.js';
 import {
   type NanoHostRuntimeTargetEpochKernel,
@@ -41,7 +42,6 @@ import type {
   ControlRuntimeTargetResult,
 } from '../storage/runtime-target-codecs.js';
 import { type StorageResult, storageRequestId } from '../storage/storage-owner.js';
-import type { WorkerStoragePlacementInput } from '../storage/worker-storage-binding-codecs.js';
 
 type HarnessTuple = Parameters<AdmittedNanoHostTransportStorage['owner']['harnessLifecycle']>[0];
 type LocalTransportTuple = Exclude<
