@@ -31,7 +31,10 @@ import type {
   UpsertNanoHostRuntimeTargetInput,
 } from '../runtime/nanohost-runtime-target.js';
 import * as runtimeTargetOperations from '../runtime/nanohost-runtime-target.js';
-import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target.js';
+import {
+  getNanoHostRuntimeTarget,
+  readConfiguredNanoHostResidentTurnLimit,
+} from '../runtime/nanohost-runtime-target.js';
 import { mutateNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { createDataRootAdminOperationImplementations } from '../storage/data-root-admin-operations.js';
@@ -2323,6 +2326,43 @@ describe('definition-derived deployment administration cutover', () => {
   it('publishes readiness for the enrolled Host on first admission and reconnect', async () => {
     const authority = createNanoHostTransportSessionAuthority();
     const f = await administrationFixture(true, authority);
+    const bootHost = { ...f.config, maxActiveTurnsPerSandbox: 12 };
+    mkdirSync(join(f.dataRoot, 'config'), { recursive: true });
+    const writeTurnLimit = (maxActiveTurnsPerSandbox: number) =>
+      writeFileSync(
+        join(f.dataRoot, 'config', 'server.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          nanohost: { ...bootHost, maxActiveTurnsPerSandbox },
+        })
+      );
+    writeTurnLimit(bootHost.maxActiveTurnsPerSandbox);
+    let residentTurnLimit: number | null = 8;
+    const readCapacity = () =>
+      readConfiguredNanoHostResidentTurnLimit({
+        nanoHostConfig: bootHost,
+        readNanoHostTarget: f.nanoHostStorage.value.owner.readRuntimeTarget,
+        authority,
+        readResidentTurnLimit: () => residentTurnLimit,
+      });
+    const runtimeConfigManager = createRuntimeConfigManager({
+      dataRoot: f.dataRoot,
+      readNanoHostResidentTurnLimit: readCapacity,
+    });
+    const diagnosticsApp = createApp({
+      auth: ownerSessionAuth(),
+      coreDb: f.coreDb,
+      dataRoot: f.dataRoot,
+      mode: 'server',
+      nanoHostStorage: f.nanoHostStorage,
+      nanohostTransportSessionAuthority: authority,
+      runtimeConfigManager,
+    });
+    const diagnosticsClient = createCoreClient({
+      baseUrl: 'http://127.0.0.1',
+      headers: f.headers,
+      fetch: (input, init) => diagnosticsApp.request(new Request(input, init)),
+    });
     const receive = getRequestListener(f.app.fetch);
     const wrongHost = 'host_019af584-8888-7abc-8123-eeeeeeeeeeee';
     const server = createServer((request, response) => {
@@ -2399,7 +2439,34 @@ describe('definition-derived deployment administration cutover', () => {
           physicalEpoch,
           ready: true,
         });
+        expect(readCapacity()).toBe(8);
+        await expect(diagnosticsClient.operations['diagnostics.setup']({})).resolves.toMatchObject({
+          runtimeConfig: { nanoHostTurnCapacity: { desired: 12, effective: 8 } },
+        });
+        if (index === 0) {
+          writeTurnLimit(16);
+          const reload = await diagnosticsClient.operations['runtime.reload']({
+            mode: 'safe',
+            dryRun: true,
+          });
+          expect(reload.plan.deferred).toContainEqual(
+            expect.objectContaining({
+              path: 'nanohost.maxActiveTurnsPerSandbox',
+              summary: expect.stringContaining('The effective bound is 8.'),
+            })
+          );
+          residentTurnLimit = null;
+          expect(readCapacity()).toBeNull();
+          residentTurnLimit = 8;
+        } else {
+          authority.fenceAuthoritative(enrolled.identityId);
+          expect(readCapacity()).toBeNull();
+        }
         await authority.closeAllPhysicalConnections();
+        expect(readCapacity()).toBeNull();
+        await expect(diagnosticsClient.operations['diagnostics.setup']({})).resolves.toMatchObject({
+          runtimeConfig: { nanoHostTurnCapacity: { desired: 12, effective: null } },
+        });
       }
       const other = open();
       expect(await post(other, '/fixture/wrong-host', {})).toBe(204);

@@ -134,7 +134,7 @@ Startup ENSURE uses its native Core owner; Main retains the separate operator em
 
 The Core-confirmed Login quarantine Kernel rule retains the actual Worker credential and responsible human. It admits only the exact active User Login, reviewed runtime-token grant and generation correlated by the Core refresh owner. It grants no general User administration or release authority. Ordinary User owner/admin operations retain their existing predicates.
 
-`nanohost-operations.ts` submits revocation and decommission directly, then fences through `fenceNanoHostTransportAuthority`. An unknown commit fences only the addressed identity and preserves the original uncertainty even if durable readiness closure fails.
+`nanohost-operations.ts` submits revocation and decommission directly, then fences through `fenceNanoHostTransportAuthority`. Decommission requires the enrolled Host identity before submission. An unknown commit fences only the addressed identity and preserves the original uncertainty even if durable readiness closure fails.
 
 `credential-operations.ts` composes one redacted `credential.list` and exact-kind `credential.revoke` over the original Token, BetterAuth, Discord, Worker Gateway and NanoHost owners. Human callers see their own Tokens, AuthSessions, pairing revision and live run coordinates; current server administrators additionally see other users’ Tokens and NanoHost credentials. Native revocation rechecks current authority, uses original rotation-family closure and physical fencing, and awaits the existing lifecycle Audit. Run revocation uses the original Turn interruption receipt and reports cleanup still ending. AuthSession currentness uses its exact original record, independently of a derived administrator Token.
 
