@@ -1,6 +1,6 @@
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { describe, expect, it } from 'vitest';
-import { hashWorkerRouteToken } from '../../../apps/nanocore/src/runtime/worker-control-gateway.js';
+import { hashWorkerRouteToken } from '../../../apps/nanocore/src/runtime/worker-route-token-hash.js';
 
 import {
   HarnessCommandBodySchemas,
