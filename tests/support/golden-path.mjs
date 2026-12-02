@@ -263,10 +263,11 @@ async function submitTurn(url, request, workspaceId, evidenceNumber) {
 
 /** The witness could not establish a read or delivery outcome. */
 class GoldenObservationUnknown extends Error {
-  constructor(code, message, cause) {
+  constructor(code, message, cause, status) {
     super(message, { cause });
     this.name = 'GoldenObservationUnknown';
     this.code = code;
+    this.status = status;
   }
 }
 
@@ -305,6 +306,7 @@ async function requestOperation(id, input, retain, { signal, retryCapture = true
   };
   let response;
   let data;
+  let bodyUnavailable;
   try {
     response =
       id === 'turn.start' && retryCapture
@@ -312,32 +314,63 @@ async function requestOperation(id, input, retain, { signal, retryCapture = true
         : await fetch(url, request);
     data = await response.json();
   } catch (error) {
-    // Infra: distinguish an absent or non-JSON observation from a valid product refusal.
-    if (!signal && id !== 'task.steer' && !singleStart) throw error;
-    if (response && !response.ok && error instanceof SyntaxError) data = null;
-    else if (request.signal.aborted || error instanceof TypeError || error instanceof SyntaxError) {
+    // Once headers arrive, a missing diagnostic body does not erase a refusal status.
+    if (response && !response.ok) bodyUnavailable = true;
+    else if (
+      (signal || id === 'task.steer' || singleStart) &&
+      (request.signal.aborted || error instanceof TypeError || error instanceof SyntaxError)
+    ) {
       // A lost single-shot admission reply cannot prove the Turn was never created.
       const code = singleStart ? 'turn_admission_unknown' : 'transport_unknown';
-      if (singleStart && evidencePath)
-        await save(evidencePath, { input, status: response?.status ?? null, code }, secrets);
-      throw new GoldenObservationUnknown(code, `${id}: no usable HTTP response`, error);
+      if (evidencePath && (response || singleStart))
+        await save(
+          evidencePath,
+          {
+            input,
+            status: response?.status ?? null,
+            bodyUnavailable: response ? true : undefined,
+            code,
+          },
+          secrets
+        );
+      throw new GoldenObservationUnknown(
+        code,
+        `${id}: no usable HTTP response`,
+        error,
+        response?.status
+      );
     } else throw error;
   }
+  const refused = response.status >= 400 && response.status < 500;
   const admissionUnknown =
     singleStart &&
+    !refused &&
     (response.ok
       ? typeof data?.id !== 'string' || !data.id
-      : !data?.code || transientHttpStatus(response.status) || response.status >= 500);
-  const code = admissionUnknown ? 'turn_admission_unknown' : undefined;
+      : !data?.code || transientHttpStatus(response.status));
+  const code = admissionUnknown
+    ? 'turn_admission_unknown'
+    : refused && bodyUnavailable
+      ? 'http_refusal_body_unavailable'
+      : undefined;
   if (evidencePath)
-    await save(evidencePath, { input, status: response.status, data, code }, secrets);
+    await save(
+      evidencePath,
+      { input, status: response.status, data, bodyUnavailable, code },
+      secrets
+    );
   if (admissionUnknown)
     throw new GoldenObservationUnknown(code, `${id}: no definite admission outcome`);
   if (!response.ok)
-    throw Object.assign(new Error(`${id}: HTTP ${response.status} (${data?.code ?? 'unknown'})`), {
-      status: response.status,
-      code: data?.code,
-    });
+    throw Object.assign(
+      new Error(
+        `${id}: HTTP ${response.status} (${bodyUnavailable ? 'body unavailable' : (data?.code ?? 'unknown')})`
+      ),
+      {
+        status: response.status,
+        code: code ?? data?.code,
+      }
+    );
   return data;
 }
 
@@ -740,12 +773,14 @@ function isTerminalTurn(value) {
 
 /** Identify transient HTTP failure without treating product refusals as retryable. */
 function transientHttpStatus(status) {
-  return [408, 429, 502, 503, 504].includes(status);
+  return status >= 500 && status < 600;
 }
 
-/** Identify transport loss and transient HTTP faults for a safe observation. */
+/** Retry missing status or server failure, not a lost body after a known non-5xx status. */
 function transientObservationFault(error) {
-  return error instanceof GoldenObservationUnknown || transientHttpStatus(error.status);
+  return error.status === undefined
+    ? error instanceof GoldenObservationUnknown
+    : transientHttpStatus(error.status);
 }
 
 /** Retry only the same read-only observation, at most twice, inside its original deadline. */
@@ -978,16 +1013,19 @@ async function fileObservation(turn) {
     'artifact.download',
     async (timeout) => {
       const signal = AbortSignal.timeout(timeout);
+      let response;
       try {
-        const response = await fetch(`${appOrigin}/api/app/operations/artifact.download?${query}`, {
+        response = await fetch(`${appOrigin}/api/app/operations/artifact.download?${query}`, {
           headers: { authorization: `Bearer ${bearer}` },
           signal,
         });
         if (transientHttpStatus(response.status)) {
-          await response.body?.cancel();
+          await response.body?.cancel().catch(() => {});
           throw new GoldenObservationUnknown(
             'transport_unknown',
-            `artifact.download: HTTP ${response.status}`
+            `artifact.download: HTTP ${response.status}`,
+            undefined,
+            response.status
           );
         }
         return {
@@ -999,7 +1037,8 @@ async function fileObservation(turn) {
           throw new GoldenObservationUnknown(
             'transport_unknown',
             'Artifact download response lost',
-            error
+            error,
+            response?.status
           );
         throw error;
       }
@@ -1711,12 +1750,18 @@ async function checkW2FaultPolicy() {
   const ready = { ready: true, freshEmpty: true, predecessorFenced: true, connectionGeneration: 8 };
   let reads = 0;
   let posts = 0;
+  let truncateRefusal = false;
   globalThis.fetch = async (url, init) => {
     const operationId = new URL(url).pathname.split('/').at(-1);
     if (operationId === 'nanohost.runtime-target') {
-      return ++reads === 1
-        ? new Response('temporarily unavailable', { status: 503 })
-        : Response.json(ready);
+      if (++reads !== 1) return Response.json(ready);
+      if (!truncateRefusal) return new Response('temporarily unavailable', { status: 503 });
+      const body = new ReadableStream({
+        start(stream) {
+          stream.error(new TypeError('fixture closed the refusal body'));
+        },
+      });
+      return new Response(body, { status: 403 });
     }
     assert.equal(operationId, 'turn.start');
     assert.equal(init.redirect, 'error');
@@ -1739,11 +1784,27 @@ async function checkW2FaultPolicy() {
       status: null,
       code,
     });
+
+    reads = 0;
+    truncateRefusal = true;
+    const refusalPath = path.join(evidence, `${calls + 1}-nanohost.runtime-target.json`);
+    await assert.rejects(operation('nanohost.runtime-target'), {
+      status: 403,
+      code: 'http_refusal_body_unavailable',
+      message: /body unavailable/,
+    });
+    assert.equal(reads, 1, 'A truncated 403 must fail W2 without a second read');
+    assert.deepEqual(JSON.parse(await fs.readFile(refusalPath, 'utf8')), {
+      input: {},
+      status: 403,
+      bodyUnavailable: true,
+      code: 'http_refusal_body_unavailable',
+    });
   } finally {
     globalThis.fetch = realFetch;
   }
   console.log(
-    'W2 fault policy self-check PASS: one transient final read and one lost admission reply'
+    'W2 fault policy self-check PASS: transient final read, lost admission reply, truncated 403 refusal'
   );
 }
 
