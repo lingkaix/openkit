@@ -15943,48 +15943,29 @@ describe('createConfiguredTurnExecutor', () => {
   );
 
   it('widens a Harness-unknown operation to the owning Sandbox reuse fence', async () => {
-    const coreDb = await createFactoryCoreDb();
+    const fixture = await observeOriginalCreateReservation('harness-allocation', 'harness_unknown');
+    const { coreDb, harnessInput } = fixture;
+    if (!harnessInput) throw new Error('The fixture did not admit its original Harness.');
+    const now = new Date().toISOString();
     try {
-      await recordTestNativeRuntimeTarget(coreDb, 'target_harness_unknown', {
-        identityId: 'identity_harness_unknown',
-        deploymentId: 'deployment_harness_unknown',
-        physicalEpoch: factoryHostEpoch,
-        allocationAt: '2026-08-21T00:00:00.000Z',
-        readyAt: '2026-08-21T00:00:00.000Z',
-      });
-      await createNanoHostHarnessRuntime(coreDb, {
-        adapterId: 'codex',
-        adapterVersion: '0.153.4',
-        harnessBindingRef: 'harness-binding-unknown',
-        harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'harness-unknown',
-        imageDigest: `sha256:${'c'.repeat(64)}`,
-        originPhysicalEpoch: factoryHostEpoch,
-        sandboxBindingRef: 'sandbox-binding-unknown',
-        sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
-        sandboxIntegrationBindingRef: 'integration-sandbox-binding-unknown',
-        sandboxRuntimeId: 'sandbox-runtime-unknown',
-        runtimeTargetId: 'target_harness_unknown',
-        timestamp: '2026-08-21T00:00:00.000Z',
-      });
       await queueNanoHostHarnessOperation(coreDb, {
         body: {},
-        harnessInstanceId: 'harness-unknown',
+        harnessInstanceId: harnessInput.harnessInstanceId,
         operation: 'harness.drain',
-        timestamp: '2026-08-21T00:00:01.000Z',
+        timestamp: now,
       });
       const command = await dispatchNanoHostHarnessOperation(coreDb, {
-        now: () => '2026-08-21T00:00:02.000Z',
-        sandboxIntegrationBindingRef: 'integration-sandbox-binding-unknown',
+        now: () => now,
+        sandboxIntegrationBindingRef: harnessInput.sandboxIntegrationBindingRef,
       });
       if (!command) {
         throw new Error('Expected one dispatched Harness command.');
       }
 
       await markNanoHostHarnessOperationUnknown(coreDb, {
-        harnessBindingRef: 'harness-binding-unknown',
+        harnessBindingRef: harnessInput.harnessBindingRef,
         operationId: command.operationId,
-        timestamp: '2026-08-21T00:00:03.000Z',
+        timestamp: now,
       });
 
       expect(
@@ -15992,9 +15973,9 @@ describe('createConfiguredTurnExecutor', () => {
           .prepare(
             `SELECT lifecycle_state AS lifecycleState, health_state AS healthState,
                     drain_state AS drainState, cleanup_state AS cleanupState
-             FROM sandbox_runtime_records WHERE sandbox_runtime_id = 'sandbox-runtime-unknown'`
+             FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
           )
-          .get())
+          .get(harnessInput.sandboxRuntimeId))
       ).not.toEqual({
         cleanupState: 'clean',
         drainState: 'accepting',
@@ -16002,7 +15983,7 @@ describe('createConfiguredTurnExecutor', () => {
         lifecycleState: 'open',
       });
     } finally {
-      coreDb.sqlite.close();
+      await fixture.dispose();
     }
   });
 
