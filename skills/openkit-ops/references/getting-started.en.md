@@ -11,6 +11,10 @@ For an existing deployment, inspect it and use the operations reference. For mai
 
 For a release installation, follow [Install From Published Assets](#install-from-published-assets) below. Retain the exact App digest, source identity and matching asset checksums. A package or image download alone is not a working installation.
 
+## Upgrade From 0.1.x By Fresh Installation
+
+A 0.1.x installation does not upgrade in place to v0.2.0. On dev, a1 and a2 only, install v0.2.0 as a fresh installation. This reinstall-only cutover starts from empty data, carries no legacy IDs, and uses no compatibility shims. Follow [Install From Published Assets](#install-from-published-assets) for the new installation. Use [v0.2.0 Fresh-Root Cutover](nanocore-operations.en.md#v020-fresh-root-cutover) for the authorized sequence and paired recovery evidence. [Release Management](https://github.com/lingkaix/openkit/blob/main/docs/specs/20260829-release_management.md#v020-storage-cutover) owns the release gate.
+
 ## Install From Published Assets
 
 This path uses a published App image, matching NanoHost archive and operations package. It uses no source checkout, repository build command or fixture teardown. The example places NanoCore's App container and the installed NanoHost on one supported Linux host. Existing installations use the maintenance procedure instead; stop if the selected data, container, service or credential destinations already belong to another installation.
