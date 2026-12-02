@@ -11112,6 +11112,16 @@ describe('createConfiguredTurnExecutor', () => {
         acknowledged.mockRestore();
       });
     }
+    if (fault === 'idle' || fault === 'idle-epoch') {
+      const { identityId } = await enrollAdmittedTestNanoHost(
+        coreDb,
+        await openAdmittedTestNanoHost(coreDb)
+      );
+      await recordTestNativeRuntimeTarget(coreDb, 'target_local', {
+        identityId,
+        physicalEpoch: factoryHostEpoch,
+      });
+    }
     let native = await createNativeTaskAdmissionFixture(coreDb, store, options);
     let admitted: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
     let journalRef: ExecutionJournalRef | undefined;
@@ -29364,7 +29374,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   it('recovers an unacknowledged native proof after consumed idle deletion without repeating physical effects', async () => {
     // This cleanup-owner fixture acknowledges accepted native output through a caller-owned
     // consumer. Main therefore still needs the real durable handoff after the cold cut.
-    const f = await admitIdleSupplyResident('unacknowledged_idle_proof');
+    const f = await admitIdleSupplyResident('unacknowledged_idle_proof', { enrollHost: true });
     const { coreDb, environmentPackage: pkg } = f;
     const store = new FsStore({ dataRoot: coreDb.dataRoot });
     const attemptId = testEntityId('attempt', 'lease_unacknowledged_idle_proof');
@@ -29556,6 +29566,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       imageRef: `sha256:${'a'.repeat(64)}`,
       requiredCapabilities: ['trusted-worker-inference-relay'],
     });
+    const { identityId } = await enrollAdmittedTestNanoHost(
+      coreDb,
+      await openAdmittedTestNanoHost(coreDb)
+    );
+    await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
     const f = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () =>
         createInMemoryRuntimeConfigSnapshot({
