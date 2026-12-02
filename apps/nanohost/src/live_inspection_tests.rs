@@ -94,7 +94,16 @@ fn native_session(
                         response.send_data(bytes::Bytes::from(admission.to_string()), true).unwrap();
                     }
                     "/api/nanohost/transport/session/readiness" => {
-                        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"physicalEpoch":EPOCH}));
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&bytes).unwrap(),
+                            json!({
+                                "physicalEpoch": EPOCH,
+                                "providerGatewayRef": format!("sha256:{}", "a".repeat(64)),
+                                "providerWorkspace": "fixture-workspace",
+                                "providerMappingVersion": 1,
+                                "createPrincipalRef": format!("sha256:{}", "b".repeat(64)),
+                            })
+                        );
                         let mut response = respond.send_response(http::Response::builder().status(204).body(()).unwrap(), false).unwrap();
                         readiness_sent.unwrap().send(()).unwrap();
                         if ack_finished.unwrap().await.is_ok() {
