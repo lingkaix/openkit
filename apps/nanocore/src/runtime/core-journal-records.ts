@@ -14,6 +14,7 @@ import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   type CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
+  decodeExecutionJournalSpan,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
@@ -407,33 +408,51 @@ export function settleCoreIdleJournal(
     if (!lateResult)
       throw new CoreJournalRefusal('Core idle cleanup atomic consumption is missing.');
   }
+  // Recovery/retry settles against the durable committed root and step spans, never a retry proposal.
+  const stepRow = db.sqlite
+    .prepare(
+      'SELECT span_json AS spanJson FROM control_execution_steps WHERE execution_id = ? AND step_id = ?'
+    )
+    .get(ref.execution.executionId, ref.stepId) as { spanJson: string } | undefined;
+  if (!stepRow)
+    throw new CoreJournalRefusal(
+      'Core idle cleanup result does not match its admitted invocation.'
+    );
+  const committedSpan = decodeExecutionJournalSpan(JSON.parse(stepRow.spanJson));
+  let root = readExecutionJournalRoot(db, ref.execution);
   const now = BigInt(Date.now()) * 1_000_000n;
-  const endedAt = now < intent.span.startTimeUnixNano ? intent.span.startTimeUnixNano : now;
+  const endedAt = now < committedSpan.startTimeUnixNano ? committedSpan.startTimeUnixNano : now;
   const status = { code: state === 'completed' ? ('OK' as const) : ('ERROR' as const) };
   const consume: ExecutionJournalIntent | undefined =
     consumeControl === undefined
       ? undefined
       : {
           ...intent,
+          execution: {
+            ...intent.execution,
+            span: { ...root.span, endTimeUnixNano: null, status: { code: 'UNSET' } },
+          },
           stepId: `${intent.stepId}:consume`,
           parentStepId: null,
           parent: null,
           inspectedStep: ref,
           control: consumeControl,
           span: {
-            ...intent.span,
+            ...committedSpan,
+            endTimeUnixNano: null,
+            status: { code: 'UNSET' },
             spanId: createHash('sha256')
-              .update(`${intent.span.spanId}:consume`)
+              .update(`${committedSpan.spanId}:consume`)
               .digest('hex')
               .slice(0, 16),
-            parentSpanId: intent.execution.span.spanId,
+            parentSpanId: root.span.spanId,
             name: 'nanohost.idle-cleanup.consume-receipt',
             startTimeUnixNano: endedAt,
             links: [
               {
-                traceId: intent.span.traceId,
-                spanId: intent.span.spanId,
-                flags: intent.span.flags,
+                traceId: committedSpan.traceId,
+                spanId: committedSpan.spanId,
+                flags: committedSpan.flags,
                 attributes: [],
                 droppedAttributesCount: 0,
               },
@@ -442,14 +461,13 @@ export function settleCoreIdleJournal(
         };
   {
     const coreDb = db;
-    let root = readExecutionJournalRoot(coreDb, ref.execution);
     if (!lateResult) {
       settleExecutionJournalStep(coreDb, {
         ref,
         expectedExecutionRevision: root.revision,
         state,
         outputRefs: resultRefs,
-        span: { ...intent.span, endTimeUnixNano: endedAt, status },
+        span: { ...committedSpan, endTimeUnixNano: endedAt, status },
         nextPhase: 'closing',
         terminalCause: state === 'completed' ? null : `idle-${state}`,
         exclusionRefs: root.exclusionRefs,
