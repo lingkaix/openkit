@@ -64,7 +64,7 @@ import {
 } from './execution-step-journal.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostCleanupEffectInput,
 } from './nanohost-effect-identity.js';
 import { NanoHostPlacementRetirementReceiptSchema } from './nanohost-placement-retirement.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
@@ -164,12 +164,9 @@ export function listExecutionCandidates(
 
 /** Exact ownership exclusion is independent of candidate pages, resident availability and root terminality. */
 export function hasIdleCleanupExecution(db: CoreDb, session: WorkerBackendSessionRecord): boolean {
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
+  const ordinary = nanoHostCleanupEffectInput(session, session.attemptId);
   for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
-    const request = createNanoHostEffectRequest(session, session.attemptId, operation, {
-      attemptId: session.attemptId,
-      sandboxId,
-    });
+    const request = createNanoHostEffectRequest(session, session.attemptId, operation, ordinary);
     const ref: ExecutionStepRef = {
       execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${request.requestId}` },
       stepId: `effect:${request.requestId}`,

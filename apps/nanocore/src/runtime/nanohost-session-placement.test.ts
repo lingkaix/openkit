@@ -284,6 +284,7 @@ it.each([
   'cleaned original Delete redelivery',
   'cleaned reused resident Delete redelivery',
   'consumed historical Delete redelivery',
+  'historical Delete redelivery without a resident',
   'late historical Delete redelivery',
 ] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
@@ -538,15 +539,20 @@ it.each([
       change === 'cleaned original Delete redelivery' ||
       change === 'cleaned reused resident Delete redelivery' ||
       change === 'consumed historical Delete redelivery' ||
+      change === 'historical Delete redelivery without a resident' ||
       change === 'late historical Delete redelivery'
     ) {
       await nativeStorage.owner.writeStorageAttachment(
         { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
         owner
       );
-      const sandboxBindingRef = command.placement.projection.sandboxBindingRef;
+      const historical = change === 'historical Delete redelivery without a resident';
       const reused = change === 'cleaned reused resident Delete redelivery';
-      if (reused) {
+      const laterAttempt = reused || historical;
+      const sandboxBindingRef = historical
+        ? 'historical-sandbox-binding'
+        : command.placement.projection.sandboxBindingRef;
+      if (laterAttempt) {
         // The fixture seeds the resident; the first Turn delivered no Worker command.
         closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
           attemptId: attempt.attemptId,
@@ -554,7 +560,7 @@ it.each([
           noOutstandingEffects: true,
         });
       }
-      const deleteEntry = reused
+      const deleteEntry = laterAttempt
         ? await createTestQueueEntry(coreDb, {
             workspaceId,
             threadId: entry.threadId,
@@ -566,7 +572,7 @@ it.each([
             turnId: testEntityId('tu', 'c1-reused-turn'),
           })
         : entry;
-      const { attemptId } = reused
+      const { attemptId } = laterAttempt
         ? createSchedulerExecutionAttempt(coreDb, {
             entry: deleteEntry,
             preparationInput: { admission: deleteEntry },
@@ -577,11 +583,11 @@ it.each([
         ? nanoHostSandboxId(command.placement.projection.sandboxCompatibilityKey)
         : 'nh-0123456789abcdef';
       const identity = {
-        agentSessionId: facts.agentSessionId,
+        agentSessionId: historical ? testEntityId('as', 'historical-delete') : facts.agentSessionId,
         backendKind: 'openshell' as const,
         backendSessionId: `${logicalId}-0123456789abcdef`,
         deploymentId,
-        packageSnapshotId: reused ? 'reused-package' : 'original-package',
+        packageSnapshotId: laterAttempt ? 'later-package' : 'original-package',
         runtimeTargetId: targetId,
         stagingDirectoryRef: 'runtime-staging/original-package',
         transientProviderInstanceId: null,
@@ -632,10 +638,10 @@ it.each([
       const response = once(redelivery, 'response');
       redelivery.end(JSON.stringify(result));
       const [headers] = await response;
-      expect(headers[':status']).toBe(204);
+      expect(headers[':status']).toBe(historical ? 409 : 204);
       const body: Buffer[] = [];
       for await (const chunk of redelivery) body.push(Buffer.from(chunk));
-      expect(Buffer.concat(body)).toHaveLength(0);
+      if (!historical) expect(Buffer.concat(body)).toHaveLength(0);
       const committedId = requestId!;
       const consumed =
         change === 'cleaned original Delete redelivery' || reused

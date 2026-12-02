@@ -90,11 +90,14 @@ import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
 import { readNanoHostSandboxCorrelationId } from '../runtime/nanohost-capture-anchors.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostCleanupEffectInput,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
-  readNanoHostOriginalSandboxBinding,
+  matchConsumedNanoHostDelete,
   readNanoHostReadyBindingCleanup,
+  readOriginalNanoHostDeleteAddress,
+  readOriginalNanoHostPlacementForAttempt,
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
@@ -3750,7 +3753,6 @@ function readOriginalIdleCleanup(
 function requireIdleDeletePredecessor(
   db: CoreDb,
   input: IdleCleanupIntent,
-  sandboxId: string,
   provenance: readonly string[]
 ): readonly string[] {
   const original = readOriginalIdleCleanup(db, input, 'bridge.close');
@@ -3765,10 +3767,12 @@ function requireIdleDeletePredecessor(
     original.invocation.state !== 'completed' ||
     !provenance.every((ref) => original.invocation.control.authorityRefs.includes(ref)) ||
     original.invocation.carriage.requestId !==
-      createNanoHostEffectRequest(input.identity, input.attemptId, 'bridge.close', {
-        attemptId: input.attemptId,
-        sandboxId,
-      }).requestId ||
+      createNanoHostEffectRequest(
+        input.identity,
+        input.attemptId,
+        'bridge.close',
+        nanoHostCleanupEffectInput(input.identity, input.attemptId)
+      ).requestId ||
     !hasCoreIdleCleanupConsumption(db, original.invocation)
   )
     throw new CoreJournalRefusal('Idle cleanup predecessor changed before delete admission.');
@@ -3850,12 +3854,13 @@ export function reserveCoreIdleCleanupInDb(
       'Core idle cleanup immutable package actor or physical lineage conflicts.'
     );
 
-  const original = readNanoHostOriginalSandboxBinding(nanoHost, input.sandboxBindingRef);
+  const original = readOriginalNanoHostPlacementForAttempt(nanoHost, anchor, 'held');
   const placement = original?.placement;
   const create = placement && requireSchedulerExecutionAttempt(db, placement.createAttemptId);
   const createAnchor = create && getWorkerBackendSession(nanoHost, create.attemptId);
   if (
     !original ||
+    original.sandboxBindingRef !== input.sandboxBindingRef ||
     !placement ||
     !create ||
     !createAnchor ||
@@ -3881,18 +3886,16 @@ export function reserveCoreIdleCleanupInDb(
           WHERE peer.deployment_id=registration.deployment_id
             AND peer.identity_id<>registration.identity_id
         )`)
-      .get(target.identityId, target.deploymentId) ||
-    (anchor.sandboxBindingRef !== original.sandboxBindingRef &&
-      !native
-        .prepare(`SELECT 1 FROM harness_instance_records h JOIN worker_backend_sessions b
-        ON h.harness_instance_id=json_extract(b.worker_route_binding_json,'$.harnessInstanceId')
-        WHERE b.attempt_id=? AND h.sandbox_runtime_id=?`)
-        .get(anchor.attemptId, placement.sandboxRuntimeId))
+      .get(target.identityId, target.deploymentId)
   )
     throw new CoreJournalRefusal('Core idle cleanup has no exact original placement.');
-  const sandboxId = placement.providerAddress;
-  if (input.sandboxId !== undefined && input.sandboxId !== sandboxId)
+  // The provider address is carriage. The Core key and optional ordinary selector are logical.
+  const ordinary = nanoHostCleanupEffectInput(input.identity, input.attemptId);
+  if (input.sandboxId !== undefined && input.sandboxId !== ordinary.sandboxId)
     throw new CoreJournalRefusal('Idle cleanup address conflicts with its original claim.');
+  const expectedRequestId = cleanup
+    ? createNanoHostEffectRequest(input.identity, input.attemptId, operation, ordinary).requestId
+    : requestId;
   const provenance = [
     target.identityId,
     placement.sandboxRuntimeId,
@@ -3902,21 +3905,14 @@ export function reserveCoreIdleCleanupInDb(
   const retained = cleanup ? readOriginalIdleCleanup(db, input, operation) : null;
   if (retained) {
     const originalPredecessor =
-      operation === 'sandbox.delete'
-        ? requireIdleDeletePredecessor(db, input, sandboxId, provenance)
-        : [];
+      operation === 'sandbox.delete' ? requireIdleDeletePredecessor(db, input, provenance) : [];
     if (
       !originalPredecessor.every((ref) =>
         retained.invocation.control.authorityRefs.includes(ref)
       ) ||
       !provenance.every((ref) => retained.invocation.control.authorityRefs.includes(ref)) ||
       !isDeepStrictEqual(retained.invocation.control.inputRefs, intent.control.inputRefs) ||
-      (cleanup &&
-        retained.invocation.carriage.requestId !==
-          createNanoHostEffectRequest(input.identity, input.attemptId, operation, {
-            attemptId: input.attemptId,
-            sandboxId,
-          }).requestId)
+      retained.invocation.carriage.requestId !== expectedRequestId
     )
       throw new CoreJournalRefusal(
         'Original idle cleanup invocation conflicts with its provenance.'
@@ -3932,60 +3928,38 @@ export function reserveCoreIdleCleanupInDb(
       target.targetId,
       placement.originHostEpochId
     ) as { id: string; drain: string } | undefined;
-  // Correlate pending workers through their original binding or retained Harness route, not adapter spelling.
+  // An unproved live peer on this target and Epoch is not evidence of a different resident.
   const peers = native
-    .prepare(`SELECT b.attempt_id AS attemptId, b.agent_session_id AS agentSessionId,
-      b.sandbox_binding_ref AS bindingRef,
-      (SELECT CASE WHEN h.schema_version=1 AND json_extract(b.worker_route_binding_json,'$.version')=1
-        THEN h.sandbox_runtime_id END FROM harness_instance_records h
-        WHERE h.harness_instance_id=json_extract(b.worker_route_binding_json,'$.harnessInstanceId')) AS incarnation
-    FROM worker_backend_sessions b WHERE b.runtime_target_id=? AND b.origin_physical_epoch=?`)
-    .all(target.targetId, placement.originHostEpochId) as Array<{
-    attemptId: string;
-    agentSessionId: string;
-    bindingRef: string;
-    incarnation: string | null;
-  }>;
-  const live = peers.some((peer) => {
-    const current = requireSchedulerExecutionAttempt(db, peer.attemptId);
-    const exact =
-      peer.bindingRef === original.sandboxBindingRef ||
-      peer.incarnation === placement.sandboxRuntimeId;
-    if (!exact) {
-      if (peer.incarnation !== null) {
-        const retained = readRetainedNanoHostSubmission(db, peer.attemptId);
-        if (
-          !retained ||
-          !readNanoHostWorkerLease(nanoHost, retained.lease.grant, retained.lease.attempt) ||
-          !getWorkerStoragePlacement(nanoHost, { sandboxRuntimeId: peer.incarnation })
-        )
-          throw new CoreJournalRefusal('Idle cleanup peer placement requires recovery.');
-        return false;
-      }
-      const other = readNanoHostOriginalSandboxBinding(nanoHost, peer.bindingRef);
-      if (other && other.placement.sandboxRuntimeId !== placement.sandboxRuntimeId) return false;
-      // A missing route is not absence. Hold a live contributor's unresolved placement.
-      if (
-        !original.contributors.some(
-          (slot) => slot.workspaceId === current.workspaceId && slot.threadId === current.threadId
-        )
-      )
-        return false;
-    }
-    if (current.backendId !== input.backendId || current.agentSessionId !== peer.agentSessionId)
+    .prepare(
+      `SELECT attempt_id FROM worker_backend_sessions WHERE runtime_target_id=? AND origin_physical_epoch=?`
+    )
+    .pluck()
+    .all(target.targetId, placement.originHostEpochId) as string[];
+  const live = peers.some((attemptId) => {
+    const current = requireSchedulerExecutionAttempt(db, attemptId);
+    if (current.phase === 'closed' || (refusal && attemptId === attempt.attemptId)) return false;
+    const session = getWorkerBackendSession(nanoHost, attemptId);
+    if (
+      !session ||
+      current.backendId !== input.backendId ||
+      current.agentSessionId !== session.agentSessionId ||
+      current.inputRef !== session.packageSnapshotId ||
+      current.workspaceId !== session.workspaceId ||
+      current.threadId !== session.threadId ||
+      current.turnId !== session.turnId ||
+      current.bindingRef !== session.sandboxBindingRef
+    )
       throw new CoreJournalRefusal('Idle cleanup lacks an original Core backend admission.');
-    return (
-      (!refusal || current.attemptId !== attempt.attemptId) &&
-      current.phase !== 'closed' &&
-      !(
-        current.phase === 'open' &&
-        current.operationId === null &&
-        current.deadline === null &&
-        current.workspaceId === input.package.workspaceId &&
-        current.threadId === input.package.threadId &&
-        current.turnId === input.package.turnId &&
-        current.inputRef === input.package.snapshotId
-      )
+    const peer = readOriginalNanoHostPlacementForAttempt(nanoHost, session, 'retained');
+    if (peer && peer.placement.sandboxRuntimeId !== placement.sandboxRuntimeId) return false;
+    return !(
+      current.phase === 'open' &&
+      current.operationId === null &&
+      current.deadline === null &&
+      current.workspaceId === input.package.workspaceId &&
+      current.threadId === input.package.threadId &&
+      current.turnId === input.package.turnId &&
+      current.inputRef === input.package.snapshotId
     );
   });
   const nativeRead = createNanoHostCoreReads({
@@ -4038,12 +4012,7 @@ export function reserveCoreIdleCleanupInDb(
     !intent.control.physicalFenceRefs.includes(input.originPhysicalEpoch) ||
     intent.control.deadlineUnixNano === null ||
     intent.control.deadlineUnixNano <= BigInt(Date.now()) * 1_000_000n ||
-    (cleanup &&
-      requestId !==
-        createNanoHostEffectRequest(input.identity, input.attemptId, operation, {
-          attemptId: input.attemptId,
-          sandboxId,
-        }).requestId)
+    requestId !== expectedRequestId
   )
     throw new CoreJournalRefusal('Core idle cleanup intent conflicts with its original scope.');
   if (
@@ -4056,9 +4025,7 @@ export function reserveCoreIdleCleanupInDb(
       'idle_cleanup_result_only'
     );
   const predecessorRefs =
-    operation === 'sandbox.delete'
-      ? requireIdleDeletePredecessor(db, input, sandboxId, provenance)
-      : [];
+    operation === 'sandbox.delete' ? requireIdleDeletePredecessor(db, input, provenance) : [];
   if (
     operation !== 'sandbox.delete' &&
     input.predecessor &&
@@ -4344,10 +4311,12 @@ function requireReleaseRefusalHandoff(
   )
     throw new CoreJournalRefusal('Sandbox handoff has no exact retirement authority.');
   if (target.physicalEpoch === anchor.originPhysicalEpoch) {
-    const request = createNanoHostEffectRequest(anchor, attempt.attemptId, 'sandbox.delete', {
-      attemptId: attempt.attemptId,
-      sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
-    });
+    const request = createNanoHostEffectRequest(
+      anchor,
+      attempt.attemptId,
+      'sandbox.delete',
+      nanoHostCleanupEffectInput(anchor, attempt.attemptId)
+    );
     const original = readExecutionJournalInvocation(db, {
       execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${request.requestId}` },
       stepId: `effect:${request.requestId}`,
@@ -4358,7 +4327,12 @@ function requireReleaseRefusalHandoff(
       original.carriage.bindingRef !== order.bindingRef ||
       original.control.attemptId !== attempt.attemptId ||
       !isDeepStrictEqual(original.control.physicalFenceRefs, [anchor.originPhysicalEpoch]) ||
-      !hasCoreIdleCleanupConsumption(db, original)
+      !matchConsumedNanoHostDelete(
+        original,
+        readExecutionJournalLinkedInspections(db, original.ref),
+        anchor,
+        () => readOriginalNanoHostDeleteAddress({ sqlite: native }, anchor)
+      )
     )
       throw new CoreJournalRefusal('Sandbox handoff is missing the original Delete proof.');
   }

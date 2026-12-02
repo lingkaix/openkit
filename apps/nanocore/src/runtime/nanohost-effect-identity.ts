@@ -144,6 +144,14 @@ export function stableNanoHostEffectJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
+/** Returns the ordinary bridge-close and Delete input used by production and recovery, never the provider address. */
+export function nanoHostCleanupEffectInput(
+  identity: Pick<WorkerBackendSessionRecord, 'backendSessionId'>,
+  attemptId: string
+): { readonly attemptId: string; readonly sandboxId: string } {
+  return { attemptId, sandboxId: nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId) };
+}
+
 /** Recovers the embedded Core Sandbox correlation from one backend attempt identity, not a provider address. */
 export function nanoHostSandboxIdFromBackendSessionId(backendSessionId: string): string {
   if (!/^nh-[0-9a-f]{16}-[0-9a-f]{16}$/.test(backendSessionId)) {

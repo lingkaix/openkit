@@ -658,7 +658,8 @@ const workerRouteBindingV1 = z
 
 type WorkerRouteBinding = z.output<typeof workerRouteBindingV1>;
 
-function readRetainedRouteBinding(
+/** Reads the retained attempt route for lineage comparison, not as a grant of live authority. */
+export function readRetainedNanoHostWorkerRouteBinding(
   owner: WorkerBackendSessionDb,
   attemptId: string
 ): WorkerRouteBinding | null {
@@ -689,7 +690,7 @@ export function readNanoHostWorkerRouteBinding(
     session.sandboxBindingRef !== grant.bindingRef
   )
     return null;
-  const binding = readRetainedRouteBinding(owner, grant.attemptId);
+  const binding = readRetainedNanoHostWorkerRouteBinding(owner, grant.attemptId);
   return binding &&
     binding.operationId === grant.operationId &&
     binding.generation === grant.generation &&
@@ -824,7 +825,7 @@ export function bindNanoHostWorkerRoutes(
     harnessSequence: command.sequence,
   });
   const json = canonicalJsonText(binding);
-  const prior = readRetainedRouteBinding(owner, grant.attemptId);
+  const prior = readRetainedNanoHostWorkerRouteBinding(owner, grant.attemptId);
   if (prior) {
     if (canonicalJsonText(prior) !== json)
       throw new BackendSessionRefusal('Native Worker route binding conflicts with the original.');

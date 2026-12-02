@@ -23,7 +23,7 @@ import {
 import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostCleanupEffectInput,
 } from './nanohost-effect-identity.js';
 import {
   matchConsumedNanoHostDelete,
@@ -49,11 +49,12 @@ export function readConsumedIdleDelete(
   session: WorkerBackendSessionRecord,
   native?: { readonly sqlite: CoreDb['sqlite'] }
 ): Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | null {
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
-  const { requestId } = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
-    attemptId: session.attemptId,
-    sandboxId,
-  });
+  const { requestId } = createNanoHostEffectRequest(
+    session,
+    session.attemptId,
+    'sandbox.delete',
+    nanoHostCleanupEffectInput(session, session.attemptId)
+  );
   const execution = {
     owner: { kind: 'server' as const },
     executionId: `idle-cleanup:${requestId}`,
@@ -208,10 +209,12 @@ export class ExecutionReconciler {
     let deleted: Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | undefined;
     let residentBinding: string | undefined;
     for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
-      const request = createNanoHostEffectRequest(session, session.attemptId, operation, {
-        attemptId: session.attemptId,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-      });
+      const request = createNanoHostEffectRequest(
+        session,
+        session.attemptId,
+        operation,
+        nanoHostCleanupEffectInput(session, session.attemptId)
+      );
       const executionId = `idle-cleanup:${request.requestId}`;
       if (!db.sqlite.prepare('SELECT 1 FROM control_executions WHERE id = ?').get(executionId))
         continue;
@@ -363,10 +366,12 @@ export class ExecutionReconciler {
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {
       if (operation === 'sandbox.delete') return { ...selected, action: 'release' };
-      const next = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
-        attemptId: session.attemptId,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-      });
+      const next = createNanoHostEffectRequest(
+        session,
+        session.attemptId,
+        'sandbox.delete',
+        nanoHostCleanupEffectInput(session, session.attemptId)
+      );
       if (
         !db.sqlite
           .prepare('SELECT 1 FROM control_executions WHERE id = ?')

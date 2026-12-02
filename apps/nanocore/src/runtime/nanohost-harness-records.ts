@@ -75,6 +75,7 @@ import {
 import {
   getWorkerBackendSession,
   readNanoHostWorkerLease,
+  readRetainedNanoHostWorkerRouteBinding,
   type WorkerBackendSessionRecord,
 } from './worker-backend-session-records.js';
 import { hashWorkerRouteToken } from './worker-control-gateway.js';
@@ -828,6 +829,35 @@ export function readOriginalNanoHostPlacementForAttempt(
   mode: 'held' | 'retained'
 ): NanoHostOriginalSandboxBinding | null {
   const create = getWorkerStoragePlacement(owner, { createAttemptId: session.attemptId });
+  const route = readRetainedNanoHostWorkerRouteBinding(owner, session.attemptId);
+  const current = owner.sqlite
+    .prepare(`SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
+      b.schema_version AS sessionVersion, h.schema_version AS harnessVersion,
+      h.sandbox_runtime_id AS sandboxRuntimeId
+      FROM agent_session_runtime_bindings b
+      LEFT JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+      LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+      WHERE b.agent_session_id = ? AND (b.lifecycle_state NOT IN ('closed', 'failed') OR
+        (s.sandbox_runtime_id IS NOT NULL AND s.release_proof_ref IS NULL))`)
+    .get(session.agentSessionId) as
+    | {
+        workspaceId: string;
+        threadId: string;
+        sessionVersion: number;
+        harnessVersion: number | null;
+        sandboxRuntimeId: string | null;
+      }
+    | undefined;
+  const routed =
+    route &&
+    (owner.sqlite
+      .prepare(
+        'SELECT sandbox_runtime_id AS sandboxRuntimeId, schema_version AS version FROM harness_instance_records WHERE harness_instance_id = ?'
+      )
+      .get(route.harnessInstanceId) as
+      | { sandboxRuntimeId: string; version: number }
+      | undefined
+      | null);
   const rows = owner.sqlite
     .prepare(`SELECT p.storage_ref AS storageRef, p.attachment_generation AS attachmentGeneration,
       s.sandbox_runtime_id AS sandboxRuntimeId, s.sandbox_compatibility_key AS compatibility
@@ -850,8 +880,8 @@ export function readOriginalNanoHostPlacementForAttempt(
     sandboxRuntimeId: string;
     compatibility: string;
   }>;
-  if (!create && rows.length === 0) {
-    // A known participant but no exact placement is damaged lineage, not historical absence.
+  if (!create && !current && !route && rows.length === 0) {
+    // A missing join is historical absence only when no other retained lineage survives.
     const participant = owner.sqlite
       .prepare('SELECT 1 FROM worker_storage_participants WHERE agent_session_id = ? LIMIT 1')
       .get(session.agentSessionId);
@@ -873,6 +903,14 @@ export function readOriginalNanoHostPlacementForAttempt(
     original.retirementTarget.runtimeTargetId !== session.runtimeTargetId ||
     original.retirementTarget.deploymentId !== session.deploymentId ||
     original.retirementTarget.originHostEpochId !== session.originPhysicalEpoch ||
+    (current !== undefined &&
+      (current.sessionVersion !== 1 ||
+        current.harnessVersion !== 1 ||
+        current.workspaceId !== session.workspaceId ||
+        current.threadId !== session.threadId ||
+        current.sandboxRuntimeId !== row.sandboxRuntimeId)) ||
+    (route !== null &&
+      (routed?.version !== 1 || routed.sandboxRuntimeId !== row.sandboxRuntimeId)) ||
     (!create &&
       nanoHostSandboxId(row.compatibility) !==
         nanoHostSandboxIdFromBackendSessionId(session.backendSessionId))

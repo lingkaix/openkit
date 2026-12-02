@@ -1,9 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
 import { publishCoreJournal } from '../runtime/core-journal-owner.js';
 import { hasCoreIdleCleanupConsumption } from '../runtime/core-journal-records.js';
 import * as attempts from '../runtime/execution-attempt-records.js';
@@ -13,21 +19,34 @@ import {
   decodeExecutionJournalInvocation,
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
+  hasIdleCleanupExecution,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
+import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
-import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-harness-records.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostSandboxIdFromBackendSessionId,
+} from '../runtime/nanohost-effect-identity.js';
+import {
+  readNanoHostOriginalSandboxBinding,
+  readOriginalNanoHostPlacementForAttempt,
+} from '../runtime/nanohost-harness-records.js';
 import { createNanoHostPlacementRetirementReceipt } from '../runtime/nanohost-placement-retirement.js';
-import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
+import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
+import {
+  getWorkerBackendSession,
+  recordWorkerBackendSessionMaterializing,
+} from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createDemoStore } from '../test-support/demo-store.js';
@@ -45,7 +64,7 @@ import { applyMigrations } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 
 /** Creates the real admitted original claim; only the never-delivered preparation/drain is modeled. */
-async function createIdleCleanupFixture() {
+async function createIdleCleanupFixture(bindNativeId = false) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-core-retire-admission-'));
   const coreDb = openCoreDb(dataRoot);
   onTestFinished(async () => {
@@ -157,9 +176,9 @@ async function createIdleCleanupFixture() {
       placement: {
         createOperationId: 'canonical-original-create',
         createPayloadDigest: `sha256:${'b'.repeat(64)}`,
-        createPrincipalRef: LOCAL_USER_ID,
+        createPrincipalRef: `sha256:${'b'.repeat(64)}`,
         createDeadline: '2099-01-01T00:00:00.000Z',
-        providerGatewayRef: 'fixture-original-gateway',
+        providerGatewayRef: `sha256:${'a'.repeat(64)}`,
         providerWorkspace: 'fixture-original-workspace',
         providerMappingVersion: 1,
         providerRequestUuid: null,
@@ -176,10 +195,26 @@ async function createIdleCleanupFixture() {
       },
     }
   );
-  const original = readAdmittedTestNanoHost(
-    coreDb,
-    (sqlite) => readNanoHostOriginalSandboxBinding({ sqlite }, attempt.bindingRef!)!
-  );
+  const readOriginal = () =>
+    readAdmittedTestNanoHost(
+      coreDb,
+      (sqlite) => readNanoHostOriginalSandboxBinding({ sqlite }, attempt.bindingRef!)!
+    );
+  if (bindNativeId) {
+    await owner.writeStorageAttachment(
+      {
+        kind: 'bind-placement-native-id',
+        original: readOriginal().placement,
+        providerNativeId: 'idle-dispatch-fixture-native-id',
+      },
+      {
+        attemptId,
+        verifyBeforePost: () =>
+          attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+      }
+    );
+  }
+  const original = readOriginal();
   expect(original.placement.writerGeneration).toBe(reserved.attachmentGeneration);
   expect(original.placement.providerAddress).not.toBe(`nh-${'e'.repeat(16)}`);
   expect(original.placement.releaseProofRef).toBeNull();
@@ -213,9 +248,10 @@ async function createIdleCleanupFixture() {
       )
       .run(original.placement.sandboxRuntimeId)
   );
+  const sandboxId = nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId);
   const request = createNanoHostEffectRequest(identity, attemptId, 'sandbox.delete', {
     attemptId,
-    sandboxId: original.placement.providerAddress,
+    sandboxId,
   });
   const deadline = BigInt(Date.now() + 60_000) * 1_000_000n;
   const span: ExecutionJournalIntent['span'] = {
@@ -297,7 +333,7 @@ async function createIdleCleanupFixture() {
     },
     originPhysicalEpoch: original.placement.originHostEpochId,
     sandboxBindingRef: original.sandboxBindingRef,
-    sandboxId: original.placement.providerAddress,
+    sandboxId,
   };
   return {
     coreDb,
@@ -425,59 +461,84 @@ it('admits typed canonical retirement once and returns its first actual ref afte
       },
     })
   ).rejects.toThrow('Incoming retirement claim changed before idle cleanup.');
-  const peerSuffix = 'canonical_retire_unresolved_peer';
-  const peerSuffixEntry = createSchedulerAdmissionEntry(coreDb, {
-    backendId: 'nanohost',
-    triggerActor: { kind: 'user', id: LOCAL_USER_ID },
-    queueEntryId: `queue_${peerSuffix}`,
-    requestId: testEntityId('tu', `request_${peerSuffix}`).slice(3),
-    requestedAgentId: 'agent_codex_host',
-    workspaceId,
-    threadId: attempt.threadId,
-    turnId: testEntityId('tu', `turn_${peerSuffix}`),
-    inputRef: schedulerFixtureInput(
+  for (const peerKind of ['unresolved', 'same-resident'] as const) {
+    const peerSuffix = `canonical_retire_${peerKind}_peer`;
+    const peerSuffixEntry = createSchedulerAdmissionEntry(coreDb, {
+      backendId: 'nanohost',
+      triggerActor: { kind: 'user', id: LOCAL_USER_ID },
+      queueEntryId: `queue_${peerSuffix}`,
+      requestId: testEntityId('tu', `request_${peerSuffix}`).slice(3),
+      requestedAgentId: 'agent_codex_host',
       workspaceId,
-      testEntityId('tu', `turn_${peerSuffix}`),
-      `Run ${peerSuffix}`
-    ),
-    now: () => new Date(Date.now() - 5_000).toISOString(),
-  });
-  recordTestExecutionAttempt(coreDb, {
-    entry: peerSuffixEntry,
-    attemptId: testEntityId('attempt', `lease_${peerSuffix}`),
-    agentSessionId: testEntityId('as', `as_${peerSuffix}`),
-    inputRef: `aepsnap_${testEntityId('tu', `turn_${peerSuffix}`)}_${testEntityId('as', `as_${peerSuffix}`)}`,
-    bindingRef: `lease-binding:lease_${peerSuffix}`,
-    sessionCompatibilityKey: 'sha256:restart-fixture',
-    now: () => new Date(Date.now() - 4_000).toISOString(),
-  });
-  const peer = attempts.requireSchedulerExecutionAttempt(
-    coreDb,
-    testEntityId('attempt', `lease_${peerSuffix}`)
-  );
-  const peerMaterialization = recordWorkerBackendSessionMaterializing(coreDb, {
-    identity: {
-      ...identity,
-      agentSessionId: peer.agentSessionId!,
-      packageSnapshotId: peer.inputRef!,
-      backendSessionId: `nh-${'e'.repeat(16)}-${'0'.repeat(16)}`,
-      stagingDirectoryRef: 'canonical-retire-peer-staging',
-    },
-    lineage: { workspaceId: peer.workspaceId, threadId: peer.threadId, turnId: peer.turnId },
-    sandboxBindingRef: peer.bindingRef!,
-    backendVersion: 'test',
-    backendLineage: { kind: 'reference', imageRef: 'registry.example/original-worker' },
-  });
-  await expect(peerMaterialization).resolves.toMatchObject({ attemptId: peer.attemptId });
-  // No route yet correlates this live contributor to a different incarnation. Unknown must hold.
-  await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(
-    'Core idle cleanup resident is stale or has live work.'
-  );
-  attempts.closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
-    attemptId: peer.attemptId,
-    noOutstandingEffects: true,
-    cause: 'turn-start-failed',
-  });
+      threadId: attempt.threadId,
+      turnId: testEntityId('tu', `turn_${peerSuffix}`),
+      inputRef: schedulerFixtureInput(
+        workspaceId,
+        testEntityId('tu', `turn_${peerSuffix}`),
+        `Run ${peerSuffix}`
+      ),
+      now: () => new Date(Date.now() - 5_000).toISOString(),
+    });
+    const peerAgentSessionId =
+      peerKind === 'same-resident'
+        ? attempt.agentSessionId!
+        : testEntityId('as', `as_${peerSuffix}`);
+    recordTestExecutionAttempt(coreDb, {
+      entry: peerSuffixEntry,
+      attemptId: testEntityId('attempt', `lease_${peerSuffix}`),
+      agentSessionId: peerAgentSessionId,
+      inputRef: `aepsnap_${testEntityId('tu', `turn_${peerSuffix}`)}_${peerAgentSessionId}`,
+      bindingRef: `lease-binding:lease_${peerSuffix}`,
+      sessionCompatibilityKey: 'sha256:restart-fixture',
+      now: () => new Date(Date.now() - 4_000).toISOString(),
+    });
+    const peer = attempts.requireSchedulerExecutionAttempt(
+      coreDb,
+      testEntityId('attempt', `lease_${peerSuffix}`)
+    );
+    const peerMaterialization = recordWorkerBackendSessionMaterializing(coreDb, {
+      identity: {
+        ...identity,
+        agentSessionId: peer.agentSessionId!,
+        packageSnapshotId: peer.inputRef!,
+        backendSessionId: `nh-${'c'.repeat(16)}-${(peerKind === 'same-resident' ? '1' : '0').repeat(16)}`,
+        stagingDirectoryRef: `canonical-retire-${peerKind}-peer-staging`,
+      },
+      lineage: { workspaceId: peer.workspaceId, threadId: peer.threadId, turnId: peer.turnId },
+      sandboxBindingRef: peer.bindingRef!,
+      backendVersion: 'test',
+      backendLineage: { kind: 'reference', imageRef: 'registry.example/original-worker' },
+    });
+    await expect(peerMaterialization).resolves.toMatchObject({ attemptId: peer.attemptId });
+    // Neither an exact same-resident peer nor unresolved lineage permits retirement.
+    expect(peer.bindingRef).not.toBe(original.sandboxBindingRef);
+    expect(
+      readAdmittedTestNanoHost(coreDb, (sqlite) => {
+        const owner = { sqlite };
+        return readOriginalNanoHostPlacementForAttempt(
+          owner,
+          getWorkerBackendSession(owner, peer.attemptId)!,
+          'retained'
+        );
+      })
+    ).toEqual(peerKind === 'same-resident' ? original : null);
+    await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(
+      'Core idle cleanup resident is stale or has live work.'
+    );
+    expect(
+      hasIdleCleanupExecution(
+        coreDb,
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          getWorkerBackendSession({ sqlite }, attemptId)
+        )!
+      )
+    ).toBe(false);
+    attempts.closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+      attemptId: peer.attemptId,
+      noOutstandingEffects: true,
+      cause: 'turn-start-failed',
+    });
+  }
   const publication = publishCoreJournal(coreDb, input);
   await expect(publication).resolves.toEqual(expect.any(String));
   const first = await publication;
@@ -663,7 +724,8 @@ function idleIntent(
 /** Uses actual Native admission and settlement; the fingerprint models a result, not Host proof. */
 async function settleIdleIntent(
   f: Awaited<ReturnType<typeof createIdleCleanupFixture>>,
-  intent: ExecutionJournalIntent
+  intent: ExecutionJournalIntent,
+  deliver?: (invocation: ReturnType<typeof decodeExecutionJournalInvocation>) => Promise<string>
 ) {
   const admitted = decodeExecutionJournalInvocation(
     (await publishCoreJournal(f.coreDb, {
@@ -680,7 +742,9 @@ async function settleIdleIntent(
       control: admitted.control,
       carriage: admitted.carriage,
     }),
-    resultFingerprint: commandInputHash({ testReceiverResult: admitted.ref }),
+    resultFingerprint: deliver
+      ? await deliver(admitted)
+      : commandInputHash({ testReceiverResult: admitted.ref }),
   });
   const completed = readExecutionJournalInvocation(f.coreDb, admitted.ref);
   const root = readExecutionJournalRoot(f.coreDb, admitted.ref.execution);
@@ -691,12 +755,105 @@ async function settleIdleIntent(
 }
 
 it('admits Delete after a settled bridge and retains its actual predecessor identities on retry', async () => {
-  const f = await createIdleCleanupFixture();
-  const bridge = idleIntent(f, 'bridge.close', {
-    attemptId: f.attemptId,
-    sandboxId: f.input.sandboxId,
+  const f = await createIdleCleanupFixture(true);
+  const transport = await openAdmittedTestNanoHost(f.coreDb);
+  const ready = Promise.withResolvers<object>();
+  const server = createServer((request, response) => {
+    ready.resolve(readNanoHostPhysicalConnectionContext(request)!);
+    response.end();
   });
-  const { completed, predecessor } = await settleIdleIntent(f, bridge);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing idle transport peer.');
+  const client = connect(`http://127.0.0.1:${address.port}`);
+  const authority = createNanoHostTransportSessionAuthority();
+  const dispatch = createNanoHostSessionDispatch({ coreDb: f.coreDb, sessionAuthority: authority });
+  onTestFinished(async () => {
+    dispatch.close?.();
+    client.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  client.request({ ':method': 'POST', ':path': '/' }).end();
+  const physical = await ready.promise;
+  authority.admit({
+    physicalConnection: physical,
+    identityId: f.target.identityId,
+    connectionGeneration: f.target.connectionGeneration,
+  });
+  const placement = f.original.placement;
+  await dispatch.readiness!(
+    physical,
+    Buffer.from(
+      JSON.stringify({
+        physicalEpoch: placement.originHostEpochId,
+        providerGatewayRef: placement.providerGatewayRef,
+        providerWorkspace: placement.providerWorkspace,
+        providerMappingVersion: placement.providerMappingVersion,
+        createPrincipalRef: placement.createPrincipalRef,
+      })
+    ),
+    { ...f.target, coreDb: f.coreDb, nativeStorage: transport.value }
+  );
+  const ordinary = { attemptId: f.attemptId, sandboxId: f.input.sandboxId };
+  const deliver = async (operation: 'bridge.close' | 'sandbox.delete') => {
+    const request = createNanoHostEffectRequest(
+      f.identity,
+      f.attemptId,
+      operation,
+      ordinary,
+      placement
+    );
+    expect(
+      createNanoHostEffectRequest(f.identity, f.attemptId, operation, ordinary, {
+        ...placement,
+        providerAddress: 'test-different-provider-address',
+      }).requestId
+    ).toBe(request.requestId);
+    const pending = dispatch.effect({ ...request, beforeDelivery: () => () => {} });
+    void pending.catch(() => undefined);
+    await vi.waitFor(async () => {
+      expect(await dispatch.poll(physical, operation)).toMatchObject({
+        requestId: request.requestId,
+        sandboxId: placement.providerAddress,
+      });
+    });
+    const receipt = { sandboxId: placement.providerAddress, state: 'deleted' };
+    if (operation === 'sandbox.delete') {
+      for (const wrong of [
+        { ...receipt, sandboxId: ordinary.sandboxId },
+        { ...receipt, state: 'unknown' },
+      ]) {
+        await expect(
+          dispatch.result(physical, operation, { requestId: request.requestId, ...wrong })
+        ).rejects.toMatchObject({ status: 409 });
+      }
+    }
+    await dispatch.result(physical, operation, { requestId: request.requestId, ...receipt });
+    expect(await pending).toMatchObject(receipt);
+    return commandInputHash(receipt);
+  };
+  const bridge = idleIntent(f, 'bridge.close', ordinary);
+  const session = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    getWorkerBackendSession({ sqlite }, f.attemptId)
+  )!;
+  expect(hasIdleCleanupExecution(f.coreDb, session)).toBe(false);
+  const { completed, predecessor } = await settleIdleIntent(f, bridge, () =>
+    deliver('bridge.close')
+  );
+  expect(hasIdleCleanupExecution(f.coreDb, session)).toBe(true);
+  const wrong = idleIntent(f, 'sandbox.delete', {
+    ...ordinary,
+    sandboxId: placement.providerAddress,
+  });
+  expect(wrong.carriage.requestId).not.toBe(f.intent.carriage.requestId);
+  await expect(
+    publishCoreJournal(f.coreDb, {
+      ...f.input,
+      predecessor,
+      intentJson: encodeExecutionJournalValue(wrong),
+    })
+  ).rejects.toThrow('Core idle cleanup intent conflicts with its original scope.');
   const reopened = openCoreDb(f.coreDb.dataRoot);
   try {
     const input = { ...f.input, predecessor };
@@ -711,6 +868,23 @@ it('admits Delete after a settled bridge and retains its actual predecessor iden
       ])
     );
     expect(await publishCoreJournal(reopened, input)).toBe(first);
+    await publishCoreJournal(reopened, {
+      kind: 'idle-settle',
+      state: 'completed',
+      processWitness: f.input.processWitness,
+      intentJson: encodeExecutionJournalValue({
+        ...f.intent,
+        control: deletion.control,
+        carriage: deletion.carriage,
+      }),
+      resultFingerprint: await deliver('sandbox.delete'),
+    });
+    expect(hasIdleCleanupExecution(reopened, session)).toBe(true);
+    expect(
+      readAdmittedTestNanoHost(reopened, (sqlite) =>
+        readConsumedIdleDelete(reopened, session, { sqlite })
+      )
+    ).toMatchObject({ kind: 'idle-deleted', requestId: f.intent.carriage.requestId });
     expect(readExecutionJournalRoot(reopened, predecessor.ref.execution).revision).toBe(
       predecessor.revision
     );

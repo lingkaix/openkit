@@ -79,7 +79,7 @@ import { commandInputHash } from './idempotent-command.js';
 import type { NanoHostCleanupCarriage } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostCleanupEffectInput,
   stableNanoHostEffectJson,
 } from './nanohost-effect-identity.js';
 import {
@@ -2832,12 +2832,13 @@ function canDiscardCleanedDeleteResult(
     if (!row.attemptId.trim() || !row.packageSnapshotId.trim()) {
       throw effectTransportError(409, 'NanoHost delete correlation lineage is incomplete.');
     }
-    const logicalId = nanoHostSandboxIdFromBackendSessionId(row.backendSessionId);
     return (
-      createNanoHostEffectRequest(row, row.attemptId, 'sandbox.delete', {
-        attemptId: row.attemptId,
-        sandboxId: logicalId,
-      }).requestId === requestId
+      createNanoHostEffectRequest(
+        row,
+        row.attemptId,
+        'sandbox.delete',
+        nanoHostCleanupEffectInput(row, row.attemptId)
+      ).requestId === requestId
     );
   });
   const original = matches[0];

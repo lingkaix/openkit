@@ -265,7 +265,10 @@ import {
   createNanoHostEffectRequest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
-import { readNanoHostOriginalSandboxBinding } from './nanohost-harness-records.js';
+import {
+  readNanoHostOriginalSandboxBinding,
+  readOriginalNanoHostPlacementForAttempt,
+} from './nanohost-harness-records.js';
 import * as harnessRecords from './nanohost-harness.js';
 import {
   deriveNanoHostAgentSessionCompatibilityKey,
@@ -3542,6 +3545,9 @@ it('keeps attempt consumers on the participant placement reader', () => {
     expect(source, file).not.toContain('readNanoHostOriginalSandboxBinding');
     expect(source, file).not.toMatch(/\bw\.sandbox_binding_ref\s*=\s*s\.sandbox_binding_ref\b/);
   }
+  const storage = readFileSync(new URL('../storage/core-journal-native.ts', import.meta.url), 'utf8');
+  expect(storage).not.toMatch(/\bb\.sandbox_binding_ref\s+AS\s+bindingRef\b/iu);
+  expect(storage).not.toMatch(/readNanoHostOriginalSandboxBinding\(\s*nanoHost,\s*(?:peer|session)\./u);
   const native = readFileSync(new URL('nanohost-harness-records.ts', import.meta.url), 'utf8');
   expect(native).not.toMatch(/readNanoHostOriginalSandboxBinding\(owner,\s*\w+\.sandboxBindingRef\)/);
 });
@@ -3994,6 +4000,31 @@ it.each([
               sandboxId: nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId),
             }).requestId);
           }
+          const readResidentForAttempt = () => readAdmittedTestNanoHostRefusing(coreDb, (sqlite) => {
+            const owner = { sqlite };
+            return readOriginalNanoHostPlacementForAttempt(owner, getWorkerBackendSession(owner, attemptId)!, 'retained');
+          });
+          const setBindingThread = (threadId: string) => mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+            expect(sqlite.prepare('UPDATE agent_session_runtime_bindings SET thread_id=? WHERE agent_session_id=?')
+              .run(threadId, next.scope.agentSessionId).changes).toBe(1)
+          );
+          expect(readResidentForAttempt()?.placement).toEqual(original);
+          await setBindingThread(testEntityId('th', 'wrong-held-resident-thread'));
+          expect(readResidentForAttempt).toThrow('Original NanoHost placement disagrees with its backend lineage.');
+          await setBindingThread(next.scope.threadId);
+          await mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+            expect(sqlite.prepare(`SELECT h.sandbox_runtime_id AS sandboxRuntimeId
+              FROM agent_session_runtime_bindings b JOIN harness_instance_records h
+                ON h.harness_instance_id=b.harness_instance_id WHERE b.agent_session_id=?`)
+              .get(next.scope.agentSessionId)).toEqual({ sandboxRuntimeId: original.sandboxRuntimeId });
+            expect(sqlite.prepare('DELETE FROM worker_storage_participants WHERE agent_session_id=?')
+              .run(next.scope.agentSessionId).changes).toBe(1);
+          });
+          expect(readResidentForAttempt).toThrow('Original NanoHost placement has no unique AgentSession participant.');
+          const effectsBeforeCleanup = effects.slice();
+          await expect(backend.cleanupSession(identity, { failedCloseout: true, wholeSandbox: true }))
+            .rejects.toMatchObject({ code: 'operation_storage_unavailable' });
+          expect(effects).toEqual(effectsBeforeCleanup);
         }
       } else {
         expect({

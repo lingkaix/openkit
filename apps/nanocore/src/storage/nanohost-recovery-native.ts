@@ -26,7 +26,7 @@ import type { NanoHostClaimedCleanupResult } from '../runtime/nanohost-cleanup-c
 import {
   createNanoHostEffectRequest,
   createNanoHostInitialImageRequest,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostCleanupEffectInput,
 } from '../runtime/nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
@@ -836,10 +836,7 @@ export function prepareNanoHostCleanupOccurrence(
   firstOperation: NanoHostCleanupOccurrence['firstOperation']
 ): NanoHostCleanupOccurrence {
   const { attemptId } = session;
-  const input = {
-    attemptId,
-    sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-  };
+  const input = nanoHostCleanupEffectInput(session, attemptId);
   return NanoHostCleanupOccurrenceSchema.parse({
     targetId: target.targetId,
     identityId: target.identityId,

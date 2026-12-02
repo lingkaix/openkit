@@ -221,7 +221,7 @@ import type {
 } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostCleanupEffectInput,
 } from './nanohost-effect-identity.js';
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
 import {
@@ -3806,11 +3806,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     native: { readonly sqlite: CoreDb['sqlite'] }
   ): boolean {
     const { attemptId, turnId, workspaceId, sandboxBindingRef } = placement;
-    const sandboxId = nanoHostSandboxIdFromBackendSessionId(placement.backendSessionId);
-    const { requestId } = createNanoHostEffectRequest(placement, attemptId, 'sandbox.delete', {
+    const { requestId } = createNanoHostEffectRequest(
+      placement,
       attemptId,
-      sandboxId,
-    });
+      'sandbox.delete',
+      nanoHostCleanupEffectInput(placement, attemptId)
+    );
     const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId);
     try {
       return workspace.sqlite
