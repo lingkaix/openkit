@@ -21,6 +21,7 @@ const appOrigin = 'http://127.0.0.1:18080';
 const hostOrigin = 'http://127.0.0.1:18081';
 const filename = 'golden-path.txt';
 const marker = 'golden-path-persistent-file-v1';
+const steerInput = 'Keep the reply to one line.';
 const secrets = [];
 let bearer;
 let selector;
@@ -271,7 +272,7 @@ async function until(name, read, accepts, milliseconds = 120_000) {
 }
 
 /** A real provider endpoint. Tool results, not a scripted answer, prove file access. */
-async function stub() {
+async function stub(steerGate) {
   let step = 0;
   const server = createServer(async (request, response) => {
     try {
@@ -285,7 +286,12 @@ async function stub() {
       let text;
       let toolResult;
       if (phase === 'administration') text = 'Golden path setup ready.';
-      else {
+      else if (phase === 'next-thread') {
+        // Hold real inference open until the live operation settles, not for a fixed delay.
+        steerGate.requested = true;
+        await steerGate.promise;
+        text = 'GOLDEN NEXT THREAD OK';
+      } else {
         const result = body.messages.findLast((message) => message.role === 'tool');
         if (step > 0) {
           assert.ok(result, 'A real tool result must precede the next step');
@@ -607,28 +613,73 @@ async function readiness() {
   );
 }
 
+/** Recognize every terminal outcome so a failed Turn cannot become a readiness timeout. */
+function isTerminalTurn(value) {
+  return ['completed', 'failed', 'cancelled', 'interrupted'].includes(value.status);
+}
+
+/** Send one instruction after the exact Worker reaches model inference and is publicly running. */
+async function steerRunningTurn(turnId, gate) {
+  const target = { ...selector, turnId };
+  try {
+    await until(
+      'Next Thread running at model inference',
+      () => operation('turn.read', target),
+      (value) => {
+        assert.ok(!isTerminalTurn(value), `Next Thread ended as ${value.status} before live steer`);
+        return value.status === 'running' && gate.requested;
+      }
+    );
+    const result = await operation('task.steer', {
+      ...target,
+      requestId: randomUUID(),
+      input: steerInput,
+    });
+    assert.ok(
+      result.workspaceId === target.workspaceId &&
+        result.threadId === target.threadId &&
+        result.turnId === target.turnId &&
+        result.delivery === 'accepted' &&
+        /^it_[a-f0-9-]+$/.test(result.inputItemId),
+      'Live steer must be accepted for the exact running Turn and identify its input Item'
+    );
+    return result.inputItemId;
+  } finally {
+    gate.resolve();
+  }
+}
+
 /** Run exactly one ordinary Turn using the configured default Worker and retain its public records. */
-async function turn(label, expected) {
+async function turn(label, expected, steerGate) {
   phase = label;
-  const admitted = await operation('turn.start', {
-    ...selector,
-    requestId: randomUUID(),
-    input:
-      label === 'first-turn'
-        ? `Write ${filename} with ${marker} in the retained Workspace. Copy that actual file to your admitted default output root and submit it with work_artifact_submit as kind file, media type text/plain and title ${filename}. Wait for its acknowledged Artifact id, then answer.`
-        : `Read the existing ${filename} without rewriting it, then answer.`,
-  });
+  let input = `Read the existing ${filename} without rewriting it, then answer.`;
+  if (label === 'first-turn')
+    input = `Write ${filename} with ${marker} in the retained Workspace. Copy that actual file to your admitted default output root and submit it with work_artifact_submit as kind file, media type text/plain and title ${filename}. Wait for its acknowledged Artifact id, then answer.`;
+  else if (label === 'next-thread') input = `Reply with ${expected}.`;
+  const admitted = await operation('turn.start', { ...selector, requestId: randomUUID(), input });
   observedTurns.push({ ...selector, turnId: admitted.id });
+  const steerItemId = steerGate ? await steerRunningTurn(admitted.id, steerGate) : null;
   const turn = await until(
     label,
     () => operation('turn.read', { ...selector, turnId: admitted.id }),
-    (value) => ['completed', 'failed', 'cancelled', 'interrupted'].includes(value.status),
+    isTerminalTurn,
     180_000
   );
   assert.equal(turn.status, 'completed', `${label} must complete`);
   assert.equal(turn.agentId, 'agent_pi', 'The configured default Worker must execute');
   const items = await operation('thread.items', { ...selector, limit: 200 });
   assert.equal(items.nextCursor, null, 'The complete small Thread must be observed');
+  if (steerItemId)
+    assert.ok(
+      items.items.some(
+        (item) =>
+          item.id === steerItemId &&
+          item.turnId === turn.id &&
+          item.type === 'user-message' &&
+          item.text === steerInput
+      ),
+      'The same Turn must retain the exact accepted steer input'
+    );
   assert.ok(
     items.items.some(
       (item) =>
@@ -642,17 +693,23 @@ async function turn(label, expected) {
   return turn;
 }
 
+/** Create and record an ordinary public Thread in the selected Workspace. */
+async function newThread(workspaceId, name) {
+  const thread = await operation('thread.create', {
+    requestId: randomUUID(),
+    workspaceId,
+    name,
+    visibility: 'workspace',
+  });
+  const selected = { workspaceId, threadId: thread.id };
+  observedThreads.push(selected);
+  return selected;
+}
+
 /** Create one ordinary public Workspace and Thread, without a configuration reload. */
 async function workspace(name) {
   const workspace = await operation('workspace.create', { requestId: randomUUID(), name });
-  const thread = await operation('thread.create', {
-    requestId: randomUUID(),
-    workspaceId: workspace.id,
-    name: 'Persistent Worker',
-    visibility: 'workspace',
-  });
-  const selected = { workspaceId: workspace.id, threadId: thread.id };
-  observedThreads.push(selected);
+  const selected = await newThread(workspace.id, 'Persistent Worker');
   assert.equal(
     (await operation('worker-environment.list', { workspaceId: workspace.id })).items.length,
     0,
@@ -801,7 +858,8 @@ try {
 
 /** Prove the fresh path and then real retained association reuse across both process restarts. */
 async function run() {
-  const server = await stub();
+  const steerGate = { requested: false, ...Promise.withResolvers() };
+  const server = await stub(steerGate);
   let failure;
   try {
     await command('disk-before', 'df', ['-B1', root, '/var/lib']);
@@ -869,6 +927,9 @@ async function run() {
       before[0].storageRef,
       'Restart must reuse the same association'
     );
+    selector = await newThread(w1.workspaceId, 'Next Persistent Worker Thread');
+    assert.notEqual(selector.threadId, w1.threadId, 'W1 must contain a distinct second Thread');
+    await turn('next-thread', 'GOLDEN NEXT THREAD OK', steerGate);
     await save(
       path.join(evidence, 'result.json'),
       { status: 'passed', before: before[0].storageRef, after: after[0].storageRef },
@@ -878,6 +939,7 @@ async function run() {
     failure = error;
     await save(path.join(evidence, 'failure.json'), { phase, error: error.message }, secrets);
   } finally {
+    steerGate.resolve();
     if (bearer) {
       for (const [id, input] of [
         ['diagnostics.app', {}],
@@ -908,7 +970,7 @@ async function run() {
     for (const name of await fs.readdir(evidence)) await fs.chmod(path.join(evidence, name), 0o644);
   }
   if (failure) throw failure;
-  console.log('Golden path: fresh Worker Turn and same-association restart Turn PASS');
+  console.log('Golden path: W1, W2, W1 restart read, second Thread and live steer PASS');
 }
 
 /** Prove the release download retry policy against a scripted fetch, without waiting on real backoff. */
@@ -1080,6 +1142,10 @@ async function selfCheck() {
   let text = 'GOLDEN FIRST OK';
   let readinessReads = 0;
   let fileBytes = marker;
+  let steered = false;
+  let steerCalls = 0;
+  let refuseSteer = false;
+  const steerItemId = 'it_00000000-0000-7000-8000-000000000004';
   globalThis.fetch = async (url, init) => {
     const id = new URL(url).pathname.split('/').at(-1);
     const input = JSON.parse(init.body ?? '{}');
@@ -1094,6 +1160,24 @@ async function selfCheck() {
       data = { id: 'fixture-turn' };
     } else if (id === 'turn.read') {
       data = { id: 'fixture-turn', status, agentId: 'agent_pi' };
+    } else if (id === 'task.steer') {
+      steerCalls++;
+      assert.equal(status, 'running');
+      assert.deepEqual(input, {
+        ...selector,
+        turnId: 'fixture-turn',
+        requestId: new Headers(init.headers).get('x-openkit-request-id'),
+        input: steerInput,
+      });
+      if (refuseSteer) return Response.json({ code: 'steer_unsupported' }, { status: 409 });
+      steered = true;
+      status = 'completed';
+      data = {
+        ...selector,
+        turnId: 'fixture-turn',
+        inputItemId: steerItemId,
+        delivery: 'accepted',
+      };
     } else if (id === 'artifact.download') {
       return new Response(fileBytes, {
         headers: {
@@ -1113,6 +1197,9 @@ async function selfCheck() {
       data = {
         items: [
           { turnId: 'fixture-turn', type: 'assistant-message', status: 'completed', text },
+          ...(steered
+            ? [{ id: steerItemId, turnId: 'fixture-turn', type: 'user-message', text: steerInput }]
+            : []),
           {
             turnId: 'fixture-turn',
             type: 'artifact-reference',
@@ -1149,8 +1236,27 @@ async function selfCheck() {
       ),
       /deadline/
     );
+    text = 'GOLDEN NEXT THREAD OK';
+    status = 'running';
+    await turn('next-thread', text, { requested: true, ...Promise.withResolvers() });
+    assert.equal(steerCalls, 1, 'Live steer must make exactly one request');
+    status = 'failed';
+    await assert.rejects(
+      turn('next-thread', text, { requested: false, ...Promise.withResolvers() }),
+      /ended as failed before live steer/
+    );
+    assert.equal(steerCalls, 1, 'A failed Turn must not reach live steer');
+    status = 'running';
+    refuseSteer = true;
+    await assert.rejects(
+      turn('next-thread', text, { requested: true, ...Promise.withResolvers() }),
+      /HTTP 409 \(steer_unsupported\)/
+    );
+    assert.equal(steerCalls, 2, 'An unexpected refusal must fail, not retry');
+
     // Exercise the actual SSE script against synthetic native tool results, without a product process.
-    const provider = await stub();
+    const gate = { requested: false, ...Promise.withResolvers() };
+    const provider = await stub(gate);
     try {
       const tools = ['write', 'read', 'bash', 'mcp__openkit_work__work_artifact_submit'].map(
         (name) => ({
@@ -1189,12 +1295,18 @@ async function selfCheck() {
       phase = 'second-turn';
       assert.ok((await ask(null)).includes('read'));
       assert.ok((await ask(marker)).includes('GOLDEN SECOND OK'));
+      phase = 'next-thread';
+      const held = ask(null);
+      await until('fixture inference gate', () => gate.requested, Boolean, 3000);
+      gate.resolve();
+      assert.ok((await held).includes('GOLDEN NEXT THREAD OK'));
     } finally {
+      gate.resolve();
       await new Promise((resolve) => provider.close(resolve));
     }
     await scan(evidence, secrets);
     console.log(
-      'Golden path oracle self-check PASS: success, failed Turn, wrong reply, wrong file bytes, timeout'
+      'Golden path oracle self-check PASS: success, failed Turn, wrong reply, wrong file bytes, timeout, single live steer, unexpected refusal, second-Thread reply'
     );
   } finally {
     globalThis.fetch = realFetch;
