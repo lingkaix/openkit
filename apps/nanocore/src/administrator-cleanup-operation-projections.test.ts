@@ -15,6 +15,7 @@ import {
   type AdministratorCleanupReadResponse,
   AdministratorCleanupReadResponseSchema,
 } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -639,6 +640,7 @@ function recordSandboxHold(
   const record = (
     binding: string,
     attemptId: string,
+    incarnationId: string,
     operation: 'sandbox.release-refusal' | 'sandbox.release-refusal-hold',
     inputRefs: readonly string[],
     sequence: number | null = null,
@@ -655,7 +657,7 @@ function recordSandboxHold(
       kind: 'fence',
       actorId: 'nanohost-release-refusal',
       inputRefs,
-      authorityRefs: [sandboxRuntimeId],
+      authorityRefs: [incarnationId],
       carriage: { operation, requestId: fingerprint, sequence, bindingRef: binding },
       timestamp: CREATED,
     });
@@ -682,9 +684,11 @@ function recordSandboxHold(
         sessionCompatibilityKey: 'b'.repeat(64),
         now: () => CHANGED,
       });
+    // Only the Core fences remain for past residents. Each retains its own ID (docs/core/runtime-model.md#runtime-placement-boundaries).
     const original = record(
       predecessor.bindingRef!,
       predecessor.attemptId,
+      allocateEntityId('sbxi'),
       'sandbox.release-refusal',
       [],
       options.conflictOriginalOrder ? 1 : null,
@@ -694,9 +698,11 @@ function recordSandboxHold(
     const intermediate = (options.intervening ?? []).map((kind, index) => {
       const binding = `intervening-${index}-${bindingRef}`;
       const attempt = next(binding);
+      const incarnationId = allocateEntityId('sbxi');
       const order = record(
         binding,
         attempt.attemptId,
+        incarnationId,
         kind === 'automatic' ? 'sandbox.release-refusal' : 'sandbox.release-refusal-hold',
         kind === 'automatic' ? [] : [original.executionId],
         null,
@@ -704,7 +710,7 @@ function recordSandboxHold(
       );
       if (kind === 'repaired') recordSandboxRepair(coreDb, order);
       recordSandboxHandoff(coreDb, attempt.attemptId, order.executionId);
-      return { attempt, order };
+      return { attempt, order, incarnationId };
     });
     const successor = next(bindingRef);
     coreDb.sqlite
@@ -714,6 +720,7 @@ function recordSandboxHold(
     const hold = record(
       bindingRef,
       successor.attemptId,
+      sandboxRuntimeId,
       'sandbox.release-refusal-hold',
       options.omitOriginalReference
         ? []
@@ -1334,9 +1341,10 @@ it.each(['contradictory admission', 'missing lifecycle steps'] as const)(
     }
     expect(f.coreDb.sqlite.pragma('foreign_keys', { simple: true })).toBe(1);
     await expect(read()).resolves.toEqual({
-      holds: [prior.order, hold]
-        .sort((a, b) => a.executionId.localeCompare(b.executionId))
-        .map((reference) => projectedSandboxHold(f.coreDb, reference, 'conflicting')),
+      holds: [
+        projectedSandboxHold(f.coreDb, prior.order, 'conflicting', prior.incarnationId),
+        projectedSandboxHold(f.coreDb, hold, 'conflicting'),
+      ].sort((a, b) => a.holdRef.localeCompare(b.holdRef)),
       incomplete: false,
       nextCursor: null,
     });
