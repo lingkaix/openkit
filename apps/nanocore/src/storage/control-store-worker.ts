@@ -341,6 +341,7 @@ import {
   decideUndeliveredRefusalSuccessorInDb,
   detachSandboxReleaseRefusalInDb,
   handoffSandboxReleaseRefusalInDb,
+  hasAppliedOriginalEpochFence,
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostOrphanAudit,
   observeAcceptedNanoHostFinalInDb,
@@ -2559,6 +2560,7 @@ function applyNanoHostOwnerMutation(
                     throw new ControlProductPreconditionError();
                   }
                 }
+                let fencedUnactivated = false;
                 if (
                   !readyBindingProof &&
                   attempt.operationId !== null &&
@@ -2572,6 +2574,13 @@ function applyNanoHostOwnerMutation(
                     session,
                     input.target,
                     coordinates,
+                    () =>
+                      hasAppliedOriginalEpochFence(
+                        core,
+                        sqlite,
+                        input.target,
+                        session.originPhysicalEpoch
+                      ),
                     revokedBeforeSubmit ? 'revoked-before-submit' : 'current'
                   );
                   if (
@@ -2589,6 +2598,17 @@ function applyNanoHostOwnerMutation(
                         : input.classification.kind !== 'finish' ||
                           !coordinates.proof?.imageDecision
                       : input.classification.kind === 'image')
+                  )
+                    throw new ControlProductPreconditionError();
+                  fencedUnactivated =
+                    typeof occurrence === 'object' && occurrence.original.state !== 'intent';
+                  if (typeof occurrence === 'object' && !fencedUnactivated)
+                    throw new ControlProductPreconditionError();
+                  if (
+                    fencedUnactivated &&
+                    input.classification.kind !== 'finish' &&
+                    (input.classification.kind !== 'result' ||
+                      input.classification.result.kind !== 'fenced-absence')
                   )
                     throw new ControlProductPreconditionError();
                 }
@@ -2614,7 +2634,8 @@ function applyNanoHostOwnerMutation(
                     input.target,
                     input.observedAt,
                     readyBindingProof,
-                    revokedBeforeSubmit
+                    revokedBeforeSubmit,
+                    fencedUnactivated
                   ),
                 };
               })

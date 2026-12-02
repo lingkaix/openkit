@@ -4,12 +4,14 @@ import type Database from 'better-sqlite3';
 import { readCorePlacementRetirement } from '../runtime/core-journal-records.js';
 import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-harness-records.js';
 import { encodeNanoHostPlacementRetirementRef } from '../runtime/nanohost-placement-retirement.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
   bindWorkerStoragePlacementNativeId,
   getWorkerStorageBinding,
+  getWorkerStorageParticipant,
   markWorkerStorageAttachmentUnknown,
   markWorkerStoragePurgePending,
   releaseWorkerStorageAttachment,
@@ -23,11 +25,14 @@ import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { ControlWorkerStorageRelease } from './control-store-worker-protocol.js';
-import { requireCorePlacementWriterAbsence } from './core-journal-native.js';
+import {
+  hasAppliedOriginalEpochFence,
+  requireCorePlacementWriterAbsence,
+} from './core-journal-native.js';
 import type { CoreDb } from './db.js';
 import type { ControlWorkerStorageInput } from './worker-storage-binding-codecs.js';
 
-/** Retires the exact original claim and its participants with the detached binding in one commit. */
+/** Returns the exact held capacity and preserves the separately proved storage disposition. */
 function applyCoveringWorkerStorageRelease(
   owner: { readonly sqlite: Database.Database },
   core: CoreDb,
@@ -46,21 +51,30 @@ function applyCoveringWorkerStorageRelease(
           'Original release generation changed.'
         );
       const { inspection } = input;
-      const targets = binding.targets.map(({ initialized, target, volumeRef }) => ({
-        initialized,
-        target,
-        volumeRef,
-      }));
-      const byTarget = (a: { target: string }, b: { target: string }) =>
-        compareCodeUnits(a.target, b.target);
+      const releasedState = inspection ? 'idle' : 'unknown';
+      if (inspection) {
+        const targets = binding.targets.map(({ initialized, target, volumeRef }) => ({
+          initialized,
+          target,
+          volumeRef,
+        }));
+        const byTarget = (a: { target: string }, b: { target: string }) =>
+          compareCodeUnits(a.target, b.target);
+        if (
+          inspection.storageRef !== binding.storageRef ||
+          inspection.scopeDigest !== binding.scopeDigest ||
+          inspection.layoutDigest !== binding.layoutDigest ||
+          !isDeepStrictEqual([...inspection.targets].sort(byTarget), targets.sort(byTarget))
+        )
+          return refuse(
+            'Detached Host inspection does not match the original initialized storage.'
+          );
+      }
       if (
-        inspection.storageRef !== binding.storageRef ||
-        inspection.scopeDigest !== binding.scopeDigest ||
-        inspection.layoutDigest !== binding.layoutDigest ||
-        !isDeepStrictEqual([...inspection.targets].sort(byTarget), targets.sort(byTarget))
-      )
-        return refuse('Detached Host inspection does not match the original initialized storage.');
-      if (binding.state === 'idle' && binding.revision === input.expectedRevision + 1) {
+        binding.state === releasedState &&
+        binding.currentSandboxBindingRef === null &&
+        binding.revision === input.expectedRevision + 1
+      ) {
         const session = getWorkerBackendSession(owner, input.attemptId);
         const original =
           session && readOriginalNanoHostPlacementForAttempt(owner, session, 'retained');
@@ -68,11 +82,27 @@ function applyCoveringWorkerStorageRelease(
         const closure =
           placement &&
           readCorePlacementRetirement(core, input.sandboxBindingRef, placement.sandboxRuntimeId);
+        if (!inspection && session && placement) {
+          const participant = getWorkerStorageParticipant(owner, {
+            admissionAttemptId: session.attemptId,
+          });
+          const target = getNanoHostRuntimeTarget(owner, session.runtimeTargetId);
+          if (
+            participant?.releaseProofRef !== input.proofRef ||
+            !target ||
+            target.identityId !== input.target.identityId ||
+            target.physicalEpoch !== input.target.physicalEpoch ||
+            target.connectionGeneration !== input.target.connectionGeneration ||
+            !hasAppliedOriginalEpochFence(core, owner.sqlite, target, placement.originHostEpochId)
+          )
+            return refuse('Original capacity release replay has no exact Host or participant pin.');
+        }
         if (
           original?.sandboxBindingRef === input.sandboxBindingRef &&
           placement?.storageRef === binding.storageRef &&
           placement.writerGeneration === binding.attachmentGeneration &&
           placement.releaseProofRef === input.proofRef &&
+          (inspection || placement.providerNativeId === null) &&
           closure &&
           encodeNanoHostPlacementRetirementRef(closure.ref) === input.proofRef
         ) {
@@ -80,16 +110,19 @@ function applyCoveringWorkerStorageRelease(
         }
         return refuse('Original release replay conflicts with the committed placement.');
       }
+      const expectedSandboxBindingRef = inspection ? input.sandboxBindingRef : null;
       if (
         binding.revision !== input.expectedRevision ||
-        binding.currentSandboxBindingRef !== input.sandboxBindingRef ||
-        (binding.state !== 'attached' && binding.state !== 'unknown')
+        binding.currentSandboxBindingRef !== expectedSandboxBindingRef ||
+        (inspection
+          ? binding.state !== 'attached' && binding.state !== 'unknown'
+          : binding.state !== 'reserved' && binding.state !== 'unknown')
       )
         throw new WorkerStorageBindingError(
           'revision_conflict',
           'Original release attachment changed.'
         );
-      const { original, target, proofRef } = requireCorePlacementWriterAbsence(
+      const { original, target, proofRef, absence } = requireCorePlacementWriterAbsence(
         core,
         owner,
         input.attemptId,
@@ -97,6 +130,7 @@ function applyCoveringWorkerStorageRelease(
       );
       const { placement } = original;
       if (
+        (absence === 'unactivated-epoch') !== (inspection === null) ||
         proofRef !== input.proofRef ||
         placement.storageRef !== binding.storageRef ||
         placement.writerGeneration !== binding.attachmentGeneration ||
@@ -126,14 +160,15 @@ function applyCoveringWorkerStorageRelease(
         .run(proofRef, binding.storageRef, binding.attachmentGeneration);
       const changed = owner.sqlite
         .prepare(`UPDATE worker_storage_bindings
-      SET revision=revision+1, state='idle', current_sandbox_binding_ref=NULL, updated_at=?
-      WHERE storage_ref=? AND revision=? AND attachment_generation=? AND current_sandbox_binding_ref=?`)
+      SET revision=revision+1, state=?, current_sandbox_binding_ref=NULL, updated_at=?
+      WHERE storage_ref=? AND revision=? AND attachment_generation=? AND current_sandbox_binding_ref IS ?`)
         .run(
+          releasedState,
           now,
           binding.storageRef,
           binding.revision,
           binding.attachmentGeneration,
-          input.sandboxBindingRef
+          expectedSandboxBindingRef
         );
       if (changed.changes !== 1)
         return refuse('Original attachment release compare and set failed.');

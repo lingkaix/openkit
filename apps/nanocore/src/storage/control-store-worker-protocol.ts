@@ -1041,7 +1041,7 @@ const nanoHostIdleSandboxAuthority = z.strictObject({
 
 const releaseIdentity = z.string().min(1);
 const releasePositiveCounter = z.number().int().positive().safe();
-/** Process-local release post from the authenticated storage inspection consumer. */
+/** Process-local release post. Only the unactivated Epoch arm does not use a storage inspection. */
 export const ControlWorkerStorageReleaseSchema = z.strictObject({
   attemptId: releaseIdentity,
   sandboxBindingRef: releaseIdentity,
@@ -1054,23 +1054,25 @@ export const ControlWorkerStorageReleaseSchema = z.strictObject({
     physicalEpoch: releaseIdentity,
     connectionGeneration: releasePositiveCounter,
   }),
-  inspection: z.strictObject({
-    requestId: releaseIdentity,
-    storageRef: releaseIdentity,
-    state: z.literal('available'),
-    attachment: z.null(),
-    scopeDigest: releaseIdentity,
-    layoutDigest: releaseIdentity,
-    targets: z
-      .array(
-        z.strictObject({
-          initialized: z.literal(true),
-          target: releaseIdentity,
-          volumeRef: releaseIdentity,
-        })
-      )
-      .nonempty(),
-  }),
+  inspection: z
+    .strictObject({
+      requestId: releaseIdentity,
+      storageRef: releaseIdentity,
+      state: z.literal('available'),
+      attachment: z.null(),
+      scopeDigest: releaseIdentity,
+      layoutDigest: releaseIdentity,
+      targets: z
+        .array(
+          z.strictObject({
+            initialized: z.literal(true),
+            target: releaseIdentity,
+            volumeRef: releaseIdentity,
+          })
+        )
+        .nonempty(),
+    })
+    .nullable(),
 });
 export type ControlWorkerStorageRelease = z.infer<typeof ControlWorkerStorageReleaseSchema>;
 
