@@ -3811,9 +3811,7 @@ it.each([
   'existing binding restore',
   'warm unknown Volume',
   'cold unknown Volume',
-  'omitted choice',
   'selected successor',
-  'incompatible resident',
   'continuity replacement',
 ] as const)(
   'orders Factory materialization against a held slot: %s',
@@ -3836,10 +3834,7 @@ it.each([
         agentSessionId: sameSession
           ? environmentPackage.scope.agentSessionId
           : testEntityId('as', `next_held_${label}`),
-        threadId:
-          route === 'incompatible resident'
-            ? testEntityId('th', `next_held_${label}`)
-            : environmentPackage.scope.threadId,
+        threadId: environmentPackage.scope.threadId,
         turnId: testEntityId('tu', `next_held_${label}`),
       },
     });
@@ -3911,7 +3906,7 @@ it.each([
     }
     expect(
       nanoHostSandboxCompatibilityKey(next) === nanoHostSandboxCompatibilityKey(environmentPackage)
-    ).toBe(route !== 'incompatible resident');
+    ).toBe(true);
     if (
       route === 'same session' ||
       route === 'warm unknown Volume' ||
@@ -26268,6 +26263,112 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       coreDb.sqlite.close();
     }
       }
+  );
+
+  it.each(['omitted choice', 'incompatible resident'] as const)(
+    'orders Factory materialization against a held slot: %s',
+    async (route) => {
+      const label = `live_held_${route.replaceAll(' ', '_')}`;
+      const effects: NanoHostSessionEffectRequest[] = [];
+      const resident = await admitIdleSupplyResident(label, {
+        enrollHost: true,
+        effects,
+        beforeFinalStatus: async ({ backend, coreDb, environmentPackage }) => {
+          const next = await completeNanoHostPackage({
+            snapshotId: `next_${label}`,
+            scope: {
+              ...environmentPackage.scope,
+              agentSessionId: testEntityId('as', `next_${label}`),
+              threadId: route === 'incompatible resident'
+                ? testEntityId('th', `next_${label}`) : environmentPackage.scope.threadId,
+              turnId: testEntityId('tu', `next_${label}`),
+            },
+          });
+          expect(
+            nanoHostSandboxCompatibilityKey(next) === nanoHostSandboxCompatibilityKey(environmentPackage)
+          ).toBe(route === 'omitted choice');
+          await authorizeNanoHostPackage(coreDb, next);
+          const attemptId = testEntityId('attempt', `next_${label}`);
+          const beforeMaterialization = vi.fn(() => anchorNanoHostMaterialization(coreDb, backend, next));
+          const privateBackend = backend as WorkerGovernanceBackend & {
+            closeDurableAgentSession(): Promise<void>;
+            deleteSandbox(): Promise<void>;
+          };
+          const close = vi.spyOn(privateBackend, 'closeDurableAgentSession');
+          const deletion = vi.spyOn(privateBackend, 'deleteSandbox');
+          const harnessPort = await import('./nanohost-harness.js');
+          const drain = vi.spyOn(harnessPort, 'claimNanoHostIdleSandboxDrain');
+          const queue = vi.spyOn(harnessPort, 'queueNanoHostHarnessOperation');
+          const copy = vi.spyOn(harnessPort, 'copyNanoHostMeasuredHarnessIdentity');
+          const originalAttempt = testEntityId('attempt', `lease_${label}`);
+          const readOriginal = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: originalAttempt })
+          );
+          const original = readOriginal();
+          const readStorage = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getWorkerStorageBinding({ sqlite }, { storageRef: original!.storageRef })
+          );
+          if (!original) throw new Error('Live held-slot fixture requires its original placement.');
+          const storage = readStorage();
+          const start = effects.length;
+          try {
+            expect(original.releaseProofRef).toBeNull();
+            expect(storage).toMatchObject({ state: 'attached' });
+            const claimAndMaterialize = async () => {
+              bindNanoHostWorkerLineage(coreDb, next, {
+                attemptId,
+                sandboxBindingRef: `incoming-binding:${attemptId}`,
+              });
+              return await backend.materialize(next, { workspaceRoots: [], beforeMaterialization });
+            };
+            await expect(claimAndMaterialize()).rejects.toMatchObject({
+              reason: 'placement-held',
+              message: 'Execution placement has an unresolved writer.',
+            });
+            expect(coreDb.sqlite.prepare('SELECT 1 FROM scheduler_execution_attempts WHERE attempt_id = ?')
+              .get(attemptId)).toBeUndefined();
+            expect({
+              published: beforeMaterialization.mock.calls.length,
+              effects: effects.slice(start).map(({ kind }) => kind),
+              identityCopy: copy.mock.calls.length,
+              anchor: readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                getWorkerBackendSession({ sqlite }, attemptId)
+              ) !== null,
+              drain: drain.mock.calls.length,
+              close: close.mock.calls.length,
+              deletion: deletion.mock.calls.length,
+              queue: queue.mock.calls.length,
+            }).toEqual({
+              published: 0, effects: [], identityCopy: 0, anchor: false,
+              drain: 0, close: 0, deletion: 0, queue: 0,
+            });
+            expect(readOriginal()).toEqual(original);
+            expect(readStorage()).toEqual(storage);
+            expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              storageOwners.getWorkerStorageParticipant({ sqlite }, {
+                storageRef: storage!.storageRef,
+                attachmentGeneration: storage!.attachmentGeneration,
+                agentSessionId: next.scope.agentSessionId,
+              })
+            )).toBeNull();
+          } finally {
+            close.mockRestore();
+            deletion.mockRestore();
+            drain.mockRestore();
+            queue.mockRestore();
+            copy.mockRestore();
+          }
+        },
+      });
+      try {
+        expect(
+          attempts.requireSchedulerExecutionAttempt(resident.coreDb, testEntityId('attempt', `lease_${label}`))
+        ).toMatchObject({ phase: 'closed' });
+      } finally {
+        await resident.runtime.executionReconciler.stop();
+        resident.coreDb.sqlite.close();
+      }
+    }
   );
 
   it.each(['busy', 'uncertain'] as const)(
