@@ -1155,12 +1155,21 @@ async function reconnectVolume(label, storageRef) {
 
 /** A new transport generation must not act as a fence or release for the retained writer. */
 function verifyReconnect(storageRef, before, after) {
-  for (const { target, claims, volume } of [before, after]) {
-    assert.match(
-      target.physicalEpoch ?? '',
-      /^hepoch_[a-z0-9-]+$/,
-      'Require a positive Host Epoch'
+  const beforeEpoch = before.target.physicalEpoch;
+  const afterEpoch = after.target.physicalEpoch;
+  for (const epoch of [beforeEpoch, afterEpoch]) {
+    assert.match(epoch ?? '', /^hepoch_[a-z0-9-]+$/, 'Require a positive Host Epoch');
+  }
+  // A successor Epoch does not exercise the same-Epoch retention arm.
+  if (afterEpoch !== beforeEpoch) {
+    throw Object.assign(
+      new Error(
+        `same-Epoch reconnect crossed an Epoch (before ${beforeEpoch}, after ${afterEpoch})`
+      ),
+      { code: 'golden_arm_not_run' }
     );
+  }
+  for (const { target, claims, volume } of [before, after]) {
     assert.ok(Number.isSafeInteger(target.connectionGeneration) && target.connectionGeneration > 0);
     assert.equal(claims.length, 1, 'W1 must retain exactly its original placement claim');
     const [claim] = claims;
@@ -1847,6 +1856,14 @@ function checkReconnectObservation() {
   const after = structuredClone(before);
   after.target.connectionGeneration++;
   verifyReconnect(storageRef, before, after);
+  const crossed = structuredClone(after);
+  crossed.target.physicalEpoch = 'hepoch_restarted';
+  crossed.claims[0].physicalPredecessor = true;
+  assert.throws(() => verifyReconnect(storageRef, before, crossed), {
+    code: 'golden_arm_not_run',
+    message:
+      'same-Epoch reconnect crossed an Epoch (before hepoch_fixture, after hepoch_restarted)',
+  });
   for (const [change, reason] of [
     [
       (sample) => {
@@ -1893,7 +1910,7 @@ function checkReconnectObservation() {
     assert.throws(() => verifyReconnect(storageRef, before, adverse), reason);
   }
   console.log(
-    'Same-Epoch reconnect self-check PASS: qualified physical fence, release, replacement, writer generation, Volume swap, missing reconnect'
+    'Same-Epoch reconnect self-check PASS: crossed Epoch, qualified physical fence, release, replacement, writer generation, Volume swap, missing reconnect'
   );
 }
 
