@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   COMMUNICATION_TABLES,
+  countTestSqlWrites,
   evaluateLookups,
   evaluatePartition,
   KERNEL_TABLES,
@@ -26,6 +27,34 @@ const partitionScript = fileURLToPath(
 const lookupScript = fileURLToPath(new URL('./storage-removed-lookup-oracle.mjs', import.meta.url));
 
 const JOURNAL = Object.fromEntries(OWNERS.map((owner) => [owner.id, owner.journal]));
+
+test('counts literal writes to owned tables and ignores labeled corruption', () => {
+  withRoot((root) => {
+    writeJournal(root, 'apps/nanocore/drizzle/workspace', ['work_records']);
+    writeSource(
+      root,
+      'storage/write.test.ts',
+      [
+        'db.exec("INSERT OR REPLACE INTO main.[work_records] VALUES (1)");',
+        'db.exec(`UPDATE "work_records"',
+        '  SET value = 1; DELETE FROM work_records WHERE value = 2`);',
+        'db.pragma("foreign_keys = OFF");',
+        '// RAW-SQL(corruption): damaged work record; no product writer creates damage',
+        'db.exec("DELETE FROM work_records");',
+        '// db.exec("INSERT INTO work_records VALUES (2)");',
+        'db.exec("INSERT INTO helper_table VALUES (3)");',
+        'db.exec("SELECT \x27DELETE FROM work_records\x27");',
+      ].join('\n')
+    );
+    const e2e = join(root, 'apps/nanocore/e2e');
+    mkdirSync(e2e);
+    writeFileSync(join(e2e, 'write.spec.ts'), 'db.exec("DELETE FROM work_records");');
+    assert.deepEqual(countTestSqlWrites(root), {
+      'apps/nanocore/e2e/write.spec.ts': 1,
+      'apps/nanocore/src/storage/write.test.ts': 4,
+    });
+  });
+});
 
 function withRoot(run) {
   const root = mkdtempSync(join(tmpdir(), 'storage-fitness-'));

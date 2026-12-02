@@ -845,15 +845,84 @@ export function sqlTableDefinitions(sql) {
     if (!/^table$/iu.test(tokens[cursor]?.[0])) continue;
     cursor += /^if$/iu.test(tokens[cursor + 1]?.[0]) ? 4 : 1;
     if (tokens[cursor + 1]?.[0] === '.') cursor += 2;
-    const identifier = tokens[cursor]?.[0];
-    if (!identifier) continue;
-    const quote = identifier[0];
-    let name = identifier;
-    if (quote === '[') name = identifier.slice(1, -1);
-    if (/^['"`]$/u.test(quote)) name = identifier.slice(1, -1).replaceAll(quote.repeat(2), quote);
-    tables.push({ name, line: lineNumber(sql, tokens[index].index) });
+    const name = sqlIdentifier(tokens[cursor]?.[0]);
+    if (name) tables.push({ name, line: lineNumber(sql, tokens[index].index) });
   }
   return tables;
+}
+
+/** Removes SQLite identifier quoting. */
+function sqlIdentifier(token = '') {
+  const quote = token[0];
+  if (quote === '[') return token.slice(1, -1);
+  if (/^['"`]$/u.test(quote)) return token.slice(1, -1).replaceAll(quote.repeat(2), quote);
+  return token;
+}
+
+/** Counts unlabeled literal SQL writes in tests against the shipped baseline tables. */
+export function countTestSqlWrites(root) {
+  const tables = new Set();
+  for (const file of globSync(`${DRIZZLE_ROOT}/**/0000_baseline.sql`, { cwd: root })) {
+    for (const { name } of sqlTableDefinitions(readFileSync(join(root, file), 'utf8')))
+      tables.add(name.toLowerCase());
+  }
+  if (tables.size === 0) throw Error('No NanoCore baseline tables found');
+  const files = globSync(['apps/nanocore/**/*.test.ts', 'apps/nanocore/e2e/**/*'], {
+    cwd: root,
+    exclude: ['**/node_modules', '**/dist', '**/coverage'],
+  }).filter((file) => SOURCE_FILE.test(file) && statSync(join(root, file)).isFile());
+  if (files.length === 0) throw Error('No NanoCore tests found');
+
+  const counts = {};
+  for (const path of files.sort()) {
+    const source = readFileSync(join(root, path), 'utf8');
+    const lines = source.split('\n');
+    let count = 0;
+    for (const piece of stringPieces(source)) {
+      if (!/\b(?:insert|update|delete|foreign_keys)\b/iu.test(piece.text)) continue;
+      const sql = piece.text.replace(/\\(['"`])/gu, '$1').replace(/\\[nrt]/gu, ' ');
+      const start = lineNumber(source, piece.index);
+      for (const offset of sqlWriteOffsets(sql, tables)) {
+        const line = start + lineNumber(sql, offset) - 1;
+        const previous = lines[line - 2] ?? '';
+        if (!/^\s*\/\/ RAW-SQL\(corruption\):/u.test(previous)) count += 1;
+      }
+    }
+    if (count > 0) counts[path.replaceAll('\\', '/')] = count;
+  }
+  return counts;
+}
+
+/** Recognizes write clauses by their literal destination and foreign-key disabling pragmas. */
+function* sqlWriteOffsets(sql, tables) {
+  const tokens = sqlTokens(sql);
+  const word = (index) => tokens[index]?.[0].toLowerCase();
+  for (const [index, [token]] of tokens.entries()) {
+    const verb = token.toLowerCase();
+    if (sqlIdentifier(verb) === 'foreign_keys') {
+      const start = word(index - 1) === '.' ? index - 2 : index;
+      const pragma = word(start - 1) === 'pragma';
+      if (
+        (start === 0 || pragma) &&
+        word(index + 1) === '=' &&
+        sqlIdentifier(word(index + 2)) === 'off'
+      ) {
+        yield tokens[pragma ? start - 1 : start].index;
+      }
+      continue;
+    }
+    if (verb !== 'insert' && verb !== 'update' && verb !== 'delete') continue;
+    let target = index + 1;
+    if (verb !== 'delete' && word(target) === 'or') target += 2;
+    if (verb !== 'update') {
+      if (word(target) !== (verb === 'insert' ? 'into' : 'from')) continue;
+      target += 1;
+    }
+    if (word(target + 1) === '.') target += 2;
+    if (!tables.has(sqlIdentifier(word(target)))) continue;
+    if (verb === 'update' && !['set', 'as', undefined].includes(word(target + 1))) continue;
+    yield tokens[index].index;
+  }
 }
 
 function workspaceTableNames(root) {
