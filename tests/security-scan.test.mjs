@@ -13,7 +13,7 @@ const { kevIds, findingsFromOsvSource, newSevereFindings, runOsv, scanImage } = 
 const { scanLocks } = await import(
   pathToFileURL(join(process.cwd(), 'scripts/check-security.mjs')).href
 );
-const { assertReleaseFindingGate } = await import(
+const { assertReleaseFindingGate, releaseFindingRecord } = await import(
   pathToFileURL(join(process.cwd(), 'scripts/security-findings.mjs')).href
 );
 const pins = JSON.parse(readFileSync(join(process.cwd(), 'scripts/security-tools.json'), 'utf8'));
@@ -348,7 +348,7 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port));
   }
 });
 
-test('image admission includes installed npm findings with exact bindings and fails closed', () => {
+test('image admission records only verified no-fix upstream findings without clearance', () => {
   const directory = mkdtempSync(join(tmpdir(), 'openkit-image-admission-'));
   try {
     const executable = join(directory, 'osv-scanner');
@@ -374,6 +374,52 @@ if (process.argv[2] === '--version') {
     const npmPath = '/usr/local/lib/node_modules/security-fixture/package.json';
     const os = { source: { type: 'os', path: '/var/lib/dpkg/status' }, packages: [] };
     for (const platform of ['linux/amd64', 'linux/arm64']) {
+      const context = {
+        image: `registry.example/synthetic@${artifact}`,
+        platform,
+        knownCves,
+        cwd: directory,
+        config,
+        env: { PATH: directory, OBSERVATION: observation, OBSERVED_ARGS: argsFile },
+      };
+      const debian = {
+        packagePurl: 'pkg:deb/debian/security-fixture@1.2.3-1?distro=debian-12',
+        ecosystem: 'Debian:12',
+        version: '1.2.3-1',
+        score: '9.8',
+      };
+      const scan = (...results) => {
+        writeFileSync(observation, JSON.stringify({ results }));
+        return scanImage(context);
+      };
+      for (const aliases of [[], [cve]]) {
+        const fixture = { ...debian, aliases };
+        const [upstream] = scan({ ...source(fixture), source: os.source });
+        const gate = {
+          findings: [upstream],
+          now: Date.now(),
+          onClear: () => assert.fail('An upstream observation must not count as clearance'),
+        };
+        assert.deepEqual(assertReleaseFindingGate(gate), []);
+        const record = releaseFindingRecord(gate);
+        assert.match(record, /Present K\/C advisory ids .*: none/u);
+        assert.match(record, /Recorded upstream advisory ids \(no fix reported; not clearance\)/u);
+        for (const id of upstream.advisoryIds) assert.ok(record.includes(JSON.stringify(id)));
+        for (const findings of [
+          scan({ ...source({ ...fixture, fixed: true }), source: os.source }),
+          [{ ...upstream, fixAvailable: undefined }],
+          scan(os, { ...source(fixture), source: { type: 'artifact', path: npmPath } }),
+          scan(os, { ...source(fixture), source: { type: 'os', path: npmPath } }),
+          scan({ ...source({ score: '9.8', aliases }), source: os.source }),
+          scan(
+            { ...source(fixture), source: os.source },
+            { ...source({ score: '9.8', aliases }), source: { type: 'unknown', path: npmPath } }
+          ),
+          normalize(fixture),
+        ]) {
+          assert.throws(() => assertReleaseFindingGate({ ...gate, findings }), /gate refused/u);
+        }
+      }
       for (const options of [
         { score: '9.8', fixed: true },
         { aliases: [cve], fixed: true },
@@ -381,16 +427,7 @@ if (process.argv[2] === '--version') {
         const report = {
           results: [os, { ...source(options), source: { type: 'unknown', path: npmPath } }],
         };
-        writeFileSync(observation, JSON.stringify(report));
-        const context = {
-          image: `registry.example/synthetic@${artifact}`,
-          platform,
-          knownCves,
-          cwd: directory,
-          config,
-          env: { PATH: directory, OBSERVATION: observation, OBSERVED_ARGS: argsFile },
-        };
-        const findings = scanImage(context);
+        const findings = scan(...report.results);
         const args = JSON.parse(readFileSync(argsFile, 'utf8'));
         assert.equal(args[args.indexOf('--x-plugins') + 1], 'javascript/packagejson');
         assert.ok(args.includes('--all-packages'));

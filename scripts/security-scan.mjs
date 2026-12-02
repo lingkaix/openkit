@@ -42,8 +42,9 @@ export function kevIds(catalog) {
  * One OSV source observation. Caller supplies its exact artifact and logical location,
  * not the scanner's temporary host path. max_severity is the pinned tool's numeric CVSS
  * result; no second CVSS implementation is maintained here. Unrated matches are H.
+ * Only the image scanner may designate its Debian package inventory as upstream evidence.
  */
-export function findingsFromOsvSource(source, { artifact, location, knownCves }) {
+export function findingsFromOsvSource(source, { artifact, location, knownCves, debianInventory }) {
   object(source);
   digest(artifact);
   text(location);
@@ -116,6 +117,11 @@ export function findingsFromOsvSource(source, { artifact, location, knownCves })
         class: cls,
         knownExploited,
         fixAvailable,
+        ...(debianInventory &&
+        /^Debian:\d+$/u.test(pkg.ecosystem) &&
+        purl.startsWith('pkg:deb/debian/')
+          ? { upstream: true }
+          : {}),
       });
     }
     if (vulnerabilities.some((vuln) => !covered.has(vuln.id))) refuse();
@@ -192,6 +198,7 @@ export function scanImage({ image, platform, knownCves, cwd, env, config }) {
         artifact: image.split('@')[1],
         location: `${platform}:${path.slice(1)}`,
         knownCves,
+        debianInventory: source.source.type === 'os' && path === '/var/lib/dpkg/status',
       })
     );
   }
