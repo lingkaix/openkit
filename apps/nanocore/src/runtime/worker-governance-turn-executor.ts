@@ -3841,22 +3841,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             deletion.control.target?.targetId !== placement.runtimeTargetId
           )
             return false;
-          const result = matchConsumedNanoHostDelete(deletion.control.outputRefs, placement, () =>
-            readOriginalNanoHostDeleteAddress(native, placement)
-          );
-          if (!result) return false;
           return (
-            readExecutionJournalLinkedInspections(workspace, deletion.ref).filter(
-              ({ inspection }) =>
-                inspection.state === 'completed' &&
-                inspection.control.kind === 'consume-receipt' &&
-                inspection.control.attemptId === attemptId &&
-                inspection.control.operationId === requestId &&
-                inspection.control.fingerprint ===
-                  commandInputHash({ child: deletion.control.fingerprint, result }) &&
-                isDeepStrictEqual(inspection.control.inputRefs, [result]) &&
-                isDeepStrictEqual(inspection.control.outputRefs, [result])
-            ).length === 1
+            matchConsumedNanoHostDelete(
+              deletion,
+              readExecutionJournalLinkedInspections(workspace, deletion.ref),
+              placement,
+              () => readOriginalNanoHostDeleteAddress(native, placement)
+            ) !== null
           );
         })
         .deferred();

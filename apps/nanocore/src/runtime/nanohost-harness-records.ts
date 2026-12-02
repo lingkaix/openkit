@@ -43,6 +43,7 @@ import {
   inspectCoreHarnessConsumption,
   isSandboxReleaseRefusalFenced,
   readCoreHarnessConsumption,
+  readExactEffectReceiptConsumption,
   recordCoreHarnessConsumption,
   sandboxReleaseRefusalExecutionId,
 } from './core-journal-records.js';
@@ -57,6 +58,7 @@ import {
   readExecutionJournalLinkedInspections,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
+import type { ExecutionInvocation, LinkedExecutionInspection } from './execution-step-journal.js';
 import { requireHarnessLoginBinding } from './harness-login-authority.js';
 import type { HarnessLoginReplacementRead } from './harness-login-selection.js';
 import { bindNanoHostAttemptRouteTokenHashes } from './nanohost-attempt-records.js';
@@ -80,6 +82,7 @@ import {
   getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  getWorkerStorageParticipant,
   getWorkerStoragePlacement,
   type WorkerStorageContributor,
   WorkerStoragePlacementInputSchema,
@@ -818,36 +821,98 @@ export function readNanoHostOriginalSandboxBinding(
   };
 }
 
-/** Reads the original provider address from the exact retained backend binding, including after release. */
+/** Resolves a retained backend attempt through its AgentSession's original Volume participant, not its Turn binding. */
+export function readOriginalNanoHostPlacementForAttempt(
+  owner: NanoHostHarnessDb,
+  session: WorkerBackendSessionRecord,
+  mode: 'held' | 'retained'
+): NanoHostOriginalSandboxBinding | null {
+  const create = getWorkerStoragePlacement(owner, { createAttemptId: session.attemptId });
+  const rows = owner.sqlite
+    .prepare(`SELECT p.storage_ref AS storageRef, p.attachment_generation AS attachmentGeneration,
+      s.sandbox_runtime_id AS sandboxRuntimeId, s.sandbox_compatibility_key AS compatibility
+      FROM worker_storage_participants p JOIN sandbox_runtime_records s
+        ON s.storage_ref = p.storage_ref AND s.writer_generation = p.attachment_generation
+      WHERE p.agent_session_id = ? AND p.workspace_id = ? AND p.thread_id = ?
+        AND s.runtime_target_id = ? AND s.origin_host_epoch_id = ?
+        AND (? IS NULL OR s.sandbox_runtime_id = ?) LIMIT 2`)
+    .all(
+      session.agentSessionId,
+      session.workspaceId,
+      session.threadId,
+      session.runtimeTargetId,
+      session.originPhysicalEpoch,
+      create?.sandboxRuntimeId ?? null,
+      create?.sandboxRuntimeId ?? null
+    ) as Array<{
+    storageRef: string;
+    attachmentGeneration: number;
+    sandboxRuntimeId: string;
+    compatibility: string;
+  }>;
+  if (!create && rows.length === 0) {
+    // A known participant but no exact placement is damaged lineage, not historical absence.
+    const participant = owner.sqlite
+      .prepare('SELECT 1 FROM worker_storage_participants WHERE agent_session_id = ? LIMIT 1')
+      .get(session.agentSessionId);
+    if (!participant) return null;
+  }
+  if (rows.length !== 1)
+    throw new Error('Original NanoHost placement has no unique AgentSession participant.');
+  const row = rows[0]!;
+  const participant = getWorkerStorageParticipant(owner, {
+    ...row,
+    agentSessionId: session.agentSessionId,
+  });
+  const original = participant && readNanoHostOriginalSandboxBinding(owner, participant);
+  if (
+    !original ||
+    participant.workspaceId !== session.workspaceId ||
+    participant.threadId !== session.threadId ||
+    original.placement.sandboxRuntimeId !== row.sandboxRuntimeId ||
+    original.retirementTarget.runtimeTargetId !== session.runtimeTargetId ||
+    original.retirementTarget.deploymentId !== session.deploymentId ||
+    original.retirementTarget.originHostEpochId !== session.originPhysicalEpoch ||
+    (!create &&
+      nanoHostSandboxId(row.compatibility) !==
+        nanoHostSandboxIdFromBackendSessionId(session.backendSessionId))
+  )
+    throw new Error('Original NanoHost placement disagrees with its backend lineage.');
+  if (
+    mode === 'held' &&
+    (participant.releaseProofRef !== null || original.placement.releaseProofRef !== null)
+  )
+    return null;
+  return original;
+}
+
+/** Reads the exact provider address even after the participant or original placement was released. */
 export function readOriginalNanoHostDeleteAddress(
   owner: NanoHostHarnessDb,
   session: WorkerBackendSessionRecord
 ): string | null {
-  const original = readNanoHostOriginalSandboxBinding(owner, session.sandboxBindingRef);
+  const original = readOriginalNanoHostPlacementForAttempt(owner, session, 'retained');
   if (!original) return null;
-  const { placement, retirementTarget } = original;
-  if (
-    retirementTarget.runtimeTargetId !== session.runtimeTargetId ||
-    retirementTarget.deploymentId !== session.deploymentId ||
-    retirementTarget.originHostEpochId !== session.originPhysicalEpoch ||
-    placement.providerNativeId === null
-  )
-    throw new Error('Original NanoHost delete placement disagrees with its backend lineage.');
-  return placement.providerAddress;
+  if (original.placement.providerNativeId === null)
+    throw new Error('Original NanoHost delete placement has no bound provider identity.');
+  return original.placement.providerAddress;
 }
 
-/** Matches a recorded success fingerprint. Exact prior consumption can prove the historical form. */
+/** Matches current or historical Delete fingerprints only with the exact original journal consumption. */
 export function matchConsumedNanoHostDelete(
-  outputRefs: readonly string[],
+  original: ExecutionInvocation,
+  linked: readonly LinkedExecutionInspection[],
   session: WorkerBackendSessionRecord,
-  readOriginalAddress: () => string | null
+  readOriginalAddress: () => string | null | undefined
 ): string | null {
-  const [recorded] = outputRefs;
-  if (outputRefs.length !== 1 || !recorded) return null;
-  const logicalId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
-  if (recorded === commandInputHash({ sandboxId: logicalId, state: 'deleted' })) return recorded;
+  const recorded = readExactEffectReceiptConsumption(original, linked);
+  if (recorded === null) return null;
   const sandboxId = readOriginalAddress();
-  return sandboxId !== null && recorded === commandInputHash({ sandboxId, state: 'deleted' })
+  if (sandboxId === undefined) return null;
+  if (sandboxId !== null && recorded === commandInputHash({ sandboxId, state: 'deleted' }))
+    return recorded;
+  const logicalId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
+  return recorded === commandInputHash({ sandboxId: logicalId, state: 'deleted' })
     ? recorded
     : null;
 }

@@ -42,16 +42,26 @@ import {
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { settleCoreIdleJournal } from './core-journal-records.js';
 import {
   bindSchedulerExecutionAttemptSession,
+  closeSchedulerExecutionAttemptWithoutEffects,
   createSchedulerExecutionAttempt,
   finalizeSchedulerExecutionAttemptInput,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
-import { CORE_IDLE_CLEANUP_EXECUTION_DEFINITION } from './execution-journal.js';
+import {
+  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+  executionJournalProcessWitness,
+  readExecutionJournalInvocation,
+  readExecutionJournalRoot,
+  settleExecutionJournalStep,
+  writeExecutionJournalIntent,
+} from './execution-journal.js';
 import { readConsumedIdleDelete } from './execution-reconciler.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
+import { nanoHostSandboxId } from './nanohost-capture-anchors.js';
 import {
   createNanoHostEffectRequest,
   stableNanoHostEffectJson,
@@ -269,7 +279,9 @@ it.each([
   'review r2f direct import bytes buffer',
   'claim changes after enqueue',
   'cleaned original Delete redelivery',
+  'cleaned reused resident Delete redelivery',
   'consumed historical Delete redelivery',
+  'late historical Delete redelivery',
 ] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
   const coreDb = createTestCoreDb(root);
@@ -521,38 +533,71 @@ it.each([
     };
     if (
       change === 'cleaned original Delete redelivery' ||
-      change === 'consumed historical Delete redelivery'
+      change === 'cleaned reused resident Delete redelivery' ||
+      change === 'consumed historical Delete redelivery' ||
+      change === 'late historical Delete redelivery'
     ) {
       await nativeStorage.owner.writeStorageAttachment(
         { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
         owner
       );
       const sandboxBindingRef = command.placement.projection.sandboxBindingRef;
+      const reused = change === 'cleaned reused resident Delete redelivery';
+      if (reused) {
+        // The fixture seeds the resident; the first Turn delivered no Worker command.
+        closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+          attemptId: attempt.attemptId,
+          cause: 'fixture-first-turn-closed',
+          noOutstandingEffects: true,
+        });
+      }
+      const deleteEntry = reused
+        ? await createTestQueueEntry(coreDb, {
+            workspaceId,
+            threadId: entry.threadId,
+            backendId: 'nanohost',
+            queueEntryId: 'queue-c1-reused',
+            requestedAgentId: 'agent_worker',
+            text: 'Admit the next Turn in the original AgentSession.',
+            triggerActor: entry.triggerActor,
+            turnId: testEntityId('tu', 'c1-reused-turn'),
+          })
+        : entry;
+      const { attemptId } = reused
+        ? createSchedulerExecutionAttempt(coreDb, {
+            entry: deleteEntry,
+            preparationInput: { admission: deleteEntry },
+          })
+        : attempt;
+      const attemptBindingRef = reused ? 'later-Turn-binding' : sandboxBindingRef;
+      const logicalId = reused
+        ? nanoHostSandboxId(command.placement.projection.sandboxCompatibilityKey)
+        : 'nh-0123456789abcdef';
       const identity = {
         agentSessionId: facts.agentSessionId,
         backendKind: 'openshell' as const,
-        backendSessionId: 'nh-0123456789abcdef-0123456789abcdef',
+        backendSessionId: `${logicalId}-0123456789abcdef`,
         deploymentId,
-        packageSnapshotId: 'original-package',
+        packageSnapshotId: reused ? 'reused-package' : 'original-package',
         runtimeTargetId: targetId,
         stagingDirectoryRef: 'runtime-staging/original-package',
         transientProviderInstanceId: null,
       };
       bindSchedulerExecutionAttemptSession(coreDb, {
-        attemptId: attempt.attemptId,
+        attemptId,
         agentSessionId: identity.agentSessionId,
       });
       finalizeSchedulerExecutionAttemptInput(coreDb, {
-        attemptId: attempt.attemptId,
+        attemptId,
         inputRef: identity.packageSnapshotId,
-        bindingRef: sandboxBindingRef,
+        bindingRef: attemptBindingRef,
       });
       await recordWorkerBackendSessionMaterializing(coreDb, {
         identity,
-        lineage: entry,
+        lineage: deleteEntry,
         backendLineage: { kind: 'reference', imageRef: 'worker:test' },
         backendVersion: '0.0.99',
-        sandboxBindingRef,
+        sandboxBindingRef: attemptBindingRef,
       });
       for (const [fromState, toState] of [
         ['materializing', 'cleanup-pending'],
@@ -560,20 +605,14 @@ it.each([
       ] as const) {
         await nativeStorage.owner.backendSession({
           kind: 'transition',
-          attemptId: attempt.attemptId,
+          attemptId,
           fromState,
           toState,
         });
       }
-      const logicalId = 'nh-0123456789abcdef';
-      const { requestId } = createNanoHostEffectRequest(
-        identity,
-        attempt.attemptId,
-        'sandbox.delete',
-        {
-          sandboxId: logicalId,
-        }
-      );
+      const { requestId } = createNanoHostEffectRequest(identity, attemptId, 'sandbox.delete', {
+        sandboxId: logicalId,
+      });
       expect(placement!.providerAddress).not.toBe(logicalId);
       const result = { requestId, sandboxId: placement!.providerAddress, state: 'deleted' };
       await expect(
@@ -596,9 +635,9 @@ it.each([
       expect(Buffer.concat(body)).toHaveLength(0);
       const committedId = requestId!;
       const consumed =
-        change === 'consumed historical Delete redelivery'
-          ? { ...result, sandboxId: logicalId }
-          : result;
+        change === 'cleaned original Delete redelivery' || reused
+          ? result
+          : { ...result, sandboxId: logicalId };
       const fingerprint = commandInputHash({
         sandboxId: consumed.sandboxId,
         state: consumed.state,
@@ -646,14 +685,14 @@ it.each([
           target: { backendKind: 'openshell', targetId, allocationRef: sandboxBindingRef },
           workId: committedId,
           operationId: committedId,
-          attemptId: attempt.attemptId,
+          attemptId,
           invocationId: committedId,
           actor: entry.triggerActor,
           inputRefs: [identity.packageSnapshotId],
           outputRefs: [],
           fingerprint,
           permittingDecisionRef: null,
-          authorityRefs: [sandboxBindingRef],
+          authorityRefs: reused ? [attemptBindingRef, sandboxBindingRef] : [sandboxBindingRef],
           retryDeclarationRef: null,
           retryPermitted: false,
           deadlineUnixNano: null,
@@ -661,10 +700,74 @@ it.each([
         },
         span: { ...span, spanId: 'c'.repeat(16), parentSpanId: span.spanId },
       };
+      if (change === 'late historical Delete redelivery') {
+        const witness = executionJournalProcessWitness();
+        const ref = { execution: intent.execution.ref, stepId: intent.stepId };
+        const decoy: ExecutionJournalIntent = {
+          ...intent,
+          stepId: `${intent.stepId}:other`,
+          inspectedStep: ref,
+          control: {
+            ...intent.control,
+            kind: 'consume-receipt',
+            target: null,
+            invocationId: `${intent.control.invocationId}:other`,
+            inputRefs: [commandInputHash({ wrong: true })],
+          },
+          span: {
+            ...intent.span,
+            name: 'unrelated-consume-witness',
+            spanId: 'd'.repeat(16),
+            links: [
+              {
+                traceId: intent.span.traceId,
+                spanId: intent.span.spanId,
+                flags: intent.span.flags,
+                attributes: [],
+                droppedAttributesCount: 0,
+              },
+            ],
+          },
+        };
+        coreDb.sqlite.transaction(() => {
+          writeExecutionJournalIntent(coreDb, intent, witness);
+          settleCoreIdleJournal(coreDb, intent, 'unknown', undefined, witness);
+          writeExecutionJournalIntent(coreDb, decoy, witness);
+          const root = readExecutionJournalRoot(coreDb, ref.execution);
+          settleExecutionJournalStep(coreDb, {
+            ref: { execution: ref.execution, stepId: decoy.stepId },
+            expectedExecutionRevision: root.revision,
+            state: 'completed',
+            outputRefs: [fingerprint],
+            span: {
+              ...decoy.span,
+              endTimeUnixNano: decoy.span.startTimeUnixNano,
+              status: { code: 'OK' },
+            },
+            nextPhase: 'closing',
+            terminalCause: root.terminalCause,
+            exclusionRefs: root.exclusionRefs,
+          });
+        })();
+        await expect(dispatch.result(physical, 'sandbox.delete', consumed)).rejects.toThrow(
+          'NanoHost idle cleanup retained consumption conflicts.'
+        );
+        coreDb.sqlite.transaction(() =>
+          settleCoreIdleJournal(coreDb, intent, 'completed', fingerprint, witness)
+        )();
+        await expect(
+          dispatch.result(physical, 'sandbox.delete', consumed)
+        ).resolves.toBeUndefined();
+        expect(readExecutionJournalInvocation(coreDb, ref)).toMatchObject({
+          state: 'unknown',
+          control: { outputRefs: [] },
+        });
+        return;
+      }
       recordPlacementIdleDelete(coreDb, intent, fingerprint);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => {
-          const cleaned = getWorkerBackendSession({ sqlite }, attempt.attemptId)!;
+          const cleaned = getWorkerBackendSession({ sqlite }, attemptId)!;
           return readConsumedIdleDelete(coreDb, cleaned, { sqlite });
         })
       ).toMatchObject({ kind: 'idle-deleted', requestId });

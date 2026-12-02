@@ -50,8 +50,8 @@ import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore } from '../lib/store.js';
 import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import {
-  readNanoHostOriginalSandboxBinding,
   readNanoHostReadyBindingCleanup,
+  readOriginalNanoHostPlacementForAttempt,
 } from '../runtime/nanohost-harness-records.js';
 import {
   requireSchedulerExecutionAttemptAdmissionContext,
@@ -123,7 +123,10 @@ import {
   assertCurrentWorkerCredentialAuthority,
 } from './agent-environment.js';
 import { publishCoreJournal } from './core-journal-owner.js';
-import { readSandboxReleaseRefusalFence } from './core-journal-records.js';
+import {
+  hasCoreIdleCleanupConsumption,
+  readSandboxReleaseRefusalFence,
+} from './core-journal-records.js';
 import {
   OriginalEffectAuthorityChangedError,
   readEffectAuthority,
@@ -171,6 +174,7 @@ import {
 } from './nanohost-attempt-records.js';
 import {
   nanoHostSandboxId,
+  readNanoHostSandboxCorrelationId,
   readNanoHostWorkspaceCaptureAnchors,
 } from './nanohost-capture-anchors.js';
 import {
@@ -258,6 +262,7 @@ import type {
 } from './types.js';
 import {
   getWorkerBackendSession,
+  getWorkerBackendSessionByPackage,
   type WorkerBackendSessionRecord,
 } from './worker-backend-session-records.js';
 import {
@@ -405,15 +410,6 @@ const NANO_HOST_FILE_EXPORT_MAX_BYTES = 256 * 1024 * 1024;
 const NANO_HOST_RUNTIME_ENV_VALUE_MAX_BYTES = 64 * 1024;
 /** Maximum raw value accepted for one runtime credential file. */
 const NANO_HOST_RUNTIME_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-/** Key-validated local correlation on Sandbox row alias `s`; not a provider selector. */
-const NANO_HOST_SANDBOX_CORRELATION_SQL = `CASE
-  WHEN length(CAST(s.sandbox_compatibility_key AS BLOB)) = 71
-    AND length(s.sandbox_compatibility_key) = 71
-    AND substr(s.sandbox_compatibility_key, 1, 7) = 'sha256:'
-    AND substr(s.sandbox_compatibility_key, 8) NOT GLOB '*[^0-9a-f]*'
-  THEN 'nh-' || substr(s.sandbox_compatibility_key, 8, 16)
-END`;
 
 /** Environment variables used by NanoCore turn executor selection. */
 export interface TurnExecutorFactoryEnv {
@@ -3674,8 +3670,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const sandboxId = this.readOriginalEffectBinding(
       this.durableBackendSessionIdentity(session),
       session.attemptId,
-      occurrence.physicalEpoch,
-      session.sandboxBindingRef ?? undefined
+      occurrence.physicalEpoch
     )?.placement.providerAddress;
     if (!sandboxId) throw new Error('NanoHost retained cleanup has no original Sandbox placement.');
     // Registration is synchronous for cleanup. The result can arrive only after listen.
@@ -4343,23 +4338,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (selection.action === 'delete' || (selection.action === 'release' && sameEpoch)) {
       const reader = createExecutionStepJournalReader(this.coreDb, { kind: 'server' });
       const original = await reader.readInvocation(candidate.ref);
-      const linked = await reader.readLinkedInspections(candidate.ref);
       if (
         original.state !== 'completed' ||
         original.carriage.operation !==
           (selection.action === 'delete' ? 'bridge.close' : 'sandbox.delete') ||
-        original.control.outputRefs.length !== 1 ||
-        !/^sha256:[0-9a-f]{64}$/.test(original.control.outputRefs[0]!) ||
-        !linked.some(
-          ({ inspection }) =>
-            inspection.state === 'completed' &&
-            inspection.control.kind === 'consume-receipt' &&
-            inspection.ref.execution.executionId === candidate.ref.execution.executionId &&
-            inspection.ref.stepId === `${candidate.ref.stepId}:consume` &&
-            inspection.control.operationId === original.carriage.requestId &&
-            isDeepStrictEqual(inspection.control.inputRefs, original.control.outputRefs) &&
-            isDeepStrictEqual(inspection.control.outputRefs, original.control.outputRefs)
-        )
+        !hasCoreIdleCleanupConsumption(this.coreDb, original)
       )
         throw new Error('Selected idle cleanup has no exact consumed physical proof.');
     }
@@ -9682,39 +9665,26 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     this.idleCleanup.onCommit();
   }
 
-  /** Reads the original placement from the stored Sandbox binding before later effect carriage. */
+  /** Rechecks the exact backend and participant-owned resident before later effect carriage. */
   private readOriginalEffectBinding(
     identity: WorkerGovernanceBackendSessionIdentity,
     attemptId: string,
     originPhysicalEpoch: string,
     sandboxBindingRef?: string
   ) {
-    const anchor = this.findDurableBackendSession(identity, attemptId);
     const livePartial = this.livePartialMaterializations.get(identity.packageSnapshotId);
     const partial = livePartial?.attemptId === attemptId ? livePartial : null;
-    const partialBindingRef = partial?.sandboxBindingRef;
-    if (
-      partialBindingRef &&
-      anchor?.sandboxBindingRef &&
-      partialBindingRef !== anchor.sandboxBindingRef
-    )
-      return null;
-    const retainedBindingRef = partialBindingRef ?? anchor?.sandboxBindingRef;
-    if (sandboxBindingRef && retainedBindingRef && sandboxBindingRef !== retainedBindingRef)
-      return null;
-    const key = sandboxBindingRef ?? retainedBindingRef;
-    if (!key) return null;
     return this.readNanoHost((owner) => {
-      const binding = readNanoHostOriginalSandboxBinding(owner, key);
+      const anchor = this.findDurableBackendSession(identity, attemptId, owner);
+      if (!anchor || anchor.originPhysicalEpoch !== originPhysicalEpoch) return null;
+      const binding = readOriginalNanoHostPlacementForAttempt(owner, anchor, 'held');
       if (
         !binding ||
-        binding.retirementTarget.runtimeTargetId !== identity.runtimeTargetId ||
-        binding.retirementTarget.deploymentId !== identity.deploymentId ||
-        binding.retirementTarget.originHostEpochId !== originPhysicalEpoch ||
-        binding.placement.releaseProofRef !== null ||
         binding.placement.providerNativeId === null ||
+        (sandboxBindingRef !== undefined && binding.sandboxBindingRef !== sandboxBindingRef) ||
         (partial &&
-          (binding.placement.storageRef !== partial.storageRef ||
+          (binding.sandboxBindingRef !== partial.sandboxBindingRef ||
+            binding.placement.storageRef !== partial.storageRef ||
             binding.placement.writerGeneration !== partial.attachmentGeneration))
       )
         return null;
@@ -10469,10 +10439,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     readonly sandboxCompatibilityKey: string;
     readonly updatedAt: string;
   } | null {
-    const rows = this.readNanoHost(({ sqlite }) =>
-      sqlite
+    const correlation = nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId);
+    const candidates = this.readNanoHost((owner) => {
+      const retained = getWorkerBackendSessionByPackage(owner, identity.packageSnapshotId);
+      const anchor =
+        retained && this.findDurableBackendSession(identity, retained.attemptId, owner);
+      const original = anchor && readOriginalNanoHostPlacementForAttempt(owner, anchor, 'retained');
+      return owner.sqlite
         .prepare(
-          `SELECT DISTINCT s.sandbox_binding_ref AS sandboxBindingRef,
+          `WITH candidates AS (SELECT s.sandbox_binding_ref AS sandboxBindingRef,
                 s.sandbox_compatibility_key AS sandboxCompatibilityKey,
                 s.runtime_target_id AS runtimeTargetId,
                 t.deployment_id AS deploymentId,
@@ -10481,23 +10456,22 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 s.drain_state AS drainState,
                 s.cleanup_state AS cleanupState,
                 s.origin_host_epoch_id AS originPhysicalEpoch,
-                s.updated_at AS updatedAt
+                s.updated_at AS updatedAt,
+                (s.sandbox_binding_ref IS @residentBinding
+                 OR EXISTS (SELECT 1 FROM harness_instance_records h
+                    JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id
+                    WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND b.agent_session_id = @session)) AS explicitLineage
          FROM sandbox_runtime_records s
-         LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
-         LEFT JOIN harness_instance_records h ON h.sandbox_runtime_id = s.sandbox_runtime_id
-         LEFT JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id
-         LEFT JOIN worker_backend_sessions w
-           ON w.package_snapshot_id = ? AND w.runtime_target_id = s.runtime_target_id
-         WHERE ((${NANO_HOST_SANDBOX_CORRELATION_SQL}) = ?
-           OR s.sandbox_binding_ref = w.sandbox_binding_ref
-           OR b.agent_session_id = ?)`
+         LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id)
+         SELECT * FROM candidates
+         WHERE explicitLineage OR ('nh-' || substr(sandboxCompatibilityKey, 8, 16)) = @correlation`
         )
-        .all(
-          identity.packageSnapshotId,
-          nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId),
-          identity.agentSessionId
-        )
-    ) as Array<{
+        .all({
+          residentBinding: original?.sandboxBindingRef ?? null,
+          session: identity.agentSessionId,
+          correlation,
+        });
+    }) as Array<{
       readonly cleanupState: string;
       readonly deploymentId: string | null;
       readonly drainState: string;
@@ -10508,7 +10482,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       readonly sandboxBindingRef: string;
       readonly sandboxCompatibilityKey: string;
       readonly updatedAt: string;
+      readonly explicitLineage: 0 | 1;
     }>;
+    // SQL only narrows candidates. Every selected candidate must decode through the A4 codec.
+    const rows = candidates.filter((row) => {
+      const key = readNanoHostSandboxCorrelationId(row.sandboxCompatibilityKey);
+      return key !== null && (row.explicitLineage === 1 || key === correlation);
+    });
     if (rows.length > 1) {
       throw new Error('NanoHost cleanup lineage matches more than one durable Sandbox.');
     }
@@ -10537,9 +10517,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Reads one exact durable backend anchor without choosing its cleanup target. */
   private findDurableBackendSession(
     identity: WorkerGovernanceBackendSessionIdentity,
-    attemptId = this.requireAttemptId(identity.packageSnapshotId)
+    attemptId = this.requireAttemptId(identity.packageSnapshotId),
+    owner?: Parameters<typeof getWorkerBackendSession>[0]
   ): WorkerBackendSessionRecord | null {
-    const session = this.readNanoHost((owner) => getWorkerBackendSession(owner, attemptId));
+    const session = owner
+      ? getWorkerBackendSession(owner, attemptId)
+      : this.readNanoHost((native) => getWorkerBackendSession(native, attemptId));
     if (!session) {
       return null;
     }

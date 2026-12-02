@@ -291,7 +291,7 @@ The Core baseline defines `control_executions` and `control_execution_steps` und
 
 Native keys preserve per-execution order and global invocation identity while permitting multiple open steps. A control parent is a prior step in the same execution, independent of the paired inspection reference. Parent/identity changes, ended-row updates and closed-root reopening refuse. An intent may settle once, adding output references and final span facts without changing original control inputs or clock authority. Settlement must preserve the retained control JSON, including unknown descriptive additions, while replacing only `outputRefs`; reconstructing it from a narrowed reader model can violate the native identity guard. Retention deletion and fence release retain their existing owners; the schema supplies neither an execution grant nor automatic cleanup.
 
-`../runtime/execution-journal.ts` owns the journal reader and intent writer; runtime and storage producers, for example `../runtime/core-journal-records.ts` and `core-journal-native.ts`, call it. Schema and constraint probes do not qualify production effect or replay behavior.
+`../runtime/execution-journal.ts` owns the journal reader and intent writer; runtime and storage producers, for example `../runtime/core-journal-records.ts` and `core-journal-native.ts`, call it. For idle cleanup, storage checks exact linked receipt consumption through `hasCoreIdleCleanupConsumption`. A late result can be acknowledged but does not settle the original unknown step. Terminal attachment proof decodes the retained Sandbox correlation with the A4 placement schema, not SQL string tests. Schema and constraint probes do not qualify production effect or replay behavior.
 
 ## File Record Rules
 

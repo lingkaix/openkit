@@ -11,12 +11,14 @@ import {
 import type { CoreDb } from '../storage/db.js';
 import {
   CORE_HARNESS_CONSUME_EXECUTION_DEFINITION,
+  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   type CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
   settleExecutionJournalStep,
+  WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
   writeExecutionJournalIntent,
 } from './execution-journal.js';
 import type {
@@ -26,6 +28,7 @@ import type {
   ExecutionJournalIntent,
   ExecutionJournalSpan,
   ExecutionStepRef,
+  LinkedExecutionInspection,
 } from './execution-step-journal.js';
 
 /** Builds only local Core acknowledgement/recovery decisions, never contact or retry authority. */
@@ -271,22 +274,63 @@ export function recordCoreIdleHarnessConsumptionInDb(
   } as const;
 }
 
-/** Proves the exact linked consumption of the original physical effect result. */
-export function hasCoreIdleCleanupConsumption(db: CoreDb, original: ExecutionInvocation): boolean {
+/** Reads the one exact consumed result, including late evidence that cannot revise an unknown original. */
+export function readExactEffectReceiptConsumption(
+  original: ExecutionInvocation,
+  linked: readonly LinkedExecutionInspection[]
+): string | null {
+  const control = original.control;
+  const requestId = original.carriage.requestId;
+  const idle = control.definitionVersion === CORE_IDLE_CLEANUP_EXECUTION_DEFINITION;
   if (
-    original.control.outputRefs.length !== 1 ||
-    !/^sha256:[0-9a-f]{64}$/.test(original.control.outputRefs[0]!)
+    (!idle && control.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION) ||
+    !requestId ||
+    control.operationId !== requestId ||
+    control.kind === 'consume-receipt' ||
+    (original.state !== 'completed' && original.state !== 'failed' && original.state !== 'unknown')
   )
-    return false;
-  return readExecutionJournalLinkedInspections(db, original.ref).some(
-    ({ inspection }) =>
-      inspection.state === 'completed' &&
-      inspection.control.kind === 'consume-receipt' &&
-      inspection.ref.execution.executionId === original.ref.execution.executionId &&
-      inspection.ref.stepId === `${original.ref.stepId}:consume` &&
-      inspection.control.operationId === original.carriage.requestId &&
-      isDeepStrictEqual(inspection.control.inputRefs, original.control.outputRefs) &&
-      isDeepStrictEqual(inspection.control.outputRefs, original.control.outputRefs)
+    return null;
+  const late = idle && original.state === 'unknown' && control.outputRefs.length === 0;
+  const proofs = linked.filter(({ inspectedStep, inspection }) => {
+    const [result] = inspection.control.outputRefs;
+    if (
+      !result ||
+      !/^sha256:[0-9a-f]{64}$/.test(result) ||
+      !isDeepStrictEqual(inspectedStep, original.ref) ||
+      !isDeepStrictEqual(inspection.ref.execution, original.ref.execution) ||
+      inspection.state !== 'completed' ||
+      (!late && !isDeepStrictEqual(control.outputRefs, [result])) ||
+      (idle && inspection.ref.stepId !== `${original.ref.stepId}:consume`)
+    )
+      return false;
+    // Idle uses the deterministic step and invocation. A Turn's Workspace writer allocates its
+    // linked step once and binds it to the original child fingerprint instead.
+    return isDeepStrictEqual(inspection.control, {
+      ...control,
+      kind: 'consume-receipt',
+      target: null,
+      invocationId: idle ? `${control.invocationId}:consume` : inspection.control.invocationId,
+      inputRefs: [result],
+      outputRefs: [result],
+      fingerprint: commandInputHash(
+        idle
+          ? { operation: requestId, resultFingerprint: result }
+          : { child: control.fingerprint, result }
+      ),
+      deadlineUnixNano: null,
+    });
+  });
+  return proofs.length === 1 ? proofs[0]!.inspection.control.outputRefs[0]! : null;
+}
+
+/** Proves an original result consumed in place; late evidence alone cannot release the original. */
+export function hasCoreIdleCleanupConsumption(db: CoreDb, original: ExecutionInvocation): boolean {
+  return (
+    original.control.outputRefs.length === 1 &&
+    readExactEffectReceiptConsumption(
+      original,
+      readExecutionJournalLinkedInspections(db, original.ref)
+    ) !== null
   );
 }
 

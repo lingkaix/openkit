@@ -86,6 +86,7 @@ import type {
   ExecutionStepRef,
 } from '../runtime/execution-step-journal.js';
 import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
+import { readNanoHostSandboxCorrelationId } from '../runtime/nanohost-capture-anchors.js';
 import {
   createNanoHostEffectRequest,
   nanoHostSandboxIdFromBackendSessionId,
@@ -2319,18 +2320,12 @@ function provesCurrentVolumeAttachment(
     sandboxBindingRef === session.sandboxBindingRef
       ? null
       : readNanoHostWorkerLease({ sqlite }, grant, attempt);
-  return (
-    sqlite
-      .prepare(
-        `SELECT 1
+  const key = sqlite
+    .prepare(
+      `SELECT s.sandbox_compatibility_key
        FROM sandbox_runtime_records s
        WHERE s.sandbox_binding_ref = @sandboxBindingRef AND s.runtime_target_id = @targetId
          AND s.origin_host_epoch_id = @epoch
-         AND length(CAST(s.sandbox_compatibility_key AS BLOB)) = 71
-         AND length(s.sandbox_compatibility_key) = 71
-         AND substr(s.sandbox_compatibility_key, 1, 7) = 'sha256:'
-         AND substr(s.sandbox_compatibility_key, 8) NOT GLOB '*[^0-9a-f]*'
-         AND ('nh-' || substr(s.sandbox_compatibility_key, 8, 16)) = @sandboxId
          AND (s.sandbox_binding_ref = @grantBindingRef OR EXISTS (
            SELECT 1 FROM harness_instance_records h
            JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id
@@ -2338,18 +2333,21 @@ function provesCurrentVolumeAttachment(
              AND b.agent_session_id = @agentSessionId AND b.workspace_id = @workspaceId
              AND b.thread_id = @threadId AND b.schema_version = 1 AND h.schema_version = 1
          ))`
-      )
-      .get({
-        agentSessionId: attempt.agentSessionId,
-        workspaceId: attempt.workspaceId,
-        threadId: attempt.threadId,
-        harnessId: route?.binding.harnessInstanceId ?? null,
-        grantBindingRef: session.sandboxBindingRef,
-        sandboxBindingRef,
-        targetId: session.runtimeTargetId,
-        epoch: session.originPhysicalEpoch,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-      }) !== undefined
+    )
+    .pluck()
+    .get({
+      agentSessionId: attempt.agentSessionId,
+      workspaceId: attempt.workspaceId,
+      threadId: attempt.threadId,
+      harnessId: route?.binding.harnessInstanceId ?? null,
+      grantBindingRef: session.sandboxBindingRef,
+      sandboxBindingRef,
+      targetId: session.runtimeTargetId,
+      epoch: session.originPhysicalEpoch,
+    });
+  return (
+    readNanoHostSandboxCorrelationId(key) ===
+    nanoHostSandboxIdFromBackendSessionId(session.backendSessionId)
   );
 }
 

@@ -17,6 +17,7 @@ import {
   listExecutionCandidates,
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
+  readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
 } from './execution-journal.js';
 import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
@@ -80,14 +81,18 @@ export function readConsumedIdleDelete(
     original.control.target.allocationRef !== original.carriage.bindingRef ||
     !original.control.authorityRefs.includes(session.sandboxBindingRef) ||
     !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch) ||
-    !hasCoreIdleCleanupConsumption(db, original) ||
-    !matchConsumedNanoHostDelete(original.control.outputRefs, session, () => {
-      if (native) return readOriginalNanoHostDeleteAddress(native, session);
-      const read = readNanoHostObservation(db.dataRoot, (sqlite) =>
-        readOriginalNanoHostDeleteAddress({ sqlite }, session)
-      );
-      return read.state === 'ready' ? read.value : null;
-    })
+    !matchConsumedNanoHostDelete(
+      original,
+      readExecutionJournalLinkedInspections(db, original.ref),
+      session,
+      () => {
+        if (native) return readOriginalNanoHostDeleteAddress(native, session);
+        const read = readNanoHostObservation(db.dataRoot, (sqlite) =>
+          readOriginalNanoHostDeleteAddress({ sqlite }, session)
+        );
+        return read.state === 'ready' ? read.value : undefined;
+      }
+    )
   )
     return null;
   const ended = readExecutionJournalEndedStep(db, ref);

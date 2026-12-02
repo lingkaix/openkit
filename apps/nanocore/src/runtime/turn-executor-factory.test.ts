@@ -3531,12 +3531,31 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
+it('keeps attempt consumers on the participant placement reader', () => {
+  for (const file of [
+    'turn-executor-factory.ts',
+    'nanohost-session-dispatch.ts',
+    'execution-reconciler.ts',
+    'worker-governance-turn-executor.ts',
+  ]) {
+    const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+    expect(source, file).not.toContain('readNanoHostOriginalSandboxBinding');
+    expect(source, file).not.toMatch(/\bw\.sandbox_binding_ref\s*=\s*s\.sandbox_binding_ref\b/);
+  }
+  const native = readFileSync(new URL('nanohost-harness-records.ts', import.meta.url), 'utf8');
+  expect(native).not.toMatch(/readNanoHostOriginalSandboxBinding\(owner,\s*\w+\.sandboxBindingRef\)/);
+});
+
 /** Sets up original Native ownership without requiring the separate bridge/import pairing. */
 async function createHeldFactoryRouteFixture(label: string) {
   const coreDb = await createFactoryCoreDb();
   const target = await recordTestNativeRuntimeTarget(coreDb);
   const effects: NanoHostSessionEffectRequest[] = [];
-  const sessionDispatch = createFactoryNanoHostDispatch(effects);
+  const sessionDispatch = createFactoryNanoHostDispatch(effects, {
+    async onExport() {
+      throw new Error('Fixture stops at the original export delivery.');
+    },
+  });
   const openBackend = () => {
     const options = {
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -3750,6 +3769,7 @@ it.each([
     const unknownVolume = route === 'warm unknown Volume' || route === 'cold unknown Volume';
     const reusable = route === 'same session' || route === 'existing binding restore';
     const sameSession = reusable || unknownVolume;
+    const reusedDigest = 'e'.repeat(64);
     const next = await completeNanoHostPackage({
       snapshotId: `next_held_${label}`,
       scope: {
@@ -3791,6 +3811,16 @@ it.each([
         harnessInstanceId: resident.harnessInstanceId,
         timestamp,
       });
+      if (route === 'same session') {
+        const { initializeNanoHostRuntimeCheckVersions } = await import('./nanohost-harness.js');
+        await initializeNanoHostRuntimeCheckVersions(fixtureHarnessWriter(coreDb), {
+          agentSessionRuntimeBindingId: binding.agentSessionRuntimeBindingId,
+          harnessInstanceId: resident.harnessInstanceId,
+          agentSessionId: binding.agentSessionId,
+          expectedVersionsJson: null,
+          versions: [],
+        });
+      }
       await queueNanoHostHarnessOperation(coreDb, {
         harnessInstanceId: resident.harnessInstanceId,
         operation: 'session.open',
@@ -3811,8 +3841,8 @@ it.each([
           disposition: 'succeeded',
           body: {
             maxActiveTurns: 1,
-            nativeHandleDigest: null,
-            nativeHandleState: 'pending',
+            nativeHandleDigest: route === 'same session' ? reusedDigest : null,
+            nativeHandleState: route === 'same session' ? 'ready' : 'pending',
             state: 'open',
           },
         },
@@ -3918,6 +3948,53 @@ it.each([
         expect(beforeMaterialization).toHaveBeenCalledTimes(1);
         expect(effects.map(({ kind }) => kind)).toEqual(['image.inspect']);
         expect(copy).toHaveBeenCalledTimes(1);
+        if (route === 'same session' && 'value' in result) {
+          const workspace = openWorkspaceDb(coreDb.dataRoot, next.scope.workspaceId);
+          // The Inspect peer is independent of placement. Leave import, collect and export on the real Factory path.
+          const inspect = vi.spyOn(backend as unknown as {
+            queueAndWaitForHarnessOperation(session: unknown, operation: string): Promise<unknown>;
+          }, 'queueAndWaitForHarnessOperation').mockImplementation(async (_, operation) => {
+            expect(operation).toBe('session.inspect');
+            return { state: 'open', cleanupState: 'clean', nativeHandleState: 'ready', nativeHandleDigest: reusedDigest };
+          });
+          try {
+            authorizeWorkspaceBaselineInitialization(workspace, {
+              workspaceId: next.scope.workspaceId,
+              agentSessionId: next.scope.agentSessionId,
+              threadId: next.scope.threadId,
+              turnId: next.scope.turnId,
+              packageSnapshotId: next.snapshotId,
+              collectionId: 'baseline',
+              sandboxId: storage.sandboxId,
+              storageRef: storage.storageRef,
+              scopeDigest: storage.scopeDigest,
+              attachmentGeneration: storage.attachmentGeneration,
+              workSlot: storage.contributors[0]!.workSlotRef,
+            });
+            await backend.prepareLaunch(result.value!, workspace);
+            await backend.bindNativeHandleRecorder!(next.snapshotId, () => {});
+            await expect(backend.collectTranscript(next.snapshotId, true, workspace)).rejects.toThrow(
+              'Fixture stops at the original export delivery.'
+            );
+          } finally {
+            inspect.mockRestore();
+            workspace.sqlite.close();
+          }
+          const delivered = effects.filter(({ kind }) =>
+            kind === 'reference.import' || kind === 'file.export' || kind === 'workspace.collect'
+          );
+          const identity = backend.planSession(next);
+          expect(new Set(delivered.map(({ kind }) => kind))).toEqual(
+            new Set(['reference.import', 'file.export', 'workspace.collect'])
+          );
+          for (const request of delivered) {
+            expect(request.input.sandboxId).toBe(original.providerAddress);
+            expect(request.requestId).toBe(createNanoHostEffectRequest(identity, attemptId, request.kind, {
+              ...request.input,
+              sandboxId: nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId),
+            }).requestId);
+          }
+        }
       } else {
         expect({
           published: beforeMaterialization.mock.calls.length,

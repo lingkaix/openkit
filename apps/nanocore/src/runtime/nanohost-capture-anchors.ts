@@ -95,13 +95,18 @@ export function readNanoHostWorkspaceCaptureAnchors(
   );
 }
 
-/** Derives the Core correlation ID from a canonical reuse key, not a provider address. */
-export function nanoHostSandboxId(sandboxCompatibilityKey: string): string {
+/** Returns the Core correlation for a valid A4 key; invalid candidates grant no selection. */
+export function readNanoHostSandboxCorrelationId(sandboxCompatibilityKey: unknown): string | null {
   const key =
     WorkerStoragePlacementInputSchema.shape.projection.shape.sandboxCompatibilityKey.safeParse(
       sandboxCompatibilityKey
     );
-  if (!key.success) throw new Error('NanoHost Sandbox compatibility key is invalid.');
-  const digest = key.data.slice('sha256:'.length);
-  return `nh-${digest.slice(0, 16)}`;
+  return key.success ? `nh-${key.data.slice('sha256:'.length, 'sha256:'.length + 16)}` : null;
+}
+
+/** Derives the required Core correlation ID, not a provider address. */
+export function nanoHostSandboxId(sandboxCompatibilityKey: string): string {
+  const sandboxId = readNanoHostSandboxCorrelationId(sandboxCompatibilityKey);
+  if (!sandboxId) throw new Error('NanoHost Sandbox compatibility key is invalid.');
+  return sandboxId;
 }
