@@ -28,7 +28,7 @@ import {
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations } from '../storage/migrate.js';
+import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
   type AdmittedNanoHostTransportStorage,
   transitionAdmittedNanoHostRuntimeTarget,
@@ -40,17 +40,29 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
   createTestServerThread,
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
-import { shutdownTestStoreWorker } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  createTestWorkspaceDb,
+  shutdownTestStoreWorker,
+} from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { OriginalEffectAuthorityChangedError } from './effect-read-decision.js';
+import {
+  createSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttempt,
+} from './execution-attempt-records.js';
 import type { ExecutionStepControl } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
   createNanoHostCleanupContinuation,
   type NanoHostCleanupClaim,
 } from './nanohost-cleanup-continuation.js';
+import { stableNanoHostEffectJson } from './nanohost-effect-identity.js';
 import type { NanoHostHarnessResult } from './nanohost-harness.js';
 import type { AllocateNanoHostRuntimeTargetConnectionGenerationInput } from './nanohost-runtime-target.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
@@ -68,6 +80,15 @@ import {
   settleAdmittedWorkerImageInTransaction,
   type WorkerImageSettlement,
 } from './worker-image-settlements-records.js';
+import {
+  bindWorkerStoragePlacementNativeId,
+  getWorkerStoragePlacement,
+  prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+  reserveWorkerStoragePlacement,
+  type WorkerStoragePlacementRecord,
+  type WorkerStorageReservationAcknowledgement,
+} from './worker-storage-binding-records.js';
 
 function allocateDispatchTarget(
   fixture: ReturnType<typeof openNanoHostTestOwner>,
@@ -79,6 +100,400 @@ function allocateDispatchTarget(
   }: AllocateNanoHostRuntimeTargetConnectionGenerationInput
 ) {
   return fixture.transition({ kind: 'allocate', targetId, identityId, deploymentId, observedAt });
+}
+
+/** Holds one original Worker placement on the admitted NanoHost owner for this target. */
+function holdDispatchPlacement(
+  nanoHost: ReturnType<typeof openNanoHostTestOwner>,
+  target: {
+    readonly targetId: string;
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly connectionGeneration: number;
+    readonly physicalEpoch: string | null;
+  }
+): WorkerStoragePlacementRecord {
+  if (!target.physicalEpoch)
+    throw new Error('Dispatch placement fixture requires an admitted Epoch.');
+  const storageRef = testEntityId('wst', `dispatch-${target.targetId}`);
+  const workspaceId = testEntityId('ws', `dispatch-${target.targetId}`);
+  const threadId = `thread-${target.targetId}`;
+  const agentSessionId = `session-${target.targetId}`;
+  const responsibleUserId = testEntityId('usr', `dispatch-${target.targetId}`);
+  const attemptId = testEntityId('attempt', `dispatch-${target.targetId}`);
+  const now = '2026-01-01T00:00:00.000Z';
+  const layout = {
+    family: 'worker',
+    version: '1',
+    uid: 1000,
+    gid: 1000,
+    workingDirectory: '/workspace',
+    platform: { architecture: 'amd64' as const, os: 'linux' as const },
+    targets: [{ target: '/workspace' }],
+  };
+  const projection = {
+    sandboxBindingRef: `binding-${target.targetId}`,
+    sandboxIntegrationBindingRef: `integration-${target.targetId}`,
+    sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    environmentClass: 'shared-worker',
+    maxOpenSessions: 64,
+    maxHarnesses: 8,
+    maxActiveTurns: 1,
+  };
+  let placed!: WorkerStoragePlacementRecord;
+  nanoHost.setup((sqlite) => {
+    const owner = { sqlite };
+    const contributor = prepareWorkerStorageContributor(
+      { storageRef, workspaceId, contributors: [] },
+      {
+        layout,
+        workspaceId,
+        threadId,
+        agentSessionId,
+        responsibleUserId,
+        purpose: 'work',
+        authorizeContributor: () => true,
+      },
+      now,
+      1
+    );
+    reserveWorkerStoragePlacement(owner, {
+      kind: 'create-and-reserve',
+      storageRef,
+      deploymentId: target.deploymentId,
+      runtimeTargetId: target.targetId,
+      agentSessionId,
+      workspaceId,
+      threadId,
+      expectedRevision: 1,
+      responsibleUserId,
+      purpose: 'work',
+      authorizedContributorRefs: [contributor.contributorRef],
+      now,
+      layout,
+      placement: {
+        target: {
+          identityId: target.identityId,
+          deploymentId: target.deploymentId,
+          connectionGeneration: target.connectionGeneration,
+          originHostEpochId: target.physicalEpoch!,
+        },
+        createAttemptId: attemptId,
+        createOperationId: 'a'.repeat(64),
+        createPayloadDigest: `sha256:${'e'.repeat(64)}`,
+        createPrincipalRef: TEST_NANOHOST_PROVIDER_READINESS.createPrincipalRef,
+        createDeadline: '2099-01-01T00:00:00.000Z',
+        providerGatewayRef: TEST_NANOHOST_PROVIDER_READINESS.providerGatewayRef,
+        providerWorkspace: TEST_NANOHOST_PROVIDER_READINESS.providerWorkspace,
+        providerMappingVersion: 1,
+        providerRequestUuid: null,
+        projection,
+      },
+    });
+    const reserved = getWorkerStoragePlacement(owner, { createAttemptId: attemptId });
+    if (!reserved) throw new Error('Dispatch placement fixture retained nothing.');
+    placed = bindWorkerStoragePlacementNativeId(owner, {
+      original: reserved,
+      providerNativeId: 'native-id',
+    });
+  });
+  return placed;
+}
+
+type DispatchPlacementTarget = {
+  readonly targetId: string;
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly connectionGeneration: number;
+  readonly physicalEpoch: string | null;
+};
+
+/**
+ * Holds one original Create whose digest, lease, and storage match the command Core will poll.
+ * The returned input is the exact payload hashed into the placement.
+ */
+async function holdDispatchCreate(
+  nanoHost: ReturnType<typeof openNanoHostTestOwner>,
+  coreDb: ReturnType<typeof openCoreDb>,
+  target: DispatchPlacementTarget,
+  payload: Record<string, unknown>,
+  options: { readonly createOperationId: string; readonly label: string }
+): Promise<{
+  readonly placement: WorkerStoragePlacementRecord;
+  readonly receipt: WorkerStorageReservationAcknowledgement;
+  readonly input: Record<string, unknown>;
+}> {
+  if (!target.physicalEpoch) throw new Error('Dispatch create fixture requires an admitted Epoch.');
+  const suppliedStorage = payload.storage as
+    | { readonly storageRef?: unknown; readonly attachmentGeneration?: unknown }
+    | undefined;
+  const storageRef =
+    typeof suppliedStorage?.storageRef === 'string'
+      ? suppliedStorage.storageRef
+      : testEntityId('wst', `dispatch-create-${options.label}`);
+  const leaseId =
+    typeof payload.leaseId === 'string' && payload.leaseId.startsWith('attempt_')
+      ? payload.leaseId
+      : testEntityId('attempt', `dispatch-create-${options.label}`);
+  const userId = ensureLocalUser(coreDb);
+  const workspaceId = testEntityId('ws', `dispatch-create-${options.label}`);
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
+  const workspace = createTestWorkspaceDb(coreDb.dataRoot, workspaceId);
+  applyScopedMigrations(workspace);
+  closeTestCoreDb(workspace);
+  const entry = await createTestQueueEntry(coreDb, {
+    workspaceId,
+    threadId: testEntityId('th', `dispatch-create-${options.label}`),
+    backendId: 'nanohost',
+    queueEntryId: `queue-${options.label}`,
+    requestedAgentId: 'agent_worker',
+    text: 'Admit the original dispatch Create.',
+    triggerActor: { kind: 'user', id: userId },
+    turnId: testEntityId('tu', `dispatch-create-${options.label}`),
+  });
+  createSchedulerExecutionAttempt(coreDb, {
+    entry,
+    attemptId: leaseId,
+    preparationInput: { admission: entry },
+  });
+  const layout = {
+    family: 'worker',
+    version: '1',
+    uid: 1000,
+    gid: 1000,
+    workingDirectory: '/workspace',
+    platform: { architecture: 'amd64' as const, os: 'linux' as const },
+    targets: [{ target: '/workspace' }],
+  };
+  const projected = projectWorkerStorageReservation(
+    { storageRef, workspaceId, attachmentGeneration: 0, targets: [] },
+    layout
+  ).storage;
+  const input = {
+    backendSessionId: 'backend-dispatch-create',
+    credentialBindings: [] as unknown[],
+    environment: {},
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    packageSnapshotId: `package-${options.label}`,
+    policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+    ...payload,
+    leaseId,
+    storage: suppliedStorage?.storageRef ? payload.storage : projected,
+  };
+  const digest = `sha256:${createHash('sha256').update(stableNanoHostEffectJson(input)).digest('hex')}`;
+  const projection = {
+    sandboxBindingRef: `binding-${options.label}`,
+    sandboxIntegrationBindingRef: `integration-${options.label}`,
+    sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    environmentClass: 'shared-worker',
+    maxOpenSessions: 64,
+    maxHarnesses: 8,
+    maxActiveTurns: 1,
+  };
+  let placed!: WorkerStoragePlacementRecord;
+  let receipt!: WorkerStorageReservationAcknowledgement;
+  nanoHost.setup((sqlite) => {
+    const owner = { sqlite };
+    const contributor = prepareWorkerStorageContributor(
+      { storageRef, workspaceId, contributors: [] },
+      {
+        layout,
+        workspaceId,
+        threadId: entry.threadId,
+        agentSessionId: testEntityId('as', `dispatch-create-${options.label}`),
+        responsibleUserId: userId,
+        purpose: 'work',
+        authorizeContributor: () => true,
+      },
+      '2026-01-01T00:00:00.000Z',
+      1
+    );
+    receipt = reserveWorkerStoragePlacement(owner, {
+      kind: 'create-and-reserve',
+      storageRef,
+      deploymentId: target.deploymentId,
+      runtimeTargetId: target.targetId,
+      agentSessionId: testEntityId('as', `dispatch-create-${options.label}`),
+      workspaceId,
+      threadId: entry.threadId,
+      expectedRevision: 1,
+      responsibleUserId: userId,
+      purpose: 'work',
+      authorizedContributorRefs: [contributor.contributorRef],
+      now: '2026-01-01T00:00:00.000Z',
+      layout,
+      placement: {
+        target: {
+          identityId: target.identityId,
+          deploymentId: target.deploymentId,
+          connectionGeneration: target.connectionGeneration,
+          originHostEpochId: target.physicalEpoch!,
+        },
+        createAttemptId: leaseId,
+        createOperationId: options.createOperationId,
+        createPayloadDigest: digest,
+        createPrincipalRef: TEST_NANOHOST_PROVIDER_READINESS.createPrincipalRef,
+        createDeadline: '2099-01-01T00:00:00.000Z',
+        providerGatewayRef: TEST_NANOHOST_PROVIDER_READINESS.providerGatewayRef,
+        providerWorkspace: TEST_NANOHOST_PROVIDER_READINESS.providerWorkspace,
+        providerMappingVersion: 1,
+        providerRequestUuid: null,
+        projection,
+      },
+    });
+    const reserved = getWorkerStoragePlacement(owner, { createAttemptId: leaseId });
+    if (!reserved) throw new Error('Dispatch create fixture retained nothing.');
+    placed = bindWorkerStoragePlacementNativeId(owner, {
+      original: reserved,
+      providerNativeId: 'native-id',
+    });
+  });
+  const reservedStorage = input.storage as {
+    storageRef?: unknown;
+    attachmentGeneration?: unknown;
+  };
+  if (
+    receipt.firstCommit !== true ||
+    receipt.binding.state !== 'reserved' ||
+    receipt.binding.storageRef !== reservedStorage.storageRef ||
+    receipt.binding.attachmentGeneration !== reservedStorage.attachmentGeneration
+  ) {
+    throw new Error('Dispatch create fixture reservation does not match its command storage.');
+  }
+  return { placement: placed, receipt, input };
+}
+
+/** Holds one original placement on an admitted NanoHost owner so a delete can reach delivery. */
+async function holdAdmittedPlacement(input: {
+  readonly coreDb: ReturnType<typeof openCoreDb>;
+  readonly nativeStorage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>['value'];
+  readonly deploymentId: string;
+  readonly identityId: string;
+  readonly targetId: string;
+  readonly connectionGeneration: number;
+  readonly physicalEpoch: string;
+  readonly label: string;
+}): Promise<WorkerStoragePlacementRecord> {
+  const userId = ensureLocalUser(input.coreDb);
+  const workspaceId = testEntityId('ws', `${input.label}-workspace`);
+  recordWorkspaceOwnerMembership({
+    coreDb: input.coreDb,
+    workspaceId,
+    ownerUserId: userId,
+  });
+  const workspace = createTestWorkspaceDb(input.coreDb.dataRoot, workspaceId);
+  applyScopedMigrations(workspace);
+  closeTestCoreDb(workspace);
+  const entry = await createTestQueueEntry(input.coreDb, {
+    workspaceId,
+    threadId: testEntityId('th', `${input.label}-thread`),
+    backendId: 'nanohost',
+    queueEntryId: `queue-${input.label}`,
+    requestedAgentId: 'agent_worker',
+    text: 'Admit the original admitted placement.',
+    triggerActor: { kind: 'user', id: userId },
+    turnId: testEntityId('tu', `${input.label}-turn`),
+  });
+  const attempt = createSchedulerExecutionAttempt(input.coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  const now = '2026-01-01T00:00:00.000Z';
+  const storageRef = testEntityId('wst', `${input.label}-volume`);
+  const layout = {
+    family: 'openkit-worker',
+    version: '1',
+    uid: 1000,
+    gid: 1000,
+    workingDirectory: '/workspace',
+    platform: { architecture: 'amd64' as const, os: 'linux' as const },
+    targets: [{ target: '/workspace' }],
+  };
+  const facts = {
+    kind: 'create-and-reserve' as const,
+    agentSessionId: testEntityId('as', `${input.label}-session`),
+    deploymentId: input.deploymentId,
+    expectedRevision: 1,
+    runtimeTargetId: input.targetId,
+    storageRef,
+    workspaceId,
+    threadId: entry.threadId,
+    responsibleUserId: userId,
+    purpose: 'work' as const,
+    now,
+    layout,
+  };
+  const storage = projectWorkerStorageReservation(
+    { storageRef, workspaceId, attachmentGeneration: 0, targets: [] },
+    layout
+  ).storage;
+  const createInput = {
+    backendSessionId: 'backend-admitted-placement',
+    credentialBindings: [],
+    environment: {},
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    leaseId: attempt.attemptId,
+    packageSnapshotId: `package-${input.label}`,
+    policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+    storage,
+  };
+  const contributor = prepareWorkerStorageContributor(
+    { storageRef, workspaceId, contributors: [] },
+    { ...facts, authorizeContributor: () => true },
+    now,
+    1
+  );
+  const reservation = {
+    ...facts,
+    authorizedContributorRefs: [contributor.contributorRef],
+    placement: {
+      target: {
+        identityId: input.identityId,
+        deploymentId: input.deploymentId,
+        connectionGeneration: input.connectionGeneration,
+        originHostEpochId: input.physicalEpoch,
+      },
+      createAttemptId: attempt.attemptId,
+      createOperationId: 'a'.repeat(64),
+      createPayloadDigest: `sha256:${createHash('sha256').update(stableNanoHostEffectJson(createInput)).digest('hex')}`,
+      ...TEST_NANOHOST_PROVIDER_READINESS,
+      createDeadline: '2099-01-01T00:00:00.000Z',
+      providerRequestUuid: null,
+      projection: {
+        sandboxBindingRef: `${input.label}-sandbox-binding`,
+        sandboxIntegrationBindingRef: `${input.label}-integration-binding`,
+        sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
+        imageDigest: `sha256:${'c'.repeat(64)}`,
+        environmentClass: 'shared-worker',
+        maxOpenSessions: 64,
+        maxHarnesses: 8,
+        maxActiveTurns: 1,
+      },
+    },
+  };
+  const owner = {
+    attemptId: attempt.attemptId,
+    verifyBeforePost: () =>
+      requireSchedulerExecutionAttempt(input.coreDb, attempt.attemptId).phase === 'open',
+  };
+  await input.nativeStorage.owner.writeStorageReservation(reservation, owner);
+  const read = input.nativeStorage.owner.read((sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+  );
+  if (read.state !== 'ready' || !read.value)
+    throw new Error('Admitted placement was not reserved.');
+  await input.nativeStorage.owner.writeStorageAttachment(
+    { kind: 'bind-placement-native-id', original: read.value, providerNativeId: 'native-id' },
+    owner
+  );
+  const bound = input.nativeStorage.owner.read((sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+  );
+  if (bound.state !== 'ready' || !bound.value)
+    throw new Error('Admitted placement native identity was not bound.');
+  return bound.value;
 }
 
 /** Models an initiating owner for the test-only commands on the real routes. */
@@ -242,9 +657,15 @@ it.each([
         expect(right.consume(nanoHost, claim, final)).toBeNull();
       }
 
+      const placement =
+        order === 'transferred' || order === 'queued' || order === 'replacement before poll'
+          ? holdDispatchPlacement(nanoHost, ready)
+          : undefined;
       const result = dispatch.effect({
         ...command,
-        input: { sandboxId: 'original-sandbox' },
+        input: placement
+          ? { sandboxId: 'original-sandbox', placement }
+          : { sandboxId: 'original-sandbox' },
         signal: cancel.signal,
         cleanupCarriage: {
           target: claim.target,
@@ -288,6 +709,7 @@ it.each([
           expect(() => continuation.admit(command)).toThrow('no live dispatch right');
         await expect(dispatch.poll(connection, command.kind)).resolves.toEqual({
           sandboxId: 'original-sandbox',
+          placement,
           requestId: command.requestId,
         });
         await dispatch.result(connection, command.kind, {
@@ -385,7 +807,12 @@ describe('authoritative NanoHost session dispatch', () => {
       const app = new Hono<{ Variables: AuthVariables }>();
       app.use(createHttpTelemetryMiddleware());
       const requestId = 'b'.repeat(64);
-      const command = { sandboxId: 'private-body-canary', requestId };
+      const command: {
+        sandboxId: string;
+        requestId: string;
+        placement?: WorkerStoragePlacementRecord;
+      } = { sandboxId: 'private-body-canary', requestId };
+      let importSandboxId = 'fixture-sandbox';
       let result: Promise<unknown> | undefined;
       app.post('/enqueue/:id', (c) => {
         result = dispatch.effect({ kind: 'sandbox.delete', requestId, input: command });
@@ -399,7 +826,7 @@ describe('authoritative NanoHost session dispatch', () => {
           kind: 'reference.import',
           requestId: importId,
           input: {
-            sandboxId: 'fixture-sandbox',
+            sandboxId: importSandboxId,
             slot: 'worktree',
             entryKind: 'file',
             executable: false,
@@ -476,6 +903,12 @@ describe('authoritative NanoHost session dispatch', () => {
             })
           ).headers[':status']
         ).toBe(204);
+        const placement = holdDispatchPlacement(
+          nanoHost,
+          getNanoHostRuntimeTarget(nanoHost, target.targetId)!
+        );
+        command.placement = placement;
+        importSandboxId = placement.providerAddress;
         expect((await post('/enqueue/turn-private-canary', {})).headers[':status']).toBe(202);
         const carried = await post(path, {});
         expect(carried.headers[':status']).toBe(200);
@@ -534,7 +967,7 @@ describe('authoritative NanoHost session dispatch', () => {
             const importResult = {
               requestId: importId,
               byteLength: importBody.length,
-              reference: 'sandbox://fixture-sandbox/worktree/fixture.txt',
+              reference: `sandbox://${importSandboxId}/worktree/fixture.txt`,
             };
             expect(
               (
@@ -656,12 +1089,16 @@ describe('authoritative NanoHost session dispatch', () => {
           ...TEST_NANOHOST_PROVIDER_READINESS,
         })
       ).toEqual({ status: 204, body: '' });
+      const placement = holdDispatchPlacement(
+        nanoHost,
+        getNanoHostRuntimeTarget(nanoHost, target.targetId)!
+      );
       let serial = 0;
       const queue = async (kind: 'sandbox.delete' | 'bridge.close' = 'sandbox.delete') => {
         const requestId = (++serial).toString(16).padStart(64, '0');
         const sandboxId = `sandbox-resources-${serial}`;
         const result = dispatch
-          .effect({ kind, requestId, input: { sandboxId } })
+          .effect({ kind, requestId, input: { sandboxId, placement } })
           .catch((error: unknown) => error);
         const path = `/api/nanohost/transport/effects/${kind}`;
         const command = await post(path, {});
@@ -863,9 +1300,13 @@ describe('authoritative NanoHost session dispatch', () => {
         physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         ...TEST_NANOHOST_PROVIDER_READINESS,
       });
+      const placement = holdDispatchPlacement(
+        nanoHost,
+        getNanoHostRuntimeTarget(nanoHost, target.targetId)!
+      );
       const path = '/api/nanohost/transport/effects/reference.import';
       const common = {
-        sandboxId: 'sandbox-skill-import',
+        sandboxId: placement.providerAddress,
         slot: 'worker-supply',
         relativePath: 'as_skill/supply/inputs/repo-guidelines/empty-dir',
       };
@@ -1095,16 +1536,12 @@ describe('authoritative NanoHost session dispatch', () => {
       expect(new Set(fixtures.map(({ kind }) => kind))).toEqual(
         new Set(NANO_HOST_EFFECT_OPERATIONS)
       );
+      const pinnedCreate = fixtures.find((item) => item.kind === 'sandbox.create');
+      if (!pinnedCreate) throw new Error('Pinned sandbox.create command is missing.');
+      const { sandboxId: _pinnedSandboxId, ...pinnedCreatePayload } = pinnedCreate.input;
+      let heldCreate: Awaited<ReturnType<typeof holdDispatchCreate>> | undefined;
       for (const fixture of fixtures) {
         const { kind } = fixture;
-        const request = {
-          kind,
-          requestId: fixture.requestId,
-          input:
-            kind === 'workspace.collect'
-              ? { ...fixture.input, futureAuthority: true }
-              : fixture.input,
-        };
         const current = createFixtureDispatch({
           coreDb,
           fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
@@ -1120,9 +1557,54 @@ describe('authoritative NanoHost session dispatch', () => {
           ),
           { ...target, coreDb, nativeStorage: nanoHost.storage }
         );
+        if (!heldCreate) {
+          const ready = getNanoHostRuntimeTarget(nanoHost, target.targetId);
+          if (!ready?.physicalEpoch) throw new Error('Pinned placement fixture has no Epoch.');
+          heldCreate = await holdDispatchCreate(nanoHost, coreDb, ready, pinnedCreatePayload, {
+            createOperationId: pinnedCreate.requestId,
+            label: 'command-pin',
+          });
+        }
+        const held = heldCreate;
+        const placement = held.placement;
+        const carriedInput =
+          kind === 'sandbox.create'
+            ? { ...held.input, placement }
+            : kind === 'sandbox.delete' || kind === 'bridge.close'
+              ? { ...fixture.input, placement }
+              : kind === 'bridge.open'
+                ? {
+                    placement,
+                    sandboxBindingRef: fixture.input.sandboxBindingRef,
+                    sandboxIntegrationBindingRef: fixture.input.sandboxIntegrationBindingRef,
+                  }
+                : kind === 'reference.import' || kind === 'file.export'
+                  ? { ...fixture.input, sandboxId: placement.providerAddress }
+                  : fixture.input;
+        const request = {
+          kind,
+          requestId: fixture.requestId,
+          input:
+            kind === 'workspace.collect'
+              ? { ...fixture.input, futureAuthority: true }
+              : carriedInput,
+          ...(kind === 'sandbox.create' ? { storageReservation: held.receipt } : {}),
+        };
+        const expectedCommand =
+          kind === 'sandbox.create'
+            ? { ...held.input, placement, requestId: fixture.requestId }
+            : kind === 'sandbox.delete' || kind === 'bridge.close' || kind === 'bridge.open'
+              ? { ...fixture.command, placement }
+              : kind === 'reference.import' || kind === 'file.export'
+                ? { ...fixture.command, sandboxId: placement.providerAddress }
+                : fixture.command;
         if (kind !== 'workspace.collect') {
           const rejection = current
-            .effect({ ...request, input: { ...request.input, futureAuthority: true } })
+            .effect({
+              kind,
+              requestId: fixture.requestId,
+              input: { ...fixture.input, futureAuthority: true },
+            })
             .catch((error: unknown) => error);
           expect(await current.poll(physical, kind)).toBeNull();
           await expect(rejection).resolves.toMatchObject({
@@ -1180,8 +1662,9 @@ describe('authoritative NanoHost session dispatch', () => {
           ]) {
             const rejection = current
               .effect({
-                ...request,
-                input: { ...request.input, policyIntent: invalidIntent },
+                kind,
+                requestId: fixture.requestId,
+                input: { ...held.input, policyIntent: invalidIntent },
               })
               .catch((error: unknown) => error);
             expect(await current.poll(physical, kind)).toBeNull();
@@ -1193,7 +1676,7 @@ describe('authoritative NanoHost session dispatch', () => {
         const outcome = current.effect(request);
         void outcome.catch(() => undefined);
         expect(await current.poll(physical, kind), `${fixture.producer} ${kind}`).toEqual(
-          fixture.command
+          expectedCommand
         );
         if (kind !== 'workspace.collect' && kind !== 'file.export') {
           const storage = fixture.command.storage as Record<string, unknown> | undefined;
@@ -1204,7 +1687,7 @@ describe('authoritative NanoHost session dispatch', () => {
                 ? {
                     byteLength:
                       fixture.command.entryKind === 'directory' ? 0 : fixture.command.byteLength,
-                    reference: `sandbox://${String(fixture.command.sandboxId)}/${String(fixture.command.slot)}/${String(fixture.command.relativePath)}`,
+                    reference: `sandbox://${String(kind === 'reference.import' ? placement.providerAddress : fixture.command.sandboxId)}/${String(fixture.command.slot)}/${String(fixture.command.relativePath)}`,
                   }
                 : kind === 'storage.inspect'
                   ? {
@@ -1226,7 +1709,13 @@ describe('authoritative NanoHost session dispatch', () => {
                             : {}),
                         }
                       : {
-                          sandboxId: fixture.command.sandboxId,
+                          sandboxId:
+                            kind === 'sandbox.create'
+                              ? placement.providerAddress
+                              : fixture.command.sandboxId,
+                          ...(kind === 'sandbox.create'
+                            ? { providerNativeId: placement.providerNativeId }
+                            : {}),
                           state: kind === 'sandbox.create' ? 'created' : 'deleted',
                           ...(storage
                             ? {
@@ -1297,6 +1786,7 @@ describe('authoritative NanoHost session dispatch', () => {
           nativeStorage: nanoHost.storage,
         }
       );
+      if (!heldCreate) throw new Error('Pinned placement fixture was not held.');
       const liveInput = {
         purpose: 'artifact-submission',
         submissionRequestId: 'submission-1',
@@ -1305,7 +1795,7 @@ describe('authoritative NanoHost session dispatch', () => {
         packageSnapshotId: 'package-1',
         leaseId: 'lease-1',
         backendSessionId: 'backend-1',
-        sandboxId: 'sandbox-1',
+        sandboxId: heldCreate.placement.providerAddress,
         maxByteLength: 17,
         presence: 'optional',
         slot: 'turn-output',
@@ -1586,6 +2076,10 @@ describe('authoritative NanoHost session dispatch', () => {
         );
         const requestId = 'b'.repeat(64);
         const sandboxId = 'retained-cleanup';
+        const placement = holdDispatchPlacement(
+          nanoHost,
+          getNanoHostRuntimeTarget(nanoHost, target.targetId)!
+        );
         const body = { sandboxId, state: kind === 'bridge.close' ? 'closed' : 'deleted' };
         const consumer = vi.fn(async (value: unknown) => {
           const index = consumer.mock.calls.length - 1;
@@ -1599,12 +2093,16 @@ describe('authoritative NanoHost session dispatch', () => {
         original = dispatch.effect({
           kind,
           requestId,
-          input: { sandboxId },
+          input: { sandboxId, placement },
           signal: abort.signal,
           consumeResult: consumer,
         });
         void original.catch(() => undefined);
-        await expect(dispatch.poll(physical, kind)).resolves.toEqual({ sandboxId, requestId });
+        await expect(dispatch.poll(physical, kind)).resolves.toEqual({
+          sandboxId,
+          placement,
+          requestId,
+        });
         const expectation = {
           kind,
           requestId,
@@ -2198,6 +2696,16 @@ describe('authoritative NanoHost session dispatch', () => {
         ),
         target
       );
+      const withdrawnPlacement = await holdAdmittedPlacement({
+        coreDb,
+        nativeStorage: nanoHost,
+        deploymentId: target.deploymentId,
+        identityId: target.identityId,
+        targetId: target.targetId,
+        connectionGeneration: 1,
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+        label: 'image-settlement',
+      });
       // A failed final authority readback withdraws this exact unaccepted command.
       const readbackEntered = Promise.withResolvers<void>();
       const releaseReadback = Promise.withResolvers<void>();
@@ -2206,17 +2714,19 @@ describe('authoritative NanoHost session dispatch', () => {
       const withdrawn = dispatch.effect({
         kind: 'sandbox.delete',
         requestId: rejectedId,
-        input: { sandboxId: 'fixture-withdrawn-sandbox' },
+        input: { sandboxId: 'fixture-withdrawn-sandbox', placement: withdrawnPlacement },
         beforeDelivery: async () => {
           readbackCalls += 1;
           readbackEntered.resolve();
           await releaseReadback.promise;
-          throw new Error('Current effect authority was withdrawn.');
+          throw new OriginalEffectAuthorityChangedError('Current effect authority was withdrawn.');
         },
       });
       const withdrawnAssertion = expect(withdrawn).rejects.toThrow(/authority was withdrawn/);
       const refusedPoll = dispatch.poll(physical, 'sandbox.delete');
-      const pollAssertion = expect(refusedPoll).rejects.toThrow(/authority was withdrawn/);
+      // A proved withdrawal retires the unsent command. The poller gets an empty
+      // read; the producer above receives the withdrawal.
+      const pollAssertion = expect(refusedPoll).resolves.toBeNull();
       await readbackEntered.promise;
       releaseReadback.resolve();
       await pollAssertion;
@@ -2395,6 +2905,10 @@ describe('authoritative NanoHost session dispatch', () => {
         return physical;
       };
       const physical = await connect(1);
+      const placement = holdDispatchPlacement(
+        nanoHost,
+        getNanoHostRuntimeTarget(nanoHost, target.targetId)!
+      );
       const requestId = 'b'.repeat(64);
       const sandboxId = 'continuation-sandbox';
       const body =
@@ -2410,7 +2924,7 @@ describe('authoritative NanoHost session dispatch', () => {
       const original = dispatch.effect({
         kind: 'sandbox.delete',
         requestId,
-        input: { sandboxId },
+        input: { sandboxId, placement },
         consumeResult: async (value) => {
           const index = consumerCalls++;
           expect(value).toEqual(body);
@@ -2431,6 +2945,7 @@ describe('authoritative NanoHost session dispatch', () => {
       );
       await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual({
         sandboxId,
+        placement,
         requestId,
       });
       const delivery = dispatch.result(physical, 'sandbox.delete', result);
@@ -2524,7 +3039,7 @@ describe('authoritative NanoHost session dispatch', () => {
         const replacement = dispatch.effect({
           kind: 'sandbox.delete',
           requestId: replacementId,
-          input: { sandboxId: replacementSandbox },
+          input: { sandboxId: replacementSandbox, placement },
         });
         callers.push(replacement);
         void replacement.then(
@@ -2540,6 +3055,7 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(replacementSettled).toBe(false);
         await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual({
           sandboxId: replacementSandbox,
+          placement,
           requestId: replacementId,
         });
         await dispatch.result(physical, 'sandbox.delete', {
@@ -2765,9 +3281,14 @@ describe('authoritative NanoHost session dispatch', () => {
       });
       await expect(buildPromise).resolves.toEqual({ digest: `sha256:${'f'.repeat(64)}` });
 
+      const bridgePlacement = holdDispatchPlacement(
+        nanoHost,
+        getNanoHostRuntimeTarget(nanoHost, target.targetId)!
+      );
       const bridgeRequestId = 'c'.repeat(64);
       const bridgePromise = dispatch.effect({
         input: {
+          placement: bridgePlacement,
           sandboxBindingRef: 'sandbox-binding-special',
           sandboxIntegrationBindingRef: 'harness-binding-special',
         },
@@ -2775,6 +3296,7 @@ describe('authoritative NanoHost session dispatch', () => {
         requestId: bridgeRequestId,
       });
       await expect(dispatch.poll(successorPhysical, 'bridge.open')).resolves.toEqual({
+        placement: bridgePlacement,
         sandboxBindingRef: 'sandbox-binding-special',
         sandboxIntegrationBindingRef: 'harness-binding-special',
         requestId: bridgeRequestId,
@@ -2902,6 +3424,10 @@ describe('authoritative NanoHost session dispatch', () => {
         releaseIdentity: null,
       });
 
+      const filePlacement = holdDispatchPlacement(
+        nanoHost,
+        getNanoHostRuntimeTarget(nanoHost, target.targetId)!
+      );
       const specialRequests = [
         {
           input: {
@@ -2910,7 +3436,7 @@ describe('authoritative NanoHost session dispatch', () => {
             executable: false,
             byteLength: 0,
             relativePath: 'package.json',
-            sandboxId: 'sandbox-special',
+            sandboxId: filePlacement.providerAddress,
             sha256: `sha256:${'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'}`,
             slot: 'package-config',
           },
@@ -2922,7 +3448,7 @@ describe('authoritative NanoHost session dispatch', () => {
             maxByteLength: 268435456,
             presence: 'required',
             relativePath: 'transcript.jsonl',
-            sandboxId: 'sandbox-special',
+            sandboxId: filePlacement.providerAddress,
             slot: 'outputs',
           },
           kind: 'file.export' as const,
@@ -2949,7 +3475,7 @@ describe('authoritative NanoHost session dispatch', () => {
           });
           const result = {
             byteLength: 0,
-            reference: 'sandbox://sandbox-special/package-config/package.json',
+            reference: `sandbox://${filePlacement.providerAddress}/package-config/package.json`,
           };
           await dispatch.result(thirdPhysical, request.kind, { ...result, requestId: freshId });
           await expect(fresh).resolves.toEqual(result);
@@ -3040,7 +3566,7 @@ describe('authoritative NanoHost session dispatch', () => {
       expect((unknownError as Error).message).toMatch(/unknown/i);
       expect(authority.mayCarryWork(fourthPhysical)).toBe(false);
       await expect(dispatch.poll(fourthPhysical, pollOrder[1])).rejects.toThrow(
-        /authoritative|fenc/i
+        /authoritative|fenc|readiness changed/i
       );
     } finally {
       firstClient?.destroy();
@@ -3114,19 +3640,28 @@ describe('authoritative NanoHost session dispatch', () => {
       );
 
       const createRequestId = '6'.repeat(64);
+      const readyCreate = getNanoHostRuntimeTarget(nanoHost, target.targetId);
+      if (!readyCreate?.physicalEpoch)
+        throw new Error('Create-cleanup placement fixture has no Epoch.');
+      const created = await holdDispatchCreate(
+        nanoHost,
+        coreDb,
+        readyCreate,
+        {
+          backendSessionId: 'backend-create-cleanup-order',
+          imageDigest: `sha256:${'a'.repeat(64)}`,
+          packageSnapshotId: 'aepsnap-create-cleanup-order',
+          policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+        },
+        { createOperationId: createRequestId, label: 'create-cleanup-order' }
+      );
       let createSettled = false;
       const createOutcome = dispatch
         .effect({
-          input: {
-            backendSessionId: 'backend-create-cleanup-order',
-            imageDigest: `sha256:${'a'.repeat(64)}`,
-            leaseId: 'lease-create-cleanup-order',
-            packageSnapshotId: 'aepsnap-create-cleanup-order',
-            sandboxId: 'sandbox-create-cleanup-order',
-            policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
-          },
+          input: { ...created.input, placement: created.placement },
           kind: 'sandbox.create',
           requestId: createRequestId,
+          storageReservation: created.receipt,
         })
         .then(
           () => null,
@@ -4173,6 +4708,7 @@ async function privateLoginDispatchFixture(
       dispatch,
       epoch,
       forwarded: () => forwarded,
+      nanoHost,
       nativeStorage,
       physical: () => {
         if (!physicalConnection) throw new Error('Native H2 identity is unavailable.');
@@ -4197,14 +4733,40 @@ it.each(['sandbox.create', 'sandbox.delete'] as const)(
   async (kind) => {
     const f = await privateLoginDispatchFixture();
     const producer = new AbortController();
+    const ready = getNanoHostRuntimeTarget(f.nanoHost, f.target.targetId);
+    if (!ready?.physicalEpoch) throw new Error('Recovery placement fixture has no Epoch.');
     const reference = {
       sandboxId: 'release-refusal-sandbox',
       requestId: '6'.repeat(64),
     };
-    const result = {
-      sandboxId: reference.sandboxId,
-      state: kind === 'sandbox.create' ? 'created' : 'deleted',
-    };
+    const created =
+      kind === 'sandbox.create'
+        ? await holdDispatchCreate(
+            f.nanoHost,
+            f.coreDb,
+            ready,
+            {
+              backendSessionId: 'backend-recycle-successor',
+              imageDigest: `sha256:${'a'.repeat(64)}`,
+              packageSnapshotId: 'aep-recycle-successor',
+              policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+            },
+            { createOperationId: reference.requestId, label: 'recycle-successor' }
+          )
+        : undefined;
+    const placement = created?.placement ?? holdDispatchPlacement(f.nanoHost, ready);
+    const result =
+      kind === 'sandbox.create'
+        ? {
+            sandboxId: placement.providerAddress,
+            providerNativeId: placement.providerNativeId,
+            state: 'created' as const,
+          }
+        : { sandboxId: reference.sandboxId, state: 'deleted' as const };
+    const queued =
+      kind === 'sandbox.delete'
+        ? { sandboxId: reference.sandboxId, placement, requestId: reference.requestId }
+        : { ...created!.input, placement, requestId: reference.requestId };
     try {
       const original = f.dispatch
         .effect({
@@ -4213,18 +4775,12 @@ it.each(['sandbox.create', 'sandbox.delete'] as const)(
           signal: producer.signal,
           input:
             kind === 'sandbox.delete'
-              ? { sandboxId: reference.sandboxId }
-              : {
-                  backendSessionId: 'backend-recycle-successor',
-                  imageDigest: `sha256:${'a'.repeat(64)}`,
-                  leaseId: 'lease-recycle-successor',
-                  packageSnapshotId: 'aep-recycle-successor',
-                  sandboxId: reference.sandboxId,
-                  policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
-                },
+              ? { sandboxId: reference.sandboxId, placement }
+              : { ...created!.input, placement },
+          ...(created ? { storageReservation: created.receipt } : {}),
         })
         .catch((error: unknown) => error);
-      await expect(f.dispatch.poll(f.physical(), kind)).resolves.toMatchObject(reference);
+      await expect(f.dispatch.poll(f.physical(), kind)).resolves.toEqual(queued);
       producer.abort(new Error('Original Core producer ended before reading the result.'));
       await expect(original).resolves.toBeInstanceOf(Error);
 
@@ -4248,7 +4804,11 @@ it.each(['sandbox.create', 'sandbox.delete'] as const)(
       ]);
       await expect(
         restarted.result(f.physical(), kind, { ...result, requestId: reference.requestId })
-      ).rejects.toThrow(/different physical Epoch/);
+      ).rejects.toThrow(
+        kind === 'sandbox.create'
+          ? /different physical Epoch|no matching original command/
+          : /different physical Epoch/
+      );
       expect(consume).not.toHaveBeenCalled();
       await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
       await expect(stale).rejects.toThrow(/origin physical Epoch/);
@@ -4549,11 +5109,19 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
           ...TEST_NANOHOST_PROVIDER_READINESS,
         })
       ).toEqual({ status: 204, body: '' });
+      const waitPlacement = holdDispatchPlacement(
+        fixture,
+        getNanoHostRuntimeTarget(fixture, target.targetId)!
+      );
       const requestId = '1'.padStart(64, '0');
       const sandboxId = 'sandbox-wait-case';
       let executions = 0;
       const outcome = dispatch
-        .effect({ kind: 'sandbox.delete', requestId, input: { sandboxId } })
+        .effect({
+          kind: 'sandbox.delete',
+          requestId,
+          input: { sandboxId, placement: waitPlacement },
+        })
         .catch((error: unknown) => error);
       const command = await post('/api/nanohost/transport/effects/sandbox.delete', {});
       expect(command.status).toBe(200);

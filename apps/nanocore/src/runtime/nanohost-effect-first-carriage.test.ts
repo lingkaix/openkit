@@ -27,20 +27,33 @@ import {
 import { createListenerFetches } from '../nanohost-listener.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
   createTestServerThread,
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
-import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  createTestCoreDb,
+  createTestWorkspaceDb,
+  disposeTestStore,
+} from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import * as workerCredentialAuthority from './agent-environment.js';
+import {
+  createSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttempt,
+} from './execution-attempt-records.js';
 import * as executionJournal from './execution-journal.js';
 import { commandInputHash } from './idempotent-command.js';
+import { stableNanoHostEffectJson } from './nanohost-effect-identity.js';
 import {
   createNanoHostSessionDispatch,
   createProductionNanoHostSessionDispatch,
@@ -51,6 +64,13 @@ import {
 } from './nanohost-session-dispatch.js';
 import { prepareRuntimeFileCarriage } from './turn-executor-factory.js';
 import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
+import {
+  getWorkerStoragePlacement,
+  prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+  type WorkerStoragePlacementRecord,
+  type WorkerStorageReservationAcknowledgement,
+} from './worker-storage-binding-records.js';
 
 const EFFECT_PATH = '/api/nanohost/transport/effects/';
 const READINESS_PATH = '/api/nanohost/transport/session/readiness';
@@ -76,6 +96,180 @@ const pinnedCommands = JSON.parse(
   ),
   (_key, value) => (value?.type === 'Buffer' ? Buffer.from(value.hex, 'hex') : value)
 ) as Array<NanoHostSessionEffectRequest & { command: Record<string, unknown> }>;
+
+const PINNED_CREATE_REQUEST_ID = 'a'.repeat(64);
+
+interface HeldCarriagePlacement {
+  readonly placement: WorkerStoragePlacementRecord;
+  readonly receipt: WorkerStorageReservationAcknowledgement;
+  readonly createInput: Record<string, unknown>;
+}
+
+/** Holds one original Worker placement so legacy carriage commands satisfy C1. */
+async function holdCarriagePlacement(input: {
+  readonly coreDb: ReturnType<typeof createTestCoreDb>;
+  readonly storage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>;
+  readonly root: string;
+  readonly deploymentId: string;
+  readonly identityId: string;
+  readonly targetId: string;
+  readonly connectionGeneration: number;
+}): Promise<HeldCarriagePlacement> {
+  const workspaceId = testEntityId('ws', 'carriage-workspace');
+  const userId = ensureLocalUser(input.coreDb);
+  recordWorkspaceOwnerMembership({
+    coreDb: input.coreDb,
+    workspaceId,
+    ownerUserId: userId,
+  });
+  const workspace = createTestWorkspaceDb(input.root, workspaceId);
+  applyScopedMigrations(workspace);
+  closeTestCoreDb(workspace);
+  const entry = await createTestQueueEntry(input.coreDb, {
+    workspaceId,
+    threadId: testEntityId('th', 'carriage-thread'),
+    backendId: 'nanohost',
+    queueEntryId: 'queue-carriage',
+    requestedAgentId: 'agent_worker',
+    text: 'Admit the original carriage Create.',
+    triggerActor: { kind: 'user', id: userId },
+    turnId: testEntityId('tu', 'carriage-turn'),
+  });
+  const attempt = createSchedulerExecutionAttempt(input.coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  const now = new Date().toISOString();
+  const storageRef = testEntityId('wst', 'carriage-volume');
+  const layout = {
+    family: 'openkit-worker',
+    version: '1',
+    uid: 1000,
+    gid: 1000,
+    workingDirectory: '/workspace',
+    platform: { architecture: 'amd64' as const, os: 'linux' as const },
+    targets: [{ target: '/workspace' }],
+  };
+  const facts = {
+    kind: 'create-and-reserve' as const,
+    agentSessionId: testEntityId('as', 'carriage-session'),
+    deploymentId: input.deploymentId,
+    expectedRevision: 1,
+    runtimeTargetId: input.targetId,
+    storageRef,
+    workspaceId,
+    threadId: entry.threadId,
+    responsibleUserId: userId,
+    purpose: 'work' as const,
+    now,
+    layout,
+  };
+  const storage = projectWorkerStorageReservation(
+    { storageRef, workspaceId, attachmentGeneration: 0, targets: [] },
+    layout
+  ).storage;
+  const createInput = {
+    backendSessionId: 'nh-0123456789abcdef-0123456789abcdef',
+    credentialBindings: [],
+    environment: {},
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    leaseId: attempt.attemptId,
+    packageSnapshotId: 'carriage-package',
+    policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+    storage,
+  };
+  const contributor = prepareWorkerStorageContributor(
+    { storageRef, workspaceId, contributors: [] },
+    { ...facts, authorizeContributor: () => true },
+    now,
+    1
+  );
+  const command = {
+    ...facts,
+    authorizedContributorRefs: [contributor.contributorRef],
+    placement: {
+      target: {
+        identityId: input.identityId,
+        deploymentId: input.deploymentId,
+        connectionGeneration: input.connectionGeneration,
+        originHostEpochId: EPOCH,
+      },
+      createAttemptId: attempt.attemptId,
+      createOperationId: PINNED_CREATE_REQUEST_ID,
+      createPayloadDigest: `sha256:${createHash('sha256').update(stableNanoHostEffectJson(createInput)).digest('hex')}`,
+      ...TEST_NANOHOST_PROVIDER_READINESS,
+      createDeadline: '2099-01-01T00:00:00.000Z',
+      providerRequestUuid: null,
+      projection: {
+        sandboxBindingRef: 'carriage-sandbox-binding',
+        sandboxIntegrationBindingRef: 'carriage-integration-binding',
+        sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
+        imageDigest: `sha256:${'c'.repeat(64)}`,
+        environmentClass: 'shared-worker',
+        maxOpenSessions: 64,
+        maxHarnesses: 8,
+        maxActiveTurns: 1,
+      },
+    },
+  };
+  const owner = {
+    attemptId: attempt.attemptId,
+    verifyBeforePost: () =>
+      requireSchedulerExecutionAttempt(input.coreDb, attempt.attemptId).phase === 'open',
+  };
+  const receipt = await input.storage.value.owner.writeStorageReservation(command, owner);
+  const read = input.storage.value.owner.read((sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+  );
+  if (read.state !== 'ready' || !read.value)
+    throw new Error('Carriage placement was not reserved.');
+  await input.storage.value.owner.writeStorageAttachment(
+    { kind: 'bind-placement-native-id', original: read.value, providerNativeId: 'native-id' },
+    owner
+  );
+  const bound = input.storage.value.owner.read((sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+  );
+  if (bound.state !== 'ready' || !bound.value)
+    throw new Error('Carriage placement native identity was not bound.');
+  return { placement: bound.value, receipt, createInput };
+}
+
+/** Adds the held C1 placement without replacing a caller's logical sandbox id. */
+function carryHeldPlacement(
+  request: NanoHostSessionEffectRequest,
+  held: HeldCarriagePlacement
+): NanoHostSessionEffectRequest {
+  const kind = request.kind;
+  if (kind === 'reference.import' || kind === 'file.export') {
+    return {
+      ...request,
+      input: { ...request.input, sandboxId: held.placement.providerAddress },
+    };
+  }
+  if (kind === 'sandbox.delete' || kind === 'bridge.close') {
+    return { ...request, input: { ...request.input, placement: held.placement } };
+  }
+  if (kind === 'bridge.open') {
+    return {
+      ...request,
+      input: {
+        placement: held.placement,
+        sandboxBindingRef: request.input.sandboxBindingRef,
+        sandboxIntegrationBindingRef: request.input.sandboxIntegrationBindingRef,
+      },
+    };
+  }
+  if (kind === 'sandbox.create') {
+    return {
+      ...request,
+      requestId: held.placement.createOperationId,
+      input: { ...held.createInput, placement: held.placement },
+      storageReservation: held.receipt,
+    };
+  }
+  return request;
+}
 
 interface NativeWrite {
   readonly kind: string;
@@ -194,6 +388,7 @@ async function nativeEffects(input: { unwind?: () => void; exposure?: () => bool
   const clients = new Set<ClientHttp2Session>();
   let client: ClientHttp2Session;
   let physical: object;
+  let connectionGeneration = 1;
   onTestFinished(async () => {
     for (const openClient of clients) openClient.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -229,7 +424,7 @@ async function nativeEffects(input: { unwind?: () => void; exposure?: () => bool
     });
     if (allocated.state !== 'ready' || !allocated.value)
       throw new Error('Fixture RuntimeTarget allocation unavailable.');
-    const { connectionGeneration } = allocated.value;
+    connectionGeneration = allocated.value.connectionGeneration;
     client = connect(`http://127.0.0.1:${address!.port}`);
     clients.add(client);
     request(PROBE_PATH).end('{}');
@@ -245,6 +440,20 @@ async function nativeEffects(input: { unwind?: () => void; exposure?: () => bool
     expect((await received).status).toBe(204);
   }
   await openConnection();
+  const held = await holdCarriagePlacement({
+    coreDb,
+    storage,
+    root,
+    deploymentId: target.deploymentId,
+    identityId: target.identityId,
+    targetId: target.targetId,
+    connectionGeneration,
+  });
+  const deliver = dispatch.effect.bind(dispatch);
+  dispatch.effect = (request, carried) => {
+    if (carried) return deliver(request, carried);
+    return deliver(carryHeldPlacement(request as NanoHostSessionEffectRequest, held));
+  };
 
   async function post(kind: string, body: unknown = {}, headers: Record<string, string> = {}) {
     const stream = request(EFFECT_PATH + kind, headers);

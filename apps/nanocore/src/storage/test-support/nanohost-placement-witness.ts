@@ -2,6 +2,8 @@ import type Database from 'better-sqlite3';
 import { settleCoreIdleJournal } from '../../runtime/core-journal-records.js';
 import {
   executionJournalProcessWitness,
+  readExecutionJournalRoot,
+  settleExecutionJournalStep,
   writeExecutionJournalIntent,
 } from '../../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../../runtime/execution-step-journal.js';
@@ -92,6 +94,52 @@ export function recordPlacementIdleDelete(
   const witness = executionJournalProcessWitness();
   coreDb.sqlite.transaction(() => {
     writeExecutionJournalIntent(coreDb, intent, witness);
+    settleCoreIdleJournal(coreDb, intent, 'completed', fingerprint, witness);
+  })();
+}
+
+/**
+ * Writes one unknown idle Delete beside a completed decoy step.
+ * The Core journal owner holds the transaction; callers do not open SQLite.
+ */
+export function recordConflictingPlacementIdleJournal(
+  coreDb: CoreDb,
+  intent: ExecutionJournalIntent,
+  decoy: ExecutionJournalIntent,
+  fingerprint: string
+): string {
+  const witness = executionJournalProcessWitness();
+  coreDb.sqlite.transaction(() => {
+    writeExecutionJournalIntent(coreDb, intent, witness);
+    settleCoreIdleJournal(coreDb, intent, 'unknown', undefined, witness);
+    writeExecutionJournalIntent(coreDb, decoy, witness);
+    const root = readExecutionJournalRoot(coreDb, intent.execution.ref);
+    settleExecutionJournalStep(coreDb, {
+      ref: { execution: intent.execution.ref, stepId: decoy.stepId },
+      expectedExecutionRevision: root.revision,
+      state: 'completed',
+      outputRefs: [fingerprint],
+      span: {
+        ...decoy.span,
+        endTimeUnixNano: decoy.span.startTimeUnixNano,
+        status: { code: 'OK' },
+      },
+      nextPhase: 'closing',
+      terminalCause: root.terminalCause,
+      exclusionRefs: root.exclusionRefs,
+    });
+  })();
+  return witness;
+}
+
+/** Settles the original idle Delete after the conflicting decoy is already durable. */
+export function settlePlacementIdleJournal(
+  coreDb: CoreDb,
+  intent: ExecutionJournalIntent,
+  fingerprint: string,
+  witness: string
+): void {
+  coreDb.sqlite.transaction(() => {
     settleCoreIdleJournal(coreDb, intent, 'completed', fingerprint, witness);
   })();
 }

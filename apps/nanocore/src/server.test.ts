@@ -126,6 +126,7 @@ import {
   mcpToolSchemaContentDigest,
 } from './runtime/mcp-tool-schema-snapshots.js';
 import { NANO_HOST_HEARTBEAT_BUDGET_MS } from './runtime/nanohost-attempt-clocks.js';
+import { stableNanoHostEffectJson } from './runtime/nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target.js';
 import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import * as productTurnStart from './runtime/product-turn-start.js';
@@ -161,6 +162,13 @@ import {
   prepareWorkerTurnJournalIntents,
 } from './runtime/worker-governance-turn-executor.js';
 import * as recoveryOwners from './runtime/worker-recovery.js';
+import {
+  getWorkerStoragePlacement,
+  prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+  type WorkerStoragePlacementRecord,
+  type WorkerStorageReservationAcknowledgement,
+} from './runtime/worker-storage-binding-records.js';
 import { workerTurnTerminalPublication } from './runtime/worker-turn-failure.js';
 import * as workerTurnLoop from './runtime/worker-turn-loop.js';
 import { bindWorkerCheckpointToPreparedSession } from './runtime/worker-turn-loop.js';
@@ -210,6 +218,7 @@ import { StoredProductRetrievalTraceV1Schema } from './storage/retrieval-trace-r
 import { verifyWorkspaceExportTree } from './storage/workspace-export.js';
 import {
   currentAdmittedTestNanoHostOwner,
+  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
   seedAdmittedTestNanoHost,
@@ -247,6 +256,7 @@ import {
   createTestQueueEntry,
   schedulerFixtureInput,
 } from './test-support/scheduler-admissions.js';
+import { closeTestCoreDb, createTestWorkspaceDb } from './test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { captureWorkspaceSourceFixture } from './test-support/workspace-source.js';
 import { recordTestWorkspaceReviewMaterialization } from './test-support/workspace-sync.js';
@@ -11581,6 +11591,143 @@ describe('nanocore server', () => {
     }
   });
 
+  /** Holds one original Worker placement for this admitted session target and epoch. */
+  async function holdServerSessionPlacement(input: {
+    readonly coreDb: CoreDb;
+    readonly nativeStorage: Awaited<ReturnType<typeof seedAdmittedTestNanoHost>>['value'];
+    readonly deploymentId: string;
+    readonly identityId: string;
+    readonly targetId: string;
+    readonly connectionGeneration: number;
+    readonly physicalEpoch: string;
+    readonly label: string;
+    readonly backendSessionId: string;
+    readonly createOperationId: string;
+  }): Promise<{
+    placement: WorkerStoragePlacementRecord;
+    reservation: WorkerStorageReservationAcknowledgement;
+    input: Readonly<Record<string, unknown>>;
+  }> {
+    const userId = ensureLocalUser(input.coreDb);
+    const workspaceId = testEntityId('ws', `${input.label}-workspace`);
+    recordWorkspaceOwnerMembership({
+      coreDb: input.coreDb,
+      workspaceId,
+      ownerUserId: userId,
+    });
+    const workspace = createTestWorkspaceDb(input.coreDb.dataRoot, workspaceId);
+    applyScopedMigrations(workspace);
+    closeTestCoreDb(workspace);
+    const entry = await createTestQueueEntry(input.coreDb, {
+      workspaceId,
+      threadId: testEntityId('th', `${input.label}-thread`),
+      backendId: 'nanohost',
+      queueEntryId: `queue-${input.label}`,
+      requestedAgentId: 'agent_worker',
+      text: 'Admit the original session placement.',
+      triggerActor: { kind: 'user', id: userId },
+      turnId: testEntityId('tu', `${input.label}-turn`),
+    });
+    const attempt = createSchedulerExecutionAttempt(input.coreDb, {
+      entry,
+      preparationInput: { admission: entry },
+    });
+    const now = '2026-01-01T00:00:00.000Z';
+    const storageRef = testEntityId('wst', `${input.label}-volume`);
+    const layout = {
+      family: 'openkit-worker',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { architecture: 'amd64' as const, os: 'linux' as const },
+      targets: [{ target: '/workspace' }],
+    };
+    const facts = {
+      kind: 'create-and-reserve' as const,
+      agentSessionId: testEntityId('as', `${input.label}-session`),
+      deploymentId: input.deploymentId,
+      expectedRevision: 1,
+      runtimeTargetId: input.targetId,
+      storageRef,
+      workspaceId,
+      threadId: entry.threadId,
+      responsibleUserId: userId,
+      purpose: 'work' as const,
+      now,
+      layout,
+    };
+    const storage = projectWorkerStorageReservation(
+      { storageRef, workspaceId, attachmentGeneration: 0, targets: [] },
+      layout
+    ).storage;
+    const createInput = {
+      backendSessionId: input.backendSessionId,
+      credentialBindings: [],
+      environment: {},
+      imageDigest: `sha256:${'c'.repeat(64)}`,
+      leaseId: attempt.attemptId,
+      packageSnapshotId: `package-${input.label}`,
+      policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+      storage,
+    };
+    const contributor = prepareWorkerStorageContributor(
+      { storageRef, workspaceId, contributors: [] },
+      { ...facts, authorizeContributor: () => true },
+      now,
+      1
+    );
+    const reservation = {
+      ...facts,
+      authorizedContributorRefs: [contributor.contributorRef],
+      placement: {
+        target: {
+          identityId: input.identityId,
+          deploymentId: input.deploymentId,
+          connectionGeneration: input.connectionGeneration,
+          originHostEpochId: input.physicalEpoch,
+        },
+        createAttemptId: attempt.attemptId,
+        createOperationId: input.createOperationId,
+        createPayloadDigest: `sha256:${createHash('sha256').update(stableNanoHostEffectJson(createInput)).digest('hex')}`,
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        createDeadline: '2099-01-01T00:00:00.000Z',
+        providerRequestUuid: null,
+        projection: {
+          sandboxBindingRef: `${input.label}-sandbox-binding`,
+          sandboxIntegrationBindingRef: `${input.label}-integration-binding`,
+          sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
+          imageDigest: `sha256:${'c'.repeat(64)}`,
+          environmentClass: 'shared-worker',
+          maxOpenSessions: 64,
+          maxHarnesses: 8,
+          maxActiveTurns: 1,
+        },
+      },
+    };
+    const owner = {
+      attemptId: attempt.attemptId,
+      verifyBeforePost: () =>
+        requireSchedulerExecutionAttempt(input.coreDb, attempt.attemptId).phase === 'open',
+    };
+    const receipt = await input.nativeStorage.owner.writeStorageReservation(reservation, owner);
+    const read = input.nativeStorage.owner.read((sqlite) =>
+      getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+    );
+    if (read.state !== 'ready' || !read.value)
+      throw new Error('Session placement was not reserved.');
+    await input.nativeStorage.owner.writeStorageAttachment(
+      { kind: 'bind-placement-native-id', original: read.value, providerNativeId: 'native-id' },
+      owner
+    );
+    const bound = input.nativeStorage.owner.read((sqlite) =>
+      getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+    );
+    if (bound.state !== 'ready' || !bound.value)
+      throw new Error('Session placement native identity was not bound.');
+    return { placement: bound.value, reservation: receipt, input: createInput };
+  }
+
   it('binds authority generations only to native HTTP/2 accepted connections and server close', async () => {
     const coreDb = createCoreDb();
     const authority = createNanoHostTransportSessionAuthority();
@@ -11871,6 +12018,19 @@ describe('nanocore server', () => {
       await expect(
         postEffect(firstClient, '/api/nanohost/transport/effects/sandbox.create')
       ).resolves.toMatchObject({ body: '', status: 204 });
+      const sessionPlacement = await holdServerSessionPlacement({
+        coreDb,
+        nativeStorage: nanoHostStorage.value,
+        deploymentId,
+        identityId: 'integration_nanohost_main',
+        targetId: 'integration_nanohost_main',
+        connectionGeneration: 1,
+        physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+        label: 'session-main',
+        backendSessionId: 'sandbox-session-main',
+        createOperationId: '9'.repeat(64),
+      });
+      const sessionSandboxId = sessionPlacement.placement.providerAddress;
       const importBytes = Buffer.from('context-data');
       const importRequestId = 'a'.repeat(64);
       const importSha256 = `sha256:${createHash('sha256').update(importBytes).digest('hex')}`;
@@ -11884,7 +12044,7 @@ describe('nanocore server', () => {
             entryKind: 'file',
             executable: false,
             relativePath: 'context.json',
-            sandboxId: 'sandbox-session-main',
+            sandboxId: sessionSandboxId,
             sha256: importSha256,
             slot: 'turn-inputs',
           },
@@ -11930,14 +12090,14 @@ describe('nanocore server', () => {
           '/api/nanohost/transport/effects/reference.import/result',
           JSON.stringify({
             byteLength: importBytes.byteLength,
-            reference: 'sandbox://sandbox-session-main/turn-inputs/context.json',
+            reference: `sandbox://${sessionSandboxId}/turn-inputs/context.json`,
             requestId: importRequestId,
           })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       await expect(importEffect).resolves.toEqual({
         byteLength: importBytes.byteLength,
-        reference: 'sandbox://sandbox-session-main/turn-inputs/context.json',
+        reference: `sandbox://${sessionSandboxId}/turn-inputs/context.json`,
       });
       const exportBytes = Buffer.from('worker-output');
       const exportRequestId = 'c'.repeat(64);
@@ -11948,7 +12108,7 @@ describe('nanocore server', () => {
           maxByteLength: 268_435_456,
           presence: 'required',
           relativePath: 'report.md',
-          sandboxId: 'sandbox-session-main',
+          sandboxId: sessionSandboxId,
           slot: 'turn-outputs',
           terminalBarrierProved: true,
         },
@@ -11965,7 +12125,7 @@ describe('nanocore server', () => {
         presence: 'required',
         relativePath: 'report.md',
         requestId: exportRequestId,
-        sandboxId: 'sandbox-session-main',
+        sandboxId: sessionSandboxId,
         slot: 'turn-outputs',
         terminalBarrierProved: true,
       });
@@ -11996,6 +12156,18 @@ describe('nanocore server', () => {
         byteLength: exportBytes.byteLength,
         sha256: exportSha256,
       });
+      const authoritativeSession = acceptedSessions[0];
+      if (!authoritativeSession)
+        throw new Error('Native HTTP/2 server did not retain the accepted session.');
+      // Candidate allocation retires the durable epoch. This Create still belongs to the original ready generation.
+      await expect(
+        dispatch.effect(authoritativeSession, {
+          input: { ...sessionPlacement.input, placement: sessionPlacement.placement },
+          kind: 'sandbox.create',
+          requestId: '9'.repeat(64),
+          storageReservation: sessionPlacement.reservation,
+        })
+      ).resolves.toEqual({ status: 'succeeded' });
       const unknownResult = await postEffect(
         firstClient,
         '/api/nanohost/transport/effects/sandbox.create/result',
@@ -12055,22 +12227,14 @@ describe('nanocore server', () => {
         })
       ).resolves.toEqual({ status: 200 });
       await expect(
-        dispatch.effect(firstServerSession, {
-          input: {
-            backendSessionId: 'sandbox-session-main',
-            requestId: 'request-sandbox-create-main',
-            policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
-          },
-          kind: 'sandbox.create',
-        })
-      ).resolves.toEqual({ status: 'succeeded' });
-      await expect(
         dispatch.effect(secondServerSession, {
           input: {
             backendSessionId: 'sandbox-session-candidate',
+            policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
             requestId: 'request-sandbox-create-candidate',
           },
           kind: 'sandbox.create',
+          storageReservation: sessionPlacement.reservation,
         })
       ).rejects.toThrow(/connection|authoritative|fenc/i);
       await expect(
@@ -12161,6 +12325,28 @@ describe('nanocore server', () => {
           exportHeaders
         )
       ).resolves.toMatchObject({ status: 409 });
+      mutateAdmittedTestNanoHost(coreDb, (db) => {
+        const released = db
+          .prepare(
+            `UPDATE sandbox_runtime_records SET release_proof_ref = ?
+             WHERE sandbox_runtime_id = ? AND release_proof_ref IS NULL`
+          )
+          .run('fixture-epoch-successor', sessionPlacement.placement.sandboxRuntimeId);
+        if (released.changes !== 1) throw new Error('Session placement was not held.');
+      });
+      const successorPlacement = await holdServerSessionPlacement({
+        coreDb,
+        nativeStorage: nanoHostStorage.value,
+        deploymentId,
+        identityId: 'integration_nanohost_main',
+        targetId: 'integration_nanohost_main',
+        connectionGeneration: 3,
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
+        label: 'session-main-successor',
+        backendSessionId: 'sandbox-session-successor',
+        createOperationId: '2'.repeat(64),
+      });
+      const successorSandboxId = successorPlacement.placement.providerAddress;
 
       const requiredRequestId = '8'.repeat(64);
       const requiredBytes = Buffer.from('required-output');
@@ -12171,7 +12357,7 @@ describe('nanocore server', () => {
           maxByteLength: 268_435_456,
           presence: 'required',
           relativePath: 'required.md',
-          sandboxId: 'sandbox-session-main',
+          sandboxId: successorSandboxId,
           slot: 'turn-outputs',
           terminalBarrierProved: true,
         },
@@ -12213,7 +12399,7 @@ describe('nanocore server', () => {
           maxByteLength: 268_435_456,
           presence: 'optional',
           relativePath: 'optional.md',
-          sandboxId: 'sandbox-session-main',
+          sandboxId: successorSandboxId,
           slot: 'turn-outputs',
           terminalBarrierProved: true,
         },
