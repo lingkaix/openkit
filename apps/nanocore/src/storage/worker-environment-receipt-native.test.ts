@@ -13,11 +13,8 @@ import type {
   NanoHostSessionEffectRequest,
 } from '../runtime/nanohost-session-dispatch.js';
 import {
-  activateWorkerStorageAttachment,
   createWorkerStorageBinding,
   getWorkerStorageBinding,
-  releaseWorkerStorageAttachment,
-  reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import * as bindings from '../runtime/worker-storage-bindings.js';
 import {
@@ -369,40 +366,18 @@ async function fixture(kind: Kind) {
   let binding: bindings.WorkerStorageBinding | undefined;
   if (kind === 'purge') {
     const target = await recordTestNativeRuntimeTarget(coreDb);
-    const seed = {
-      agentSessionId: testEntityId('as', randomUUID()),
-      deploymentId: target.deploymentId,
-      layout: { ...imageInspection.storageLayout, platform: imageInspection.platform },
-      purpose: 'work' as const,
-      responsibleUserId: userId,
-      runtimeTargetId: target.targetId,
-      threadId: thread.id,
-      workspaceId: home.id,
-    };
-    binding = mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      const owner = { sqlite };
-      const created = createWorkerStorageBinding(owner, seed);
-      const reserved = reserveWorkerStorageAttachment(owner, {
-        ...seed,
-        authorizeContributor: () => true,
-        expectedRevision: created.revision,
-        storageRef: created.storageRef,
-      });
-      const attached = activateWorkerStorageAttachment(owner, {
-        attachmentGeneration: reserved.attachmentGeneration,
-        expectedRevision: reserved.revision,
-        sandboxBindingRef: 'receipt_fixture_binding',
-        storageRef: reserved.storageRef,
-        targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-      });
-      return releaseWorkerStorageAttachment(owner, {
-        attachmentGeneration: attached.attachmentGeneration,
-        cleanupProved: true,
-        expectedRevision: attached.revision,
-        sandboxBindingRef: 'receipt_fixture_binding',
-        storageRef: attached.storageRef,
-      });
-    });
+    // The receipt tests start with purgeable storage. They do not exercise writer retirement.
+    binding = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      createWorkerStorageBinding(
+        { sqlite },
+        {
+          deploymentId: target.deploymentId,
+          layout: { ...imageInspection.storageLayout, platform: imageInspection.platform },
+          runtimeTargetId: target.targetId,
+          workspaceId: home.id,
+        }
+      )
+    );
   }
   const requestId = randomUUID();
   new Uint8Array(faults.request).set(new TextEncoder().encode(requestId));
