@@ -21369,6 +21369,11 @@ describe('createConfiguredTurnExecutor', () => {
       if (reuseOrdinaryProof) {
         outside = seedFactoryOutside(requireOrdinaryProof().effects);
       } else {
+        const { identityId } = await enrollAdmittedTestNanoHost(
+          coreDb,
+          await openAdmittedTestNanoHost(coreDb)
+        );
+        await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
         native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
         outside = native.outside;
       }
@@ -21404,7 +21409,52 @@ describe('createConfiguredTurnExecutor', () => {
           return length;
         });
       /** Observes every actual command, keeping credentials only as scoped equality hashes. */
+      const definiteDeletes = new Set<string>();
+      const inspectPriorVolume = scenario === 'cross-thread-old-epoch-handoff';
       const observe = () => {
+        if (inspectPriorVolume) {
+          const deliver = native.sessionDispatch.effect.bind(native.sessionDispatch);
+          native.sessionDispatch.effect = async (connection, carried) => {
+            const request = carried ?? (connection as NanoHostSessionEffectRequest);
+            if (request.kind !== 'storage.inspect') {
+              const result = carried ? await deliver(connection, carried) : await deliver(request);
+              if (request.kind === 'sandbox.delete')
+                definiteDeletes.add(String(request.input.sandboxId));
+              return result;
+            }
+            const original = outside.effects
+              .filter(({ kind }) => kind === 'sandbox.create')
+              .map(({ input }) => WorkerStoragePlacementRecordSchema.parse(input.placement))
+              .find((placement) => placement.storageRef === request.input.storageRef &&
+                placement.writerGeneration === request.input.attachmentGeneration);
+            if (!original || !request.consumeResult)
+              throw new Error('Expected inspection of the exact recorded Create generation.');
+            const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId)
+            );
+            const storage = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, { storageRef: original.storageRef })
+            );
+            if (!target?.ready || !storage) throw new Error('Expected admitted inspection authority.');
+            if (!definiteDeletes.has(original.providerAddress) && (
+              target.physicalEpoch === original.originHostEpochId || !target.freshEmpty || !target.predecessorFenced
+            )) throw new Error('Original Volume is still attached in the outside peer.');
+            const delivery = await request.beforeDelivery?.();
+            const current = typeof delivery === 'function' ? delivery : delivery?.kind === 'valid' ? delivery.value : undefined;
+            if (current?.()?.kind !== 'valid') throw new Error('Original inspection lost authority.');
+            const inspection = {
+              attachment: null,
+              layoutDigest: storage.layoutDigest,
+              scopeDigest: storage.scopeDigest,
+              state: 'available',
+              storageRef: storage.storageRef,
+              targets: storage.targets.filter(({ active }) => active)
+                .map(({ initialized, target, volumeRef }) => ({ initialized, target, volumeRef })),
+            };
+            await request.consumeResult(inspection, { connectionGeneration: target.connectionGeneration });
+            return inspection;
+          };
+        }
         const accept = native.runtime.acceptNanoHostHarnessCommand;
         const command = vi
           .spyOn(native.runtime, 'acceptNanoHostHarnessCommand')
@@ -32176,6 +32226,8 @@ async function buildOrdinaryProofTemplate(): Promise<OrdinaryProofTemplate> {
         },
       ]),
     });
+  const { identityId } = await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb));
+  await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
   const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
   const attemptId = testEntityId('attempt', 'proof_base_1');
   const agentSessionId = testEntityId('as', 'proof_base_1');
