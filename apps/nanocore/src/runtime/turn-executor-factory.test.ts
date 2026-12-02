@@ -166,6 +166,7 @@ import {
   DEMO_WORKSPACE_ID,
 } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { admitTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import {
   currentAdmittedTestNanoHostOwner,
@@ -4983,152 +4984,114 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  it('retires one pre-witness cleanup through the first different fresh Epoch without dispatch', async () => {
+  it('refuses cleanup recovery for a corrupt retained Sandbox Epoch without changing its claim', async () => {
     const coreDb = await createFactoryCoreDb();
-    const authority = createNanoHostTransportSessionAuthority();
-    const dispatch = createNanoHostSessionDispatch({
-      coreDb,
-      sessionAuthority: authority,
-      fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
-    });
-    const runtimeTarget = {
-      coreDb,
-      deploymentId: 'deployment_pre_witness_cleanup',
-      identityId: 'identity_pre_witness_cleanup',
-      targetId: 'target_pre_witness_cleanup',
-    };
-    await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
-      ...runtimeTarget,
-      observedAt: '2026-09-11T00:00:00.000Z',
-    });
-    let acceptPhysical!: (connection: object) => void;
-    const physicalReady = new Promise<object>((resolve) => {
-      acceptPhysical = resolve;
-    });
-    const server = createHttp2Server((request, response) => {
-      const physical = readNanoHostPhysicalConnectionContext(request);
-      if (physical) acceptPhysical(physical);
-      response.writeHead(204).end();
-    });
-    let client: ReturnType<typeof connectHttp2> | undefined;
     try {
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      const address = server.address();
-      if (!address || typeof address === 'string') throw new Error('Missing test address.');
-      client = connectHttp2(`http://127.0.0.1:${address.port}`);
-      client.request({ ':method': 'POST', ':path': '/' }).end();
-      const physical = await physicalReady;
-      authority.admit({
-        connectionGeneration: 1,
-        identityId: runtimeTarget.identityId,
-        physicalConnection: physical,
+      const attemptId = testEntityId('attempt', 'corrupt-cleanup-epoch');
+      const target = await recordTestNativeRuntimeTarget(coreDb, 'target_corrupt_cleanup_epoch', {
+        identityId: 'identity_corrupt_cleanup_epoch',
+        physicalEpoch: factoryHostEpoch,
       });
-      await dispatch.readiness!(
-        physical,
-        factoryProviderReadiness(factoryHostEpoch),
-        admittedReadinessTarget(runtimeTarget)
-      );
-
+      const environmentPackage = await completeNanoHostPackage({
+        scope: {
+          agentSessionId: testEntityId('as', 'corrupt-cleanup-epoch'),
+          threadId: testEntityId('th', 'corrupt-cleanup-epoch'),
+          turnId: testEntityId('tu', 'corrupt-cleanup-epoch'),
+          workspaceId: testEntityId('ws', 'corrupt-cleanup-epoch'),
+        },
+        snapshotId: 'aepsnap_corrupt_cleanup_epoch',
+      });
+      await authorizeNanoHostPackage(coreDb, environmentPackage);
+      const sandboxBindingRef = 'sandbox-binding-corrupt-cleanup-epoch';
+      bindNanoHostWorkerLineage(coreDb, environmentPackage, { attemptId, sandboxBindingRef });
+      const effects: NanoHostSessionEffectRequest[] = [];
+      const dispatch = createFactoryNanoHostDispatch(effects);
+      const provider = vi.spyOn(dispatch, 'readAcceptedProviderReadiness');
+      const host = vi.spyOn(dispatch, 'effect');
       const runtime = createConfiguredWorkerLifecycleRuntime({
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
-        env: {},
         nanoHostSessionDispatch: dispatch,
         workerControlGateway: new WorkerControlGateway(),
       });
-      const backend = (
-        runtime.turnExecutor as unknown as {
-          readonly backend: WorkerGovernanceBackend & {
-            requireAttemptId(packageSnapshotId: string): string;
-          };
-        }
-      ).backend;
-      const attemptId = testEntityId('attempt', 'lease_pre_witness_cleanup');
-      const environmentPackage = await completeNanoHostPackage({
-        scope: {
-          agentSessionId: testEntityId('as', 'as_pre_witness_cleanup'),
-          threadId: 'th_00000000-0000-7ca5-9987-116ab66f51c7',
-          turnId: testEntityId('tu', 'turn_pre_witness_cleanup'),
-          workspaceId: 'ws_00000000-0000-703d-8b8c-9fdf9957fc96',
-        },
-        snapshotId: 'aepsnap_pre_witness_cleanup',
-      });
-      await authorizeNanoHostPackage(coreDb, environmentPackage);
-      bindNanoHostWorkerLineage(coreDb, environmentPackage, {
-        attemptId,
-        sandboxBindingRef: 'sandbox-binding-pre-witness-cleanup',
-      });
+      const backend = (runtime.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend;
       const identity = backend.planSession(environmentPackage);
       await anchorNanoHostMaterialization(coreDb, backend, environmentPackage);
-      const sandboxCompatibilityKey = `${identity.backendSessionId.slice(3, 19)}${'c'.repeat(48)}`;
+      const imageDigest = `sha256:${'1'.repeat(64)}`;
+      const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
+      const sandboxIntegrationBindingRef = 'integration-corrupt-cleanup-epoch';
+      const now = new Date().toISOString();
+      const { placement, storage } = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        admitTestNanoHostSandbox(sqlite, {
+          runtimeTargetId: target.targetId,
+          attemptId,
+          workspaceId: environmentPackage.scope.workspaceId,
+          threadId: environmentPackage.scope.threadId,
+          agentSessionId: identity.agentSessionId,
+          now,
+          projection: {
+            sandboxBindingRef,
+            sandboxIntegrationBindingRef,
+            sandboxCompatibilityKey,
+            imageDigest,
+            environmentClass: 'fixture',
+            maxOpenSessions: 2,
+            maxHarnesses: 2,
+            maxActiveTurns: 1,
+          },
+        })
+      );
       await createNanoHostHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
-        harnessBindingRef: 'harness-binding-pre-witness-cleanup',
+        harnessBindingRef: 'harness-binding-corrupt-cleanup-epoch',
         harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'harness-pre-witness-cleanup',
-        imageDigest: `sha256:${'1'.repeat(64)}`,
+        harnessInstanceId: 'harness-corrupt-cleanup-epoch',
+        imageDigest,
         originPhysicalEpoch: factoryHostEpoch,
-        sandboxBindingRef: 'sandbox-binding-pre-witness-cleanup',
-        sandboxCompatibilityKey: `sha256:${sandboxCompatibilityKey}`,
-        sandboxIntegrationBindingRef: 'integration-pre-witness-cleanup',
-        sandboxRuntimeId: 'sandbox-runtime-pre-witness-cleanup',
-        runtimeTargetId: identity.runtimeTargetId,
-        timestamp: '2026-09-11T00:00:00.000Z',
-      });
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `UPDATE sandbox_runtime_records SET origin_physical_epoch = 'pre-witness'
-           WHERE sandbox_runtime_id = 'sandbox-runtime-pre-witness-cleanup'`
-        )
-        .run());
-      const storage = await attachNanoHostStorageFixture(coreDb, {
-        agentSessionId: identity.agentSessionId,
-        deploymentId: identity.deploymentId,
-        runtimeTargetId: identity.runtimeTargetId,
-        sandboxBindingRef: 'sandbox-binding-pre-witness-cleanup',
-        threadId: 'th_00000000-0000-7ca5-9987-116ab66f51c7',
-        workspaceId: 'ws_00000000-0000-703d-8b8c-9fdf9957fc96',
+        sandboxBindingRef,
+        sandboxCompatibilityKey,
+        sandboxIntegrationBindingRef,
+        sandboxRuntimeId: placement.sandboxRuntimeId,
+        runtimeTargetId: target.targetId,
+        timestamp: now,
       });
       await transitionWorkerBackendSessionState(coreDb, {
         attemptId,
         fromState: 'materializing',
         toState: 'cleanup-pending',
       });
-      // Model the converted predecessor cohort only after valid original owner setup.
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `UPDATE worker_backend_sessions SET origin_physical_epoch = 'pre-witness'
-           WHERE attempt_id = ?`
-        )
-        .run(attemptId));
 
-      runtime.prepareBackendCleanup(identity);
-      const initialCleanup = runtime.cleanupBackendSession(identity);
-      await expect(dispatch.poll(physical, 'sandbox.create')).resolves.toBeNull();
-      await expect(initialCleanup).rejects.toThrow(/physical Epoch/i);
-      expect(authority.mayCarryWork(physical)).toBe(true);
+      // RAW-SQL(corruption): A noncanonical Sandbox origin models foreign durable bytes. The Native writer requires a typed Epoch.
+      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite.prepare('UPDATE sandbox_runtime_records SET origin_host_epoch_id = ? WHERE sandbox_runtime_id = ?')
+          .run('pre-witness', placement.sandboxRuntimeId)
+      );
+      const readHeld = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+          placement: sqlite.prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+            .get(placement.sandboxRuntimeId),
+          storage: sqlite.prepare('SELECT * FROM worker_storage_bindings WHERE storage_ref = ?')
+            .get(storage.storageRef),
+          backend: sqlite.prepare('SELECT * FROM worker_backend_sessions WHERE attempt_id = ?')
+            .get(attemptId),
+          harness: sqlite.prepare('SELECT * FROM harness_instance_records WHERE sandbox_runtime_id = ?')
+            .all(placement.sandboxRuntimeId),
+        }));
+      const held = readHeld();
+      expect(held.placement).toMatchObject({ origin_host_epoch_id: 'pre-witness', release_proof_ref: null });
+      expect(held.storage).toMatchObject({ state: 'attached' });
+      expect(held.backend).toMatchObject({ state: 'cleanup-pending' });
+      expect(held.harness).toHaveLength(1);
 
-      runtime.prepareBackendCleanup(identity);
-      await expect(runtime.cleanupBackendSession(identity)).resolves.toBeUndefined();
-      await expect(dispatch.poll(physical, 'bridge.close')).resolves.toBeNull();
-      await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toBeNull();
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: storage.storageRef }))).toMatchObject({
-        revision: storage.revision + 2,
-        state: 'idle',
-      });
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(
-            `SELECT COUNT(*) AS count FROM sandbox_runtime_records
-             WHERE sandbox_runtime_id = 'sandbox-runtime-pre-witness-cleanup'`
-          )
-          .get())
-      ).toEqual({ count: 0 });
+      expect(() => runtime.prepareBackendCleanup(identity)).toThrow(expect.objectContaining({
+        code: 'operation_storage_unavailable',
+        status: 503,
+      }));
+      expect(effects).toEqual([]);
+      expect(provider).not.toHaveBeenCalled();
+      expect(host).not.toHaveBeenCalled();
+      expect(readHeld()).toEqual(held);
     } finally {
-      client?.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
       coreDb.sqlite.close();
     }
   });
