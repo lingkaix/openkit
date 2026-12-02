@@ -19,6 +19,9 @@ import {
   storageRequestId,
 } from './storage-owner.js';
 
+/** Definite refusal for a staged interaction whose original reservation is proved absent. */
+export const interruptedChannelReservation = 'channel_reservation_interrupted';
+
 /** Both owners must be admitted before serving a Discord effect or retention. */
 export function admitDiscordOwners<
   Communication extends Pick<CommunicationStore, 'status'>,

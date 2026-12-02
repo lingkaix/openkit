@@ -689,6 +689,25 @@ it('keeps a signed DM read-only on replay after the Core FULL reservation ACK is
   ).toBe(0);
 });
 
+it('recovers an unreserved signed DM during account deletion through both native owners', async () => {
+  const { actor, externalAccountId, kernel, pair, reopen, root, writer } =
+    await signedCommunicationFixture();
+  vi.spyOn(kernel, 'reserveChannelInbound').mockRejectedValueOnce(
+    new Error('Interrupted before the Core reservation')
+  );
+  await expect(pair()).resolves.toMatchObject({
+    data: { content: expect.stringContaining('outcome is unknown') },
+  });
+  await writer.closeServerOwner(root, 'communication');
+  const reopened = requireChannelStorage(await reopen());
+  await expect(
+    reopened.owners.communication.runRetention(actor, randomUUID(), {
+      kind: 'delete-account',
+      externalAccountId,
+    })
+  ).resolves.toMatchObject({ state: 'ready', value: { redactedInbound: 1, heldInbound: 0 } });
+});
+
 it('joins the Communication producer before the common cut and refuses a closed Workspace', async () => {
   const { root, writer, binding, userId } = await communicationWorkerFixture();
   const { attention } = binding.owners;

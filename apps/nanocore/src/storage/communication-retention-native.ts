@@ -10,6 +10,8 @@ import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import { DiscordSnowflakeSchema } from '../channels/discord-snowflake.js';
 import { OperationError } from '../operation-error-core.js';
+import { ChannelInboundEnvelopeSchema } from './control-store-admission-codecs.js';
+import { storageRequestId } from './storage-owner.js';
 
 const Instant = z.number().int().nonnegative().safe();
 const DiscordRetentionAgeSchema = z.number().int().positive().safe();
@@ -50,6 +52,79 @@ const retainedAudit = z.object({
   receiptDigest: z.string(),
 });
 
+/** Resolves the same account or age selector for recovery and redaction. */
+function inboundRetentionScope(
+  action: DiscordRetentionSelection,
+  now: number,
+  readExpiryAgeMs?: () => number | undefined
+) {
+  if (action.kind === 'delete-account')
+    return { predicate: 'external_account_id = ?', selection: action.externalAccountId };
+  const age = readExpiryAgeMs?.();
+  return age === undefined
+    ? null
+    : { predicate: 'recorded_at <= ?', selection: now - DiscordRetentionAgeSchema.parse(age) };
+}
+
+/** Reads the original retention receipt row before any change under the request. */
+function readRetentionRecord(sqlite: Database.Database, requestId: string) {
+  return sqlite
+    .prepare(`
+      SELECT schema_version AS schemaVersion, kind, intent_json AS intentJson, event_id AS eventId,
+        event_json AS eventJson, receipt_digest AS receiptDigest
+      FROM communication_intents WHERE request_id = ?
+    `)
+    .get(requestId);
+}
+
+/** An active binding excludes account-level deletion. */
+function hasActiveDiscordBinding(sqlite: Database.Database, externalAccountId: string): boolean {
+  return Boolean(
+    sqlite
+      .prepare(`
+        SELECT 1 FROM channel_account_bindings
+        WHERE channel_kind = 'discord' AND external_account_id = ? AND revoked_at IS NULL
+      `)
+      .get(externalAccountId)
+  );
+}
+
+/** Reads only the scoped, staged originals that Core can prove never reserved. */
+export function readDiscordRetentionRecoveryCandidates(
+  sqlite: Database.Database,
+  { requestId, action }: DiscordRetentionCommand,
+  now: number,
+  readExpiryAgeMs?: () => number | undefined
+) {
+  const scope = inboundRetentionScope(action, Instant.parse(now), readExpiryAgeMs);
+  if (
+    !scope ||
+    readRetentionRecord(sqlite, requestId) ||
+    (action.kind === 'delete-account' && hasActiveDiscordBinding(sqlite, action.externalAccountId))
+  )
+    return [];
+
+  const rows = sqlite
+    .prepare<[string | number], { requestId: string; intentJson: string }>(`
+      SELECT request_id AS requestId, intent_json AS intentJson FROM communication_intents
+      WHERE kind = 'channel.inbound' AND schema_version = 1 AND external_account_id IS NOT NULL
+        AND ${scope.predicate} AND origin_json IS NULL AND native_input_hash IS NULL
+        AND receipt_digest IS NULL AND refusal_code IS NULL AND json_valid(intent_json)
+      ORDER BY sequence
+    `)
+    .all(scope.selection);
+  return rows.flatMap(({ requestId, intentJson }) => {
+    const envelope = ChannelInboundEnvelopeSchema.safeParse(JSON.parse(intentJson));
+    // Invalid or contradictory evidence remains charged to the existing hold.
+    return envelope.success &&
+      envelope.data.requestId === requestId &&
+      storageRequestId(envelope.data) === requestId &&
+      canonicalJsonText(envelope.data) === intentJson
+      ? [envelope.data]
+      : [];
+  });
+}
+
 /** Removes scoped Discord data with the original admin request and Audit in the same commit. */
 export function applyDiscordRetentionInDb(
   sqlite: Database.Database,
@@ -67,13 +142,7 @@ export function applyDiscordRetentionInDb(
     .transaction(() => {
       if (!context.currentAuthority(userId)?.administratorAtEvent)
         throw new OperationError('forbidden', 'Current deployment administrator required.', 403);
-      const previous = sqlite
-        .prepare(`
-          SELECT schema_version AS schemaVersion, kind, intent_json AS intentJson, event_id AS eventId,
-            event_json AS eventJson, receipt_digest AS receiptDigest
-          FROM communication_intents WHERE request_id = ?
-        `)
-        .get(requestId);
+      const previous = readRetentionRecord(sqlite, requestId);
       if (previous) {
         const row = retainedAudit.parse(previous);
         if (row.intentJson !== intentJson)
@@ -91,23 +160,12 @@ export function applyDiscordRetentionInDb(
 
       const now = Instant.parse(context.now());
       const byAccount = action.kind === 'delete-account';
-      const retainForMs = byAccount ? undefined : context.readExpiryAgeMs?.();
-      if (!byAccount && retainForMs === undefined) return null;
-      const selection = byAccount
-        ? action.externalAccountId
-        : now - DiscordRetentionAgeSchema.parse(retainForMs);
-      if (
-        byAccount &&
-        sqlite
-          .prepare(`
-            SELECT 1 FROM channel_account_bindings
-            WHERE channel_kind = 'discord' AND external_account_id = ? AND revoked_at IS NULL
-          `)
-          .get(selection)
-      ) {
+      const scope = inboundRetentionScope(action, now, context.readExpiryAgeMs);
+      if (!scope) return null;
+      const { predicate: inboundScope, selection } = scope;
+      if (byAccount && hasActiveDiscordBinding(sqlite, action.externalAccountId)) {
         throw new OperationError('channel_binding_active', 'Revoke the active binding first.', 409);
       }
-      const inboundScope = byAccount ? 'external_account_id = ?' : 'recorded_at <= ?';
       const heldInbound = Instant.parse(
         sqlite
           .prepare(`

@@ -989,6 +989,10 @@ describe('communication owner Discord DM cutover', () => {
     );
     expect(text(await f.send(unresolved))).toContain('outcome is unknown');
     await f.unbind(alice);
+    const inspect = vi.spyOn(f.kernel, 'inspectChannelInbound');
+    inspect
+      .mockResolvedValueOnce(ready({ state: 'unknown' }))
+      .mockResolvedValueOnce(ready({ state: 'unknown' }));
     await expect(
       f.retain(administrator, randomUUID(), { kind: 'delete-account', externalAccountId })
     ).rejects.toMatchObject({ code: 'channel_retention_recovery_required' });
@@ -1005,7 +1009,7 @@ describe('communication owner Discord DM cutover', () => {
     );
     f.restart();
     expect(text(await f.replayWithFreshSignature(applied))).toContain('already handled');
-    vi.spyOn(f.kernel, 'inspectChannelInbound').mockResolvedValueOnce(ready({ state: 'unknown' }));
+    inspect.mockResolvedValueOnce(ready({ state: 'unknown' }));
     expect(text(await f.replayWithFreshSignature(unresolved))).toContain('outcome is unknown');
     expect(
       f.sqlite
@@ -1037,6 +1041,43 @@ describe('communication owner Discord DM cutover', () => {
     expect(f.invoke).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['expire', 'delete-account'] as const)(
+    'releases a staged deletion hold through %s without Discord redelivery',
+    async (kind) => {
+      const f = fixture({ fileBacked: true, expiryAgeMs: 1_000 });
+      const administrator = { userId: alice, kind: 'local' } as const;
+      await f.pair(alice, '201');
+      const disclosure = await f.disclose('202');
+      vi.mocked(f.kernel.reserveChannelInbound).mockRejectedValueOnce(
+        new Error('Interrupted before the Core reservation')
+      );
+      expect(text(await f.send(signedDm('203', 'deny', { ...target, disclosure })))).toContain(
+        'outcome is unknown'
+      );
+
+      f.restart();
+      await f.unbind(alice);
+      f.advance(7 * 24 * 60 * 60 * 1_000);
+      const selection = { kind: 'delete-account', externalAccountId } as const;
+      if (kind === 'expire') {
+        expect(await f.retain(administrator, randomUUID(), { kind })).toMatchObject(
+          ready({ bindings: 1, redactedInbound: 3, heldInbound: 0 })
+        );
+        f.restart();
+      }
+      expect(await f.retain(administrator, randomUUID(), selection)).toMatchObject(
+        ready({
+          bindings: kind === 'expire' ? 0 : 1,
+          redactedInbound: kind === 'expire' ? 0 : 3,
+          heldInbound: 0,
+        })
+      );
+      expect(f.events.size).toBe(2);
+      expect(f.kernel.reserveChannelInbound).toHaveBeenCalledTimes(3);
+      expect(f.invoke).not.toHaveBeenCalled();
+    }
+  );
+
   it('releases the deletion hold after Core proves the interrupted reservation was absent', async () => {
     const f = fixture({ fileBacked: true });
     const administrator = { userId: alice, kind: 'local' } as const;
@@ -1052,6 +1093,7 @@ describe('communication owner Discord DM cutover', () => {
 
     f.restart();
     await f.unbind(alice);
+    vi.spyOn(f.kernel, 'inspectChannelInbound').mockResolvedValueOnce(ready({ state: 'unknown' }));
     await expect(f.retain(administrator, randomUUID(), selection)).rejects.toMatchObject({
       code: 'channel_retention_recovery_required',
     });

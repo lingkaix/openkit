@@ -14,6 +14,7 @@ import type {
 import {
   admitDiscordOwners,
   discordInteractionEnvelope,
+  interruptedChannelReservation,
   requireChannelStorage,
   reserveDiscordInteraction,
 } from '../storage/communication-inbound.js';
@@ -173,7 +174,7 @@ function refusalReply(code: string): string {
       return 'Pairing challenge unavailable. Start pairing in OpenKit.';
     case 'channel_binding_conflict':
       return 'An active binding exists. Revoke it in OpenKit before pairing again.';
-    case 'channel_reservation_interrupted':
+    case interruptedChannelReservation:
       return 'This interaction stopped before OpenKit could handle it. Start a new interaction if needed.';
     default:
       return `OpenKit refused this input: ${code}. Inspect the request in OpenKit.`;
@@ -618,7 +619,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
         const proof = requireChannelStorage(storage.readInboundProof(envelope, null));
         // A retained origin or receipt contradicts a pre-reservation interruption.
         if (!proof || proof.receiptDigest !== null) return reply(unknownReply);
-        const code = proof.refusalCode ?? 'channel_reservation_interrupted';
+        const code = proof.refusalCode ?? interruptedChannelReservation;
         if (proof.refusalCode === null) {
           // The original posting is quiescent. A duplicate can settle it without dispatch authority.
           requireChannelStorage(await storage.settleRefusal({ envelope, origin: null, code }));
