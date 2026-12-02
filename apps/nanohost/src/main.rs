@@ -2227,10 +2227,11 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-                    use crate::openshell_client::tests::create_gateway_fixture;
+                    use crate::openshell_client::tests::ProviderTlsFixture;
                     use std::task::Poll;
                     use tokio::net::TcpListener;
 
+                    let tls = ProviderTlsFixture::new();
                     for case in [
                         "error-phase",
                         "invalid-argument",
@@ -2268,12 +2269,14 @@ mod tests {
                             &root,
                             &format!("http://{}", listener.local_addr().unwrap()),
                         );
-                        let (client, gateway) = create_gateway_fixture(case).await;
+                        let gateway = tls.receiver(case, None).await;
+                        let mut client = tls.provider("default");
+                        tls.connect(&mut client, &gateway).await.unwrap();
                         let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
                         let layout = crate::persistent_volume::tests::stored_layout();
                         let storage = coordinator.inspect_storage("storage-one", 1);
                         coordinator.fixture_storage_layout = Some(layout.clone());
-                        coordinator.fixture_gateway(client);
+                        coordinator.fixture_bound_gateway(client);
                         coordinator.fixture_image_probe("/usr/bin/true".into());
                         let reports = coordinator.fixture_invalidation_reports(&root);
                         let members = coordinator.fixture_invalidation_requester();
@@ -2474,7 +2477,12 @@ mod tests {
                                 })
                                 .collect();
                             assert_eq!(reports.len(), 1);
-                            assert_eq!(reports[0]["fields"]["operation"], "sandbox.create");
+                            assert_eq!(
+                                reports[0]["fields"]["operation"],
+                                "sandbox.create",
+                                "Host failed before the Create outcome: {}",
+                                failure.reason()
+                            );
                             assert_eq!(reports[0]["fields"]["sandbox"], "sandbox-one");
                             assert_eq!(reports[0]["fields"]["attempt"], "a".repeat(64));
                             assert_eq!(
