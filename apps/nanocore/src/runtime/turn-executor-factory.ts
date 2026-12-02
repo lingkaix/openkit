@@ -239,6 +239,7 @@ import {
   NanoHostPhysicalAuthorityUnavailableError,
   requireStoredNanoHostPhysicalEpoch,
 } from './nanohost-runtime-target.js';
+import { matchesNanoHostPhysicalEpoch } from './nanohost-runtime-target-records.js';
 import {
   NanoHostEffectNotEnqueuedError,
   type NanoHostEffectOperation,
@@ -7862,7 +7863,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ? (this.readNanoHost(({ sqlite }) =>
             sqlite
               .prepare(`
-        SELECT s.sandbox_compatibility_key AS sandboxCompatibilityKey
+        SELECT s.sandbox_compatibility_key AS sandboxCompatibilityKey,
+               r.physical_epoch AS targetEpoch, s.origin_host_epoch_id AS originEpoch
         FROM agent_session_runtime_bindings b
         JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
@@ -7872,8 +7874,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           AND b.workspace_id = ? AND b.thread_id = ? AND b.lifecycle_state = 'active'
           AND w.package_snapshot_id = ? AND w.agent_session_id = b.agent_session_id
           AND w.workspace_id = b.workspace_id AND w.thread_id = b.thread_id AND w.turn_id = b.current_turn_id
-          AND s.runtime_target_id = ? AND s.origin_host_epoch_id = ?
-          AND r.physical_epoch = s.origin_host_epoch_id AND r.ready = 1
+          AND s.runtime_target_id = ? AND r.ready = 1
           AND h.lifecycle_state = 'open' AND h.active_turn_count > 0 AND s.lifecycle_state = 'open'
       `)
               .get(
@@ -7883,14 +7884,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 attempt.workspaceId,
                 attempt.threadId,
                 attempt.inputRef,
-                anchor.runtimeTargetId,
-                anchor.originPhysicalEpoch
+                anchor.runtimeTargetId
               )
-          ) as { sandboxCompatibilityKey: string } | undefined)
+          ) as
+            | {
+                sandboxCompatibilityKey: string;
+                targetEpoch: string | null;
+                originEpoch: string;
+              }
+            | undefined)
         : undefined;
     const nativeAccepted =
       !!native &&
       !!anchor &&
+      matchesNanoHostPhysicalEpoch(native.targetEpoch, native.originEpoch) &&
+      matchesNanoHostPhysicalEpoch(native.originEpoch, anchor.originPhysicalEpoch) &&
       nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) ===
         nanoHostSandboxId(native.sandboxCompatibilityKey);
     const final =

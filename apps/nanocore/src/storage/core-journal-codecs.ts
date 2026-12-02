@@ -2,7 +2,6 @@ import {
   ActorRefSchema,
   AgentSessionIdSchema,
   ExecutionAttemptIdSchema,
-  isEntityId,
   PolicyDocumentV1Schema,
   ThreadIdSchema,
   TurnIdSchema,
@@ -10,6 +9,10 @@ import {
 } from '@openkit/protocol';
 import { type WorkerLineage, WorkerLineageSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import {
+  NanoHostPhysicalEpochSchema,
+  StoredNanoHostPhysicalEpochSchema,
+} from '../runtime/nanohost-physical-epoch.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
 import {
   KernelExecutionGrantSchema,
@@ -37,7 +40,7 @@ const imageTarget = z
     identityId: text,
     deploymentId: text,
     connectionGeneration: z.number().int().positive().safe(),
-    physicalEpoch: text,
+    physicalEpoch: NanoHostPhysicalEpochSchema,
   })
   .strict();
 
@@ -140,9 +143,7 @@ export const ControlNanoHostMaterializationPreparationInputSchema = z.strictObje
   agentSessionId: AgentSessionIdSchema,
   inputRef: text,
   bindingRef: text,
-  target: imageTarget.extend({
-    physicalEpoch: z.string().refine((value): boolean => isEntityId('hepoch', value)),
-  }),
+  target: imageTarget,
   observedAt: z.iso.datetime().optional(),
 });
 
@@ -160,7 +161,7 @@ export const ControlNanoHostFirstSubmissionInputSchema = z
         runtimeTargetId: text,
         identityId: text,
         deploymentId: text,
-        physicalEpoch: z.string().refine((value): boolean => isEntityId('hepoch', value)),
+        physicalEpoch: NanoHostPhysicalEpochSchema,
         connectionGeneration: z.number().int().positive().safe(),
       })
       .strict(),
@@ -374,15 +375,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('sandbox-release-refusal'),
       sandboxBindingRef: text.max(512),
       integrationBindingRef: text.max(512),
-      target: z
-        .object({
-          targetId: text,
-          identityId: text,
-          deploymentId: text,
-          connectionGeneration: z.number().int().positive().safe(),
-          physicalEpoch: z.string().refine((value): boolean => isEntityId('hepoch', value)),
-        })
-        .strict(),
+      target: imageTarget,
     })
     .strict(),
   ControlSandboxReleaseRefusalHandoffSchema,
@@ -417,7 +410,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
           triggerActor: ActorRefSchema,
         })
         .strict(),
-      originPhysicalEpoch: text,
+      originPhysicalEpoch: StoredNanoHostPhysicalEpochSchema,
       sandboxBindingRef: text,
       sandboxId: text.optional(),
       incomingRetirementClaim: z
