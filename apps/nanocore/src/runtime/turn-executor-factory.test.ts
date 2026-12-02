@@ -3563,6 +3563,150 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
+it.each(['permanent closure', 'foreign Delete refusal'] as const)(
+  'qualifies %s through real owners on one slot',
+  { timeout: 120_000 },
+  async (scenario) => {
+  const coreDb = await createFactoryCoreDb();
+  const localUserId = ensureLocalUser(coreDb);
+  const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+  const boot = appOwner.createApp({ coreDb, dataRoot: coreDb.dataRoot, store, mode: 'local', localUserId });
+  const request = (app: typeof boot, operation: string, body: Record<string, unknown>) => {
+    const requestId = randomUUID();
+    return app.request(`/api/app/operations/${operation}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+      body: JSON.stringify({ ...body, requestId }),
+    });
+  };
+  const create = async (operation: string, body: Record<string, unknown>) => {
+    const response = await request(boot, operation, body);
+    expect(response.ok, await response.clone().text()).toBe(true);
+    const { id } = (await response.json()) as { id: string };
+    expect(id).toEqual(expect.any(String));
+    return id;
+  };
+  const workspaceA = await create('workspace.create', { name: 'Project A' });
+  const threadA1 = await create('thread.create', { workspaceId: workspaceA, name: 'First', visibility: 'workspace' });
+  const agent = createTestAgentSetup({ requiredCapabilities: ['trusted-worker-inference-relay'] }).manifest;
+  const config = createInMemoryRuntimeConfigSnapshot({
+    ...loadRuntimeConfig(coreDb.dataRoot),
+    agentManifests: [agent],
+    gatewayConfig: createTestGatewayConfig(),
+    providerRegistry: new ProviderRegistry([{
+      id: 'agent-openrouter', displayName: 'Test peer', kind: 'local', models: ['openai/gpt-5.2'],
+    }]),
+  });
+  const authority = createNanoHostTransportSessionAuthority();
+  const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+  const enqueueCreate = dispatch.effect.bind(dispatch);
+  const hostId = testEntityId('host', 'release-min-peer');
+  const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId: hostId });
+  await currentAdmittedTestNanoHostOwner(coreDb)!.enrollTransport({
+    kind: 'enroll',
+    actor: { kind: 'local', userId: localUserId },
+    record: {
+      tokenId: testEntityId('nhtok', 'release-min-peer'),
+      tokenHash: `sha256:${'e'.repeat(64)}`,
+      ownerNanoHostIdentityId: hostId,
+      deploymentId: target.deploymentId,
+      responsibleServerAdminActorId: localUserId,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    },
+  });
+  const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+    readRuntimeConfig: () => config,
+    nanoHostSessionDispatch: dispatch,
+  });
+  expect(target.slotCount).toBe(1);
+  const connected = Promise.withResolvers<object>();
+  const server = createHttp2Server((incoming, response) => {
+    connected.resolve(readNanoHostPhysicalConnectionContext(incoming)!);
+    response.writeHead(204).end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Test peer has no port.');
+  const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+  const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
+  try {
+    const stream = client.request({ ':method': 'POST', ':path': '/' });
+    const ended = once(stream, 'end');
+    stream.resume();
+    stream.end();
+    const physical = await connected.promise;
+    await ended;
+    authority.admit({ identityId: target.identityId, connectionGeneration: target.connectionGeneration, physicalConnection: physical });
+    await dispatch.readiness(physical, factoryLoginProviderReadiness(target.physicalEpoch), admittedReadinessTarget({ ...target, coreDb }));
+    installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate);
+    const app = appOwner.createApp({
+      coreDb, dataRoot: coreDb.dataRoot, store, mode: 'local', localUserId,
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      fileAdmission: native.fileAdmission,
+      workerControlGateway: native.workerControlGateway,
+      turnExecutor: native.executor,
+      runtimeConfigManager: createRuntimeConfigManager({ dataRoot: coreDb.dataRoot, initialSnapshot: config }),
+    });
+    const complete = async (workspaceId: string, threadId: string) => {
+      const prior = admissions.mock.results.length;
+      const firstEffect = native.effects.length;
+      const response = await request(app, 'turn.start', { workspaceId, threadId, agentId: agent.id, input: 'Complete this Turn.' });
+      expect(response.status, await response.clone().text()).toBe(202);
+      const { id: turnId } = (await response.json()) as { id: string };
+      const observed = admissions.mock.results[prior];
+      if (!observed || observed.type !== 'return') throw new Error('App did not keep the Turn closeout.');
+      const work = native.executionFor(turnId);
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const run = async () => {
+          if (await Promise.race([
+            work.launched.promise.then(() => true),
+            observed.value.closeout.then(() => false),
+          ])) {
+            await native.waitForStartup(turnId);
+            work.completion.resolve();
+            await work.execution;
+          }
+          await observed.value.closeout;
+        };
+        await Promise.race([
+          run(),
+          new Promise<never>((_, reject) => {
+            watchdog = setTimeout(() => {
+              const effects = native.effects.slice(firstEffect).map(({ kind }) => kind).join(', ');
+              reject(new Error(`Turn did not close: ${store.getTurnById(turnId)?.status}; effects: ${effects || 'none'}.`));
+            }, 25_000);
+          }),
+        ]);
+      } finally {
+        if (watchdog) clearTimeout(watchdog);
+      }
+      expect(store.getTurnById(turnId), 'Turn must complete').toMatchObject({ status: 'completed', error: null });
+      const accepted = attempts.listSchedulerExecutionAttemptsForTurn(coreDb, { workspaceId, threadId, turnId });
+      expect(accepted).toEqual([
+        expect.objectContaining({ phase: 'closed', disposition: 'accepted', terminalCause: 'worker-final-status' }),
+      ]);
+      return accepted[0]!;
+    };
+    const readProjectAStorage = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      listWorkerStorageBindings({ sqlite }, { workspaceId: workspaceA, authorizeContributor: () => true })
+    );
+    const first = await complete(workspaceA, threadA1);
+    const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
+    expect(original).toBeDefined();
+    const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
+    await expectOriginalPlacementClosure({ coreDb, target, first, original: original!, localUserId,
+      foreignDelete: scenario === 'foreign Delete refusal' });
+  } finally {
+    admissions.mockRestore();
+    client.destroy();
+    await authority.closeAllPhysicalConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await native.restore();
+  }
+});
+
 it('does not resolve an original placement by raw Sandbox binding', () => {
   // Exercise the old caller shape at runtime as well as removing it from the TypeScript API.
   expect(() =>

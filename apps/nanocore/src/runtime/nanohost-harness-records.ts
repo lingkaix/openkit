@@ -41,18 +41,16 @@ import {
 } from '../storage/workspace-file-records.js';
 import {
   inspectCoreHarnessConsumption,
-  isSandboxReleaseRefusalFenced,
+  isNanoHostSandboxIngressFenced,
   readCoreHarnessConsumption,
   readExactEffectReceiptConsumption,
   recordCoreHarnessConsumption,
-  sandboxReleaseRefusalExecutionId,
 } from './core-journal-records.js';
 import {
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempt-records.js';
 import {
-  CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
@@ -1677,25 +1675,8 @@ export function queueNanoHostHarnessOperation(
         : null;
     if (input.operation === 'session.open' && (!placement || placement.releaseProofRef !== null))
       throw new Error('NanoHost Worker start requires its original admitted placement.');
-    const startSandbox = placement
-      ? (owner.sqlite
-          .prepare(
-            'SELECT sandbox_binding_ref AS bindingRef FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
-          )
-          .get(placement.sandboxRuntimeId) as { readonly bindingRef: string })
-      : null;
-    const releaseFenced =
-      placement && startSandbox
-        ? isSandboxReleaseRefusalFenced(
-            coreDb,
-            sandboxReleaseRefusalExecutionId(
-              placement.runtimeTargetId,
-              placement.originHostEpochId,
-              startSandbox.bindingRef
-            )
-          )
-        : isHarnessReleaseRefusalFenced(coreDb, owner, input.harnessInstanceId);
-    if (releaseFenced) throw new Error('NanoHost Harness is not accepting new work.');
+    if (isNanoHostHarnessIngressFenced(coreDb, owner, input.harnessInstanceId))
+      throw new Error('NanoHost Harness is not accepting new work.');
     if (!['idle', 'settled'].includes(harness.operation_state)) {
       throw new Error('NanoHost Harness already has an unsettled operation.');
     }
@@ -1789,6 +1770,7 @@ function selectNanoHostHarnessDispatch(
       readonly targetId: string;
       readonly physicalEpoch: string;
       readonly bindingRef: string;
+      readonly sandboxRuntimeId: string;
       readonly queuedHarnessId: string | null;
     }
   | undefined {
@@ -1796,7 +1778,7 @@ function selectNanoHostHarnessDispatch(
   const selected = owner.sqlite
     .prepare(
       `SELECT s.runtime_target_id AS targetId, s.origin_host_epoch_id AS physicalEpoch,
-              s.sandbox_binding_ref AS bindingRef,
+              s.sandbox_binding_ref AS bindingRef, s.sandbox_runtime_id AS sandboxRuntimeId,
               (SELECT h.harness_instance_id FROM harness_instance_records h
                WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND h.operation_state = 'queued'
                ORDER BY h.updated_at, h.harness_instance_id LIMIT 1) AS queuedHarnessId
@@ -1808,6 +1790,7 @@ function selectNanoHostHarnessDispatch(
         readonly targetId: string;
         readonly physicalEpoch: string;
         readonly bindingRef: string;
+        readonly sandboxRuntimeId: string;
         readonly queuedHarnessId: string | null;
       }
     | undefined;
@@ -1836,14 +1819,7 @@ export function dispatchNanoHostHarnessOperation(
     if (
       !integration ||
       integration.queuedHarnessId === null ||
-      isSandboxReleaseRefusalFenced(
-        coreDb,
-        sandboxReleaseRefusalExecutionId(
-          integration.targetId,
-          integration.physicalEpoch,
-          integration.bindingRef
-        )
-      )
+      isNanoHostSandboxIngressFenced(coreDb, integration)
     ) {
       return null;
     }
@@ -4103,25 +4079,20 @@ function requireRouteToken(value: string): string {
   return value;
 }
 
-/** Reads the exact Native predecessor identity used by the Core fence. */
-export function isHarnessReleaseRefusalFenced(
+/** Reads the exact Native resident identity used by the Core ingress fences. */
+export function isNanoHostHarnessIngressFenced(
   core: CoreDb,
   owner: NanoHostHarnessDb,
   harnessInstanceId: string
 ): boolean {
   const row = owner.sqlite
     .prepare(`SELECT s.runtime_target_id AS targetId,
-    s.origin_host_epoch_id AS physicalEpoch, s.sandbox_binding_ref AS bindingRef
+    s.origin_host_epoch_id AS physicalEpoch, s.sandbox_binding_ref AS bindingRef,
+    s.sandbox_runtime_id AS sandboxRuntimeId
     FROM sandbox_runtime_records s JOIN harness_instance_records h
       ON h.sandbox_runtime_id=s.sandbox_runtime_id WHERE h.harness_instance_id=?`)
     .get(harnessInstanceId) as
-    | { targetId: string; physicalEpoch: string; bindingRef: string }
+    | { targetId: string; physicalEpoch: string; bindingRef: string; sandboxRuntimeId: string }
     | undefined;
-  return (
-    row !== undefined &&
-    isSandboxReleaseRefusalFenced(
-      core,
-      sandboxReleaseRefusalExecutionId(row.targetId, row.physicalEpoch, row.bindingRef)
-    )
-  );
+  return row !== undefined && isNanoHostSandboxIngressFenced(core, row);
 }

@@ -8713,6 +8713,19 @@ class ControlStoreWorkerClient {
         release = this.enterScope(owner, workspaceId, 'capture') ?? undefined;
         if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
       }
+      // The existing scope gate keeps a chosen Workspace opening stable through this peer read.
+      const idleWorkspace =
+        input.kind === 'idle-intent' && workspaceId
+          ? this.openings.get(`workspace:${workspaceDbPath(opening.command.dataRoot, workspaceId)}`)
+          : undefined;
+      const workspaceOwnerIdentity =
+        idleWorkspace?.acknowledged &&
+        idleWorkspace.command.productOwner?.kind === 'workspace' &&
+        idleWorkspace.command.productOwner.workspaceId === workspaceId &&
+        !idleWorkspace.host.failed &&
+        !idleWorkspace.retirement
+          ? idleWorkspace.identity
+          : undefined;
       const nativeDatabase = `server-owner:${serverStoragePath(opening.command.dataRoot, 'nanohost')}`;
       if (
         input.kind === 'idle-intent' ||
@@ -8751,6 +8764,7 @@ class ControlStoreWorkerClient {
             database,
             input,
             ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
+            ...(workspaceOwnerIdentity ? { workspaceOwnerIdentity } : {}),
           });
           return (reply as Extract<Success, { operation: 'core-journal' }>).result;
         },

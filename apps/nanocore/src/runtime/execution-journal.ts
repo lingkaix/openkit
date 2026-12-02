@@ -39,6 +39,10 @@ import {
   SelectedKernelInputSchema,
 } from '../storage/control-kernel-proof-codecs.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import {
+  readVerifiedCorePlacementClosure,
+  type VerifiedCorePlacementClosure,
+} from '../storage/core-journal-native.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
@@ -1168,13 +1172,20 @@ export function writeExecutionJournalIntent(
   db: CoreDb | WorkspaceDb,
   input: ExecutionJournalIntent,
   producerProcessWitness?: string,
-  authority?: typeof verifiedKernelStep
+  authority?: typeof verifiedKernelStep | VerifiedCorePlacementClosure
 ): ExecutionInvocation {
   requireWriter(db, input.execution.ref);
-  // #951: replace this hold only with the original Core ingress-closure verifier, never a caller flag.
-  // The adopted member is readable; a well-shaped digest or an old unmarked step is not closure.
   if (input.carriage.placementRetirement !== undefined)
     throw new Error('Placement retirement receipt requires verified Core ingress closure.');
+  if (authority !== undefined && authority !== verifiedKernelStep) {
+    input = {
+      ...input,
+      carriage: {
+        ...input.carriage,
+        placementRetirement: readVerifiedCorePlacementClosure(db, input, authority),
+      },
+    };
+  }
   const admission = input.execution;
   const control = controlSchema.parse(input.control);
   requireContainmentControl(control);

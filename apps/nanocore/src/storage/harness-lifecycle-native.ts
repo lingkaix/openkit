@@ -1,8 +1,8 @@
 import { isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import {
-  isSandboxReleaseRefusalFenced,
-  sandboxReleaseRefusalExecutionId,
+  isNanoHostSandboxIngressFenced,
+  readCorePlacementRetirement,
 } from '../runtime/core-journal-records.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import {
@@ -100,14 +100,12 @@ export function applyControlHarnessLifecycle(
       case 'runtime.create':
         if (
           admitted &&
-          isSandboxReleaseRefusalFenced(
-            admitted.coreDb,
-            sandboxReleaseRefusalExecutionId(
-              input.runtimeTargetId,
-              input.originPhysicalEpoch,
-              input.sandboxBindingRef
-            )
-          )
+          isNanoHostSandboxIngressFenced(admitted.coreDb, {
+            targetId: input.runtimeTargetId,
+            physicalEpoch: input.originPhysicalEpoch,
+            bindingRef: input.sandboxBindingRef,
+            sandboxRuntimeId: input.sandboxRuntimeId,
+          })
         )
           throw new Error('NanoHost retained Sandbox is not admitting a new Harness.');
         records.createNanoHostHarnessRuntime(owner, presentControlFacts(input));
@@ -134,7 +132,7 @@ export function applyControlHarnessLifecycle(
       case 'session-binding.open':
         if (
           admitted &&
-          records.isHarnessReleaseRefusalFenced(admitted.coreDb, owner, input.harnessInstanceId)
+          records.isNanoHostHarnessIngressFenced(admitted.coreDb, owner, input.harnessInstanceId)
         )
           throw new Error('NanoHost Harness is not accepting new work.');
         records.openNanoHostAgentSessionBinding(owner, presentControlFacts(input));
@@ -223,6 +221,8 @@ function restoreSandboxAdmission(
         sandbox.drain !== 'draining'))
   )
     return;
+  // An optional drain can reverse only before the Core writer permanently closes ingress.
+  if (readCorePlacementRetirement(coreDb, sandbox.binding, sandboxRuntimeId)) return;
   const anchors = readNanoHostWorkspaceCaptureAnchors(owner, sandbox.binding);
   const attempts = new Set(anchors.map((anchor) => anchor.attemptId));
   // Capture dispositions are observations, never Workspace writes or a retained Main authorization boolean.

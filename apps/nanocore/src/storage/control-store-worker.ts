@@ -346,6 +346,7 @@ import {
   readNanoHostFinalCloseDecision,
   refuseOrdinaryLinkedBackendFinish,
   releaseCoreNanoHostTerminalInDb,
+  reserveCoreIdleCleanupInDb,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
 import { workspaceRecoveryCandidateDigest } from './data-root-backup.js';
@@ -4313,6 +4314,28 @@ function flush(owner: OwnedDatabase): void {
                           );
                           return null;
                         }
+                      );
+                    }
+                    if (input.kind === 'idle-intent' && request.workspaceOwnerIdentity) {
+                      const workspaceId = input.package.workspaceId;
+                      return withCurrentPeerRead(
+                        workspaceDbPath(db.dataRoot, workspaceId),
+                        request.workspaceOwnerIdentity,
+                        (workspace) =>
+                          sqlite
+                            .transaction(() =>
+                              workspace
+                                .transaction(() =>
+                                  reserveCoreIdleCleanupInDb(
+                                    db,
+                                    input,
+                                    sqlite,
+                                    bindWorkspaceSqlite(workspace, db.dataRoot, workspaceId)
+                                  )
+                                )
+                                .deferred()
+                            )
+                            .deferred()
                       );
                     }
                     if (

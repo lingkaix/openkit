@@ -54,7 +54,10 @@ import {
   recordNanoHostEffectAcceptance,
 } from '../telemetry.js';
 import { publishCoreJournal } from './core-journal-owner.js';
-import { readExactEffectReceiptConsumption } from './core-journal-records.js';
+import {
+  readCorePlacementRetirement,
+  readExactEffectReceiptConsumption,
+} from './core-journal-records.js';
 import {
   OriginalEffectAuthorityChangedError,
   type ReadDecision,
@@ -1222,6 +1225,14 @@ export function createNanoHostSessionDispatch(
     const scoped = source.value;
     if (scoped.kind !== 'found')
       return invalidPlacement(409, 'NanoHost original placement is absent or invalid.');
+    if (firstWrite && operation !== 'sandbox.delete' && operation !== 'bridge.close') {
+      const closure = readEffectFact(() =>
+        readCorePlacementRetirement(runtimeTarget.coreDb, null, scoped.placement.sandboxRuntimeId)
+      );
+      if (closure.kind !== 'valid') return closure;
+      if (closure.value)
+        return invalidPlacement(409, 'NanoHost original placement ingress is permanently closed.');
+    }
     if (fileEffect && firstWrite && scoped.placement.providerNativeId === null)
       return {
         kind: 'unknown',

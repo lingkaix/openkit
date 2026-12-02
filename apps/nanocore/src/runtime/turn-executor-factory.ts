@@ -73,6 +73,7 @@ import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js'
 import {
   inspectAcceptedNanoHostFinalInDb,
   type NanoHostAcceptedFinalCommitment,
+  requireCorePlacementWriterAbsence,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import {
@@ -127,6 +128,7 @@ import {
 import { publishCoreJournal } from './core-journal-owner.js';
 import {
   hasCoreIdleCleanupConsumption,
+  readCorePlacementRetirement,
   readSandboxReleaseRefusalFence,
 } from './core-journal-records.js';
 import {
@@ -153,6 +155,7 @@ import {
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   createExecutionStepJournalReader,
   decodeExecutionJournalIntent,
+  decodeExecutionJournalInvocation,
   type ExecutionCandidate,
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
@@ -4331,7 +4334,25 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
       return;
     }
-    if (selection.action === 'delete' || (selection.action === 'release' && sameEpoch)) {
+    const coveringAbsence =
+      selection.action === 'release' &&
+      this.readNanoHost((native) => {
+        const original = readOriginalNanoHostPlacementForAttempt(native, anchor, 'held');
+        if (
+          !original ||
+          !readCorePlacementRetirement(
+            this.coreDb,
+            original.sandboxBindingRef,
+            original.placement.sandboxRuntimeId
+          )
+        )
+          return null;
+        return requireCorePlacementWriterAbsence(this.coreDb, native, attemptId, sandboxBindingRef);
+      });
+    if (
+      selection.action === 'delete' ||
+      (selection.action === 'release' && sameEpoch && !coveringAbsence)
+    ) {
       const reader = createExecutionStepJournalReader(this.coreDb, { kind: 'server' });
       const original = await reader.readInvocation(candidate.ref);
       if (
@@ -9608,7 +9629,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('Core idle cleanup resident is stale or has live work.');
     if (predecessor && predecessor.ref.execution.owner.kind !== 'server')
       throw new Error('Core journal owner conflicts.');
-    await publishCoreJournal(this.coreDb, {
+    const acknowledged = await publishCoreJournal(this.coreDb, {
       kind: 'idle-intent',
       intentJson: encodeExecutionJournalValue(intent),
       processWitness: executionJournalProcessWitness(),
@@ -9642,8 +9663,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             },
           }),
     });
+    if (!acknowledged) throw new Error('Core did not acknowledge the original idle invocation.');
+    const original = decodeExecutionJournalInvocation(acknowledged);
+    if (
+      original.carriage.requestId !== requestId ||
+      original.carriage.operation !== operation ||
+      original.carriage.bindingRef !== resident.sandboxBindingRef ||
+      !isDeepStrictEqual(original.ref.execution, intent.execution.ref) ||
+      original.ref.stepId !== intent.stepId
+    )
+      throw new Error('Core idle acknowledgement conflicts with the original request.');
     this.idleCleanup.onCommit();
-    return intent;
+    // The Core writer adds provenance and can issue the original closure. Settlement must join
+    // its persisted control and carriage, not the producer's unqualified proposal.
+    return {
+      ...intent,
+      control: { ...original.control, outputRefs: [] },
+      carriage: original.carriage,
+    };
   }
 
   /**
@@ -9803,6 +9840,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       return binding;
     };
     const laterBinding = readLaterBinding();
+    const requirePlacementIngress = () => {
+      if (
+        laterBinding &&
+        !lifecycleCleanup &&
+        readCorePlacementRetirement(
+          this.coreDb,
+          laterBinding.sandboxBindingRef,
+          laterBinding.placement.sandboxRuntimeId
+        )
+      )
+        throw new OriginalEffectAuthorityChangedError(
+          'NanoHost original placement ingress is permanently closed.'
+        );
+    };
+    requirePlacementIngress();
     if (requiresOriginalBinding && !laterBinding)
       throw new WorkerStorageBindingError(
         'storage_fenced',
@@ -10024,6 +10076,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           () => {
             effectSignal.throwIfAborted();
             assertCreateCurrent();
+            requirePlacementIngress();
             cleanupCarriage?.assertCurrent();
             assertCapture?.();
             this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch);
