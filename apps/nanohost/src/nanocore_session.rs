@@ -51,6 +51,7 @@ async fn member_failure_cancelled() {
     }
 }
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use h2::server::SendResponse;
@@ -2115,6 +2116,12 @@ where
     }
 }
 
+/// Total recovery window for pre-delivery effect poll refusals, separate from reconnect pacing.
+const EFFECT_POLL_RETRY_WINDOW: Duration = Duration::from_secs(30);
+/// Start at the normal poll cadence and slow down while Core remains unavailable.
+const EFFECT_POLL_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
+const EFFECT_POLL_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+
 /// Polls the next fixed effect path in fair round-robin order.
 ///
 /// A fully accepted live bridge makes loss of a later `bridge.open` poll response ordinary physical-connection loss because NanoHost cannot accept a second bridge command in that state.
@@ -2139,9 +2146,10 @@ pub async fn poll_effect_command(
     let original_cursor = *cursor;
     // Reserve zero for the first poll so a completed cycle cannot reopen its terminal window.
     *cursor = index + 1;
-    // Keep retries on this generation inside one existing outer recovery interval.
-    // The window starts before the original request, and a retry keeps its first-poll fences.
-    let deadline = tokio::time::Instant::now() + crate::OUTER_SESSION_RECONNECT_DELAY;
+    // Keep the same generation and first-poll fences. Core owns the attempt deadline;
+    // the Host only bounds its poll recovery because no lease is known before delivery.
+    let deadline = tokio::time::Instant::now() + EFFECT_POLL_RETRY_WINDOW;
+    let mut retry_delay = EFFECT_POLL_RETRY_INITIAL_DELAY;
     let mut polled = poll_effect_command_once(
         authority,
         sender,
@@ -2160,7 +2168,8 @@ pub async fn poll_effect_command(
         {
             break;
         }
-        let retry_at = tokio::time::Instant::now() + crate::EFFECT_POLL_IDLE_DELAY;
+        let retry_at = tokio::time::Instant::now() + retry_delay;
+        retry_delay = (retry_delay * 2).min(EFFECT_POLL_RETRY_MAX_DELAY);
         if retry_at >= deadline {
             break;
         }
@@ -5888,10 +5897,11 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     enum TestEffectResponse {
         NoContent,
         Rejected(StatusCode),
+        CommandAfter(serde_json::Value, std::time::Duration),
         PhysicalClose,
         OversizedBody,
     }
@@ -6060,6 +6070,17 @@ mod tests {
                             )
                             .unwrap();
                     }
+                    TestEffectResponse::CommandAfter(command, delay) => {
+                        tokio::time::sleep(delay).await;
+                        let mut body = respond
+                            .send_response(
+                                Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                                false,
+                            )
+                            .unwrap();
+                        body.send_data(Bytes::from(serde_json::to_vec(&command).unwrap()), true)
+                            .unwrap();
+                    }
                     TestEffectResponse::PhysicalClose => return,
                     TestEffectResponse::OversizedBody => {
                         let mut body = respond
@@ -6092,24 +6113,29 @@ mod tests {
         (client_io, server)
     }
 
+    /// Empty carriage ends recovery without ending the admitted session on either poll path.
     #[tokio::test(start_paused = true)]
-    async fn effect_poll_retry_survives_transient_503_on_json_and_raw_routes() {
+    async fn effect_poll_204_ends_retry_and_keeps_the_session_on_json_and_raw_routes() {
         let (context, presentation) = test_outer_credentials();
         for kind in [
             RuntimeEffectKind::InspectStorage,
             RuntimeEffectKind::ImportReference,
         ] {
-            let cursor = EFFECT_PATHS
+            let initial_cursor = EFFECT_PATHS
                 .iter()
                 .position(|(_, _, item)| *item == kind)
                 .unwrap();
-            let path = EFFECT_PATHS[cursor].0;
-            let next_path = EFFECT_PATHS[(cursor + 1) % EFFECT_PATHS.len()].0;
+            let path = EFFECT_PATHS[initial_cursor].0;
+            let next_path = EFFECT_PATHS[(initial_cursor + 1) % EFFECT_PATHS.len()].0;
             let (io, server) = scripted_outer_server(
                 8,
                 TestReadinessResponse::Status(StatusCode::NO_CONTENT),
                 None,
                 vec![
+                    (
+                        path,
+                        TestEffectResponse::Rejected(StatusCode::SERVICE_UNAVAILABLE),
+                    ),
                     (
                         path,
                         TestEffectResponse::Rejected(StatusCode::SERVICE_UNAVAILABLE),
@@ -6132,8 +6158,9 @@ mod tests {
                     || Ok(None),
                 ),
                 |_, mut sender| async move {
-                    let mut cursor = cursor;
-                    for _ in 0..2 {
+                    let mut cursor = initial_cursor;
+                    let started = tokio::time::Instant::now();
+                    for step in 0..2 {
                         assert!(
                             poll_effect_command(
                                 "http://nanocore.test",
@@ -6145,6 +6172,9 @@ mod tests {
                             .await?
                             .is_none()
                         );
+                        assert!((300..400).contains(&started.elapsed().as_millis()));
+                        let expected = (initial_cursor + step) % EFFECT_PATHS.len();
+                        assert_eq!(cursor, expected + 1);
                     }
                     Ok(())
                 },
@@ -6158,6 +6188,96 @@ mod tests {
         }
     }
 
+    /// Reproduces a delayed file export without executing or repolling the accepted command.
+    #[tokio::test(start_paused = true)]
+    async fn file_export_poll_recovers_after_two_503s_and_keeps_the_session() {
+        let (context, presentation) = test_outer_credentials();
+        let cursor = EFFECT_PATHS
+            .iter()
+            .position(|(_, _, item)| *item == RuntimeEffectKind::ExportFile)
+            .unwrap();
+        let path = EFFECT_PATHS[cursor].0;
+        let next_path = EFFECT_PATHS[cursor + 1].0;
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
+        let command = fixtures
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "file.export")
+            .unwrap()["command"]
+            .clone();
+        let (io, server) = scripted_outer_server(
+            8,
+            TestReadinessResponse::Status(StatusCode::NO_CONTENT),
+            None,
+            vec![
+                (
+                    path,
+                    TestEffectResponse::Rejected(StatusCode::SERVICE_UNAVAILABLE),
+                ),
+                (
+                    path,
+                    TestEffectResponse::Rejected(StatusCode::SERVICE_UNAVAILABLE),
+                ),
+                (
+                    path,
+                    TestEffectResponse::CommandAfter(
+                        command.clone(),
+                        std::time::Duration::from_millis(100),
+                    ),
+                ),
+                (next_path, TestEffectResponse::NoContent),
+            ],
+        );
+        let generation = run_outer_session(
+            io,
+            "http://nanocore.test",
+            &context,
+            &presentation,
+            Some(7),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
+            |_, mut sender| async move {
+                let mut cursor = cursor;
+                let staging = std::env::temp_dir();
+                let carried = poll_effect_command(
+                    "http://nanocore.test",
+                    &mut sender,
+                    &mut cursor,
+                    false,
+                    &staging,
+                )
+                .await?
+                .expect("503 must not consume file.export");
+                assert_eq!(carried.kind, RuntimeEffectKind::ExportFile);
+                assert_eq!(carried.request_id, command["requestId"].as_str().unwrap());
+                assert_eq!(carried.input, command);
+                assert!(
+                    poll_effect_command(
+                        "http://nanocore.test",
+                        &mut sender,
+                        &mut cursor,
+                        false,
+                        &staging,
+                    )
+                    .await?
+                    .is_none()
+                );
+                Ok(())
+            },
+        )
+        .await
+        .expect("the delayed file.export command must arrive on the admitted session");
+        assert_eq!(generation, 8);
+        server.await.expect("the same session served the next poll");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn effect_poll_retry_ends_session_on_exhaustion_or_terminal_refusal() {
         let (context, presentation) = test_outer_credentials();
@@ -6166,16 +6286,27 @@ mod tests {
             .position(|(_, _, item)| *item == RuntimeEffectKind::InspectStorage)
             .unwrap();
         let path = EFFECT_PATHS[cursor].0;
-        for (status, responses) in [
-            (StatusCode::SERVICE_UNAVAILABLE, 3),
-            (StatusCode::CONFLICT, 1),
+        use StatusCode as Status;
+        for (statuses, expected_elapsed_ms) in [
+            // 0, 100, 300, 700, 1500 ms, then once per second through 29.5 s.
+            (vec![Status::SERVICE_UNAVAILABLE; 33], 29_500..30_000),
+            (vec![Status::CONFLICT], 0..100),
+            (
+                vec![Status::SERVICE_UNAVAILABLE, Status::CONFLICT],
+                100..200,
+            ),
         ] {
+            let status = *statuses.last().unwrap();
             let (io, server) = scripted_outer_server(
                 8,
                 TestReadinessResponse::Status(StatusCode::NO_CONTENT),
                 None,
-                vec![(path, TestEffectResponse::Rejected(status)); responses],
+                statuses
+                    .into_iter()
+                    .map(|status| (path, TestEffectResponse::Rejected(status)))
+                    .collect(),
             );
+            let started = tokio::time::Instant::now();
             let failure = run_outer_session(
                 io,
                 "http://nanocore.test",
@@ -6209,6 +6340,8 @@ mod tests {
             assert_eq!(failure.operation, OuterSessionOperation::InspectStorage);
             assert_eq!(failure.status(), Some(status.as_u16()));
             assert_eq!(failure.reconnect_after(), Some(8));
+            assert_eq!(failure.reason(), "effect command poll rejected");
+            assert!(expected_elapsed_ms.contains(&started.elapsed().as_millis()));
             server.await.expect("only the allowed number of polls");
         }
     }
