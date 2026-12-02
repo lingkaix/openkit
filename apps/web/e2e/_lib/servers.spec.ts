@@ -26,8 +26,8 @@ import { postWhenCaptureAllows } from './capture-fence.js';
 import { readFixtureNanoHost } from './demo-data.js';
 import { startIsolatedWebStack } from './servers.js';
 
-const SYNTHETIC_LOCAL_EPOCH = 'a'.repeat(64);
-const SYNTHETIC_RESTARTED_EPOCH = '2'.padStart(64, '0');
+const SYNTHETIC_LOCAL_EPOCH = 'hepoch_0190f4c8-0000-7000-8000-000000000001';
+const SYNTHETIC_RESTARTED_EPOCH = 'hepoch_0190f4c8-0000-7000-8000-000000000002';
 
 /**
  * Retains actual startup children when a marker or assertion fails before PID observation.
