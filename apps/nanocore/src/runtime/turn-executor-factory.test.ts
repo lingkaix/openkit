@@ -26103,6 +26103,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         const agentSetup = createTestAgentSetup({ imageRef: `sha256:${'7'.repeat(64)}` });
         const resident = await admitIdleSupplyResident('restart_unproved_old', {
           admittedHarnessPeer: true,
+          enrollHost: true,
           agentSetup,
           attemptId: firstAttemptId,
           scope: {
@@ -26293,9 +26294,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               }
             )
           );
+          // RAW-SQL(corruption): A malformed retained Host Epoch must fail closed on restart.
           mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite
-              .prepare("UPDATE sandbox_runtime_records SET origin_physical_epoch = 'malformed'")
+              .prepare("UPDATE sandbox_runtime_records SET origin_host_epoch_id = 'malformed'")
               .run()
           );
           await expect(
@@ -26316,10 +26318,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
             )
           ).toEqual({ count: 1 });
+          // RAW-SQL(corruption): Restore the original writer's typed value after the fault check.
           mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite
-              .prepare('UPDATE sandbox_runtime_records SET origin_physical_epoch = ?')
-              .run('a'.repeat(64))
+              .prepare('UPDATE sandbox_runtime_records SET origin_host_epoch_id = ?')
+              .run(factoryHostEpoch)
           );
           expect(await restartedBackend.inspectMaterializationCapacity?.(secondPackage)).toBe(
             'available'
