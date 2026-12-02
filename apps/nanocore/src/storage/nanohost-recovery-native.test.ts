@@ -3011,9 +3011,9 @@ const sameEpochIdleCloseName =
 it.each(['live sibling'] as const)(sameEpochIdleCloseName, checkSameEpochIdleClose);
 
 // CARRIED(t-release-min): base-blocked on the spine at the held Work Slot. On the composition: Workspace collection recovery_required:check_values_unavailable.
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(['reusable'] as const)(
-  sameEpochIdleCloseName,
-  checkSameEpochIdleClose
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'uses the admitted same-Epoch idle close only on a drained resident (reusable)',
+  () => checkSameEpochIdleClose('reusable')
 );
 
 it.each(['accepted', 'expired', 'unavailable'] as const)(

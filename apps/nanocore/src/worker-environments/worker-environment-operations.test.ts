@@ -795,144 +795,156 @@ describe('Worker environment operations', () => {
   );
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
-  it
-    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
-    .each(['dispatch', 'publication'] as const)(
-    'refuses status %s when concurrent admission adds a contributor outside the caller audience',
-    async (boundary) => {
-      let addContributor: () => Promise<void>;
-      let authorizedAtDispatch: boolean | undefined;
-      let changesAfterAdmission: unknown;
-      const hostInspection = vi.fn();
-      const purgeStorage = vi.fn();
-      const fixture = await createFixture({
-        inspectStorage: async ({ authorize, binding }) => {
-          expect(authorize().kind).toBe('valid');
-          if (boundary === 'dispatch') await addContributor();
-          authorizedAtDispatch = authorize().kind === 'valid';
-          if (!authorizedAtDispatch) {
-            changesAfterAdmission = fixture.coreDb.sqlite.prepare('SELECT total_changes()').get();
-            throw new Error('Worker environment operation is not authorized.');
-          }
-          hostInspection();
-          // Complete a read-only observation before another caller changes source admission.
-          await Promise.resolve();
-          if (boundary === 'publication') await addContributor();
-          changesAfterAdmission = fixture.coreDb.sqlite.prepare('SELECT total_changes()').get();
-          return {
-            attachment: null,
-            capacity: { availableBytes: 512, totalBytes: 1024 },
-            layoutDigest: binding.layoutDigest,
-            scopeDigest: binding.scopeDigest,
-            state: 'available',
-            storageRef: binding.storageRef,
-            targets: binding.targets,
-          };
-        },
-        purgeStorage,
-      });
-      addContributor = await prepareConcurrentContributor(fixture);
-
-      const result = await fixture.operations
-        .status(
-          { actor: fixture.actor, workspaceId: fixture.workspaceId },
-          { storageRef: fixture.binding.storageRef }
-        )
-        .then(
-          (status) => ({ status }),
-          (error: unknown) => ({ error })
-        );
-
-      expect(authorizedAtDispatch).toBe(boundary === 'publication');
-      expect(hostInspection).toHaveBeenCalledTimes(boundary === 'publication' ? 1 : 0);
-      expect(result).toMatchObject({
-        error:
-          boundary === 'publication'
-            ? {
-                code: 'not_found',
-                message: 'Worker environment was not found.',
-                name: 'WorkerEnvironmentOperationError',
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: refuses status case when concurrent admission adds a contributor outside the caller audience',
+    () => {
+      it.each(['dispatch', 'publication'] as const)(
+        'refuses status %s when concurrent admission adds a contributor outside the caller audience',
+        async (boundary) => {
+          let addContributor: () => Promise<void>;
+          let authorizedAtDispatch: boolean | undefined;
+          let changesAfterAdmission: unknown;
+          const hostInspection = vi.fn();
+          const purgeStorage = vi.fn();
+          const fixture = await createFixture({
+            inspectStorage: async ({ authorize, binding }) => {
+              expect(authorize().kind).toBe('valid');
+              if (boundary === 'dispatch') await addContributor();
+              authorizedAtDispatch = authorize().kind === 'valid';
+              if (!authorizedAtDispatch) {
+                changesAfterAdmission = fixture.coreDb.sqlite
+                  .prepare('SELECT total_changes()')
+                  .get();
+                throw new Error('Worker environment operation is not authorized.');
               }
-            : { message: 'Worker environment operation is not authorized.' },
-      });
-      expect(result).not.toHaveProperty('status');
-      expect(purgeStorage).not.toHaveBeenCalled();
-      expect(fixture.coreDb.sqlite.prepare('SELECT total_changes()').get()).toEqual(
-        changesAfterAdmission
+              hostInspection();
+              // Complete a read-only observation before another caller changes source admission.
+              await Promise.resolve();
+              if (boundary === 'publication') await addContributor();
+              changesAfterAdmission = fixture.coreDb.sqlite.prepare('SELECT total_changes()').get();
+              return {
+                attachment: null,
+                capacity: { availableBytes: 512, totalBytes: 1024 },
+                layoutDigest: binding.layoutDigest,
+                scopeDigest: binding.scopeDigest,
+                state: 'available',
+                storageRef: binding.storageRef,
+                targets: binding.targets,
+              };
+            },
+            purgeStorage,
+          });
+          addContributor = await prepareConcurrentContributor(fixture);
+
+          const result = await fixture.operations
+            .status(
+              { actor: fixture.actor, workspaceId: fixture.workspaceId },
+              { storageRef: fixture.binding.storageRef }
+            )
+            .then(
+              (status) => ({ status }),
+              (error: unknown) => ({ error })
+            );
+
+          expect(authorizedAtDispatch).toBe(boundary === 'publication');
+          expect(hostInspection).toHaveBeenCalledTimes(boundary === 'publication' ? 1 : 0);
+          expect(result).toMatchObject({
+            error:
+              boundary === 'publication'
+                ? {
+                    code: 'not_found',
+                    message: 'Worker environment was not found.',
+                    name: 'WorkerEnvironmentOperationError',
+                  }
+                : { message: 'Worker environment operation is not authorized.' },
+          });
+          expect(result).not.toHaveProperty('status');
+          expect(purgeStorage).not.toHaveBeenCalled();
+          expect(fixture.coreDb.sqlite.prepare('SELECT total_changes()').get()).toEqual(
+            changesAfterAdmission
+          );
+          expect(
+            readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
+            )
+          ).toMatchObject({ state: 'attached', revision: fixture.binding.revision + 1 });
+        }
       );
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
-        )
-      ).toMatchObject({ state: 'attached', revision: fixture.binding.revision + 1 });
     }
   );
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(['session', 'token'] as const)(
-    'refuses status publication after the %s administrator credential is revoked during inspection',
-    async (kind) => {
-      const purgeStorage = vi.fn();
-      let changesAfterRevocation: unknown;
-      const fixture = await createFixture({
-        inspectStorage: async ({ authorize, binding }) => {
-          expect(authorize().kind).toBe('valid');
-          await Promise.resolve();
-          fixture.coreDb.sqlite
-            .prepare(
-              'UPDATE openkit_access_tokens SET status = ?, revoked_at = ? WHERE token_id = ?'
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: refuses status publication after the case administrator credential is revoked during inspection',
+    () => {
+      it.each(['session', 'token'] as const)(
+        'refuses status publication after the %s administrator credential is revoked during inspection',
+        async (kind) => {
+          const purgeStorage = vi.fn();
+          let changesAfterRevocation: unknown;
+          const fixture = await createFixture({
+            inspectStorage: async ({ authorize, binding }) => {
+              expect(authorize().kind).toBe('valid');
+              await Promise.resolve();
+              fixture.coreDb.sqlite
+                .prepare(
+                  'UPDATE openkit_access_tokens SET status = ?, revoked_at = ? WHERE token_id = ?'
+                )
+                .run('revoked', NOW, 'token_admin_local');
+              changesAfterRevocation = fixture.coreDb.sqlite
+                .prepare('SELECT total_changes()')
+                .get();
+              return {
+                attachment: null,
+                capacity: { availableBytes: 512, totalBytes: 1024 },
+                layoutDigest: binding.layoutDigest,
+                scopeDigest: binding.scopeDigest,
+                state: 'available',
+                storageRef: binding.storageRef,
+                targets: binding.targets,
+              };
+            },
+            purgeStorage,
+          });
+          const actor: Actor =
+            kind === 'session'
+              ? fixture.actor
+              : {
+                  kind: 'token',
+                  tokenId: 'token_admin_local',
+                  tokenScope: 'server-admin',
+                  userId: 'usr_00000000-0000-7000-8000-000000000001',
+                };
+
+          const result = await fixture.operations
+            .status(
+              { actor, workspaceId: fixture.workspaceId },
+              { storageRef: fixture.binding.storageRef }
             )
-            .run('revoked', NOW, 'token_admin_local');
-          changesAfterRevocation = fixture.coreDb.sqlite.prepare('SELECT total_changes()').get();
-          return {
-            attachment: null,
-            capacity: { availableBytes: 512, totalBytes: 1024 },
-            layoutDigest: binding.layoutDigest,
-            scopeDigest: binding.scopeDigest,
-            state: 'available',
-            storageRef: binding.storageRef,
-            targets: binding.targets,
-          };
-        },
-        purgeStorage,
-      });
-      const actor: Actor =
-        kind === 'session'
-          ? fixture.actor
-          : {
-              kind: 'token',
-              tokenId: 'token_admin_local',
-              tokenScope: 'server-admin',
-              userId: 'usr_00000000-0000-7000-8000-000000000001',
-            };
+            .then(
+              (status) => ({ status }),
+              (error: unknown) => ({ error })
+            );
 
-      const result = await fixture.operations
-        .status(
-          { actor, workspaceId: fixture.workspaceId },
-          { storageRef: fixture.binding.storageRef }
-        )
-        .then(
-          (status) => ({ status }),
-          (error: unknown) => ({ error })
-        );
-
-      expect(result).toMatchObject({
-        error: {
-          code: 'workspace_access_denied',
-          message: 'Workspace access denied.',
-          name: 'WorkerEnvironmentOperationError',
-        },
-      });
-      expect(result).not.toHaveProperty('status');
-      expect(purgeStorage).not.toHaveBeenCalled();
-      expect(fixture.coreDb.sqlite.prepare('SELECT total_changes()').get()).toEqual(
-        changesAfterRevocation
+          expect(result).toMatchObject({
+            error: {
+              code: 'workspace_access_denied',
+              message: 'Workspace access denied.',
+              name: 'WorkerEnvironmentOperationError',
+            },
+          });
+          expect(result).not.toHaveProperty('status');
+          expect(purgeStorage).not.toHaveBeenCalled();
+          expect(fixture.coreDb.sqlite.prepare('SELECT total_changes()').get()).toEqual(
+            changesAfterRevocation
+          );
+          expect(
+            readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
+            )
+          ).toEqual(fixture.binding);
+        }
       );
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
-        )
-      ).toEqual(fixture.binding);
     }
   );
 
@@ -1018,43 +1030,50 @@ describe('Worker environment operations', () => {
   );
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([1000, 1001])(
-    'checks the complete %i-contributor purge response before reservation or effects',
-    async (count) => {
-      const purgeStorage = vi.fn(
-        async ({ binding }: Parameters<WorkerEnvironmentRuntimeEffects['purgeStorage']>[0]) => ({
-          state: 'retained' as const,
-          storageRef: binding.storageRef,
-        })
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: checks the complete case-contributor purge response before reservation or effects',
+    () => {
+      it.each([1000, 1001])(
+        'checks the complete %i-contributor purge response before reservation or effects',
+        async (count) => {
+          const purgeStorage = vi.fn(
+            async ({
+              binding,
+            }: Parameters<WorkerEnvironmentRuntimeEffects['purgeStorage']>[0]) => ({
+              state: 'retained' as const,
+              storageRef: binding.storageRef,
+            })
+          );
+          const fixture = await createFixture({ purgeStorage });
+          const expectedRevision = seedCompletedStorageHistory(fixture, count).revision;
+          const input = {
+            confirmation: `purge-worker-environment:${fixture.binding.storageRef}:${expectedRevision}`,
+            expectedRevision,
+            requestId: '00000000-0000-4000-8000-000000000001',
+            storageRef: fixture.binding.storageRef,
+          };
+          const result = fixture.operations.purge(
+            { actor: fixture.actor, workspaceId: fixture.workspaceId },
+            input
+          );
+          if (count === 1000) {
+            await expect(result).resolves.toMatchObject({
+              outcome: 'retained',
+              environment: { contributors: expect.any(Array) },
+            });
+            expect((await result).environment?.contributors).toHaveLength(count);
+            expect(purgeStorage).toHaveBeenCalledTimes(1);
+          } else {
+            await expect(result).rejects.toMatchObject({ code: 'unavailable' });
+            expect(purgeStorage).not.toHaveBeenCalled();
+            expect(
+              readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+                getWorkerStorageBinding({ sqlite }, input)
+              )
+            ).toMatchObject({ state: 'idle', revision: expectedRevision });
+          }
+        }
       );
-      const fixture = await createFixture({ purgeStorage });
-      const expectedRevision = seedCompletedStorageHistory(fixture, count).revision;
-      const input = {
-        confirmation: `purge-worker-environment:${fixture.binding.storageRef}:${expectedRevision}`,
-        expectedRevision,
-        requestId: '00000000-0000-4000-8000-000000000001',
-        storageRef: fixture.binding.storageRef,
-      };
-      const result = fixture.operations.purge(
-        { actor: fixture.actor, workspaceId: fixture.workspaceId },
-        input
-      );
-      if (count === 1000) {
-        await expect(result).resolves.toMatchObject({
-          outcome: 'retained',
-          environment: { contributors: expect.any(Array) },
-        });
-        expect((await result).environment?.contributors).toHaveLength(count);
-        expect(purgeStorage).toHaveBeenCalledTimes(1);
-      } else {
-        await expect(result).rejects.toMatchObject({ code: 'unavailable' });
-        expect(purgeStorage).not.toHaveBeenCalled();
-        expect(
-          readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-            getWorkerStorageBinding({ sqlite }, input)
-          )
-        ).toMatchObject({ state: 'idle', revision: expectedRevision });
-      }
     }
   );
 
@@ -1095,129 +1114,132 @@ describe('Worker environment operations', () => {
   );
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
-  it
-    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
-    .each(['preview', 'successor'] as const)(
-    'refuses purge with the %s request revision when Native history grows after preview',
-    async (requestRevision) => {
-      let retainedFile: string;
-      const purgeStorage = vi.fn(
-        async ({
-          authorize,
-          binding,
-        }: Parameters<WorkerEnvironmentRuntimeEffects['purgeStorage']>[0]) => {
-          if (!authorize()) throw new Error('Current purge authority is required.');
-          rmSync(retainedFile);
-          return { state: 'purged' as const, storageRef: binding.storageRef };
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: refuses purge with the case request revision when Native history grows after preview',
+    () => {
+      it.each(['preview', 'successor'] as const)(
+        'refuses purge with the %s request revision when Native history grows after preview',
+        async (requestRevision) => {
+          let retainedFile: string;
+          const purgeStorage = vi.fn(
+            async ({
+              authorize,
+              binding,
+            }: Parameters<WorkerEnvironmentRuntimeEffects['purgeStorage']>[0]) => {
+              if (!authorize()) throw new Error('Current purge authority is required.');
+              rmSync(retainedFile);
+              return { state: 'purged' as const, storageRef: binding.storageRef };
+            }
+          );
+          const fixture = await createFixture({ purgeStorage });
+          const baseline = seedCompletedStorageHistory(fixture, 1000);
+          retainedFile = join(fixture.coreDb.dataRoot, 'retained-purge-race.txt');
+          const retainedBytes = 'Retained Volume bytes for the fake Host effect.';
+          writeFileSync(retainedFile, retainedBytes);
+          const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+          const attachment = await attachmentOwner(
+            fixture.coreDb,
+            fixture.workspaceId,
+            fixture.threadId
+          );
+          const previewRead = Promise.withResolvers<void>();
+          // The competing real Native lifecycle continues even when the App refuses before reservation.
+          const churn = previewRead.promise.then(async () => {
+            const reserved = await reserveWorkerStorageAttachment(
+              fixture.coreDb,
+              {
+                agentSessionId: testEntityId('as', 'purge-revision-race'),
+                authorizeContributor: () => true,
+                expectedRevision: baseline.revision,
+                layout: baseline.layout,
+                purpose: 'work',
+                responsibleUserId: fixture.actor.userId,
+                runtimeTargetId: baseline.runtimeTargetId,
+                storageRef: baseline.storageRef,
+                threadId: fixture.threadId,
+                workspaceId: fixture.workspaceId,
+              },
+              attachment
+            );
+            const attached = await activateWorkerStorageAttachment(
+              fixture.coreDb,
+              {
+                attachmentGeneration: reserved.attachmentGeneration,
+                expectedRevision: reserved.revision,
+                sandboxBindingRef: 'sandbox_binding_1',
+                storageRef: reserved.storageRef,
+                targets: reserved.targets,
+              },
+              attachment
+            );
+            return releaseWorkerStorageAttachment(
+              fixture.coreDb,
+              {
+                attachmentGeneration: attached.attachmentGeneration,
+                cleanupProved: true,
+                expectedRevision: attached.revision,
+                sandboxBindingRef: 'sandbox_binding_1',
+                storageRef: attached.storageRef,
+              },
+              owner.releaseIdleSandboxStorage
+            );
+          });
+          const decisions = admittedWorkerStoragePurgeDecisions(fixture.coreDb, owner);
+          const markPending = vi.fn(async (input: Parameters<typeof decisions.markPending>[0]) => {
+            await churn;
+            return decisions.markPending(input);
+          });
+          const operations = createWorkerEnvironmentOperations({
+            coreDb: fixture.coreDb,
+            store: fixture.store,
+            runtimeEffects: {
+              inspectImage: vi.fn(),
+              inspectStorage: vi.fn(),
+              prepareImage: vi.fn(),
+              purgeStorage,
+            },
+            readNanoHost: (query) => {
+              const observed = owner.read(query);
+              previewRead.resolve();
+              return observed;
+            },
+            purgeDecisions: { ...decisions, markPending },
+          });
+          const expectedRevision = baseline.revision + (requestRevision === 'successor' ? 3 : 0);
+          const request = operations
+            .purge(
+              { actor: fixture.actor, workspaceId: fixture.workspaceId },
+              {
+                confirmation: `purge-worker-environment:${baseline.storageRef}:${expectedRevision}`,
+                expectedRevision,
+                requestId: '00000000-0000-4000-8000-000000000001',
+                storageRef: baseline.storageRef,
+              }
+            )
+            .catch((error: unknown) => error);
+          const [refusal, successor] = await Promise.all([request, churn]);
+          expect(purgeStorage).not.toHaveBeenCalled();
+          expect(refusal).toMatchObject({ code: 'revision_conflict' });
+          expect(markPending).toHaveBeenCalledTimes(requestRevision === 'preview' ? 1 : 0);
+          expect(successor).toMatchObject({
+            state: 'idle',
+            revision: baseline.revision + 3,
+            attachmentGeneration: baseline.attachmentGeneration + 1,
+          });
+          expect(successor.contributors).toHaveLength(1001);
+          expect(
+            readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, baseline)
+            )
+          ).toMatchObject({
+            state: 'idle',
+            revision: successor.revision,
+            purgedAt: null,
+            targets: baseline.targets,
+          });
+          expect(readFileSync(retainedFile, 'utf8')).toBe(retainedBytes);
         }
       );
-      const fixture = await createFixture({ purgeStorage });
-      const baseline = seedCompletedStorageHistory(fixture, 1000);
-      retainedFile = join(fixture.coreDb.dataRoot, 'retained-purge-race.txt');
-      const retainedBytes = 'Retained Volume bytes for the fake Host effect.';
-      writeFileSync(retainedFile, retainedBytes);
-      const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
-      const attachment = await attachmentOwner(
-        fixture.coreDb,
-        fixture.workspaceId,
-        fixture.threadId
-      );
-      const previewRead = Promise.withResolvers<void>();
-      // The competing real Native lifecycle continues even when the App refuses before reservation.
-      const churn = previewRead.promise.then(async () => {
-        const reserved = await reserveWorkerStorageAttachment(
-          fixture.coreDb,
-          {
-            agentSessionId: testEntityId('as', 'purge-revision-race'),
-            authorizeContributor: () => true,
-            expectedRevision: baseline.revision,
-            layout: baseline.layout,
-            purpose: 'work',
-            responsibleUserId: fixture.actor.userId,
-            runtimeTargetId: baseline.runtimeTargetId,
-            storageRef: baseline.storageRef,
-            threadId: fixture.threadId,
-            workspaceId: fixture.workspaceId,
-          },
-          attachment
-        );
-        const attached = await activateWorkerStorageAttachment(
-          fixture.coreDb,
-          {
-            attachmentGeneration: reserved.attachmentGeneration,
-            expectedRevision: reserved.revision,
-            sandboxBindingRef: 'sandbox_binding_1',
-            storageRef: reserved.storageRef,
-            targets: reserved.targets,
-          },
-          attachment
-        );
-        return releaseWorkerStorageAttachment(
-          fixture.coreDb,
-          {
-            attachmentGeneration: attached.attachmentGeneration,
-            cleanupProved: true,
-            expectedRevision: attached.revision,
-            sandboxBindingRef: 'sandbox_binding_1',
-            storageRef: attached.storageRef,
-          },
-          owner.releaseIdleSandboxStorage
-        );
-      });
-      const decisions = admittedWorkerStoragePurgeDecisions(fixture.coreDb, owner);
-      const markPending = vi.fn(async (input: Parameters<typeof decisions.markPending>[0]) => {
-        await churn;
-        return decisions.markPending(input);
-      });
-      const operations = createWorkerEnvironmentOperations({
-        coreDb: fixture.coreDb,
-        store: fixture.store,
-        runtimeEffects: {
-          inspectImage: vi.fn(),
-          inspectStorage: vi.fn(),
-          prepareImage: vi.fn(),
-          purgeStorage,
-        },
-        readNanoHost: (query) => {
-          const observed = owner.read(query);
-          previewRead.resolve();
-          return observed;
-        },
-        purgeDecisions: { ...decisions, markPending },
-      });
-      const expectedRevision = baseline.revision + (requestRevision === 'successor' ? 3 : 0);
-      const request = operations
-        .purge(
-          { actor: fixture.actor, workspaceId: fixture.workspaceId },
-          {
-            confirmation: `purge-worker-environment:${baseline.storageRef}:${expectedRevision}`,
-            expectedRevision,
-            requestId: '00000000-0000-4000-8000-000000000001',
-            storageRef: baseline.storageRef,
-          }
-        )
-        .catch((error: unknown) => error);
-      const [refusal, successor] = await Promise.all([request, churn]);
-      expect(purgeStorage).not.toHaveBeenCalled();
-      expect(refusal).toMatchObject({ code: 'revision_conflict' });
-      expect(markPending).toHaveBeenCalledTimes(requestRevision === 'preview' ? 1 : 0);
-      expect(successor).toMatchObject({
-        state: 'idle',
-        revision: baseline.revision + 3,
-        attachmentGeneration: baseline.attachmentGeneration + 1,
-      });
-      expect(successor.contributors).toHaveLength(1001);
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, baseline)
-        )
-      ).toMatchObject({
-        state: 'idle',
-        revision: successor.revision,
-        purgedAt: null,
-        targets: baseline.targets,
-      });
-      expect(readFileSync(retainedFile, 'utf8')).toBe(retainedBytes);
     }
   );
 
@@ -1367,56 +1389,65 @@ describe('Worker environment operations', () => {
   );
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
-    ['held', 'retained', 'idle'],
-    ['lost', 'unknown', 'unknown'],
-    ['partial', 'unknown', 'unknown'],
-    ['foreign refusal', 'unknown', 'unknown'],
-  ] as const)(
-    'settles a %s purge through the original reservation and replay',
-    async (mode, outcome, state) => {
-      const dispatch = createProductionNanoHostSessionDispatch({
-        sessionAuthority: createNanoHostTransportSessionAuthority(),
-      });
-      const effect = vi.spyOn(dispatch, 'effect');
-      const runtimeEffects = createWorkerEnvironmentRuntimeEffects(dispatch);
-      const fixture = await createFixture({ purgeStorage: runtimeEffects.purgeStorage });
-      if (mode === 'held')
-        // Model the producer's exact pre-enqueue refusal, not missing physical readiness.
-        // Its active pending-operation guard is witnessed with the real dispatcher in Worker governance.
-        effect.mockImplementationOnce(async (request) => {
-          if (!('requestId' in request) || typeof request.requestId !== 'string')
-            throw new Error('Purge fixture requires the original fixed-effect request.');
-          throw new NanoHostEffectNotEnqueuedError('storage.purge', request.requestId);
-        });
-      if (mode === 'lost') effect.mockRejectedValueOnce(new Error('Original outcome unavailable.'));
-      if (mode === 'partial')
-        effect.mockResolvedValueOnce({ state: 'unknown', storageRef: fixture.binding.storageRef });
-      if (mode === 'foreign refusal')
-        effect.mockRejectedValueOnce(
-          new NanoHostEffectNotEnqueuedError('storage.purge', 'a'.repeat(64))
-        );
-      const input = {
-        confirmation: `purge-worker-environment:${fixture.binding.storageRef}:${fixture.binding.revision}`,
-        expectedRevision: fixture.binding.revision,
-        requestId: '00000000-0000-4000-8000-000000000001',
-        storageRef: fixture.binding.storageRef,
-      };
-      const context = { actor: fixture.actor, workspaceId: fixture.workspaceId };
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: settles a case purge through the original reservation and replay',
+    () => {
+      it.each([
+        ['held', 'retained', 'idle'],
+        ['lost', 'unknown', 'unknown'],
+        ['partial', 'unknown', 'unknown'],
+        ['foreign refusal', 'unknown', 'unknown'],
+      ] as const)(
+        'settles a %s purge through the original reservation and replay',
+        async (mode, outcome, state) => {
+          const dispatch = createProductionNanoHostSessionDispatch({
+            sessionAuthority: createNanoHostTransportSessionAuthority(),
+          });
+          const effect = vi.spyOn(dispatch, 'effect');
+          const runtimeEffects = createWorkerEnvironmentRuntimeEffects(dispatch);
+          const fixture = await createFixture({ purgeStorage: runtimeEffects.purgeStorage });
+          if (mode === 'held')
+            // Model the producer's exact pre-enqueue refusal, not missing physical readiness.
+            // Its active pending-operation guard is witnessed with the real dispatcher in Worker governance.
+            effect.mockImplementationOnce(async (request) => {
+              if (!('requestId' in request) || typeof request.requestId !== 'string')
+                throw new Error('Purge fixture requires the original fixed-effect request.');
+              throw new NanoHostEffectNotEnqueuedError('storage.purge', request.requestId);
+            });
+          if (mode === 'lost')
+            effect.mockRejectedValueOnce(new Error('Original outcome unavailable.'));
+          if (mode === 'partial')
+            effect.mockResolvedValueOnce({
+              state: 'unknown',
+              storageRef: fixture.binding.storageRef,
+            });
+          if (mode === 'foreign refusal')
+            effect.mockRejectedValueOnce(
+              new NanoHostEffectNotEnqueuedError('storage.purge', 'a'.repeat(64))
+            );
+          const input = {
+            confirmation: `purge-worker-environment:${fixture.binding.storageRef}:${fixture.binding.revision}`,
+            expectedRevision: fixture.binding.revision,
+            requestId: '00000000-0000-4000-8000-000000000001',
+            storageRef: fixture.binding.storageRef,
+          };
+          const context = { actor: fixture.actor, workspaceId: fixture.workspaceId };
 
-      const first = await fixture.operations.purge(context, input);
-      expect(first).toMatchObject({
-        outcome,
-        storageRef: input.storageRef,
-        requestId: input.requestId,
-      });
-      expect(
-        readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-          getWorkerStorageBinding({ sqlite }, input)
-        )
-      ).toMatchObject({ state });
-      await expect(fixture.operations.purge(context, input)).resolves.toEqual(first);
-      expect(effect).toHaveBeenCalledTimes(1);
+          const first = await fixture.operations.purge(context, input);
+          expect(first).toMatchObject({
+            outcome,
+            storageRef: input.storageRef,
+            requestId: input.requestId,
+          });
+          expect(
+            readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, input)
+            )
+          ).toMatchObject({ state });
+          await expect(fixture.operations.purge(context, input)).resolves.toEqual(first);
+          expect(effect).toHaveBeenCalledTimes(1);
+        }
+      );
     }
   );
 

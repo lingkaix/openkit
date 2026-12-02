@@ -1222,12 +1222,17 @@ async function assertBindsWorkerVaultGrantRequest(
 }
 
 // CARRIED(t-release-min): base-blocked, not release-min; Task Knowledge retrieval could not establish one coherent selection (both scopes).
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(['workspace', 'server'] as const)(
-  'binds a Worker %s request to its exact package and current canonical MCP slot',
-  assertBindsWorkerVaultGrantRequest,
-  // Replacement runs two real native Workers through FULL-acknowledged cleanup.
-  // Give only this integration family headroom when CPU contention consumes the default 30 s.
-  45_000
+describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'Carried: binds a Worker case request to its exact package and current canonical MCP slot',
+  () => {
+    it.each(['workspace', 'server'] as const)(
+      'binds a Worker %s request to its exact package and current canonical MCP slot',
+      assertBindsWorkerVaultGrantRequest,
+      // Replacement runs two real native Workers through FULL-acknowledged cleanup.
+      // Give only this integration family headroom when CPU contention consumes the default 30 s.
+      45_000
+    );
+  }
 );
 
 it(
