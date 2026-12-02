@@ -1,13 +1,9 @@
 /**
- * Report-mode fitness oracles for the v0.2.0 storage partition.
+ * Fitness oracles for the v0.2.0 storage partition.
  *
  * Source: storage design Appendix A, section 5, and Appendix E A10.
- * Both oracles print a verdict and do not change process exit status.
- * They are not part of check:repo. A10's exact-build runtime test is the gate.
- *
- * Journal paths: drizzle/core, drizzle/services/{server-work,communication,
- * security-trigger}, and drizzle/extensions/{nanohost,openai-agents,discord}.
- * Workspace SQL is not an owner journal. It only identifies shared table names.
+ * The table partition is a repository gate. A10's exact-build runtime test
+ * remains the gate for lookup reachability.
  *
  * A same-function `receiver.sqlite.prepare` call, and a string bound in that
  * function and passed to the call, uses the receiver's CoreDb or WorkspaceDb
@@ -16,7 +12,7 @@
  * Zero lookup hits are a heuristic, not a reachability proof.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, globSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -148,12 +144,91 @@ export const OWNERS = [
     journal: 'apps/nanocore/drizzle/extensions/openai-agents',
     tables: [],
     support: true,
+    optional: true,
   },
   {
     id: 'discord',
     journal: 'apps/nanocore/drizzle/extensions/discord',
     tables: [],
     support: true,
+    optional: true,
+  },
+];
+
+const DRIZZLE_ROOT = 'apps/nanocore/drizzle';
+const WORKSPACE_JOURNAL = `${DRIZZLE_ROOT}/workspace`;
+
+// Scoped table pairs include deliberate copies of names in the Server journals.
+// The cutover baselines pin the current scope sets; the register checks their documented families.
+export const SCOPED_OWNERS = [
+  {
+    id: 'app',
+    journal: `${DRIZZLE_ROOT}/app`,
+    tables: ['app_metadata', 'audit_events', 'idempotency_requests'],
+  },
+  {
+    id: 'user',
+    journal: `${DRIZZLE_ROOT}/user`,
+    tables: [
+      'audit_events',
+      'idempotency_requests',
+      'permission_decisions',
+      'thread_read_receipts',
+    ],
+  },
+  {
+    id: 'workspace',
+    journal: WORKSPACE_JOURNAL,
+    tables: [
+      'artifact_reviews',
+      'audit_events',
+      'backend_workspace_handles',
+      'capability_calls',
+      'control_agent_sessions',
+      'control_execution_steps',
+      'control_executions',
+      'control_product_entries',
+      'control_threads',
+      'control_turns',
+      'control_work_observations',
+      'control_workspaces',
+      'evaluation_candidate_sets',
+      'evidence_bundles',
+      'generative_presentations',
+      'goal_card_tasks',
+      'goal_cards',
+      'goal_plan_versions',
+      'goals',
+      'idempotency_requests',
+      'knowledge_notebook_heads',
+      'knowledge_notebook_proposals',
+      'mcp_tool_schema_snapshots',
+      'pending_requests',
+      'permission_decisions',
+      'resolved_agent_setups',
+      'runtime_evidence',
+      'staged_workspace_reviews',
+      'task_turn_terminal_facts',
+      'thread_material_bindings',
+      'usage_records',
+      'vault_use_records',
+      'worker_output_manifests',
+      'worker_turn_checkpoints',
+      'workspace_apply_plans',
+      'workspace_apply_results',
+      'workspace_capture_records',
+      'workspace_change_sets',
+      'workspace_filesystem_staging_roots',
+      'workspace_input_snapshots',
+      'workspace_material_revisions',
+      'workspace_materialization_records',
+      'workspace_materials',
+      'workspace_work_inputs',
+      'workspace_quarantine_records',
+      'workspace_reconciliation_records',
+      'workspace_snapshot_collections',
+      'workspace_snapshot_cursors',
+    ],
   },
 ];
 
@@ -161,7 +236,6 @@ export const OWNERS = [
 export const LOOKUP_NO_HITS =
   'NO-HITS (heuristic, not a reachability proof; A10 runtime test is the gate)';
 
-const WORKSPACE_JOURNAL = 'apps/nanocore/drizzle/workspace';
 const SOURCE_ROOT = 'apps/nanocore/src';
 const METADATA_TABLES = new Set(['__drizzle_migrations', 'drizzle_migrations']);
 const CREATE_TABLE =
@@ -316,12 +390,31 @@ export function fileOwner(relativePath) {
 }
 
 /**
- * Applies every owner journal and compares application tables with Appendix A.
+ * Applies every owner journal and compares application tables by physical owner.
  * SQLite and Drizzle metadata tables are excluded.
  */
 export function evaluatePartition(root) {
   const shared = workspaceTableNames(root);
-  const owners = OWNERS.map((owner) => evaluateOwner(root, owner));
+  const signed = [...OWNERS, ...SCOPED_OWNERS];
+  const known = new Set(signed.map((owner) => owner.journal));
+  const splitJournals = globSync(`${DRIZZLE_ROOT}/{services,extensions}/*`, { cwd: root })
+    .filter((journal) => statSync(join(root, journal)).isDirectory())
+    .sort();
+  const owners = signed.map((owner) => evaluateOwner(root, owner));
+  for (const journal of splitJournals.filter((path) => !known.has(path))) {
+    const report = evaluateOwner(root, {
+      id: relative(DRIZZLE_ROOT, journal),
+      journal,
+      tables: [],
+    });
+    report.applyErrors.unshift({
+      file: journal,
+      line: 1,
+      message: 'owner journal is unregistered',
+    });
+    report.verdict = 'FAIL';
+    owners.push(report);
+  }
   const verdict = owners.every((owner) => owner.verdict === 'PASS') ? 'PASS' : 'FAIL';
   return { verdict, owners, sharedNames: [...shared].sort() };
 }
@@ -367,7 +460,7 @@ export function evaluateLookups(root) {
   return { verdict: unique.length === 0 ? LOOKUP_NO_HITS : 'FAIL', hits: unique };
 }
 
-/** Renders the partition report. The process still exits 0. */
+/** Renders the deciding table partition report. */
 export function formatPartition(report) {
   const lines = [`table-partition-oracle: ${report.verdict}`];
   for (const owner of report.owners) {
@@ -441,7 +534,7 @@ function evaluateOwner(root, owner) {
     verdict: 'FAIL',
   };
   if (loaded.state !== 'applied') {
-    if (owner.tables.length === 0 && loaded.state === 'missing') {
+    if (owner.optional && loaded.state === 'missing') {
       base.journalState = 'absent';
       base.verdict = 'PASS';
       return base;
@@ -461,7 +554,8 @@ function evaluateOwner(root, owner) {
   base.retired = base.extra.filter((table) => RETIRED_TABLES.includes(table));
   base.misplaced = base.extra
     .map((table) => {
-      const signed = tableOwner(table);
+      const signed =
+        tableOwner(table) ?? SCOPED_OWNERS.find((scope) => scope.tables.includes(table))?.id;
       if (!signed || signed === owner.id) return null;
       const note = COMMUNICATION_RENAMES[table]
         ? `(unrenamed ${COMMUNICATION_RENAMES[table]})`
@@ -489,7 +583,14 @@ function evaluateOwner(root, owner) {
 function loadJournal(root, journal) {
   const directory = join(root, journal);
   const metaPath = join(directory, 'meta/_journal.json');
-  if (!existsSync(metaPath)) return { state: 'missing', files: [], errors: [] };
+  if (!existsSync(metaPath)) {
+    const hasSql = globSync('*.sql', { cwd: directory }).length > 0;
+    return {
+      state: hasSql ? 'unreadable' : 'missing',
+      files: [],
+      errors: [{ file: relative(root, metaPath), line: 1, message: 'journal metadata is missing' }],
+    };
+  }
   let journalMeta;
   try {
     journalMeta = JSON.parse(readFileSync(metaPath, 'utf8'));
@@ -504,6 +605,9 @@ function loadJournal(root, journal) {
   entries.sort((left, right) => left.idx - right.idx);
   const files = [];
   const errors = [];
+  if (entries.length === 0) {
+    errors.push({ file: relative(root, metaPath), line: 1, message: 'journal has no entries' });
+  }
   for (const entry of entries) {
     const absolute = join(directory, `${entry.tag}.sql`);
     const file = relative(root, absolute).split('\\').join('/');
@@ -721,14 +825,84 @@ function locateSql(files, needle) {
   return null;
 }
 
+/** Reads SQLite tokens with source offsets and skips comments. */
+function sqlTokens(sql) {
+  return [
+    ...sql.matchAll(
+      /--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|\w+|[^\s]/gu
+    ),
+  ].filter(([token]) => !token.startsWith('--') && !token.startsWith('/*'));
+}
+
+/** Finds the table definitions and source lines in a Drizzle SQL file. */
+export function sqlTableDefinitions(sql) {
+  const tokens = sqlTokens(sql);
+  const tables = [];
+  for (const [index, [token]] of tokens.entries()) {
+    if (!/^create$/iu.test(token)) continue;
+    let cursor = index + 1;
+    if (/^(?:virtual|temp|temporary)$/iu.test(tokens[cursor]?.[0])) cursor += 1;
+    if (!/^table$/iu.test(tokens[cursor]?.[0])) continue;
+    cursor += /^if$/iu.test(tokens[cursor + 1]?.[0]) ? 4 : 1;
+    if (tokens[cursor + 1]?.[0] === '.') cursor += 2;
+    const name = sqlIdentifier(tokens[cursor]?.[0]);
+    if (name) tables.push({ name, line: lineNumber(sql, tokens[index].index) });
+  }
+  return tables;
+}
+
+/** Removes SQLite identifier quoting. */
+function sqlIdentifier(token = '') {
+  const quote = token[0];
+  if (quote === '[') return token.slice(1, -1);
+  if (/^['"`]$/u.test(quote)) return token.slice(1, -1).replaceAll(quote.repeat(2), quote);
+  return token;
+}
+
+/** Recognizes write clauses by their literal destination and foreign-key disabling pragmas. */
+export function countSqlWrites(sql, tables) {
+  const tokens = sqlTokens(sql);
+  const word = (index) => tokens[index]?.[0].toLowerCase();
+  let count = 0;
+  for (const [index, [token]] of tokens.entries()) {
+    const verb = token.toLowerCase();
+    if (sqlIdentifier(verb) === 'foreign_keys') {
+      const start = word(index - 1) === '.' ? index - 2 : index;
+      const pragma = word(start - 1) === 'pragma';
+      if (
+        (start === 0 || pragma) &&
+        word(index + 1) === '=' &&
+        sqlIdentifier(word(index + 2)) === 'off'
+      ) {
+        count += 1;
+      }
+      continue;
+    }
+    if (verb !== 'insert' && verb !== 'replace' && verb !== 'update' && verb !== 'delete') continue;
+    // Conflict actions belong to the INSERT or UPDATE that names them.
+    if (verb === 'replace' && word(index - 1) === 'or') continue;
+    if (verb === 'update' && word(index - 1) === 'do') continue;
+    let target = index + 1;
+    if ((verb === 'insert' || verb === 'update') && word(target) === 'or') target += 2;
+    if (verb !== 'update') {
+      if (word(target) !== (verb === 'delete' ? 'from' : 'into')) continue;
+      target += 1;
+    }
+    if (word(target + 1) === '.') target += 2;
+    if (!tables.has(sqlIdentifier(word(target)))) continue;
+    if (verb === 'update' && !['set', 'as', 'indexed', 'not'].includes(word(target + 1))) continue;
+    count += 1;
+  }
+  return count;
+}
+
 function workspaceTableNames(root) {
   const names = new Set();
   const directory = join(root, WORKSPACE_JOURNAL);
   if (!existsSync(directory)) return names;
   for (const file of walkFiles(directory).filter((path) => path.endsWith('.sql'))) {
     const sql = maskComments(readFileSync(file, 'utf8'));
-    const expression = new RegExp(CREATE_TABLE.source, CREATE_TABLE.flags);
-    for (const match of sql.matchAll(expression)) names.add(match[1]);
+    for (const match of sql.matchAll(CREATE_TABLE)) names.add(match[1]);
   }
   return names;
 }
