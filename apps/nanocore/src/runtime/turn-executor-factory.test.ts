@@ -17104,18 +17104,18 @@ describe('createConfiguredTurnExecutor', () => {
     let stop: Promise<void> | undefined;
     const effects: NanoHostSessionEffectRequest[] = [];
     const resultOnlyCalls: string[] = [];
+    const createDispatch = createFactoryNanoHostDispatch(effects);
     const sessionDispatch: NanoHostSessionDispatch = {
+      readAcceptedProviderReadiness: createDispatch.readAcceptedProviderReadiness,
       async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
         const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+        if (request.kind === 'sandbox.create') return createDispatch.effect(request);
         effects.push(request);
         if (purpose === 'unproved-cleanup-failed' && request.kind === 'sandbox.delete') {
           throw new Error('sandbox delete failed');
         }
         if (request.kind === 'image.acquire') return { digest: `sha256:${'a'.repeat(64)}` };
         if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
-        if (request.kind === 'sandbox.create') {
-          return nanoHostSandboxCreated(request);
-        }
         if (request.kind === 'workspace.collect')
           return request.input.mode === 'baseline'
             ? {
@@ -17149,9 +17149,9 @@ describe('createConfiguredTurnExecutor', () => {
       },
     };
     try {
+      const { identityId } = await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb));
       await recordTestNativeRuntimeTarget(coreDb, 'target_human_gate', {
-        identityId: 'identity_human_gate',
-        deploymentId: 'deployment_human_gate',
+        identityId,
         physicalEpoch: factoryHostEpoch,
         allocationAt: '2026-09-03T00:00:00.000Z',
         readyAt: '2026-09-03T00:00:00.000Z',
@@ -17452,6 +17452,10 @@ describe('createConfiguredTurnExecutor', () => {
         runtimeEnvCredentials,
         workspaceRoots: [],
       });
+      const retainedSession = new FsStore({ dataRoot: coreDb.dataRoot });
+      await retainedSession.updateAgentSession(environmentPackage.scope.agentSessionId, {
+        retainedStorage: materialization.retainedStorage!,
+      });
       const recordedDigests: string[] = [];
       const proofRoot =
         purpose === 'failed-ready'
@@ -17484,6 +17488,9 @@ describe('createConfiguredTurnExecutor', () => {
           throw new Error('recorder failed');
         }
         recordedDigests.push(digest);
+        await retainedSession.updateAgentSession(environmentPackage.scope.agentSessionId, {
+          nativeHandleDigest: digest,
+        });
         if (
           proofStore &&
           proofStore.getAgentSession(testEntityId('as', 'as_factory_failed_ready'))
