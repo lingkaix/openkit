@@ -3571,7 +3571,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3642,7 +3642,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Test peer has no port.');
   const clients: ReturnType<typeof connectHttp2>[] = [];
-  const connectPeer = async (current: typeof target) => {
+  const admitPeer = async (current: Pick<typeof target, 'identityId' | 'connectionGeneration'>) => {
     connected = Promise.withResolvers<object>();
     const client = connectHttp2(`http://127.0.0.1:${address.port}`);
     clients.push(client);
@@ -3653,6 +3653,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     const connection = await connected.promise;
     await ended;
     authority.admit({ identityId: current.identityId, connectionGeneration: current.connectionGeneration, physicalConnection: connection });
+    return connection;
+  };
+  const connectPeer = async (current: typeof target) => {
+    const connection = await admitPeer(current);
     await dispatch.readiness(connection, factoryLoginProviderReadiness(current.physicalEpoch), admittedReadinessTarget({ ...current, coreDb }));
     return connection;
   };
@@ -3672,6 +3676,82 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
   try {
     let physical = await connectPeer(target);
+    if (scenario === 'retiring readiness retry' || scenario === 'prepared retiring readiness') {
+      const { transitionAdmittedNanoHostRuntimeTarget } = await import('../storage/nanohost-transport-owner.js');
+      const storage = currentAdmittedTestNanoHostStorage(coreDb)!;
+      const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+      const allocate = () => ({
+        kind: 'allocate' as const, targetId: target.targetId, identityId: target.identityId,
+        deploymentId: target.deploymentId, observedAt: new Date().toISOString(),
+      });
+      await authority.closePhysicalConnection(physical);
+      const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage, allocate());
+      if (allocated.state !== 'ready' || !allocated.value) throw new Error('Generation 2 did not allocate.');
+      const generation = allocated.value.connectionGeneration;
+      expect(generation).toBe(target.connectionGeneration + 1);
+      physical = await admitPeer(allocated.value);
+      const provider = factoryLoginProviderReadiness(target.physicalEpoch);
+      const readinessTarget = { ...target, coreDb, nativeStorage: storage };
+      const publish = storage.owner.transitionRuntimeTarget.bind(storage.owner);
+      const lostAck = vi.spyOn(storage.owner, 'transitionRuntimeTarget').mockImplementationOnce(async (kernel, original) => {
+        expect(original.input.kind).toBe('ready');
+        const committed = await publish(kernel, original);
+        expect(committed).toMatchObject({ state: 'ready', value: { ready: true, connectionGeneration: generation } });
+        return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+      });
+      let committedReadiness: Parameters<typeof publish>[1];
+      try {
+        await expect(dispatch.readiness(physical, provider, readinessTarget)).rejects.toThrow('readiness is unavailable');
+        expect(lostAck).toHaveBeenCalledTimes(1);
+        committedReadiness = lostAck.mock.calls[0]![1];
+      } finally {
+        lostAck.mockRestore();
+      }
+      const prepared = await owner.prepareRuntimeTarget({
+        ...allocate(), kind: 'ready', connectionGeneration: generation, physicalEpoch: target.physicalEpoch,
+        ready: true, freshEmpty: true, predecessorFenced: true,
+      }, randomUUID());
+      if (prepared.state !== 'ready') throw new Error('The competing readiness did not prepare.');
+      const hold = {
+        deploymentId: target.deploymentId, runtimeTargetId: target.targetId,
+        physicalEpoch: target.physicalEpoch, generation: String(generation),
+      };
+      const refusedReservation = vi.fn(async () => ({
+        state: 'unavailable' as const, owner: 'control-kernel' as const, reason: 'recovery-required' as const,
+      }));
+      const interrupted = await transitionAdmittedNanoHostRuntimeTarget({
+        owner: storage.owner, kernel: { ...storage.kernel, reserveHolderIntent: refusedReservation },
+      }, allocate());
+      expect(interrupted).toEqual({ state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' });
+      expect(refusedReservation).toHaveBeenCalledExactlyOnceWith(hold);
+      expect(await owner.readPendingEpochRetirement()).toEqual({ state: 'ready', value: hold });
+
+      const acknowledged = scenario === 'retiring readiness retry'
+        ? await dispatch.readiness(physical, provider, readinessTarget).then(() => true, () => false)
+        : await owner.transitionRuntimeTarget(storage.kernel, prepared.value).then((result) => result.state === 'ready');
+      const ready = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => sqlite.prepare(
+        'SELECT ready FROM nanohost_runtime_targets WHERE target_id = ?',
+      ).pluck().get(target.targetId));
+      const pending = await owner.readPendingEpochRetirement();
+      expect([acknowledged, ready, pending.state === 'ready' && pending.value]).toEqual([false, 0, hold]);
+      await expect(owner.transitionRuntimeTarget(storage.kernel, committedReadiness)).resolves.toEqual({
+        state: 'unavailable', owner: 'nanohost', reason: 'recovery-required',
+      });
+      expect(await owner.readPendingEpochRetirement()).toEqual({ state: 'ready', value: hold });
+
+      await authority.closePhysicalConnection(physical);
+      const resumed = await transitionAdmittedNanoHostRuntimeTarget(storage, allocate());
+      if (resumed.state !== 'ready' || !resumed.value) throw new Error('The successor did not allocate after replay.');
+      expect(resumed.value.connectionGeneration).toBe(generation + 1);
+      expect(await owner.readPendingEpochRetirement()).toEqual({ state: 'ready', value: null });
+      const successor = await admitPeer(resumed.value);
+      await expect(dispatch.readiness(successor, provider, readinessTarget)).resolves.toBeUndefined();
+      const { readProvedNanoHostPredecessorEpoch } = await import('../storage/nanohost-epoch-invalidation-native.js');
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => readProvedNanoHostPredecessorEpoch(sqlite, target.targetId))).toBeNull();
+      expect(coreDb.sqlite.prepare(`SELECT count(*) FROM idempotency_requests
+        WHERE command_name='fence-vault-epoch' AND json_extract(response_json,'$.disposition')='applied'`).pluck().get()).toBe(1);
+      return;
+    }
     const strandedClose = scenario === 'stranded close live reclaim' || scenario === 'stranded close cold reclaim';
     const volumes = scenario === 'permanent closure' || scenario === 'foreign Delete refusal' ? undefined : new Map<string, ModeledRetainedVolume>();
     const firstInspection = Promise.withResolvers<void>();

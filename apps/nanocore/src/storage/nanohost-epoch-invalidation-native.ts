@@ -181,18 +181,22 @@ function assertRetiringTarget(
 
 /** An applied physical restriction also covers a later connection in the same Epoch. */
 function reusesAppliedEpochFence(
-  fence: ReturnType<typeof readEpochFence>,
+  fence: ReturnType<typeof readRetainedTargetState>,
   placement: NanoHostEpochPlacement
 ): boolean {
   return (
     fence?.receipt?.disposition === 'applied' &&
+    fence.placement !== null &&
     isDeepStrictEqual(fence.placement, { ...placement, generation: fence.placement.generation }) &&
     Number(fence.placement.generation) < Number(placement.generation)
   );
 }
 
-/** The last ready acknowledgement identifies a newer transport close interrupted before its ACK. */
-function pendingRepeatRetirement(target: EpochTargetRow, fence: ReturnType<typeof readEpochFence>) {
+/** The last committed ready result identifies a newer transport close interrupted before its ACK. */
+function pendingRepeatRetirement(
+  target: EpochTargetRow,
+  fence: ReturnType<typeof readRetainedTargetState>
+) {
   const last = fence?.lastTransition?.result;
   if (
     target.ready ||
@@ -212,6 +216,21 @@ function pendingRepeatRetirement(target: EpochTargetRow, fence: ReturnType<typeo
     generation: String(target.generation),
   };
   return reusesAppliedEpochFence(fence, original) ? original : null;
+}
+
+/** An older applied receipt does not make the current retiring transport eligible for readiness. */
+function assertReadyTransportGeneration(
+  target: EpochTargetRow,
+  fence: ReturnType<typeof readRetainedTargetState>,
+  generation: number
+): void {
+  if (
+    generation !== target.generation ||
+    fence?.placement?.generation === String(generation) ||
+    pendingRepeatRetirement(target, fence)
+  ) {
+    throw new RuntimeTargetRefusal('The NanoHost RuntimeTarget generation cannot become ready.');
+  }
 }
 
 function readRetirement(
@@ -241,12 +260,7 @@ function readRetirement(
   }
 
   if (input.kind === 'ready') {
-    if (
-      input.connectionGeneration !== target.generation ||
-      fence?.placement.generation === String(target.generation)
-    ) {
-      throw new RuntimeTargetRefusal('The NanoHost RuntimeTarget generation cannot become ready.');
-    }
+    assertReadyTransportGeneration(target, fence, input.connectionGeneration);
     return target.ready === 0 ? (fence?.placement ?? null) : null;
   }
   if (fence && fence.receipt?.disposition !== 'applied') {
@@ -299,13 +313,18 @@ function matchesTransitionPredecessor(
 
 function readExactTransitionOutcome(
   original: NanoHostRuntimeTargetTransition,
-  state: z.infer<typeof retainedTargetState> | null
+  target: EpochTargetRow | undefined,
+  state: ReturnType<typeof readRetainedTargetState>
 ) {
   const last = state?.lastTransition;
   if (last?.occurrenceId !== original.occurrenceId) return null;
-  return last.originalDigest === sha256CanonicalJson(original)
-    ? ({ state: 'ready', value: last.result } as const)
-    : recoveryRequired;
+  // A retained ready result identifies the pending close. It is not a current acknowledgement.
+  if (
+    last.originalDigest !== sha256CanonicalJson(original) ||
+    (original.input.kind === 'ready' && target?.ready !== 1)
+  )
+    return recoveryRequired;
+  return { state: 'ready', value: last.result } as const;
 }
 
 /** Recovers the exact outcome or checks that the original is still pending before Core contact. */
@@ -319,7 +338,7 @@ export function inspectNanoHostRuntimeTargetTransition(
   const original = NanoHostRuntimeTargetTransitionSchema.parse(input);
   const target = readTransitionTarget(sqlite, original.input);
   const retained = readRetainedTargetState(target?.epochFence);
-  const outcome = readExactTransitionOutcome(original, retained);
+  const outcome = readExactTransitionOutcome(original, target, retained);
   if (outcome)
     return outcome.state === 'ready'
       ? { state: 'ready', value: { state: 'committed', result: outcome.value } }
@@ -556,8 +575,7 @@ function assertNanoHostEpochTransition(
   if (fence && retained?.receipt?.disposition !== 'applied')
     throw new RuntimeTargetRefusal('NanoHost epoch fence has no applied Vault receipt.');
   if (input.kind === 'ready') {
-    if (fence?.generation === String(input.connectionGeneration))
-      throw new RuntimeTargetRefusal('The invalidated NanoHost generation cannot become ready.');
+    assertReadyTransportGeneration(target, retained, input.connectionGeneration);
     return;
   }
   if (target.physicalEpoch !== null)
@@ -576,17 +594,14 @@ export function applyNanoHostRuntimeTargetMutation(
   const target = readTransitionTarget(sqlite, original.input);
   const retained = readRetainedTargetState(target?.epochFence);
 
-  const outcome = readExactTransitionOutcome(original, retained);
+  const outcome = readExactTransitionOutcome(original, target, retained);
   if (outcome) return outcome;
 
   const fence = retained?.placement ?? null;
   const repeat =
     target &&
     original.retirement &&
-    isDeepStrictEqual(
-      pendingRepeatRetirement(target, readEpochFence(target.epochFence)),
-      original.retirement
-    );
+    isDeepStrictEqual(pendingRepeatRetirement(target, retained), original.retirement);
   const expectedFence =
     (repeat ? original.predecessor?.fence : original.retirement) ??
     original.predecessor?.fence ??
