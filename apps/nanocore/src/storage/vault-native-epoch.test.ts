@@ -122,6 +122,81 @@ it('rejects a prefixed epoch fence before committing a reservation and reopens t
   }
 });
 
+it('reuses the applied physical fence on a newer transport generation without granting a writer', () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-vault-repeat-epoch-'));
+  const db = openCoreDb(root);
+  try {
+    applyMigrations(db);
+    const placement = {
+      deploymentId: readDataRootLayoutMarker(root).deploymentId,
+      runtimeTargetId: 'original-target',
+      physicalEpoch: 'hepoch_00000000-0000-7000-8000-000000000001',
+      generation: '1',
+    };
+    const newer = { ...placement, generation: '2' };
+    const referenceId = allocateEntityId('vault');
+    db.sqlite.transaction(() =>
+      applyControlVault(db, {
+        kind: 'reference-create',
+        record: {
+          referenceId,
+          ownerScope: 'server',
+          displayName: 'Repeat epoch',
+          secretKind: 'provider-api-key',
+          backendKind: 'encrypted-file',
+        },
+      })
+    )();
+    const reserve = (original: typeof placement) =>
+      db.sqlite.transaction(() =>
+        reserveVaultEpochFenceInDb(db, original, true, (selected) =>
+          isDeepStrictEqual(selected, original)
+        )
+      )();
+    const initial = reserve(placement);
+    if (initial.state !== 'settled')
+      throw new Error('The initial original retirement must reserve.');
+    const first = db.sqlite.transaction(() =>
+      fenceNanoHostEpochInDb(db, initial.receipt, true, (selected) =>
+        isDeepStrictEqual(selected, initial.receipt)
+      )
+    )();
+    expect(first.state).toBe('settled');
+    expect(
+      reserve(newer),
+      'Restricting a newer transport generation must reuse the original physical fence'
+    ).toEqual(initial);
+    expect(inspectNanoHostEpochFenceReceipt(db, initial.receipt, true)).toEqual(first);
+    expect(
+      readNanoHostEpochFenceRecord(db, storageRequestId(vaultEpochFenceOccurrence(newer)))
+    ).toEqual({ state: 'absent' });
+    expect(
+      () =>
+        db.sqlite.transaction(() =>
+          applyControlVault(db, {
+            kind: 'reference-writer',
+            record: {
+              action: 'delegate',
+              referenceId,
+              receiptId: 'late-holder',
+              expectedVersion: 1,
+              expectedGeneration: 0,
+              placement: newer,
+            },
+          })
+        )(),
+      'The same physical Epoch still cannot authorize a writer'
+    ).toThrow('Credential family is busy.');
+    expect(vaultCredentialWriterOf(requireVaultReference(db, referenceId))).toMatchObject({
+      mode: 'core',
+      generation: 0,
+    });
+  } finally {
+    db.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it('holds the exact no-Turn epoch census across immutable staging and opens only a disjoint writer', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-vault-epoch-'));
   let db = openCoreDb(root);

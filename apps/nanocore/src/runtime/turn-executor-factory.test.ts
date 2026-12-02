@@ -3571,7 +3571,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3629,7 +3629,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   let native = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => config,
     nanoHostSessionDispatch: dispatch,
-    requireTerminalSessionClose: () => scenario === 'stranded close live reclaim',
+    requireTerminalSessionClose: () => scenario === 'stranded close live reclaim' || scenario === 'stranded close cold reclaim',
   });
   expect(target.slotCount).toBe(1);
   let connected = Promise.withResolvers<object>();
@@ -3672,7 +3672,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
   try {
     let physical = await connectPeer(target);
-    const strandedClose = scenario === 'stranded close live reclaim';
+    const strandedClose = scenario === 'stranded close live reclaim' || scenario === 'stranded close cold reclaim';
     const volumes = scenario === 'permanent closure' || scenario === 'foreign Delete refusal' ? undefined : new Map<string, ModeledRetainedVolume>();
     const firstInspection = Promise.withResolvers<void>();
     const resumeInspection = Promise.withResolvers<void>();
@@ -3905,6 +3905,53 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(providerCreates).toHaveLength(1);
       expect(attachment.attachment).not.toBeNull();
       const effectsBefore = native.effects.length;
+      const countEpochReceipts = () => coreDb.sqlite.prepare(`SELECT count(*)
+        FROM idempotency_requests WHERE command_name='fence-vault-epoch'
+        AND json_extract(response_json,'$.intent.target.physicalEpoch')=?
+        AND json_extract(response_json,'$.disposition')='applied'`).pluck().get(latch.epoch);
+      if (scenario === 'stranded close cold reclaim') {
+        const previous = native;
+        await previous.runtime.executionReconciler.stop();
+        await previous.restore();
+        dispatch.close();
+        await shutdownControlStoreWorkerClient();
+        dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+        const enqueue = dispatch.effect.bind(dispatch);
+        native = await createNativeTaskAdmissionFixture(coreDb, store, {
+          readRuntimeConfig: () => config, nanoHostSessionDispatch: dispatch,
+        }, previous.outside);
+        const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+        const runtime = native.runtime;
+        const bootRecovery = bindBootNanoHostAttemptRecovery(owner, {
+          coreDb, reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
+        });
+        await classifyNanoHostAttemptsAfterRestart(coreDb, {
+          admittedNanoHostRecovery: { state: 'ready', value: bootRecovery },
+          store, executionBackend: native.executor.executionBackend!,
+          cleanupBackendSession: runtime.cleanupBackendSession,
+          reconcileExecutions: () => runtime.executionReconciler.runOnce(),
+          prepareBackendCleanup: runtime.prepareBackendCleanup,
+          restoreBackendSession: runtime.restoreBackendSession,
+          reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
+          isTurnExecutionActive: runtime.isTurnExecutionActive,
+          projectRecoveredTurn: async () => { throw new Error('Cold classification cannot publish the original final.'); },
+        });
+        installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, volumes, {
+          afterCreatePoll: async (request) => observeCreate(request),
+        });
+        expect(native.effects).toHaveLength(effectsBefore);
+        app = appOwner.createApp({
+          ...appOptions, mode: 'local', localUserId, nanoHostSessionDispatch: dispatch,
+          nanoHostStorage: { state: 'ready', value: currentAdmittedTestNanoHostStorage(coreDb)! },
+          fileAdmission: native.fileAdmission, workerControlGateway: native.workerControlGateway,
+          turnExecutor: native.executor,
+        });
+        const same = await reconnectPeer(physical, latch.epoch);
+        physical = same.connection;
+        const { readProvedNanoHostPredecessorEpoch } = await import('../storage/nanohost-epoch-invalidation-native.js');
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) => readProvedNanoHostPredecessorEpoch(sqlite, target.targetId))).toBeNull();
+        expect(countEpochReceipts()).toBe(1);
+      }
       expect(attachment.attachment).not.toBeNull();
       const readClaim = () => readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
         storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: latch.attemptId })
@@ -3923,6 +3970,8 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         throw new Error(`Successor readiness did not acknowledge: ${JSON.stringify(facts)}`, { cause });
       });
       physical = next.connection;
+      expect(next.ready.physicalEpoch).not.toBe(latch.epoch);
+      expect(countEpochReceipts(), 'Distinct readiness must use the one applied receipt for the original physical Epoch').toBe(1);
       try {
         await vi.waitFor(() => expect(readyRecovery).toHaveBeenCalled());
         const wake = readyRecovery.mock.results.at(-1);
