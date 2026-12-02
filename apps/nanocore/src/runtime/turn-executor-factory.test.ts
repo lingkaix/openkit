@@ -29509,6 +29509,18 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     const originalSession = store.getAgentSession(pkg.scope.agentSessionId);
     let cold: ReturnType<typeof createConfiguredWorkerLifecycleRuntime> | undefined;
     let recorderFault: { mockRestore(): void } | undefined;
+    const placement = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+    );
+    if (!placement) throw new Error('Cold recorder fixture has no original placement.');
+    const originalStorage = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef })
+    );
+    if (!originalStorage) throw new Error('Cold recorder fixture has no original storage.');
+    const inspections: Array<{ physicalEpoch: string; attached: boolean }> = [];
+    const currentTarget = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, placement.runtimeTargetId)
+    );
     const physical = () =>
       f.effects.filter(({ kind }) => kind === 'bridge.close' || kind === 'sandbox.delete');
     const createOwner = () => {
@@ -29516,6 +29528,33 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       const deliver = dispatch.effect.bind(dispatch);
       dispatch.effect = async (connectionOrRequest, carried) => {
         const request = carried ?? (connectionOrRequest as NanoHostSessionEffectRequest);
+        if (request.kind === 'storage.inspect') {
+          const target = currentTarget();
+          if (
+            !target?.physicalEpoch || !request.consumeResult ||
+            request.input.storageRef !== originalStorage.storageRef ||
+            request.input.attachmentGeneration !== originalStorage.attachmentGeneration
+          ) throw new Error('Cold recorder inspection must prove its original retained generation.');
+          const checked = await request.beforeDelivery?.();
+          const recheck = typeof checked === 'function' ? checked : checked?.kind === 'valid' ? checked.value : undefined;
+          if (recheck?.()?.kind !== 'valid') throw new Error('Cold recorder inspection lost authority.');
+          const attached = target.physicalEpoch === placement.originHostEpochId;
+          const reply = {
+            attachment: attached ? {
+              generation: originalStorage.attachmentGeneration,
+              sandboxId: placement.providerAddress,
+            } : null,
+            layoutDigest: originalStorage.layoutDigest,
+            scopeDigest: originalStorage.scopeDigest,
+            state: attached ? 'attached' : 'available',
+            storageRef: originalStorage.storageRef,
+            targets: originalStorage.targets.filter(({ active }) => active)
+              .map(({ initialized, target, volumeRef }) => ({ initialized, target, volumeRef })),
+          };
+          inspections.push({ physicalEpoch: target.physicalEpoch, attached });
+          await request.consumeResult(reply, { connectionGeneration: target.connectionGeneration });
+          return reply;
+        }
         const result = carried ? await deliver(connectionOrRequest, carried) : await deliver(request);
         return request.kind === 'sandbox.delete'
           ? { state: 'deleted', sandboxId: request.input.sandboxId }
@@ -29639,9 +29678,30 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         sandboxBindingRef: residentBinding,
       }));
       expect(retainedStorage).toMatchObject({
-        state: 'unknown',
+        state: 'attached',
         currentSandboxBindingRef: residentBinding,
       });
+      const actor = pkg.scope.triggerActor;
+      if (actor.kind !== 'user') throw new Error('Cold recorder fixture requires its original user.');
+      expect(() =>
+        readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
+          storageOwners.authorizeAttachedWorkerStorageReplacement({ sqlite }, {
+            agentSessionId: testEntityId('as', 'cold_recorder_contender'),
+            authorizeContributor: () => true,
+            expectedRevision: originalStorage.revision,
+            purpose: 'work',
+            responsibleUserId: actor.id,
+            reuseWorkSlotRef: originalSession.retainedStorage!.workSlotRef,
+            sandboxBindingRef: residentBinding,
+            storageRef: originalStorage.storageRef,
+            threadId: pkg.scope.threadId,
+            workspaceId: pkg.scope.workspaceId,
+          })
+        )
+      ).toThrow(expect.objectContaining({
+        code: 'occupied',
+        message: 'Worker storage work slot is held by another AgentSession.',
+      }));
       expect(store.getAgentSession(pkg.scope.agentSessionId)).toMatchObject({
         nativeHandleDigest: null,
         retainedStorage: originalSession.retainedStorage,
@@ -29659,9 +29719,33 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       expect(physical().map(({ kind }) => kind)).toEqual(['bridge.close', 'sandbox.delete']);
       recorderFault.mockRestore();
       recorderFault = undefined;
+      await expect(cold.executionReconciler.reconcileIdleCleanup(identity)).rejects.toThrow();
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBindingForSandbox({ sqlite }, {
+          sandboxBindingRef: residentBinding,
+        }))
+      ).toEqual(retainedStorage);
+      expect(inspections).toContainEqual({ physicalEpoch: factoryHostEpoch, attached: true });
+      const target = currentTarget();
+      if (!target) throw new Error('Cold recorder fixture has no current target.');
+      const successor = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+        targetId: target.targetId,
+        identityId: target.identityId,
+        deploymentId: target.deploymentId,
+        observedAt: new Date().toISOString(),
+      });
+      await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+        ...successor,
+        physicalEpoch: factorySuccessorEpoch,
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+        observedAt: new Date().toISOString(),
+      });
       await expect(
         cold.executionReconciler.reconcileIdleCleanup(identity)
       ).resolves.toBeUndefined();
+      expect(inspections).toContainEqual({ physicalEpoch: factorySuccessorEpoch, attached: false });
       expect(store.getAgentSession(pkg.scope.agentSessionId)).toMatchObject({
         nativeHandleDigest: f.readyDigest,
         retainedStorage: originalSession.retainedStorage,
