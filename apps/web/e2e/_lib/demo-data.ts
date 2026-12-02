@@ -171,11 +171,8 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
       targetId,
       freshEmpty: true,
       observedAt,
-      // A restarted simulator represents a new empty process after the old Epoch is fenced.
-      physicalEpoch:
-        connectionGeneration === 1
-          ? 'a'.repeat(64)
-          : connectionGeneration.toString(16).padStart(64, '0'),
+      // A restarted simulator has a distinct canonical Epoch after the previous Epoch is fenced.
+      physicalEpoch: `hepoch_0190f4c8-0000-7000-8000-${connectionGeneration.toString(16).padStart(12, '0')}`,
       predecessorFenced: true,
       ready: true,
     });
