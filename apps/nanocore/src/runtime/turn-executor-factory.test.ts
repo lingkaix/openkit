@@ -2271,7 +2271,8 @@ async function observeOriginalCreateReservation(
     | 'post-ack-journal-error'
     | 'post-ack-contradictory-native-id'
     | 'post-commit-ack-lost',
-  original = mode as string
+  original = mode as string,
+  probeDelete = false
 ) {
   const badKeyCorrelation = mode === 'bad-key-correlation';
   const fullMismatch = mode === 'ack-mismatch' || badKeyCorrelation;
@@ -2448,6 +2449,8 @@ async function observeOriginalCreateReservation(
     });
   const harnessModule = await import('./nanohost-harness.js');
   const publishHarness = harnessModule.createNanoHostHarnessRuntime;
+  const deleteBoundary = 'Controlled stop after observing the original Sandbox delete command.';
+  let deleteRequestObserved = false;
   const harnessPublisher =
     reachesActivation || missingResultContext || closesBeforeActivation
       ? vi
@@ -2455,6 +2458,30 @@ async function observeOriginalCreateReservation(
           .mockImplementation(async (...args) => {
             expect(activations).toHaveLength(1);
             await publishHarness(...args);
+            if (probeDelete) {
+              const attemptId = activations[0]!.createSuccess!.original.createAttemptId;
+              const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                getWorkerBackendSession({ sqlite }, attemptId)
+              )!;
+              const input = {
+                attemptId,
+                sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+              };
+              expect(
+                readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                  readNanoHostOriginalSandboxBinding({ sqlite }, anchor.sandboxBindingRef)
+                )?.placement.providerNativeId
+              ).toBe(nativeId);
+              await expect(
+                backend.effect(
+                  { ...anchor, backendKind: 'openshell' },
+                  attemptId,
+                  'sandbox.delete',
+                  input
+                )
+              ).rejects.toThrow(deleteBoundary);
+              expect(deleteRequestObserved).toBe(true);
+            }
             // The separate bridge/import pairing is not part of this Factory result witness.
             throw new Error(harnessBoundary);
           })
@@ -2534,6 +2561,36 @@ async function observeOriginalCreateReservation(
     .spyOn(fixture.sessionDispatch, 'effect')
     .mockImplementation(async (...args) => {
       const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
+      if (canActivate && request.kind === 'sandbox.delete') {
+        if (probeDelete) {
+          const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getWorkerBackendSession({ sqlite }, activations[0]!.createSuccess!.original.createAttemptId)
+          )!;
+          const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            readNanoHostOriginalSandboxBinding({ sqlite }, anchor.sandboxBindingRef)
+          )!;
+          const proposed = createNanoHostEffectRequest(anchor, anchor.attemptId, 'sandbox.delete', {
+            sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+          });
+          expect(request.requestId).toBe(proposed.requestId);
+          const unbound = createNanoHostEffectRequest(
+            anchor,
+            anchor.attemptId,
+            'sandbox.delete',
+            { sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) },
+            { ...original.placement, providerNativeId: null }
+          );
+          expect(request.requestId).toBe(unbound.requestId);
+          expect(request.input).toMatchObject({
+            sandboxId: original.placement.providerAddress,
+            placement: { ...original.placement, providerNativeId: nativeId },
+          });
+          deleteRequestObserved = true;
+        }
+        // The controlled Harness boundary may start cleanup after a known activation.
+        // Keep that separate physical effect outside the Create receipt witness.
+        throw new NanoHostEffectNotEnqueuedError(request.kind, request.requestId!, deleteBoundary);
+      }
       if (request.kind === 'sandbox.create') {
         proposedCreate = request;
         const original = request.input!.placement as storageOwners.WorkerStoragePlacementRecord;
@@ -3174,6 +3231,10 @@ it.each([
     await observeOriginalCreateReservation(mode);
   }
 );
+
+it('carries the original bound placement on Sandbox deletion without changing its request identity', async () => {
+  await observeOriginalCreateReservation('harness-allocation', 'original_lifecycle_delete', true);
+});
 
 it('allocates exact placement refs per original attempt with equal Sandbox compatibility', async () => {
   // Independent Native stores avoid inventing physical retirement; both produce actual retained incarnations.

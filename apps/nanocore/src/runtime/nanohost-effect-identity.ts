@@ -63,8 +63,14 @@ export function createNanoHostEffectRequest(
       packageSnapshotId: identity.packageSnapshotId,
     })
   );
+  // Retained cleanup receipts use the ordinary Core correlation. Only the wire selector uses the
+  // physical address from the committed placement.
+  const cleanupAddress =
+    placement && (operation === 'bridge.close' || operation === 'sandbox.delete')
+      ? { sandboxId: placement.providerAddress }
+      : undefined;
   return {
-    input: placement === undefined ? commandInput : { ...commandInput, placement },
+    input: placement ? { ...commandInput, ...cleanupAddress, placement } : commandInput,
     kind: operation,
     requestId,
   };
