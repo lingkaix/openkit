@@ -754,38 +754,31 @@ export interface NanoHostOriginalSandboxBinding {
 }
 
 /**
- * Resolves an original Sandbox or retained storage binding through the A4 claim, including after reopen.
+ * Resolves a retained storage binding through the A4 claim, including after reopen.
  * @param owner Admitted NanoHost reader that owns original placement and storage records.
- * @param key Original Sandbox carriage binding or retained storage/Thread slot/generation tuple, never a Worker binding or adapter name.
+ * @param key Retained storage, Thread slot and writer generation. A carriage binding cannot select placement.
  * @returns Original placement, historical Thread slots and retirement target; null means no exact binding.
  * @throws When original claim or storage lineage is invalid; absence never proves physical release.
  */
 export function readNanoHostOriginalSandboxBinding(
   owner: NanoHostHarnessDb,
-  key:
-    | string
-    | {
-        readonly storageRef: string;
-        readonly workSlotRef: string;
-        readonly attachmentGeneration: number;
-      }
+  key: {
+    readonly storageRef: string;
+    readonly workSlotRef: string;
+    readonly attachmentGeneration: number;
+  }
 ): NanoHostOriginalSandboxBinding | null {
-  const byCarriage = typeof key === 'string';
-  const values = byCarriage
-    ? [requireIdentity(key, 'original Sandbox binding')]
-    : [
-        requireIdentity(key.storageRef, 'original storage'),
-        z.number().int().positive().safe().parse(key.attachmentGeneration),
-      ];
-  if (!byCarriage) requireIdentity(key.workSlotRef, 'original Thread slot');
+  const storageRef = requireIdentity(key.storageRef, 'original storage');
+  const generation = z.number().int().positive().safe().parse(key.attachmentGeneration);
+  const workSlotRef = requireIdentity(key.workSlotRef, 'original Thread slot');
   const rows = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS sandboxRuntimeId,
       sandbox_binding_ref AS sandboxBindingRef,
       sandbox_integration_binding_ref AS sandboxIntegrationBindingRef
       FROM sandbox_runtime_records
-      WHERE ${byCarriage ? 'sandbox_binding_ref = ?' : 'storage_ref = ? AND writer_generation = ?'}
+      WHERE storage_ref = ? AND writer_generation = ?
       LIMIT 2`)
-    .all(...values) as Array<{
+    .all(storageRef, generation) as Array<{
     readonly sandboxRuntimeId: string;
     readonly sandboxBindingRef: string;
     readonly sandboxIntegrationBindingRef: string;
@@ -803,11 +796,7 @@ export function readNanoHostOriginalSandboxBinding(
     (contributor) => contributor.attachmentGeneration === placement.writerGeneration
   );
   if (contributors.length === 0) throw new Error('Original Sandbox Thread slots are unavailable.');
-  if (
-    !byCarriage &&
-    !contributors.some((contributor) => contributor.workSlotRef === key.workSlotRef)
-  )
-    return null;
+  if (!contributors.some((contributor) => contributor.workSlotRef === workSlotRef)) return null;
   return {
     sandboxBindingRef: row.sandboxBindingRef,
     sandboxIntegrationBindingRef: row.sandboxIntegrationBindingRef,

@@ -2480,7 +2480,7 @@ async function observeOriginalCreateReservation(
                 };
                 expect(
                   readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                    readNanoHostOriginalSandboxBinding({ sqlite }, anchor.sandboxBindingRef)
+                    readOriginalNanoHostPlacementForAttempt({ sqlite }, anchor, 'retained')
                   )?.placement.providerNativeId
                 ).toBe(nativeId);
                 if (probeDelete === 'grant') {
@@ -2566,7 +2566,7 @@ async function observeOriginalCreateReservation(
                       physicalConnection: physical,
                     });
                     const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                      readNanoHostOriginalSandboxBinding({ sqlite }, anchor.sandboxBindingRef)
+                      readOriginalNanoHostPlacementForAttempt({ sqlite }, anchor, 'retained')
                     )!.placement;
                     await dispatch.readiness!(
                       physical,
@@ -2691,7 +2691,7 @@ async function observeOriginalCreateReservation(
             getWorkerBackendSession({ sqlite }, activations[0]!.createSuccess!.original.createAttemptId)
           )!;
           const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            readNanoHostOriginalSandboxBinding({ sqlite }, anchor.sandboxBindingRef)
+            readOriginalNanoHostPlacementForAttempt({ sqlite }, anchor, 'retained')
           )!;
           const proposed = createNanoHostEffectRequest(anchor, anchor.attemptId, 'sandbox.delete', {
             sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
@@ -3563,23 +3563,18 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it('keeps attempt consumers on the participant placement reader', () => {
-  for (const file of [
-    'turn-executor-factory.ts',
-    'nanohost-session-dispatch.ts',
-    'execution-reconciler.ts',
-    'worker-governance-turn-executor.ts',
-    '../storage/core-journal-native.ts',
-  ]) {
-    const source = readFileSync(new URL(file, import.meta.url), 'utf8');
-    expect(source, file).not.toContain('readNanoHostOriginalSandboxBinding');
-    expect(source, file).not.toMatch(/\bw\.sandbox_binding_ref\s*=\s*s\.sandbox_binding_ref\b/);
-  }
-  const storage = readFileSync(new URL('../storage/core-journal-native.ts', import.meta.url), 'utf8');
-  expect(storage).not.toMatch(/\bb\.sandbox_binding_ref\s+AS\s+bindingRef\b/iu);
-  const native = readFileSync(new URL('nanohost-harness-records.ts', import.meta.url), 'utf8');
-  // The declaration and its participant-tuple call may stay; no second internal caller may use it.
-  expect(native.match(/\breadNanoHostOriginalSandboxBinding\(/gu)).toHaveLength(2);
+it('does not resolve an original placement by raw Sandbox binding', () => {
+  // Exercise the old caller shape at runtime as well as removing it from the TypeScript API.
+  expect(() =>
+    Reflect.apply(readNanoHostOriginalSandboxBinding, undefined, [
+      {
+        sqlite: {
+          prepare: () => { throw new Error('Raw binding reached SQLite.'); },
+        },
+      },
+      'original-sandbox-binding',
+    ])
+  ).toThrow('original storage');
 });
 
 /** Sets up original Native ownership without requiring the separate bridge/import pairing. */
@@ -4495,7 +4490,7 @@ it('reads the original attempt after an actual Native commit loses its reply wit
   }
 });
 
-it('retains and reopens an admitted original placement by binding without current target authority', async () => {
+it('retains and reopens an admitted original placement by storage tuple without current target authority', async () => {
   const coreDb = await createFactoryCoreDb();
   onTestFinished(async () => {
     await shutdownControlStoreWorkerClient();
@@ -4578,8 +4573,13 @@ it('retains and reopens an admitted original placement by binding without curren
     writerGeneration: reserved.attachmentGeneration,
     releaseProofRef: null,
   });
+  const storageBinding = {
+    storageRef: reserved.storageRef,
+    workSlotRef: reserved.contributors[0]!.workSlotRef,
+    attachmentGeneration: reserved.attachmentGeneration,
+  };
   const retained = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    readNanoHostOriginalSandboxBinding({ sqlite }, sandboxBindingRef)
+    readNanoHostOriginalSandboxBinding({ sqlite }, storageBinding)
   );
   expect(retained).toEqual({
     sandboxBindingRef,
@@ -4593,16 +4593,6 @@ it('retains and reopens an admitted original placement by binding without curren
     },
     contributors: reserved.contributors,
   });
-  const storageBinding = {
-    storageRef: reserved.storageRef,
-    workSlotRef: reserved.contributors[0]!.workSlotRef,
-    attachmentGeneration: reserved.attachmentGeneration,
-  };
-  expect(
-    readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      readNanoHostOriginalSandboxBinding({ sqlite }, storageBinding)
-    )
-  ).toEqual(retained);
   const cleanupFailure = await harnessRecords
     .removeNanoHostSandboxRuntimeByBinding(
       currentAdmittedTestNanoHostOwner(coreDb)!,
@@ -4628,14 +4618,11 @@ it('retains and reopens an admitted original placement by binding without curren
     readonly: true,
   });
   try {
-    expect(readNanoHostOriginalSandboxBinding({ sqlite: reader }, sandboxBindingRef)).toEqual(
-      retained
-    );
     expect(
-      readNanoHostOriginalSandboxBinding({ sqlite: reader }, 'unknown-original-binding')
+      readNanoHostOriginalSandboxBinding({ sqlite: reader }, { ...storageBinding, storageRef: 'unknown-storage' })
     ).toBeNull();
     expect(
-      readNanoHostOriginalSandboxBinding({ sqlite: reader }, original!.providerAddress)
+      readNanoHostOriginalSandboxBinding({ sqlite: reader }, { ...storageBinding, storageRef: original!.providerAddress })
     ).toBeNull();
     expect(readNanoHostOriginalSandboxBinding({ sqlite: reader }, storageBinding)).toEqual(
       retained
@@ -31147,7 +31134,15 @@ async function expectHeldLoginRetirement(
       const storage = getWorkerStorageBinding({ sqlite }, { storageRef });
       if (!storage?.currentSandboxBindingRef)
         throw new Error('Held Login retirement requires the original attached Sandbox.');
-      const original = readNanoHostOriginalSandboxBinding({ sqlite }, storage.currentSandboxBindingRef);
+      const slot = storage.contributors.find(
+        (contributor) => contributor.attachmentGeneration === storage.attachmentGeneration
+      );
+      if (!slot) throw new Error('Held Login retirement requires the original Work Slot.');
+      const original = readNanoHostOriginalSandboxBinding({ sqlite }, {
+        storageRef,
+        workSlotRef: slot.workSlotRef,
+        attachmentGeneration: storage.attachmentGeneration,
+      });
       const held = sqlite
         .prepare(`SELECT * FROM worker_storage_participants
           WHERE storage_ref = ? AND release_proof_ref IS NULL ORDER BY admission_attempt_id`)

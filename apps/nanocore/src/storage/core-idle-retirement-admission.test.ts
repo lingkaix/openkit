@@ -196,10 +196,19 @@ async function createIdleCleanupFixture(bindNativeId = false) {
       },
     }
   );
-  const readOriginal = () =>
+  /** Reopens the same admitted original using its reserved Volume and Thread slot. */
+  const readOriginal = (reader = coreDb) =>
     readAdmittedTestNanoHost(
-      coreDb,
-      (sqlite) => readNanoHostOriginalSandboxBinding({ sqlite }, attempt.bindingRef!)!
+      reader,
+      (sqlite) =>
+        readNanoHostOriginalSandboxBinding(
+          { sqlite },
+          {
+            storageRef: reserved.storageRef,
+            workSlotRef: reserved.contributors[0]!.workSlotRef,
+            attachmentGeneration: reserved.attachmentGeneration,
+          }
+        )!
     );
   if (bindNativeId) {
     await owner.writeStorageAttachment(
@@ -347,6 +356,7 @@ async function createIdleCleanupFixture(bindNativeId = false) {
     identity,
     reserved,
     original,
+    readOriginal,
     request,
     deadline,
     intent,
@@ -391,6 +401,7 @@ it('admits typed canonical retirement once and returns its first actual ref afte
     identity,
     reserved,
     original,
+    readOriginal,
     request,
     deadline,
     intent,
@@ -624,11 +635,7 @@ it('admits typed canonical retirement once and returns its first actual ref afte
         .pluck()
         .get(CORE_IDLE_CLEANUP_EXECUTION_DEFINITION)
     ).toBe(1);
-    expect(
-      readAdmittedTestNanoHost(reopened, (sqlite) =>
-        readNanoHostOriginalSandboxBinding({ sqlite }, original.sandboxBindingRef)
-      )
-    ).toEqual(original);
+    expect(readOriginal(reopened)).toEqual(original);
   } finally {
     reopened.sqlite.close();
   }
@@ -671,11 +678,7 @@ it('holds an unproved original claim after reading its canonical refusal scope',
       .pluck()
       .get('core-sandbox-release-refusal/v1')
   ).toBe(0);
-  expect(
-    readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-      readNanoHostOriginalSandboxBinding({ sqlite }, f.original.sandboxBindingRef)
-    )?.placement.releaseProofRef
-  ).toBeNull();
+  expect(f.readOriginal().placement.releaseProofRef).toBeNull();
 });
 
 /** Builds a public idle-intent with a distinct request and input digest, as the producer does. */
@@ -896,11 +899,7 @@ it('admits Delete after a settled bridge and retains its actual predecessor iden
     expect(readExecutionJournalRoot(reopened, predecessor.ref.execution).revision).toBe(
       predecessor.revision
     );
-    expect(
-      readAdmittedTestNanoHost(reopened, (sqlite) =>
-        readNanoHostOriginalSandboxBinding({ sqlite }, f.original.sandboxBindingRef)
-      )
-    ).toEqual(f.original);
+    expect(f.readOriginal(reopened)).toEqual(f.original);
   } finally {
     reopened.sqlite.close();
   }

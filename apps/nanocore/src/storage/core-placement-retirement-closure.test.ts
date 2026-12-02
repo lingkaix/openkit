@@ -173,10 +173,21 @@ async function createIdleCleanupFixture() {
       },
     }
   );
-  const original = readAdmittedTestNanoHost(
-    coreDb,
-    (sqlite) => readNanoHostOriginalSandboxBinding({ sqlite }, attempt.bindingRef!)!
-  );
+  /** Reads the admitted original claim through its retained Volume and Thread slot. */
+  const readOriginal = () =>
+    readAdmittedTestNanoHost(
+      coreDb,
+      (sqlite) =>
+        readNanoHostOriginalSandboxBinding(
+          { sqlite },
+          {
+            storageRef: reserved.storageRef,
+            workSlotRef: reserved.contributors[0]!.workSlotRef,
+            attachmentGeneration: reserved.attachmentGeneration,
+          }
+        )!
+    );
+  const original = readOriginal();
   expect(original.placement.writerGeneration).toBe(reserved.attachmentGeneration);
   expect(original.placement.providerAddress).not.toBe(`nh-${'e'.repeat(16)}`);
   expect(original.placement.releaseProofRef).toBeNull();
@@ -307,6 +318,7 @@ async function createIdleCleanupFixture() {
     identity,
     reserved,
     original,
+    readOriginal,
     request,
     deadline,
     intent,
@@ -418,9 +430,5 @@ it('A6.3 holds retirement when the incoming claim gains a possibly effective ope
   ).rejects.toThrow();
   expect(idleRoots(f.coreDb)).toBe(0);
   expect(readOriginalClaimRows(f)).toEqual(before);
-  expect(
-    readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-      readNanoHostOriginalSandboxBinding({ sqlite }, f.original.sandboxBindingRef)
-    )
-  ).toEqual(f.original);
+  expect(f.readOriginal()).toEqual(f.original);
 });
