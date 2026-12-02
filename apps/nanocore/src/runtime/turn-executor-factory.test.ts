@@ -334,6 +334,7 @@ import {
   prepareWorkerTurnJournalIntents,
   type WorkerGovernanceTurnExecutor,
 } from './worker-governance-turn-executor.js';
+import { WorkerStoragePlacementRecordSchema } from './worker-storage-binding-records.js';
 import * as storageOwners from './worker-storage-bindings.js';
 import {
   activateWorkerStorageAttachment,
@@ -29799,6 +29800,67 @@ function admittedReadinessTarget<Target extends { readonly coreDb: ReturnType<ty
   return nativeStorage ? { ...target, nativeStorage } : target;
 }
 
+/** The external Login fixture peer attests its provider scope on the admitted physical connection. */
+function factoryLoginProviderReadiness(physicalEpoch: string | null): Buffer {
+  return Buffer.from(JSON.stringify({
+    physicalEpoch,
+    providerGatewayRef: `sha256:${'a'.repeat(64)}`,
+    providerWorkspace: 'factory-login',
+    providerMappingVersion: 1,
+    createPrincipalRef: `sha256:${'b'.repeat(64)}`,
+  }));
+}
+
+/** Lets the Login peer reply to a Create only after authenticated transport admission. */
+function installFactoryLoginCreatePeer(
+  dispatch: NanoHostSessionDispatch,
+  physical: object,
+  enqueue: (request: NanoHostSessionEffectRequest) => Promise<unknown>
+): void {
+  const modeledEffect = dispatch.effect.bind(dispatch);
+  dispatch.effect = async (requestOrConnection: object, carried?: NanoHostSessionEffectRequest) => {
+    const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+    if (request.kind !== 'sandbox.create')
+      return carried ? modeledEffect(requestOrConnection, carried) : modeledEffect(request);
+
+    const pending = enqueue(request);
+    let polling = true;
+    const command = await Promise.race([
+      pending.then(() => {
+        throw new Error('Create settled without an authenticated poll.');
+      }),
+      (async () => {
+        while (polling) {
+          request.signal?.throwIfAborted();
+          const command = await dispatch.poll(physical, 'sandbox.create');
+          if (command) return command;
+          await nextTurn();
+        }
+        throw new Error('Create poll stopped without a command.');
+      })(),
+    ]).finally(() => {
+      polling = false;
+    });
+    const original = WorkerStoragePlacementRecordSchema.parse(command.placement);
+    const storage = command.storage as {
+      readonly targets: readonly Readonly<Record<string, unknown>>[];
+    };
+    expect(original.createOperationId).toBe(command.requestId);
+    expect(original.providerNativeId).toBeNull();
+    await dispatch.result(physical, 'sandbox.create', {
+      requestId: command.requestId,
+      sandboxId: original.providerAddress,
+      providerNativeId: `factory-login-${original.providerAddress}`,
+      state: original.providerAddress,
+      storage: {
+        ...storage,
+        targets: storage.targets.map((target) => ({ ...target, initialized: true })),
+      },
+    });
+    return pending;
+  };
+}
+
 /** Resolves the original staged input for the fixture's pending Turn and receipt. */
 function readFactoryAdmissionInput(
   store: FsStore,
@@ -31607,7 +31669,7 @@ describe('inert initial private Login exchange through the concrete backend sess
                 throw new Error('The actual private Login path is unavailable.');
               await dispatch.readiness(
                 physical,
-                Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+                factoryLoginProviderReadiness(target.physicalEpoch),
                 admittedReadinessTarget({
                   coreDb,
                   targetId: target.targetId,
@@ -31754,6 +31816,7 @@ describe('inert initial private Login exchange through the concrete backend sess
           triggerActor: turn.triggerActor,
         });
         const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+        const enqueueCreate = dispatch.effect.bind(dispatch);
         native = await createNativeTaskAdmissionFixture(coreDb, store, {
           readRuntimeConfig: () => (preferenceManager ?? manager).current(),
           vaultBackend: () => vault.backend(),
@@ -31845,7 +31908,7 @@ describe('inert initial private Login exchange through the concrete backend sess
         });
         await dispatch.readiness(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+          factoryLoginProviderReadiness(target.physicalEpoch),
           admittedReadinessTarget({
             coreDb,
             targetId: target.targetId,
@@ -31853,6 +31916,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             identityId: target.identityId,
           })
         );
+        installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate);
         const accept = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
         const failDelivery = native.runtime.failNanoHostHarnessDelivery.bind(native.runtime);
         observeDeliveryFailure = vi
@@ -32019,10 +32083,12 @@ describe('inert initial private Login exchange through the concrete backend sess
           startEntered.promise.then((wire) => ({ kind: 'pending-start' as const, wire })),
           startup.then(
             () => ({ kind: 'returned' as const }),
-            () => ({ kind: 'refused' as const })
+            (error: unknown) => ({ kind: 'refused' as const, error })
           ),
         ]);
-        expect(crossing.kind).toBe('pending-start');
+        expect(crossing.kind, crossing.kind === 'refused' ? String(crossing.error) : undefined).toBe(
+          'pending-start'
+        );
         if (crossing.kind !== 'pending-start')
           throw new Error('Setup did not reach a real pending start.');
         const wire = crossing.wire;
@@ -32838,6 +32904,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             await native.restore();
             acceptStart?.mockRestore();
             const successorDispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+            const enqueueCreate = successorDispatch.effect.bind(successorDispatch);
             native = await createNativeTaskAdmissionFixture(coreDb, store, {
               readRuntimeConfig: () => cold.current(), vaultBackend: () => vault.backend(),
               policyInterception: () => interception,
@@ -32860,10 +32927,11 @@ describe('inert initial private Login exchange through the concrete backend sess
               gateway: native.workerControlGateway, runtime: native.runtime,
             }));
             await successorDispatch.readiness!(physical,
-              Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })), admittedReadinessTarget({
+              factoryLoginProviderReadiness(target.physicalEpoch), admittedReadinessTarget({
                 coreDb, targetId: target.targetId, deploymentId: target.deploymentId,
                 identityId: target.identityId,
               }));
+            installFactoryLoginCreatePeer(successorDispatch, physical, enqueueCreate);
             const pending = Promise.withResolvers<harnessRecords.NanoHostHarnessCommand>();
             const acceptSuccessor = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
             acceptStart = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand')
@@ -34654,6 +34722,7 @@ it('fences same-account Login replacement until the actual shared survivor settl
     );
     const manager = createRuntimeConfigManager({ dataRoot: coreDb.dataRoot });
     const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+    const enqueueCreate = dispatch.effect.bind(dispatch);
     native = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () => manager.current(),
       vaultBackend: () => vault.backend(),
@@ -34691,7 +34760,7 @@ it('fences same-account Login replacement until the actual shared survivor settl
     });
     await dispatch.readiness(
       physical,
-      Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+      factoryLoginProviderReadiness(target.physicalEpoch),
       admittedReadinessTarget({
         coreDb,
         targetId: target.targetId,
@@ -34699,6 +34768,7 @@ it('fences same-account Login replacement until the actual shared survivor settl
         identityId: target.identityId,
       })
     );
+    installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate);
     const db = repositoryWorkspaceDb(workspaceId);
     const createAdmission = async (
       threadId: string,
