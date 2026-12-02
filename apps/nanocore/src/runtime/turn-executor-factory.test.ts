@@ -3571,7 +3571,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3629,6 +3629,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   let native = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => config,
     nanoHostSessionDispatch: dispatch,
+    requireTerminalSessionClose: () => scenario === 'stranded close live reclaim',
   });
   expect(target.slotCount).toBe(1);
   let connected = Promise.withResolvers<object>();
@@ -3671,6 +3672,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
   try {
     let physical = await connectPeer(target);
+    const strandedClose = scenario === 'stranded close live reclaim';
     const volumes = scenario === 'permanent closure' || scenario === 'foreign Delete refusal' ? undefined : new Map<string, ModeledRetainedVolume>();
     const firstInspection = Promise.withResolvers<void>();
     const resumeInspection = Promise.withResolvers<void>();
@@ -3838,6 +3840,85 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       } finally {
         coldDispatch.close();
       }
+      return;
+    }
+    if (strandedClose) {
+      const admittedClose = Promise.withResolvers<harnessRecords.NanoHostHarnessCommand>();
+      const accept = native.runtime.acceptNanoHostHarnessCommand;
+      const drop = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand').mockImplementation(async (command) => {
+        const wire = await accept(command);
+        if (!wire || command.operation !== 'session.close') return wire;
+        admittedClose.resolve(command);
+        return null; // Core dispatch has committed; the original Host receives no close.
+      });
+      const originalTimer = globalThis.setTimeout;
+      let allowance: { expire: () => void; timer: ReturnType<typeof setTimeout> } | undefined;
+      const clock = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback, delay, ...args) => {
+        const timer = originalTimer(callback, delay, ...args);
+        if (delay && delay > 290_000 && delay <= 300_000) allowance = { timer, expire: () => callback(...args) };
+        return timer;
+      }) as typeof setTimeout);
+      const work = complete(workspaceA, threadA1);
+      const endedTooEarly = work.then(() => { throw new Error('Original Turn finished before the dropped close.'); });
+      void endedTooEarly.catch(() => undefined);
+      let command: harnessRecords.NanoHostHarnessCommand;
+      try {
+        command = await Promise.race([admittedClose.promise, endedTooEarly]);
+      } finally {
+        clock.mockRestore();
+        drop.mockRestore();
+        if (allowance) { clearTimeout(allowance.timer); allowance.expire(); }
+      }
+      await expect(work).rejects.toBeInstanceOf(Error);
+      const original = readProjectAStorage()!.find(({ state }) => state === 'attached' || state === 'unknown')!;
+      const attachment = volumes!.get(original.storageRef)!;
+      const latch = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => sqlite.prepare(`
+        SELECT s.sandbox_runtime_id AS incarnation, s.create_attempt_id AS attemptId,
+          s.lifecycle_state AS lifecycle, s.drain_state AS drain, s.cleanup_state AS cleanup,
+          s.origin_host_epoch_id AS epoch, s.release_proof_ref AS proof,
+          h.operation_id AS close, h.operation_sequence AS sequence, h.operation_state AS operationState
+        FROM sandbox_runtime_records s JOIN harness_instance_records h USING(sandbox_runtime_id)
+        WHERE h.harness_instance_id=?`).get(command.harnessInstanceId) as {
+          incarnation: string; attemptId: string; epoch: string;
+        });
+      expect(latch).toMatchObject({ lifecycle: 'failed', drain: 'draining', cleanup: 'unknown',
+        epoch: target.physicalEpoch, proof: null, close: command.operationId,
+        sequence: command.sequence, operationState: 'unknown' });
+      const originalAttempt = attempts.requireSchedulerExecutionAttempt(coreDb, latch.attemptId);
+      const capture = openWorkspaceDb(coreDb.dataRoot, originalAttempt.workspaceId);
+      try {
+        expect(capture.sqlite.prepare(`SELECT 1 FROM workspace_snapshot_collections
+          WHERE collection_id LIKE 'release-%' AND json_extract(identity_json, '$.turnId')=?`).get(originalAttempt.turnId)).toBeDefined();
+      } finally {
+        capture.sqlite.close();
+      }
+      expect(providerCreates).toHaveLength(1);
+      expect(attachment.attachment).not.toBeNull();
+      const effectsBefore = native.effects.length;
+      expect(attachment.attachment).not.toBeNull();
+      const readClaim = () => readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+        storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: latch.attemptId })
+      );
+      expect(await readClaim()).toMatchObject({ releaseProofRef: null });
+      expect(native.effects.slice(effectsBefore).filter(({ kind }) => kind === 'sandbox.delete' || kind === 'bridge.close')).toEqual([]);
+      // The controlled Host withdraws its writer only when its old physical domain ends.
+      attachment.attachment = null;
+      const next = await reconnectPeer(physical, testEntityId('hepoch', 'stranded-close-successor')).catch(async (cause) => {
+        const facts = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => sqlite.prepare(`
+          SELECT connection_generation AS generation, ready,
+            json_extract(vault_epoch_fence_json,'$.placement.generation') AS fencedGeneration,
+            json_extract(vault_epoch_fence_json,'$.receipt.disposition') AS disposition
+          FROM nanohost_runtime_targets`).get());
+        throw new Error(`Successor readiness did not acknowledge: ${JSON.stringify(facts)}`, { cause });
+      });
+      physical = next.connection;
+      await vi.waitFor(async () => {
+        expect((await readClaim())?.releaseProofRef, 'Readiness must reclaim before any contender asks for the slot').toEqual(expect.any(String));
+      }, { timeout: 5000 });
+      expect(readProjectAStorage()).toContainEqual(expect.objectContaining({ storageRef: original.storageRef, state: 'idle' }));
+      expect(native.effects.slice(effectsBefore).filter(({ kind }) => kind === 'sandbox.delete' || kind === 'bridge.close')).toEqual([]);
+      await complete(workspaceB, threadB1);
+      expect(providerCreates).toHaveLength(2);
       return;
     }
     const first = await complete(workspaceA, threadA1, scenario === 'busy resident' ? async () => {
