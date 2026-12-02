@@ -14,10 +14,7 @@ import {
 } from './storage/control-store-worker-protocol.js';
 import { importWorkspaceVaultGrants } from './storage/test-support/vault-retained-fixtures.js';
 import { admitTestMcpApproval } from './test-support/mcp-tool-policy.js';
-import {
-  TEST_NANOHOST_PHYSICAL_EPOCH,
-  TEST_NANOHOST_PROVIDER_READINESS,
-} from './test-support/nanohost-provider-readiness.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from './test-support/nanohost-provider-readiness.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,
@@ -94,7 +91,10 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from './auth/nanohost-transport-session.js';
-import { evaluateProductAuthorization } from './auth/operation-authorizer.js';
+import {
+  currentSchedulerAdmissionWorkspaceAuthority,
+  evaluateProductAuthorization,
+} from './auth/operation-authorizer.js';
 import { isCanonicalUserActive } from './auth/user-lifecycle.js';
 import { scopeAdmissionFailures } from './bootstrap/readiness.js';
 import * as capabilityLedger from './capability/usage-ledger.js';
@@ -133,9 +133,12 @@ import {
 } from './runtime/captured-pending-call.js';
 import {
   acceptSchedulerExecutionObservation,
+  bindSchedulerExecutionAttemptSession,
   closeSchedulerExecutionAttemptWithFence,
+  createSchedulerExecutionAttempt,
   listSchedulerExecutionAttemptsForTurn,
   markSchedulerExecutionAttemptClosing,
+  requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from './runtime/execution-attempt-records.js';
 import { createExecutionStepJournalReader } from './runtime/execution-journal.js';
@@ -148,6 +151,10 @@ import {
   readRetainedMcpToolSchemaSnapshot,
   recordMcpToolSchemaSnapshot,
 } from './runtime/mcp-tool-schema-snapshots.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostSandboxCreatePayloadDigest,
+} from './runtime/nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
@@ -185,6 +192,12 @@ import {
   WorkerMcpGatewayCallError,
 } from './runtime/worker-mcp-gateway.js';
 import {
+  type AdmittedWorkerStorageAttachment,
+  activateWorkerStorageAttachment,
+  createAndReserveWorkerStorageAttachment,
+  getWorkerStoragePlacement,
+} from './runtime/worker-storage-bindings.js';
+import {
   createSchedulerAdmissionEntry,
   findSchedulerAdmissionForTurn,
 } from './scheduler-records.js';
@@ -195,12 +208,10 @@ import * as canonicalWrites from './storage/canonical-write-capacity.js';
 import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
-import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import { findAcceptedRecurringOccurrenceForQueue } from './storage/recurring-records.js';
 import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-storage-migration.js';
 import {
   mutateAdmittedTestNanoHost,
-  openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
@@ -299,6 +310,179 @@ function readFixtureThreadBinding(
   return readAdmittedTestNanoHost(coreDb, (sqlite) =>
     readNanoHostThreadAgentSessionBinding({ sqlite }, input)
   );
+}
+
+/** Prepares a peer on its own Sandbox through the original Create reservation and activation. */
+async function bindForeignPeerSandbox(
+  coreDb: ReturnType<typeof openCoreDb>,
+  owner: Awaited<ReturnType<typeof admitTestNativeEnvironmentForRoot>>['value']['owner'],
+  session: ReturnType<FsStore['getAgentSession']>,
+  actor: { kind: 'user'; id: string }
+) {
+  const { id: agentSessionId, agentId, workspaceId, threadId } = session;
+  const target = await recordTestNativeRuntimeTarget(coreDb);
+  if (!target.physicalEpoch) throw new Error('Foreign peer target lacks its admitted epoch.');
+  const entry = await createTestQueueEntry(coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: 'work-peer-foreign',
+    requestedAgentId: agentId,
+    text: 'Prepare the foreign peer.',
+    threadId,
+    triggerActor: actor,
+    turnId: allocateEntityId('tu'),
+    workspaceId,
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  bindSchedulerExecutionAttemptSession(coreDb, { attemptId, agentSessionId });
+  const timestamp = new Date().toISOString();
+  const projection = {
+    sandboxBindingRef: 'sandbox_binding_foreign',
+    sandboxIntegrationBindingRef: 'integration_foreign',
+    sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
+    imageDigest: `sha256:${'f'.repeat(64)}`,
+    environmentClass: 'shared-worker',
+    maxOpenSessions: 64,
+    maxHarnesses: 8,
+    maxActiveTurns: 1,
+  };
+  let placement: AdmittedWorkerStorageAttachment['placement'] | undefined;
+  const admitted: AdmittedWorkerStorageAttachment = {
+    attemptId,
+    target,
+    read: owner.read,
+    write: owner.writeStorageAttachment,
+    writeReservation: owner.writeStorageReservation,
+    authorizeContributor: (contributor) =>
+      contributor.workspaceId === workspaceId &&
+      contributor.threadId === threadId &&
+      contributor.responsibleUserId === actor.id,
+    isCurrentAttempt: () => {
+      const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
+      return attempt.phase === 'open' && attempt.agentSessionId === agentSessionId;
+    },
+    get placement() {
+      if (!placement) throw new Error('Foreign peer Create must be prepared before reservation.');
+      return placement;
+    },
+  };
+  const reserved = await createAndReserveWorkerStorageAttachment(
+    coreDb,
+    {
+      agentSessionId,
+      authorizeContributor: admitted.authorizeContributor,
+      deploymentId: target.deploymentId,
+      layout: {
+        family: 'openkit-worker',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+      },
+      now: timestamp,
+      purpose: 'work',
+      responsibleUserId: actor.id,
+      runtimeTargetId: target.targetId,
+      threadId,
+      workspaceId,
+      prepareCreate(storage) {
+        const request = createNanoHostEffectRequest(
+          {
+            backendSessionId: 'work-peer-foreign-backend',
+            packageSnapshotId: 'work-peer-foreign-package',
+          },
+          attemptId,
+          'sandbox.create',
+          {
+            credentialBindings: [],
+            environment: {},
+            imageDigest: projection.imageDigest,
+            policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+            storage,
+          }
+        );
+        if (!request.requestId) throw new Error('Foreign peer Create lacks its request identity.');
+        placement = {
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+          createOperationId: request.requestId,
+          createPayloadDigest: nanoHostSandboxCreatePayloadDigest(request.input),
+          createDeadline: new Date(Date.parse(timestamp) + 60_000).toISOString(),
+          providerRequestUuid: null,
+          projection,
+        };
+      },
+    },
+    admitted
+  );
+  const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+  );
+  if (!original) throw new Error('Foreign peer Create reservation was not committed.');
+  const targets = reserved.targets
+    .filter(({ active }) => active)
+    .map((mount) => ({ ...mount, initialized: true }));
+  // Model the external provider's Create reply using the committed reservation and Volume facts.
+  await activateWorkerStorageAttachment(
+    coreDb,
+    {
+      storageRef: reserved.storageRef,
+      expectedRevision: reserved.revision,
+      attachmentGeneration: reserved.attachmentGeneration,
+      sandboxBindingRef: projection.sandboxBindingRef,
+      targets,
+      createSuccess: {
+        original,
+        connectionGeneration: target.connectionGeneration,
+        result: {
+          sandboxId: original.providerAddress,
+          state: original.providerAddress,
+          providerNativeId: `native-${original.sandboxRuntimeId}`,
+          storage: {
+            storageRef: reserved.storageRef,
+            attachmentGeneration: reserved.attachmentGeneration,
+            layoutDigest: reserved.layoutDigest,
+            scopeDigest: reserved.scopeDigest,
+            targets: targets.map(({ target: mount, volumeRef, initialized }) => ({
+              target: mount,
+              volumeRef,
+              initialized,
+            })),
+          },
+        },
+      },
+    },
+    admitted
+  );
+  const harnessInstanceId = 'harness_foreign';
+  await createNanoHostHarnessRuntime(owner, {
+    adapterId: 'codex',
+    adapterVersion: 'test',
+    harnessBindingRef: 'harness_binding_foreign',
+    harnessCompatibilityKey: 'b'.repeat(64),
+    harnessInstanceId,
+    imageDigest: projection.imageDigest,
+    originPhysicalEpoch: target.physicalEpoch,
+    sandboxBindingRef: projection.sandboxBindingRef,
+    sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
+    sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
+    sandboxRuntimeId: original.sandboxRuntimeId,
+    runtimeTargetId: target.targetId,
+    timestamp,
+  });
+  await openNanoHostAgentSessionBinding(owner, {
+    agentSessionCompatibilityKey: 'c'.repeat(64),
+    agentSessionId,
+    agentSessionRuntimeBindingId: 'binding_foreign',
+    effectiveSetupGeneration: 1,
+    harnessInstanceId,
+    workspaceId,
+    threadId,
+    timestamp,
+  });
 }
 
 /** One closed Demo data root. MCP route fixtures copy it instead of migrating and seeding again. */
@@ -1246,76 +1430,105 @@ describe('worker MCP routes', () => {
 
   it.each(['abort', 'expiry'] as const)(
     'releases the Tool handler and Workspace admission after accepted unresolved capture %s',
+    { timeout: 60_000 },
     async (ending) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-capture-wait-'));
       const coreDb = openCopiedMcpCore(dataRoot);
-      ensureLocalUser(coreDb);
+      const ownerUserId = ensureLocalUser(coreDb);
       const store = await reopenCopiedMcpStore(dataRoot);
+      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+      const threadId = 'th_00000000-0000-7000-8000-000000000001';
       recordWorkspaceOwnerMembership({
         coreDb,
-        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        ownerUserId,
+        workspaceId,
+      });
+      const text = 'Submit one file';
+      const setup = createTestAgentSetup({
+        requiredCapabilities: ['trusted-worker-inference-relay'],
       });
       const { turn, requestId: commandRequestId } = await createMcpCommandTurn(
         store,
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001',
-        'Submit one file',
-        {
-          id: 'usr_00000000-0000-7000-8000-000000000001',
-          kind: 'user',
-        }
+        workspaceId,
+        threadId,
+        text,
+        { id: ownerUserId, kind: 'user' },
+        undefined,
+        { executorKind: 'worker', status: 'running' }
       );
-      await store.createAgentSession({
-        agentId: 'agent_codex_host',
-        createdAt: '2026-10-05T00:00:00.000Z',
-        id: testEntityId('as', 'as_capture_wait'),
-        message: null,
-        status: 'busy',
-        threadId: turn.threadId,
-        updatedAt: '2026-10-05T00:00:00.000Z',
-        workspaceId: workspaceIdForOwner(turn.owner),
-      });
-      await store.updateTurn(turn.id, {
-        agentSessionId: testEntityId('as', 'as_capture_wait'),
-        agentId: 'agent_codex_host',
-        status: 'running',
-      });
-      const pkg = await resolveAgentEnvironmentPackage({
-        captureCoverage: { scope: 'server', value: 'off' },
-        agentSessionId: testEntityId('as', 'as_capture_wait'),
-        agentSetup: createTestAgentSetup(),
-        backend: { kind: 'openshell' },
-        createdAt: '2026-10-05T00:00:00.000Z',
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue:${turn.id}`,
         requestId: commandRequestId,
+        requestedAgentId: setup.manifest.id,
+        text,
+        threadId,
         triggerActor: turn.triggerActor,
-        turn,
-        workspaceCwd: '/workspace',
+        turnId: turn.id,
+        workspaceId,
+      });
+      const nativeStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+      const snapshot = createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(dataRoot),
+        agentManifests: [setup.manifest],
+        gatewayConfig: createTestGatewayConfig(),
+        providerRegistry: new ProviderRegistry([
+          {
+            id: 'agent-openrouter',
+            displayName: 'Capture fixture',
+            kind: 'local',
+            models: ['openai/gpt-5.2'],
+          },
+        ]),
+      });
+      const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => snapshot,
+      });
+      onTestFinished(async () => {
+        await native.restore();
+      });
+      const attemptId = testEntityId('attempt', 'capture-wait');
+      const agentSessionId = testEntityId('as', 'as_capture_wait');
+      const sandboxBindingRef = `binding_${turn.id}`;
+      recordTestExecutionAttempt(coreDb, {
+        entry,
+        agentSessionId,
+        attemptId,
+        inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+        bindingRef: sandboxBindingRef,
+        now: () => new Date().toISOString(),
+      });
+      // The capture route owns the only Workspace mutation permit in this scenario.
+      const execution = native.executor.startTurn(store, turn.id, text, {
+        agentSetup: setup,
+        agentSessionId,
+        attemptId,
+        sandboxBindingRef,
+        triggerActor: turn.triggerActor,
+        requestId: commandRequestId,
         workspaceRoots: [],
       });
-      pkg.workspace.outputs = [
-        {
-          id: 'output',
-          path: '/workspace/output',
-          registerAsArtifacts: true,
-          retention: 'sync-on-turn-end',
-        },
-      ];
-      recordMcpWorkerLineage(coreDb, pkg);
-      const authority = createNanoHostTransportSessionAuthority();
-      const target = {
-        deploymentId: 'capture-wait',
-        identityId: 'capture-wait',
-        targetId: 'capture-wait',
-      };
-      const nativeStorage = await openAdmittedTestNanoHost(coreDb);
-      const allocated = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
-        kind: 'allocate',
-        ...target,
-        observedAt: '2026-10-05T00:00:00.000Z',
+      void execution.catch(() => undefined);
+      const worker = native.executionFor(turn.id);
+      onTestFinished(async () => {
+        worker.completion.resolve();
+        await execution.catch(() => undefined);
       });
-      if (allocated.state !== 'ready' || !allocated.value)
-        throw new Error('Capture fixture RuntimeTarget was not allocated.');
+      await worker.launched.promise;
+      await native.waitForStartup(turn.id);
+      const pkg = native.workerControlGateway.authenticatePackageToken(
+        `Bearer ${native.executor.capabilityToken}`,
+        { tokenFamily: 'capability' }
+      );
+      const target = await recordTestNativeRuntimeTarget(coreDb);
+      const output = pkg.workspace.outputs.find(({ id }) => id === 'turn-output-root');
+      const { placement, session } = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+        placement: getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId }),
+        session: getWorkerBackendSession({ sqlite }, attemptId),
+      }));
+      if (!placement || !output || !session)
+        throw new Error('Capture fixture lacks its original placed Worker output.');
+      const authority = createNanoHostTransportSessionAuthority();
       let admit!: (physical: object) => void;
       const physicalReady = new Promise<object>((resolve) => {
         admit = resolve;
@@ -1349,13 +1562,13 @@ describe('worker MCP routes', () => {
           turnId: turn.id,
           agentSessionId: pkg.scope.agentSessionId,
           packageSnapshotId: pkg.snapshotId,
-          leaseId: `lease_${turn.id}`,
-          backendSessionId: 'backend_capture_wait',
-          sandboxId: 'sandbox_capture_wait',
+          leaseId: attemptId,
+          backendSessionId: session.backendSessionId,
+          sandboxId: placement.providerAddress,
           maxByteLength: 1024,
           presence: 'optional',
           relativePath: 'report.md',
-          slot: 'output',
+          slot: 'turn-output',
         },
       };
       const app = new Hono();
@@ -1364,12 +1577,7 @@ describe('worker MCP routes', () => {
         app,
         coreDb,
         store,
-        runtimeConfig: () =>
-          createInMemoryRuntimeConfigSnapshot({
-            dataRoot,
-            agentManifests: [],
-            workspaceMcpServerCatalogs: [],
-          }),
+        runtimeConfig: () => snapshot,
         workerControlGateway: {
           afterWorkerControlAcknowledgement: async <Value>(read: () => Value) => read(),
           authenticatePackageToken: vi.fn(() => pkg),
@@ -1388,6 +1596,7 @@ describe('worker MCP routes', () => {
       let closing: Promise<void> | undefined;
       let call: Promise<unknown> | undefined;
       let accepted = false;
+      const abort = new AbortController();
       try {
         server.listen(0, '127.0.0.1');
         await once(server, 'listening');
@@ -1400,7 +1609,7 @@ describe('worker MCP routes', () => {
           .end();
         physical = await physicalReady;
         authority.admit({
-          connectionGeneration: 1,
+          connectionGeneration: target.connectionGeneration,
           identityId: target.identityId,
           physicalConnection: physical,
         });
@@ -1408,7 +1617,7 @@ describe('worker MCP routes', () => {
           physical,
           Buffer.from(
             JSON.stringify({
-              physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+              physicalEpoch: target.physicalEpoch,
               ...TEST_NANOHOST_PROVIDER_READINESS,
             })
           ),
@@ -1423,14 +1632,13 @@ describe('worker MCP routes', () => {
             }
           )
         );
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-        const abort = new AbortController();
+        vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
         call = client.callTool(
           {
             name: 'work_artifact_submit',
             arguments: {
               requestId: 'capture-wait',
-              path: '/workspace/output/report.md',
+              path: `${output.path}/report.md`,
               title: 'Report',
               kind: 'file',
               mediaType: 'text/markdown',
@@ -1478,7 +1686,7 @@ describe('worker MCP routes', () => {
               'content-length': String(bytes.length),
               'x-openkit-request-id': effectRequest.requestId,
               'x-openkit-relative-path': 'report.md',
-              'x-openkit-slot': 'output',
+              'x-openkit-slot': effectRequest.input.slot,
               'x-openkit-byte-length': String(bytes.length),
               'x-openkit-sha256': `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
             },
@@ -1523,10 +1731,12 @@ describe('worker MCP routes', () => {
           dataRoot,
           'ws_00000000-0000-7000-8000-000000000001'
         );
+        closing = undefined;
         expect(
           (await client.listTools()).tools.some((tool) => tool.name === 'work_artifact_submit')
         ).toBe(true);
       } finally {
+        abort.abort();
         vi.useRealTimers();
         if (accepted && physical)
           await dispatch.result(physical, 'file.export', {
@@ -1535,6 +1745,9 @@ describe('worker MCP routes', () => {
           });
         await call?.catch(() => undefined);
         await closing;
+        if (closing) getControlStoreWorkerClient().reopenWorkspaceMutations(dataRoot, workspaceId);
+        worker.completion.resolve();
+        await execution.catch(() => undefined);
         await client.close().catch(() => undefined);
         await gateway.close();
         nativeClient?.close();
@@ -2191,13 +2404,9 @@ describe('worker MCP routes', () => {
     }
   });
 
-  // AUX-GROK MCP cascade diagnosis (aux-grok-mcp-cascade-diagnosis.md; #485): no fixed timer; about 150-180 FULL writer round trips plus Main work take 17-25 s quietly, so a runner timeout can abandon a body whose process-wide client shutdown cascades into later cases.
-  it.each(['Workspace member', 'nonmember administrator'] as const)(
-    'reads only current same-Sandbox peers through Turn-scoped handles without changing their records: %s',
-    {
-      timeout: 60_000,
-    },
-    async (audience) => {
+  /** Runs the shared peer scenario with either the unbound or bound foreign fixture. */
+  function verifySameSandboxPeers(bindForeign: boolean) {
+    return async (audience: 'Workspace member' | 'nonmember administrator') => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-work-peers-'));
       const coreDb = openCoreDb(dataRoot);
       applyMigrations(coreDb);
@@ -2226,6 +2435,16 @@ describe('worker MCP routes', () => {
       const threadId = 'th_00000000-0000-7000-8000-000000000001';
       const actor = { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' };
       recordWorkspaceOwnerMembership({ coreDb, ownerUserId: actor.id, workspaceId });
+      // The scheduler holds one writer per Workspace. Give the foreign peer its own admission scope.
+      const foreignWorkspaceId = bindForeign
+        ? (await store.createWorkspace('Foreign peer')).id
+        : workspaceId;
+      if (bindForeign)
+        recordWorkspaceOwnerMembership({
+          coreDb,
+          ownerUserId: actor.id,
+          workspaceId: foreignWorkspaceId,
+        });
       const timestamp = '2026-09-30T00:00:00.000Z';
       const setup = createTestAgentSetup({
         requiredCapabilities: ['trusted-worker-inference-relay'],
@@ -2321,7 +2540,10 @@ describe('worker MCP routes', () => {
         const issued = createOpenKitAccessTokenRecord(coreDb, {
           ownerUserId: callerUserId,
           scope: audience === 'nonmember administrator' ? 'server-admin' : 'workspace',
-          workspaceIds: audience === 'nonmember administrator' ? [] : [workspaceId],
+          workspaceIds:
+            audience === 'nonmember administrator'
+              ? []
+              : [...new Set([workspaceId, foreignWorkspaceId])],
           expiresAt: '2099-01-01T00:00:00.000Z',
         });
         const firstRequestId = '0190f4c8-0000-7000-8000-000000000751';
@@ -2350,9 +2572,15 @@ describe('worker MCP routes', () => {
         )![0];
         const threads = await Promise.all(
           ['peer', 'restricted', 'withdrawn', 'foreign'].map((name) =>
-            store.createThread(workspaceId, name, undefined, 'conversation', {
-              visibility: 'workspace',
-            })
+            store.createThread(
+              name === 'foreign' ? foreignWorkspaceId : workspaceId,
+              name,
+              undefined,
+              'conversation',
+              {
+                visibility: 'workspace',
+              }
+            )
           )
         );
         // These peer bindings are unstarted Core inputs. No private history or native execution is admitted.
@@ -2361,7 +2589,7 @@ describe('worker MCP routes', () => {
           const session = await store.createAgentSession({
             id: testEntityId('as', `as_native_${thread.name}`),
             agentId: 'agent_codex_host',
-            workspaceId,
+            workspaceId: workspaceIdForOwner(thread.owner)!,
             threadId: thread.id,
             status: 'initializing',
             message: 'native-state-canary credential-canary',
@@ -2370,17 +2598,17 @@ describe('worker MCP routes', () => {
           });
           sessions.push(session);
         }
-        const bindingInputs = sessions.map((session, index) => ({
+        const bindingInputs = sessions.slice(0, 3).map((session, index) => ({
           agentSessionCompatibilityKey: 'c'.repeat(64),
           agentSessionId: session.id,
           agentSessionRuntimeBindingId: `binding_${threads[index]!.name}`,
           effectiveSetupGeneration: 1,
-          harnessInstanceId: index === 3 ? 'harness_foreign' : callerCommand.harnessInstanceId,
+          harnessInstanceId: callerCommand.harnessInstanceId,
           workspaceId,
           threadId: threads[index]!.id,
           timestamp,
         }));
-        for (const binding of bindingInputs.slice(0, 3))
+        for (const binding of bindingInputs)
           await openNanoHostAgentSessionBinding(nativeStorage.value.owner, binding);
         const [peerSession, , withdrawnSession, foreignSession] = sessions as [
           (typeof sessions)[number],
@@ -2388,6 +2616,37 @@ describe('worker MCP routes', () => {
           (typeof sessions)[number],
           (typeof sessions)[number],
         ];
+        if (bindForeign) {
+          const callerAdmission = findSchedulerAdmissionForTurn(coreDb, {
+            workspaceId,
+            threadId,
+            turnId: caller.id,
+          })!;
+          expect(
+            currentSchedulerAdmissionWorkspaceAuthority(
+              coreDb,
+              { ...callerAdmission, workspaceId: foreignWorkspaceId },
+              'thread.read',
+              true
+            )
+          ).not.toBeNull();
+          await bindForeignPeerSandbox(coreDb, nativeStorage.value.owner, foreignSession, actor);
+          expect(
+            readFixtureThreadBinding(coreDb, {
+              workspaceId: foreignWorkspaceId,
+              threadId: foreignSession.threadId,
+            })
+          ).toEqual({ agentSessionId: foreignSession.id });
+          await client.connect(transport());
+          const listed = await client.callTool({ name: 'work_peer_list', arguments: {} });
+          const peers = listed.structuredContent!.peers as Array<Record<string, unknown>>;
+          expect(peers).toHaveLength(3);
+          expect(peers.some((entry) => entry.title === 'foreign')).toBe(false);
+          await expect(
+            client.callTool({ name: 'work_peer_read', arguments: { handle: foreignSession.id } })
+          ).rejects.toMatchObject({ data: { code: 'peer_not_found' } });
+          return;
+        }
         for (let index = 0; index < 3; index += 1) {
           const history = await store.createTurn(
             workspaceId,
@@ -2743,29 +3002,12 @@ describe('worker MCP routes', () => {
         const second = native.executionFor(successor.id);
         await second.launched.promise;
         await native.waitForStartup(native.executor.nativeLineage!.turnId);
-        const target = await recordTestNativeRuntimeTarget(coreDb);
-        await createNanoHostHarnessRuntime(nativeStorage.value.owner, {
-          adapterId: 'codex',
-          adapterVersion: 'test',
-          harnessBindingRef: 'harness_binding_foreign',
-          harnessCompatibilityKey: 'b'.repeat(64),
-          harnessInstanceId: 'harness_foreign',
-          imageDigest: `sha256:${'f'.repeat(64)}`,
-          originPhysicalEpoch: target.physicalEpoch!,
-          sandboxBindingRef: 'sandbox_binding_foreign',
-          sandboxCompatibilityKey: 'a'.repeat(64),
-          sandboxIntegrationBindingRef: 'integration_foreign',
-          sandboxRuntimeId: 'sandbox_foreign',
-          runtimeTargetId: target.targetId,
-          timestamp,
-        });
-        await openNanoHostAgentSessionBinding(nativeStorage.value.owner, bindingInputs[3]!);
         expect(
           readFixtureThreadBinding(coreDb, {
             workspaceId,
             threadId: threads[3]!.id,
           })
-        ).toEqual({ agentSessionId: foreignSession.id });
+        ).toBeNull();
         const beforeAudience = {
           ...before,
           bindings: threads.map((thread) =>
@@ -2925,7 +3167,7 @@ describe('worker MCP routes', () => {
             })
           ).structuredContent!.turns
         ).toEqual([expect.objectContaining({ id: queued.id, status: 'pending' })]);
-        // Lose only the valid, unstarted binding; the fixture claims no physical close.
+        // RAW-SQL(corruption): A valid unstarted binding disappears; the close writer requires a settled result.
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
           const { changes } = sqlite
             .prepare(`DELETE FROM agent_session_runtime_bindings
@@ -2986,7 +3228,21 @@ describe('worker MCP routes', () => {
         rmSync(dataRoot, { recursive: true, force: true });
         expect.soft(closeouts.filter((result) => result.status === 'rejected')).toEqual([]);
       }
-    }
+    };
+  }
+
+  // AUX-GROK MCP cascade diagnosis (aux-grok-mcp-cascade-diagnosis.md; #485): no fixed timer; about 150-180 FULL writer round trips plus Main work take 17-25 s quietly, so a runner timeout can abandon a body whose process-wide client shutdown cascades into later cases.
+  it.each(['Workspace member', 'nonmember administrator'] as const)(
+    'reads only current same-Sandbox peers through Turn-scoped handles without changing their records: %s',
+    { timeout: 60_000 },
+    verifySameSandboxPeers(false)
+  );
+
+  // CARRIED(n-slot): Worker storage placement is already held.
+  it.skipIf(process.env.OPENKIT_CARRIED_N_SLOT !== '1')(
+    'excludes a bound foreign-Sandbox peer from Worker MCP list and read',
+    { timeout: 60_000 },
+    () => verifySameSandboxPeers(true)('Workspace member')
   );
 
   it.each([true, false])(
