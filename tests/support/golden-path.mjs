@@ -49,11 +49,44 @@ function validate() {
 }
 
 /** Capture process output through the existing release redaction owner. */
-async function command(name, executable, args, options = {}) {
-  const result = await execute(executable, args, { timeout: 180_000, ...options });
-  await save(path.join(evidence, `${name}.json`), result, secrets, false);
+async function command(name, executable, args, { readAttempt, ...options } = {}) {
+  let result;
+  try {
+    result = await execute(executable, args, { timeout: 180_000, ...options });
+  } catch (error) {
+    if (readAttempt && ['EAGAIN', 'EBUSY', 'ETIMEDOUT'].includes(error.code))
+      throw new GoldenObservationUnknown(
+        'transport_unknown',
+        `${name}: read process unavailable`,
+        error
+      );
+    throw error;
+  }
+  const suffix = readAttempt > 1 ? `-attempt-${readAttempt}` : '';
+  await save(path.join(evidence, `${name}${suffix}.json`), result, secrets, false);
+  // Retry transport loss and owner contention only for the explicitly read-only probes.
+  if (
+    readAttempt &&
+    result.exitCode !== 0 &&
+    (result.timedOut ||
+      result.signal ||
+      /SQLITE_BUSY|SQLITE_LOCKED|database is locked|cannot connect to the Docker daemon|connection (?:reset|refused)|container .* is (?:restarting|not running)|unexpected EOF/i.test(
+        result.stderr
+      ))
+  )
+    throw new GoldenObservationUnknown('transport_unknown', `${name}: read process unavailable`);
   assert.equal(result.exitCode, 0, `${name} failed; inspect its redacted diagnostic`);
   return result.stdout;
+}
+
+/** Observe the same read-only command under its original process deadline. */
+function observeCommand(name, executable, args) {
+  return retryObservation(
+    name,
+    (timeout, readAttempt) => command(name, executable, args, { timeout, readAttempt }),
+    Date.now() + 180_000,
+    'nanohost_observation_unknown'
+  );
 }
 
 /** Observe the filesystems the running NanoHost sees, including their available bytes. */
@@ -237,13 +270,31 @@ class GoldenObservationUnknown extends Error {
   }
 }
 
-/** Invokes one logical JSON operation and retains its public response. */
-async function operation(id, input = {}, retain = true, { signal, retryCapture = true } = {}) {
-  const evidenceNumber = retain ? ++calls : null;
+// These POST-shaped operations read existing facts and never initiate work.
+const boundedPublicReads = new Map([
+  ['thread.items', 'turn_observation_unknown'],
+  ['artifact.read', 'artifact_observation_unknown'],
+  ['worker-environment.list', 'worker_environment_observation_unknown'],
+  ['nanohost.runtime-target', 'nanohost_readiness_unknown'],
+]);
+
+/** Apply the bounded read policy to shared public evidence reads without retrying mutations. */
+async function operation(id, input = {}, retain = true, options) {
+  const outcomeCode = boundedPublicReads.get(id);
+  return outcomeCode
+    ? observeRead(id, input, Date.now() + 120_000, outcomeCode, retain)
+    : requestOperation(id, input, retain, options);
+}
+
+/** Invoke one JSON operation and retain its public response or uncertain admission. */
+async function requestOperation(id, input, retain, { signal, retryCapture = true } = {}) {
+  const evidencePath = retain ? path.join(evidence, `${++calls}-${id}.json`) : null;
+  const evidenceNumber = retain ? calls : null;
+  const singleStart = id === 'turn.start' && !retryCapture;
   const url = `${appOrigin}/api/app/operations/${id}`;
   const request = {
     method: 'POST',
-    ...(id === 'task.steer' || (id === 'turn.start' && !retryCapture) ? { redirect: 'error' } : {}),
+    ...(id === 'task.steer' || singleStart ? { redirect: 'error' } : {}),
     signal: signal ?? AbortSignal.timeout(id === 'worker-environment.prepare' ? 900_000 : 120_000),
     headers: {
       'content-type': 'application/json',
@@ -262,23 +313,26 @@ async function operation(id, input = {}, retain = true, { signal, retryCapture =
     data = await response.json();
   } catch (error) {
     // Infra: distinguish an absent or non-JSON observation from a valid product refusal.
-    if (!['turn.read', 'thread.items', 'task.steer', 'nanohost.runtime-target'].includes(id))
-      throw error;
+    if (!signal && id !== 'task.steer' && !singleStart) throw error;
     if (response && !response.ok && error instanceof SyntaxError) data = null;
-    else if (request.signal.aborted || error instanceof TypeError || error instanceof SyntaxError)
-      throw new GoldenObservationUnknown(
-        'transport_unknown',
-        `${id}: no usable HTTP response`,
-        error
-      );
-    else throw error;
+    else if (request.signal.aborted || error instanceof TypeError || error instanceof SyntaxError) {
+      // A lost single-shot admission reply cannot prove the Turn was never created.
+      const code = singleStart ? 'turn_admission_unknown' : 'transport_unknown';
+      if (singleStart && evidencePath)
+        await save(evidencePath, { input, status: response?.status ?? null, code }, secrets);
+      throw new GoldenObservationUnknown(code, `${id}: no usable HTTP response`, error);
+    } else throw error;
   }
-  if (retain)
-    await save(
-      path.join(evidence, `${evidenceNumber}-${id}.json`),
-      { input, status: response.status, data },
-      secrets
-    );
+  const admissionUnknown =
+    singleStart &&
+    (response.ok
+      ? typeof data?.id !== 'string' || !data.id
+      : !data?.code || transientHttpStatus(response.status) || response.status >= 500);
+  const code = admissionUnknown ? 'turn_admission_unknown' : undefined;
+  if (evidencePath)
+    await save(evidencePath, { input, status: response.status, data, code }, secrets);
+  if (admissionUnknown)
+    throw new GoldenObservationUnknown(code, `${id}: no definite admission outcome`);
   if (!response.ok)
     throw Object.assign(new Error(`${id}: HTTP ${response.status} (${data?.code ?? 'unknown'})`), {
       status: response.status,
@@ -684,23 +738,26 @@ function isTerminalTurn(value) {
   return ['completed', 'failed', 'cancelled', 'interrupted'].includes(value.status);
 }
 
-/** Identify transport loss and transient HTTP faults without treating product refusals as retryable. */
+/** Identify transient HTTP failure without treating product refusals as retryable. */
+function transientHttpStatus(status) {
+  return [408, 429, 502, 503, 504].includes(status);
+}
+
+/** Identify transport loss and transient HTTP faults for a safe observation. */
 function transientObservationFault(error) {
-  return (
-    error instanceof GoldenObservationUnknown || [408, 429, 502, 503, 504].includes(error.status)
-  );
+  return error instanceof GoldenObservationUnknown || transientHttpStatus(error.status);
 }
 
 /** Retry only the same read-only observation, at most twice, inside its original deadline. */
-async function observeRead(id, target, deadline, outcomeCode = 'turn_observation_unknown') {
+async function retryObservation(name, read, deadline, outcomeCode) {
   let lastFault;
   for (let attempt = 0; attempt < 3; attempt++) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     try {
-      return await operation(id, target, true, {
-        signal: AbortSignal.timeout(Math.min(remaining, 10_000)),
-      });
+      const result = await read(Math.min(remaining, 10_000), attempt + 1);
+      if (Date.now() < deadline) return result;
+      break;
     } catch (error) {
       if (!transientObservationFault(error)) throw error;
       lastFault = error;
@@ -708,7 +765,26 @@ async function observeRead(id, target, deadline, outcomeCode = 'turn_observation
       if (attempt < 2 && wait > 0) await delay(wait);
     }
   }
-  throw new GoldenObservationUnknown(outcomeCode, `${id} observation exhausted`, lastFault);
+  throw new GoldenObservationUnknown(outcomeCode, `${name} observation exhausted`, lastFault);
+}
+
+/** Read one addressed public record with one shared deadline across attempts. */
+function observeRead(
+  id,
+  target,
+  deadline,
+  outcomeCode = 'turn_observation_unknown',
+  retain = true
+) {
+  return retryObservation(
+    id,
+    (timeout) =>
+      requestOperation(id, target, retain, {
+        signal: AbortSignal.timeout(timeout),
+      }),
+    deadline,
+    outcomeCode
+  );
 }
 
 /** Create one provider gate and its public delivery evidence; it does not start a Turn. */
@@ -898,12 +974,40 @@ async function fileObservation(turn) {
     artifactId: reference.artifactId,
     artifactVersion: String(reference.artifactVersion),
   });
-  const response = await fetch(`${appOrigin}/api/app/operations/artifact.download?${query}`, {
-    headers: { authorization: `Bearer ${bearer}` },
-    signal: AbortSignal.timeout(120_000),
-  });
+  const { response, bytes } = await retryObservation(
+    'artifact.download',
+    async (timeout) => {
+      const signal = AbortSignal.timeout(timeout);
+      try {
+        const response = await fetch(`${appOrigin}/api/app/operations/artifact.download?${query}`, {
+          headers: { authorization: `Bearer ${bearer}` },
+          signal,
+        });
+        if (transientHttpStatus(response.status)) {
+          await response.body?.cancel();
+          throw new GoldenObservationUnknown(
+            'transport_unknown',
+            `artifact.download: HTTP ${response.status}`
+          );
+        }
+        return {
+          response,
+          bytes: response.status === 200 ? Buffer.from(await response.arrayBuffer()) : null,
+        };
+      } catch (error) {
+        if (signal.aborted || error instanceof TypeError)
+          throw new GoldenObservationUnknown(
+            'transport_unknown',
+            'Artifact download response lost',
+            error
+          );
+        throw error;
+      }
+    },
+    Date.now() + 120_000,
+    'artifact_observation_unknown'
+  );
   assert.equal(response.status, 200, 'The public Artifact download must succeed');
-  const bytes = Buffer.from(await response.arrayBuffer());
   await save(
     path.join(evidence, `${++calls}-artifact.download.json`),
     { artifactId: reference.artifactId, byteLength: bytes.length, text: bytes.toString('utf8') },
@@ -957,7 +1061,7 @@ try {
 }
 `;
   return JSON.parse(
-    await command(`${label}-claims`, 'docker', [
+    await observeCommand(`${label}-claims`, 'docker', [
       'exec',
       'golden-path-app',
       'node',
@@ -1128,7 +1232,7 @@ function verifyW2Handoffs(stdout) {
 async function verifyW2Recovery(since, original) {
   const target = await operation('nanohost.runtime-target');
   const [claim] = await reconnectClaims('w2-after-release', original.claims[0].storageRef);
-  const transport = await command('w2-transport', 'docker', [
+  const transport = await observeCommand('w2-transport', 'docker', [
     'logs',
     '--since',
     since,
@@ -1595,6 +1699,54 @@ function checkW2Handoffs() {
   );
 }
 
+/** Require recovery of a final read and truthful evidence for one lost W2 admission reply. */
+async function checkW2FaultPolicy() {
+  const realFetch = globalThis.fetch;
+  const request = {
+    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    threadId: 'th_00000000-0000-7000-8000-000000000002',
+    requestId: randomUUID(),
+    input: 'W2 single-shot admission fixture',
+  };
+  const ready = { ready: true, freshEmpty: true, predecessorFenced: true, connectionGeneration: 8 };
+  let reads = 0;
+  let posts = 0;
+  globalThis.fetch = async (url, init) => {
+    const operationId = new URL(url).pathname.split('/').at(-1);
+    if (operationId === 'nanohost.runtime-target') {
+      return ++reads === 1
+        ? new Response('temporarily unavailable', { status: 503 })
+        : Response.json(ready);
+    }
+    assert.equal(operationId, 'turn.start');
+    assert.equal(init.redirect, 'error');
+    assert.deepEqual(JSON.parse(init.body), request);
+    posts++;
+    throw new TypeError('fixture lost the admitted W2 reply');
+  };
+  try {
+    assert.deepEqual(await operation('nanohost.runtime-target'), ready);
+    assert.equal(reads, 2, 'Read the healthy W2 target after the transient failure');
+    const resultPath = path.join(evidence, `${calls + 1}-turn.start.json`);
+    const code = 'turn_admission_unknown';
+    await assert.rejects(operation('turn.start', request, true, { retryCapture: false }), {
+      name: 'GoldenObservationUnknown',
+      code,
+    });
+    assert.equal(posts, 1, 'Never repeat W2 after a lost admission reply');
+    assert.deepEqual(JSON.parse(await fs.readFile(resultPath, 'utf8')), {
+      input: request,
+      status: null,
+      code,
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  console.log(
+    'W2 fault policy self-check PASS: one transient final read and one lost admission reply'
+  );
+}
+
 /** Keep the same-Epoch verdict sensitive to an unjustified release even if the Host still holds bytes. */
 function checkReconnectObservation() {
   const storageRef = 'wst_fixture';
@@ -1942,6 +2094,7 @@ async function selfCheck() {
 const mode = process.argv[2];
 if (mode === 'self-check') {
   checkW2Handoffs();
+  await checkW2FaultPolicy();
   checkReconnectObservation();
   await checkReconnectReadiness();
   await checkTurnCaptureRetry();
