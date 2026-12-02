@@ -135,10 +135,10 @@ if (process.platform === 'linux') {
 }
 
 if (process.platform === 'linux') {
-  test('NanoHost installer retains the stock stepped restart policy without service effects', () => {
+  test('NanoHost installer retains the stock fixed-delay restart policy without service effects', () => {
     const fixture = makeBundle();
     try {
-      const stage = join(fixture.root, 'backoff-stage');
+      const stage = join(fixture.root, 'stock-restart-stage');
       const marker = join(fixture.root, 'systemctl-called');
       const result = runInstaller(fixture.bundle, stage, marker);
       assert.equal(result.status, 0, result.stderr);
@@ -164,8 +164,6 @@ if (process.platform === 'linux') {
         ExecStart: '/usr/lib/openkit/nanohost',
         Restart: 'always',
         RestartSec: '5s',
-        RestartSteps: '5',
-        RestartMaxDelaySec: '5min',
         RestartPreventExitStatus: '78',
         KillMode: 'control-group',
       })) {
@@ -174,6 +172,10 @@ if (process.platform === 'linux') {
           [{ section: '[Service]', key, value }],
           key
         );
+      }
+      for (const key of ['RestartSteps', 'RestartMaxDelaySec']) {
+        const present = assignments.some((row) => row.key === key);
+        assert.equal(present, false, key);
       }
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
