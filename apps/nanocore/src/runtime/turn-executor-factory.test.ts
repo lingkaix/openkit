@@ -2947,7 +2947,11 @@ async function observeOriginalCreateReservation(
       ).toEqual({
         lifecycle_state: 'open',
         health_state: 'ready',
-        drain_state: 'accepting',
+        // Once the Create result is journaled, the failure drains admission without releasing the placement.
+        drain_state:
+          postActivationTransportError || postActivationContradictoryNativeId
+            ? 'draining'
+            : 'accepting',
         cleanup_state: 'clean',
       });
       expect(
@@ -31931,6 +31935,49 @@ describe('inert initial private Login exchange through the concrete backend sess
               }
               return wire;
             });
+          // Keep physical admission and private Login real. Only the outside Create result is modeled.
+          const target = await recordTestNativeRuntimeTarget(coreDb);
+          server.listen(0, '127.0.0.1');
+          await once(server, 'listening');
+          const address = server.address();
+          if (!address || typeof address === 'string') throw new Error('H2 address is absent.');
+          client = connectHttp2(`http://127.0.0.1:${address.port}`);
+          const stream = client.request({ ':method': 'POST', ':path': '/' });
+          const ended = once(stream, 'end');
+          stream.resume();
+          stream.end();
+          const physical = await connected.promise;
+          await ended;
+          authority.admit({ identityId: target.identityId,
+            connectionGeneration: target.connectionGeneration, physicalConnection: physical });
+          if (!dispatch.readiness) throw new Error('Actual provider readiness is unavailable.');
+          await dispatch.readiness(
+            physical,
+            factoryLoginProviderReadiness(target.physicalEpoch),
+            admittedReadinessTarget({
+              coreDb,
+              targetId: target.targetId,
+              deploymentId: target.deploymentId,
+              identityId: target.identityId,
+            })
+          );
+          const peerEffect = dispatch.effect.bind(dispatch);
+          dispatch.effect = async (connectionOrRequest, carriedRequest) => {
+            const request = carriedRequest ?? (connectionOrRequest as NanoHostSessionEffectRequest);
+            const result = await peerEffect(connectionOrRequest, carriedRequest);
+            if (request.kind !== 'sandbox.create') return result;
+            const placement = request.input.placement as { providerAddress?: unknown } | undefined;
+            if (typeof placement?.providerAddress !== 'string' || !request.consumeResult)
+              throw new Error('Sandbox Create lacks its original result carriage.');
+            const created = {
+              ...(result as Record<string, unknown>),
+              sandboxId: placement.providerAddress,
+              state: placement.providerAddress,
+              providerNativeId: `fixture-native-${request.requestId}`,
+            };
+            await request.consumeResult(created, { connectionGeneration: target.connectionGeneration });
+            return created;
+          };
           // Observe the actual public Scheduler return; the original pending start stays held.
           const schedulerDispatch = alternate
             ? vi.spyOn(schedulerOwners, 'runSchedulerDispatchLoop')
@@ -32067,32 +32114,8 @@ describe('inert initial private Login exchange through the concrete backend sess
             if (ending === 'product-login-alternate-acknowledgement') {
               // All original held-start/material-free checks above run before this continuation.
               await cold.bindNativePolicyPublication(coreDb);
-              const target = await recordTestNativeRuntimeTarget(coreDb);
-              server.listen(0, '127.0.0.1');
-              await once(server, 'listening');
-              const address = server.address();
-              if (!address || typeof address === 'string') throw new Error('H2 address is absent.');
-              client = connectHttp2(`http://127.0.0.1:${address.port}`);
-              const stream = client.request({ ':method': 'POST', ':path': '/' });
-              const ended = once(stream, 'end');
-              stream.resume();
-              stream.end();
-              const physical = await connected.promise;
-              await ended;
-              authority.admit({ identityId: target.identityId,
-                connectionGeneration: target.connectionGeneration, physicalConnection: physical });
-              if (!dispatch.readiness || !dispatch.harnessLogin || !prepareAlternateRefresh)
+              if (!dispatch.harnessLogin || !prepareAlternateRefresh)
                 throw new Error('The actual private Login path is unavailable.');
-              await dispatch.readiness(
-                physical,
-                factoryLoginProviderReadiness(target.physicalEpoch),
-                admittedReadinessTarget({
-                  coreDb,
-                  targetId: target.targetId,
-                  deploymentId: target.deploymentId,
-                  identityId: target.identityId,
-                })
-              );
               const authenticated = HarnessLoginContextSchema.parse({
                 workspaceId: wire.body.workspaceId, threadId: wire.body.threadId,
                 agentSessionId: wire.body.agentSessionId,

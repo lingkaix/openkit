@@ -21,13 +21,20 @@ import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
+import {
+  admitTestNativeEnvironment,
+  recordTestNativeRuntimeTarget,
+} from '../test-support/native-environment.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -38,7 +45,7 @@ import { commandInputHash } from './idempotent-command.js';
 import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
-} from './nanohost-harness-records.js';
+} from './nanohost-harness.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
   upsertNanoHostRuntimeTarget,
@@ -61,6 +68,15 @@ import {
   hasWorkerCheckpointNeverSubmittedProof,
   resolveInterruptedWorkerRetryDecision,
 } from './worker-recovery.js';
+import {
+  getWorkerStoragePlacement,
+  projectWorkerStorageResult,
+} from './worker-storage-binding-records.js';
+import {
+  type AdmittedWorkerStorageAttachment,
+  activateWorkerStorageAttachment,
+  createAndReserveWorkerStorageAttachment,
+} from './worker-storage-bindings.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 import type { RunWorkerTurnLoopInput, WorkerTurnLoopStartWorkerInput } from './worker-turn-loop.js';
 import { runWorkerTurnLoop } from './worker-turn-loop.js';
@@ -1530,6 +1546,146 @@ function cancelledLoopInput(
   };
 }
 
+/** Publishes a real Native session for a different Turn before injecting a conflicting Turn link. */
+async function publishSessionForCancelledPreparationProbe(coreDb: CoreDb) {
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const threadId = 'th_00000000-0000-7000-8000-000000000001';
+  const userId = 'usr_00000000-0000-7000-8000-000000000001';
+  const agentSessionId = 'as_00000000-0000-7c9b-868b-c8bf0628ce98';
+  const target = await recordTestNativeRuntimeTarget(coreDb);
+  if (!target.physicalEpoch) throw new Error('Native fixture requires an admitted physical Epoch.');
+  const {
+    value: { owner },
+  } = await openAdmittedTestNanoHost(coreDb);
+  const entry = await createTestQueueEntry(coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: 'queue-session-conflict-setup',
+    turnId: testEntityId('tu', 'session-conflict-setup'),
+    workspaceId,
+    threadId,
+    text: 'Prepare the original Native session.',
+    triggerActor: { kind: 'user', id: userId },
+    requestedAgentId: createTestAgentSetup().manifest.id,
+  });
+  const { attemptId } = attempts.createSchedulerExecutionAttempt(coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  const projection = {
+    sandboxBindingRef: 'sandbox-binding',
+    sandboxIntegrationBindingRef: 'integration-binding',
+    sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
+    imageDigest: `sha256:${'f'.repeat(64)}`,
+    environmentClass: 'shared-worker',
+    maxOpenSessions: 2,
+    maxHarnesses: 2,
+    maxActiveTurns: 1,
+  };
+  const authorizeContributor = () => true;
+  const attachment = {
+    attemptId,
+    target,
+    read: owner.read,
+    write: owner.writeStorageAttachment,
+    authorizeContributor,
+    isCurrentAttempt: () =>
+      attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+    placement: {
+      createOperationId: 'session-conflict-create',
+      createPayloadDigest: commandInputHash({ attemptId }),
+      createPrincipalRef: userId,
+      createDeadline: new Date(Date.now() + 60_000).toISOString(),
+      providerGatewayRef: 'fixture-gateway',
+      providerWorkspace: 'fixture-provider-workspace',
+      providerMappingVersion: 1,
+      providerRequestUuid: null,
+      projection,
+    },
+  } satisfies AdmittedWorkerStorageAttachment;
+  const reserved = await createAndReserveWorkerStorageAttachment(
+    coreDb,
+    {
+      agentSessionId,
+      authorizeContributor,
+      deploymentId: target.deploymentId,
+      layout: {
+        family: 'openkit-worker',
+        version: '1',
+        gid: 1000,
+        uid: 1000,
+        workingDirectory: '/tmp/openkit-bootstrap',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({ target })),
+      },
+      purpose: 'work',
+      responsibleUserId: userId,
+      runtimeTargetId: target.targetId,
+      threadId,
+      workspaceId,
+    },
+    attachment
+  );
+  const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+  );
+  if (!original) throw new Error('Native fixture is missing its original placement.');
+  const storage = projectWorkerStorageResult(reserved);
+  // Model the peer's Create acknowledgement; the Native writer validates the original placement.
+  await activateWorkerStorageAttachment(
+    coreDb,
+    {
+      storageRef: reserved.storageRef,
+      attachmentGeneration: reserved.attachmentGeneration,
+      expectedRevision: reserved.revision,
+      sandboxBindingRef: projection.sandboxBindingRef,
+      targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+      createSuccess: {
+        original,
+        connectionGeneration: target.connectionGeneration,
+        result: {
+          sandboxId: original.providerAddress,
+          state: original.providerAddress,
+          providerNativeId: 'session-conflict-native-id',
+          storage: {
+            ...storage,
+            targets: storage.targets.map((target) => ({ ...target, initialized: true })),
+          },
+        },
+      },
+    },
+    attachment
+  );
+  const harnessInstanceId = 'harness';
+  const timestamp = new Date().toISOString();
+  await createNanoHostHarnessRuntime(owner, {
+    sandboxBindingRef: projection.sandboxBindingRef,
+    sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
+    sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
+    imageDigest: projection.imageDigest,
+    adapterId: 'codex',
+    adapterVersion: '0.153.4',
+    harnessBindingRef: 'harness-binding',
+    harnessCompatibilityKey: 'd'.repeat(64),
+    harnessInstanceId,
+    originPhysicalEpoch: original.originHostEpochId,
+    sandboxRuntimeId: original.sandboxRuntimeId,
+    runtimeTargetId: target.targetId,
+    timestamp,
+  });
+  const agentSessionRuntimeBindingId = 'as-binding';
+  await openNanoHostAgentSessionBinding(owner, {
+    agentSessionCompatibilityKey: 'b'.repeat(64),
+    agentSessionId,
+    agentSessionRuntimeBindingId,
+    effectiveSetupGeneration: 1,
+    harnessInstanceId,
+    threadId,
+    workspaceId,
+    timestamp,
+  });
+  return agentSessionRuntimeBindingId;
+}
+
 it.each([
   'lease',
   'turn',
@@ -1594,41 +1750,14 @@ it.each([
         );
       }
       if (kind === 'session') {
-        writeNanoHostFixture(coreDb, (owner) => {
-          owner.sqlite
-            .prepare(`INSERT INTO nanohost_runtime_targets (
-        target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-        ready, fresh_empty, physical_epoch, observed_at, slot_count
-      ) VALUES ('nanohost', 'identity', 'deployment', 1, 1, 1, 1, ?, ?, 1)`)
-            .run('e'.repeat(64), at);
-          createNanoHostHarnessRuntime(owner, {
-            adapterId: 'codex',
-            adapterVersion: '0.153.4',
-            harnessBindingRef: 'harness-binding',
-            harnessCompatibilityKey: 'd'.repeat(64),
-            harnessInstanceId: 'harness',
-            imageDigest: `sha256:${'f'.repeat(64)}`,
-            originPhysicalEpoch: testEntityId('hepoch', 'epoch-e'),
-            sandboxBindingRef: 'sandbox-binding',
-            sandboxCompatibilityKey: 'a'.repeat(64),
-            sandboxIntegrationBindingRef: 'integration-binding',
-            sandboxRuntimeId: 'sandbox',
-            runtimeTargetId: 'nanohost',
-            timestamp: at,
-          });
-          openNanoHostAgentSessionBinding(owner, {
-            agentSessionCompatibilityKey: 'b'.repeat(64),
-            agentSessionId: 'as_00000000-0000-7c9b-868b-c8bf0628ce98',
-            agentSessionRuntimeBindingId: 'as-binding',
-            effectiveSetupGeneration: 1,
-            harnessInstanceId: 'harness',
-            threadId: 'th_00000000-0000-7000-8000-000000000001',
-            timestamp: at,
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          });
-          owner.sqlite
-            .prepare('UPDATE agent_session_runtime_bindings SET current_turn_id=?')
-            .run('tu_00000000-0000-7952-9279-bc2b017e274b');
+        const bindingId = await publishSessionForCancelledPreparationProbe(coreDb);
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+          sqlite
+            .prepare(
+              // RAW-SQL(corruption): A Native session points to a cancelled Turn; the writer requires an admitted Turn.
+              'UPDATE agent_session_runtime_bindings SET current_turn_id = ? WHERE agent_session_runtime_binding_id = ?'
+            )
+            .run('tu_00000000-0000-7952-9279-bc2b017e274b', bindingId);
         });
       }
       if (kind === 'backend')
