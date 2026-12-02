@@ -28081,13 +28081,21 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   });
 
   it('rechecks contributor authority after the native storage reservation ACK', async () => {
-    const fixture = await prepareNonmemberAdminWorkerStorage('admin_revoked_after_storage_ack');
+    const label = 'admin_revoked_after_storage_ack';
+    const fixture = await prepareNonmemberAdminWorkerStorage(label);
+    const readOriginal = () => readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+      storageOwners.getWorkerStoragePlacement({ sqlite }, {
+        createAttemptId: testEntityId('attempt', `lease_${label}`),
+      })
+    );
+    let original: ReturnType<typeof readOriginal>;
     const createOwner = storageOwners.createAndReserveWorkerStorageAttachment;
     let reserved: Awaited<ReturnType<typeof createOwner>> | undefined;
     const create = vi
       .spyOn(storageOwners, 'createAndReserveWorkerStorageAttachment')
       .mockImplementation(async (...args) => {
         reserved = await createOwner(...args);
+        original = readOriginal();
         fixture.coreDb.sqlite
           .prepare(
             "UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ? WHERE token_id = ?"
@@ -28107,19 +28115,15 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         name: 'WorkerStorageBindingError',
       });
       expect(create).toHaveBeenCalledOnce();
-      expect(reserved).toBeDefined();
-      expect(readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: reserved!.storageRef }))).toEqual(
-        {
-          ...reserved,
-          currentAgentSessionId: null,
-          currentSandboxBindingRef: null,
-          currentThreadId: null,
-          currentWorkSlotRef: null,
-          revision: reserved!.revision + 1,
-          state: 'idle',
-          updatedAt: expect.any(String),
-        }
-      );
+      expect(reserved).toMatchObject({
+        state: 'reserved',
+        currentSandboxBindingRef: null,
+      });
+      expect(original!).toMatchObject({ providerNativeId: null, releaseProofRef: null });
+      expect(readOriginal()).toEqual(original!);
+      expect(readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef: reserved!.storageRef })
+      )).toEqual(reserved);
       expect(fixture.effects.map((effect) => effect.kind)).toEqual([
         'image.acquire',
         'image.inspect',
