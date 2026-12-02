@@ -8,15 +8,15 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { ControlHarnessLifecycleInputSchema } from '../storage/harness-lifecycle-codecs.js';
 import {
-  cloneWorkerStartRuntimeTarget,
+  cloneWorkerStartRuntimeTargetFault,
   closeWorkerStartBindingOwner,
   countWorkerStartBindings,
   countWorkerStartStorageParticipants,
   countWorkerStartUnreleasedPlacements,
   createWorkerStartBindingOwner,
   deleteWorkerStartBindingFault,
+  dispatchWorkerStartHarnessOperation,
   hasWorkerStartAgentSessionBinding,
-  holdWorkerStartQueuePublication,
   openWorkerStartBindingOwnerReader,
   openWorkerStartWorkspaceReader,
   readWorkerStartAgentSessionProduct,
@@ -31,20 +31,19 @@ import {
   withWorkerStartAgentSessionEnvironmentFault,
   withWorkerStartAgentSessionStorageFault,
   withWorkerStartAgentSessionThreadFault,
-  writeWorkerStartActiveTurnFixture,
   writeWorkerStartBindingPlacementFault,
   writeWorkerStartBindingSandboxFault,
   writeWorkerStartBindingWorkSlotFault,
-  writeWorkerStartHarnessDispatchedFixture,
-  writeWorkerStartHarnessFixture,
   writeWorkerStartNativeHandleDigestFault,
   writeWorkerStartNegativeReleaseProofFault,
-  writeWorkerStartProjectionLossFixture,
-  writeWorkerStartReleasedPlacementHistory,
+  writeWorkerStartProjectionLossFault,
+  writeWorkerStartQueuePublicationHoldFault,
+  writeWorkerStartReleasedPlacementHistoryFault,
 } from '../storage/test-support/worker-start-binding-witness.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { retainPreparedTestNanoHostSubmission } from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import {
   closeTestCoreDb,
@@ -55,7 +54,13 @@ import {
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { recordCoreHarnessConsumption } from './core-journal-records.js';
 import {
+  acceptSchedulerExecutionObservation,
+  closeSchedulerExecutionAttemptWithFence,
+  markSchedulerExecutionAttemptClosing,
+} from './execution-attempt-records.js';
+import {
   acknowledgeNanoHostHarnessResult,
+  createNanoHostHarnessRuntime,
   dispatchNanoHostHarnessOperation,
   inspectNanoHostIdleCloseConsumption,
   openNanoHostAgentSessionBinding,
@@ -68,6 +73,11 @@ import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
   upsertNanoHostRuntimeTarget,
 } from './nanohost-runtime-target-records.js';
+import {
+  markWorkerBackendWorkspaceHandoffComplete,
+  recordWorkerBackendSessionMaterializing,
+  transitionWorkerBackendSessionState,
+} from './worker-backend-session-records.js';
 import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
@@ -99,7 +109,7 @@ function reserveFixturePlacement(
   const epoch = testEntityId('hepoch', 'worker-start');
   if (suffix) {
     // Only the rollback-scoped fault needs a second target projection. Each target keeps one slot.
-    cloneWorkerStartRuntimeTarget(owner, 'target', target.targetId);
+    cloneWorkerStartRuntimeTargetFault(owner, 'target', target.targetId);
   } else {
     allocateNanoHostRuntimeTargetConnectionGeneration(owner, { ...target, observedAt: now });
     upsertNanoHostRuntimeTarget(owner, {
@@ -137,6 +147,16 @@ function reserveFixturePlacement(
     now,
     1
   );
+  const projection = {
+    sandboxBindingRef: `sandbox-binding${suffix}`,
+    sandboxIntegrationBindingRef: `integration-binding${suffix}`,
+    sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    environmentClass: 'worker',
+    maxOpenSessions: 2,
+    maxHarnesses: 2,
+    maxActiveTurns: 1,
+  };
   const { binding: storage } = transactWorkerStartBindingStorage(owner, () =>
     reserveWorkerStoragePlacement(owner, {
       kind: 'create-and-reserve',
@@ -163,24 +183,54 @@ function reserveFixturePlacement(
         providerWorkspace: 'original-workspace',
         providerMappingVersion: 1,
         providerRequestUuid: null,
-        projection: {
-          sandboxBindingRef: `sandbox-binding${suffix}`,
-          sandboxIntegrationBindingRef: `integration-binding${suffix}`,
-          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
-          imageDigest: `sha256:${'c'.repeat(64)}`,
-          environmentClass: 'worker',
-          maxOpenSessions: 2,
-          maxHarnesses: 2,
-          maxActiveTurns: 1,
-        },
+        projection,
       },
     })
   );
   const placement = getWorkerStoragePlacement(owner, { createAttemptId: attemptId })!;
-  return { storage, placement, workSlotRef: contributor.workSlotRef };
+  return { storage, placement, projection, workSlotRef: contributor.workSlotRef };
 }
 
-/** Uses the real A4 reservation owner; only this records owner's Harness projection is seeded locally. */
+/** Activates the exact reserved attachment through the storage writer, using its committed Create result. */
+function activateFixturePlacement(
+  owner: WorkerStartBindingOwner,
+  reserved: ReturnType<typeof reserveFixturePlacement>
+) {
+  const { storage, placement, projection } = reserved;
+  const targets = storage.targets
+    .filter(({ active }) => active)
+    .map((target) => ({ ...target, initialized: true }));
+  return activateWorkerStorageAttachment(owner, {
+    storageRef: storage.storageRef,
+    expectedRevision: storage.revision,
+    attachmentGeneration: placement.writerGeneration,
+    sandboxBindingRef: projection.sandboxBindingRef,
+    targets,
+    createSuccess: {
+      original: placement,
+      connectionGeneration: 1,
+      result: {
+        sandboxId: placement.providerAddress,
+        state: placement.providerAddress,
+        providerNativeId: `native:${placement.sandboxRuntimeId}`,
+        storage: {
+          storageRef: storage.storageRef,
+          attachmentGeneration: storage.attachmentGeneration,
+          layoutDigest: storage.layoutDigest,
+          scopeDigest: storage.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+    now,
+  });
+}
+
+/** Builds one serving fixture through the real reservation, activation, Harness creation, and binding writers. */
 function fixture(
   arg?: 'original' | 'successor' | { core: CoreDb; workspaceId: string; threadId: string }
 ) {
@@ -201,14 +251,30 @@ function fixture(
   const agentSessionId = allocateEntityId('as');
   const workspaceId = scope?.workspaceId ?? allocateEntityId('ws');
   const threadId = scope?.threadId ?? allocateEntityId('th');
-  const { storage, placement, workSlotRef } = reserveFixturePlacement(owner, {
+  const reserved = reserveFixturePlacement(owner, {
     workspaceId,
     threadId,
     agentSessionId,
   });
-  // A6's occupied materialization is not under test. This owner's metadata is not provider readiness or proof.
-  writeWorkerStartHarnessFixture(owner, {
-    sandboxRuntimeId: placement.sandboxRuntimeId,
+  const { placement, projection, workSlotRef } = reserved;
+  const storage = activateFixturePlacement(owner, reserved);
+  const activatedPlacement = getWorkerStoragePlacement(owner, {
+    createAttemptId: placement.createAttemptId,
+  })!;
+  createNanoHostHarnessRuntime(owner, {
+    maxActiveTurns: 1,
+    adapterId: 'pi',
+    adapterVersion: '1',
+    harnessBindingRef: 'harness-binding',
+    harnessInstanceId: 'harness',
+    harnessCompatibilityKey: 'd'.repeat(64),
+    imageDigest: projection.imageDigest,
+    originPhysicalEpoch: activatedPlacement.originHostEpochId,
+    runtimeTargetId: activatedPlacement.runtimeTargetId,
+    sandboxBindingRef: projection.sandboxBindingRef,
+    sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
+    sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
+    sandboxRuntimeId: activatedPlacement.sandboxRuntimeId,
     timestamp: now,
   });
   const openingSessionId = opening === 'original' ? agentSessionId : allocateEntityId('as');
@@ -240,24 +306,20 @@ function fixture(
     timestamp: now,
   };
   const prepared = prepareNanoHostHarnessOperation(core, input, owner);
-  return { core, owner, path, input: { ...input, prepared }, storage, placement };
+  return {
+    core,
+    owner,
+    path,
+    input: { ...input, prepared },
+    storage,
+    placement: activatedPlacement,
+    projection,
+  };
 }
 
 /** Admits a sibling slot without changing the Volume's first holder. */
-function admitSecondSlot(
-  { owner, input, storage, placement }: ReturnType<typeof fixture>,
-  threadId: string
-) {
-  const attached = activateWorkerStorageAttachment(owner, {
-    storageRef: storage.storageRef,
-    expectedRevision: storage.revision,
-    attachmentGeneration: placement.writerGeneration,
-    sandboxBindingRef: 'sandbox-binding',
-    targets: storage.targets
-      .filter(({ active }) => active)
-      .map((target) => ({ ...target, initialized: true })),
-    now,
-  });
+function admitSecondSlot({ owner, input, storage }: ReturnType<typeof fixture>, threadId: string) {
+  const attached = storage;
   const agentSessionId = allocateEntityId('as');
   const shared = admitWorkerStorageContributor(owner, {
     storageRef: storage.storageRef,
@@ -301,16 +363,7 @@ function admitSecondSlot(
 describe('original Worker start bindings', () => {
   it('refuses a successor at the pre-effect selector but admits the same held session again', () => {
     const { owner, input, storage, placement } = fixture();
-    const attached = activateWorkerStorageAttachment(owner, {
-      storageRef: storage.storageRef,
-      expectedRevision: storage.revision,
-      attachmentGeneration: placement.writerGeneration,
-      sandboxBindingRef: 'sandbox-binding',
-      targets: storage.targets
-        .filter(({ active }) => active)
-        .map((target) => ({ ...target, initialized: true })),
-      now,
-    });
+    const attached = storage;
     const selection = {
       storageRef: storage.storageRef,
       workspaceId: storage.workspaceId,
@@ -468,12 +521,16 @@ describe('original Worker start bindings', () => {
       retainedStorage,
     });
     const sandboxIntegrationBindingRef = 'integration-binding';
-    const dispatch = () =>
-      dispatchNanoHostHarnessOperation(
-        core,
-        { sandboxIntegrationBindingRef, now: () => now },
-        { owner }
-      )!;
+    const dispatch = async () => {
+      const command = await dispatchWorkerStartHarnessOperation({
+        dataRoot: root,
+        ownerPath: first.path,
+        sandboxIntegrationBindingRef,
+        observedAt: now,
+      });
+      if (!command) throw new Error('Expected one queued Harness command.');
+      return command;
+    };
     const settle = (result: Parameters<typeof settleNanoHostHarnessOperation>[1]['result']) =>
       transactWorkerStartBindingStorage(owner, () =>
         settleNanoHostHarnessOperation(
@@ -487,7 +544,7 @@ describe('original Worker start bindings', () => {
       { ...input, prepared: prepareNanoHostHarnessOperation(core, input, owner) },
       owner
     );
-    const open = dispatch();
+    const open = await dispatch();
     const readHandle = () => readWorkerStartNativeHandle(owner, session.id);
     const opened = {
       schemaVersion: open.schemaVersion,
@@ -520,7 +577,7 @@ describe('original Worker start bindings', () => {
       return;
     }
     expect(settle(opened)).toBe('settled');
-    const acknowledge = (result: Parameters<typeof settle>[0]) =>
+    const acknowledge = (result: Parameters<typeof settle>[0], turnId = allocateEntityId('tu')) =>
       transactWorkerStartBindingStorage(core, () =>
         acknowledgeNanoHostHarnessResult(
           core,
@@ -530,7 +587,7 @@ describe('original Worker start bindings', () => {
             timestamp: now,
             consumerReceipt: JSON.stringify({
               workspaceId: workspace.id,
-              turnId: allocateEntityId('tu'),
+              turnId,
               executionId: result.operationId,
               stepId: 'handoff-consumer',
             }),
@@ -538,9 +595,141 @@ describe('original Worker start bindings', () => {
           owner
         )
       );
+    const startTurn = async () => {
+      const turnId = allocateEntityId('tu');
+      const leaseId = allocateEntityId('attempt');
+      const entry = createSchedulerAdmissionEntry(core, {
+        backendId: 'nanohost',
+        now: () => now,
+        queueEntryId: `turn-start-${turnId}`,
+        requestId: `turn-start-request-${turnId}`,
+        requestedAgentId: session.agentId,
+        threadId: thread.id,
+        triggerActor: { id: userId, kind: 'user' },
+        turnId,
+        inputRef: schedulerFixtureInput(workspace.id, turnId, 'Start the first Turn'),
+        workspaceId: workspace.id,
+      });
+      const attempt = recordTestExecutionAttempt(core, {
+        entry,
+        attemptId: leaseId,
+        agentSessionId: session.id,
+        inputRef: 'original-package',
+        bindingRef: 'sandbox-binding',
+        now: () => now,
+      });
+      recordWorkerBackendSessionMaterializing(
+        core,
+        {
+          identity: {
+            agentSessionId: session.id,
+            backendKind: 'openshell',
+            backendSessionId: `fixture-harness-${leaseId}`,
+            deploymentId: 'deployment',
+            packageSnapshotId: 'original-package',
+            runtimeTargetId: placement.runtimeTargetId,
+            stagingDirectoryRef: 'server/runtime/worker-backend-sessions/original-package',
+            transientProviderInstanceId: null,
+          },
+          backendVersion: 'test',
+          backendLineage: { kind: 'reference', imageRef: first.projection.imageDigest },
+          lineage: { workspaceId: workspace.id, threadId: thread.id, turnId },
+          sandboxBindingRef: 'sandbox-binding',
+          now: () => now,
+        },
+        { owner, attempt }
+      );
+      transitionWorkerBackendSessionState(owner, {
+        attemptId: leaseId,
+        fromState: 'materializing',
+        toState: 'materialized',
+        now: () => now,
+      });
+      markWorkerBackendWorkspaceHandoffComplete(owner, {
+        attemptId: leaseId,
+        now: () => now,
+      });
+      const submission = retainPreparedTestNanoHostSubmission(core, {
+        admission: entry,
+        attemptId: leaseId,
+        targetId: placement.runtimeTargetId,
+        generation: '1',
+        observedAt: now,
+      });
+      const request = {
+        harnessInstanceId: open.harnessInstanceId,
+        operation: 'turn.start' as const,
+        timestamp: now,
+        body: {
+          aepRef: 'sandbox://aep/1',
+          contextPackageId: 'context-package-1',
+          contextRef: 'sandbox://context/1',
+          deadline: submission.grant.deadline!,
+          agentSessionId: session.id,
+          agentSessionRuntimeBindingId: input.body.agentSessionRuntimeBindingId,
+          leaseId,
+          packageSnapshotId: 'original-package',
+          threadId: thread.id,
+          turnId,
+          turnSequence: 0,
+          workspaceId: workspace.id,
+        },
+      };
+      const prepared = prepareNanoHostHarnessOperation(core, request, owner);
+      queueNanoHostHarnessOperation(core, { ...request, prepared }, owner);
+      return { ...(await dispatch()), leaseId, turnId, grant: submission.grant };
+    };
+    const closeCompletedTurnAttempt = (started: {
+      readonly leaseId: string;
+      readonly turnId: string;
+      readonly grant: {
+        readonly backendId: string;
+        readonly bindingRef: string | null;
+        readonly inputRef: string | null;
+        readonly operationId: string | null;
+      };
+    }) => {
+      const correlation = {
+        attemptId: started.leaseId,
+        backendId: started.grant.backendId,
+        bindingRef: started.grant.bindingRef,
+        inputRef: started.grant.inputRef,
+        operationId: started.grant.operationId,
+      };
+      const outcomeRef = `outcome:${started.turnId}`;
+      if (
+        acceptSchedulerExecutionObservation(core, {
+          ...correlation,
+          disposition: 'accepted',
+          execution: 'terminal',
+          outcomeRef,
+          fenceRef: null,
+        }) === null
+      )
+        throw new Error('Expected the exact submitted Turn terminal observation.');
+      markSchedulerExecutionAttemptClosing(core, {
+        attemptId: started.leaseId,
+        cause: 'turn-completed',
+        outcomeRef,
+        now: () => now,
+      });
+      closeSchedulerExecutionAttemptWithFence(core, {
+        correlation,
+        fenceRef: `fence:${started.leaseId}`,
+        proof: {
+          terminalHandoff: true,
+          output: true,
+          evidence: true,
+          outsideWorkspaceCollection: true,
+          integrationDrain: true,
+          routesRevoked: true,
+        },
+        now: () => now,
+      });
+    };
     acknowledge(opened);
     const original = readNanoHostWorkerStartBinding(core, open.operationId, owner)!;
-    const queueSelector = (operation: 'session.inspect' | 'session.close') => {
+    const queueSelector = async (operation: 'session.inspect' | 'session.close') => {
       const request = {
         ...input,
         operation,
@@ -572,17 +761,30 @@ describe('original Worker start bindings', () => {
       nonIdle ||
       observation === 'deferred close after unknown'
     ) {
-      // Owner fixture for an entered Turn; no scheduler submission or external effect is claimed.
-      writeWorkerStartActiveTurnFixture(owner, {
-        agentSessionId: session.id,
-        harnessInstanceId: input.harnessInstanceId,
-        turnId: allocateEntityId('tu'),
-      });
+      const started = await startTurn();
+      const startedResult = {
+        schemaVersion: started.schemaVersion,
+        operationId: started.operationId,
+        sequence: started.sequence,
+        harnessInstanceId: started.harnessInstanceId,
+        disposition: 'succeeded' as const,
+        body: {
+          state: 'started',
+          nativeHandleState: deferred ? 'pending' : 'ready',
+          nativeHandleDigest: deferred ? null : nativeHandleDigest,
+        },
+      };
+      expect(settle(startedResult)).toBe('settled');
+      acknowledge(startedResult, started.turnId);
+      if (observation === 'deferred close after unknown') closeCompletedTurnAttempt(started);
     }
     // Use actual inspection queue, dispatch and result settlement, including the terminal UPDATE arm.
-    const inspect = (state: 'pending' | 'ready' | 'unknown' | 'absent', lifecycle = 'failed') => {
+    const inspect = async (
+      state: 'pending' | 'ready' | 'unknown' | 'absent',
+      lifecycle = 'failed'
+    ) => {
       const { schemaVersion, operationId, sequence, harnessInstanceId } =
-        queueSelector('session.inspect');
+        await queueSelector('session.inspect');
       return {
         schemaVersion,
         operationId,
@@ -599,7 +801,7 @@ describe('original Worker start bindings', () => {
       };
     };
     if (observation !== 'ready' && !nonIdle) {
-      const inspected = inspect(
+      const inspected = await inspect(
         observedState,
         observation === 'ready turn.start after absent' ? 'open' : 'failed'
       );
@@ -622,7 +824,7 @@ describe('original Worker start bindings', () => {
       observation === 'absent inspection after unknown' ||
       observation === 'ready inspection after absent'
     ) {
-      const invalid = inspect(
+      const invalid = await inspect(
         observation === 'absent inspection after unknown' ? 'absent' : 'ready'
       );
       expect(() => settle(invalid)).toThrow(/native handle transition/);
@@ -636,59 +838,14 @@ describe('original Worker start bindings', () => {
       acknowledge(corrected);
     }
     if (observation === 'unknown inspection after absent') {
-      const unknown = inspect('unknown');
+      const unknown = await inspect('unknown');
       expect(settle(unknown)).toBe('settled');
       expect(settle(unknown)).toBe('replayed');
       acknowledge(unknown);
       expect(readHandle()).toEqual({ state: 'absent', digest: null });
     }
     if (observation === 'ready turn.start after absent') {
-      const turnId = allocateEntityId('tu');
-      const leaseId = allocateEntityId('attempt');
-      const entry = createSchedulerAdmissionEntry(core, {
-        backendId: 'nanohost',
-        now: () => now,
-        queueEntryId: 'first-turn',
-        requestId: 'first-turn-request',
-        requestedAgentId: session.agentId,
-        threadId: thread.id,
-        triggerActor: { id: userId, kind: 'user' },
-        turnId,
-        inputRef: schedulerFixtureInput(workspace.id, turnId, 'Start the first Turn'),
-        workspaceId: workspace.id,
-      });
-      recordTestExecutionAttempt(core, {
-        entry,
-        attemptId: leaseId,
-        agentSessionId: session.id,
-        inputRef: 'original-package',
-        bindingRef: 'sandbox-binding',
-        now: () => now,
-      });
-      const request = {
-        harnessInstanceId: open.harnessInstanceId,
-        operation: 'turn.start' as const,
-        timestamp: now,
-        body: {
-          aepRef: 'sandbox://aep/1',
-          contextPackageId: 'context-package-1',
-          contextRef: 'sandbox://context/1',
-          deadline: '2099-01-01T00:00:00.000Z',
-          agentSessionId: session.id,
-          agentSessionRuntimeBindingId: input.body.agentSessionRuntimeBindingId,
-          leaseId,
-          packageSnapshotId: 'original-package',
-          threadId: thread.id,
-          turnId,
-          turnSequence: 0,
-          workspaceId: workspace.id,
-        },
-      };
-      const prepared = prepareNanoHostHarnessOperation(core, request, owner);
-      queueNanoHostHarnessOperation(core, { ...request, prepared }, owner);
-      const { schemaVersion, operationId, sequence, harnessInstanceId } = prepared.command;
-      // Dispatch is owned by the admitted Native writer. Seed only that boundary; settle the real queued command.
-      writeWorkerStartHarnessDispatchedFixture(owner, operationId);
+      const { schemaVersion, operationId, sequence, harnessInstanceId } = await startTurn();
       expect(() =>
         settle({
           schemaVersion,
@@ -703,7 +860,7 @@ describe('original Worker start bindings', () => {
       expect(readWorkerStartHarnessActiveTurnCount(owner, input.harnessInstanceId)).toBe(0);
       return;
     }
-    const close = queueSelector('session.close');
+    const close = await queueSelector('session.close');
     const result = {
       schemaVersion: close.schemaVersion,
       operationId: close.operationId,
@@ -873,7 +1030,7 @@ describe('original Worker start bindings', () => {
         withNativeFault(() => {
           // A released same-target incarnation is readable history, never the resident Harness Sandbox.
           const historicalRuntimeId = allocateEntityId('sbxi');
-          writeWorkerStartReleasedPlacementHistory(owner, {
+          writeWorkerStartReleasedPlacementHistoryFault(owner, {
             sourceSandboxRuntimeId: placement.sandboxRuntimeId,
             historicalRuntimeId,
             providerAddress: workerStorageProviderAddress(historicalRuntimeId),
@@ -1081,7 +1238,7 @@ describe('original Worker start bindings', () => {
         readWorkerStartHarnessOperationState(observer, input.harnessInstanceId)?.operation_state
       ).toBe('idle');
       // Inject a failure after the binding INSERT, at publication; neither half may survive.
-      holdWorkerStartQueuePublication(owner);
+      writeWorkerStartQueuePublicationHoldFault(owner);
       expect(() => queueNanoHostHarnessOperation(core, input, owner)).toThrow(
         'held queue publication'
       );
@@ -1126,7 +1283,7 @@ describe('original Worker start bindings', () => {
       original
     );
     // Deliberate projection loss is not a real subsequent-command or stop witness; those need the paired pin.
-    writeWorkerStartProjectionLossFixture(owner);
+    writeWorkerStartProjectionLossFault(owner);
     expect(readNanoHostWorkerStartBinding(core, input.prepared.command.operationId, owner)).toEqual(
       original
     );

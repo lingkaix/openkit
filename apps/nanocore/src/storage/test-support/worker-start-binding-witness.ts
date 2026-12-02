@@ -1,4 +1,6 @@
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
@@ -54,6 +56,115 @@ export function transactWorkerStartBindingStorage<Value>(
   return owner.sqlite.transaction(write)();
 }
 
+/** Exact command facts needed by the Worker start tests after the real dispatch writer returns. */
+export interface WorkerStartHarnessCommand {
+  readonly harnessInstanceId: string;
+  readonly operationId: string;
+  readonly schemaVersion: number;
+  readonly sequence: number;
+}
+
+/**
+ * Runs the real dispatch writer in a worker-thread owner transaction.
+ * The positive Native submission writer is closed to main-thread direct writes.
+ */
+export async function dispatchWorkerStartHarnessOperation(input: {
+  readonly dataRoot: string;
+  readonly ownerPath: string;
+  readonly sandboxIntegrationBindingRef: string;
+  readonly observedAt: string;
+}): Promise<WorkerStartHarnessCommand | null> {
+  const worker = new Worker(
+    `
+    const { parentPort, workerData } = require('node:worker_threads');
+    (async () => {
+      const Database = require(workerData.sqliteModule);
+      const [records, db] = await Promise.all([
+        import(workerData.recordsModule),
+        import(workerData.dbModule),
+      ]);
+      const ownerSqlite = new Database(workerData.ownerPath, { fileMustExist: true });
+      let coreDb;
+      try {
+        ownerSqlite.pragma('foreign_keys = ON');
+        const owner = { sqlite: ownerSqlite };
+        coreDb = db.openCoreDb(workerData.dataRoot);
+        const value = ownerSqlite.transaction(() =>
+          records.dispatchNanoHostHarnessOperation(
+            coreDb,
+            {
+              sandboxIntegrationBindingRef: workerData.sandboxIntegrationBindingRef,
+              now: () => workerData.observedAt,
+            },
+            { owner }
+          )
+        ).immediate();
+        parentPort.postMessage({ ok: true, value });
+      } catch (error) {
+        parentPort.postMessage({
+          ok: false,
+          message: error && error.message ? error.message : String(error),
+          code: error && error.code,
+          reasonCode: error && error.reasonCode,
+        });
+      } finally {
+        ownerSqlite.close();
+        if (coreDb) coreDb.sqlite.close();
+      }
+    })().catch((error) => {
+      parentPort.postMessage({ ok: false, message: error && error.message ? error.message : String(error) });
+    });
+    `,
+    {
+      eval: true,
+      workerData: {
+        dataRoot: input.dataRoot,
+        ownerPath: input.ownerPath,
+        sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
+        observedAt: input.observedAt,
+        sqliteModule: createRequire(import.meta.url).resolve('better-sqlite3'),
+        recordsModule: new URL('../../../dist/runtime/nanohost-harness-records.js', import.meta.url)
+          .href,
+        dbModule: new URL('../../../dist/storage/db.js', import.meta.url).href,
+      },
+    }
+  );
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error?: Error, value?: WorkerStartHarnessCommand | null) => {
+      if (settled) return;
+      settled = true;
+      if (error) reject(error);
+      else resolve(value ?? null);
+    };
+    worker.once(
+      'message',
+      (reply: {
+        readonly ok: boolean;
+        readonly value?: WorkerStartHarnessCommand | null;
+        readonly message?: string;
+        readonly code?: string;
+        readonly reasonCode?: string;
+      }) => {
+        if (reply.ok) finish(undefined, reply.value ?? null);
+        else {
+          const error = new Error(reply.message ?? 'NanoHost dispatch worker failed.');
+          if (reply.code) Object.assign(error, { code: reply.code });
+          if (reply.reasonCode) Object.assign(error, { reasonCode: reply.reasonCode });
+          finish(error);
+        }
+      }
+    );
+    worker.once('error', (error) =>
+      finish(error instanceof Error ? error : new Error(String(error)))
+    );
+    worker.once('exit', (code) => {
+      if (code !== 0) finish(new Error(`NanoHost dispatch worker exited with code ${code}.`));
+      else finish();
+    });
+  });
+}
+
 /** Opens the existing Workspace product reader without creating layout, schema, or authority. */
 export function openWorkerStartWorkspaceReader(dataRoot: string, workspaceId: string): WorkspaceDb {
   return openWorkspaceReadDb(dataRoot, workspaceId);
@@ -74,7 +185,7 @@ export function readWorkerStartAgentSessionProduct(
 }
 
 /** Copies the sole configured RuntimeTarget as the separate fixture target required by a foreign-placement fault. */
-export function cloneWorkerStartRuntimeTarget(
+export function cloneWorkerStartRuntimeTargetFault(
   owner: SqliteOwner,
   sourceTargetId: string,
   targetId: string
@@ -91,26 +202,6 @@ export function cloneWorkerStartRuntimeTarget(
     .run(targetId, sourceTargetId);
   if (changed.changes !== 1)
     throw new Error(`Expected one RuntimeTarget fixture copy; changed ${changed.changes}.`);
-}
-
-/** Seeds only the resident Harness projection after the genuine placement owner has run; this is not provider readiness proof. */
-export function writeWorkerStartHarnessFixture(
-  owner: SqliteOwner,
-  input: { readonly sandboxRuntimeId: string; readonly timestamp: string }
-): void {
-  const changed = owner.sqlite
-    .prepare(
-      `INSERT INTO harness_instance_records
-      (harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
-       runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
-       max_open_sessions, max_active_turns, open_session_count, active_turn_count,
-       lifecycle_state, drain_state, next_sequence, operation_state, created_at, updated_at)
-      VALUES ('harness', ?, 'harness-binding', ?, 'pi', 'pi', '1', 1, '{}',
-        2, 1, 0, 0, 'open', 'accepting', 0, 'idle', ?, ?)`
-    )
-    .run(input.sandboxRuntimeId, 'd'.repeat(64), input.timestamp, input.timestamp);
-  if (changed.changes !== 1)
-    throw new Error(`Expected one Harness fixture write; changed ${changed.changes}.`);
 }
 
 /** Reads the exact Harness operation projection used to prove queue publication or rollback. */
@@ -165,29 +256,6 @@ export function readWorkerStartNativeHandle(
     .get(agentSessionId) as { state: string; digest: string | null } | undefined;
 }
 
-/** Seeds the exact owner-local projection of one entered Turn; no scheduler submission or external effect is claimed. */
-export function writeWorkerStartActiveTurnFixture(
-  owner: SqliteOwner,
-  input: {
-    readonly agentSessionId: string;
-    readonly harnessInstanceId: string;
-    readonly turnId: string;
-  }
-): void {
-  const binding = owner.sqlite
-    .prepare(
-      "UPDATE agent_session_runtime_bindings SET lifecycle_state = 'active', current_turn_id = ? WHERE agent_session_id = ?"
-    )
-    .run(input.turnId, input.agentSessionId);
-  const harness = owner.sqlite
-    .prepare(
-      'UPDATE harness_instance_records SET active_turn_count = 1 WHERE harness_instance_id = ?'
-    )
-    .run(input.harnessInstanceId);
-  if (binding.changes !== 1 || harness.changes !== 1)
-    throw new Error('Expected one binding and one Harness active-Turn fixture write.');
-}
-
 /** Reads the Harness active-Turn count used by terminal receipt accounting assertions. */
 export function readWorkerStartHarnessActiveTurnCount(
   owner: SqliteOwner,
@@ -210,21 +278,6 @@ export function readWorkerStartHarnessOpenSessionCount(
     )
     .pluck()
     .get(harnessInstanceId) as number;
-}
-
-/** Seeds exactly the admitted Native writer dispatch boundary for one queued command. */
-export function writeWorkerStartHarnessDispatchedFixture(
-  owner: SqliteOwner,
-  operationId: string
-): void {
-  const changed = owner.sqlite
-    .prepare(
-      `UPDATE harness_instance_records SET operation_state = 'dispatched'
-       WHERE operation_id = ? AND operation_state = 'queued'`
-    )
-    .run(operationId);
-  if (changed.changes !== 1)
-    throw new Error(`Expected one dispatched Harness fixture write; changed ${changed.changes}.`);
 }
 
 /** Changes only the retained Native digest to create a post-ACK mismatch fault. */
@@ -277,7 +330,7 @@ export function writeWorkerStartBindingPlacementFault(
 }
 
 /** Copies one placement as released same-target history for a resident-Sandbox confusion fault. */
-export function writeWorkerStartReleasedPlacementHistory(
+export function writeWorkerStartReleasedPlacementHistoryFault(
   owner: SqliteOwner,
   input: {
     readonly sourceSandboxRuntimeId: string;
@@ -334,7 +387,7 @@ export function hasWorkerStartAgentSessionBinding(
 }
 
 /** Installs the exact publication barrier used to force a queue failure after binding insertion. */
-export function holdWorkerStartQueuePublication(owner: SqliteOwner): void {
+export function writeWorkerStartQueuePublicationHoldFault(owner: SqliteOwner): void {
   owner.sqlite.exec(`CREATE TRIGGER hold_order BEFORE UPDATE OF operation_state ON harness_instance_records
     WHEN NEW.operation_state = 'queued' BEGIN SELECT RAISE(ABORT, 'held queue publication'); END`);
 }
@@ -345,7 +398,7 @@ export function releaseWorkerStartQueuePublicationHold(owner: SqliteOwner): void
 }
 
 /** Models deliberate loss of current Native projections while retaining the original Worker start pin. */
-export function writeWorkerStartProjectionLossFixture(owner: SqliteOwner): void {
+export function writeWorkerStartProjectionLossFault(owner: SqliteOwner): void {
   owner.sqlite.exec(`DELETE FROM agent_session_runtime_bindings;
     UPDATE harness_instance_records SET operation_state='idle', next_sequence=7,
       operation_id=NULL, command_body_json=NULL, command_fingerprint=NULL, lifecycle_state='closed'`);
