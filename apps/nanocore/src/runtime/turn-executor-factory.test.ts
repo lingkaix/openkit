@@ -65,7 +65,7 @@ import { asCommandError } from '../api-errors.js';
 import * as appOwner from '../app.js';
 import { createDefaultWorkerControlGateway } from '../app.js';
 import { listSqliteAuditEvents, listWorkspaceAuditEvents } from '../audit-events.js';
-import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
+import { createOpenKitAccessTokenRecord, revokeOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import {
   createNanoHostTransportSessionAuthority,
@@ -3565,7 +3565,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'workspace completion', 'workspace completion with a second ref'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3573,11 +3573,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   const localUserId = ensureLocalUser(coreDb);
   const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
   const boot = appOwner.createApp({ coreDb, dataRoot: coreDb.dataRoot, store, mode: 'local', localUserId });
-  const request = (app: typeof boot, operation: string, body: Record<string, unknown>) => {
-    const requestId = randomUUID();
+  const request = (app: typeof boot, operation: string, body: Record<string, unknown>, requestId = randomUUID(), bearer?: string) => {
     return app.request(`/api/app/operations/${operation}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+      headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId, ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) },
       body: JSON.stringify({ ...body, requestId }),
     });
   };
@@ -3660,6 +3659,11 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     }>();
     const resumeCreate = Promise.withResolvers<void>();
     let paused = false;
+    const purgedByHost: string[] = [];
+    const admin = scenario === 'revoked purge authority' ? createOpenKitAccessTokenRecord(coreDb, {
+      ownerUserId: localUserId, scope: 'server-admin', workspaceIds: [], expiresAt: '2099-01-01T00:00:00.000Z',
+    }) : undefined;
+    let revokedBeforePoll = false;
     installFactoryLoginCreatePeer(dispatch, () => physical, enqueueCreate, volumes, {
       beforeInspection: async () => {
         if (scenario !== 'idle eviction and reattachment' && scenario !== 'release rollback and replay' && scenario !== 'paused Create and late retry') return;
@@ -3672,17 +3676,29 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         beforeStorage.resolve({ request, placement });
         await resumeCreate.promise;
       },
+      beforePurgePoll: admin ? (storageRef) => {
+        const queued = readAdmittedTestNanoHost(coreDb, (sqlite) => storageOwners.getWorkerStorageBinding({ sqlite }, { storageRef }));
+        expect(queued).toMatchObject({ state: 'purge-pending' });
+        expect(revokeOpenKitAccessTokenRecord(coreDb, admin.tokenId)?.status).toBe('revoked');
+        revokedBeforePoll = true;
+      } : undefined,
+      dropPurgeResult: (storageRef) => {
+        purgedByHost.push(storageRef);
+        return scenario === 'lost purge result';
+      },
     });
-    const app = appOwner.createApp({
-      coreDb, dataRoot: coreDb.dataRoot, store, mode: 'local', localUserId,
+    const appOptions = {
+      coreDb, dataRoot: coreDb.dataRoot, store,
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       fileAdmission: native.fileAdmission,
       nanoHostSessionDispatch: dispatch,
-      nanoHostStorage: { state: 'ready', value: currentAdmittedTestNanoHostStorage(coreDb)! },
+      nanoHostStorage: { state: 'ready' as const, value: currentAdmittedTestNanoHostStorage(coreDb)! },
       workerControlGateway: native.workerControlGateway,
       turnExecutor: native.executor,
       runtimeConfigManager: createRuntimeConfigManager({ dataRoot: coreDb.dataRoot, initialSnapshot: config }),
-    });
+    };
+    const app = appOwner.createApp({ ...appOptions, mode: 'local', localUserId });
+    const purgeApp = admin ? appOwner.createApp({ ...appOptions, mode: 'server' }) : app;
     const complete = async (workspaceId: string, threadId: string, whileActive?: () => Promise<void>) => {
       const prior = admissions.mock.results.length;
       const firstEffect = native.effects.length;
@@ -3731,6 +3747,11 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     const readProjectAStorage = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
       listWorkerStorageBindings({ sqlite }, { workspaceId: workspaceA, authorizeContributor: () => true })
     );
+    const purgeProjectA = (storageRef: string, revision: number, requestId?: string) =>
+      request(purgeApp, 'worker-environment.purge', {
+        workspaceId: workspaceA, storageRef, expectedRevision: revision,
+        confirmation: `purge-worker-environment:${storageRef}:${revision}`,
+      }, requestId, admin?.secret);
     if (scenario === 'paused Create and late retry') {
       const starting = complete(workspaceA, threadA1);
       const original = await Promise.race([
@@ -3738,17 +3759,13 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         starting.then(() => { throw new Error('First Turn completed before the accepted Create reached Host storage.'); }),
       ]);
       const { placement } = original;
-      const purge = (revision: number) => request(app, 'worker-environment.purge', {
-        workspaceId: workspaceA, storageRef: placement.storageRef, expectedRevision: revision,
-        confirmation: `purge-worker-environment:${placement.storageRef}:${revision}`,
-      });
       try {
         const duringCreate = readProjectAStorage()!.find(({ storageRef }) => storageRef === placement.storageRef)!;
         expect(duringCreate).toMatchObject({ state: 'reserved', attachmentGeneration: placement.writerGeneration });
         expect(volumes!.has(placement.storageRef)).toBe(false);
         expect(readCorePlacementRetirement(coreDb, null, placement.sandboxRuntimeId)).toBeNull();
         expect(attempts.requireSchedulerExecutionAttempt(coreDb, placement.createAttemptId).phase).toBe('open');
-        const blocked = await purge(duringCreate.revision);
+        const blocked = await purgeProjectA(placement.storageRef, duringCreate.revision);
         expect(blocked.status, await blocked.clone().text()).toBe(409);
         expect(await blocked.json()).toMatchObject({ code: 'purge_blocked' });
         expect(await dispatch.poll(physical, 'sandbox.create')).toBeNull();
@@ -3773,7 +3790,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       await evicting;
       const idle = readProjectAStorage()!.find(({ storageRef }) => storageRef === placement.storageRef)!;
       expect(idle).toMatchObject({ state: 'idle', attachmentGeneration: placement.writerGeneration });
-      const purged = await purge(idle.revision);
+      const purged = await purgeProjectA(placement.storageRef, idle.revision);
       expect(purged.status, await purged.clone().text()).toBe(200);
       expect(await purged.json()).toMatchObject({ outcome: 'purged' });
       const reopened = openCoreReadDb(coreDb.dataRoot);
@@ -3875,6 +3892,54 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       });
       return;
     }
+    if (scenario === 'stale purge refusal' || scenario === 'revoked purge authority' || scenario === 'lost purge result') {
+      await complete(workspaceB, threadB1);
+      const storageRef = original!.storageRef;
+      const idle = readProjectAStorage()!.find((binding) => binding.storageRef === storageRef)!;
+      expect(idle).toMatchObject({ state: 'idle', attachmentGeneration: original!.attachmentGeneration });
+      const foreign = [...volumes!.entries()].find(([ref]) => ref !== storageRef)!;
+      const foreignBytes = foreign[1].bytes;
+      if (scenario === 'stale purge refusal') {
+        await complete(workspaceA, threadA1);
+        const attached = readProjectAStorage()!.find((binding) => binding.storageRef === storageRef)!;
+        expect(attached).toMatchObject({ state: 'attached', attachmentGeneration: idle.attachmentGeneration + 1 });
+        const stale = await purgeProjectA(storageRef, idle.revision);
+        expect(stale.status, await stale.clone().text()).toBe(409);
+        expect(await stale.json()).toMatchObject({ code: 'revision_conflict' });
+        const current = await purgeProjectA(storageRef, attached.revision);
+        expect(current.status, await current.clone().text()).toBe(409);
+        expect(await current.json()).toMatchObject({ code: 'purge_blocked' });
+        expect(readProjectAStorage()).toContainEqual(attached);
+        expect(volumes!.get(storageRef)).toMatchObject({ attachment: { generation: attached.attachmentGeneration }, bytes: Buffer.from(`retained:${storageRef}`) });
+        expect(purgedByHost).toEqual([]);
+      } else if (scenario === 'revoked purge authority') {
+        const refused = await purgeProjectA(storageRef, idle.revision);
+        expect(revokedBeforePoll).toBe(true);
+        expect(purgedByHost).toEqual([]);
+        expect(volumes!.get(storageRef)).toMatchObject({ attachment: null, bytes: Buffer.from(`retained:${storageRef}`) });
+        expect(refused.status, await refused.clone().text()).toBe(403);
+        expect(await refused.json()).toMatchObject({ code: 'workspace_access_denied' });
+        expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
+          storageRef, attachmentGeneration: idle.attachmentGeneration, state: 'unknown',
+        }));
+      } else {
+        const requestId = randomUUID();
+        const firstPurge = await purgeProjectA(storageRef, idle.revision, requestId);
+        expect(firstPurge.status, await firstPurge.clone().text()).toBe(200);
+        const outcome = await firstPurge.json();
+        expect(outcome).toMatchObject({ requestId, storageRef, outcome: 'unknown' });
+        const fenced = readProjectAStorage()!.find((binding) => binding.storageRef === storageRef)!;
+        expect(fenced).toMatchObject({ state: 'unknown', attachmentGeneration: idle.attachmentGeneration });
+        const replay = await purgeProjectA(storageRef, idle.revision, requestId);
+        expect(replay.status, await replay.clone().text()).toBe(200);
+        expect(await replay.json()).toEqual(outcome);
+        expect(readProjectAStorage()).toContainEqual(fenced);
+        expect(purgedByHost).toEqual([storageRef]);
+        expect(volumes!.has(storageRef)).toBe(false);
+      }
+      expect(volumes!.get(foreign[0])?.bytes).toEqual(foreignBytes);
+      return;
+    }
     if (scenario === 'workspace completion' || scenario === 'workspace completion with a second ref') {
       const removeWorkspace = () => request(app, 'workspace.delete', {
         workspaceId: workspaceA,
@@ -3891,10 +3956,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(firstRef).toMatchObject({ state: 'idle', attachmentGeneration: original!.attachmentGeneration, currentSandboxBindingRef: null });
       expect(volumes!.get(firstRef.storageRef)).toMatchObject({ attachment: null, bytes: Buffer.from(`retained:${firstRef.storageRef}`) });
       const purge = async ({ storageRef, revision }: { storageRef: string; revision: number }) => {
-        const response = await request(app, 'worker-environment.purge', {
-          workspaceId: workspaceA, storageRef, expectedRevision: revision,
-          confirmation: `purge-worker-environment:${storageRef}:${revision}`,
-        });
+        const response = await purgeProjectA(storageRef, revision);
         expect(response.status, await response.clone().text()).toBe(200);
         expect(await response.json()).toMatchObject({ outcome: 'purged' });
         expect(volumes!.has(storageRef)).toBe(false);
@@ -30623,6 +30685,8 @@ function installFactoryLoginCreatePeer(
   volumes?: Map<string, ModeledRetainedVolume>,
   observations?: {
     beforeInspection?: () => Promise<void>;
+    beforePurgePoll?: ((storageRef: string) => void) | undefined;
+    dropPurgeResult?: (storageRef: string) => boolean;
     afterCreatePoll?: (
       request: NanoHostSessionEffectRequest,
       placement: ReturnType<typeof WorkerStoragePlacementRecordSchema.parse>
@@ -30643,6 +30707,7 @@ function installFactoryLoginCreatePeer(
     }
 
     const pending = enqueue(request);
+    if (kind === 'storage.purge') observations?.beforePurgePoll?.(String(request.input.storageRef));
     let polling = true;
     const command = await Promise.race([
       pending.then(() => {
@@ -30667,6 +30732,10 @@ function installFactoryLoginCreatePeer(
       if (kind === 'storage.purge') {
         expect(volume?.attachment).toBeNull();
         volumes!.delete(storageRef);
+        if (observations?.dropPurgeResult?.(storageRef)) {
+          dispatch.close();
+          return pending;
+        }
         await dispatch.result(physical, kind, { requestId: command.requestId, storageRef, state: 'purged' });
       } else {
         const { attachment, scopeDigest, layoutDigest, targets } = volume!;
