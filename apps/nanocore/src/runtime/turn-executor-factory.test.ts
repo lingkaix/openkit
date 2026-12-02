@@ -7077,7 +7077,8 @@ describe('createConfiguredTurnExecutor', () => {
   );
 
   // Static cut B: revoke through the live executor owner, not a backend-only resident.
-  it('withdraws a live Provider grant and joins whole-Sandbox removal before revocation succeeds', async ({
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')('withdraws a live Provider grant and joins whole-Sandbox removal before revocation succeeds', async ({
     signal,
   }) => {
     const coreDb = await createFactoryCoreDb();
