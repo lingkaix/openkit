@@ -164,7 +164,7 @@ describe('digestLlmSystemPrompt', () => {
 });
 
 describe('persistLlmCapabilityCallSystemPromptDigest', () => {
-  it('updates only family llm CapabilityCall rows', async () => {
+  it('records the digest for both Gateway entry IDs and refuses non-LLM calls', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-system-prompt-digest-'));
     const workspaceId = testEntityId('ws', 'system-prompt-digest');
     const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
@@ -172,11 +172,9 @@ describe('persistLlmCapabilityCallSystemPromptDigest', () => {
     try {
       applyScopedMigrations(workspaceDb);
       await openTestNativeWorkspace(workspaceDb);
-      // The evidence owner restricts the digest to the two Gateway-entry capabilities.
       for (const [family, capabilityId, eligible] of [
         ['llm', 'llm.chat_completions', true],
         ['llm', 'llm.responses', true],
-        ['llm', 'inference.local.goal_coordinator', false],
         ['mcp', 'mcp.call-tool', false],
       ] as const) {
         const call = await startCapabilityCall({

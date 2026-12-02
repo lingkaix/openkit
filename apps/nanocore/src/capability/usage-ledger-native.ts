@@ -370,13 +370,13 @@ export function stampCapabilityCallSchemaSnapshotInDb(
 }
 
 /**
- * Records the system-prompt digest on an already-opened gateway-entry family llm CapabilityCall row.
+ * Records the system-prompt digest on an existing LLM CapabilityCall row.
  *
  * @param input Owning database, durable call id, and digest.
- * @throws When the row is missing, is not a gateway-entry llm call, or the digest is not recorded.
+ * @throws When the row is missing, belongs to another family, has an unsupported format, or cannot record the digest.
  */
 export function persistLlmCapabilityCallSystemPromptDigestInDb(input: {
-  /** Workspace database that owns the opened CapabilityCall. */
+  /** Database that owns the opened CapabilityCall. */
   readonly workspaceDb: WorkspaceDb | CoreDb | NativeServerWorkDb;
   /** Durable capability call id. */
   readonly callId: string;
@@ -387,8 +387,7 @@ export function persistLlmCapabilityCallSystemPromptDigestInDb(input: {
   const systemPromptDigest = SystemPromptDigestSchema.parse(input.systemPromptDigest);
   const retainedCall = input.workspaceDb.sqlite
     .prepare(`SELECT schema_version FROM capability_calls
-      WHERE call_id = ? AND family = 'llm'
-        AND capability_id IN ('llm.chat_completions', 'llm.responses')`)
+      WHERE call_id = ? AND family = 'llm'`)
     .get(input.callId) as { schema_version: number } | undefined;
   if (retainedCall) readRetainedV1({ schemaVersion: retainedCall.schema_version }, () => undefined);
   const result = input.workspaceDb.sqlite
@@ -396,8 +395,7 @@ export function persistLlmCapabilityCallSystemPromptDigestInDb(input: {
       `UPDATE capability_calls
        SET system_prompt_digest = ?
        WHERE call_id = ?
-         AND family = 'llm'
-         AND capability_id IN ('llm.chat_completions', 'llm.responses')`
+         AND family = 'llm'`
     )
     .run(systemPromptDigest, input.callId);
 

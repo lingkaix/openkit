@@ -86,7 +86,7 @@ export const capabilityCalls = sqliteTable(
     startedAt: text('started_at'),
     /** Terminal timestamp. */
     completedAt: text('completed_at'),
-    /** Pre-adapter system-prompt digest; present only on gateway-entry llm rows. */
+    /** Pre-adapter system-prompt digest for LLM calls. */
     systemPromptDigest: text('system_prompt_digest'),
     extensionsJson: text('extensions_json'),
   },
