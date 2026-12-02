@@ -1439,6 +1439,59 @@ function createFactoryNanoHostDispatch(
   };
 }
 
+/** Models exact Volume inspection only after the peer saw Delete or a fenced fresh Epoch. */
+function installFactoryVolumeInspection(
+  readCoreDb: () => Awaited<ReturnType<typeof createFactoryCoreDb>>,
+  native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>>,
+  definiteDeletes = new Set<string>()
+): NanoHostSessionEffectRequest[] {
+  const inspections: NanoHostSessionEffectRequest[] = [];
+  const deliver = native.sessionDispatch.effect.bind(native.sessionDispatch);
+  native.sessionDispatch.effect = async (connection, carried) => {
+    const request = carried ?? (connection as NanoHostSessionEffectRequest);
+    if (request.kind !== 'storage.inspect') {
+      const result = carried ? await deliver(connection, carried) : await deliver(request);
+      if (request.kind === 'sandbox.delete')
+        definiteDeletes.add(String(request.input.sandboxId));
+      return result;
+    }
+    const coreDb = readCoreDb();
+    const original = native.outside.effects
+      .filter(({ kind }) => kind === 'sandbox.create')
+      .map(({ input }) => WorkerStoragePlacementRecordSchema.parse(input.placement))
+      .find((placement) => placement.storageRef === request.input.storageRef &&
+        placement.writerGeneration === request.input.attachmentGeneration);
+    if (!original || !request.consumeResult)
+      throw new Error('Expected inspection of the exact recorded Create generation.');
+    const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId)
+    );
+    const storage = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getWorkerStorageBinding({ sqlite }, { storageRef: original.storageRef })
+    );
+    if (!target?.ready || !storage) throw new Error('Expected admitted inspection authority.');
+    if (!definiteDeletes.has(original.providerAddress) && (
+      target.physicalEpoch === original.originHostEpochId || !target.freshEmpty || !target.predecessorFenced
+    )) throw new Error('Original Volume is still attached in the outside peer.');
+    const delivery = await request.beforeDelivery?.();
+    const current = typeof delivery === 'function' ? delivery : delivery?.kind === 'valid' ? delivery.value : undefined;
+    if (current?.()?.kind !== 'valid') throw new Error('Original inspection lost authority.');
+    const inspection = {
+      attachment: null,
+      layoutDigest: storage.layoutDigest,
+      scopeDigest: storage.scopeDigest,
+      state: 'available',
+      storageRef: storage.storageRef,
+      targets: storage.targets.filter(({ active }) => active)
+        .map(({ initialized, target, volumeRef }) => ({ initialized, target, volumeRef })),
+    };
+    await request.consumeResult(inspection, { connectionGeneration: target.connectionGeneration });
+    inspections.push(request);
+    return inspection;
+  };
+  return inspections;
+}
+
 /**
  * Materializes until storage activation aborts, leaving a created Sandbox and a reserved association.
  *
@@ -21430,49 +21483,7 @@ describe('createConfiguredTurnExecutor', () => {
       const definiteDeletes = new Set<string>();
       const inspectPriorVolume = scenario === 'cross-thread-old-epoch-handoff';
       const observe = () => {
-        if (inspectPriorVolume) {
-          const deliver = native.sessionDispatch.effect.bind(native.sessionDispatch);
-          native.sessionDispatch.effect = async (connection, carried) => {
-            const request = carried ?? (connection as NanoHostSessionEffectRequest);
-            if (request.kind !== 'storage.inspect') {
-              const result = carried ? await deliver(connection, carried) : await deliver(request);
-              if (request.kind === 'sandbox.delete')
-                definiteDeletes.add(String(request.input.sandboxId));
-              return result;
-            }
-            const original = outside.effects
-              .filter(({ kind }) => kind === 'sandbox.create')
-              .map(({ input }) => WorkerStoragePlacementRecordSchema.parse(input.placement))
-              .find((placement) => placement.storageRef === request.input.storageRef &&
-                placement.writerGeneration === request.input.attachmentGeneration);
-            if (!original || !request.consumeResult)
-              throw new Error('Expected inspection of the exact recorded Create generation.');
-            const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId)
-            );
-            const storage = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              getWorkerStorageBinding({ sqlite }, { storageRef: original.storageRef })
-            );
-            if (!target?.ready || !storage) throw new Error('Expected admitted inspection authority.');
-            if (!definiteDeletes.has(original.providerAddress) && (
-              target.physicalEpoch === original.originHostEpochId || !target.freshEmpty || !target.predecessorFenced
-            )) throw new Error('Original Volume is still attached in the outside peer.');
-            const delivery = await request.beforeDelivery?.();
-            const current = typeof delivery === 'function' ? delivery : delivery?.kind === 'valid' ? delivery.value : undefined;
-            if (current?.()?.kind !== 'valid') throw new Error('Original inspection lost authority.');
-            const inspection = {
-              attachment: null,
-              layoutDigest: storage.layoutDigest,
-              scopeDigest: storage.scopeDigest,
-              state: 'available',
-              storageRef: storage.storageRef,
-              targets: storage.targets.filter(({ active }) => active)
-                .map(({ initialized, target, volumeRef }) => ({ initialized, target, volumeRef })),
-            };
-            await request.consumeResult(inspection, { connectionGeneration: target.connectionGeneration });
-            return inspection;
-          };
-        }
+        if (inspectPriorVolume) installFactoryVolumeInspection(() => coreDb, native, definiteDeletes);
         const accept = native.runtime.acceptNanoHostHarnessCommand;
         const command = vi
           .spyOn(native.runtime, 'acceptNanoHostHarnessCommand')
@@ -22894,7 +22905,10 @@ describe('createConfiguredTurnExecutor', () => {
           },
         ]),
       });
+    const { identityId } = await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb));
+    await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
     const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
+    const inspections = installFactoryVolumeInspection(() => coreDb, native);
     const commands: { operation: string; agentSessionId: unknown }[] = [];
     const accept = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
     const received = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand').mockImplementation(async (command) => {
@@ -22903,9 +22917,9 @@ describe('createConfiguredTurnExecutor', () => {
       return wire;
     });
     try {
-      let previousSandbox: unknown;
+      let previousPlacement: ReturnType<typeof WorkerStoragePlacementRecordSchema.parse> | undefined;
       let previousSession: string | undefined;
-      const sandboxIds: unknown[] = [];
+      const sandboxIds: string[] = [];
       for (const [index, agent] of [0, 1, 0, 1].entries()) {
         const manifest = manifests[agent]!;
         const thread = await store.createThread(workspaceId, `Replacement ${index}`);
@@ -22925,6 +22939,7 @@ describe('createConfiguredTurnExecutor', () => {
         await publishFactoryAdmission(store, entry);
         const before = native.effects.length;
         const beforeCommands = commands.length;
+        const beforeVolumeInspection = inspections.length;
         const admitted = await native.admitTurn(entry, {
           attemptId,
           agentSessionId,
@@ -22946,9 +22961,15 @@ describe('createConfiguredTurnExecutor', () => {
           expect(physical.map(({ kind }) => kind)).toEqual(
             index === 0 ? ['sandbox.create'] : ['bridge.close', 'sandbox.delete', 'sandbox.create']
           );
+          expect(inspections.slice(beforeVolumeInspection).map(({ input }) => input)).toEqual(
+            previousPlacement ? [{
+              storageRef: previousPlacement.storageRef,
+              attachmentGeneration: previousPlacement.writerGeneration,
+            }] : []
+          );
           if (index > 0) {
-            expect(physical[0]!.input.sandboxId).toBe(previousSandbox);
-            expect(physical[1]!.input.sandboxId).toBe(previousSandbox);
+            expect(physical[0]!.input.sandboxId).toBe(previousPlacement!.providerAddress);
+            expect(physical[1]!.input.sandboxId).toBe(previousPlacement!.providerAddress);
             const retirement = placement.filter(({ kind, input }) =>
               (kind === 'workspace.collect' && input.mode === 'capture') ||
               ['bridge.close', 'sandbox.delete', 'image.acquire', 'image.inspect', 'sandbox.create'].includes(kind)
@@ -22962,10 +22983,10 @@ describe('createConfiguredTurnExecutor', () => {
               'sandbox.create',
             ]);
           }
-          previousSandbox = physical.at(-1)!.input.sandboxId;
-          expect(previousSandbox).toEqual(expect.any(String));
-          expect(sandboxIds).not.toContain(previousSandbox);
-          sandboxIds.push(previousSandbox);
+          previousPlacement = WorkerStoragePlacementRecordSchema.parse(physical.at(-1)!.input.placement);
+          expect(previousPlacement.providerAddress).toEqual(expect.any(String));
+          expect(sandboxIds).not.toContain(previousPlacement.providerAddress);
+          sandboxIds.push(previousPlacement.providerAddress);
           const beforeCloseout = native.effects.length;
           const beforeInspection = commands.length;
           await admitted.complete();
