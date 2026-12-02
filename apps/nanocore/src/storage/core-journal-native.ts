@@ -77,6 +77,8 @@ import {
   releaseKernelExecutionScopesInDb,
   schedulerPreparationClockAllowsOperation,
   settleExecutionJournalStep,
+  type VerifiedCorePlacementClosure,
+  verifiedCorePlacementClosure,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
@@ -105,7 +107,6 @@ import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import {
   createNanoHostPlacementRetirementReceipt,
   encodeNanoHostPlacementRetirementRef,
-  type NanoHostPlacementRetirementReceipt,
   requireNanoHostPlacementRetirementReceipt,
 } from '../runtime/nanohost-placement-retirement.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -4727,43 +4728,6 @@ export function reserveCoreIdleCleanupInDb(
     exclusionRefs: [],
   });
   return encodeExecutionJournalValue(readExecutionJournalInvocation(db, admitted.ref));
-}
-
-const verifiedCorePlacementClosure = Symbol('verified-core-placement-closure');
-
-/** Call-local authority from the original Core, Workspace and NanoHost transaction join. */
-export interface VerifiedCorePlacementClosure {
-  readonly [verifiedCorePlacementClosure]: true;
-  readonly core: CoreDb;
-  readonly workspace: WorkspaceDb;
-  readonly native: CoreDb['sqlite'];
-  readonly requestId: string;
-  readonly receipt: NanoHostPlacementRetirementReceipt;
-}
-
-/** Grants only the exact journal writer the marker that the Core reservation just qualified. */
-export function readVerifiedCorePlacementClosure(
-  db: CoreDb | WorkspaceDb,
-  intent: ExecutionJournalIntent,
-  proof: VerifiedCorePlacementClosure
-): NanoHostPlacementRetirementReceipt {
-  if (
-    proof[verifiedCorePlacementClosure] !== true ||
-    proof.core !== db ||
-    !db.sqlite.inTransaction ||
-    !proof.native.inTransaction ||
-    !proof.workspace.sqlite.inTransaction ||
-    intent.execution.ref.owner.kind !== 'server' ||
-    intent.execution.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
-    intent.execution.ref.executionId !== `idle-cleanup:${proof.requestId}` ||
-    intent.stepId !== `effect:${proof.requestId}` ||
-    intent.carriage.requestId !== proof.requestId ||
-    !intent.control.authorityRefs.includes(proof.receipt.placementRef)
-  )
-    throw new CoreJournalRefusal(
-      'Placement retirement receipt requires verified Core ingress closure.'
-    );
-  return proof.receipt;
 }
 
 /** Checks original Workspace send lineage; the verified predecessor fence can cover unsettled sends. */

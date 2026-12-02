@@ -69,6 +69,7 @@ import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
 } from '../storage/control-store-worker-client.js';
+import { ControlWorkerStorageReleaseSchema } from '../storage/control-store-worker-protocol.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import {
   inspectAcceptedNanoHostFinalInDb,
@@ -101,7 +102,6 @@ import {
 } from '../storage/native-thread-login.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import { readWorkObservations } from '../storage/work-observations.js';
-import { ControlWorkerStorageReleaseSchema } from '../storage/worker-storage-binding-codecs.js';
 import {
   AgentSessionRecordSchema,
   assertCanonicalDirectory,
