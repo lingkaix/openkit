@@ -14,8 +14,13 @@ import type {
   ControlNanoHostTransportInput,
   ControlNanoHostTransportResult,
 } from '../auth/nanohost-transport-codecs.js';
-import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import {
+  getNanoHostRuntimeTarget,
+  type NanoHostRuntimeTargetRecord,
+} from '../runtime/nanohost-runtime-target-records.js';
+import {
+  activateWorkerStorageAttachment,
+  getWorkerStorageBinding,
   getWorkerStoragePlacement,
   prepareWorkerStorageContributor,
   reserveWorkerStoragePlacement,
@@ -149,6 +154,53 @@ export function reserveTestNanoHostSandbox(
   const retained = getWorkerStoragePlacement(owner, { createAttemptId: attemptId });
   if (!retained) throw new Error('Sandbox reservation fixture has no retained original placement.');
   return retained;
+}
+
+/** Admits and activates a Sandbox through Native writers using an exact fixture provider result. */
+export function admitTestNanoHostSandbox(
+  sqlite: Database.Database,
+  input: Omit<Parameters<typeof reserveTestNanoHostSandbox>[1], 'target'> & {
+    readonly runtimeTargetId: string;
+  }
+) {
+  const owner = { sqlite };
+  const target = getNanoHostRuntimeTarget(owner, input.runtimeTargetId);
+  if (!target) throw new Error('Sandbox activation fixture has no admitted RuntimeTarget.');
+  const placement = reserveTestNanoHostSandbox(sqlite, { ...input, target });
+  const reserved = getWorkerStorageBinding(owner, { storageRef: placement.storageRef });
+  if (!reserved) throw new Error('Sandbox activation fixture has no reserved storage.');
+  const targets = reserved.targets
+    .filter(({ active }) => active)
+    .map((candidate) => ({ ...candidate, initialized: true }));
+  const storage = activateWorkerStorageAttachment(owner, {
+    storageRef: reserved.storageRef,
+    expectedRevision: reserved.revision,
+    attachmentGeneration: reserved.attachmentGeneration,
+    sandboxBindingRef: input.projection.sandboxBindingRef,
+    now: input.now,
+    targets,
+    createSuccess: {
+      original: placement,
+      connectionGeneration: target.connectionGeneration,
+      result: {
+        sandboxId: placement.providerAddress,
+        state: placement.providerAddress,
+        providerNativeId: `native:${placement.sandboxRuntimeId}`,
+        storage: {
+          storageRef: reserved.storageRef,
+          attachmentGeneration: reserved.attachmentGeneration,
+          layoutDigest: reserved.layoutDigest,
+          scopeDigest: reserved.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  });
+  return { placement, storage };
 }
 
 /** Opens the real extension baseline with a query-only caller and a FULL native fixture worker. */

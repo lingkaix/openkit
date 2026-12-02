@@ -20,6 +20,7 @@ import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-tra
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import { agentSessionsRoot, nativeProductScope } from '../storage/workspace-file-records.js';
 import {
+  mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -34,6 +35,7 @@ import {
   dispatchNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
 } from '../test-support/nanohost-harness.js';
+import { admitTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import {
   retainPreparedTestNanoHostSubmission,
   seedTestNanoHostCompletedWorkspaceHandoff,
@@ -328,6 +330,28 @@ async function fixture(
   const harnessInstanceId = `harness:${randomUUID()}`;
   const bindingId = `session-binding:${randomUUID()}`;
   const integrationRef = `integration:${randomUUID()}`;
+  const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
+  const imageDigest = `sha256:${'a'.repeat(64)}`;
+  const { placement: admittedSandbox } = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    admitTestNanoHostSandbox(sqlite, {
+      attemptId: preparedAttempt.attemptId,
+      workspaceId: workspace.id,
+      threadId: environmentPackage.scope.threadId,
+      agentSessionId,
+      runtimeTargetId: target.targetId,
+      now: timestamp,
+      projection: {
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef: integrationRef,
+        sandboxCompatibilityKey,
+        imageDigest,
+        environmentClass: 'fixture',
+        maxOpenSessions: 8,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    })
+  );
   await createNanoHostHarnessRuntime(nativeStorage.owner, {
     maxActiveTurns: 1,
     adapterId: 'codex',
@@ -335,12 +359,12 @@ async function fixture(
     harnessBindingRef: `harness-binding:${randomUUID()}`,
     harnessInstanceId,
     harnessCompatibilityKey: 'd'.repeat(64),
-    imageDigest: `sha256:${'a'.repeat(64)}`,
+    imageDigest,
     originPhysicalEpoch: physicalEpoch,
     sandboxBindingRef,
-    sandboxCompatibilityKey: 'a'.repeat(64),
+    sandboxCompatibilityKey,
     sandboxIntegrationBindingRef: integrationRef,
-    sandboxRuntimeId: `sandbox:${randomUUID()}`,
+    sandboxRuntimeId: admittedSandbox.sandboxRuntimeId,
     runtimeTargetId: target.targetId,
     timestamp,
   });

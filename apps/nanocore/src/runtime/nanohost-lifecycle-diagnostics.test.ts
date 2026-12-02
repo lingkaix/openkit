@@ -20,6 +20,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
+  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
 } from '../test-support/admitted-nanohost.js';
@@ -31,6 +32,7 @@ import {
   recordTestExecutionAttempt,
 } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { admitTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import {
   TEST_NANOHOST_PHYSICAL_EPOCH,
   TEST_NANOHOST_PROVIDER_READINESS,
@@ -50,7 +52,6 @@ import {
   createNanoHostSessionDispatch,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
-
 import {
   markWorkerBackendWorkspaceHandoffComplete,
   recordWorkerBackendSessionMaterializing,
@@ -500,6 +501,28 @@ describe('Harness delivery localization through real Core and shim owners', () =
           ).status
         ).toBe(204);
         const now = new Date().toISOString();
+        const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
+        const imageDigest = `sha256:${'f'.repeat(64)}`;
+        const { placement } = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+          admitTestNanoHostSandbox(sqlite, {
+            attemptId: testEntityId('attempt', 'diag-lease'),
+            workspaceId: testEntityId('ws', 'diag-workspace'),
+            threadId: testEntityId('th', 'diag-thread'),
+            agentSessionId: testEntityId('as', 'diag-session'),
+            runtimeTargetId: target.identityId,
+            now,
+            projection: {
+              sandboxBindingRef: 'diag-turn-binding',
+              sandboxIntegrationBindingRef: 'diag-integration',
+              sandboxCompatibilityKey,
+              imageDigest,
+              environmentClass: 'fixture',
+              maxOpenSessions: 8,
+              maxHarnesses: 2,
+              maxActiveTurns: 1,
+            },
+          })
+        );
         await owner.harnessLifecycle({
           kind: 'runtime.create',
           adapterId: 'codex',
@@ -507,12 +530,12 @@ describe('Harness delivery localization through real Core and shim owners', () =
           harnessBindingRef: 'diag-harness-binding',
           harnessCompatibilityKey: 'b'.repeat(64),
           harnessInstanceId: 'diag-harness',
-          imageDigest: `sha256:${'f'.repeat(64)}`,
+          imageDigest,
           originPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
           sandboxBindingRef: 'diag-turn-binding',
-          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxCompatibilityKey,
           sandboxIntegrationBindingRef: 'diag-integration',
-          sandboxRuntimeId: 'diag-sandbox',
+          sandboxRuntimeId: placement.sandboxRuntimeId,
           runtimeTargetId: target.identityId,
           timestamp: now,
         });

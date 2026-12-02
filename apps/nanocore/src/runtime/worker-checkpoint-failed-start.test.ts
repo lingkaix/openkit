@@ -30,6 +30,7 @@ import { createApp } from '../test-support/app.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { admitTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
@@ -43,6 +44,7 @@ import {
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
 import { createNanoHostHarnessRuntime } from './nanohost-harness.js';
+
 import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import { getWorkerCheckpoint, listExportableWorkerCheckpoints } from './worker-checkpoints.js';
@@ -1081,18 +1083,40 @@ describe('checkpoint-owned never-submitted failed start', () => {
             getWorkerBackendSession({ sqlite }, attemptId)
           )!;
           const { value: nativeStorage } = await openAdmittedTestNanoHost(f.coreDb);
+          const sandboxCompatibilityKey = `sha256:${'b'.repeat(64)}`;
+          const imageDigest = `sha256:${'a'.repeat(64)}`;
+          const { placement } = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+            admitTestNanoHostSandbox(sqlite, {
+              attemptId,
+              workspaceId: anchor.workspaceId,
+              threadId: anchor.threadId,
+              agentSessionId: anchor.agentSessionId,
+              runtimeTargetId: anchor.runtimeTargetId,
+              now: f.attempt.createdAt,
+              projection: {
+                sandboxBindingRef: 'sandbox-binding',
+                sandboxIntegrationBindingRef: 'integration-binding',
+                sandboxCompatibilityKey,
+                imageDigest,
+                environmentClass: 'fixture',
+                maxOpenSessions: 8,
+                maxHarnesses: 2,
+                maxActiveTurns: 1,
+              },
+            })
+          );
           await createNanoHostHarnessRuntime(nativeStorage.owner, {
             adapterId: 'codex',
             adapterVersion: 'test',
             harnessBindingRef: 'harness-binding',
             harnessCompatibilityKey: 'a'.repeat(64),
             harnessInstanceId: 'harness',
-            imageDigest: `sha256:${'a'.repeat(64)}`,
+            imageDigest,
             originPhysicalEpoch: anchor.originPhysicalEpoch,
             sandboxBindingRef: 'sandbox-binding',
-            sandboxCompatibilityKey: 'b'.repeat(64),
+            sandboxCompatibilityKey,
             sandboxIntegrationBindingRef: 'integration-binding',
-            sandboxRuntimeId: 'sandbox',
+            sandboxRuntimeId: placement.sandboxRuntimeId,
             runtimeTargetId: anchor.runtimeTargetId,
             timestamp: f.attempt.createdAt,
           });

@@ -27,6 +27,7 @@ import {
   recordTestExecutionAttempt,
 } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { admitTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
@@ -232,19 +233,41 @@ async function prepareBackendLaunch(
   const harnessInstanceId = 'fixture-backend-harness';
   const sandboxIntegrationBindingRef = 'fixture-backend-integration';
   const agentSessionRuntimeBindingId = 'fixture-backend-session-binding';
+  const sandboxCompatibilityKey = `sha256:${'d'.repeat(64)}`;
+  const imageDigest = `sha256:${'c'.repeat(64)}`;
+  const { placement } = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    admitTestNanoHostSandbox(sqlite, {
+      attemptId,
+      workspaceId: lineage.workspaceId,
+      threadId: lineage.threadId,
+      agentSessionId: identity.agentSessionId,
+      runtimeTargetId: identity.runtimeTargetId,
+      now: timestamp,
+      projection: {
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef,
+        sandboxCompatibilityKey,
+        imageDigest,
+        environmentClass: 'fixture',
+        maxOpenSessions: 8,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    })
+  );
   await createNanoHostHarnessRuntime(owner, {
     adapterId: 'codex',
     adapterVersion: 'fixture',
     harnessBindingRef: 'fixture-backend-harness-binding',
     harnessCompatibilityKey: 'b'.repeat(64),
     harnessInstanceId,
-    imageDigest: `sha256:${'c'.repeat(64)}`,
+    imageDigest,
     originPhysicalEpoch: ORIGINAL_PHYSICAL_EPOCH,
     runtimeTargetId: identity.runtimeTargetId,
     sandboxBindingRef,
-    sandboxCompatibilityKey: 'd'.repeat(64),
+    sandboxCompatibilityKey,
     sandboxIntegrationBindingRef,
-    sandboxRuntimeId: 'fixture-backend-sandbox',
+    sandboxRuntimeId: placement.sandboxRuntimeId,
     timestamp,
   });
   await openNanoHostAgentSessionBinding(owner, {
