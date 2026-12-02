@@ -13,7 +13,7 @@ vi.mock('./runtime/agent-environment.js', async (importOriginal) => {
 });
 
 describe('route B queued Task receipts', () => {
-  // CARRIED(t-release-min): held Work Slot release
+  // CARRIED(t-release-min): base-blocked, not release-min; first task.start returns 409 recovery_required: Task Knowledge retrieval could not establish one coherent selection.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'gives two independent Tasks 202 while only the first native Turn has started',
     independentTasksAdmissionOwnership

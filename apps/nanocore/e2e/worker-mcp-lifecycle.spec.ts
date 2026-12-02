@@ -1467,7 +1467,7 @@ async function submitWorkerArtifact(
 }
 
 describe('public Worker MCP lifecycle', () => {
-  // CARRIED(t-release-min)
+  // CARRIED(t-release-min): base-blocked, not release-min; first task.start returned 409 (recovery_required).
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'runs sibling Workspace Turns and resumes the original Thread after Core and NanoHost restart',
     runPublicWorkerMcpLifecycle,

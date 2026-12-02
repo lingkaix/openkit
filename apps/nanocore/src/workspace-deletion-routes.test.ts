@@ -1556,7 +1556,7 @@ it.each([
   ['approved apply plan', '00000000-0000-4000-8000-000000000029'],
 ] as const)('refuses deletion while %s remains nonterminal', assertRefusesDeletionWhileNonterminal);
 
-// CARRIED(t-release-min)
+// CARRIED(t-release-min): base-blocked, not release-min; NanoHost Sandbox compatibility key is invalid.
 it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
   'refuses deletion while idle ready native binding remains nonterminal',
   () =>
