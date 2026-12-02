@@ -19,6 +19,7 @@ const root = path.join(process.env.RUNNER_TEMP ?? '/tmp', 'golden-path');
 const evidence = `${root}-evidence`;
 const appOrigin = 'http://127.0.0.1:18080';
 const hostOrigin = 'http://127.0.0.1:18081';
+const seedRestartOverride = '/etc/systemd/system/openkit-nanohost.service.d/golden-path.conf';
 const filename = 'golden-path.txt';
 const marker = 'golden-path-persistent-file-v1';
 const steerInput = 'Keep the reply to one line.';
@@ -237,12 +238,12 @@ class GoldenObservationUnknown extends Error {
 }
 
 /** Invokes one logical JSON operation and retains its public response. */
-async function operation(id, input = {}, retain = true, signal) {
+async function operation(id, input = {}, retain = true, { signal, retryCapture = true } = {}) {
   const evidenceNumber = retain ? ++calls : null;
   const url = `${appOrigin}/api/app/operations/${id}`;
   const request = {
     method: 'POST',
-    ...(id === 'task.steer' ? { redirect: 'error' } : {}),
+    ...(id === 'task.steer' || (id === 'turn.start' && !retryCapture) ? { redirect: 'error' } : {}),
     signal: signal ?? AbortSignal.timeout(id === 'worker-environment.prepare' ? 900_000 : 120_000),
     headers: {
       'content-type': 'application/json',
@@ -255,7 +256,7 @@ async function operation(id, input = {}, retain = true, signal) {
   let data;
   try {
     response =
-      id === 'turn.start'
+      id === 'turn.start' && retryCapture
         ? await submitTurn(url, request, input.workspaceId, evidenceNumber)
         : await fetch(url, request);
     data = await response.json();
@@ -590,10 +591,7 @@ async function install(providerPort) {
   );
   // One failure must stay observable; a manager retry cannot conceal a seed failure.
   await fs.mkdir('/etc/systemd/system/openkit-nanohost.service.d', { recursive: true });
-  await fs.writeFile(
-    '/etc/systemd/system/openkit-nanohost.service.d/golden-path.conf',
-    '[Service]\nRestart=no\n'
-  );
+  await fs.writeFile(seedRestartOverride, '[Service]\nRestart=no\n');
   await command('daemon-reload', 'systemctl', ['daemon-reload']);
   const bootstrap = await fs.readFile(
     path.join(data, 'server/files/auth/bootstrap-token.txt'),
@@ -700,7 +698,9 @@ async function observeRead(id, target, deadline, outcomeCode = 'turn_observation
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     try {
-      return await operation(id, target, true, AbortSignal.timeout(Math.min(remaining, 10_000)));
+      return await operation(id, target, true, {
+        signal: AbortSignal.timeout(Math.min(remaining, 10_000)),
+      });
     } catch (error) {
       if (!transientObservationFault(error)) throw error;
       lastFault = error;
@@ -784,7 +784,7 @@ async function steerRunningTurn(target, gate) {
 }
 
 /** Run exactly one ordinary Turn using the configured default Worker and retain its public records. */
-async function turn(label, expected, steerGate) {
+async function turn(label, expected, steerGate, { retryCapture = true } = {}) {
   phase = label;
   let input = `Read the existing ${filename} without rewriting it, then answer.`;
   if (label === 'first-turn')
@@ -793,7 +793,12 @@ async function turn(label, expected, steerGate) {
     steerGate.promptMarker = `golden-next-${randomUUID()}`;
     input = `Reply with ${expected}. This request has reference ${steerGate.promptMarker}.`;
   }
-  const admitted = await operation('turn.start', { ...selector, requestId: randomUUID(), input });
+  const admitted = await operation(
+    'turn.start',
+    { ...selector, requestId: randomUUID(), input },
+    true,
+    { retryCapture }
+  );
   const target = { ...selector, turnId: admitted.id };
   observedTurns.push(target);
   const steerItemId = steerGate ? await steerRunningTurn(target, steerGate) : null;
@@ -938,10 +943,14 @@ try {
     FROM worker_storage_bindings b
     JOIN sandbox_runtime_records c ON c.storage_ref = b.storage_ref
     WHERE b.storage_ref = ?
-  \`).all(storageRef).map((claim) => ({
-    ...claim,
-    physicalPredecessor: readProvedNanoHostPredecessorEpoch(reader, claim.targetId) !== null,
-  })));
+  \`).all(storageRef).map((claim) => {
+    const proof = readProvedNanoHostPredecessorEpoch(reader, claim.targetId);
+    return {
+      ...claim,
+      physicalPredecessor: proof !== null,
+      provedPredecessorEpoch: proof?.predecessor.physicalEpoch ?? null,
+    };
+  }));
   console.log(JSON.stringify(observe()));
 } finally {
   reader.close();
@@ -1078,6 +1087,91 @@ async function sameEpochReconnect(storageRef) {
   await health('reconnect_app_health_unknown');
   const after = await observe('same-epoch-after', await readiness(target.connectionGeneration));
   verifyReconnect(storageRef, before, after);
+  return after;
+}
+
+/** Check the admitted transport handoffs, not empty polls or mere receipt of a request. */
+function verifyW2Handoffs(stdout) {
+  const prefix = '/api/nanohost/transport/';
+  const handoffs = new Map([
+    [`${prefix}session/readiness 204`, 'ready'],
+    [`${prefix}effects/storage.inspect/result 204`, 'inspected'],
+    [`${prefix}effects/sandbox.create 200`, 'create'],
+  ]);
+  const events = [
+    ...stdout.matchAll(
+      /^nanocore http\.server\.request method=POST route=(\S+) status=(\d+) phase=handoff(?: |$)/gm
+    ),
+  ].flatMap(([, route, status]) =>
+    handoffs.has(`${route} ${status}`) ? [handoffs.get(`${route} ${status}`)] : []
+  );
+  assert.equal(
+    events.filter((event) => event === 'ready').length,
+    1,
+    'W2 requires exactly one accepted fresh readiness'
+  );
+  assert.equal(
+    events.filter((event) => event === 'create').length,
+    1,
+    'W2 requires exactly one delivered Create'
+  );
+  const readyAt = events.indexOf('ready');
+  const createAt = events.indexOf('create');
+  assert.ok(
+    readyAt < createAt && events.slice(readyAt + 1, createAt).includes('inspected'),
+    'Fresh readiness and an accepted storage.inspect result must precede W2 Create'
+  );
+  return events;
+}
+
+/** Join W2's isolated handoffs to release of the exact retained W1 writer. */
+async function verifyW2Recovery(since, original) {
+  const target = await operation('nanohost.runtime-target');
+  const [claim] = await reconnectClaims('w2-after-release', original.claims[0].storageRef);
+  const transport = await command('w2-transport', 'docker', [
+    'logs',
+    '--since',
+    since,
+    'golden-path-app',
+  ]);
+  const events = verifyW2Handoffs(transport);
+  assert.ok(
+    target.ready && target.freshEmpty && target.predecessorFenced && target.physicalEpoch,
+    'W2 must use an authenticated ready Host Epoch'
+  );
+  assert.equal(target.identityId, original.target.identityId);
+  assert.equal(target.deploymentId, original.target.deploymentId);
+  assert.ok(target.connectionGeneration > original.target.connectionGeneration);
+  assert.notEqual(
+    target.physicalEpoch,
+    original.target.physicalEpoch,
+    'W2 requires a distinct Host Epoch'
+  );
+  const [held] = original.claims;
+  assert.ok(
+    claim &&
+      claim.claimId === held.claimId &&
+      claim.storageRef === held.storageRef &&
+      claim.writerGeneration === held.writerGeneration &&
+      claim.originEpoch === held.originEpoch,
+    'The accepted inspection must cover the original W1 writer'
+  );
+  assert.equal(
+    claim.provedPredecessorEpoch,
+    held.originEpoch,
+    'Require physical proof of the original W1 Epoch'
+  );
+  assert.equal(claim.released, 1, 'An accepted inspection must settle the original W1 release');
+  assert.equal(
+    claim.state,
+    'idle',
+    'Released W1 storage must remain available for the return Turn'
+  );
+  await save(
+    path.join(evidence, 'w2-supervised-recovery.json'),
+    { target, claim, events },
+    secrets
+  );
 }
 
 /** Reads attempt evidence using the exact readers packaged in this run's App image. */
@@ -1228,10 +1322,17 @@ async function run() {
       'A positive persistent association identity is required'
     );
     await save(path.join(evidence, 'w1-first.json'), { status: 'passed', ...w1 }, secrets);
+    // W1 proved seed/bootstrap; restore supervision before any W2 admission can retire its writer.
+    await fs.unlink(seedRestartOverride);
+    await command('restore-host-restart-policy', 'systemctl', ['daemon-reload']);
     phase = 'same-epoch-reconnect';
-    await sameEpochReconnect(before[0].storageRef);
+    const original = await sameEpochReconnect(before[0].storageRef);
     selector = w2;
-    await fileObservation(await turn('first-turn', 'GOLDEN FIRST OK'));
+    const w2Since = new Date().toISOString();
+    await fileObservation(
+      await turn('first-turn', 'GOLDEN FIRST OK', undefined, { retryCapture: false })
+    );
+    await verifyW2Recovery(w2Since, original);
     assert.equal(
       (await operation('worker-environment.list', { workspaceId: w2.workspaceId })).items.length,
       1,
@@ -1423,6 +1524,16 @@ async function checkTurnCaptureRetry() {
       { ...unmarked, outcome: 202 },
     ]);
 
+    let w2Posts = 0;
+    globalThis.fetch = async () => {
+      w2Posts++;
+      return refusal();
+    };
+    await assert.rejects(operation('turn.start', input, false, { retryCapture: false }), {
+      status: 409,
+    });
+    assert.equal(w2Posts, 1, 'W2 must not resubmit even with a valid capture retry marker');
+
     for (const [respond, expectedError, expectedTrace, workspaceId = input.workspaceId] of [
       [() => refusal({ headers: {} }), { status: 409 }, { ...unmarked, outcome: 409 }],
       [
@@ -1459,6 +1570,29 @@ async function checkTurnCaptureRetry() {
     globalThis.fetch = realFetch;
     bearer = oldBearer;
   }
+}
+
+/** Reject missing recovery, duplicate readiness, and inspection after Create. */
+function checkW2Handoffs() {
+  const handoff = (effect, status) =>
+    `nanocore http.server.request method=POST route=/api/nanohost/transport/${effect} status=${status} phase=handoff`;
+  const ready = handoff('session/readiness', 204);
+  const inspected = handoff('effects/storage.inspect/result', 204);
+  const create = handoff('effects/sandbox.create', 200);
+  const emptyPoll = handoff('effects/storage.inspect', 204);
+  const read = (...lines) => verifyW2Handoffs(lines.join('\n'));
+  assert.deepEqual(read(emptyPoll, ready, inspected, create), ['ready', 'inspected', 'create']);
+  assert.throws(() => read(emptyPoll), /exactly one accepted fresh readiness/);
+  assert.throws(
+    () => read(ready, ready, inspected, create),
+    /exactly one accepted fresh readiness/
+  );
+  assert.throws(() => read(ready, inspected, create, create), /exactly one delivered Create/);
+  assert.throws(() => read(ready, emptyPoll, create), /accepted storage.inspect result/);
+  assert.throws(() => read(ready, create, inspected), /accepted storage.inspect result/);
+  console.log(
+    'W2 recovery self-check PASS: ordered handoffs, missing recovery, duplicate readiness/Create, empty poll, late inspection'
+  );
 }
 
 /** Keep the same-Epoch verdict sensitive to an unjustified release even if the Host still holds bytes. */
@@ -1807,6 +1941,7 @@ async function selfCheck() {
 
 const mode = process.argv[2];
 if (mode === 'self-check') {
+  checkW2Handoffs();
   checkReconnectObservation();
   await checkReconnectReadiness();
   await checkTurnCaptureRetry();
