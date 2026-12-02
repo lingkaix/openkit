@@ -369,7 +369,6 @@ import {
   resolveWorkspaceReconciliationRecord,
 } from './workspace-reconciliation-records.js';
 import {
-  acceptWorkspaceBaseline,
   authorizeWorkspaceBaselineInitialization,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
@@ -836,7 +835,10 @@ async function submitTestNanoHostTurn(
 }
 
 /** Observes the actual queue commit before dispatch, within the caller's original case bound. */
-async function waitForFactoryHarnessCommand(coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>) {
+async function waitForFactoryHarnessCommand(
+  coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
+  sandboxBindingRef?: string
+) {
   const queued = Promise.withResolvers<void>();
   const queue = harnessRecords.queueNanoHostHarnessOperation;
   const observation = vi
@@ -850,8 +852,10 @@ async function waitForFactoryHarnessCommand(coreDb: Awaited<ReturnType<typeof cr
   const dispatch = async () => {
     const integration = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => sqlite
       .prepare(`SELECT sandbox_integration_binding_ref AS integrationRef
-        FROM sandbox_runtime_records ORDER BY created_at LIMIT 1`)
-      .get()) as { readonly integrationRef: string } | undefined;
+        FROM sandbox_runtime_records WHERE ? IS NULL OR sandbox_binding_ref = ?
+        ORDER BY created_at LIMIT 1`)
+      .get(sandboxBindingRef ?? null, sandboxBindingRef ?? null)) as
+      { readonly integrationRef: string } | undefined;
     return {
       command: integration
         ? await dispatchNanoHostHarnessOperation(coreDb, {
@@ -1323,37 +1327,86 @@ async function admitFactoryRetirementSuccessor(
   return { environmentPackage, admissionAttemptId, admissionAgentSessionId: scope.agentSessionId };
 }
 
-/** Seeds an already accepted retained slot as an explicit starting fact of continuity fixtures. */
-function seedAcceptedRetainedSlot(
-  coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
-  environmentPackage: AgentEnvironmentPackage,
-  storage: Awaited<ReturnType<typeof createAndReserveWorkerStorageAttachment>>,
-  workSlot: string
-): void {
-  const db = openWorkspaceDb(coreDb.dataRoot, environmentPackage.scope.workspaceId);
+/** Runs a donor Turn and releases its original placement through qualified continuity preparation. */
+async function retireFactoryStorageDonor(
+  coreDb: ReturnType<typeof openCoreDb>,
+  store: FsStore,
+  input: {
+    readonly label: string;
+    readonly ownerUserId: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+  }
+) {
+  const { label, ownerUserId, workspaceId, threadId } = input;
+  const manifest = createTestAgentSetup({
+    imageRef: `sha256:${'a'.repeat(64)}`,
+    requiredCapabilities: ['trusted-worker-inference-relay'],
+  }).manifest;
+  const readRuntimeConfig = () => createInMemoryRuntimeConfigSnapshot({
+    ...loadRuntimeConfig(coreDb.dataRoot),
+    agentManifests: [manifest],
+    gatewayConfig: createTestGatewayConfig(),
+    providerRegistry: new ProviderRegistry([{
+      id: 'agent-openrouter', displayName: 'Retained storage donor', kind: 'local',
+      models: ['openai/gpt-5.2'],
+    }]),
+  });
+  const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
+  installFactoryVolumeInspection(() => coreDb, native);
+  const backend = native.executor.executionBackend as WorkerGovernanceBackend;
+  let original: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
   try {
-    applyScopedMigrations(db);
-    const identity = {
-      workspaceId: environmentPackage.scope.workspaceId,
-      storageRef: storage.storageRef,
-      scopeDigest: storage.scopeDigest,
-      attachmentGeneration: storage.attachmentGeneration,
-      sandboxId: 'historical-sandbox',
-      workSlot,
-      collectionId: 'baseline',
-      agentSessionId: environmentPackage.scope.agentSessionId,
-      threadId: environmentPackage.scope.threadId,
-      turnId: environmentPackage.scope.turnId,
-      packageSnapshotId: environmentPackage.snapshotId,
-    };
-    authorizeWorkspaceBaselineInitialization(db, identity);
-    const head = {
-      tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
-      manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
-    };
-    acceptWorkspaceBaseline(db, identity, head, head.tree);
+    const donor = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${label}`,
+      requestId: testEntityId('tu', `${label}_request`).slice(3),
+      requestedAgentId: manifest.id,
+      workspaceId,
+      threadId,
+      turnId: testEntityId('tu', label),
+      text: 'Retain the donor storage.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+    });
+    await publishFactoryAdmission(store, donor);
+    const agentSessionId = testEntityId('as', label);
+    original = await native.admitTurn(donor, {
+      attemptId: testEntityId('attempt', label),
+      agentSessionId,
+      candidateAgentSessionId: agentSessionId,
+    });
+    await original.complete();
+    const retained = store.getAgentSession(agentSessionId).retainedStorage;
+    if (!retained) throw new Error('Donor has no retained storage.');
+    const participant = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      storageOwners.getWorkerStorageParticipant({ sqlite }, {
+        storageRef: retained.storageRef,
+        attachmentGeneration: retained.attachmentGeneration,
+        agentSessionId,
+      })
+    );
+    if (!participant) throw new Error('Donor has no exact storage participant.');
+    const successor = await admitFactoryRetirementSuccessor(
+      coreDb, store, original.pkg, `retire_${label}`
+    );
+    await backend.prepareAgentSessionContinuity!({
+      workspaceId,
+      threadId,
+      agentSessionId,
+      reuseAllowed: false,
+      ...successor,
+    });
+    await closeFactoryAttempt(coreDb, successor.admissionAttemptId);
+    const idleStorage = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getWorkerStorageBinding({ sqlite }, retained)
+    );
+    if (!idleStorage) throw new Error('Expected the released donor storage association.');
+    const donorSandboxBindingRef = original.attempt.bindingRef;
+    if (!donorSandboxBindingRef) throw new Error('Expected the admitted donor Sandbox binding.');
+    return { idleStorage, retainedWorkSlotRef: participant.workSlotRef, donorSandboxBindingRef };
   } finally {
-    db.sqlite.close();
+    await original?.cleanup();
+    await native.restore();
   }
 }
 
@@ -13994,121 +14047,34 @@ describe('createConfiguredTurnExecutor', () => {
   it('reuses current same-epoch continuity but refuses an unproved previous compatibility descriptor', async () => {
     const coreDb = await createFactoryCoreDb();
     const effects: NanoHostSessionEffectRequest[] = [];
-    const sessionDispatch: NanoHostSessionDispatch = {
-      async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
-        const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
-        effects.push(request);
-        if (request.kind === 'image.acquire') {
-          return { digest: request.input.imageReference };
-        }
-        if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
-        if (request.kind === 'sandbox.create') {
-          return nanoHostSandboxCreated(request);
-        }
-        if (request.kind === 'bridge.open') {
-          return { accepted: true, integrationReady: true, state: 'open' };
-        }
-        if (request.kind === 'workspace.collect')
-          return request.input.mode === 'baseline'
-            ? {
-                requestId: request.requestId,
-                outcome: 'baseline',
-                head: {
-                  tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
-                  manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
-                },
-              }
-            : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
-        if (request.kind === 'reference.import') return { state: 'imported' };
-        return { state: 'deleted' };
-      },
-      async poll() {
-        return null;
-      },
-      async result() {},
-      async route() {
-        throw new Error('Unexpected semantic route.');
-      },
+    const sessionDispatch = createFactoryNanoHostDispatch(effects);
+    const workspaceId = 'ws_00000000-0000-7734-9328-04bb0a013ecb';
+    const predecessorThreadId = 'th_00000000-0000-7980-ad21-84518466e2ab';
+    const threadId = 'th_00000000-0000-7721-81c5-55891e4c429c';
+    const triggerActor = {
+      kind: 'user' as const,
+      id: 'usr_00000000-0000-7353-b5d8-71f1d581a738',
     };
     try {
-      await recordTestNativeRuntimeTarget(coreDb, 'target_restart_same_epoch', {
-        identityId: 'identity_restart_same_epoch',
-        deploymentId: 'deployment_restart_same_epoch',
+      const host = await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_local', {
+        identityId: host.identityId,
         physicalEpoch: factoryHostEpoch,
         allocationAt: '2026-09-06T00:00:00.000Z',
         readyAt: '2026-09-06T00:00:00.000Z',
       });
-      const layout = {
-        family: 'openkit-worker',
-        gid: 1000,
-        platform: { architecture: 'amd64', os: 'linux' },
-        targets: [{ target: '/sandbox' }, { target: '/workspace' }],
-        uid: 1000,
-        version: '1',
-        workingDirectory: '/tmp/openkit-bootstrap',
-      };
-      // The predecessor Turn reserved, attached and (after proved Sandbox cleanup) released the storage.
-      const { predecessor, idleStorage } = await withHistoryStorageAttempt(
-        coreDb,
-        {
+      await authorizeNanoHostPackage(coreDb, await completeNanoHostPackage({
+        scope: { threadId: predecessorThreadId, triggerActor, workspaceId },
+      }));
+      const store = new FsStore({ dataRoot: coreDb.dataRoot });
+      const { idleStorage, retainedWorkSlotRef, donorSandboxBindingRef } =
+        await retireFactoryStorageDonor(coreDb, store, {
           label: 'restart_same_epoch_predecessor',
-          runtimeTargetId: 'target_restart_same_epoch',
-          threadId: 'th_00000000-0000-7980-ad21-84518466e2ab',
-          workspaceId: 'ws_00000000-0000-7734-9328-04bb0a013ecb',
-        },
-        async (owner) => {
-          const predecessor = await createAndReserveWorkerStorageAttachment(
-            coreDb,
-            {
-              agentSessionId: testEntityId('as', 'as_restart_same_epoch_predecessor'),
-              authorizeContributor: () => true,
-              deploymentId: 'deployment_restart_same_epoch',
-              layout,
-              purpose: 'work',
-              responsibleUserId: 'usr_00000000-0000-7353-b5d8-71f1d581a738',
-              runtimeTargetId: 'target_restart_same_epoch',
-              threadId: 'th_00000000-0000-7980-ad21-84518466e2ab',
-              workspaceId: 'ws_00000000-0000-7734-9328-04bb0a013ecb',
-            },
-            owner
-          );
-          const predecessorAttached = await activateWorkerStorageAttachment(
-            coreDb,
-            {
-              attachmentGeneration: predecessor.attachmentGeneration,
-              expectedRevision: predecessor.revision,
-              sandboxBindingRef: 'sandbox_restart_same_epoch_predecessor',
-              storageRef: predecessor.storageRef,
-              targets: predecessor.targets.map((target) => ({ ...target, initialized: true })),
-            },
-            owner
-          );
-          const idleStorage = await releaseWorkerStorageAttachment(
-            coreDb,
-            {
-              attachmentGeneration: predecessorAttached.attachmentGeneration,
-              cleanupProved: true,
-              expectedRevision: predecessorAttached.revision,
-              sandboxBindingRef: 'sandbox_restart_same_epoch_predecessor',
-              storageRef: predecessorAttached.storageRef,
-            },
-            currentAdmittedTestNanoHostOwner(coreDb)!.releaseIdleSandboxStorage
-          );
-          return { predecessor, idleStorage };
-        }
-      );
-      const retainedWorkSlotRef = predecessor.currentWorkSlotRef;
-      if (!retainedWorkSlotRef) throw new Error('Expected predecessor retained work slot.');
-      expect(retainedWorkSlotRef).not.toBe(
-        workerStorageDefaultWorkSlotRef(
-          'ws_00000000-0000-7734-9328-04bb0a013ecb',
-          'th_00000000-0000-7721-81c5-55891e4c429c'
-        )
-      );
-      const triggerActor = {
-        kind: 'user' as const,
-        id: 'usr_00000000-0000-7353-b5d8-71f1d581a738',
-      };
+          ownerUserId: triggerActor.id,
+          workspaceId,
+          threadId: predecessorThreadId,
+        });
+      expect(retainedWorkSlotRef).not.toBe(workerStorageDefaultWorkSlotRef(workspaceId, threadId));
       const packageResolution = {
         captureCoverage: { scope: 'server', value: 'off' } as const,
         agentSessionId: testEntityId('as', 'as_restart_same_epoch'),
@@ -14162,11 +14128,6 @@ describe('createConfiguredTurnExecutor', () => {
         )
       );
       await authorizeNanoHostPackage(coreDb, environmentPackage);
-      await new FsStore({ dataRoot: coreDb.dataRoot }).createThread(
-        environmentPackage.scope.workspaceId,
-        'Predecessor',
-        'th_00000000-0000-7980-ad21-84518466e2ab'
-      );
       bindNanoHostWorkerLineage(coreDb, environmentPackage, {
         attemptId: testEntityId('attempt', `lease-${environmentPackage.snapshotId}`),
         sandboxBindingRef: 'lease-binding:restart-same-epoch',
@@ -14186,11 +14147,26 @@ describe('createConfiguredTurnExecutor', () => {
           };
         }
       ).backend;
+      await anchorNanoHostMaterialization(coreDb, firstBackend, environmentPackage);
+      const sandboxBindingRef = factoryPackageBinding(coreDb, environmentPackage);
+      const materialization = await firstBackend.materialize(environmentPackage, {
+        sandboxBindingRef,
+        workerStorageChoice: {
+          expectedRevision: idleStorage.revision,
+          goalId: null,
+          kind: 'selected',
+          purpose: 'work',
+          reuseWorkSlotRef: retainedWorkSlotRef,
+          storageRef: idleStorage.storageRef,
+          taskId: null,
+        },
+        workspaceRoots: [],
+      });
       const settleNext = async (
         operation: 'session.open' | 'turn.start' | 'session.inspect',
         body: Readonly<Record<string, unknown>>
       ) => {
-        const { command } = await waitForFactoryHarnessCommand(coreDb);
+        const { command, integrationRef } = await waitForFactoryHarnessCommand(coreDb, sandboxBindingRef);
         if (!command || command.operation !== operation) {
           throw new Error(`Expected queued ${operation} Harness command.`);
         }
@@ -14205,33 +14181,11 @@ describe('createConfiguredTurnExecutor', () => {
         };
         await settleNanoHostHarnessOperation(coreDb, {
           result,
-          sandboxIntegrationBindingRef: (
-            readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-              .prepare(
-                `SELECT sandbox_integration_binding_ref AS integrationRef
-                 FROM sandbox_runtime_records ORDER BY created_at LIMIT 1`
-              )
-              .get()) as { readonly integrationRef: string }
-          ).integrationRef,
+          sandboxIntegrationBindingRef: integrationRef,
           timestamp: '2026-09-06T00:00:01.000Z',
         });
         await firstRuntime.acceptNanoHostHarnessResult(result);
       };
-      await anchorNanoHostMaterialization(coreDb, firstBackend, environmentPackage);
-      seedAcceptedRetainedSlot(coreDb, environmentPackage, idleStorage, retainedWorkSlotRef);
-      const materialization = await firstBackend.materialize(environmentPackage, {
-        sandboxBindingRef: factoryPackageBinding(coreDb, environmentPackage),
-        workerStorageChoice: {
-          expectedRevision: idleStorage.revision,
-          goalId: null,
-          kind: 'selected',
-          purpose: 'work',
-          reuseWorkSlotRef: retainedWorkSlotRef,
-          storageRef: idleStorage.storageRef,
-          taskId: null,
-        },
-        workspaceRoots: [],
-      });
       const recordedDigests: string[] = [];
       await firstBackend.bindNativeHandleRecorder?.(environmentPackage.snapshotId, (digest) => {
         recordedDigests.push(digest);
@@ -14270,11 +14224,6 @@ describe('createConfiguredTurnExecutor', () => {
         false,
         () => firstRuntime.cleanupBackendSession(firstBackend.planSession(environmentPackage))
       );
-      const sandboxBindingRef = (
-        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare('SELECT sandbox_binding_ref AS sandboxBindingRef FROM sandbox_runtime_records')
-          .get()) as { readonly sandboxBindingRef: string }
-      ).sandboxBindingRef;
       const storageBinding = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef }));
       if (!storageBinding) throw new Error('Expected attached retained storage.');
       const sandboxCount = (
@@ -14287,7 +14236,16 @@ describe('createConfiguredTurnExecutor', () => {
           count: number;
         }
       ).count;
-      expect(sandboxCount).toBe(1);
+      const readSandboxRows = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
+        .prepare(`SELECT sandbox_binding_ref AS bindingRef, drain_state AS drainState
+          FROM sandbox_runtime_records ORDER BY sandbox_binding_ref`)
+        .all());
+      const expectedSandboxRows = [
+        { bindingRef: donorSandboxBindingRef, drainState: 'draining' },
+        { bindingRef: sandboxBindingRef, drainState: 'accepting' },
+      ];
+      expect(sandboxCount).toBe(2);
+      expect(readSandboxRows()).toEqual(expectedSandboxRows);
       expect(storageCount).toBe(1);
       const settledEffectCount = effects.length;
       const idleBinding = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
@@ -14323,7 +14281,7 @@ describe('createConfiguredTurnExecutor', () => {
           sessionWorkspace: SessionWorkspaceMaterializationPlan;
         }
       ).sessionWorkspace.compatibilityKey.digest;
-      expect(idleBinding.sandboxCompatibilityKey).toMatch(/^[0-9a-f]{64}$/);
+      expect(idleBinding.sandboxCompatibilityKey).toMatch(/^sha256:[0-9a-f]{64}$/);
       expect(idleBinding.harnessCompatibilityKey).toMatch(/^[0-9a-f]{64}$/);
       expect(idleBinding).toMatchObject({
         agentSessionCompatibilityKey: deriveNanoHostAgentSessionCompatibilityKey({
@@ -14360,6 +14318,9 @@ describe('createConfiguredTurnExecutor', () => {
         retainedWorkSlotRef
       );
       expect(effects.slice(coldLookupEffects)).toEqual([]);
+      const coldSandboxRows = readSandboxRows();
+      expect(coldSandboxRows).toHaveLength(2);
+      expect(coldSandboxRows).toEqual(expectedSandboxRows);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get())
       ).toEqual({ count: 1 });
@@ -14391,7 +14352,8 @@ describe('createConfiguredTurnExecutor', () => {
       );
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-      ).toEqual({ count: 1 });
+      ).toEqual({ count: 2 });
+      expect(readSandboxRows()).toEqual(expectedSandboxRows);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings').get())
       ).toEqual({ count: 1 });
@@ -14410,9 +14372,10 @@ describe('createConfiguredTurnExecutor', () => {
       const legacyKey = nanoHostSandboxCompatibilityKey(environmentPackage);
       legacySerialization.mockRestore();
       expect(legacyKey).not.toBe(idleBinding.sandboxCompatibilityKey);
+      // RAW-SQL(corruption): the current writer cannot produce a pre-isolation compatibility key.
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare('UPDATE sandbox_runtime_records SET sandbox_compatibility_key = ?')
-        .run(legacyKey));
+        .prepare('UPDATE sandbox_runtime_records SET sandbox_compatibility_key = ? WHERE sandbox_binding_ref = ?')
+        .run(legacyKey, sandboxBindingRef));
       const oldDescriptorBackend = (
         createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -14438,8 +14401,8 @@ describe('createConfiguredTurnExecutor', () => {
       ).toThrow(WorkerNativeProofValidationError);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare('SELECT sandbox_compatibility_key AS key FROM sandbox_runtime_records')
-          .get())
+          .prepare('SELECT sandbox_compatibility_key AS key FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?')
+          .get(sandboxBindingRef))
       ).toEqual({ key: legacyKey });
       expect(effects.slice(settledEffectCount)).toEqual([]);
     } finally {
@@ -28504,61 +28467,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         'conversation',
         { privateOwnerUserId: ownerUserId, visibility: 'private' }
       );
-      const manifest = createTestAgentSetup({
-        imageRef: `sha256:${'a'.repeat(64)}`,
-        requiredCapabilities: ['trusted-worker-inference-relay'],
-      }).manifest;
-      const readRuntimeConfig = () => createInMemoryRuntimeConfigSnapshot({
-        ...loadRuntimeConfig(coreDb.dataRoot),
-        agentManifests: [manifest],
-        gatewayConfig: createTestGatewayConfig(),
-        providerRegistry: new ProviderRegistry([{
-          id: 'agent-openrouter', displayName: 'Foreign private contributor', kind: 'local',
-          models: ['openai/gpt-5.2'],
-        }]),
-      });
-      const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
-      installFactoryVolumeInspection(() => coreDb, native);
-      const backend = native.executor.executionBackend as WorkerGovernanceBackend;
-      let original: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
-      try {
-        const donor = await createTestQueueEntry(coreDb, {
-          backendId: 'nanohost',
-          queueEntryId: 'queue:foreign-private-donor',
-          requestId: testEntityId('tu', 'foreign_private_donor_request').slice(3),
-          requestedAgentId: manifest.id,
-          workspaceId,
-          threadId: privateThread.id,
-          turnId: testEntityId('tu', 'foreign_private_donor'),
-          text: 'Retain the private donor storage.',
-          triggerActor: { kind: 'user', id: ownerUserId },
-        });
-        await publishFactoryAdmission(store, donor);
-        const agentSessionId = testEntityId('as', 'foreign_private_donor');
-        original = await native.admitTurn(donor, {
-          attemptId: testEntityId('attempt', 'foreign_private_donor'),
-          agentSessionId,
-          candidateAgentSessionId: agentSessionId,
-        });
-        await original.complete();
-        const retained = store.getAgentSession(agentSessionId).retainedStorage;
-        if (!retained) throw new Error('Foreign-private donor has no retained storage.');
-        const successor = await admitFactoryRetirementSuccessor(
-          coreDb, store, original.pkg, 'retire_foreign_private_donor'
-        );
-        await backend.prepareAgentSessionContinuity!({
-          workspaceId,
-          threadId: privateThread.id,
-          agentSessionId,
-          reuseAllowed: false,
-          ...successor,
-        });
-        await closeFactoryAttempt(coreDb, successor.admissionAttemptId);
-        idle = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, retained));
-      } finally {
-        await original?.cleanup();
-        await native.restore();
-      }
+      ({ idleStorage: idle } = await retireFactoryStorageDonor(coreDb, store, {
+        label: 'foreign_private_donor',
+        ownerUserId,
+        workspaceId,
+        threadId: privateThread.id,
+      }));
     });
     try {
       if (!idle) throw new Error('Expected the released private storage association.');
