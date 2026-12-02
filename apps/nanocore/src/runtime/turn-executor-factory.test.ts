@@ -3602,7 +3602,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     }]),
   });
   const authority = createNanoHostTransportSessionAuthority();
-  const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+  let dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
   const enqueueCreate = dispatch.effect.bind(dispatch);
   const hostId = testEntityId('host', 'release-min-peer');
   const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId: hostId });
@@ -3618,7 +3618,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expiresAt: '2099-01-01T00:00:00.000Z',
     },
   });
-  const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+  let native = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => config,
     nanoHostSessionDispatch: dispatch,
   });
@@ -3697,7 +3697,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       turnExecutor: native.executor,
       runtimeConfigManager: createRuntimeConfigManager({ dataRoot: coreDb.dataRoot, initialSnapshot: config }),
     };
-    const app = appOwner.createApp({ ...appOptions, mode: 'local', localUserId });
+    let app = appOwner.createApp({ ...appOptions, mode: 'local', localUserId });
     const purgeApp = admin ? appOwner.createApp({ ...appOptions, mode: 'server' }) : app;
     const complete = async (workspaceId: string, threadId: string, whileActive?: () => Promise<void>) => {
       const prior = admissions.mock.results.length;
@@ -3871,13 +3871,53 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         return;
       }
       const fresh = await reconnect(testEntityId('hepoch', 'release-min-fenced-successor'));
-      // Only the outside Host reports its completed renewal and detachment of the original writer.
-      retained.attachment = null;
       const absence = readAbsence();
       expect(absence).toMatchObject({ absence: 'epoch', target: {
         identityId: fresh.identityId, deploymentId: fresh.deploymentId,
         connectionGeneration: fresh.connectionGeneration, physicalEpoch: fresh.physicalEpoch,
       } });
+      const refuseWithoutDetach = async () => {
+        await expect(native.runtime.executionReconciler.runOnce()).rejects.toMatchObject({
+          errors: expect.arrayContaining([expect.objectContaining({ message: 'Host did not prove detached initialized storage.' })]),
+        });
+        expect(readProjectAStorage()).toContainEqual(original);
+        expect(readAbsence().original.placement.releaseProofRef).toBeNull();
+      };
+      await refuseWithoutDetach(); // Host still reports the writer attached.
+      volumes!.delete(placement.storageRef);
+      await refuseWithoutDetach();
+      volumes!.set(placement.storageRef, {
+        ...retained, attachment: null, targets: retained.targets.map((target) => ({ ...target, initialized: false })),
+      });
+      await refuseWithoutDetach();
+      volumes!.set(placement.storageRef, { ...retained, attachment: null, generation: retained.generation + 1 });
+      await refuseWithoutDetach();
+
+      // The outside owner detaches before the local process can inspect and commit. Reopen both owners.
+      retained.attachment = null;
+      volumes!.set(placement.storageRef, retained);
+      expect(readProjectAStorage()).toContainEqual(original);
+      const previous = native;
+      await previous.runtime.executionReconciler.stop();
+      await previous.restore();
+      dispatch.close();
+      await shutdownControlStoreWorkerClient();
+      dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      const enqueue = dispatch.effect.bind(dispatch);
+      native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => config, nanoHostSessionDispatch: dispatch,
+      }, previous.outside);
+      await dispatch.readiness(physical, factoryLoginProviderReadiness(fresh.physicalEpoch), admittedReadinessTarget({ ...fresh, coreDb }));
+      installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, volumes);
+      app = appOwner.createApp({
+        ...appOptions, mode: 'local', localUserId,
+        nanoHostSessionDispatch: dispatch,
+        nanoHostStorage: { state: 'ready', value: currentAdmittedTestNanoHostStorage(coreDb)! },
+        fileAdmission: native.fileAdmission,
+        workerControlGateway: native.workerControlGateway,
+        turnExecutor: native.executor,
+      });
+      expect(readAbsence().proofRef).toBe(absence.proofRef);
       await native.runtime.executionReconciler.runOnce();
       expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
         storageRef: placement.storageRef, attachmentGeneration: placement.writerGeneration,
@@ -4068,6 +4108,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     }));
   } finally {
     admissions.mockRestore();
+    dispatch.close();
     for (const client of clients) client.destroy();
     await authority.closeAllPhysicalConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -30728,8 +30769,8 @@ function installFactoryLoginCreatePeer(
     if (kind !== 'sandbox.create') {
       const storageRef = String(command.storageRef);
       const volume = volumes!.get(storageRef);
-      expect(volume?.generation, 'Host command uses the original writer generation').toBe(command.attachmentGeneration);
       if (kind === 'storage.purge') {
+        expect(volume?.generation, 'Host purge uses the original writer generation').toBe(command.attachmentGeneration);
         expect(volume?.attachment).toBeNull();
         volumes!.delete(storageRef);
         if (observations?.dropPurgeResult?.(storageRef)) {
@@ -30738,11 +30779,14 @@ function installFactoryLoginCreatePeer(
         }
         await dispatch.result(physical, kind, { requestId: command.requestId, storageRef, state: 'purged' });
       } else {
-        const { attachment, scopeDigest, layoutDigest, targets } = volume!;
+        const { attachment = null, scopeDigest = null, layoutDigest = null, targets = [] } = volume ?? {};
+        const state = !volume ? 'missing'
+          : volume.generation !== command.attachmentGeneration ? 'conflicted'
+          : targets.some(({ initialized }) => !initialized) ? 'incomplete'
+          : attachment ? 'attached' : 'available';
         await observations?.beforeInspection?.();
         await dispatch.result(physical, kind, {
-          requestId: command.requestId, storageRef,
-          state: attachment ? 'attached' : 'available', attachment, scopeDigest, layoutDigest, targets,
+          requestId: command.requestId, storageRef, state, attachment, scopeDigest, layoutDigest, targets,
           capacity: { availableBytes: 65_536, totalBytes: 131_072 },
         });
       }
