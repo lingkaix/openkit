@@ -167,6 +167,14 @@ test('ordinary root scripts use any placement rather than image', () => {
     esbuildProducers[0],
     esbuildProducers[0],
   ]);
+  const bundleCommand = rootManifest.scripts['bundle:openkit'] ?? '';
+  const bundleEsbuildIndex = bundleCommand.indexOf(esbuildProducers[0]);
+  assert.ok(
+    bundleEsbuildIndex > 0 &&
+      bundleCommand.slice(0, bundleEsbuildIndex).includes('@openkit/core-client...') &&
+      bundleCommand.slice(0, bundleEsbuildIndex).includes('@openkit/nanocore...'),
+    'bundle:openkit must build @openkit/core-client and @openkit/nanocore inputs before bundling'
+  );
 });
 
 test('workspace vitest test scripts select tap-flat reporter', () => {
