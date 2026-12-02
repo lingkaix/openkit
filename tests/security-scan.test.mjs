@@ -36,8 +36,10 @@ function source({
   fixed = false,
   summary = '',
   packagePurl = purl,
+  packageName = 'security-fixture',
   ecosystem = 'npm',
   version = '1.0.0',
+  versionsOnly = false,
 } = {}) {
   const vulnerability = {
     id,
@@ -45,20 +47,24 @@ function source({
     summary,
     affected: [
       {
-        package: { name: 'security-fixture', ecosystem, purl: packagePurl },
-        ranges: [
-          {
-            type: 'ECOSYSTEM',
-            events: [{ introduced: '0' }, ...(fixed ? [{ fixed: '2.0.0' }] : [])],
-          },
-        ],
+        package: { name: packageName, ecosystem, purl: packagePurl },
+        ...(versionsOnly
+          ? { versions: [version] }
+          : {
+              ranges: [
+                {
+                  type: 'ECOSYSTEM',
+                  events: [{ introduced: '0' }, ...(fixed ? [{ fixed: '2.0.0' }] : [])],
+                },
+              ],
+            }),
       },
     ],
   };
   return {
     packages: [
       {
-        package: { name: 'security-fixture', version, ecosystem, purl: packagePurl },
+        package: { name: packageName, version, ecosystem, purl: packagePurl },
         vulnerabilities: [vulnerability],
         groups: [{ ids: [id], aliases, ...(score == null ? {} : { max_severity: score }) }],
       },
@@ -108,6 +114,41 @@ test('native numeric severities project the Development Security class boundarie
       );
     }
   }
+});
+
+test('no-fix evidence must be open-ended, package-specific and cover every grouped advisory', () => {
+  const project = (observation) =>
+    findingsFromOsvSource(observation, { artifact, location, knownCves })[0].fixAvailable;
+  for (const modify of [
+    (affected) => {
+      affected.package.name = 'another-package';
+    },
+    (affected) => {
+      affected.package.ecosystem = 'Debian:12';
+    },
+    (affected) => {
+      affected.ranges[0].events.push({ last_affected: '1.0.0' });
+    },
+    (affected) => {
+      affected.ranges[0].events.push({ limit: '2.0.0' });
+    },
+  ]) {
+    const observation = source();
+    modify(observation.packages[0].vulnerabilities[0].affected[0]);
+    assert.equal(project(observation), undefined);
+  }
+
+  const grouped = source();
+  const entry = grouped.packages[0];
+  const id = 'GHSA-2345-6789-cfgj';
+  const addAdvisory = (options) => source({ id, ...options }).packages[0].vulnerabilities[0];
+  entry.groups[0].ids.push(id);
+  entry.vulnerabilities.push(addAdvisory({ versionsOnly: true }));
+  assert.equal(project(grouped), undefined);
+  entry.vulnerabilities[1] = addAdvisory({ fixed: true });
+  assert.equal(project(grouped), true);
+  entry.vulnerabilities[1] = addAdvisory({});
+  assert.equal(project(grouped), false);
 });
 
 test('only structured exploitation facts promote findings to K', () => {
@@ -405,6 +446,26 @@ if (process.argv[2] === '--version') {
         assert.match(record, /Present K\/C advisory ids .*: none/u);
         assert.match(record, /Recorded upstream advisory ids \(no fix reported; not clearance\)/u);
         for (const id of upstream.advisoryIds) assert.ok(record.includes(JSON.stringify(id)));
+
+        // Native OSV observation: the exact installed Debian version is affected; no range or fix is reported.
+        const [versionsOnly] = scan({
+          ...source({
+            ...fixture,
+            packageName: 'adduser',
+            packagePurl: 'pkg:deb/debian/adduser@3.134?arch=all&distro=bookworm',
+            version: '3.134',
+            versionsOnly: true,
+          }),
+          source: os.source,
+        });
+        assert.equal(versionsOnly.class, aliases.length ? 'K' : 'C');
+        assert.equal(versionsOnly.upstream, true);
+        assert.throws(
+          () => assertReleaseFindingGate({ ...gate, findings: [versionsOnly] }),
+          /gate refused/u
+        );
+        assert.equal(versionsOnly.fixAvailable, undefined);
+
         for (const findings of [
           scan({ ...source({ ...fixture, fixed: true }), source: os.source }),
           [{ ...upstream, fixAvailable: undefined }],

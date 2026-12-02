@@ -90,25 +90,36 @@ export function findingsFromOsvSource(source, { artifact, location, knownCves, d
             : score >= 7
               ? 'H'
               : 'N';
-      let fixAvailable = false;
+      let hasFix = false;
+      let allAdvisoriesReportNoFix = true;
       for (const id of ids) {
         covered.add(id);
         const vuln = byId.get(id);
         if (!Array.isArray(vuln.affected)) refuse();
+        let hasOpenRange = false;
         for (const affected of vuln.affected) {
           if (affected.package?.name !== pkg.name || affected.package?.ecosystem !== pkg.ecosystem)
             continue;
           for (const range of affected.ranges ?? []) {
             if (!Array.isArray(range.events)) refuse();
+            if (range.events.some((event) => typeof event.fixed === 'string' && event.fixed.trim()))
+              hasFix = true;
+            // A single introduction in an ECOSYSTEM range explicitly covers all later versions.
+            // A versions list, a bounded range, or another package's range does not prove no fix.
+            const first = range.events[0];
             if (
-              range.events.some(
-                (event) => typeof event.fixed === 'string' && event.fixed.length > 0
-              )
+              range.type === 'ECOSYSTEM' &&
+              range.events.length === 1 &&
+              typeof first?.introduced === 'string' &&
+              first.introduced.trim() &&
+              Object.keys(first).length === 1
             )
-              fixAvailable = true;
+              hasOpenRange = true;
           }
         }
+        allAdvisoriesReportNoFix &&= hasOpenRange;
       }
+      const fixAvailable = hasFix ? true : allAdvisoriesReportNoFix ? false : undefined;
       findings.push({
         id: ids[0],
         artifact,
