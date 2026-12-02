@@ -23794,9 +23794,12 @@ describe('createConfiguredTurnExecutor', () => {
       const expectResultOnly = vi.fn(async () => {
         throw new Error('Unexpected live result-only cleanup registration.');
       });
+      const createDispatch = createFactoryNanoHostDispatch(effects);
       const sessionDispatch: NanoHostSessionDispatch = {
+        readAcceptedProviderReadiness: createDispatch.readAcceptedProviderReadiness,
         async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
           const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+          if (request.kind === 'sandbox.create') return createDispatch.effect(request);
           effects.push(request);
           if (request.kind === 'bridge.close' || request.kind === 'sandbox.delete') {
             expect(
@@ -23809,9 +23812,6 @@ describe('createConfiguredTurnExecutor', () => {
             return { digest: request.input.imageReference };
           }
           if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
-          if (request.kind === 'sandbox.create') {
-            return nanoHostSandboxCreated(request);
-          }
           if (request.kind === 'bridge.open') {
             return { accepted: true, integrationReady: true, state: 'open' };
           }
@@ -23839,9 +23839,12 @@ describe('createConfiguredTurnExecutor', () => {
         },
       };
       try {
+        const { identityId } = await enrollAdmittedTestNanoHost(
+          coreDb,
+          await openAdmittedTestNanoHost(coreDb)
+        );
         await recordTestNativeRuntimeTarget(coreDb, 'target_idle_eviction', {
-          identityId: 'identity_idle_eviction',
-          deploymentId: 'deployment_idle_eviction',
+          identityId,
           physicalEpoch: factoryHostEpoch,
           allocationAt: '2026-09-06T00:00:00.000Z',
           readyAt: '2026-09-06T00:00:00.000Z',
