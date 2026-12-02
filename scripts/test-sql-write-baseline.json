@@ -210,6 +210,10 @@
   "apps/nanocore/src/storage/execution-attempt-native.test.ts": 2,
   "apps/nanocore/src/storage/execution-discovery.test.ts": 1,
   "apps/nanocore/src/storage/external-trigger-admissions.test.ts": 1,
+  "apps/nanocore/src/storage/fresh-baseline.test.ts": {
+    "count": 3,
+    "reason": "frozen-DDL probes; reserved values have no product writer"
+  },
   "apps/nanocore/src/storage/harness-runtime-lineage-native.test.ts": 3,
   "apps/nanocore/src/storage/index-rebuild.test.ts": 2,
   "apps/nanocore/src/storage/kernel-communication-receipts.test.ts": 2,

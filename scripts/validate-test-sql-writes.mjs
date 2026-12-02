@@ -138,18 +138,23 @@ function main() {
     process.exit(2);
   }
 
-  const limits = JSON.parse(readFileSync(baseline, 'utf8'));
-  if (
-    !limits ||
-    typeof limits !== 'object' ||
-    Array.isArray(limits) ||
-    Object.entries(limits).some(
-      ([file, count]) =>
-        !file.startsWith('apps/nanocore/') || !Number.isSafeInteger(count) || count < 1
-    )
-  ) {
+  const allowances = JSON.parse(readFileSync(baseline, 'utf8'));
+  if (!allowances || typeof allowances !== 'object' || Array.isArray(allowances))
     throw Error('Invalid NanoCore test SQL write baseline');
-  }
+  const limits = Object.fromEntries(
+    Object.entries(allowances).map(([file, allowance]) => {
+      const count = typeof allowance === 'number' ? allowance : allowance?.count;
+      if (
+        !file.startsWith('apps/nanocore/') ||
+        !Number.isSafeInteger(count) ||
+        count < 1 ||
+        (typeof allowance !== 'number' &&
+          (typeof allowance?.reason !== 'string' || !allowance.reason.trim()))
+      )
+        throw Error('Invalid NanoCore test SQL write baseline');
+      return [file, count];
+    })
+  );
 
   const counts = countTestSqlWrites(root);
   const growth = Object.entries(counts).filter(([file, count]) => count > (limits[file] ?? 0));
@@ -163,7 +168,13 @@ function main() {
   if (growth.length > 0) {
     process.exitCode = 1;
   } else if (args.length > 0 && lower.length > 0) {
-    writeFileSync(baseline, `${JSON.stringify(counts, null, 2)}\n`);
+    for (const file of lower) {
+      const count = counts[file];
+      if (!count) delete allowances[file];
+      else if (typeof allowances[file] === 'number') allowances[file] = count;
+      else allowances[file].count = count;
+    }
+    writeFileSync(baseline, `${JSON.stringify(allowances, null, 2)}\n`);
     console.log(`Lowered test SQL allowances in ${lower.length} files.`);
   }
 
