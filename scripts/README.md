@@ -79,7 +79,7 @@ Before `v0.1.0`, Core and Workspace each use one current SQL baseline. Previous-
 
 ## Storage Fitness Oracles
 
-`node scripts/validate-test-sql-writes.mjs` runs in `check:repo` and compares each NanoCore `*.test.ts` file and e2e source file against `test-sql-write-baseline.json`. It counts literal `INSERT`, `UPDATE`, and `DELETE` statements that name a Drizzle baseline table, plus `foreign_keys = OFF`. Mark deliberate corruption with `// RAW-SQL(corruption):` on the source line immediately before the write. State the corruption and why the product writer cannot produce it. If counts fall, run `node scripts/validate-test-sql-writes.mjs --refresh-shrink` to lower the allowances. A file with a higher count blocks refresh.
+`node scripts/validate-test-sql-writes.mjs` runs in `check:repo` and compares each NanoCore `*.test.ts` file and e2e source file against `test-sql-write-baseline.json`. The TypeScript parser finds SQL literals passed to named SQL calls and fixture SQL helpers. The ratchet counts `INSERT` including UPSERT, `REPLACE`, `UPDATE`, and `DELETE` for Drizzle baseline tables, plus `foreign_keys = OFF`. Mark deliberate corruption with `// RAW-SQL(corruption):` immediately above the statement that calls SQL. State the corruption and why the product writer cannot produce it. If counts fall, run `node scripts/validate-test-sql-writes.mjs --refresh-shrink` to lower the allowances. A file with a higher count blocks refresh.
 
 `node scripts/storage-table-partition-oracle.mjs` runs in `check:repo` and exits 1 when the applied table partition or a kernel DDL predicate fails. `node scripts/storage-removed-lookup-oracle.mjs` prints a diagnostic verdict and exits 0. A10's exact-build runtime test gates lookup reachability.
 

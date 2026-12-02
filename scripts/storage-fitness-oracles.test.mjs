@@ -7,7 +7,6 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   COMMUNICATION_TABLES,
-  countTestSqlWrites,
   evaluateLookups,
   evaluatePartition,
   KERNEL_TABLES,
@@ -20,6 +19,7 @@ import {
   SERVER_WORK_TABLES,
   supportTableName,
 } from './lib/storage-fitness-oracles.mjs';
+import { countTestSqlWrites } from './validate-test-sql-writes.mjs';
 
 const partitionScript = fileURLToPath(
   new URL('./storage-table-partition-oracle.mjs', import.meta.url)
@@ -36,14 +36,25 @@ test('counts literal writes to owned tables and ignores labeled corruption', () 
       'storage/write.test.ts',
       [
         'db.exec("INSERT OR REPLACE INTO main.[work_records] VALUES (1)");',
+        'expect(label).toMatch(/from [\x27"]name/);',
+        'db.prepare("INSERT INTO work_records VALUES (?)").run(2);',
+        'db["exec"]("REPLACE INTO work_records VALUES (3)");',
+        `db.run(\`INSERT INTO work_records VALUES (\${value}) ON CONFLICT (id) DO UPDATE SET id = excluded.id\`);`,
         'db.exec(`UPDATE "work_records"',
         '  SET value = 1; DELETE FROM work_records WHERE value = 2`);',
         'db.pragma("foreign_keys = OFF");',
         '// RAW-SQL(corruption): damaged work record; no product writer creates damage',
         'db.exec("DELETE FROM work_records");',
+        '// RAW-SQL(corruption): damaged work record; no product writer creates damage',
+        'db.exec(',
+        '  "DELETE FROM work_records"',
+        ');',
         '// db.exec("INSERT INTO work_records VALUES (2)");',
         'db.exec("INSERT INTO helper_table VALUES (3)");',
         'db.exec("SELECT \x27DELETE FROM work_records\x27");',
+        'fixture.fixtureSql(flag ? "UPDATE work_records SET id = 1" : "DELETE FROM work_records");',
+        'expect(text).toBe("INSERT INTO work_records VALUES (4)");',
+        'db.prepare("SELECT ?").run("DELETE FROM work_records");',
       ].join('\n')
     );
     const e2e = join(root, 'apps/nanocore/e2e');
@@ -51,7 +62,7 @@ test('counts literal writes to owned tables and ignores labeled corruption', () 
     writeFileSync(join(e2e, 'write.spec.ts'), 'db.exec("DELETE FROM work_records");');
     assert.deepEqual(countTestSqlWrites(root), {
       'apps/nanocore/e2e/write.spec.ts': 1,
-      'apps/nanocore/src/storage/write.test.ts': 4,
+      'apps/nanocore/src/storage/write.test.ts': 9,
     });
   });
 });
