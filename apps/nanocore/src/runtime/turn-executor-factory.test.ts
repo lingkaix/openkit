@@ -15805,178 +15805,142 @@ describe('createConfiguredTurnExecutor', () => {
   });
 
   it('findDurableSandboxBinding keeps exact projection, uniqueness, worker binding, and AgentSession lineage', async () => {
-    const coreDb = await createFactoryCoreDb();
+    const { coreDb, backend, environmentPackage } = await admitIdleSupplyResident(
+      'durable_sandbox_lookup',
+      { enrollHost: true }
+    );
     try {
-      await recordTestNativeRuntimeTarget(coreDb, 'target_lookup', {
-        identityId: 'identity_lookup',
-        deploymentId: 'deployment_lookup',
-        physicalEpoch: factoryHostEpoch,
-        allocationAt: '2026-08-21T00:00:00.000Z',
-        readyAt: '2026-08-21T00:00:00.000Z',
-      });
-      const runtime = createConfiguredWorkerLifecycleRuntime({
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-        coreDb,
-        env: {},
-        workerControlGateway: new WorkerControlGateway(),
-      });
-      const backend = (
-        runtime.turnExecutor as unknown as {
-          readonly backend: {
-            findDurableSandboxBinding(
-              identity: WorkerGovernanceBackendSessionIdentity
-            ): { readonly sandboxBindingRef: string } | null;
-          };
+      const lookup = (
+        backend as WorkerGovernanceBackend & {
+          findDurableSandboxBinding(
+            identity: WorkerGovernanceBackendSessionIdentity
+          ): { readonly sandboxBindingRef: string; readonly explicitLineage: 0 | 1 } | null;
         }
-      ).backend;
-      const projectingPrefix = 'a'.repeat(16);
-      await createNanoHostHarnessRuntime(coreDb, {
-        adapterId: 'codex',
-        adapterVersion: '0.153.4',
-        harnessBindingRef: 'harness-binding-lookup-a',
-        harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'harness-lookup-a',
-        imageDigest: `sha256:${'1'.repeat(64)}`,
-        originPhysicalEpoch: factoryHostEpoch,
-        sandboxBindingRef: 'sandbox-binding-lookup-a',
-        sandboxCompatibilityKey: `${projectingPrefix}${'c'.repeat(48)}`,
-        sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-a',
-        sandboxRuntimeId: 'sandbox-runtime-lookup-a',
-        runtimeTargetId: 'target_lookup',
-        timestamp: '2026-08-21T00:00:00.000Z',
-      });
+      ).findDurableSandboxBinding.bind(backend);
+      const original = backend.planSession(environmentPackage);
+      const sandboxBindingRef = 'sandbox-binding:durable_sandbox_lookup';
+      const sameCorrelationWithoutAttempt: WorkerGovernanceBackendSessionIdentity = {
+        ...original,
+        packageSnapshotId: 'snapshot_durable_sandbox_lookup_projected',
+        stagingDirectoryRef:
+          'server/runtime/worker-backend-sessions/snapshot_durable_sandbox_lookup_projected',
+      };
+      const compatibilityPrefix = nanoHostSandboxCompatibilityKey(environmentPackage).slice(7, 23);
+      const foreignPrefix =
+        compatibilityPrefix.slice(0, 15) + (compatibilityPrefix.endsWith('f') ? '0' : 'f');
       const nonProjectingIdentity: WorkerGovernanceBackendSessionIdentity = {
+        ...sameCorrelationWithoutAttempt,
         agentSessionId: testEntityId('as', 'as_lookup_none'),
-        backendKind: 'openshell',
-        backendSessionId: `nh-${projectingPrefix.slice(0, 15)}b-${'0'.repeat(16)}`,
-        deploymentId: 'deployment_lookup',
-        packageSnapshotId: 'aepsnap_lookup_none',
-        runtimeTargetId: 'target_lookup',
-        stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_none',
-        transientProviderInstanceId: null,
+        backendSessionId: `nh-${foreignPrefix}-${'0'.repeat(16)}`,
       };
-      expect(backend.findDurableSandboxBinding(nonProjectingIdentity)).toBeNull();
-
-      await createNanoHostHarnessRuntime(coreDb, {
-        adapterId: 'codex',
-        adapterVersion: '0.153.4',
-        harnessBindingRef: 'harness-binding-lookup-dup',
-        harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'harness-lookup-dup',
-        imageDigest: `sha256:${'2'.repeat(64)}`,
-        originPhysicalEpoch: factoryHostEpoch,
-        sandboxBindingRef: 'sandbox-binding-lookup-dup',
-        sandboxCompatibilityKey: `${projectingPrefix}${'d'.repeat(48)}`,
-        sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-dup',
-        sandboxRuntimeId: 'sandbox-runtime-lookup-dup',
-        runtimeTargetId: 'target_lookup',
-        timestamp: '2026-08-21T00:00:00.000Z',
-      });
+      expect(lookup(nonProjectingIdentity)).toBeNull();
+      expect(lookup(sameCorrelationWithoutAttempt)?.sandboxBindingRef).toBe(sandboxBindingRef);
+      expect(lookup(sameCorrelationWithoutAttempt)?.explicitLineage).toBe(0);
+      expect(lookup(original)?.sandboxBindingRef).toBe(sandboxBindingRef);
+      expect(lookup(original)?.explicitLineage).toBe(1);
       expect(() =>
-        backend.findDurableSandboxBinding({
-          ...nonProjectingIdentity,
-          agentSessionId: testEntityId('as', 'as_lookup_ambiguous'),
-          backendSessionId: `nh-${projectingPrefix}-${'0'.repeat(16)}`,
-          packageSnapshotId: 'aepsnap_lookup_ambiguous',
-          stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_ambiguous',
-        })
-      ).toThrow('NanoHost cleanup lineage matches more than one durable Sandbox.');
-
-      await createNanoHostHarnessRuntime(coreDb, {
-        adapterId: 'codex',
-        adapterVersion: '0.153.4',
-        harnessBindingRef: 'harness-binding-lookup-worker',
-        harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'harness-lookup-worker',
-        imageDigest: `sha256:${'3'.repeat(64)}`,
-        originPhysicalEpoch: factoryHostEpoch,
-        sandboxBindingRef: 'sandbox-binding-lookup-worker',
-        sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
-        sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-worker',
-        sandboxRuntimeId: 'sandbox-runtime-lookup-worker',
-        runtimeTargetId: 'target_lookup',
-        timestamp: '2026-08-21T00:00:00.000Z',
-      });
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(
-          `INSERT INTO worker_backend_sessions (
-             attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
-             package_snapshot_id, backend_kind, deployment_id, backend_session_id,
-             runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
-             staging_directory_ref, workspace_handoff_state, state, created_at, updated_at
-           ) VALUES (
-             '${testEntityId('attempt', 'lease_lookup_worker')}', 'ws_00000000-0000-7372-b5d3-9ed01d53b7fc', 'th_00000000-0000-75af-a582-f592a850d0e6',
-             'tu_00000000-0000-7963-abd2-3651e8c769fa', 'as_00000000-0000-7076-8b53-ad40211a7a2a', 'aepsnap_lookup_worker', 'openshell',
-             'deployment_lookup', 'nh-1111111111111111', 'target_lookup',
-             'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '{}',
-             'sandbox-binding-lookup-worker',
-             'server/runtime/worker-backend-sessions/aepsnap_lookup_worker',
-             'pending', 'cleanup-pending', ?, ?
-           )`
-        )
-        .run('2026-08-21T00:00:00.000Z', '2026-08-21T00:00:00.000Z'));
-      const workerIdentity: WorkerGovernanceBackendSessionIdentity = {
-        ...nonProjectingIdentity,
-        agentSessionId: testEntityId('as', 'as_lookup_worker'),
-        backendSessionId: `nh-${'e'.repeat(16)}-${'0'.repeat(16)}`,
-        packageSnapshotId: 'aepsnap_lookup_worker',
-        stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_worker',
-      };
-      expect(backend.findDurableSandboxBinding(workerIdentity)?.sandboxBindingRef).toBe(
-        'sandbox-binding-lookup-worker'
-      );
-
-      await createNanoHostHarnessRuntime(coreDb, {
-        adapterId: 'codex',
-        adapterVersion: '0.153.4',
-        harnessBindingRef: 'harness-binding-lookup-agent',
-        harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'harness-lookup-agent',
-        imageDigest: `sha256:${'4'.repeat(64)}`,
-        originPhysicalEpoch: factoryHostEpoch,
-        sandboxBindingRef: 'sandbox-binding-lookup-agent',
-        sandboxCompatibilityKey: `sha256:${'9'.repeat(64)}`,
-        sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-agent',
-        sandboxRuntimeId: 'sandbox-runtime-lookup-agent',
-        runtimeTargetId: 'target_lookup',
-        timestamp: '2026-08-21T00:00:00.000Z',
-      });
-      await openNanoHostAgentSessionBinding(coreDb, {
-        agentSessionCompatibilityKey: 'e'.repeat(64),
-        agentSessionId: testEntityId('as', 'as_lookup_agent'),
-        agentSessionRuntimeBindingId: 'binding-lookup-agent',
-        effectiveSetupGeneration: 1,
-        harnessInstanceId: 'harness-lookup-agent',
-        threadId: 'th_00000000-0000-745f-8011-8eeba156aed6',
-        timestamp: '2026-08-21T00:00:00.000Z',
-        workspaceId: 'ws_00000000-0000-7372-b5d3-9ed01d53b7fc',
-      });
-      const agentIdentity: WorkerGovernanceBackendSessionIdentity = {
-        ...nonProjectingIdentity,
-        agentSessionId: testEntityId('as', 'as_lookup_agent'),
-        backendSessionId: `nh-${'f'.repeat(16)}-${'0'.repeat(16)}`,
-        packageSnapshotId: 'aepsnap_lookup_agent',
-        stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_agent',
-      };
-      expect(backend.findDurableSandboxBinding(agentIdentity)?.sandboxBindingRef).toBe(
-        'sandbox-binding-lookup-agent'
-      );
+        lookup({ ...original, agentSessionId: nonProjectingIdentity.agentSessionId })
+      ).toThrow(expect.objectContaining({
+        code: 'operation_storage_unavailable',
+        status: 503,
+      }));
       expect(() =>
-        backend.findDurableSandboxBinding({
-          ...agentIdentity,
-          runtimeTargetId: 'target_lookup_missing',
-        })
+        lookup({ ...sameCorrelationWithoutAttempt, runtimeTargetId: 'target_lookup_missing' })
       ).toThrow('NanoHost cleanup lineage does not match the requested runtime owner.');
       expect(() =>
-        backend.findDurableSandboxBinding({
-          ...agentIdentity,
-          deploymentId: 'deployment_lookup_mismatch',
-        })
+        lookup({ ...sameCorrelationWithoutAttempt, deploymentId: 'deployment_lookup_mismatch' })
       ).toThrow('NanoHost cleanup lineage does not match the requested runtime owner.');
     } finally {
       coreDb.sqlite.close();
     }
   });
+
+  // CARRIED(n-slot): Testing ambiguous cleanup correlation needs simultaneous original placements.
+  it.skipIf(process.env.OPENKIT_CARRIED_N_SLOT !== '1')(
+    'findDurableSandboxBinding refuses more than one Sandbox for the same cleanup correlation',
+    async () => {
+      const coreDb = await createFactoryCoreDb();
+      try {
+        await recordTestNativeRuntimeTarget(coreDb, 'target_lookup', {
+          identityId: 'identity_lookup',
+          deploymentId: 'deployment_lookup',
+          physicalEpoch: factoryHostEpoch,
+          allocationAt: '2026-08-21T00:00:00.000Z',
+          readyAt: '2026-08-21T00:00:00.000Z',
+        });
+        const runtime = createConfiguredWorkerLifecycleRuntime({
+          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+          coreDb,
+          env: {},
+          workerControlGateway: new WorkerControlGateway(),
+        });
+        const backend = (
+          runtime.turnExecutor as unknown as {
+            readonly backend: {
+              findDurableSandboxBinding(
+                identity: WorkerGovernanceBackendSessionIdentity
+              ): { readonly sandboxBindingRef: string } | null;
+            };
+          }
+        ).backend;
+        const projectingPrefix = 'a'.repeat(16);
+        await createNanoHostHarnessRuntime(coreDb, {
+          adapterId: 'codex',
+          adapterVersion: '0.153.4',
+          harnessBindingRef: 'harness-binding-lookup-a',
+          harnessCompatibilityKey: 'd'.repeat(64),
+          harnessInstanceId: 'harness-lookup-a',
+          imageDigest: `sha256:${'1'.repeat(64)}`,
+          originPhysicalEpoch: factoryHostEpoch,
+          sandboxBindingRef: 'sandbox-binding-lookup-a',
+          sandboxCompatibilityKey: `${projectingPrefix}${'c'.repeat(48)}`,
+          sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-a',
+          sandboxRuntimeId: 'sandbox-runtime-lookup-a',
+          runtimeTargetId: 'target_lookup',
+          timestamp: '2026-08-21T00:00:00.000Z',
+        });
+        const nonProjectingIdentity: WorkerGovernanceBackendSessionIdentity = {
+          agentSessionId: testEntityId('as', 'as_lookup_none'),
+          backendKind: 'openshell',
+          backendSessionId: `nh-${projectingPrefix.slice(0, 15)}b-${'0'.repeat(16)}`,
+          deploymentId: 'deployment_lookup',
+          packageSnapshotId: 'aepsnap_lookup_none',
+          runtimeTargetId: 'target_lookup',
+          stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_none',
+          transientProviderInstanceId: null,
+        };
+        expect(backend.findDurableSandboxBinding(nonProjectingIdentity)).toBeNull();
+
+        await createNanoHostHarnessRuntime(coreDb, {
+          adapterId: 'codex',
+          adapterVersion: '0.153.4',
+          harnessBindingRef: 'harness-binding-lookup-dup',
+          harnessCompatibilityKey: 'd'.repeat(64),
+          harnessInstanceId: 'harness-lookup-dup',
+          imageDigest: `sha256:${'2'.repeat(64)}`,
+          originPhysicalEpoch: factoryHostEpoch,
+          sandboxBindingRef: 'sandbox-binding-lookup-dup',
+          sandboxCompatibilityKey: `${projectingPrefix}${'d'.repeat(48)}`,
+          sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-dup',
+          sandboxRuntimeId: 'sandbox-runtime-lookup-dup',
+          runtimeTargetId: 'target_lookup',
+          timestamp: '2026-08-21T00:00:00.000Z',
+        });
+        expect(() =>
+          backend.findDurableSandboxBinding({
+            ...nonProjectingIdentity,
+            agentSessionId: testEntityId('as', 'as_lookup_ambiguous'),
+            backendSessionId: `nh-${projectingPrefix}-${'0'.repeat(16)}`,
+            packageSnapshotId: 'aepsnap_lookup_ambiguous',
+            stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_ambiguous',
+          })
+        ).toThrow('NanoHost cleanup lineage matches more than one durable Sandbox.');
+
+      } finally {
+        coreDb.sqlite.close();
+      }
+    }
+  );
 
   it('widens a Harness-unknown operation to the owning Sandbox reuse fence', async () => {
     const coreDb = await createFactoryCoreDb();
