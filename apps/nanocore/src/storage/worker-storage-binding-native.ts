@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { compareCodeUnits } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { readCorePlacementRetirement } from '../runtime/core-journal-records.js';
 import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-harness-records.js';
@@ -53,7 +54,7 @@ export function applyCoveringWorkerStorageRelease(
         volumeRef,
       }));
       const byTarget = (a: { target: string }, b: { target: string }) =>
-        a.target.localeCompare(b.target);
+        compareCodeUnits(a.target, b.target);
       if (
         inspection.storageRef !== binding.storageRef ||
         inspection.scopeDigest !== binding.scopeDigest ||
