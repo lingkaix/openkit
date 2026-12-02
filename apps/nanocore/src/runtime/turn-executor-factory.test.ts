@@ -12171,6 +12171,7 @@ describe('createConfiguredTurnExecutor', () => {
         excludedFromExport: true,
       } as const;
       const fixture = await admitIdleSupplyResident(label, {
+        enrollHost: true,
         effects,
         finishAfterLiveCheck: true,
         vaultBackend: () => vault!.backend(),
@@ -12889,7 +12890,7 @@ describe('createConfiguredTurnExecutor', () => {
   });
 
   it('retains original credential evidence after live-memory loss and lease expiry, refusing missing route hashes', async () => {
-    const f = await admitIdleSupplyResident('credential_admission');
+    const f = await admitIdleSupplyResident('credential_admission', { enrollHost: true });
     const workspaceDb = openWorkspaceDb(f.coreDb.dataRoot, f.environmentPackage.scope.workspaceId);
     try {
       const collector = f.backend as unknown as {
@@ -13088,7 +13089,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
   it('replays committed capture without another native scan or resolving unavailable check values', async () => {
-    const f = await admitIdleSupplyResident('capture_replay');
+    const f = await admitIdleSupplyResident('capture_replay', { enrollHost: true });
     try {
       const collector = f.backend as unknown as {
         collectWorkspaceSnapshot(session: unknown, boundary: 'turn-end'): Promise<unknown[]>;
@@ -18253,6 +18254,10 @@ describe('createConfiguredTurnExecutor', () => {
     const packageSnapshotId = 'aepsnap_factory_pre_bridge_failure';
     const operations: string[] = [];
     const sessionDispatch: NanoHostSessionDispatch = {
+      readAcceptedProviderReadiness: () => ({
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        assertCurrent() {},
+      }),
       async effect(
         requestOrConnection: object,
         carriedRequest?: NanoHostSessionEffectRequest
