@@ -2277,12 +2277,9 @@ describe('authoritative NanoHost session dispatch', () => {
 
     await expect(
       dispatch.effect(retiredHandle as never, {
-        input: {
-          kind: 'build',
-          packageSnapshotId: 'aepsnap-dispatch',
-          reference: 'workspace://build-context',
-        },
-        kind: 'attempt-image.acquire',
+        input: { imageReference: 'openkit:test' },
+        kind: 'image.acquire',
+        requestId: 'caller-created-effect',
       })
     ).rejects.toThrow(/connection|authoritative|fenc/i);
     expect(routeHandler).not.toHaveBeenCalled();
