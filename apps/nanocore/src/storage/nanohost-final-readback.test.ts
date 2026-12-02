@@ -2922,6 +2922,7 @@ describe('K8b accepted-final readback', () => {
     const setSession = (column: string, value: string) =>
       mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
         sqlite
+          // RAW-SQL(corruption): Retained session differs from its submitted placement; the writer preserves that identity.
           .prepare(`UPDATE worker_backend_sessions SET ${column}=? WHERE attempt_id=?`)
           .run(value, ATTEMPT_ID)
       );
@@ -3109,6 +3110,7 @@ describe('K8b accepted-final readback', () => {
         if (survives.placement === 'epoch')
           sqlite
             .prepare(
+              // RAW-SQL(corruption): The original session points to another Epoch; no writer changes its origin.
               'UPDATE worker_backend_sessions SET origin_physical_epoch=? WHERE attempt_id=?'
             )
             .run(CONFLICTING_EPOCH, ATTEMPT_ID);
@@ -3156,10 +3158,12 @@ describe('K8b accepted-final readback', () => {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite
           .prepare(
+            // RAW-SQL(corruption): The session differs from the submitted Epoch or deployment; both are fixed at submission.
             'UPDATE worker_backend_sessions SET origin_physical_epoch=?, deployment_id=? WHERE attempt_id=?'
           )
           .run(originPhysicalEpoch, deploymentId, attemptId);
         sqlite
+          // RAW-SQL(corruption): The target agrees with a substituted session deployment; allocation forbids rebinding.
           .prepare('UPDATE nanohost_runtime_targets SET deployment_id=? WHERE target_id=?')
           .run(deploymentId, placed.runtimeTargetId);
       });
@@ -3754,6 +3758,7 @@ describe('K8b accepted-final readback', () => {
     );
     mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
       sqlite
+        // RAW-SQL(corruption): The session origin disagrees with the cleanup receipt; no writer changes the recorded origin.
         .prepare('UPDATE worker_backend_sessions SET origin_physical_epoch = ?')
         .run(CONFLICTING_EPOCH)
     );
