@@ -523,6 +523,10 @@ function nanoHostImageInspection(request: NanoHostSessionEffectRequest) {
 
 /** Returns the exact host-proved storage attachment for one sandbox.create fixture. */
 function nanoHostSandboxCreated(request: NanoHostSessionEffectRequest) {
+  const placement = request.input.placement as
+    | { readonly providerAddress: string; readonly sandboxRuntimeId: string }
+    | undefined;
+  if (!placement) throw new Error('Factory Sandbox Create requires an original placement.');
   const storage = request.input.storage as {
     readonly attachmentGeneration: number;
     readonly layoutDigest: string;
@@ -531,13 +535,16 @@ function nanoHostSandboxCreated(request: NanoHostSessionEffectRequest) {
     readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
   };
   return {
-    sandboxId: request.input.sandboxId,
-    state: 'created',
-    note: 'ignored',
+    sandboxId: placement.providerAddress,
+    providerNativeId: `native-${placement.sandboxRuntimeId}`,
+    state: placement.providerAddress,
     storage: {
       ...storage,
-      note: 'ignored',
-      targets: storage.targets.map((target) => ({ ...target, initialized: true, note: 'ignored' })),
+      targets: storage.targets.map(({ target, volumeRef }) => ({
+        target,
+        volumeRef,
+        initialized: true,
+      })),
     },
   };
 }
@@ -1356,7 +1363,12 @@ function createFactoryNanoHostDispatch(
     onExport?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
   } = {}
 ): NanoHostSessionDispatch {
+  let selectedTarget: Parameters<NonNullable<NanoHostSessionDispatch['readAcceptedProviderReadiness']>>[0] | undefined;
   return {
+    readAcceptedProviderReadiness(target) {
+      selectedTarget = target;
+      return { ...TEST_NANOHOST_PROVIDER_READINESS, assertCurrent() {} };
+    },
     async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
       const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
       effects.push(request);
@@ -1371,7 +1383,22 @@ function createFactoryNanoHostDispatch(
         hooks.onInspect?.();
         return nanoHostImageInspection(request);
       }
-      if (request.kind === 'sandbox.create') return nanoHostSandboxCreated(request);
+      if (request.kind === 'sandbox.create') {
+        const placement = WorkerStoragePlacementRecordSchema.parse(request.input.placement);
+        if (
+          !selectedTarget ||
+          placement.runtimeTargetId !== selectedTarget.targetId ||
+          placement.originHostEpochId !== selectedTarget.physicalEpoch ||
+          !request.consumeResult
+        ) {
+          throw new Error('Factory Create requires the original result carriage.');
+        }
+        const created = nanoHostSandboxCreated(request);
+        await request.consumeResult(created, {
+          connectionGeneration: selectedTarget.connectionGeneration,
+        });
+        return created;
+      }
       if (request.kind === 'bridge.open') {
         return { accepted: true, integrationReady: true, state: 'open' };
       }
