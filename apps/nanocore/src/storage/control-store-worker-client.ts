@@ -5535,7 +5535,9 @@ class ControlStoreWorkerClient {
           !available() ||
           !lease?.active ||
           lease.database !== database ||
-          lease.retention !== (mutation.stage === 'discord-retention')
+          // A drained retention call may settle a proved no-effect inbound refusal.
+          (mutation.stage !== 'settle-refusal' &&
+            lease.retention !== (mutation.stage === 'discord-retention'))
         )
           return communicationHeld;
         try {

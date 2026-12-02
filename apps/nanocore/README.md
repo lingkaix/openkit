@@ -715,6 +715,8 @@ Supported Vault request/review uses the existing Pending Request command-intent 
 
 `src/channel-services.ts` composes the Discord adapter and shared notification lifecycle with the existing Pending Request owners. The private signed entry is `/api/channels/discord/interactions`; account settings and delivery observations use the definition-driven channel family. Startup reads optional `channels.discord` configuration. The boot migration phase awaits native Attention reconciliation before recovery enumeration and channel admission; App and channel constructors do not reconcile sends. Pairing retains no credential privilege, sends carry App links only, and grants return to the App. The Core baseline holds the deployment-local transport records. Focused checks cover `src/channels`, `src/notifications`, and the channel-to-Pending Request seam. No real vendor operation is part of deterministic tests.
 
+On signed redelivery of a staged DM, the Discord owner checks the original key in Core. Administrator retention also checks scoped staged DMs after draining Communication producers. If complete Core history proves absence and the original posting has ended, Communication records a definite refusal so account-data deletion can proceed. Incomplete Core history keeps the outcome unknown and retains the hold.
+
 ## Identifier Boundaries
 
 Direct Task command replay uses the current worker Turn and existing command owner. Historical Task-to-Goal replay is removed under the authorized pre-stable reset because its producer is retired. Run the complete `src/server.test.ts` suite for current replay and lineage refusal.
