@@ -44,7 +44,10 @@ import {
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
-import { cleanupNanoHostPreparation } from '../bootstrap/nanohost-recovery.js';
+import {
+  bindBootNanoHostAttemptRecovery,
+  cleanupNanoHostPreparation,
+} from '../bootstrap/nanohost-recovery.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore } from '../lib/store.js';
@@ -72,6 +75,7 @@ import {
 import { ControlWorkerStorageReleaseSchema } from '../storage/control-store-worker-protocol.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import {
+  hasAppliedOriginalEpochFence,
   inspectAcceptedNanoHostFinalInDb,
   type NanoHostAcceptedFinalCommitment,
   requireCorePlacementWriterAbsence,
@@ -179,6 +183,10 @@ import {
   requireNanoHostExecutionAttempt,
   resolveNanoHostAttemptTokenBinding,
 } from './nanohost-attempt-records.js';
+import {
+  type AdmittedNanoHostAttemptRecovery,
+  finishStrandedNanoHostClose,
+} from './nanohost-attempt-recovery.js';
 import {
   nanoHostSandboxId,
   readNanoHostSandboxCorrelationId,
@@ -442,7 +450,14 @@ type NanoHostLifecycleOwner = Pick<
   } & Partial<
     Pick<
       NanoHostOwnerBinding,
-      'readWorkerCompletion' | 'commitCleanupOnly' | 'releaseCoveredStorage'
+      | 'readWorkerCompletion'
+      | 'commitCleanupOnly'
+      | 'releaseCoveredStorage'
+      | 'afterWorkerControlAcknowledgement'
+      | 'closeRecovery'
+      | 'classifyRecovery'
+      | 'recoverUndeliveredSuccessor'
+      | 'commitOrphanAudit'
     >
   >;
 
@@ -754,12 +769,22 @@ function createNanoHostWorkerLifecycleRuntime(
       throw new NanoHostCleanupFencePendingError();
     await backend.advanceIdleCleanup(selection);
   };
+  let strandedCloseRecovery: AdmittedNanoHostAttemptRecovery | undefined;
   executionReconciler = new ExecutionReconciler({
     coreDb,
     ...(readNanoHostEnvironment
       ? { nanoHost: createNanoHostCoreReads({ read: readNanoHostEnvironment }) }
       : {}),
     advanceIdleCleanup,
+    advanceStrandedClose: (binding, classifyOnly) =>
+      strandedCloseRecovery
+        ? backend.advanceStrandedClose(
+            binding,
+            strandedCloseRecovery,
+            (turnId) => turnExecutor.isTurnExecutionActive(turnId),
+            classifyOnly
+          )
+        : Promise.resolve(false),
   });
   const cleanupPreparation: WorkerGovernanceTurnExecutorOptions['cleanupPreparation'] =
     nanoHostOwner?.state === 'ready' &&
@@ -826,7 +851,12 @@ function createNanoHostWorkerLifecycleRuntime(
             backend.cleanupClaimedBackendSession(identity, carriage),
           ...(cleanupPreparation ? { cleanupPreparation } : {}),
           releaseTerminalScopes:
-            nanoHostOwner?.state === 'ready' ? nanoHostRecovery?.releaseTerminalScopes : undefined,
+            nanoHostOwner?.state === 'ready' && nanoHostRecovery?.releaseTerminalScopes
+              ? async (...args) => {
+                  await nanoHostRecovery.releaseTerminalScopes!(...args);
+                  executionReconciler.wake();
+                }
+              : undefined,
           nanoHostHarnessWriter: nanoHostOwner
             ? () => {
                 if (nanoHostOwner.state === 'ready') return nanoHostOwner.value;
@@ -883,7 +913,7 @@ function createNanoHostWorkerLifecycleRuntime(
     return environmentPackage;
   }
 
-  return {
+  const runtime: ConfiguredWorkerLifecycleRuntime = {
     executionReconciler,
     acquireHarnessLogin: (...args) => backend.acquireHarnessLogin(...args),
     readHarnessLoginNativeResume: (context) => backend.readHarnessLoginNativeResume(context),
@@ -1027,6 +1057,55 @@ function createNanoHostWorkerLifecycleRuntime(
     },
     turnExecutor,
   };
+  if (nanoHostOwner?.state === 'ready' && nanoHostRecovery?.idleSandbox) {
+    const {
+      read,
+      readWorkerCompletion,
+      afterWorkerControlAcknowledgement,
+      closeRecovery,
+      classifyRecovery,
+      recoverUndeliveredSuccessor,
+      commitOrphanAudit,
+      commitCleanupOnly,
+    } = nanoHostOwner.value;
+    if (
+      readWorkerCompletion &&
+      afterWorkerControlAcknowledgement &&
+      closeRecovery &&
+      classifyRecovery &&
+      recoverUndeliveredSuccessor &&
+      commitOrphanAudit &&
+      commitCleanupOnly
+    ) {
+      strandedCloseRecovery = bindBootNanoHostAttemptRecovery(
+        {
+          read,
+          readWorkerCompletion,
+          afterWorkerControlAcknowledgement,
+          closeRecovery,
+          classifyRecovery,
+          recoverUndeliveredSuccessor,
+          commitCleanupOnly,
+        },
+        {
+          coreDb,
+          reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
+        },
+        {
+          isTurnExecutionActive: runtime.isTurnExecutionActive,
+          cleanupClaimedBackendSession: runtime.cleanupClaimedBackendSession,
+          restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
+          inspectIdleCleanup: (identity) => executionReconciler.inspectIdleCleanup(identity),
+          commitPhysicalTransition: (input, authorize) =>
+            classifyRecovery(input, authorize ? { authorize } : undefined),
+          commitOrphanAudit,
+          commitOrphanRetirement: (input, audit) => classifyRecovery({ ...input, audit }),
+        }
+      );
+      nanoHostSessionDispatch?.bindPlacementRecoveryWake?.(() => executionReconciler.wake());
+    }
+  }
+  return runtime;
 }
 
 type InitialHarnessLoginAccess = Awaited<
@@ -2138,6 +2217,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         cause: failure,
       })
     );
+    if (pending.operation === 'session.close') this.idleCleanup.onCommit();
   }
 
   /** Acknowledges actual native consumption before resolving the live producer or slot. */
@@ -3811,13 +3891,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.requireLaterFreshRuntimeTarget(identity.runtimeTargetId, epoch, identity.deploymentId);
         if (durableSandbox) {
           await this.handoffSandboxAgentSessionProofs(durableSandbox.sandboxBindingRef);
-          if (recovery.carriage.retainFencedSandbox) recovery.carriage.assertCurrent();
-          await this.releaseWorkerStorageForSandbox(durableSandbox.sandboxBindingRef);
-          if (!recovery.carriage.retainFencedSandbox)
+          if (recovery.carriage.retainFencedSandbox) {
+            // The attempt closeout records only its own proof. Placement stays charged until the covering writer.
+            recovery.carriage.assertCurrent();
+          } else {
+            await this.releaseWorkerStorageForSandbox(durableSandbox.sandboxBindingRef);
             await removeNanoHostSandboxRuntimeByBinding(
               this.harnessWriter(),
               durableSandbox.sandboxBindingRef
             );
+          }
           this.forgetSharedSandbox(durableSandbox.sandboxCompatibilityKey);
         } else {
           await this.releaseWorkerStorageForFailedMaterialization(pendingStorage);
@@ -4287,6 +4370,111 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           this.idleCleanup.onCommit();
       }
     }
+  }
+
+  /** Classifies a lost terminal close at Boot, or advances it under the applied original Epoch fence. */
+  public async advanceStrandedClose(
+    binding: string,
+    recovery: AdmittedNanoHostAttemptRecovery,
+    isTurnExecutionActive: (turnId: string) => boolean,
+    classifyOnly?: true
+  ): Promise<boolean> {
+    const selected = this.readNanoHost((native) => {
+      const close = native.sqlite
+        .prepare(`SELECT s.sandbox_runtime_id AS sandboxRuntimeId,
+          json_extract(h.command_body_json,'$.agentSessionId') AS agentSessionId
+        FROM sandbox_runtime_records s JOIN harness_instance_records h USING (sandbox_runtime_id)
+        WHERE s.sandbox_binding_ref=? AND s.release_proof_ref IS NULL
+          AND s.lifecycle_state='failed' AND s.drain_state='draining'
+          AND s.cleanup_state='unknown' AND h.operation='session.close' AND h.operation_state='unknown'
+          AND NOT EXISTS (SELECT 1 FROM harness_instance_records peer
+            WHERE peer.sandbox_runtime_id=s.sandbox_runtime_id AND peer.harness_instance_id<>h.harness_instance_id
+              AND peer.lifecycle_state<>'closed')
+          AND NOT EXISTS (SELECT 1 FROM agent_session_runtime_bindings peer
+            WHERE peer.harness_instance_id=h.harness_instance_id
+              AND peer.agent_session_id<>json_extract(h.command_body_json,'$.agentSessionId'))`)
+        .get(binding) as { sandboxRuntimeId: string; agentSessionId: string | null } | undefined;
+      if (!close?.agentSessionId) return null;
+      const placement = getWorkerStoragePlacement(native, close);
+      if (!placement) return null;
+      const target = getNanoHostRuntimeTarget(native, placement.runtimeTargetId);
+      if (
+        !target ||
+        (!classifyOnly &&
+          (!target.ready ||
+            !target.freshEmpty ||
+            !target.predecessorFenced ||
+            !target.physicalEpoch ||
+            target.physicalEpoch === placement.originHostEpochId ||
+            !hasAppliedOriginalEpochFence(
+              this.coreDb,
+              native.sqlite,
+              target,
+              placement.originHostEpochId
+            )))
+      )
+        return null;
+      const anchors = readNanoHostWorkspaceCaptureAnchors(native, binding);
+      const attempts = anchors.map((anchor) =>
+        requireSchedulerExecutionAttempt(this.coreDb, anchor.attemptId)
+      );
+      const open = attempts.filter((attempt) => attempt.phase !== 'closed');
+      if (
+        open.length > 1 ||
+        open.some(
+          (attempt) =>
+            attempt.agentSessionId !== close.agentSessionId ||
+            attempt.phase !== 'closing' ||
+            isTurnExecutionActive(attempt.turnId)
+        )
+      )
+        return null;
+      const original = getWorkerBackendSession(native, placement.createAttemptId);
+      if (
+        !original ||
+        original.sandboxBindingRef !== binding ||
+        original.deploymentId !== target.deploymentId
+      )
+        return null;
+      return {
+        original,
+        open: open[0],
+        sandboxRuntimeId: placement.sandboxRuntimeId,
+        target: { ...target, physicalEpoch: target.physicalEpoch },
+      };
+    });
+    if (classifyOnly) return selected !== null;
+    if (!selected?.target.physicalEpoch || !this.sessionDispatch) return false;
+    // A Native ready row can precede the authenticated connection's published acknowledgement.
+    const readiness = this.sessionDispatch.readAcceptedProviderReadiness({
+      ...selected.target,
+      physicalEpoch: selected.target.physicalEpoch,
+    });
+    await this.assertWorkspaceCaptureSettled(binding, true);
+    readiness.assertCurrent();
+    if (
+      selected.open &&
+      !(await finishStrandedNanoHostClose(this.coreDb, recovery, selected.open.attemptId))
+    )
+      return false;
+    if (readCorePlacementRetirement(this.coreDb, binding, selected.sandboxRuntimeId)) return false;
+    readiness.assertCurrent();
+    const identity = this.durableBackendSessionIdentity(selected.original);
+    const { attemptId, originPhysicalEpoch } = selected.original;
+    const input = nanoHostCleanupEffectInput(identity, attemptId);
+    await this.beginIdleCleanupJournal(
+      identity,
+      attemptId,
+      'sandbox.delete',
+      createNanoHostEffectRequest(identity, attemptId, 'sandbox.delete', input).requestId!,
+      input,
+      originPhysicalEpoch,
+      Date.now() + NANO_HOST_HARNESS_RESULT_BUDGET_MS,
+      undefined,
+      undefined,
+      true
+    );
+    return true;
   }
 
   /** Executes exactly one selected leaf, with no normal cleanup classifier or recursive join. */
@@ -8127,6 +8315,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
     if (!anchor || anchor.state !== 'cleaned' || !anchor.physicalCleanedAt)
       return { ...correlation, state: 'pending' as const, fenceRef: null };
+    let coveredByEpoch = false;
     if (this.nanoHostOwner) {
       const original = readRetainedNanoHostSubmission(this.coreDb, attempt.attemptId);
       const receipt = this.readNanoHost((owner) => {
@@ -8175,18 +8364,34 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             ? cleanup
             : null;
         }
-        return readNanoHostPhysicalCleanupReceipt(
+        const receipt = readNanoHostPhysicalCleanupReceipt(
           owner.sqlite,
           original.lease,
           target,
           verifyPlacement
         );
+        coveredByEpoch = Boolean(
+          receipt &&
+            receipt.occurrence === null &&
+            receipt.cleanup.physicalEpoch !== anchor.originPhysicalEpoch &&
+            hasAppliedOriginalEpochFence(
+              this.coreDb,
+              owner.sqlite,
+              target,
+              anchor.originPhysicalEpoch
+            )
+        );
+        return receipt;
       });
       if (!receipt) return { ...correlation, state: 'pending' as const, fenceRef: null };
     }
     const identity = this.durableBackendSessionIdentity(anchor);
     const session = this.sessions.get(anchor.packageSnapshotId);
-    if (session && this.findDurableSandboxBinding(identity)?.drainState === 'draining') {
+    if (
+      !coveredByEpoch &&
+      session &&
+      this.findDurableSandboxBinding(identity)?.drainState === 'draining'
+    ) {
       // Close our own retained resident if the drain began after ordinary cleanup. Other
       // owners keep their collection and release; shared deletion stays behind their join.
       await this.cleanupSession(identity, { failedCloseout: true });
@@ -8211,6 +8416,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
       | undefined;
     if (
+      !coveredByEpoch &&
       resident &&
       (!['open', 'closed'].includes(resident.lifecycleState) ||
         resident.cleanupState !== 'clean' ||
@@ -9572,7 +9778,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       // Captured Sandbox bytes remain evidence; no NanoCore host repository is an apply target.
       return [];
     } finally {
-      finishCapture?.();
+      if (finishCapture) {
+        finishCapture();
+        this.idleCleanup.onCommit();
+      }
       db.sqlite.close();
     }
   }
@@ -11936,6 +12145,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
         }
         pending.reject(timeoutError);
+        if (pending.operation === 'session.close') this.idleCleanup.onCommit();
       },
       Math.max(
         0,

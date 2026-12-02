@@ -2553,7 +2553,10 @@ export function releaseCoreNanoHostTerminalInDb(
   readers: {
     readonly workspace: WorkspaceDb;
     readonly native: Parameters<typeof readNanoHostPhysicalCleanupReceipt>[0];
-    readonly verifyDrainAndRevocation: (lease: NanoHostRecoveryLease) => boolean;
+    readonly verifyDrainAndRevocation: (
+      lease: NanoHostRecoveryLease,
+      coveredByOriginalEpoch?: true
+    ) => boolean;
   }
 ): StorageDecision<ExecutionStepRef> {
   if (!db.sqlite.inTransaction || db.sqlite.readonly)
@@ -2609,12 +2612,21 @@ export function releaseCoreNanoHostTerminalInDb(
     )
       return { state: 'unknown' };
     const native = readNanoHostWorkerLease({ sqlite: readers.native }, grant, attempt);
+    const covered =
+      physical.occurrence === null &&
+      physical.cleanup.physicalEpoch !== physical.session.originPhysicalEpoch &&
+      hasAppliedOriginalEpochFence(
+        db,
+        readers.native,
+        target,
+        physical.session.originPhysicalEpoch
+      );
     const workspace = readTerminalReleaseWorkspace(db, readers.workspace, input, lease);
     if (
       !native ||
       native.binding.harnessOperationId !== workspace.consume.requestId ||
       native.binding.harnessSequence !== workspace.consume.sequence ||
-      !readers.verifyDrainAndRevocation(lease) ||
+      !readers.verifyDrainAndRevocation(lease, covered ? true : undefined) ||
       (volume !== undefined &&
         !provesSelectedVolumeRelease(db, lease, root, volume, readers, physical.session))
     )
@@ -4216,7 +4228,7 @@ function requireIdleDeletePredecessor(
 }
 
 /** Proves the original Epoch absent without treating the current predecessor as its identity. */
-function hasAppliedOriginalEpochFence(
+export function hasAppliedOriginalEpochFence(
   core: CoreDb,
   native: CoreDb['sqlite'],
   target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>,

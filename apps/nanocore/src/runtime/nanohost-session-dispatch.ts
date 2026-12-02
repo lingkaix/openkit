@@ -575,6 +575,8 @@ export interface NanoHostSessionDispatch {
   readAcceptedProviderReadiness(
     target: NanoHostProviderReadinessTarget
   ): NanoHostAcceptedProviderReadiness;
+  /** Wakes the bound execution owner after readiness is committed for this connection. */
+  bindPlacementRecoveryWake?(wake: () => void): void;
   /** Installs the one Core lifecycle dependency after construction; never an ambient service registry. */
   bindHarnessLogin?(handler: NanoHostHarnessLoginHandler): void;
   /** Truthful serving support only after the closed lifecycle dependency is actually installed. */
@@ -1116,6 +1118,7 @@ export function createNanoHostSessionDispatch(
   );
   const completedEffects = new Map<NanoHostEffectOperation, CompletedNanoHostEffect>();
   const readyPhysicalConnections = new WeakMap<object, NanoHostPhysicalReadiness>();
+  let wakePlacementRecovery: (() => void) | undefined;
   // A completed poll distinguishes a live connection from a poll-first successor.
   const completedEffectPollConnections = new WeakSet<object>();
   const createReceipts = new CreateReceiptStore(pendingEffects, currentEpoch);
@@ -1377,6 +1380,9 @@ export function createNanoHostSessionDispatch(
       const readiness = readyPhysicalConnections.get(physicalConnection);
       if (!readiness) throw effectTransportError(409, 'NanoHost Harness readiness is unavailable.');
       assertCurrentCarriage(physicalConnection, readiness);
+    },
+    bindPlacementRecoveryWake(wake) {
+      wakePlacementRecovery = wake;
     },
     supportsHarnessLogin: () => harnessLoginHandler !== undefined,
     bindHarnessLogin(handler) {
@@ -2441,6 +2447,8 @@ export function createNanoHostSessionDispatch(
       createReceipts.evictPriorEpochs(physicalEpoch);
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
       currentReadiness = acceptedReadiness;
+      // Do not join work on the readiness response path. All physical delivery still needs a poll.
+      if (wakePlacementRecovery) setImmediate(wakePlacementRecovery).unref();
     },
 
     async result(physicalConnection, operation, result, telemetryHeaders, signal) {

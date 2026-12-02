@@ -1095,7 +1095,8 @@ export function verifyNanoHostTerminalDrainAndRevocation(
   sqlite: Database.Database,
   lease: NanoHostRecoveryLease,
   recoveryFenceRef?: string,
-  submittedUnknownRecovery?: true
+  submittedUnknownRecovery?: true,
+  coveredByOriginalEpoch?: true
 ): boolean {
   const { attempt, grant } = lease;
   const fenceRef = recoveryFenceRef ?? attempt.fenceRef;
@@ -1162,7 +1163,9 @@ export function verifyNanoHostTerminalDrainAndRevocation(
       physicalEpoch: native.session.originPhysicalEpoch,
     }) as { bindingVersion: unknown; harnessVersion: unknown; clean: number | null } | undefined;
   if (!resident) return true;
-  if (resident.clean !== 1) return false;
+  // Core independently proves the original Epoch fence in this terminal transaction.
+  // A covered resident remains charged and is detached only by the placement writer.
+  if (resident.clean !== 1 && !coveredByOriginalEpoch) return false;
   return readRetainedV1({ schemaVersion: resident.bindingVersion }, () =>
     readRetainedV1({ schemaVersion: resident.harnessVersion }, () => true)
   );

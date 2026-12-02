@@ -516,6 +516,7 @@ describe('database setup', () => {
         'identity_id',
         'deployment_id',
         'connection_generation',
+        'closed_through_generation',
         'predecessor_fenced',
         'ready',
         'fresh_empty',

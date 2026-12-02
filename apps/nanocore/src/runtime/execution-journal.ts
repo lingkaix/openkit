@@ -108,7 +108,11 @@ export function listExecutionCandidates(
   db: CoreDb,
   after: string | null,
   nanoHost: Pick<NanoHostCoreReads, 'listDrainingResidents'>
-): { readonly candidates: readonly ExecutionCandidate[]; readonly next: string | null } {
+): {
+  readonly candidates: readonly ExecutionCandidate[];
+  readonly unmarked: readonly string[];
+  readonly next: string | null;
+} {
   const limit = 128;
   const page = nanoHost.listDrainingResidents(after, limit);
   if (
@@ -125,6 +129,7 @@ export function listExecutionCandidates(
       AND json_extract(s.invocation_json, '$.carriage.operation') IN ('bridge.close', 'sandbox.delete')
       AND json_extract(s.control_json, '$.kind') <> 'consume-receipt'
     ORDER BY s.execution_id, s.step_id`);
+  const unmarked: string[] = [];
   return {
     candidates: page.value.bindings.flatMap((binding) => {
       const candidates: ExecutionCandidate[] = (
@@ -149,18 +154,21 @@ export function listExecutionCandidates(
         .get(CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION, binding) as
         | { executionId: string; revision: number }
         | undefined;
-      return refusal
-        ? [
-            {
-              ref: {
-                execution: { owner: { kind: 'server' }, executionId: refusal.executionId },
-                stepId: 'fence',
-              },
-              revision: refusal.revision,
-            },
-          ]
-        : [];
+      if (!refusal) {
+        unmarked.push(binding);
+        return [];
+      }
+      return [
+        {
+          ref: {
+            execution: { owner: { kind: 'server' }, executionId: refusal.executionId },
+            stepId: 'fence',
+          },
+          revision: refusal.revision,
+        },
+      ];
     }),
+    unmarked,
     next: page.value.next,
   };
 }
