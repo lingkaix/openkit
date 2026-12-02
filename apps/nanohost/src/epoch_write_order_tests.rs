@@ -2348,3 +2348,7 @@ fn create_refused_inside_the_fence_gets_the_member_fault_before_any_result() {
         });
     });
 }
+
+/// First-materialization witnesses on the composed Create route; they reuse this file's fixtures.
+#[path = "first_materialization_tests.rs"]
+mod first_materialization_tests;
