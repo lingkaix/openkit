@@ -54,7 +54,10 @@ import {
   recordNanoHostEffectAcceptance,
 } from '../telemetry.js';
 import { publishCoreJournal } from './core-journal-owner.js';
-import { readExactEffectReceiptConsumption } from './core-journal-records.js';
+import {
+  readCorePlacementRetirement,
+  readExactEffectReceiptConsumption,
+} from './core-journal-records.js';
 import {
   OriginalEffectAuthorityChangedError,
   type ReadDecision,
@@ -339,7 +342,7 @@ export interface NanoHostSessionEffectRequest {
     | undefined;
   /** Original wall deadline of the producer supplying the bounded wait signal. */
   readonly deliveryDeadlineUnixMs?: number;
-  /** Commits the owner's outcome before acknowledgement; only original live Create success attests a connection generation. */
+  /** Consumes the owner's outcome before acknowledgement. Live Create and storage inspection receive the authenticated connection generation. */
   readonly consumeResult?:
     | ((
         result: Readonly<Record<string, unknown>>,
@@ -1222,6 +1225,14 @@ export function createNanoHostSessionDispatch(
     const scoped = source.value;
     if (scoped.kind !== 'found')
       return invalidPlacement(409, 'NanoHost original placement is absent or invalid.');
+    if (firstWrite && operation !== 'sandbox.delete' && operation !== 'bridge.close') {
+      const closure = readEffectFact(() =>
+        readCorePlacementRetirement(runtimeTarget.coreDb, null, scoped.placement.sandboxRuntimeId)
+      );
+      if (closure.kind !== 'valid') return closure;
+      if (closure.value)
+        return invalidPlacement(409, 'NanoHost original placement ingress is permanently closed.');
+    }
     if (fileEffect && firstWrite && scoped.placement.providerNativeId === null)
       return {
         kind: 'unknown',
@@ -3575,7 +3586,15 @@ async function settleNanoHostCorrelatedResult(
   }
   const callerResult =
     resourceSummary === undefined ? resultBody : { ...resultBody, resourceSummary };
-  await pending.consumeResult?.call(pending.callbackReceiver ?? pending, callerResult);
+  if (operation === 'storage.inspect' && pending.consumeResult) {
+    const readiness = readyPhysicalConnections.get(physicalConnection);
+    if (!readiness)
+      throw effectTransportError(409, 'NanoHost storage observation has no ready connection.');
+    requireCurrentReadiness(readiness);
+    await pending.consumeResult.call(pending.callbackReceiver ?? pending, callerResult, {
+      connectionGeneration: readiness.connectionGeneration,
+    });
+  } else await pending.consumeResult?.call(pending.callbackReceiver ?? pending, callerResult);
   // A live original keeps its journal consumer. A pinned result-only adopter adds only the Native ACK.
   const adopter = pendingEffects
     .get(operation)

@@ -347,6 +347,7 @@ import {
   readNanoHostFinalCloseDecision,
   refuseOrdinaryLinkedBackendFinish,
   releaseCoreNanoHostTerminalInDb,
+  reserveCoreIdleCleanupInDb,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
 import { workspaceRecoveryCandidateDigest } from './data-root-backup.js';
@@ -475,7 +476,10 @@ import { applyControlWorkerHeartbeat } from './worker-control-heartbeat-native.j
 import { ControlWorkerRecordPayloadSchema } from './worker-control-record-codecs.js';
 import { applyControlWorkerRecord } from './worker-control-record-native.js';
 import { applyControlWorkerImage } from './worker-image-native.js';
-import { applyControlWorkerStorageBinding } from './worker-storage-binding-native.js';
+import {
+  applyControlWorkerStorageBinding,
+  applyCoveringWorkerStorageRelease,
+} from './worker-storage-binding-native.js';
 import { WorkspaceApplyPlanConflictError } from './workspace-apply-plan-codecs.js';
 import { recordWorkspaceApplyPlanInDb } from './workspace-apply-plan-records.js';
 import { WorkspaceBackendHandoffRefusal } from './workspace-backend-handoff-codecs.js';
@@ -1055,7 +1059,8 @@ function domainRefusal(
           ? 'worker-image'
           : request.mutation.kind === 'harness-turn-lifecycle'
             ? 'harness-lifecycle'
-            : request.mutation.kind === 'worker-storage-purge'
+            : request.mutation.kind === 'worker-storage-purge' ||
+                request.mutation.kind === 'worker-storage-release'
               ? 'worker-storage-binding'
               : request.mutation.kind;
     if (
@@ -2625,6 +2630,11 @@ function applyNanoHostOwnerMutation(
         kind: mutation.kind,
         value: applyControlWorkerStorageBinding({ sqlite }, mutation.input),
       };
+    case 'worker-storage-release':
+      return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
+        kind: mutation.kind,
+        value: applyCoveringWorkerStorageRelease({ sqlite }, coreDb, mutation.input),
+      }));
     case 'worker-storage-purge':
       // The Scheduler census is rechecked on the pinned Core peer inside this deciding commit.
       return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
@@ -4314,6 +4324,28 @@ function flush(owner: OwnedDatabase): void {
                           );
                           return null;
                         }
+                      );
+                    }
+                    if (input.kind === 'idle-intent' && request.workspaceOwnerIdentity) {
+                      const workspaceId = input.package.workspaceId;
+                      return withCurrentPeerRead(
+                        workspaceDbPath(db.dataRoot, workspaceId),
+                        request.workspaceOwnerIdentity,
+                        (workspace) =>
+                          sqlite
+                            .transaction(() =>
+                              workspace
+                                .transaction(() =>
+                                  reserveCoreIdleCleanupInDb(
+                                    db,
+                                    input,
+                                    sqlite,
+                                    bindWorkspaceSqlite(workspace, db.dataRoot, workspaceId)
+                                  )
+                                )
+                                .deferred()
+                            )
+                            .deferred()
                       );
                     }
                     if (

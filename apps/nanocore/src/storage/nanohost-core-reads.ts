@@ -46,7 +46,7 @@ export function createNanoHostCoreReads(owner: {
                  WHERE h.sandbox_runtime_id=s.sandbox_runtime_id AND
                    (h.drain_state <> 'draining' OR h.lifecycle_state <> 'failed')
                ) AS refusalDrained
-             FROM sandbox_runtime_records s WHERE sandbox_binding_ref = ?`
+             FROM sandbox_runtime_records s WHERE sandbox_binding_ref = ? AND release_proof_ref IS NULL`
           )
           .get(bindingRef.parse(binding));
         return row === undefined ? null : resident.parse(row);
@@ -55,7 +55,7 @@ export function createNanoHostCoreReads(owner: {
       owner.read((sqlite) => {
         const size = pageLimit.parse(limit);
         const select =
-          "SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE drain_state = 'draining'";
+          "SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE drain_state = 'draining' AND release_proof_ref IS NULL";
         const rows =
           after === null
             ? sqlite
