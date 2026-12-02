@@ -21457,7 +21457,7 @@ describe('createConfiguredTurnExecutor', () => {
         });
       /** Observes every actual command, keeping credentials only as scoped equality hashes. */
       const definiteDeletes = new Set<string>();
-      const inspectPriorVolume = scenario === 'cross-thread-old-epoch-handoff';
+      const inspectPriorVolume = preNamingRecorded || scenario === 'cross-thread-old-epoch-handoff';
       const observe = () => {
         if (inspectPriorVolume) installFactoryVolumeInspection(() => coreDb, native, definiteDeletes);
         const accept = native.runtime.acceptNanoHostHarnessCommand;
@@ -22676,20 +22676,13 @@ describe('createConfiguredTurnExecutor', () => {
           } else {
             const observations = await dispatch(second);
             if (preNamingRecorded) {
-              expect(observations).toContainEqual({
-                status: 'rejected',
-                reason: expect.any(TurnStartValidationError),
-              });
-              expect(observations).toContainEqual({
-                status: 'rejected',
-                reason: expect.objectContaining({
-                  code: 'recovery_required',
-                  status: 409,
-                  message: 'The AgentSession runtime binding changed after scheduler dispatch.',
-                  cause: expect.objectContaining({
-                    message: 'The retained record could not be read.',
-                  }),
-                }),
+              const refusal = observations.find(({ status }) => status === 'rejected');
+              expect(refusal?.reason).toBeInstanceOf(TurnStartValidationError);
+              expect(refusal?.reason).toMatchObject({
+                code: 'recovery_required',
+                status: 409,
+                message: 'The AgentSession runtime binding changed after scheduler dispatch.',
+                cause: { message: 'The retained record could not be read.' },
               });
             }
             for (const observation of observations) {
