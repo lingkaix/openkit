@@ -61,6 +61,7 @@ import {
 import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from './test-support/nanohost-provider-readiness.js';
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
@@ -106,7 +107,7 @@ function retainedTree(root: string): unknown[] {
 /** Composes native HTTP, current credentials, real Core, file Store and the existing mutation gate. */
 async function fixture(
   fault: 'corrupt' | 'missing' | 'records' | 'index' | 'healthy' = 'corrupt',
-  options: { readonly runtimeFences?: boolean } = {}
+  options: { readonly runtimeFences?: RetainedAttachmentState } = {}
 ) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'retained-retirement-'));
   const coreDb = databases.openCoreDb(dataRoot);
@@ -204,7 +205,7 @@ async function fixture(
   writeFileSync(join(opaque, 'original.bin'), Buffer.from([0, 255, 1, 128]));
   // Earlier healthy Turns produced the runtime facts; the Workspace authority fails afterwards.
   const runtimeFences = options.runtimeFences
-    ? await retainRuntimeFences({ coreDb, workspaceId })
+    ? await retainRuntimeFences({ coreDb, workspaceId }, options.runtimeFences)
     : undefined;
   await shutdownControlStoreWorkerClient();
   if (fault === 'missing') rmSync(workspaceDbPath(dataRoot, workspaceId));
@@ -281,11 +282,14 @@ function rows(f: Fixture, table: string) {
   return f.coreDb.sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
 }
 
+/** Attachment states retained independently on one-slot RuntimeTargets. */
+type RetainedAttachmentState = 'reserved' | 'attached' | 'unknown';
+
 /** Creates existing runtime facts without launching a Worker or claiming an external effect. */
-async function retainRuntimeFences(f: {
-  readonly coreDb: databases.CoreDb;
-  readonly workspaceId: string;
-}) {
+async function retainRuntimeFences(
+  f: { readonly coreDb: databases.CoreDb; readonly workspaceId: string },
+  state: RetainedAttachmentState
+) {
   const target = await recordTestNativeRuntimeTarget(f.coreDb, 'retirement-target');
   const nanoHost = currentAdmittedTestNanoHostOwner(f.coreDb);
   if (!nanoHost) throw new Error('Retirement fixture has no admitted NanoHost owner.');
@@ -298,107 +302,122 @@ async function retainRuntimeFences(f: {
     platform: { architecture: 'amd64', os: 'linux' },
     targets: [{ target: '/workspace' }],
   };
-  for (const state of ['reserved', 'attached', 'unknown']) {
-    // Each storage association comes from an earlier Turn's own attempt, as production writes it:
-    // reservation and activation bound to that attempt, the uncertain-contact fence on the admitted owner.
-    const entry = await createTestQueueEntry(f.coreDb, {
-      backendId: 'nanohost',
-      queueEntryId: `retirement-history-${state}`,
-      requestedAgentId: 'agent_retirement',
-      text: 'Earlier Turn that prepared the retained storage.',
-      threadId: testEntityId('th', `retirement-${state}`),
-      triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
-      turnId: testEntityId('tu', `retirement-history-${state}`),
-      workspaceId: f.workspaceId,
-    });
-    const { attemptId } = await createSchedulerExecutionAttempt(f.coreDb, {
-      entry,
-      preparationInput: { admission: entry },
-    });
-    // The original preparation tuple, committed through the same owner commands production uses
-    // before any storage post (commitPreparedAgentSessionForTurn on an admitted NanoHost owner).
-    const agentSessionId = testEntityId('as', `retirement-${state}`);
-    const preparation = {
+  // Each storage association comes from an earlier Turn's own attempt, as production writes it:
+  // reservation and activation bound to that attempt, the uncertain-contact fence on the admitted owner.
+  const entry = await createTestQueueEntry(f.coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: `retirement-history-${state}`,
+    requestedAgentId: 'agent_retirement',
+    text: 'Earlier Turn that prepared the retained storage.',
+    threadId: testEntityId('th', `retirement-${state}`),
+    triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
+    turnId: testEntityId('tu', `retirement-history-${state}`),
+    workspaceId: f.workspaceId,
+  });
+  const { attemptId } = await createSchedulerExecutionAttempt(f.coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  // The original preparation tuple, committed through the same owner commands production uses
+  // before any storage post (commitPreparedAgentSessionForTurn on an admitted NanoHost owner).
+  const agentSessionId = testEntityId('as', `retirement-${state}`);
+  const preparation = {
+    attemptId,
+    agentSessionId,
+    inputRef: `aepsnap_${entry.turnId}_${agentSessionId}`,
+    bindingRef: `attempt-binding:${attemptId}`,
+  };
+  try {
+    await bindSchedulerExecutionAttemptSession(f.coreDb, preparation);
+    await finalizeSchedulerExecutionAttemptInput(f.coreDb, preparation);
+    const original = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+    const owner: AdmittedWorkerStorageAttachment = {
       attemptId,
-      agentSessionId,
-      inputRef: `aepsnap_${entry.turnId}_${agentSessionId}`,
-      bindingRef: `attempt-binding:${attemptId}`,
-    };
-    try {
-      await bindSchedulerExecutionAttemptSession(f.coreDb, preparation);
-      await finalizeSchedulerExecutionAttemptInput(f.coreDb, preparation);
-      const original = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
-      const owner: AdmittedWorkerStorageAttachment = {
-        attemptId,
-        target,
-        read: nanoHost.read,
-        write: nanoHost.writeStorageAttachment,
-        authorizeContributor: () => true,
-        // The production storageAttachmentAdmission predicate: the open, pre-submission attempt
-        // still carries its original non-null binding, exact package input and exact AgentSession.
-        isCurrentAttempt: () => {
-          const current = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
-          return (
-            current.phase === 'open' &&
-            current.backendId === 'nanohost' &&
-            current.deadline === null &&
-            current.bindingRef !== null &&
-            current.bindingRef === original.bindingRef &&
-            current.inputRef === preparation.inputRef &&
-            current.agentSessionId === preparation.agentSessionId
-          );
+      target,
+      read: nanoHost.read,
+      write: nanoHost.writeStorageAttachment,
+      authorizeContributor: () => true,
+      placement: {
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        createOperationId: `create:${attemptId}`,
+        createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+        createDeadline: '2099-01-01T00:00:00.000Z',
+        providerRequestUuid: null,
+        projection: {
+          sandboxBindingRef: preparation.bindingRef,
+          sandboxIntegrationBindingRef: `integration-binding:${attemptId}`,
+          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+          imageDigest: `sha256:${'c'.repeat(64)}`,
+          environmentClass: 'shared-worker',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
         },
-      };
-      const reserved = await createAndReserveWorkerStorageAttachment(
+      },
+      // The production storageAttachmentAdmission predicate: the open, pre-submission attempt
+      // still carries its original non-null binding, exact package input and exact AgentSession.
+      isCurrentAttempt: () => {
+        const current = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+        return (
+          current.phase === 'open' &&
+          current.backendId === 'nanohost' &&
+          current.deadline === null &&
+          current.bindingRef !== null &&
+          current.bindingRef === original.bindingRef &&
+          current.inputRef === preparation.inputRef &&
+          current.agentSessionId === preparation.agentSessionId
+        );
+      },
+    };
+    const reserved = await createAndReserveWorkerStorageAttachment(
+      f.coreDb,
+      {
+        agentSessionId,
+        authorizeContributor: () => true,
+        deploymentId: target.deploymentId,
+        layout,
+        now: NOW,
+        purpose: 'work',
+        responsibleUserId: FIXTURE_LOCAL_USER_ID,
+        runtimeTargetId: target.targetId,
+        threadId: testEntityId('th', `retirement-${state}`),
+        workspaceId: f.workspaceId,
+      },
+      owner
+    );
+    if (state === 'attached')
+      await activateWorkerStorageAttachment(
         f.coreDb,
         {
-          agentSessionId,
-          authorizeContributor: () => true,
-          deploymentId: target.deploymentId,
-          layout,
+          attachmentGeneration: reserved.attachmentGeneration,
+          expectedRevision: reserved.revision,
+          sandboxBindingRef: preparation.bindingRef,
+          storageRef: reserved.storageRef,
+          targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
           now: NOW,
-          purpose: 'work',
-          responsibleUserId: FIXTURE_LOCAL_USER_ID,
-          runtimeTargetId: target.targetId,
-          threadId: testEntityId('th', `retirement-${state}`),
-          workspaceId: f.workspaceId,
         },
         owner
       );
-      if (state === 'attached')
-        await activateWorkerStorageAttachment(
-          f.coreDb,
-          {
-            attachmentGeneration: reserved.attachmentGeneration,
-            expectedRevision: reserved.revision,
-            sandboxBindingRef: 'retained-sandbox',
-            storageRef: reserved.storageRef,
-            targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-            now: NOW,
-          },
-          owner
-        );
-      if (state === 'unknown')
-        await markWorkerStorageAttachmentUnknown(
-          f.coreDb,
-          {
-            attachmentGeneration: reserved.attachmentGeneration,
-            expectedRevision: reserved.revision,
-            storageRef: reserved.storageRef,
-            now: NOW,
-          },
-          nanoHost.workerStorageBinding
-        );
-    } finally {
-      await closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {
-        attemptId,
-        cause: 'worker-final-phase',
-        noOutstandingEffects: true,
-      });
-    }
+    if (state === 'unknown')
+      await markWorkerStorageAttachmentUnknown(
+        f.coreDb,
+        {
+          attachmentGeneration: reserved.attachmentGeneration,
+          expectedRevision: reserved.revision,
+          storageRef: reserved.storageRef,
+          now: NOW,
+        },
+        nanoHost.workerStorageBinding
+      );
+  } finally {
+    await closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {
+      attemptId,
+      cause: 'worker-final-phase',
+      noOutstandingEffects: true,
+    });
   }
   // A later Turn's submission is still unresolved; it holds the Workspace placement.
-  const entry = createSchedulerAdmissionEntry(f.coreDb, {
+  const unresolvedEntry = createSchedulerAdmissionEntry(f.coreDb, {
     backendId: 'nanohost',
     queueEntryId: 'retirement-queue',
     triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
@@ -414,7 +433,7 @@ async function retainRuntimeFences(f: {
     now: () => NOW,
   });
   recordTestExecutionAttempt(f.coreDb, {
-    entry,
+    entry: unresolvedEntry,
     attemptId: testEntityId('attempt', 'retirement-attempt'),
     agentSessionId: testEntityId('as', 'retirement-session'),
     inputRef: 'retained-package',
@@ -432,14 +451,6 @@ async function retainRuntimeFences(f: {
   ];
   const all = (sqlite: { prepare(sql: string): { all(): unknown[] } }, table: string) =>
     sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
-  const states = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-    sqlite.prepare('SELECT state FROM worker_storage_bindings ORDER BY rowid').pluck().all()
-  );
-  expect(states, 'precondition: the actual reserved, attached and unknown associations').toEqual([
-    'reserved',
-    'attached',
-    'unknown',
-  ]);
   return () => ({
     ...Object.fromEntries(coreTables.map((table) => [table, all(f.coreDb.sqlite, table)])),
     ...readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
@@ -767,10 +778,21 @@ describe('retained-only quarantine retirement: native operation and Core authori
     }
   );
 
-  it.each(['corrupt', 'missing'] as const)(
-    'retires %s authority without opening content, altering any retained entry or releasing runtime fences',
-    async (fault) => {
-      const f = await fixture(fault, { runtimeFences: true });
+  it.each([
+    ['corrupt', 'reserved'],
+    ['corrupt', 'attached'],
+    ['corrupt', 'unknown'],
+    ['missing', 'reserved'],
+    ['missing', 'attached'],
+    ['missing', 'unknown'],
+  ] as const)(
+    'retires %s authority without opening content, altering any retained entry or releasing runtime fences (%s)',
+    async (fault, state) => {
+      const f = await fixture(fault, { runtimeFences: state });
+      const states = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        sqlite.prepare('SELECT state FROM worker_storage_bindings ORDER BY rowid').pluck().all()
+      );
+      expect(states, 'precondition: the exact requested attachment state').toEqual([state]);
       const runtime = f.runtimeFences;
       if (!runtime) throw new Error('Retirement fixture has no runtime fences.');
       const beforeRuntime = runtime();
