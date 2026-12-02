@@ -57,7 +57,10 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
-import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
+import {
+  createNativeTaskAdmissionFixture,
+  modelNativeTaskVolumeInspection,
+} from '../test-support/native-task-admission.js';
 import { resolveAgentSessionCompatibilityKey } from '../test-support/prepared-agent-environment.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
@@ -1814,17 +1817,10 @@ describe('scheduler dispatch loop', () => {
     const releaseImage = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<string>();
     let held = false;
-    const volumes = new Map<
-      string,
-      {
-        attachment: { generation: number; sandboxId: string } | null;
-        generation: number;
-        scopeDigest: string;
-        layoutDigest: string;
-        targets: readonly object[];
-      }
-    >();
-    const effect = native.sessionDispatch.effect.bind(native.sessionDispatch);
+    const effect = modelNativeTaskVolumeInspection(
+      native.sessionDispatch,
+      target.connectionGeneration
+    );
     const image = vi
       .spyOn(native.sessionDispatch, 'effect')
       .mockImplementation(
@@ -1836,54 +1832,7 @@ describe('scheduler dispatch loop', () => {
             entered.resolve(request.requestId);
             await releaseImage.promise;
           }
-          if (request.kind === 'storage.inspect') {
-            const storageRef = String(request.input.storageRef);
-            const volume = volumes.get(storageRef);
-            if (
-              !volume ||
-              volume.generation !== request.input.attachmentGeneration ||
-              !request.consumeResult
-            )
-              throw new Error('Host inspection does not name a modeled Create generation.');
-            const beforeWrite = await request.beforeDelivery?.();
-            if (beforeWrite?.()?.kind !== 'valid')
-              throw new Error('Host inspection allowance changed.');
-            const { generation: _, ...retained } = volume;
-            const result = {
-              ...retained,
-              storageRef,
-              state: retained.attachment ? 'attached' : 'available',
-            };
-            await request.consumeResult(result, {
-              connectionGeneration: target.connectionGeneration,
-            });
-            return result;
-          }
-          const reply = await (carried ? effect(requestOrConnection, carried) : effect(request));
-          if (request.kind === 'sandbox.create') {
-            const { sandboxId, storage } = reply as {
-              sandboxId: string;
-              storage: {
-                storageRef: string;
-                attachmentGeneration: number;
-                scopeDigest: string;
-                layoutDigest: string;
-                targets: readonly object[];
-              };
-            };
-            volumes.set(storage.storageRef, {
-              generation: storage.attachmentGeneration,
-              scopeDigest: storage.scopeDigest,
-              layoutDigest: storage.layoutDigest,
-              targets: storage.targets,
-              attachment: { generation: storage.attachmentGeneration, sandboxId },
-            });
-          } else if (request.kind === 'sandbox.delete') {
-            for (const volume of volumes.values())
-              if (volume.attachment?.sandboxId === request.input.sandboxId)
-                volume.attachment = null;
-          }
-          return reply;
+          return carried ? effect(requestOrConnection, carried) : effect(request);
         }
       );
     const prepare = vi.spyOn(native.executor, 'prepareAgentSessionForTurn');
