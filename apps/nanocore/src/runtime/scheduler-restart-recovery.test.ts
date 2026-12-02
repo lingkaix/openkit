@@ -160,6 +160,7 @@ import {
   createNanoHostInitialImageRequest,
 } from './nanohost-effect-identity.js';
 import {
+  createNanoHostHarnessRuntime,
   deriveNanoHostAgentSessionCompatibilityKey,
   openNanoHostAgentSessionBinding,
 } from './nanohost-harness.js';
@@ -189,6 +190,7 @@ import { projectWorkerBackendCleanup } from './worker-backend-cleanup-projection
 import {
   getWorkerBackendSessionByPackage,
   readNanoHostWorkerRouteBinding,
+  readRetainedNanoHostWorkerRouteBinding,
 } from './worker-backend-session-records.js';
 import {
   getWorkerBackendSession,
@@ -215,6 +217,7 @@ import {
   activateWorkerStorageAttachment,
   createAndReserveWorkerStorageAttachment,
   getWorkerStorageBinding,
+  getWorkerStoragePlacement,
 } from './worker-storage-bindings.js';
 import * as workerTurnFailure from './worker-turn-failure.js';
 import {
@@ -3750,6 +3753,137 @@ async function recordBackendSession(
   }
 }
 
+/** Gives a launched recovery fixture its original admitted Sandbox, storage participant, and routed Harness. */
+async function retainOriginalRecoveryPlacement(coreDb: CoreDb, suffix: string): Promise<void> {
+  const attemptId = testEntityId('attempt', `lease_${suffix}`);
+  const { session, target, route } = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const session = getWorkerBackendSession({ sqlite }, attemptId);
+    return {
+      session,
+      target: session && getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId),
+      route: readRetainedNanoHostWorkerRouteBinding({ sqlite }, attemptId),
+    };
+  });
+  const owner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (
+    !session ||
+    !target ||
+    !route ||
+    !owner ||
+    session.originPhysicalEpoch !== target.physicalEpoch
+  )
+    throw new Error('Recovery fixture requires the original ready target and routed backend.');
+  const admission = requireSchedulerAdmissionEntry(
+    coreDb,
+    attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).queueEntryId
+  );
+  const projection = {
+    sandboxBindingRef: session.sandboxBindingRef,
+    sandboxIntegrationBindingRef: `integration-binding:${attemptId}`,
+    sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    environmentClass: 'shared-worker' as const,
+    maxOpenSessions: 2,
+    maxHarnesses: 2,
+    maxActiveTurns: 1,
+  };
+  const authorizeContributor = () => true;
+  const attachmentOwner: AdmittedWorkerStorageAttachment = {
+    attemptId,
+    target,
+    read: owner.read,
+    write: owner.writeStorageAttachment,
+    authorizeContributor,
+    placement: {
+      ...TEST_NANOHOST_PROVIDER_READINESS,
+      createOperationId: `create:${attemptId}`,
+      createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+      createDeadline: '2099-01-01T00:00:00.000Z',
+      providerRequestUuid: null,
+      projection,
+    },
+    isCurrentAttempt: () =>
+      attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+  };
+  const now = session.createdAt;
+  const storage = await createAndReserveWorkerStorageAttachment(
+    coreDb,
+    {
+      agentSessionId: session.agentSessionId,
+      authorizeContributor,
+      deploymentId: session.deploymentId,
+      layout: {
+        family: 'openkit-worker',
+        gid: 1000,
+        uid: 1000,
+        version: '1',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/sandbox' }, { target: '/workspace' }],
+        workingDirectory: '/tmp/openkit-bootstrap',
+      },
+      now,
+      purpose: 'work',
+      responsibleUserId: admission.triggerActor.id,
+      runtimeTargetId: target.targetId,
+      threadId: session.threadId,
+      workspaceId: session.workspaceId,
+    },
+    attachmentOwner
+  );
+  const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+  );
+  if (!original) throw new Error('Recovery fixture has no original Sandbox placement.');
+  const targets = storage.targets.map((target) => ({ ...target, initialized: true }));
+  await activateWorkerStorageAttachment(
+    coreDb,
+    {
+      attachmentGeneration: storage.attachmentGeneration,
+      expectedRevision: storage.revision,
+      sandboxBindingRef: projection.sandboxBindingRef,
+      storageRef: storage.storageRef,
+      targets,
+      now,
+      createSuccess: {
+        original,
+        connectionGeneration: target.connectionGeneration,
+        result: {
+          sandboxId: original.providerAddress,
+          state: original.providerAddress,
+          providerNativeId: `native:${original.sandboxRuntimeId}`,
+          storage: {
+            storageRef: storage.storageRef,
+            attachmentGeneration: storage.attachmentGeneration,
+            layoutDigest: storage.layoutDigest,
+            scopeDigest: storage.scopeDigest,
+            targets: targets.map(({ target, volumeRef, initialized }) => ({
+              target,
+              volumeRef,
+              initialized,
+            })),
+          },
+        },
+      },
+    },
+    attachmentOwner
+  );
+  await createNanoHostHarnessRuntime(owner, {
+    adapterId: 'codex',
+    adapterVersion: '1',
+    harnessBindingRef: `harness-binding:${attemptId}`,
+    harnessCompatibilityKey: 'd'.repeat(64),
+    harnessInstanceId: route.harnessInstanceId,
+    imageDigest: projection.imageDigest,
+    originPhysicalEpoch: original.originHostEpochId,
+    runtimeTargetId: original.runtimeTargetId,
+    sandboxBindingRef: projection.sandboxBindingRef,
+    sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
+    sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
+    sandboxRuntimeId: original.sandboxRuntimeId,
+    timestamp: now,
+  });
+}
+
 /** Records the production-shaped workspace handoff for one immutable package. */
 function recordCanonicalWorkspaceHandoff(
   workspaceDb: ReturnType<typeof openWorkspaceDb>,
@@ -4185,7 +4319,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it
     .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
@@ -4337,7 +4471,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'FS-CORE T2a preserves handoff rows published while cleanup acknowledgement is pending',
@@ -4456,11 +4590,7 @@ describe('scheduler restart recovery', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
-
-  it
-    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
-    .each(['complete', 'partial'] as const)(
+  it.each(['complete', 'partial'] as const)(
     'FS-CORE T2a retains %s unpublished raw Workspace output after the Epoch fence',
     async (boundary) => {
       const f = await createHeldHandoffFixture(`fs_core_raw_capture_${boundary}`, true);
@@ -4476,7 +4606,7 @@ describe('scheduler restart recovery', () => {
           workSlot: f.storage.contributors[0]!.workSlotRef,
           attachmentGeneration: f.storage.attachmentGeneration,
           scopeDigest: f.storage.scopeDigest,
-          sandboxId: testNanoHostBackendSessionId(`fs_core_raw_capture_${boundary}`).slice(0, 19),
+          sandboxId: f.storage.sandboxId,
           collectionId: `release-${createHash('sha256').update(pkg).digest('hex')}`,
         };
         const raw = join(
@@ -4608,6 +4738,21 @@ describe('scheduler restart recovery', () => {
       fixture: ReturnType<typeof createRuntime>,
       now: () => string
     ): RecoveryFixtureInput => ({ ...fixture.input, now });
+    const readRestoredRows = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+        sandboxes: sqlite
+          .prepare('SELECT * FROM sandbox_runtime_records ORDER BY sandbox_runtime_id')
+          .all(),
+        harnesses: sqlite
+          .prepare('SELECT * FROM harness_instance_records ORDER BY harness_instance_id')
+          .all(),
+        bindings: sqlite
+          .prepare(
+            'SELECT * FROM agent_session_runtime_bindings ORDER BY agent_session_runtime_binding_id'
+          )
+          .all(),
+      }));
+    let originalRows: ReturnType<typeof readRestoredRows>;
     const expectFencedAuthority = () => {
       const backendSession = readAdmittedTestNanoHost(coreDb, (sqlite) =>
         getWorkerBackendSession({ sqlite }, leaseId)
@@ -4619,18 +4764,8 @@ describe('scheduler restart recovery', () => {
       );
 
       expect(effects).toEqual([]);
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite
-            .prepare(
-              `SELECT
-               (SELECT COUNT(*) FROM sandbox_runtime_records) AS sandboxes,
-               (SELECT COUNT(*) FROM harness_instance_records) AS harnesses,
-               (SELECT COUNT(*) FROM agent_session_runtime_bindings) AS bindings`
-            )
-            .get()
-        )
-      ).toEqual({ bindings: 0, harnesses: 0, sandboxes: 0 });
+      // Registration and unknown-result recovery must preserve the original placement bytes.
+      expect(readRestoredRows()).toEqual(originalRows);
     };
     const rejectUnexpectedRegistrations = () => {
       while (rejectedResultOnlyRegistrations < resultOnlyRejectors.length) {
@@ -4651,6 +4786,8 @@ describe('scheduler restart recovery', () => {
     try {
       dispatchLease(coreDb, suffix, undefined, false);
       await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+      await retainOriginalRecoveryPlacement(coreDb, suffix);
+      originalRows = readRestoredRows();
       attempts.markSchedulerExecutionAttemptClosing(coreDb, {
         attemptId: leaseId,
         cause: 'restart-native-recovery',
@@ -4708,7 +4845,7 @@ describe('scheduler restart recovery', () => {
         freshEmpty: true,
         identityId: 'identity-test',
         observedAt: sameCoordinatorReadyAt,
-        physicalEpoch: testEntityId('hepoch', 'epoch-a'),
+        physicalEpoch: initial.session.originPhysicalEpoch,
         predecessorFenced: true,
         ready: true,
         targetId: runtimeTargetId,
@@ -4742,6 +4879,7 @@ describe('scheduler restart recovery', () => {
       ).toBeUndefined();
       await expectMaintenanceFenced(initialInput);
 
+      // RAW-SQL(corruption): Readiness predates the accepted cleanup fence; the writer will not publish a stale observation.
       await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite
           .prepare(
@@ -4751,7 +4889,7 @@ describe('scheduler restart recovery', () => {
            WHERE target_id = ?`
           )
           .run(
-            'a'.repeat(64),
+            initial.session.originPhysicalEpoch,
             new Date(Date.parse(fenceObservedAt) - 1).toISOString(),
             runtimeTargetId
           );
@@ -4809,7 +4947,7 @@ describe('scheduler restart recovery', () => {
         [1, 0, 1],
         [1, 1, 0],
       ] as const) {
-        // The admitted target writer refuses incomplete readiness. Inject only these reader faults.
+        // RAW-SQL(corruption): A target has incomplete readiness; the writer rejects these flag combinations.
         await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
           sqlite
             .prepare(
@@ -4822,7 +4960,7 @@ describe('scheduler restart recovery', () => {
               predecessorFenced,
               ready,
               freshEmpty,
-              ready === 1 ? 'b'.repeat(64) : null,
+              ready === 1 ? testEntityId('hepoch', 'epoch-b') : null,
               successorObservedAt(1),
               runtimeTargetId
             );
@@ -4856,136 +4994,127 @@ describe('scheduler restart recovery', () => {
     }
   }
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'retains a poll-first unknown fence while re-deriving only exact read-only expectations until fresh-ready cleanup',
     () => witnessOriginalCleanupUnknown('cleanup-pending')
   );
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'retains the poll-first unknown fence after the original cleanup failed',
     () => witnessOriginalCleanupUnknown('cleanup-failed')
   );
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
-
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
-    'requires the exact attempt, backend/package, original process, and next sequence at adoption',
-    async () => {
-      for (const mismatch of [
-        'none',
-        'binding',
-        'backend',
-        'package',
-        'process',
-        'sequence',
-        'epoch',
-      ] as const) {
-        const coreDb = await createMigratedCoreDb(false);
-        try {
-          // These seven isolated adoption variants use only Demo, not a private Quick Chat home.
-          await seedDemoWorkspace(createTestStore({ dataRoot: coreDb.dataRoot }));
-          recordWorkspaceOwnerMembership({
-            coreDb,
-            ownerUserId: LOCAL_USER_ID,
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+  it('requires the exact attempt, backend/package, original process, and next sequence at adoption', async () => {
+    for (const mismatch of [
+      'none',
+      'binding',
+      'backend',
+      'package',
+      'process',
+      'sequence',
+      'epoch',
+    ] as const) {
+      const coreDb = await createMigratedCoreDb(false);
+      try {
+        // These seven isolated adoption variants use only Demo, not a private Quick Chat home.
+        await seedDemoWorkspace(createTestStore({ dataRoot: coreDb.dataRoot }));
+        recordWorkspaceOwnerMembership({
+          coreDb,
+          ownerUserId: LOCAL_USER_ID,
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        });
+        const suffix = `lineage_${mismatch}`;
+        const fixture = await prepareReconnectLease(coreDb, suffix);
+        await recoverTestStartup(coreDb, {
+          now: () => '2026-07-05T00:01:00.000Z',
+          projectRecoveredTurn: async () => ({ status: 'failed' }),
+        });
+        // RAW-SQL(corruption): The retained backend names a different AgentSession; the backend writer requires the original attempt.
+        if (mismatch === 'backend')
+          await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
+            sqlite
+              .prepare('UPDATE worker_backend_sessions SET agent_session_id=? WHERE attempt_id=?')
+              .run(testEntityId('as', 'as_other'), testEntityId('attempt', `lease_${suffix}`));
           });
-          const suffix = `lineage_${mismatch}`;
-          const fixture = await prepareReconnectLease(coreDb, suffix);
-          await recoverTestStartup(coreDb, {
-            now: () => '2026-07-05T00:01:00.000Z',
-            projectRecoveredTurn: async () => ({ status: 'failed' }),
+        // RAW-SQL(corruption): The retained backend names a foreign package; the backend writer requires the original attempt.
+        if (mismatch === 'package')
+          await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
+            sqlite
+              .prepare(
+                'UPDATE worker_backend_sessions SET package_snapshot_id=? WHERE attempt_id=?'
+              )
+              .run('aepsnap_other', testEntityId('attempt', `lease_${suffix}`));
           });
-          if (mismatch === 'backend')
-            await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
+        if (mismatch === 'epoch') await fenceTestRecoveryEpoch(coreDb);
+        // Production adopts in the reconnect heartbeat itself (`recordNanoHostRecoveryHeartbeat`).
+        const adopt = () =>
+          presentReconnectHeartbeat(coreDb, {
+            acceptedAt: '2026-07-05T00:01:01.000Z',
+            lineage: fixture.lineage,
+            reconnectKey: mismatch === 'process' ? reconnectKeyFor('other') : fixture.reconnectKey,
+            sandboxBindingRef:
+              mismatch === 'binding' ? 'wrong-binding' : `lease-binding:lease_${suffix}`,
+            workerSequence: mismatch === 'sequence' ? 3 : 2,
+          });
+        if (mismatch === 'none') {
+          await expect(adopt()).resolves.toMatchObject({
+            duplicate: false,
+            nextExpectedSequence: 3,
+          });
+          expect(
+            requireNanoHostExecutionAttempt(coreDb, testEntityId('attempt', `lease_${suffix}`))
+          ).toMatchObject({
+            phase: 'open',
+            recoveryState: null,
+            lastWorkerSequence: 2,
+          });
+        } else {
+          // The complete Native anchor row (recovery proof included): a refused adoption writes nothing.
+          // The backend/package faults make the Core evidence reader refuse, so the row is read directly.
+          const nativeAnchor = () =>
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
               sqlite
-                .prepare('UPDATE worker_backend_sessions SET agent_session_id=? WHERE attempt_id=?')
-                .run(testEntityId('as', 'as_other'), testEntityId('attempt', `lease_${suffix}`));
-            });
-          if (mismatch === 'package')
-            await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
-              sqlite
-                .prepare(
-                  'UPDATE worker_backend_sessions SET package_snapshot_id=? WHERE attempt_id=?'
-                )
-                .run('aepsnap_other', testEntityId('attempt', `lease_${suffix}`));
-            });
-          if (mismatch === 'epoch')
-            await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
-              sqlite
-                .prepare('UPDATE nanohost_runtime_targets SET physical_epoch=?')
-                .run('b'.repeat(64));
-            });
-          // Production adopts in the reconnect heartbeat itself (`recordNanoHostRecoveryHeartbeat`).
-          const adopt = () =>
-            presentReconnectHeartbeat(coreDb, {
-              acceptedAt: '2026-07-05T00:01:01.000Z',
-              lineage: fixture.lineage,
-              reconnectKey:
-                mismatch === 'process' ? reconnectKeyFor('other') : fixture.reconnectKey,
-              sandboxBindingRef:
-                mismatch === 'binding' ? 'wrong-binding' : `lease-binding:lease_${suffix}`,
-              workerSequence: mismatch === 'sequence' ? 3 : 2,
-            });
-          if (mismatch === 'none') {
-            await expect(adopt()).resolves.toMatchObject({
-              duplicate: false,
-              nextExpectedSequence: 3,
-            });
-            expect(
-              requireNanoHostExecutionAttempt(coreDb, testEntityId('attempt', `lease_${suffix}`))
-            ).toMatchObject({
-              phase: 'open',
-              recoveryState: null,
-              lastWorkerSequence: 2,
-            });
-          } else {
-            // The complete Native anchor row (recovery proof included): a refused adoption writes nothing.
-            // The backend/package faults make the Core evidence reader refuse, so the row is read directly.
-            const nativeAnchor = () =>
-              readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                sqlite
-                  .prepare('SELECT * FROM worker_backend_sessions WHERE attempt_id = ?')
-                  .get(testEntityId('attempt', `lease_${suffix}`))
-              );
-            const before = nativeAnchor();
-            // Keep the original Native domain reasons for backend lineage and process authority.
-            // A sanitized writer error leaves those witnesses red while we still check retained state.
-            await expect.soft(adopt()).rejects.toMatchObject({
-              name: 'ControlStoreWorkerError',
-              commit: 'not-committed',
-              ...{
-                binding: { domain: { code: 'worker_control_unauthorized', status: 401 } },
-                backend: {
-                  domain: {
-                    operation: 'worker-control-heartbeat',
-                    code: 'worker_control_lease_not_live',
-                    message: 'NanoHost recovery has no original native lease.',
-                    status: 403,
-                  },
+                .prepare('SELECT * FROM worker_backend_sessions WHERE attempt_id = ?')
+                .get(testEntityId('attempt', `lease_${suffix}`))
+            );
+          const before = nativeAnchor();
+          // Keep the original Native domain reasons for backend lineage and process authority.
+          // A sanitized writer error leaves those witnesses red while we still check retained state.
+          await expect.soft(adopt()).rejects.toMatchObject({
+            name: 'ControlStoreWorkerError',
+            commit: 'not-committed',
+            ...{
+              binding: { domain: { code: 'worker_control_unauthorized', status: 401 } },
+              backend: {
+                domain: {
+                  operation: 'worker-control-heartbeat',
+                  code: 'worker_control_lease_not_live',
+                  message: 'NanoHost recovery has no original native lease.',
+                  status: 403,
                 },
-                package: { domain: { code: 'worker_control_unauthorized', status: 401 } },
-                process: {
-                  domain: {
-                    operation: 'worker-control-heartbeat',
-                    code: 'worker_control_identity_conflict',
-                    message: 'NanoHost heartbeat has no exact reconnect authority.',
-                    status: 409,
-                  },
+              },
+              package: { domain: { code: 'worker_control_unauthorized', status: 401 } },
+              process: {
+                domain: {
+                  operation: 'worker-control-heartbeat',
+                  code: 'worker_control_identity_conflict',
+                  message: 'NanoHost heartbeat has no exact reconnect authority.',
+                  status: 409,
                 },
-                sequence: { domain: { code: 'worker_control_sequence_stale', status: 409 } },
-                epoch: { domain: { code: 'worker_control_lease_not_live', status: 403 } },
-              }[mismatch],
-            });
-            expect(nativeAnchor()).toEqual(before);
-          }
-        } finally {
-          coreDb.sqlite.close();
+              },
+              sequence: { domain: { code: 'worker_control_sequence_stale', status: 409 } },
+              epoch: { domain: { code: 'worker_control_lease_not_live', status: 403 } },
+            }[mismatch],
+          });
+          expect(nativeAnchor()).toEqual(before);
         }
+      } finally {
+        coreDb.sqlite.close();
       }
     }
-  );
+  });
 
   it('fails pre-anchor acquired leases and cancels their admission entries', async () => {
     const coreDb = await createMigratedCoreDb();
@@ -5725,7 +5854,7 @@ describe('scheduler restart recovery', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
     ['restart_workspace', ['repo']],
@@ -5747,6 +5876,7 @@ describe('scheduler restart recovery', () => {
           workspaceInputIds,
         });
         await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, suffix);
         if (workspaceInputIds.length > 0) {
           recordCanonicalWorkspaceHandoff(
             workspaceDb,
@@ -5998,7 +6128,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'preserves exclusion when Core claims a handoff whose Workspace rows are missing',
@@ -6019,6 +6149,7 @@ describe('scheduler restart recovery', () => {
         });
         // The launching seed already completed the Native handoff, which production requires before launch.
         await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, suffix);
         await fenceTestRecoveryEpoch(coreDb);
         const boot = testClaimedRecovery(coreDb);
 
@@ -6157,7 +6288,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
     ['before heartbeat', false, 'launching'],
@@ -6173,6 +6304,7 @@ describe('scheduler restart recovery', () => {
       try {
         dispatchLease(coreDb, suffix, undefined, false);
         await recordBackendSession(coreDb, suffix, anchorState, undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, suffix);
         if (heartbeat) {
           seedTestNanoHostHeartbeat(coreDb, {
             heartbeatTimeoutMs: 900_000,
@@ -6230,7 +6362,7 @@ describe('scheduler restart recovery', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'prepares exact result-only cleanup lineage before post-listener maintenance',
@@ -6247,6 +6379,7 @@ describe('scheduler restart recovery', () => {
         applyScopedMigrations(workspaceDb);
         dispatchLease(coreDb, suffix, undefined, false);
         await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, suffix);
         seedTestNanoHostHeartbeat(coreDb, {
           heartbeatTimeoutMs: 900_000,
           attemptId,
@@ -6409,7 +6542,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'cleans a stale exact anchored session while preserving exclusion until cleanup',
@@ -6420,6 +6553,7 @@ describe('scheduler restart recovery', () => {
       try {
         dispatchLease(coreDb, suffix, undefined, false);
         await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, suffix);
         coreDb.sqlite
           .prepare(
             "UPDATE scheduler_execution_attempts SET phase = 'closing', terminal_cause = 'heartbeat-timeout' WHERE attempt_id = ?"
@@ -6454,7 +6588,7 @@ describe('scheduler restart recovery', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'preserves terminal handoff before closing an expired physically cleaned attempt',
@@ -6466,6 +6600,7 @@ describe('scheduler restart recovery', () => {
       try {
         dispatchLease(coreDb, suffix, undefined, false);
         await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, suffix);
         beginOwnedAttemptCloseout(coreDb, {
           attemptId: testEntityId('attempt', `lease_${suffix}`),
           now: () => '2026-07-05T00:00:10.000Z',
@@ -6540,7 +6675,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'keeps a physically cleaned attempt closing until product terminal projection succeeds',
@@ -6552,6 +6687,7 @@ describe('scheduler restart recovery', () => {
       try {
         dispatchLease(coreDb, suffix, undefined, false);
         await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, suffix);
         await fenceTestRecoveryEpoch(coreDb);
         const boot = testClaimedRecovery(coreDb);
 
@@ -6609,7 +6745,7 @@ describe('scheduler restart recovery', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'replays a cleaned zero-input teardown at a later time without duplicating evidence',
@@ -6625,6 +6761,7 @@ describe('scheduler restart recovery', () => {
         dispatchLease(coreDb, suffix, undefined, false);
         await recordTestAgentEnvironmentPackage(workspaceDb, { suffix, workspaceInputIds: [] });
         await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, suffix);
         const target = await fenceTestRecoveryEpoch(coreDb);
         const boot = testClaimedRecovery(coreDb);
         const readReceipt = (db: typeof coreDb) => {
@@ -7086,7 +7223,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'projects recovery into the owner-independent workspace for a non-local admission user',
@@ -7112,6 +7249,7 @@ describe('scheduler restart recovery', () => {
           workspaceInputIds: [],
         });
         await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, suffix);
         await fenceTestRecoveryEpoch(coreDb);
         const boot = testClaimedRecovery(coreDb);
 
@@ -7203,7 +7341,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'attempts every anchored cleanup before reporting aggregated restart failure',
@@ -7231,6 +7369,7 @@ describe('scheduler restart recovery', () => {
         );
         await recordBackendSession(coreDb, 'aggregate_a', 'launching', undefined, true);
         await recordBackendSession(coreDb, 'aggregate_b', 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, 'aggregate_b');
         await fenceTestRecoveryEpoch(coreDb);
         const boot = testClaimedRecovery(coreDb);
         const physical = boot.physical.getMockImplementation()!;
@@ -7329,7 +7468,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'boots with an unowned backend anchor and retires it after definite cleanup',
@@ -7339,6 +7478,7 @@ describe('scheduler restart recovery', () => {
       try {
         dispatchLease(coreDb, 'orphan_anchor', undefined, false);
         await recordBackendSession(coreDb, 'orphan_anchor', 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, 'orphan_anchor');
         // Retain the canonical Core owner: D111 retires residency with no live attempt, while missing ownership remains fenced.
         const closing = attempts.markSchedulerExecutionAttemptClosing(coreDb, {
           attemptId: testEntityId('attempt', 'lease_orphan_anchor'),
@@ -7459,6 +7599,7 @@ describe('scheduler restart recovery', () => {
   async function preparedOrphanRetirement(coreDb: CoreDb, suffix: string) {
     dispatchLease(coreDb, suffix, undefined, false);
     await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+    await retainOriginalRecoveryPlacement(coreDb, suffix);
     // Retain the canonical Core owner: D111 retires residency with no live attempt, while missing ownership remains fenced.
     const closing = attempts.markSchedulerExecutionAttemptClosing(coreDb, {
       attemptId: testEntityId('attempt', `lease_${suffix}`),
@@ -7521,7 +7662,7 @@ describe('scheduler restart recovery', () => {
   }
 
   describe('native orphan backend retirement tuple', () => {
-    // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+    // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
     it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
       {
         title:
@@ -7632,7 +7773,7 @@ describe('scheduler restart recovery', () => {
     });
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'finishes retirement of an orphan already physically cleaned before restart',
@@ -7692,7 +7833,7 @@ describe('scheduler restart recovery', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'retires a terminal lease backend anchor without changing that lease',
@@ -7702,6 +7843,7 @@ describe('scheduler restart recovery', () => {
       try {
         dispatchLease(coreDb, 'terminal_dirty_anchor', undefined, false);
         await recordBackendSession(coreDb, 'terminal_dirty_anchor', 'launching', undefined, true);
+        await retainOriginalRecoveryPlacement(coreDb, 'terminal_dirty_anchor');
         const closing = attempts.markSchedulerExecutionAttemptClosing(coreDb, {
           attemptId: testEntityId('attempt', 'lease_terminal_dirty_anchor'),
           cause: 'terminal-product-handoff',
@@ -7861,7 +8003,7 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
 
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'records one exact cleanup independently while the other failed boundary stays fenced',
@@ -7883,6 +8025,9 @@ describe('scheduler restart recovery', () => {
             suffix === 'failed_shared_second' ? secondWorkspace : undefined
           );
           await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+          // The first delete is modeled at the Boot owner. Only the second runs the real writer cleanup.
+          if (suffix === 'failed_shared_second')
+            await retainOriginalRecoveryPlacement(coreDb, suffix);
           // Retain the canonical Core owner: D111 retires residency with no live attempt, while missing ownership remains fenced.
           const closing = attempts.markSchedulerExecutionAttemptClosing(coreDb, {
             attemptId: testEntityId('attempt', `lease_${suffix}`),
@@ -8011,7 +8156,7 @@ describe('scheduler restart recovery', () => {
 });
 
 describe('minimal scheduler reconnect contract', () => {
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'cleans a sequence-zero-only process without claiming it launched work',
     async () => {
@@ -8019,6 +8164,7 @@ describe('minimal scheduler reconnect contract', () => {
 
       try {
         await prepareReconnectLease(coreDb, 'prelaunch_only', false);
+        await retainOriginalRecoveryPlacement(coreDb, 'prelaunch_only');
         const attemptId = testEntityId('attempt', 'lease_prelaunch_only');
         const original = requireNanoHostExecutionAttempt(coreDb, attemptId);
         expect(original.lastWorkerSequence).toBe(0);
@@ -9810,150 +9956,162 @@ describe('minimal scheduler reconnect contract', () => {
     }
   });
 
-  // CARRIED(t-release-min): qualified release proof required; observed first error is the missing original placement/release writer path
-  it
-    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
-    .each(['cleanup-pending', 'physical-cleaned', 'cleaned'] as const)(
-    'defers %s to a live lifecycle owner and delegates accepted final-status closeout after it exits',
-    async (state) => {
-      const coreDb = await createMigratedCoreDb();
-      const suffix = `live_owner_${state}`;
-      const leaseId = testEntityId('attempt', `lease_${suffix}`);
-      let active = true;
-      const cleanupBackendSession = vi.fn(async () => {});
-      const reconcileAcceptedFinalStatus = vi.fn<
-        NonNullable<RecoveryFixtureInput['reconcileAcceptedFinalStatus']>
-      >(async () => {});
-      const projectRecoveredTurn = vi.fn(async () => ({ status: 'completed' as const }));
-      try {
-        dispatchLease(coreDb, suffix, undefined, false);
-        await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
-        const { value: native } = await openAdmittedTestNanoHost(coreDb);
-        // Boot delegates only after reading the paired Core and Native final receipts.
-        await native.owner.workerControlFinalStatus({
-          lineage: {
-            agentSessionId: testEntityId('as', `as_${suffix}`),
-            packageSnapshotId: `aepsnap_${testEntityId('tu', `turn_${suffix}`)}_${testEntityId('as', `as_${suffix}`)}`,
-            requestId: fixtureRequestId(`request_${suffix}`),
-            threadId: testEntityId('th', `th_${suffix}`),
-            turnId: testEntityId('tu', `turn_${suffix}`),
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+  const liveLifecycleOwnerName =
+    'defers %s to a live lifecycle owner and delegates accepted final-status closeout after it exits';
+
+  /** Exercises the matching live owner and the closeout that follows its exit. */
+  async function checkLiveLifecycleOwner(
+    state: 'cleanup-pending' | 'physical-cleaned' | 'cleaned'
+  ) {
+    const coreDb = await createMigratedCoreDb();
+    const suffix = `live_owner_${state}`;
+    const leaseId = testEntityId('attempt', `lease_${suffix}`);
+    let active = true;
+    const cleanupBackendSession = vi.fn(async () => {});
+    const reconcileAcceptedFinalStatus = vi.fn<
+      NonNullable<RecoveryFixtureInput['reconcileAcceptedFinalStatus']>
+    >(async () => {});
+    const projectRecoveredTurn = vi.fn(async () => ({ status: 'completed' as const }));
+    try {
+      dispatchLease(coreDb, suffix, undefined, false);
+      await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
+      if (state === 'cleanup-pending') await retainOriginalRecoveryPlacement(coreDb, suffix);
+      const { value: native } = await openAdmittedTestNanoHost(coreDb);
+      // Boot delegates only after reading the paired Core and Native final receipts.
+      await native.owner.workerControlFinalStatus({
+        lineage: {
+          agentSessionId: testEntityId('as', `as_${suffix}`),
+          packageSnapshotId: `aepsnap_${testEntityId('tu', `turn_${suffix}`)}_${testEntityId('as', `as_${suffix}`)}`,
+          requestId: fixtureRequestId(`request_${suffix}`),
+          threadId: testEntityId('th', `th_${suffix}`),
+          turnId: testEntityId('tu', `turn_${suffix}`),
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        },
+        sandboxBindingRef: `lease-binding:lease_${suffix}`,
+        tokenHash: 'a'.repeat(64),
+        payload: {
+          acceptedAt: '2026-07-05T00:00:07.000Z',
+          eventAcceptedAt: '2026-07-05T00:00:07.000Z',
+          sequence: 1,
+          terminalData: {
+            status: 'completed',
+            stopReason: 'completed',
+            evidenceManifestDigests: {},
           },
-          sandboxBindingRef: `lease-binding:lease_${suffix}`,
-          tokenHash: 'a'.repeat(64),
-          payload: {
-            acceptedAt: '2026-07-05T00:00:07.000Z',
-            eventAcceptedAt: '2026-07-05T00:00:07.000Z',
-            sequence: 1,
-            terminalData: {
-              status: 'completed',
-              stopReason: 'completed',
-              evidenceManifestDigests: {},
-            },
-          },
-        });
-        const closeoutStates = ['cleanup-pending', 'physical-cleaned', 'cleaned'] as const;
-        let fromState: WorkerBackendSessionState = 'launching';
-        const boot = testClaimedRecovery(coreDb, undefined, async (session) => {
-          await reconcileAcceptedFinalStatus(session);
-        });
-        for (const toState of closeoutStates) {
-          if (toState === 'cleanup-pending' && state === 'cleanup-pending') {
-            const lease = readRetainedNanoHostSubmission(coreDb, leaseId)!.lease;
-            const observed = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
-              ...readNanoHostRecoveryLease(sqlite, lease),
-              target: getNanoHostRuntimeTarget({ sqlite }, 'runtime-target-test')!,
-            }));
-            await expect(
-              native.owner.classifyRecovery({
-                kind: 'transition',
-                toState,
-                lease,
-                expectedSession: observed.session,
-                expectedRecovery: observed.proof,
-                target: observed.target,
-                cleanupOccurrence: prepareNanoHostCleanupOccurrence(
-                  observed.session,
-                  observed.target,
-                  'bridge.close'
-                ),
-                observedAt: '2026-07-05T00:00:07.000Z',
-              })
-            ).resolves.toMatchObject({ state: 'ready', value: { state: 'cleanup-pending' } });
-            break;
-          }
-          const transition = await native.owner.backendSession({
-            kind: 'transition',
-            fromState,
-            attemptId: leaseId,
-            toState,
-            observedAt: '2026-07-05T00:00:07.000Z',
-          });
-          expect(transition.state).toBe(toState);
-          if (toState === state) break;
-          fromState = toState;
+        },
+      });
+      const closeoutStates = ['cleanup-pending', 'physical-cleaned', 'cleaned'] as const;
+      let fromState: WorkerBackendSessionState = 'launching';
+      const boot = testClaimedRecovery(coreDb, undefined, async (session) => {
+        await reconcileAcceptedFinalStatus(session);
+      });
+      for (const toState of closeoutStates) {
+        if (toState === 'cleanup-pending' && state === 'cleanup-pending') {
+          const lease = readRetainedNanoHostSubmission(coreDb, leaseId)!.lease;
+          const observed = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+            ...readNanoHostRecoveryLease(sqlite, lease),
+            target: getNanoHostRuntimeTarget({ sqlite }, 'runtime-target-test')!,
+          }));
+          await expect(
+            native.owner.classifyRecovery({
+              kind: 'transition',
+              toState,
+              lease,
+              expectedSession: observed.session,
+              expectedRecovery: observed.proof,
+              target: observed.target,
+              cleanupOccurrence: prepareNanoHostCleanupOccurrence(
+                observed.session,
+                observed.target,
+                'bridge.close'
+              ),
+              observedAt: '2026-07-05T00:00:07.000Z',
+            })
+          ).resolves.toMatchObject({ state: 'ready', value: { state: 'cleanup-pending' } });
+          break;
         }
-        const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          getWorkerBackendSession({ sqlite }, leaseId)
+        const transition = await native.owner.backendSession({
+          kind: 'transition',
+          fromState,
+          attemptId: leaseId,
+          toState,
+          observedAt: '2026-07-05T00:00:07.000Z',
+        });
+        expect(transition.state).toBe(toState);
+        if (toState === state) break;
+        fromState = toState;
+      }
+      const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, leaseId)
+      );
+      const input: RecoveryFixtureInput = {
+        admittedNanoHostRecovery: boot.input.admittedNanoHostRecovery,
+        ...(state === 'cleanup-pending'
+          ? { firstClaimedCleanupOperation: boot.input.firstClaimedCleanupOperation }
+          : {}),
+        cleanupBackendSession,
+        reconcileAcceptedFinalStatus,
+        isTurnExecutionActive: (turnId) =>
+          active && turnId === testEntityId('tu', `turn_${suffix}`),
+        projectRecoveredTurn,
+      };
+      await drainTestRecovery(coreDb, input);
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, leaseId))
+      ).toEqual(original);
+      expect(
+        observeExecutionAttempts(coreDb).find((attempt) => attempt.attempt_id === leaseId)?.phase
+      ).toBe('closing');
+      expect(cleanupBackendSession).not.toHaveBeenCalled();
+      expect(projectRecoveredTurn).not.toHaveBeenCalled();
+      expect(reconcileAcceptedFinalStatus).not.toHaveBeenCalled();
+      expect(boot.physical).not.toHaveBeenCalled();
+      active = false;
+      if (state === 'cleanup-pending') {
+        await expect(drainTestRecovery(coreDb, input)).rejects.toSatisfy((error: unknown) =>
+          hasRecoveryFailure(error, 'requires its original physical result')
         );
-        const input: RecoveryFixtureInput = {
-          admittedNanoHostRecovery: boot.input.admittedNanoHostRecovery,
-          ...(state === 'cleanup-pending'
-            ? { firstClaimedCleanupOperation: boot.input.firstClaimedCleanupOperation }
-            : {}),
-          cleanupBackendSession,
-          reconcileAcceptedFinalStatus,
-          isTurnExecutionActive: (turnId) =>
-            active && turnId === testEntityId('tu', `turn_${suffix}`),
-          projectRecoveredTurn,
-        };
-        await drainTestRecovery(coreDb, input);
-        expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, leaseId))
-        ).toEqual(original);
-        expect(
-          observeExecutionAttempts(coreDb).find((attempt) => attempt.attempt_id === leaseId)?.phase
-        ).toBe('closing');
-        expect(cleanupBackendSession).not.toHaveBeenCalled();
-        expect(projectRecoveredTurn).not.toHaveBeenCalled();
         expect(reconcileAcceptedFinalStatus).not.toHaveBeenCalled();
         expect(boot.physical).not.toHaveBeenCalled();
-        active = false;
-        if (state === 'cleanup-pending') {
-          await expect(drainTestRecovery(coreDb, input)).rejects.toSatisfy((error: unknown) =>
-            hasRecoveryFailure(error, 'requires its original physical result')
-          );
-          expect(reconcileAcceptedFinalStatus).not.toHaveBeenCalled();
-          expect(boot.physical).not.toHaveBeenCalled();
-          await fenceTestRecoveryEpoch(coreDb);
-        }
-        await drainTestRecovery(coreDb, input);
-        expect(reconcileAcceptedFinalStatus).toHaveBeenCalledTimes(1);
-        expect(cleanupBackendSession).not.toHaveBeenCalled();
-        expect(projectRecoveredTurn).not.toHaveBeenCalled();
-        const delegated = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          getWorkerBackendSession({ sqlite }, leaseId)
-        );
-        expect(reconcileAcceptedFinalStatus).toHaveBeenCalledWith(delegated);
-        if (state === 'cleanup-pending') {
-          expect(delegated).toMatchObject({
-            attemptId: original?.attemptId,
-            backendSessionId: original?.backendSessionId,
-            state: 'physical-cleaned',
-            physicalCleanedAt: expect.any(String),
-          });
-          expect(boot.physical).toHaveBeenCalledOnce();
-        } else {
-          expect(delegated).toEqual(original);
-          expect(boot.physical).not.toHaveBeenCalled();
-        }
-        expect(
-          observeExecutionAttempts(coreDb).find((attempt) => attempt.attempt_id === leaseId)?.phase
-        ).toBe('closing');
-      } finally {
-        coreDb.sqlite.close();
+        await fenceTestRecoveryEpoch(coreDb);
       }
+      await drainTestRecovery(coreDb, input);
+      expect(reconcileAcceptedFinalStatus).toHaveBeenCalledTimes(1);
+      expect(cleanupBackendSession).not.toHaveBeenCalled();
+      expect(projectRecoveredTurn).not.toHaveBeenCalled();
+      const delegated = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, leaseId)
+      );
+      expect(reconcileAcceptedFinalStatus).toHaveBeenCalledWith(delegated);
+      if (state === 'cleanup-pending') {
+        expect(delegated).toMatchObject({
+          attemptId: original?.attemptId,
+          backendSessionId: original?.backendSessionId,
+          state: 'physical-cleaned',
+          physicalCleanedAt: expect.any(String),
+        });
+        expect(boot.physical).toHaveBeenCalledOnce();
+      } else {
+        expect(delegated).toEqual(original);
+        expect(boot.physical).not.toHaveBeenCalled();
+      }
+      expect(
+        observeExecutionAttempts(coreDb).find((attempt) => attempt.attempt_id === leaseId)?.phase
+      ).toBe('closing');
+    } finally {
+      coreDb.sqlite.close();
     }
+  }
+
+  it.each(['physical-cleaned', 'cleaned'] as const)(
+    liveLifecycleOwnerName,
+    checkLiveLifecycleOwner
+  );
+
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(['cleanup-pending'] as const)(
+    liveLifecycleOwnerName,
+    checkLiveLifecycleOwner
   );
 
   it('keeps an accepted completed final-status closeout with its owner before listen', async () => {

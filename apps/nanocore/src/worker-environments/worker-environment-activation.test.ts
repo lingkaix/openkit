@@ -20,7 +20,12 @@ import type { FsStore } from '../lib/store.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { closeSchedulerExecutionAttemptWithoutEffects } from '../runtime/execution-attempts.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
+import {
+  createNanoHostHarnessRuntime,
+  openNanoHostAgentSessionBinding,
+} from '../runtime/nanohost-harness.js';
 import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements.js';
+import { getWorkerStoragePlacement } from '../runtime/worker-storage-binding-records.js';
 import {
   activateWorkerStorageAttachment,
   createAndReserveWorkerStorageAttachment,
@@ -822,6 +827,7 @@ describe('Worker environment activation', () => {
     expect(deriveAffectedStorage(input)).toEqual([
       { expectedRevision: fixture.bindingRevision, storageRef: fixture.storageRef },
     ]);
+    // RAW-SQL(corruption): The contributor has a foreign responsible user; the writer verifies the original contributor authority.
     mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
       sqlite
         .prepare(
@@ -1005,70 +1011,74 @@ async function createResidentFixture(): Promise<ResidentFixture> {
     },
     attachmentOwner
   );
+  const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+  );
+  if (!original) throw new Error('Activation fixture has no original Sandbox placement.');
+  const { projection } = attachmentOwner.placement;
+  const targets = reserved.targets.map((target) => ({ ...target, initialized: true }));
   const attached = await activateWorkerStorageAttachment(
     coreDb,
     {
       attachmentGeneration: reserved.attachmentGeneration,
       expectedRevision: reserved.revision,
-      sandboxBindingRef: 'sandbox_binding_activation',
+      sandboxBindingRef: projection.sandboxBindingRef,
       storageRef: reserved.storageRef,
-      targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+      targets,
+      now: NOW,
+      createSuccess: {
+        original,
+        connectionGeneration: target.connectionGeneration,
+        result: {
+          sandboxId: original.providerAddress,
+          state: original.providerAddress,
+          providerNativeId: `native:${original.sandboxRuntimeId}`,
+          storage: {
+            storageRef: reserved.storageRef,
+            attachmentGeneration: reserved.attachmentGeneration,
+            layoutDigest: reserved.layoutDigest,
+            scopeDigest: reserved.scopeDigest,
+            targets: targets.map(({ target, volumeRef, initialized }) => ({
+              target,
+              volumeRef,
+              initialized,
+            })),
+          },
+        },
+      },
     },
     attachmentOwner
   );
+  await createNanoHostHarnessRuntime(owner, {
+    adapterId: 'codex',
+    adapterVersion: '1',
+    harnessBindingRef: 'harness_binding_activation',
+    harnessCompatibilityKey: 'a'.repeat(64),
+    harnessInstanceId: 'harness_activation',
+    imageDigest: projection.imageDigest,
+    originPhysicalEpoch: original.originHostEpochId,
+    runtimeTargetId: original.runtimeTargetId,
+    sandboxBindingRef: projection.sandboxBindingRef,
+    sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
+    sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
+    sandboxRuntimeId: original.sandboxRuntimeId,
+    timestamp: NOW,
+  });
+  await openNanoHostAgentSessionBinding(owner, {
+    agentSessionCompatibilityKey: 'b'.repeat(64),
+    agentSessionId,
+    agentSessionRuntimeBindingId: 'binding_activation',
+    effectiveSetupGeneration: 1,
+    harnessInstanceId: 'harness_activation',
+    threadId: thread.id,
+    timestamp: NOW,
+    workspaceId: workspace.id,
+  });
   await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
     attemptId,
     cause: 'fixture-no-worker-submitted',
     noOutstandingEffects: true,
     now: () => NOW,
-  });
-
-  // Model a persisted resident from an unrecognized adapter; no live writer owns these rows.
-  // RAW-SQL(corruption): foreign unrecognized-adapter resident rows; no product writer owns them.
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-    const sandboxRuntimeId = sqlite
-      .prepare('SELECT sandbox_runtime_id FROM sandbox_runtime_records WHERE storage_ref = ?')
-      .pluck()
-      .get(attached.storageRef);
-    if (typeof sandboxRuntimeId !== 'string')
-      throw new Error('Activation fixture has no original Sandbox placement.');
-    sqlite
-      .prepare(
-        `UPDATE sandbox_runtime_records
-         SET lifecycle_state = 'open', health_state = 'ready', drain_state = 'accepting',
-             cleanup_state = 'clean', updated_at = ?
-         WHERE sandbox_runtime_id = ?`
-      )
-      .run(NOW, sandboxRuntimeId);
-    sqlite
-      .prepare(
-        `INSERT INTO harness_instance_records (
-           harness_instance_id, sandbox_runtime_id, harness_binding_ref,
-           harness_compatibility_key, runtime_family, adapter_id, adapter_version,
-           protocol_version, capabilities_json, max_open_sessions, max_active_turns,
-           open_session_count, active_turn_count, lifecycle_state, drain_state,
-           next_sequence, operation_state, created_at, updated_at
-         ) VALUES (
-           'harness_activation', ?, 'harness_binding_activation',
-           'harness_compatibility_activation', 'future-runtime', 'future-adapter', '1',
-           1, '[]', 8, 1, 1, 0, 'open', 'accepting', 0, 'idle', ?, ?
-         )`
-      )
-      .run(sandboxRuntimeId, NOW, NOW);
-    sqlite
-      .prepare(
-        `INSERT INTO agent_session_runtime_bindings (
-           agent_session_runtime_binding_id, harness_instance_id, agent_session_id,
-           workspace_id, thread_id, agent_session_compatibility_key,
-           effective_setup_generation, native_handle_state, lifecycle_state,
-           next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
-         ) VALUES (
-           'binding_activation', 'harness_activation', ?,
-           ?, ?, 'session_compatibility_activation', 1, 'ready', 'open', 0, 'clean', ?, ?,
-           'sha256:${'a'.repeat(64)}'
-         )`
-      )
-      .run(testEntityId('as', 'agent_session_activation'), workspace.id, thread.id, NOW, NOW);
   });
   return {
     ...fixture,

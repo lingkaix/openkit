@@ -386,7 +386,7 @@ async function prepareConcurrentContributor(fixture: Fixture): Promise<() => Pro
 }
 
 describe('Worker environment operations', () => {
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'refuses purge while a queued Turn still selects the idle storage',
     async () => {
@@ -426,7 +426,7 @@ describe('Worker environment operations', () => {
       ).rejects.toMatchObject({ code: 'purge_blocked' });
     }
   );
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'refuses purge while an admitted pending Turn still selects the idle storage',
     async () => {
@@ -481,7 +481,7 @@ describe('Worker environment operations', () => {
       expect(purgeCalls).toBe(0);
     }
   );
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'lists and selects an exact idle environment without reserving it',
     async () => {
@@ -531,7 +531,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'hides missing, foreign, and private-inaccessible selection targets as the same not_found',
     async () => {
@@ -574,7 +574,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'selects onto the caller visible private and shared Threads',
     async () => {
@@ -615,7 +615,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'defense-in-depth: hides list and refuses host status/purge for inconsistent invisible contributor lineage',
     async () => {
@@ -689,7 +689,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'rejects a stale selection revision through the Core compare-and-set owner',
     async () => {
@@ -713,7 +713,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     "does not disclose one member's contributor lineage to another Workspace member",
     async () => {
@@ -757,7 +757,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'reports owner-observed unknown storage state and rechecks authority inside the host seam',
     async () => {
@@ -794,7 +794,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it
     .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
     .each(['dispatch', 'publication'] as const)(
@@ -868,7 +868,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each(['session', 'token'] as const)(
     'refuses status publication after the %s administrator credential is revoked during inspection',
     async (kind) => {
@@ -936,7 +936,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'keeps administrator status eligibility and unknown-state redaction after membership loss',
     async () => {
@@ -983,7 +983,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'projects storage status without exposing the native Sandbox identity',
     async () => {
@@ -1017,7 +1017,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([1000, 1001])(
     'checks the complete %i-contributor purge response before reservation or effects',
     async (count) => {
@@ -1058,7 +1058,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'refuses a purge request revision that differs from its stable validated preview',
     async () => {
@@ -1094,7 +1094,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it
     .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
     .each(['preview', 'successor'] as const)(
@@ -1221,7 +1221,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'purges one exact idle association and replays its command receipt',
     async () => {
@@ -1256,7 +1256,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'refuses purge before purge-pending when the administrator token expires while the Core hold drains',
     async () => {
@@ -1366,7 +1366,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
     ['held', 'retained', 'idle'],
     ['lost', 'unknown', 'unknown'],
@@ -1420,7 +1420,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'does not repeat the host purge when its committed native settlement reply is lost',
     async () => {
@@ -1498,7 +1498,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'settles an uncertain purge as unknown and does not redispatch it',
     async () => {
@@ -1526,7 +1526,7 @@ describe('Worker environment operations', () => {
     }
   );
 
-  // CARRIED(t-release-min): qualified release proof required
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'rechecks every source audience before replaying an uncertain purge result',
     async () => {
