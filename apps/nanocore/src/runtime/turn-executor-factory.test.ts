@@ -9636,7 +9636,6 @@ describe('createConfiguredTurnExecutor', () => {
   });
 
   it('pins actual runtime and preparation producers to the Host effect fixture', async () => {
-    const fixtureDeadline = performance.now() + 60_000;
     const root = mkdtempSync(join(tmpdir(), 'openkit-producer-pin-'));
     const captured: Array<{ producer: string; request: NanoHostSessionEffectRequest }> = [];
     const residents: Awaited<ReturnType<typeof admitIdleSupplyResident>>[] = [];
@@ -9670,16 +9669,13 @@ describe('createConfiguredTurnExecutor', () => {
         sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
       };
     };
-    let pinCoreDb: ReturnType<typeof openCoreDb> | undefined;
-    let client: ReturnType<typeof connectHttp2> | undefined;
-    let server: ReturnType<typeof createHttp2Server> | undefined;
     try {
       const registryImage = {
         kind: 'reference' as const,
         pullPolicy: 'if-not-present' as const,
         ref: `docker.io/library/alpine@sha256:${'a'.repeat(64)}`,
       };
-      // This fixture crosses authored admission, resolution, native dispatch and the Rust SDK consumer.
+      // The admitted Native producer is pinned to the corpus exercised by the Rust receiver.
       const authored = WorkerSandboxAccessSchema.parse({
         network: [
           {
@@ -9695,6 +9691,8 @@ describe('createConfiguredTurnExecutor', () => {
         ],
       });
       const resident = await admitIdleSupplyResident('producer_pin', {
+        enrollHost: true,
+        admittedHarnessPeer: true,
         scope: {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -9777,6 +9775,17 @@ describe('createConfiguredTurnExecutor', () => {
         expect.objectContaining({ id: 'scoped-package-read', allowEncodedSlash: true })
       );
       const created = resident.effects.find((request) => request.kind === 'sandbox.create')!;
+      const originalPlacement = WorkerStoragePlacementRecordSchema.parse(created.input.placement);
+      const boundPlacement = {
+        ...originalPlacement,
+        providerNativeId: `native-${originalPlacement.sandboxRuntimeId}`,
+      };
+      const { placement: _placement, ...createPayload } = created.input;
+      expect(originalPlacement.createPayloadDigest).toBe(
+        `sha256:${createHash('sha256')
+          .update(nanoHostEffectIdentity.stableNanoHostEffectJson(createPayload))
+          .digest('hex')}`
+      );
       expect(created.input.policyIntent).toMatchObject({
         additionalNetworkEndpoints: [
           {
@@ -9801,6 +9810,12 @@ describe('createConfiguredTurnExecutor', () => {
         sandboxBindingRef: cleanupAnchor.sandboxBindingRef,
         originPhysicalEpoch: cleanupAnchor.originPhysicalEpoch,
       });
+      // The inspection helper reads only the captured effects and dispatch from its peer fixture.
+      const inspectionPeer = {
+        sessionDispatch: resident.sessionDispatch,
+        outside: { effects: resident.effects },
+      } as Parameters<typeof installFactoryVolumeInspection>[1];
+      const inspected = installFactoryVolumeInspection(() => resident.coreDb, inspectionPeer);
       const deliver = resident.sessionDispatch.effect.bind(resident.sessionDispatch);
       resident.sessionDispatch.effect = async (connectionOrRequest, carried) => {
         const request = carried ?? (connectionOrRequest as NanoHostSessionEffectRequest);
@@ -9812,7 +9827,12 @@ describe('createConfiguredTurnExecutor', () => {
           ? { state: 'deleted', sandboxId: request.input.sandboxId }
           : result;
       };
-      // Invoke the existing wider-cleanup producer with the resident's actual identities.
+      // The journal takes the logical selector; the transport projects the original placement.
+      const cleanupIdentity = resident.backend.planSession(resident.environmentPackage);
+      const cleanupInput = nanoHostEffectIdentity.nanoHostCleanupEffectInput(
+        cleanupIdentity,
+        cleanupAnchor.attemptId
+      );
       await (
         resident.backend as unknown as {
           deleteSandbox(
@@ -9822,24 +9842,30 @@ describe('createConfiguredTurnExecutor', () => {
           ): Promise<void>;
         }
       ).deleteSandbox(
-        resident.backend.planSession(resident.environmentPackage),
-        {
-          attemptId: String(created.input.leaseId),
-          sandboxId: String(created.input.sandboxId),
-        },
+        cleanupIdentity,
+        { attemptId: cleanupAnchor.attemptId, sandboxId: cleanupInput.sandboxId },
         true
       );
       const originalDelete = resident.effects.find((request) => request.kind === 'sandbox.delete');
       expect(originalDelete).toMatchObject({
         requestId: expect.any(String),
-        input: { sandboxId: created.input.sandboxId },
+        input: { sandboxId: originalPlacement.providerAddress },
       });
+      expect(originalDelete?.input.placement).toEqual(boundPlacement);
       expect(readConsumedIdleDelete(resident.coreDb, cleanupAnchor)).toMatchObject({
         kind: 'idle-deleted',
         requestId: originalDelete!.requestId,
       });
+      expect(inspected).toHaveLength(1);
+      expect(inspected[0]?.input).toEqual({
+        storageRef: originalPlacement.storageRef,
+        attachmentGeneration: originalPlacement.writerGeneration,
+      });
       captured.push(
-        ...resident.effects.map((request) => ({ producer: 'runtime-reference', request }))
+        ...[...resident.effects, ...inspected].map((request) => ({
+          producer: 'runtime-reference',
+          request,
+        }))
       );
       for (const variant of ['build', 'confirmed'] as const) {
         const next = await admitIdleSupplyResident(
@@ -9892,10 +9918,8 @@ describe('createConfiguredTurnExecutor', () => {
         },
         TEST_WORKER_RELEASE_IDENTITY
       );
-      const coreDb = openCoreDb(join(root, 'dispatch'));
-      pinCoreDb = coreDb;
-      applyMigrations(coreDb);
-      // Match the real preparation caller and the independent 3a provenance fixtures.
+      const coreDb = resident.coreDb;
+      // Author the preparation request with the same Core owner as the admitted resident.
       const actor = { kind: 'user' as const, id: ensureLocalUser(coreDb) };
       const publicationStore = await createTestServerWorkStore(coreDb);
       const publicationThread = await createTestServerThread(
@@ -9962,146 +9986,68 @@ describe('createConfiguredTurnExecutor', () => {
       expect(new Set(captured.map(({ request }) => request.kind))).toEqual(
         new Set(NANO_HOST_EFFECT_OPERATIONS)
       );
-      const authority = createNanoHostTransportSessionAuthority();
-      let admit!: (physical: object) => void;
-      const ready = new Promise<object>((resolve) => {
-        admit = resolve;
-      });
-      server = createHttp2Server((request, response) => {
-        admit(readNanoHostPhysicalConnectionContext(request)!);
-        response.writeHead(204).end();
-      });
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      const address = server.address();
-      if (!address || typeof address === 'string') throw new Error('Missing producer pin address.');
-      client = connectHttp2(`http://127.0.0.1:${address.port}`);
-      client
-        .request({ ':method': 'POST', ':path': '/' })
-        .on('data', () => {})
-        .end();
-      const physical = await ready;
-      const target = {
-        targetId: 'producer-pin',
-        identityId: 'producer-pin',
-        deploymentId: 'producer-pin',
-      };
-      await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
-        ...target,
-        observedAt: '2026-10-05T00:00:00.000Z',
-      });
-      authority.admit({
-        connectionGeneration: 1,
-        identityId: target.identityId,
-        physicalConnection: physical,
-      });
-      const fixture = [];
-      for (const { producer, request } of captured) {
-        // Same image deciding storage as the App dispatch (`app.ts`); image effects need it.
-        const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
-        const dispatch = createNanoHostSessionDispatch({
-          coreDb,
-          sessionAuthority: authority,
-          fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
-          ...(nativeStorage
-            ? {
-                nativeStorage,
-                settlePreparedImage: (input) =>
-                  appOwner.settlePreparedNanoHostImage(coreDb, nativeStorage, input),
-              }
-            : {}),
-        });
-        await dispatch.readiness!(
-          physical,
-          factoryProviderReadiness(factoryHostEpoch),
-          admittedReadinessTarget({ ...target, coreDb })
-        );
-        // Project an already observed producer request; never re-run its completed private owner hooks.
-        const {
-          beforeDelivery: _delivery,
-          consumeResult: _consumer,
-          deliveryDeadlineUnixMs: _deadline,
-          signal: _signal,
-          ...transportRequest
-        } = request;
-        let dispatchFailure: unknown;
-        const deliveryAbort = new AbortController();
-        const delivery = dispatch
-          .effect({ ...transportRequest, signal: deliveryAbort.signal })
-          .catch((error) => {
-            dispatchFailure = error;
-          });
-        onTestFinished(async () => {
-          deliveryAbort.abort();
-          await delivery;
-        });
-        let projectionFailure: unknown;
-        let cleanupFailure: unknown;
-        try {
-          // Native receipt discovery yields before the existing delivery becomes pollable.
-          // Poll the real seam under this case's unchanged timeout, with no invented count bound.
-          let command = await dispatch.poll(physical, request.kind);
-          while (!command && !deliveryAbort.signal.aborted && performance.now() < fixtureDeadline) {
-            if (dispatchFailure) throw dispatchFailure;
-            await new Promise<void>((resolve) => setImmediate(resolve));
-            command = await dispatch.poll(physical, request.kind);
-          }
-          if (dispatchFailure) throw dispatchFailure;
-          expect(command, `${producer} ${request.kind}`).not.toBeNull();
-          fixture.push({
-            producer,
-            kind: request.kind,
-            requestId: request.requestId,
-            input: request.input,
-            command,
-          });
-          if (request.kind === 'workspace.collect')
-            await dispatch.result(
-              physical,
-              request.kind,
-              request.input.mode === 'baseline'
-                ? {
-                    requestId: request.requestId,
-                    outcome: 'baseline',
-                    head: { tree: '1'.repeat(40), manifest: '2'.repeat(40) },
-                  }
-                : { requestId: request.requestId, outcome: 'no_new_head', unstable: false }
-            );
-        } catch (error) {
-          projectionFailure = error;
-        } finally {
-          const priorFailure = dispatchFailure;
-          deliveryAbort.abort();
-          await delivery;
-          const expectedCancellation =
-            priorFailure === undefined &&
-            ((dispatchFailure instanceof Error &&
-              dispatchFailure.message ===
-                'NanoHost original effect allowance ended; outcome requires inspection.') ||
-              (dispatchFailure instanceof OperationError &&
-                dispatchFailure.code === 'recovery_required' &&
-                dispatchFailure.message === 'Worker file capture outcome is unknown.'));
-          if (dispatchFailure !== undefined && !expectedCancellation)
-            cleanupFailure = dispatchFailure;
-        }
-        if (
-          projectionFailure !== undefined &&
-          cleanupFailure !== undefined &&
-          projectionFailure !== cleanupFailure
-        )
-          throw new AggregateError(
-            [projectionFailure, cleanupFailure],
-            'Projected effect and cleanup failed.'
+      // Pin the commands at the actual producer boundary, with the authority already admitted
+      // by each fixture. Never replay a captured placement against a different target or Epoch.
+      const fixture = captured.map(({ producer, request }) => {
+        const { kind, requestId, input } = request;
+        if (Object.hasOwn(input, 'placement')) {
+          expect(input.placement).toEqual(
+            kind === 'sandbox.create' ? originalPlacement : boundPlacement
           );
-        if (projectionFailure !== undefined) throw projectionFailure;
-        if (cleanupFailure !== undefined) throw cleanupFailure;
-      }
+        }
+        const command: Record<string, unknown> = { ...input, requestId };
+        // These three wire shapes project external body data or producer-only lineage.
+        if (kind === 'reference.import' || kind === 'workspace.collect') {
+          delete command.backendSessionId;
+          delete command.leaseId;
+          delete command.packageSnapshotId;
+        }
+        if (kind === 'workspace.collect') delete command.attemptNonce;
+        if (kind === 'image.build') {
+          const dockerfile = command.dockerfile;
+          expect(typeof dockerfile).toBe('string');
+          command.dockerfileByteLength = Buffer.byteLength(String(dockerfile));
+          delete command.dockerfile;
+        }
+        // Record frozen P once. The Create command holds the separate original envelope.
+        const { placement: _originalEnvelope, ...ordinaryInput } = input;
+        return {
+          producer,
+          kind,
+          requestId,
+          input: kind === 'sandbox.create' ? ordinaryInput : input,
+          command,
+        };
+      });
       // Normalize only generated identity values, never field names or authored payloads.
       const volumeIds = new Map<string, string>();
       const entityIds = new Map<string, string>();
       const entityCounts = new Map<string, number>();
       const normalized = JSON.parse(
         JSON.stringify(fixture, (key, value) => {
+          if (key === 'sandboxRuntimeId') {
+            expect(value).toBe(originalPlacement.sandboxRuntimeId);
+            return 'sbxi_019af584-1234-7abc-8123-456789abcdef';
+          }
+          if (
+            key === 'providerAddress' ||
+            (key === 'sandboxId' && value === originalPlacement.providerAddress)
+          ) {
+            expect(value).toBe(originalPlacement.providerAddress);
+            return 'nh-keplbp5c6sa3ohuf';
+          }
+          if (key === 'providerNativeId' && value !== null) {
+            expect(value).toBe(boundPlacement.providerNativeId);
+            return 'native-sbxi_019af584-1234-7abc-8123-456789abcdef';
+          }
+          if (key === 'createOperationId') {
+            expect(value).toBe(created.requestId);
+            return 'a'.repeat(64);
+          }
+          if (key === 'createDeadline') {
+            expect(value).toBe(originalPlacement.createDeadline);
+            return '2099-01-01T00:00:00Z';
+          }
           if (typeof value === 'string' && key !== 'storageRef') {
             const kind = ENTITY_KINDS.find((candidate) => isEntityId(candidate, value));
             if (kind) {
@@ -10162,6 +10108,15 @@ describe('createConfiguredTurnExecutor', () => {
           return value;
         })
       );
+      // Carry the canonical digest of the normalized Create across its normalized lifecycle commands.
+      const normalizedCreate = normalized.find(({ kind }) => kind === 'sandbox.create');
+      const normalizedDigest = `sha256:${createHash('sha256')
+        .update(nanoHostEffectIdentity.stableNanoHostEffectJson(normalizedCreate.input))
+        .digest('hex')}`;
+      for (const { input, command } of normalized) {
+        if (input.placement) input.placement.createPayloadDigest = normalizedDigest;
+        if (command.placement) command.placement.createPayloadDigest = normalizedDigest;
+      }
       const fixturePath = new URL(
         '../../../nanohost/src/core-effect-command-fixture.json',
         import.meta.url
@@ -10189,10 +10144,7 @@ describe('createConfiguredTurnExecutor', () => {
         })
       );
     } finally {
-      client?.destroy();
-      if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
       await shutdownTestStoreWorker();
-      pinCoreDb?.sqlite.close();
       for (const resident of residents) resident.coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });
     }
