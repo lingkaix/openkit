@@ -7,7 +7,7 @@ import { AuthoredAgentConfigSchema } from '@openkit/config-schema';
 import { allocateEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { canonicalNativeEnvironment } from '@openkit/worker-protocol';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { createAgentNativeEnvironmentService } from '../config/agent-native-environment.js';
 import {
@@ -15,15 +15,19 @@ import {
   createRuntimeConfigManager,
 } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from '../runtime/agent-environment.js';
 import {
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempt-records.js';
+import { nanoHostSandboxId } from '../runtime/nanohost-capture-anchors.js';
+import type { AdmittedNanoHostHarnessTurnLifecycle } from '../runtime/nanohost-harness.js';
 import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness-records.js';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import { dispatchOpenkitWorkTool } from '../runtime/openkit-work-mcp.js';
 import { readTaskSteerState, taskSteerCausation } from '../runtime/task-steer-receipt.js';
@@ -43,22 +47,25 @@ import {
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
 import {
-  openNanoHostTestOwner,
-  reserveTestNanoHostSandbox,
-} from '../test-support/nanohost-owner.js';
+  acknowledgeTestExternalWorkspaceConsumer,
+  queueTestPreparedHarnessOperation,
+  recordTestExecutionAttempt,
+} from '../test-support/execution-attempt.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { reserveTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
+import { prepareTestNanoHostHarnessSubmission } from '../test-support/nanohost-worker-lease.js';
 import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { resolveAgentEnvironmentPackage as resolveFixtureEnvironment } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { disposeTestStore } from '../test-support/store.js';
+import { disposeTestStore, openTestNativeWorkspace } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { commandInputHash } from './control-store-input.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb } from './db.js';
+import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
 import { applyMigrations } from './migrate.js';
 
 const imageDigest = `sha256:${'d'.repeat(64)}`;
@@ -179,19 +186,22 @@ function admitServingSandbox(
   return original.sandboxRuntimeId;
 }
 
-/** Updates only target and Sandbox epochs, plus the backend session origin when requested. */
-function replaceAdmittedEpochs(
+/** Injects malformed target and Sandbox epochs, with backend origin corruption when requested. */
+function corruptAdmittedEpochs(
   coreDb: ReturnType<typeof openCoreDb>,
   ids: { targetId: string; sandboxId: string; attemptId?: string },
   epoch: string,
   includeBackendOrigin = false
 ) {
+  if (isNanoHostPhysicalEpoch(epoch)) throw new Error('Fault requires a malformed live epoch.');
   mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    // RAW-SQL(corruption): invalid live target epoch; the target writer requires a physical epoch.
     expect(
       sqlite
         .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ? WHERE target_id = ?')
         .run(epoch, ids.targetId).changes
     ).toBe(1);
+    // RAW-SQL(corruption): invalid Sandbox origin for live readers; reservation requires an admitted epoch.
     expect(
       sqlite
         .prepare(
@@ -200,6 +210,7 @@ function replaceAdmittedEpochs(
         .run(epoch, ids.sandboxId).changes
     ).toBe(1);
     if (includeBackendOrigin && ids.attemptId) {
+      // RAW-SQL(corruption): invalid backend origin for live inspection; materialization requires an admitted epoch.
       expect(
         sqlite
           .prepare(
@@ -211,11 +222,139 @@ function replaceAdmittedEpochs(
   });
 }
 
+/**
+ * Restores the pristine image through SQLite after a fault read on other connections.
+ * Keep each corrupt image committed during inspection without re-authoring valid rows.
+ */
+async function withNanoHostFaults(
+  coreDb: ReturnType<typeof openCoreDb>,
+  read: () => void | Promise<void>
+) {
+  const original = serverStoragePath(coreDb.dataRoot, 'nanohost');
+  const root = mkdtempSync(join(tmpdir(), 'openkit-epoch-fault-'));
+  const copy = join(root, 'before.sqlite');
+  try {
+    const reader = new Database(original, { readonly: true, fileMustExist: true });
+    try {
+      await reader.backup(copy);
+    } finally {
+      reader.close();
+    }
+    try {
+      await read();
+    } finally {
+      const snapshot = new Database(copy, { readonly: true, fileMustExist: true });
+      try {
+        await snapshot.backup(original);
+      } finally {
+        snapshot.close();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** Publishes and settles one Turn start through the admitted Harness lifecycle. */
+async function startFixtureTurn(
+  coreDb: ReturnType<typeof openCoreDb>,
+  lifecycle: AdmittedNanoHostHarnessTurnLifecycle,
+  input: {
+    admission: ReturnType<typeof createSchedulerAdmissionEntry>;
+    target: NanoHostRuntimeTargetRecord;
+    attemptId: string;
+    bindingId: string;
+    harnessInstanceId: string;
+    sandboxIntegrationBindingRef: string;
+    now: string;
+    turn: Parameters<typeof resolveFixtureEnvironment>[0]['turn'];
+    environmentPackage?: Awaited<ReturnType<typeof resolveAgentEnvironmentPackage>>;
+  }
+) {
+  const { admission, target, attemptId, bindingId, harnessInstanceId, now } = input;
+  const prepared = requireSchedulerExecutionAttempt(coreDb, attemptId);
+  if (!prepared.agentSessionId || !prepared.inputRef || admission.triggerActor.kind !== 'user')
+    throw new Error('Fixture requires its original attempt and user.');
+  const environmentPackage =
+    input.environmentPackage ??
+    (await resolveFixtureEnvironment({
+      agentSetup: createTestAgentSetup({ imageRef: imageDigest }),
+      captureCoverage: { scope: 'server', value: 'off' },
+      agentSessionId: prepared.agentSessionId,
+      triggerActor: admission.triggerActor,
+      userId: admission.triggerActor.id,
+      backend: { kind: 'openshell' },
+      createdAt: now,
+      requestId: admission.requestId,
+      turn: input.turn,
+      workspaceCwd: '/workspace/output',
+      workspaceRoots: [],
+    }));
+  const workspaceDb = openWorkspaceDb(coreDb.dataRoot, admission.workspaceId);
+  try {
+    recordAgentEnvironmentPackageSnapshot(workspaceDb, {
+      createdAt: now,
+      environmentPackage: { ...environmentPackage, snapshotId: prepared.inputRef },
+    });
+    await openTestNativeWorkspace(workspaceDb);
+  } finally {
+    workspaceDb.sqlite.close();
+  }
+  const attempt = await prepareTestNanoHostHarnessSubmission(coreDb, {
+    admission,
+    target,
+    attemptId,
+    imageDigest,
+    backendSessionId: `${nanoHostSandboxId(validSandboxKey)}-${sha256Hex(attemptId).slice(0, 16)}`,
+    now: () => now,
+  });
+  await queueTestPreparedHarnessOperation(
+    coreDb,
+    {
+      harnessInstanceId,
+      operation: 'turn.start',
+      timestamp: now,
+      body: {
+        aepRef: '/openkit/fixtures/aep.json',
+        agentSessionId: attempt.agentSessionId,
+        agentSessionRuntimeBindingId: bindingId,
+        contextPackageId: `ctxpkg_${attempt.turnId}`,
+        contextRef: '/openkit/fixtures/context',
+        deadline: attempt.deadline,
+        leaseId: attemptId,
+        packageSnapshotId: attempt.inputRef,
+        threadId: attempt.threadId,
+        turnId: attempt.turnId,
+        turnSequence: 0,
+        workspaceId: attempt.workspaceId,
+      },
+    },
+    lifecycle
+  );
+  const command = await lifecycle.dispatch({
+    sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
+    now: () => now,
+  });
+  if (!command) throw new Error('Fixture Turn start was not dispatched.');
+  await lifecycle.settle({
+    sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
+    timestamp: now,
+    result: {
+      schemaVersion: 2,
+      harnessInstanceId,
+      operationId: command.operationId,
+      sequence: command.sequence,
+      disposition: 'succeeded',
+      body: { state: 'started', nativeHandleState: 'pending', nativeHandleDigest: null },
+    },
+  });
+}
+
 describe('live-epoch readers reject equal malformed and cold-provenance epochs', () => {
   it('refuses equal malformed epochs in Worker MCP peer selection and peer read', async () => {
     const physicalEpoch = allocateEntityId('hepoch');
     const f = await createAdmittedFixture('openkit-mcp-epoch-', physicalEpoch);
-    const now = '2026-10-05T00:00:00.000Z';
+    const now = new Date().toISOString();
     const actor = { kind: 'user' as const, id: f.userId };
     const agentSetup = createTestAgentSetup({ imageRef: imageDigest });
     await admitTestNativeEnvironmentForRoot(f.coreDb, agentSetup.manifest);
@@ -312,13 +451,6 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
           timestamp: now,
         }
       );
-      sqlite
-        .prepare(
-          `UPDATE agent_session_runtime_bindings
-           SET lifecycle_state = 'active', current_turn_id = ?, current_attempt_id = ?
-           WHERE agent_session_runtime_binding_id = ?`
-        )
-        .run(callerTurn.id, attemptId, 'binding-caller-mcp');
       openNanoHostAgentSessionBinding(
         { sqlite },
         {
@@ -333,6 +465,18 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
         }
       );
       return runtimeId;
+    });
+
+    await startFixtureTurn(f.coreDb, f.storage.value.owner.harnessTurnLifecycle, {
+      admission,
+      target: f.target,
+      attemptId,
+      bindingId: 'binding-caller-mcp',
+      harnessInstanceId: 'harness-mcp-epoch',
+      sandboxIntegrationBindingRef: 'integration-binding-mcp',
+      now,
+      turn: callerTurn,
+      environmentPackage,
     });
 
     const mcpInput = {
@@ -354,9 +498,9 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
     });
     expect(readable.isError).toBe(false);
 
-    try {
-      for (const malformed of ['pre-witness', digestEpoch]) {
-        replaceAdmittedEpochs(f.coreDb, { targetId: f.target.targetId, sandboxId }, malformed);
+    await withNanoHostFaults(f.coreDb, async () => {
+      for (const malformed of ['pre-witness', digestEpoch] as const) {
+        corruptAdmittedEpochs(f.coreDb, { targetId: f.target.targetId, sandboxId }, malformed);
         const refused = await listPeers();
         expect(refused.isError).toBe(false);
         expect(refused.structuredContent!.peers).toEqual([]);
@@ -364,9 +508,7 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
           dispatchOpenkitWorkTool(mcpInput, 'work_peer_read', { handle: peerHandle })
         ).rejects.toMatchObject({ code: 'peer_not_found' });
       }
-    } finally {
-      replaceAdmittedEpochs(f.coreDb, { targetId: f.target.targetId, sandboxId }, physicalEpoch);
-    }
+    });
 
     expect((await listPeers()).structuredContent!.peers).toEqual(peers);
   });
@@ -423,7 +565,7 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       now: () => now,
     });
 
-    const steerCommand = JSON.stringify({
+    const steerCommand = {
       agentSessionId,
       agentSessionRuntimeBindingId: bindingId,
       leaseId: attemptId,
@@ -434,7 +576,7 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       turnId: turn.id,
       inputItemId: item.id,
       inputDigest: sha256Hex(item.text),
-    });
+    };
 
     const sandboxId = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
       const runtimeId = admitServingSandbox(sqlite, {
@@ -464,22 +606,37 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
           timestamp: now,
         }
       );
-      sqlite
-        .prepare(
-          `UPDATE agent_session_runtime_bindings
-           SET lifecycle_state = 'active', current_turn_id = ?, current_attempt_id = ?, next_turn_sequence = 1
-           WHERE agent_session_runtime_binding_id = ?`
-        )
-        .run(turn.id, attemptId, bindingId);
-      sqlite
-        .prepare(
-          `UPDATE harness_instance_records
-           SET lifecycle_state = 'open', operation = 'turn.steer', operation_state = 'queued', command_body_json = ?
-           WHERE harness_instance_id = ?`
-        )
-        .run(steerCommand, 'harness-steer-epoch');
       return runtimeId;
     });
+
+    const lifecycle = f.storage.value.owner.harnessTurnLifecycle;
+    const harnessInstanceId = 'harness-steer-epoch';
+    await startFixtureTurn(f.coreDb, lifecycle, {
+      admission,
+      target: f.target,
+      attemptId,
+      bindingId,
+      harnessInstanceId,
+      sandboxIntegrationBindingRef: 'integration-binding-steer',
+      now,
+      turn,
+    });
+    await acknowledgeTestExternalWorkspaceConsumer(
+      f.coreDb,
+      {
+        harnessInstanceId,
+        harnessBindingRef: 'harness-binding-steer-epoch',
+        workspaceId: DEMO_WORKSPACE_ID,
+        turnId: turn.id,
+        timestamp: now,
+      },
+      lifecycle
+    );
+    await queueTestPreparedHarnessOperation(
+      f.coreDb,
+      { harnessInstanceId, operation: 'turn.steer', body: steerCommand, timestamp: now },
+      lifecycle
+    );
 
     const inputHash = commandInputHash({
       workspaceId: DEMO_WORKSPACE_ID,
@@ -494,21 +651,19 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       });
 
     expect(readSteer()).toEqual({ requestId, state: 'sending', reason: null });
-    try {
-      for (const malformed of ['pre-witness', digestEpoch]) {
-        replaceAdmittedEpochs(f.coreDb, { targetId: f.target.targetId, sandboxId }, malformed);
+    await withNanoHostFaults(f.coreDb, () => {
+      for (const malformed of ['pre-witness', digestEpoch] as const) {
+        corruptAdmittedEpochs(f.coreDb, { targetId: f.target.targetId, sandboxId }, malformed);
         expect(readSteer()).toEqual({ requestId, state: 'unknown', reason: null });
       }
-    } finally {
-      replaceAdmittedEpochs(f.coreDb, { targetId: f.target.targetId, sandboxId }, physicalEpoch);
-    }
+    });
     expect(readSteer()).toEqual({ requestId, state: 'sending', reason: null });
   });
 
   it('refuses equal malformed epochs in Factory execution inspection', async () => {
     const physicalEpoch = allocateEntityId('hepoch');
     const f = await createAdmittedFixture('openkit-factory-epoch-', physicalEpoch);
-    const now = '2026-10-05T00:00:00.000Z';
+    const now = new Date().toISOString();
     const actor = { kind: 'user' as const, id: f.userId };
     const turn = await f.store.createTurn(DEMO_WORKSPACE_ID, DEMO_THREAD_ID, 'Inspect work', actor);
     const agentSessionId = allocateEntityId('as');
@@ -516,12 +671,6 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
     const snapshotId = 'snapshot-factory-epoch';
     const bindingId = 'binding-factory-epoch';
     const sandboxBindingRef = 'sandbox-binding-factory';
-    const submissionId = commandInputHash({
-      attemptId,
-      inputRef: snapshotId,
-      operation: 'submit',
-    });
-
     const admission = createSchedulerAdmissionEntry(f.coreDb, {
       backendId: 'nanohost',
       requestId: 'req_factory_epoch',
@@ -539,12 +688,9 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       agentSessionId,
       inputRef: snapshotId,
       bindingRef: sandboxBindingRef,
-      operationId: submissionId,
       now: () => now,
     });
 
-    // Embed the exact 16-hex sandbox prefix derived from validSandboxKey ('sha256:bbbb...').
-    const backendSessionId = `nh-${'b'.repeat(16)}-0123456789abcdef`;
     const sandboxId = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
       const runtimeId = admitServingSandbox(sqlite, {
         target: f.target,
@@ -573,47 +719,18 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
           timestamp: now,
         }
       );
-      sqlite
-        .prepare(
-          `UPDATE agent_session_runtime_bindings
-           SET lifecycle_state = 'active', current_turn_id = ?, current_attempt_id = ?
-           WHERE agent_session_runtime_binding_id = ?`
-        )
-        .run(turn.id, attemptId, bindingId);
-      sqlite
-        .prepare(
-          `UPDATE harness_instance_records
-           SET lifecycle_state = 'open', active_turn_count = 1
-           WHERE harness_instance_id = ?`
-        )
-        .run('harness-factory-epoch');
-      sqlite
-        .prepare(
-          `INSERT INTO worker_backend_sessions (
-            attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
-            backend_kind, deployment_id, backend_session_id, staging_directory_ref,
-            workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
-            origin_physical_epoch, backend_lineage_json, sandbox_binding_ref
-          ) VALUES (?, ?, ?, ?, ?, ?, 'openshell', ?, ?, ?, 'complete', 'launching', ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          attemptId,
-          DEMO_WORKSPACE_ID,
-          DEMO_THREAD_ID,
-          turn.id,
-          agentSessionId,
-          snapshotId,
-          f.target.deploymentId,
-          backendSessionId,
-          `staging-${attemptId}`,
-          now,
-          now,
-          f.target.targetId,
-          physicalEpoch,
-          JSON.stringify({ imageRef: imageDigest }),
-          sandboxBindingRef
-        );
       return runtimeId;
+    });
+
+    await startFixtureTurn(f.coreDb, f.storage.value.owner.harnessTurnLifecycle, {
+      admission,
+      target: f.target,
+      attemptId,
+      bindingId,
+      harnessInstanceId: 'harness-factory-epoch',
+      sandboxIntegrationBindingRef: 'integration-binding-factory',
+      now,
+      turn,
     });
 
     const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -626,8 +743,8 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       runtime.turnExecutor.executionBackend!.inspect(schedulerExecutionCorrelation(attempt));
 
     expect(await inspect()).toMatchObject({ execution: 'running', disposition: 'accepted' });
-    try {
-      replaceAdmittedEpochs(
+    await withNanoHostFaults(f.coreDb, async () => {
+      corruptAdmittedEpochs(
         f.coreDb,
         { targetId: f.target.targetId, sandboxId, attemptId },
         'pre-witness',
@@ -635,7 +752,7 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       );
       expect(await inspect()).toMatchObject({ execution: 'unknown' });
 
-      replaceAdmittedEpochs(
+      corruptAdmittedEpochs(
         f.coreDb,
         { targetId: f.target.targetId, sandboxId, attemptId },
         digestEpoch,
@@ -643,22 +760,15 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       );
       await expect(inspect()).rejects.toMatchObject({ code: 'operation_storage_unavailable' });
 
-      replaceAdmittedEpochs(
+      corruptAdmittedEpochs(
         f.coreDb,
         { targetId: f.target.targetId, sandboxId, attemptId },
         'pre-witness',
         true
       );
-      replaceAdmittedEpochs(f.coreDb, { targetId: f.target.targetId, sandboxId }, digestEpoch);
+      corruptAdmittedEpochs(f.coreDb, { targetId: f.target.targetId, sandboxId }, digestEpoch);
       expect(await inspect()).toMatchObject({ execution: 'unknown' });
-    } finally {
-      replaceAdmittedEpochs(
-        f.coreDb,
-        { targetId: f.target.targetId, sandboxId, attemptId },
-        physicalEpoch,
-        true
-      );
-    }
+    });
     expect(await inspect()).toMatchObject({ execution: 'running', disposition: 'accepted' });
   });
 
@@ -706,38 +816,22 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       workspaceId: DEMO_WORKSPACE_ID,
       ownerUserId: userId,
     });
-    const native = openNanoHostTestOwner();
+    const storage = await openAdmittedTestNanoHost(coreDb);
     onTestFinished(async () => {
       await shutdownControlStoreWorkerClient();
-      coreDb.sqlite.close();
-      rmSync(root, { recursive: true, force: true });
+      await disposeTestStore(root, coreDb);
     });
 
     const service = createAgentNativeEnvironmentService({
       coreDb,
-      readNanoHost: native.storage.owner.read,
+      readNanoHost: storage.value.owner.read,
       store,
       manager,
       filesForActor: () => files,
     });
-    const now = '2026-10-01T00:00:00.000Z';
+    const now = new Date().toISOString();
     const physicalEpoch = allocateEntityId('hepoch');
-    const identity = {
-      deploymentId: 'deployment-native',
-      identityId: 'identity-native',
-      targetId: 'target-native',
-      observedAt: now,
-    };
-    const allocated = await native.transition({ kind: 'allocate', ...identity });
-    const target = await native.transition({
-      kind: 'ready',
-      ...identity,
-      connectionGeneration: allocated!.connectionGeneration,
-      physicalEpoch,
-      predecessorFenced: true,
-      freshEmpty: true,
-      ready: true,
-    });
+    const target = await recordTestNativeRuntimeTarget(coreDb, 'target-native', { physicalEpoch });
     const thread = await store.createThread(DEMO_WORKSPACE_ID, 'Visible thread');
     const agentSessionId = allocateEntityId('as');
     const candidate = {
@@ -746,7 +840,36 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       authoredContentDigest: `sha256:${'a'.repeat(64)}`,
       inputDigest: `sha256:${'b'.repeat(64)}`,
     };
-    native.setup((sqlite) => {
+    const workspaceId = workspaceIdForOwner(thread.owner);
+    const turn = await store.createTurn(workspaceId, thread.id, 'Apply native environment', {
+      kind: 'user',
+      id: userId,
+    });
+    const attemptId = allocateEntityId('attempt');
+    const sandboxBindingRef = 'sandbox-binding-native-epoch';
+    const bindingId = 'binding-native-epoch';
+    const harnessInstanceId = 'harness-native-epoch';
+    const sandboxIntegrationBindingRef = 'integration-native-epoch';
+    const admission = createSchedulerAdmissionEntry(coreDb, {
+      backendId: 'nanohost',
+      requestId: 'req_native_epoch',
+      queueEntryId: 'queue_native_epoch',
+      workspaceId,
+      threadId: thread.id,
+      turnId: turn.id,
+      requestedAgentId: 'agent_native',
+      inputRef: schedulerFixtureInput(workspaceId, turn.id, 'Apply native environment'),
+      triggerActor: { kind: 'user', id: userId },
+    });
+    recordTestExecutionAttempt(coreDb, {
+      entry: admission,
+      attemptId,
+      agentSessionId,
+      inputRef: 'snapshot-native-epoch',
+      bindingRef: sandboxBindingRef,
+      now: () => now,
+    });
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
       insertWorkerImageSettlementInTransaction(
         { sqlite },
         {
@@ -762,14 +885,14 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
         values,
       });
       admitServingSandbox(sqlite, {
-        target: target!,
-        attemptId: allocateEntityId('attempt'),
-        workspaceId: workspaceIdForOwner(thread.owner),
+        target,
+        attemptId,
+        workspaceId,
         threadId: thread.id,
         agentSessionId,
-        sandboxBindingRef: 'sandbox-binding-native-epoch',
-        sandboxIntegrationBindingRef: 'integration-native-epoch',
-        harnessInstanceId: 'harness-native-epoch',
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef,
+        harnessInstanceId,
         harnessBindingRef: 'harness-binding-native-epoch',
         adapterId: 'pi',
         adapterVersion: 'test',
@@ -777,12 +900,12 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
       });
     });
     const desired = service.view(actor, fileId).desired;
-    native.setup((sqlite) => {
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
       openNanoHostAgentSessionBinding(
         { sqlite },
         {
           agentSessionId,
-          agentSessionRuntimeBindingId: 'binding-native-epoch',
+          agentSessionRuntimeBindingId: bindingId,
           agentSessionCompatibilityKey: 'c'.repeat(64),
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-native-epoch',
@@ -792,34 +915,39 @@ describe('live-epoch readers reject equal malformed and cold-provenance epochs',
           timestamp: now,
         }
       );
-      sqlite
-        .prepare(
-          "UPDATE agent_session_runtime_bindings SET native_environment_applied = 1, lifecycle_state = 'open'"
-        )
-        .run();
+    });
+    await startFixtureTurn(coreDb, storage.value.owner.harnessTurnLifecycle, {
+      admission,
+      target,
+      attemptId,
+      bindingId,
+      harnessInstanceId,
+      sandboxIntegrationBindingRef,
+      now,
+      turn,
     });
 
     expect(service.view(actor, fileId).applied[0]).toMatchObject({
       state: 'acknowledged',
       matchesDesired: true,
     });
-    const setEpochs = (epoch: string) =>
-      native.setup((sqlite) => {
-        sqlite.prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?').run(epoch);
-        sqlite.prepare('UPDATE sandbox_runtime_records SET origin_host_epoch_id = ?').run(epoch);
-      });
-    try {
-      for (const malformed of ['pre-witness', digestEpoch, `${physicalEpoch}\n`]) {
-        setEpochs(malformed);
+    await withNanoHostFaults(coreDb, () => {
+      for (const malformed of ['pre-witness', digestEpoch, `${physicalEpoch}\n`] as const) {
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+          // RAW-SQL(corruption): invalid live target epoch; the target writer requires a physical epoch.
+          sqlite.prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?').run(malformed);
+          // RAW-SQL(corruption): invalid Sandbox origin for live readers; reservation requires an admitted epoch.
+          sqlite
+            .prepare('UPDATE sandbox_runtime_records SET origin_host_epoch_id = ?')
+            .run(malformed);
+        });
         expect(service.view(actor, fileId).applied[0]).toMatchObject({
           state: 'unknown',
           environment: null,
           matchesDesired: false,
         });
       }
-    } finally {
-      setEpochs(physicalEpoch);
-    }
+    });
     expect(service.view(actor, fileId).applied[0]).toMatchObject({
       state: 'acknowledged',
       matchesDesired: true,

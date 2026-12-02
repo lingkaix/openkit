@@ -262,6 +262,7 @@ describe('fresh Core and Workspace setup', () => {
         { call_id: 'call-mcp', system_prompt_digest: null },
       ]);
       insert.run('call-gateway', workspaceDb.workspaceId, 'llm.responses', 'llm', 'responses');
+      // RAW-SQL(corruption): retained format version 2; the owner writes version 1 only.
       sqlite
         .prepare('UPDATE capability_calls SET schema_version = 2 WHERE call_id = ?')
         .run('call-gateway');

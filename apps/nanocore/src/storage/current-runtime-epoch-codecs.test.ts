@@ -7,15 +7,17 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   WorkerStoragePlacementInputSchema,
   WorkerStoragePlacementRecordSchema,
 } from '../runtime/worker-storage-binding-records.js';
 import {
+  insertNanoHostEpochFenceReservation,
   readNanoHostEpochFenceRecord,
   vaultEpochFenceOccurrence,
   vaultEpochMayAuthorizeWriter,
+  writeNanoHostEpochFenceReceipt,
 } from './command-request-records.js';
 import {
   CONTROL_WORKER_VERSION,
@@ -33,7 +35,11 @@ import { readDataRootLayoutMarker } from './fs-layout.js';
 import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 import { applyMigrations } from './migrate.js';
 import { NanoHostEpochPlacementSchema } from './nanohost-epoch-invalidation-codecs.js';
-import { inspectNanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-native.js';
+import {
+  applyNanoHostRuntimeTargetMutation,
+  inspectNanoHostRuntimeTargetTransition,
+  prepareNanoHostRuntimeTargetTransition,
+} from './nanohost-epoch-invalidation-native.js';
 import {
   NanoHostEpochKernelInputSchema,
   NanoHostEpochKernelReplySchema,
@@ -51,6 +57,11 @@ import {
   VaultCredentialWriterSchema,
 } from './vault-native-codecs.js';
 import { ControlBackendSessionResultSchema } from './worker-backend-session-codecs.js';
+
+vi.mock('node:worker_threads', async (load) => ({
+  ...(await load<typeof import('node:worker_threads')>()),
+  isMainThread: false,
+}));
 
 const liveEpoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
 const digest = 'a'.repeat(64);
@@ -604,26 +615,49 @@ it('rejects contradictory or malformed replayed transition results from retained
         new URL('../../drizzle/extensions/nanohost/', import.meta.url)
       ),
     });
-    const transition = {
-      occurrenceId: 'occ-1',
-      predecessor: null,
-      retirement: null,
-      input: {
-        kind: 'allocate' as const,
-        targetId: 'target',
-        identityId: 'host',
-        deploymentId: 'deployment',
-        observedAt: now,
-      },
+    const identity = {
+      targetId: 'target',
+      identityId: 'host',
+      deploymentId: 'deployment',
+      observedAt: now,
     };
+    const allocation = prepareNanoHostRuntimeTargetTransition(
+      sqlite,
+      { kind: 'allocate', ...identity },
+      'occ-1'
+    );
+    for (const valid of [runtimeTargetResult(false, null), runtimeTargetResult(true, liveEpoch)]) {
+      const transition = valid.ready
+        ? prepareNanoHostRuntimeTargetTransition(
+            sqlite,
+            {
+              kind: 'ready',
+              ...identity,
+              connectionGeneration: valid.connectionGeneration,
+              predecessorFenced: true,
+              ready: true,
+              freshEmpty: true,
+              physicalEpoch: liveEpoch,
+            },
+            'occ-2'
+          )
+        : allocation;
+      sqlite.transaction(() => applyNanoHostRuntimeTargetMutation(sqlite, transition))();
+      expect(inspectNanoHostRuntimeTargetTransition(sqlite, transition)).toEqual({
+        state: 'ready',
+        value: { state: 'committed', result: valid },
+      });
+    }
+
+    const transition = allocation;
     const originalDigest = sha256CanonicalJson(transition);
-    sqlite
-      .prepare(`INSERT INTO nanohost_runtime_targets
-        (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-         ready, fresh_empty, physical_epoch, observed_at, slot_count, vault_epoch_fence_json)
-        VALUES ('target', 'host', 'deployment', 1, 0, 0, 0, NULL, ?, 1, NULL)`)
-      .run(now);
-    const seedReplay = (result: unknown) => {
+    for (const invalid of [
+      runtimeTargetResult(true, null),
+      runtimeTargetResult(false, liveEpoch),
+      runtimeTargetResult(true, 'pre-witness'),
+      runtimeTargetResult(true, digest),
+    ]) {
+      // RAW-SQL(corruption): invalid target replay result; the transition writer emits only coherent readiness.
       sqlite
         .prepare('UPDATE nanohost_runtime_targets SET vault_epoch_fence_json=? WHERE target_id=?')
         .run(
@@ -632,26 +666,14 @@ it('rejects contradictory or malformed replayed transition results from retained
             placement: null,
             intent: null,
             receipt: null,
-            lastTransition: { occurrenceId: transition.occurrenceId, originalDigest, result },
+            lastTransition: {
+              occurrenceId: transition.occurrenceId,
+              originalDigest,
+              result: invalid,
+            },
           }),
           'target'
         );
-    };
-
-    for (const valid of [runtimeTargetResult(true, liveEpoch), runtimeTargetResult(false, null)]) {
-      seedReplay(valid);
-      expect(inspectNanoHostRuntimeTargetTransition(sqlite, transition)).toEqual({
-        state: 'ready',
-        value: { state: 'committed', result: valid },
-      });
-    }
-    for (const invalid of [
-      runtimeTargetResult(true, null),
-      runtimeTargetResult(false, liveEpoch),
-      runtimeTargetResult(true, 'pre-witness'),
-      runtimeTargetResult(true, digest),
-    ]) {
-      seedReplay(invalid);
       expect(() => inspectNanoHostRuntimeTargetTransition(sqlite, transition)).toThrow();
     }
   } finally {
@@ -697,10 +719,7 @@ it('keeps retained VaultCredentialWriterSchema readable while rejecting invalid 
       ).toBe(false);
     }
 
-    const seedFence = (physicalEpoch: string, settled: boolean) => {
-      db.sqlite
-        .prepare("DELETE FROM idempotency_requests WHERE command_name='fence-vault-epoch'")
-        .run();
+    const fenceIntent = (physicalEpoch: string) => {
       const placement = {
         deploymentId,
         runtimeTargetId: 'target',
@@ -713,16 +732,21 @@ it('keeps retained VaultCredentialWriterSchema readable while rejecting invalid 
         physicalEpoch,
         holderReceiptIds: [],
       };
-      const intent = {
+      return {
         ...occurrence,
         requestId: storageRequestId(occurrence),
         expectedGeneration: placement.generation,
         inputDigest: sha256CanonicalJson(fenceTarget),
         target: fenceTarget,
       };
+    };
+
+    const seedFence = (physicalEpoch: string, settled: boolean) => {
+      const intent = fenceIntent(physicalEpoch);
       const payload = settled
         ? storageReceipt(intent, { disposition: 'applied', result: { fencedHolderReceiptIds: [] } })
         : { state: 'reserved', intent };
+      // RAW-SQL(corruption): invalid physical epoch in a fence receipt; the Core receipt writer refuses it.
       db.sqlite
         .prepare(`INSERT INTO idempotency_requests
           (schema_version, request_key, command_name, request_id, scope_json, input_hash,
@@ -739,24 +763,42 @@ it('keeps retained VaultCredentialWriterSchema readable while rejecting invalid 
       return intent.requestId;
     };
 
-    for (const settled of [false, true] as const) {
-      for (const invalid of ['pre-witness', digest] as const) {
-        const requestId = seedFence(invalid, settled);
-        expect(readNanoHostEpochFenceRecord(db, requestId), `${invalid}:${settled}`).toEqual({
-          state: 'unknown',
-        });
-        expect(vaultEpochMayAuthorizeWriter(db, canonicalPlacement), `${invalid}:${settled}`).toBe(
-          false
-        );
+    /** Discards each case so its receipt cannot affect the next authorization decision. */
+    function probe(read: () => void) {
+      db.sqlite.exec('SAVEPOINT receipt_probe');
+      try {
+        read();
+      } finally {
+        db.sqlite.exec('ROLLBACK TO receipt_probe');
+        db.sqlite.exec('RELEASE receipt_probe');
       }
-      const validRequestId = seedFence(liveEpoch, settled);
-      expect(readNanoHostEpochFenceRecord(db, validRequestId).state).toBe(
-        settled ? 'settled' : 'reserved'
-      );
-      expect(
-        vaultEpochMayAuthorizeWriter(db, { ...canonicalPlacement, physicalEpoch: liveEpoch })
-      ).toBe(false);
-      expect(vaultEpochMayAuthorizeWriter(db, canonicalPlacement)).toBe(true);
+    }
+
+    for (const settled of [false, true] as const) {
+      for (const invalid of ['pre-witness', digest] as const)
+        probe(() => {
+          const requestId = seedFence(invalid, settled);
+          expect(readNanoHostEpochFenceRecord(db, requestId), `${invalid}:${settled}`).toEqual({
+            state: 'unknown',
+          });
+          expect(
+            vaultEpochMayAuthorizeWriter(db, canonicalPlacement),
+            `${invalid}:${settled}`
+          ).toBe(false);
+        });
+      probe(() => {
+        const intent = fenceIntent(liveEpoch);
+        insertNanoHostEpochFenceReservation(db, intent);
+        if (settled) writeNanoHostEpochFenceReceipt(db, intent);
+        const validRequestId = intent.requestId;
+        expect(readNanoHostEpochFenceRecord(db, validRequestId).state).toBe(
+          settled ? 'settled' : 'reserved'
+        );
+        expect(
+          vaultEpochMayAuthorizeWriter(db, { ...canonicalPlacement, physicalEpoch: liveEpoch })
+        ).toBe(false);
+        expect(vaultEpochMayAuthorizeWriter(db, canonicalPlacement)).toBe(true);
+      });
     }
   } finally {
     db.sqlite.close();
