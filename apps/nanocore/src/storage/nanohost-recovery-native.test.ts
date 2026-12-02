@@ -72,9 +72,11 @@ import {
   type WriteNanoHostIdleSandboxLifecycle,
 } from '../runtime/nanohost-harness.js';
 import {
+  createNanoHostHarnessRuntime,
   deriveNanoHostAgentSessionCompatibilityKey,
   inspectNanoHostAgentSessionContinuity,
   inspectNanoHostIdleCloseConsumption,
+  openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness-records.js';
 import {
   getNanoHostRuntimeTarget,
@@ -141,7 +143,10 @@ import {
 } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import {
+  openNanoHostTestOwner,
+  reserveTestNanoHostSandbox,
+} from '../test-support/nanohost-owner.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestWorkspaceDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -656,32 +661,60 @@ async function queuedSubmission(seedHarness = true) {
   });
   if (seedHarness)
     f.owner.setup((sqlite) => {
+      const owner = { sqlite };
+      const target = getNanoHostRuntimeTarget(owner, targetId);
+      if (!target) throw new Error('Queued submission fixture has no admitted RuntimeTarget.');
+      const sandboxCompatibilityKey = 'a'.repeat(64);
+      const projection = {
+        sandboxBindingRef: 'sandbox-binding',
+        sandboxIntegrationBindingRef: 'sandbox-integration',
+        sandboxCompatibilityKey: `sha256:${sandboxCompatibilityKey}`,
+        imageDigest: `sha256:${'b'.repeat(64)}`,
+        environmentClass: 'local',
+        maxOpenSessions: 2,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      };
+      const placement = reserveTestNanoHostSandbox(sqlite, {
+        target,
+        attemptId,
+        workspaceId,
+        threadId,
+        agentSessionId,
+        projection,
+        now: created,
+      });
+      createNanoHostHarnessRuntime(owner, {
+        adapterId: 'codex',
+        adapterVersion: 'version',
+        harnessInstanceId: 'harness',
+        harnessBindingRef: 'harness-binding',
+        harnessCompatibilityKey: 'c'.repeat(64),
+        sandboxRuntimeId: placement.sandboxRuntimeId,
+        sandboxBindingRef: projection.sandboxBindingRef,
+        sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
+        sandboxCompatibilityKey,
+        imageDigest: projection.imageDigest,
+        originPhysicalEpoch: placement.originHostEpochId,
+        runtimeTargetId: target.targetId,
+        timestamp: created,
+      });
+      openNanoHostAgentSessionBinding(owner, {
+        agentSessionRuntimeBindingId: 'session-binding',
+        harnessInstanceId: 'harness',
+        agentSessionId,
+        workspaceId,
+        threadId,
+        agentSessionCompatibilityKey: 'c'.repeat(64),
+        effectiveSetupGeneration: 1,
+        timestamp: created,
+      });
+      // This suite consumes a retained command. Model its upstream queue bytes only after the real serving and binding writers admit its parent records.
       sqlite
-        .prepare(`INSERT INTO sandbox_runtime_records (
-      sandbox_runtime_id,runtime_target_id,origin_physical_epoch,sandbox_binding_ref,
-      sandbox_integration_binding_ref,sandbox_compatibility_key,image_digest,environment_class,
-      max_open_sessions,max_harnesses,max_active_turns,lifecycle_state,health_state,drain_state,
-      cleanup_state,created_at,updated_at
-    ) VALUES ('sandbox',?,?,'sandbox-binding','sandbox-integration','compat','image','local',
-      2,2,1,'open','ready','accepting','clean',?,?)`)
-        .run(targetId, physicalEpoch, created, created);
-      sqlite
-        .prepare(`INSERT INTO harness_instance_records (
-      harness_instance_id,sandbox_runtime_id,harness_binding_ref,harness_compatibility_key,
-      runtime_family,adapter_id,adapter_version,protocol_version,capabilities_json,
-      max_open_sessions,max_active_turns,open_session_count,active_turn_count,lifecycle_state,
-      drain_state,next_sequence,operation_state,operation_id,operation_sequence,operation,
-      command_body_json,command_fingerprint,created_at,updated_at
-    ) VALUES ('harness','sandbox','harness-binding','compat','local','adapter','version',1,'[]',
-      2,1,1,0,'open','accepting',1,'queued',?,1,'turn.start',?,?,?,?)`)
-        .run(operationId, body, sha256Hex(body), created, created);
-      sqlite
-        .prepare(`INSERT INTO agent_session_runtime_bindings (
-      agent_session_runtime_binding_id,harness_instance_id,agent_session_id,workspace_id,thread_id,
-      agent_session_compatibility_key,effective_setup_generation,native_handle_state,
-      lifecycle_state,next_turn_sequence,cleanup_state,created_at,updated_at,image_digest
-    ) VALUES ('session-binding','harness',?,?,?,'compat',1,'ready','open',0,'clean',?,?,'image')`)
-        .run(agentSessionId, workspaceId, threadId, created, created);
+        .prepare(`UPDATE harness_instance_records SET
+          operation_state='queued', operation_id=?, operation_sequence=1, operation='turn.start',
+          command_body_json=?, command_fingerprint=? WHERE harness_instance_id='harness'`)
+        .run(operationId, body, sha256Hex(body));
     });
   const input = {
     lease,
