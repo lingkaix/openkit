@@ -304,14 +304,11 @@ function fixtureRequestId(alias: string): string {
 function prepareTestReceipt(
   suffix: string,
   createdAt: string,
-  threadId = testEntityId('th', `th_${suffix}`)
+  threadId = testEntityId('th', `th_${suffix}`),
+  workspaceId = 'ws_00000000-0000-7000-8000-000000000001'
 ): IdempotentCommandReceipt {
   const requestId = fixtureRequestId(`request_${suffix}`);
-  const scope = {
-    actorId: LOCAL_USER_ID,
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    threadId,
-  };
+  const scope = { actorId: LOCAL_USER_ID, workspaceId, threadId };
   return {
     key: commandRequestKey('turn.start', requestId, scope),
     command: 'turn.start',
@@ -887,9 +884,116 @@ function recordRecoverySiblingNativeEvidence(
     throw new Error('Sibling evidence requires the fixture RuntimeTarget.');
 }
 
-/** Adds retained runtime proof with independently chosen Session, Turn, and Attempt associations. */
+/** Reserves a real Sandbox parent for the injected runtime-binding lineage in a disposable root. */
+async function reserveRecoveryBindingSandbox(
+  f: FailedStartFixture,
+  sandboxBindingRef: string,
+  sandboxIntegrationBindingRef: string
+): Promise<string> {
+  const { value: storage } = await openAdmittedTestNanoHost(f.coreDb);
+  const target = await recordTestNativeRuntimeTarget(f.coreDb, 'runtime-target-test');
+  // The fault must not reserve on the original attempt's held Workspace scope.
+  const workspaceId = await createIndependentRecoveryWorkspace(f.coreDb, f.store);
+  const suffix = `sandbox-parent:${f.turnId}`;
+  const turnId = testEntityId('tu', suffix);
+  const threadId = testEntityId('th', suffix);
+  const text = 'Reserve the Sandbox for the recovery binding fixture.';
+  const triggerActor = { kind: 'user' as const, id: LOCAL_USER_ID };
+  const commandReceipt = prepareTestReceipt(
+    suffix,
+    new Date().toISOString(),
+    threadId,
+    workspaceId
+  );
+  await f.store.createThread(workspaceId, 'Recovery binding fixture', threadId);
+  await f.store.createTurn(workspaceId, threadId, text, triggerActor, null, {
+    turnId,
+    agentId: 'agent_codex_host',
+    executorKind: 'worker',
+    status: 'pending',
+    commandReceipt,
+  });
+  const entry = await createTestQueueEntry(f.coreDb, {
+    workspaceId,
+    threadId,
+    backendId: 'nanohost',
+    queueEntryId: `queue_${suffix}`,
+    requestId: commandReceipt.requestId,
+    requestedAgentId: 'agent_codex_host',
+    text,
+    triggerActor,
+    turnId,
+  });
+  const { attemptId } = attempts.createSchedulerExecutionAttempt(f.coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  await createAndReserveWorkerStorageAttachment(
+    f.coreDb,
+    {
+      agentSessionId: testEntityId('as', `sandbox-parent:${f.turnId}`),
+      authorizeContributor: () => true,
+      deploymentId: target.deploymentId,
+      layout: {
+        family: null,
+        version: null,
+        gid: 1000,
+        uid: 1000,
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+        workingDirectory: '/workspace',
+      },
+      purpose: 'work',
+      responsibleUserId: LOCAL_USER_ID,
+      runtimeTargetId: target.targetId,
+      threadId,
+      workspaceId,
+    },
+    {
+      attemptId,
+      authorizeContributor: () => true,
+      isCurrentAttempt: () =>
+        attempts.requireSchedulerExecutionAttempt(f.coreDb, attemptId).phase === 'open',
+      placement: {
+        createOperationId: `sandbox-parent:${turnId}`,
+        createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+        createPrincipalRef: 'recovery-binding-fixture',
+        createDeadline: '2099-09-10T01:00:00.000Z',
+        providerGatewayRef: 'fixture-recovery-gateway',
+        providerWorkspace: 'fixture-recovery-workspace',
+        providerMappingVersion: 1,
+        providerRequestUuid: null,
+        projection: {
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef,
+          sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+          imageDigest: `sha256:${'c'.repeat(64)}`,
+          environmentClass: 'test',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      },
+      read: storage.owner.read,
+      target,
+      write: storage.owner.writeStorageAttachment,
+    }
+  );
+  const retained = storage.owner.read((sqlite) =>
+    sqlite
+      .prepare('SELECT sandbox_runtime_id FROM sandbox_runtime_records WHERE create_attempt_id = ?')
+      .pluck()
+      .get(attemptId)
+  );
+  if (retained.state !== 'ready' || typeof retained.value !== 'string')
+    throw new Error('Fixture has no acknowledged Sandbox.');
+  return retained.value;
+}
+
+/** Injects contradictory runtime proof with independently chosen Session, Turn, and Attempt associations. */
 async function recordRecoverySiblingBinding(
   f: FailedStartFixture,
+  sandboxRuntimeId: string,
   siblingId: string,
   match: 'session' | 'turn' | 'attempt' | 'unrelated',
   state: string
@@ -897,23 +1001,14 @@ async function recordRecoverySiblingBinding(
   const timestamp = f.input.now();
   await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
     sqlite
-      .prepare(`INSERT INTO sandbox_runtime_records
-    (sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-     sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
-     max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state, drain_state,
-     cleanup_state, created_at, updated_at)
-    VALUES ('sandbox_cost', 'runtime-target-test', ?, 'sandbox-cost', 'integration-cost', ?, ?, 'test',
-      2, 2, 1, 'open', 'ready', 'accepting', 'unknown', ?, ?)`)
-      .run('a'.repeat(64), 'a'.repeat(64), 'a'.repeat(64), timestamp, timestamp);
-    sqlite
       .prepare(`INSERT INTO harness_instance_records
     (harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
      runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json, max_open_sessions,
      max_active_turns, open_session_count, active_turn_count, lifecycle_state, drain_state, next_sequence,
      operation_state, created_at, updated_at)
-    VALUES ('harness_cost', 'sandbox_cost', 'harness-cost', ?, 'codex', 'codex', 'test', 1, '[]',
+    VALUES ('harness_cost', ?, 'harness-cost', ?, 'codex', 'codex', 'test', 1, '[]',
       2, 1, 1, 1, 'open', 'accepting', 1, 'idle', ?, ?)`)
-      .run('a'.repeat(64), timestamp, timestamp);
+      .run(sandboxRuntimeId, 'a'.repeat(64), timestamp, timestamp);
     sqlite
       .prepare(`INSERT INTO agent_session_runtime_bindings
     (agent_session_runtime_binding_id, harness_instance_id, agent_session_id, workspace_id, thread_id,
@@ -1141,8 +1236,13 @@ describe('failed-start busy-history proof cost (#164)', () => {
     if (match === 'unrelated') keepTestDirectNanoHostRecovery(f.coreDb);
     await terminalizeRecoveryCostFixture(f);
     const siblingId = seedRecoveryBusyHistory(f, 3)!;
+    const sandboxRuntimeId = await reserveRecoveryBindingSandbox(
+      f,
+      'sandbox-cost',
+      'integration-cost'
+    );
     const baseline = recoveryProofSnapshot(f);
-    await recordRecoverySiblingBinding(f, siblingId, match, state);
+    await recordRecoverySiblingBinding(f, sandboxRuntimeId, siblingId, match, state);
     const before = recoveryProofSnapshot(f);
     const recovery = recoveryCostInput(f);
     const log = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -1169,11 +1269,6 @@ describe('failed-start busy-history proof cost (#164)', () => {
       sqlite
         .prepare('DELETE FROM harness_instance_records WHERE harness_instance_id = ?')
         .run('harness_cost');
-    });
-    await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-      sqlite
-        .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
-        .run('sandbox_cost');
     });
     expect(recoveryProofSnapshot(f), label).toEqual(baseline);
     f.coreDb.sqlite.close();
@@ -2606,17 +2701,11 @@ describe('terminal failed-start product recovery', () => {
       if (contradiction === 'stale-session')
         await f.store.updateAgentSession(f.agentSessionId, { stale: true });
       if (contradiction === 'runtime-binding') {
-        await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-          sqlite
-            .prepare(`INSERT INTO sandbox_runtime_records
-        (sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-         sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
-         max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state, drain_state,
-         cleanup_state, created_at, updated_at)
-        VALUES ('sandbox_contradictory', 'runtime-target-test', ?, 'sandbox-binding-contradictory',
-         'integration-binding-contradictory', ?, ?, 'test', 2, 2, 1, 'open', 'ready', 'accepting', 'unknown', ?, ?)`)
-            .run('a'.repeat(64), 'a'.repeat(64), 'a'.repeat(64), f.input.now(), f.input.now());
-        });
+        const sandboxRuntimeId = await reserveRecoveryBindingSandbox(
+          f,
+          'sandbox-binding-contradictory',
+          'integration-binding-contradictory'
+        );
         await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
           sqlite
             .prepare(`INSERT INTO harness_instance_records
@@ -2624,9 +2713,9 @@ describe('terminal failed-start product recovery', () => {
          runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json, max_open_sessions,
          max_active_turns, open_session_count, active_turn_count, lifecycle_state, drain_state, next_sequence,
          operation_state, created_at, updated_at)
-        VALUES ('harness_contradictory', 'sandbox_contradictory', 'harness-binding-contradictory', ?,
+        VALUES ('harness_contradictory', ?, 'harness-binding-contradictory', ?,
          'codex', 'codex', 'test', 1, '[]', 2, 1, 1, 1, 'open', 'accepting', 1, 'idle', ?, ?)`)
-            .run('a'.repeat(64), f.input.now(), f.input.now());
+            .run(sandboxRuntimeId, 'a'.repeat(64), f.input.now(), f.input.now());
         });
         await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
           sqlite
