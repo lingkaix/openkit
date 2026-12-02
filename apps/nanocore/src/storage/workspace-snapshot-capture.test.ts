@@ -90,6 +90,7 @@ import {
 } from '../test-support/admitted-nanohost.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { workspaceMembershipDecisionFixture } from '../test-support/resource-policy.js';
@@ -1697,7 +1698,7 @@ describe('C-a additional owner families', () => {
         connectionGeneration: 1,
         freshEmpty: true,
         observedAt: now(),
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: testEntityId('hepoch', 'epoch-a'),
         predecessorFenced: true,
         ready: true,
       })

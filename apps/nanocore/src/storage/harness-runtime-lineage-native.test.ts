@@ -61,7 +61,7 @@ async function fixture() {
     freshEmpty: true,
     predecessorFenced: true,
     ready: true,
-    physicalEpoch: 'e'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-e'),
     observedAt: timestamp,
   });
   const reference = await createVaultReference(db, {
@@ -113,7 +113,7 @@ async function fixture() {
     harnessCompatibilityKey: 'd'.repeat(64),
     harnessInstanceId: identity.harnessInstanceId,
     imageDigest: `sha256:${'f'.repeat(64)}`,
-    originPhysicalEpoch: 'e'.repeat(64),
+    originPhysicalEpoch: testEntityId('hepoch', 'epoch-e'),
     sandboxBindingRef: 'lineage-sandbox-binding',
     sandboxCompatibilityKey: 'a'.repeat(64),
     sandboxIntegrationBindingRef: 'lineage-integration',

@@ -31,6 +31,7 @@ import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { prepareTestNanoHostHarnessSubmission } from '../test-support/nanohost-worker-lease.js';
@@ -545,7 +546,7 @@ async function fixture() {
     targetId: 'policy-bridge',
     observedAt: timestamp,
   });
-  const physicalEpoch = 'e'.repeat(64);
+  const physicalEpoch = testEntityId('hepoch', 'epoch-e');
   const ready = await transitionTestNativeRuntimeTargetFields('ready', core, {
     ...target,
     ready: true,

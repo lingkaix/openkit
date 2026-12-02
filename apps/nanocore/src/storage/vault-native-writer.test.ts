@@ -8,6 +8,7 @@ import {
   openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -220,7 +221,7 @@ describe('Vault credential writer native transitions', () => {
       };
       const allocated = await transition({ kind: 'allocate', ...configured });
       expect(allocated).toMatchObject({ connectionGeneration: 1, ready: false });
-      const physicalEpoch = 'a'.repeat(64);
+      const physicalEpoch = testEntityId('hepoch', 'epoch-a');
       const target = await transition({
         kind: 'ready',
         ...configured,

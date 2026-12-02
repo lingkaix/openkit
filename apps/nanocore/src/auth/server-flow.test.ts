@@ -21,6 +21,7 @@ import { importUnboundWorkspaceVaultReference } from '../storage/test-support/va
 import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { seedWritableGitRepository } from '../test-support/git-repository.js';
 import {
   admitTestNativeEnvironmentForRoot,
@@ -557,7 +558,7 @@ describe('server auth flow', () => {
       ...target,
       freshEmpty: true,
       observedAt: new Date().toISOString(),
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
       predecessorFenced: true,
       ready: true,
     });

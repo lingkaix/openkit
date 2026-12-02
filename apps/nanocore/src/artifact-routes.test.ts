@@ -36,6 +36,7 @@ import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './test-support/agent-environment.js';
 import { createAppWithWorkspaceAuthority as createApp } from './test-support/app.js';
 import { createDemoStore, retainSharedAssistantTurn } from './test-support/demo-store.js';
+import { testEntityId } from './test-support/entity-ids.js';
 import { seedWritableGitRepository } from './test-support/git-repository.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import {
@@ -996,7 +997,7 @@ describe('Core artifact routes', () => {
       ...target,
       freshEmpty: true,
       observedAt: new Date().toISOString(),
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
       predecessorFenced: true,
       ready: true,
     });

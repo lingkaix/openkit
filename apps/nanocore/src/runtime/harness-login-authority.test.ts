@@ -27,6 +27,7 @@ import {
   createTestAgentSetup,
   createTestGatewayConfig,
 } from '../test-support/agent-environment.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
@@ -280,7 +281,7 @@ async function fixture(
     createdAt: environmentPackage.createdAt,
   });
 
-  const physicalEpoch = 'e'.repeat(64);
+  const physicalEpoch = testEntityId('hepoch', 'epoch-e');
   // The target belongs to this root's deployment (the helper default), so an exact generation change can
   // retire its Vault Epoch through Core; Core refuses a foreign deployment as a conflict.
   const target = await recordTestNativeRuntimeTarget(coreDb, 'login-auth-fixture', {

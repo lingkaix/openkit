@@ -201,13 +201,23 @@ describe('Agent public native environment administration', () => {
       { visibility: 'private', privateOwnerUserId: 'usr_00000000-0000-7000-8000-000000000002' }
     );
     const now = '2026-10-01T00:00:00.000Z';
-    f.native.setup((sqlite) =>
-      sqlite
-        .prepare(
-          `INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count) VALUES ('target-native', 'identity-native', 'deployment-native', 1, 1, 1, 1, ?, ?, 1)`
-        )
-        .run('a'.repeat(64), now)
-    );
+    const identity = {
+      deploymentId: 'deployment-native',
+      identityId: 'identity-native',
+      targetId: 'target-native',
+      observedAt: now,
+    };
+    const allocated = await f.native.transition({ kind: 'allocate', ...identity });
+    const physicalEpoch = testEntityId('hepoch', 'epoch-a');
+    await f.native.transition({
+      kind: 'ready',
+      ...identity,
+      connectionGeneration: allocated.connectionGeneration,
+      physicalEpoch,
+      predecessorFenced: true,
+      freshEmpty: true,
+      ready: true,
+    });
     f.native.setup((sqlite) =>
       createNanoHostHarnessRuntime(
         { sqlite },
@@ -221,7 +231,7 @@ describe('Agent public native environment administration', () => {
           sandboxBindingRef: 'sandbox-binding-native',
           sandboxIntegrationBindingRef: 'integration-native',
           sandboxCompatibilityKey: 'b'.repeat(64),
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: physicalEpoch,
           imageDigest,
           runtimeTargetId: 'target-native',
           timestamp: now,
@@ -346,7 +356,7 @@ describe('Agent public native environment administration', () => {
       matchesDesired: false,
     });
     f.native.setup((sqlite) =>
-      sqlite.prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?').run('a'.repeat(64))
+      sqlite.prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?').run(physicalEpoch)
     );
     f.native.setup((sqlite) =>
       sqlite.prepare("UPDATE agent_session_runtime_bindings SET cleanup_state = 'unknown'").run()

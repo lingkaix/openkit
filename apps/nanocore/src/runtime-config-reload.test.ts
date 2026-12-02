@@ -24,6 +24,7 @@ import {
 import { createTestAgentSetup } from './test-support/agent-environment.js';
 import { createAppWithWorkspaceAuthority as createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
+import { testEntityId } from './test-support/entity-ids.js';
 import { seedWritableGitRepository } from './test-support/git-repository.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import {
@@ -217,13 +218,13 @@ describe('NanoHost restart-required reload fencing', () => {
           ...target,
           freshEmpty: true,
           observedAt: new Date().toISOString(),
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: testEntityId('hepoch', 'epoch-a'),
           predecessorFenced: true,
           ready: true,
         });
         expect(readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
           ready: true,
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: testEntityId('hepoch', 'epoch-a'),
         });
         if (mode === 'strict' || mode === 'read-failed') {
           const candidate = await admit();
@@ -294,7 +295,7 @@ describe('NanoHost restart-required reload fencing', () => {
           expect(authority.mayCarryWork(sessions[0]!)).toBe(true);
           expect(readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
             ready: true,
-            physicalEpoch: 'a'.repeat(64),
+            physicalEpoch: testEntityId('hepoch', 'epoch-a'),
           });
           return;
         }
@@ -490,7 +491,7 @@ describe('runtime config reload API', () => {
       ...target,
       freshEmpty: true,
       observedAt: new Date().toISOString(),
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
       predecessorFenced: true,
       ready: true,
     });

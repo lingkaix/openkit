@@ -47,6 +47,7 @@ import {
 } from './worker-backend-sessions.js';
 
 const nativeFixtures = new WeakMap<CoreDb, Database.Database>();
+const ORIGINAL_PHYSICAL_EPOCH = testEntityId('hepoch', 'epoch-a');
 
 function backendFixtureDb(coreDb: CoreDb) {
   return { sqlite: nativeFixtures.get(coreDb)! };
@@ -122,7 +123,7 @@ async function createFixture() {
     targetId: target.targetId,
     freshEmpty: true,
     observedAt: '2026-07-15T00:00:02.750Z',
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: ORIGINAL_PHYSICAL_EPOCH,
     predecessorFenced: true,
     ready: true,
   });
@@ -238,7 +239,7 @@ async function prepareBackendLaunch(
     harnessCompatibilityKey: 'b'.repeat(64),
     harnessInstanceId,
     imageDigest: `sha256:${'c'.repeat(64)}`,
-    originPhysicalEpoch: 'a'.repeat(64),
+    originPhysicalEpoch: ORIGINAL_PHYSICAL_EPOCH,
     runtimeTargetId: identity.runtimeTargetId,
     sandboxBindingRef,
     sandboxCompatibilityKey: 'd'.repeat(64),
@@ -392,7 +393,7 @@ describe('worker backend sessions', () => {
         createdAt: '2026-07-15T00:00:03.000Z',
         attemptId: testEntityId('attempt', 'lease_backend_session'),
         packageSnapshotId: 'aepsnap_backend_session',
-        originPhysicalEpoch: 'a'.repeat(64),
+        originPhysicalEpoch: ORIGINAL_PHYSICAL_EPOCH,
         physicalCleanedAt: null,
         runtimeTargetId: 'runtime-target-test',
         sandboxBindingRef: 'lease-binding:lease_backend_session',
@@ -470,7 +471,7 @@ describe('worker backend sessions', () => {
       expect(
         (await recordWorkerBackendSessionMaterializing(coreDb, materializingInput()))
           .originPhysicalEpoch
-      ).toBe('a'.repeat(64));
+      ).toBe(ORIGINAL_PHYSICAL_EPOCH);
       const successor = fixtureTarget(coreDb, {
         kind: 'allocate',
         deploymentId: 'deployment-test',
@@ -489,14 +490,14 @@ describe('worker backend sessions', () => {
         targetId: successor.targetId,
         freshEmpty: true,
         observedAt: '2026-07-15T00:00:05.000Z',
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: ORIGINAL_PHYSICAL_EPOCH,
         predecessorFenced: true,
         ready: true,
       });
       expect(
         (await recordWorkerBackendSessionMaterializing(coreDb, materializingInput()))
           .originPhysicalEpoch
-      ).toBe('a'.repeat(64));
+      ).toBe(ORIGINAL_PHYSICAL_EPOCH);
       const replacement = fixtureTarget(coreDb, {
         kind: 'allocate',
         deploymentId: 'deployment-test',
@@ -512,7 +513,7 @@ describe('worker backend sessions', () => {
         targetId: replacement.targetId,
         freshEmpty: true,
         observedAt: '2026-07-15T00:00:07.000Z',
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: testEntityId('hepoch', 'epoch-b'),
         predecessorFenced: true,
         ready: true,
       });

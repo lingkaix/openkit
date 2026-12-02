@@ -3,6 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { prepareNanoHostOwner } from '../app.js';
+import {
+  createSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
@@ -13,21 +17,29 @@ import {
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-bindings.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { openTestNativeWorkspace } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { openCoreDb } from './db.js';
+import { openCoreDb, openWorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
-import { applyMigrations } from './migrate.js';
+import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 
 it('posts ordinary attachments to the admitted Native CAS under current storage authority', async () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-serving-storage-attachment-'));
   const core = openCoreDb(root);
   let closeReader: (() => void) | undefined;
+  let closeWorkspace: (() => void) | undefined;
   onTestFinished(async () => {
     closeReader?.();
+    closeWorkspace?.();
     await shutdownControlStoreWorkerClient();
     core.sqlite.close();
     rmSync(root, { recursive: true, force: true });
@@ -38,10 +50,9 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
   closeReader = () => {
     if (read.open) read.close();
   };
-  let verify: ((handle: typeof read) => boolean) | undefined;
   const storage = await prepareNanoHostOwner(core, {
     enabled: () => true,
-    verifyStorageBinding: (input) => input.kind === 'release' || verify?.(read) === true,
+    verifyStorageBinding: (input) => input.kind === 'release',
   });
   expect(storage.state).toBe('ready');
   if (storage.state !== 'ready') throw new Error('Native storage fixture is unavailable.');
@@ -64,28 +75,67 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
       ready: true,
       freshEmpty: true,
       predecessorFenced: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
     })
   ).resolves.toMatchObject({ state: 'ready' });
   const target = getNanoHostRuntimeTarget({ sqlite: read }, placement.targetId)!;
+  await createDemoStore({ dataRoot: root });
+  const workspaceId = DEMO_WORKSPACE_ID;
+  const threadId = DEMO_THREAD_ID;
+  const siblingThreadId = testEntityId('th', 'attachment-sibling');
+  const responsibleUserId = ensureLocalUser(core);
+  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId: responsibleUserId });
+  const workspace = openWorkspaceDb(root, workspaceId);
+  closeWorkspace = () => workspace.sqlite.close();
+  applyScopedMigrations(workspace);
+  await openTestNativeWorkspace(workspace);
+  const entry = await createTestQueueEntry(core, {
+    workspaceId,
+    threadId,
+    backendId: 'nanohost',
+    queueEntryId: 'attachment-fixture',
+    requestedAgentId: 'agent_worker',
+    triggerActor: { kind: 'user', id: responsibleUserId },
+    turnId: testEntityId('tu', 'attachment-fixture'),
+    text: 'Reserve storage for the original attachment.',
+  });
+  const { attemptId } = createSchedulerExecutionAttempt(core, {
+    entry,
+    preparationInput: { admission: entry },
+  });
   let contributorAllowed = true;
   let revokeBeforePost = false;
   const authorized = vi.fn(() => contributorAllowed);
   const admitted: AdmittedWorkerStorageAttachment = {
-    attemptId: 'fixture-attempt',
+    attemptId,
     target,
     read: storage.value.owner.read,
     authorizeContributor: authorized,
-    isCurrentAttempt: () => true,
+    isCurrentAttempt: () => requireSchedulerExecutionAttempt(core, attemptId).phase === 'open',
+    placement: {
+      createOperationId: `create:${attemptId}`,
+      createPayloadDigest: `sha256:${'a'.repeat(64)}`,
+      createPrincipalRef: 'fixture-principal',
+      createDeadline: '2026-11-21T00:01:00.000Z',
+      providerGatewayRef: 'fixture-gateway',
+      providerWorkspace: 'fixture-workspace',
+      providerMappingVersion: 1,
+      providerRequestUuid: null,
+      projection: {
+        sandboxBindingRef: 'fixture-sandbox',
+        sandboxIntegrationBindingRef: 'fixture-sandbox-integration',
+        sandboxCompatibilityKey: `sha256:${'b'.repeat(64)}`,
+        imageDigest: `sha256:${'c'.repeat(64)}`,
+        environmentClass: 'fixture',
+        maxOpenSessions: 2,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    },
     async write(command, authority) {
-      expect(authority.attemptId).toBe('fixture-attempt');
+      expect(authority.attemptId).toBe(attemptId);
       if (revokeBeforePost) contributorAllowed = false;
-      verify = authority.verifyBeforePost;
-      try {
-        return await storage.value.owner.workerStorageBinding(command);
-      } finally {
-        verify = undefined;
-      }
+      return storage.value.owner.writeStorageAttachment(command, authority);
     },
   };
   const layout = {
@@ -101,13 +151,13 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     authorizeContributor: authorized,
     layout,
     purpose: 'work' as const,
-    responsibleUserId: 'fixture-user',
-    threadId: 'fixture-thread',
-    workspaceId: 'fixture-workspace',
+    responsibleUserId,
+    threadId,
+    workspaceId,
   };
   const reservation = {
     ...selection,
-    agentSessionId: 'fixture-session',
+    agentSessionId: testEntityId('as', 'attachment-fixture'),
     runtimeTargetId: placement.targetId,
     now,
   };
@@ -154,17 +204,16 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     core,
     {
       ...selection,
-      adjudicatedThreadIds: ['fixture-thread', 'sibling-thread'],
-      threadId: 'sibling-thread',
+      adjudicatedThreadIds: [threadId, siblingThreadId],
+      threadId: siblingThreadId,
       storageRef: attached.storageRef,
       expectedRevision: attached.revision,
     },
     admitted
   );
-  expect(shared.contributors.map((contributor) => contributor.threadId).sort()).toEqual([
-    'fixture-thread',
-    'sibling-thread',
-  ]);
+  expect(shared.contributors.map((contributor) => contributor.threadId).sort()).toEqual(
+    [threadId, siblingThreadId].sort()
+  );
   const released = await storage.value.owner.workerStorageBinding({
     kind: 'release',
     storageRef: shared.storageRef,
@@ -178,7 +227,7 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
       core,
       {
         ...reservation,
-        adjudicatedThreadIds: ['fixture-thread', 'sibling-thread'],
+        adjudicatedThreadIds: [threadId, siblingThreadId],
         storageRef: released.storageRef,
         expectedRevision: released.revision,
       },

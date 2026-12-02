@@ -41,7 +41,7 @@ import { nativeProductScope } from './workspace-file-records.js';
 const roots: string[] = [];
 const handles: (CoreDb | WorkspaceDb)[] = [];
 const timestamp = '2098-08-21T00:00:00.000Z';
-const physicalEpoch = 'e'.repeat(64);
+const physicalEpoch = testEntityId('hepoch', 'epoch-e');
 const sandboxRuntimeId = 'restore-sandbox';
 const sandboxBindingRef = 'restore-sandbox-binding';
 const compatibility = 'a'.repeat(64);

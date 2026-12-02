@@ -29,6 +29,7 @@ import {
   transitionWorkerBackendSessionState,
   type WorkerBackendSessionRecord,
 } from '../runtime/worker-backend-session-records.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
@@ -47,7 +48,7 @@ const original: WorkerBackendSessionRecord = {
   deploymentId: 'fixture-deployment',
   backendVersion: 'fixture-backend-v1',
   runtimeTargetId: 'fixture-target',
-  originPhysicalEpoch: 'a'.repeat(64),
+  originPhysicalEpoch: testEntityId('hepoch', 'epoch-a'),
   backendLineage: {
     buildArgumentsDigest: `sha256:${'b'.repeat(64)}`,
     buildContextDigest: `sha256:${'c'.repeat(64)}`,

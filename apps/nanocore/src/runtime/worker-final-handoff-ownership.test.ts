@@ -134,7 +134,7 @@ it('accepts the original Core final under a Workspace write lock without claimin
       workerCapabilityToken: 'C'.repeat(43),
     };
     // The original submission and its route-token hashes are decided with the admitted NanoHost grant.
-    submitPreparedTestNanoHostLease(coreDb, {
+    await submitPreparedTestNanoHostLease(coreDb, {
       admission: entry,
       attemptId,
       tokens: {

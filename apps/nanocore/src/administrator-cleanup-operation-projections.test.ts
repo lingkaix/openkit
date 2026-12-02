@@ -144,7 +144,9 @@ const OPERATION = 'administration.cleanup-read';
 const CREATED = '2026-10-16T00:00:00.000Z';
 const CHANGED = '2026-10-16T00:00:01.000Z';
 const TARGET = 'target_cleanup';
-const EPOCH = 'a'.repeat(64);
+const EPOCH = testEntityId('hepoch', 'epoch-a');
+// Core-only hold-reader cases retain a journal coordinate, not a live RuntimeTarget Epoch.
+const RETAINED_CORE_EPOCH = 'a'.repeat(64);
 const PRIVATE = 'private-cleanup-operation-canary';
 const REQUEST = '00000000-0000-4000-8000-000000000226';
 const SOURCES = [
@@ -812,7 +814,7 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
     readAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite
         .prepare(`SELECT sandbox_runtime_id AS runtimeId, sandbox_binding_ref AS bindingRef,
-        origin_physical_epoch AS epoch FROM sandbox_runtime_records`)
+        origin_host_epoch_id AS epoch FROM sandbox_runtime_records`)
         .all()
     );
   expect(nativeRuntimes(f.coreDb)).toEqual([
@@ -866,7 +868,7 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   const allocated = await transitionTarget(reopened, { kind: 'allocate', ...nextTarget });
   if (!allocated) throw new Error('Expected a replacement RuntimeTarget allocation.');
   expect(allocated.connectionGeneration).toBe(2);
-  const newEpoch = 'c'.repeat(64);
+  const newEpoch = testEntityId('hepoch', 'epoch-c');
   const ready = await transitionTarget(reopened, {
     kind: 'ready',
     ...nextTarget,
@@ -1003,7 +1005,7 @@ it.each(['missing', 'foreign'] as const)(
       f.coreDb,
       'sandbox-held',
       'binding',
-      EPOCH
+      RETAINED_CORE_EPOCH
     );
     recordSandboxRepair(f.coreDb, hold);
     const read = () =>
@@ -1223,9 +1225,13 @@ it.each(['contradictory admission', 'missing lifecycle steps'] as const)(
   'keeps the successor visible after a closed intermediate handoff with %s',
   async (evidence) => {
     const f = await fixture();
-    const { hold, intermediate } = recordSandboxHold(f.coreDb, 'sandbox-held', 'binding', EPOCH, {
-      intervening: ['repaired'],
-    });
+    const { hold, intermediate } = recordSandboxHold(
+      f.coreDb,
+      'sandbox-held',
+      'binding',
+      RETAINED_CORE_EPOCH,
+      { intervening: ['repaired'] }
+    );
     const prior = intermediate[0]!;
     const read = () =>
       f.invoke('administration.sandbox-hold-read', {}, { kind: 'public', actor: f.actor });
@@ -1316,7 +1322,7 @@ it('pages past the 100th Sandbox hold without clearing any hold', async () => {
     const sandboxRuntimeId = `held-${i}`;
     return {
       sandboxRuntimeId,
-      ...recordSandboxHold(f.coreDb, sandboxRuntimeId, `binding-${i}`, EPOCH),
+      ...recordSandboxHold(f.coreDb, sandboxRuntimeId, `binding-${i}`, RETAINED_CORE_EPOCH),
     };
   }).sort((a, b) => a.hold.executionId.localeCompare(b.hold.executionId));
   const expected = candidates.flatMap(({ hold, successor, sandboxRuntimeId }, index) => {

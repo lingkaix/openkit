@@ -674,7 +674,7 @@ function admittedWorker(
             ...allocation,
             freshEmpty: true,
             observedAt: timestamp,
-            physicalEpoch: 'a'.repeat(64),
+            physicalEpoch: testEntityId('hepoch', 'epoch-a'),
             predecessorFenced: true,
             ready: true,
           });
@@ -1608,7 +1608,7 @@ it.each([
             harnessCompatibilityKey: 'd'.repeat(64),
             harnessInstanceId: 'harness',
             imageDigest: `sha256:${'f'.repeat(64)}`,
-            originPhysicalEpoch: 'e'.repeat(64),
+            originPhysicalEpoch: testEntityId('hepoch', 'epoch-e'),
             sandboxBindingRef: 'sandbox-binding',
             sandboxCompatibilityKey: 'a'.repeat(64),
             sandboxIntegrationBindingRef: 'integration-binding',
