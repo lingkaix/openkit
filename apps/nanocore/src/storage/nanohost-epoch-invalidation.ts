@@ -125,11 +125,12 @@ export async function prepareNanoHostEpochInvalidation(
   if (reserved.state !== 'ready') return reserved;
   if (!reserved.value)
     return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
-  const retained = epochPlacementOfIntent(reserved.value);
+  const generation = reserved.value.expectedGeneration;
+  const earlier = generation === null ? null : { ...placement, generation };
   const repeatsRestriction =
-    Number(retained.generation) < Number(placement.generation) &&
-    isDeepStrictEqual(retained, { ...placement, generation: retained.generation }) &&
-    matchesOriginalEpochIntent(reserved.value, vaultEpochFenceOccurrence(retained), retained);
+    earlier !== null &&
+    Number(earlier.generation) < Number(placement.generation) &&
+    matchesOriginalEpochIntent(reserved.value, vaultEpochFenceOccurrence(earlier), earlier);
   if (repeatsRestriction) {
     const previous = await store.readEpochInvalidation(reserved.value.requestId);
     if (previous.state !== 'ready') return previous;

@@ -4183,6 +4183,14 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         const countApplied = () => coreDb.sqlite.prepare(`SELECT count(*) FROM idempotency_requests
           WHERE command_name='fence-vault-epoch' AND json_extract(response_json,'$.disposition')='applied'`).pluck().get();
         expect(countApplied()).toBe(1);
+        const interrupted = {
+          deploymentId: reconnectSame.deploymentId, runtimeTargetId: reconnectSame.targetId,
+          physicalEpoch: placement.originHostEpochId, generation: String(reconnectSame.connectionGeneration),
+        };
+        const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+        await expect(owner.beginEpochRetirement(interrupted)).resolves.toMatchObject({ state: 'ready' });
+        await expect(owner.readPendingEpochRetirement()).resolves.toEqual({ state: 'ready', value: interrupted });
+        expect(countApplied()).toBe(1);
         const repeated = await reconnect(placement.originHostEpochId);
         expect(repeated.connectionGeneration).toBe(reconnectSame.connectionGeneration + 1);
         expect(countApplied(), 'A reconnect to an already restricted Epoch cannot mint another receipt').toBe(1);
