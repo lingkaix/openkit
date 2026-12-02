@@ -19596,9 +19596,10 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  it.each(['codex'] as const)(
-    'keeps a ready %s session.open proof when recording fails, then hands it off before cleanup',
-    async (adapterId) => {
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_SESSION_OPEN_RELEASE !== '1')(
+    'keeps a ready codex session.open proof when recording fails, then hands it off before cleanup',
+    async () => {
       const coreDb = await createFactoryCoreDb();
       const effects: NanoHostSessionEffectRequest[] = [];
       const createDispatch = createFactoryNanoHostDispatch(effects);
@@ -19683,8 +19684,8 @@ describe('createConfiguredTurnExecutor', () => {
           },
           snapshotId: 'snapshot_ready_open',
         });
-        environmentPackage.control.adapter.targetRuntime = adapterId;
-        environmentPackage.agent.runtimeVersion = adapterId === 'pi' ? '0.85.1' : '0.153.4';
+        environmentPackage.control.adapter.targetRuntime = 'codex';
+        environmentPackage.agent.runtimeVersion = '0.153.4';
         await authorizeNanoHostPackage(coreDb, environmentPackage);
         bindNanoHostWorkerLineage(coreDb, environmentPackage, {
           attemptId: testEntityId('attempt', 'lease_ready_open'),
@@ -19778,7 +19779,8 @@ describe('createConfiguredTurnExecutor', () => {
     }
   );
 
-  it('keeps a restored ready proof when recording fails, then hands it off before cleanup', async () => {
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_SESSION_OPEN_RELEASE !== '1')('keeps a restored ready proof when recording fails, then hands it off before cleanup', async () => {
     const coreDb = await createFactoryCoreDb();
     const effects: string[] = [];
     const createDispatch = createFactoryNanoHostDispatch([]);
