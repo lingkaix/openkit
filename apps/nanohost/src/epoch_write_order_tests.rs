@@ -394,9 +394,11 @@ fn prepare_credential_target(
     volume: &Path,
 ) -> Result<(), &'static str> {
     coordinator.fixture_storage_layout = Some(stored_layout());
-    let mut mounts = vec![coordinator
-        .persistent_volumes
-        .fixture_retained_mount(volume, "/sandbox")];
+    let mut mounts = vec![
+        coordinator
+            .persistent_volumes
+            .fixture_retained_mount(volume, "/sandbox"),
+    ];
     let bindings = vec![crate::credential_carrier::CredentialBinding {
         declaration_id: "declaration-one".into(),
         plan_id: "plan-one".into(),
@@ -442,7 +444,12 @@ fn assert_nothing_written(
 async fn attach_after_fence_writes_nothing_and_healthy_attach_writes() {
     // An existing detached association reaches the metadata write. A new one reaches association creation.
     for (label, storage_ref, generation, admission) in [
-        ("attach-existing", STORAGE_REF, 2, StorageAttachAdmission::ExistingOnly),
+        (
+            "attach-existing",
+            STORAGE_REF,
+            2,
+            StorageAttachAdmission::ExistingOnly,
+        ),
         (
             "attach-new",
             "wst_019af584-9999-7abc-8123-456789abcdef",
@@ -730,7 +737,13 @@ async fn paused_registered_attach_ends_before_the_marker_and_the_report() {
         &mut coordinator,
         ended,
         |coordinator| {
-            attach(coordinator, STORAGE_REF, 2, StorageAttachAdmission::ExistingOnly).unwrap();
+            attach(
+                coordinator,
+                STORAGE_REF,
+                2,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
         },
     );
     drop(coordinator);
