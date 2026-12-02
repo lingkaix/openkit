@@ -11,27 +11,45 @@ import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { expect, it } from 'vitest';
 import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-token-store.js';
 import {
+  createSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
+import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness.js';
 import { readNanoHostMeasuredHarnessIdentity } from '../runtime/nanohost-harness-records.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
+  type NanoHostRuntimeTargetRecord,
   upsertNanoHostRuntimeTarget,
 } from '../runtime/nanohost-runtime-target-records.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
+import {
+  type AdmittedWorkerStorageAttachment,
+  activateWorkerStorageAttachment,
+  createAndReserveWorkerStorageAttachment,
+  getWorkerStoragePlacement,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-bindings.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { openTestNativeWorkspace } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { readCoreImageEpochHolds } from './core-journal-native.js';
-import { openCoreReadDb } from './db.js';
+import { openCoreDb, openCoreReadDb, openWorkspaceDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
+import { applyScopedMigrations } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
   inspectNanoHostRuntimeTargetTransition,
@@ -44,6 +62,60 @@ import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import type { StorageResult } from './storage-owner.js';
 import { ControlWorkerImageInputSchema } from './worker-image-codecs.js';
+
+/** Supplies Sandbox projection facts to the real reservation and Harness writers. */
+function servingProjection(sandboxBindingRef: string, sandboxIntegrationBindingRef: string) {
+  return {
+    sandboxBindingRef,
+    sandboxCompatibilityKey: `sha256:${'c'.repeat(64)}`,
+    sandboxIntegrationBindingRef,
+    imageDigest: `sha256:${'a'.repeat(64)}`,
+    environmentClass: 'fixture',
+    maxOpenSessions: 2,
+    maxHarnesses: 2,
+    maxActiveTurns: 1,
+  };
+}
+
+/** Models only the authenticated Create result, with coordinates from the actual reservation. */
+function residentActivation(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  target: NanoHostRuntimeTargetRecord,
+  sandboxBindingRef: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now: target.observedAt,
+    createSuccess: {
+      original,
+      connectionGeneration: target.connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
 
 it('commits local Harness and image tuples without admitting mixed Core operations', async () => {
   const timestamp = '2026-11-21T00:00:00.000Z';
@@ -343,7 +415,10 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       })
     ).resolves.toMatchObject({ state: 'ready', value: { physicalEpoch, ready: true } });
 
-    const selector = { workspaceId: 'joined-workspace', threadId: 'joined-thread' };
+    const selector = {
+      workspaceId: testEntityId('ws', 'joined-serving'),
+      threadId: testEntityId('th', 'joined-serving'),
+    };
     const readThreadBinding = (bound: StorageResult<'nanohost', typeof owner>) => {
       const runtime = createConfiguredWorkerLifecycleRuntime({
         coreDb,
@@ -363,27 +438,116 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
     expect(closed).toThrow(expect.objectContaining({ code: 'operation_storage_unavailable' }));
     const readOriginal = readThreadBinding({ state: 'ready', value: owner });
     const harnessInstanceId = 'joined-harness';
-    const imageDigest = `sha256:${'a'.repeat(64)}`;
+    const agentSessionId = testEntityId('as', 'joined-serving');
+    const projection = servingProjection('joined-sandbox-binding', 'joined-sandbox-integration');
+    const admittedTarget = owner.readRuntimeTarget(target.targetId);
+    if (admittedTarget.state !== 'ready' || !admittedTarget.value)
+      throw new Error('Joined fixture has no admitted RuntimeTarget.');
+    const stage = openCoreDb(root);
+    const workspace = openWorkspaceDb(root, selector.workspaceId);
+    let original: WorkerStoragePlacementRecord;
+    try {
+      const responsibleUserId = ensureLocalUser(stage);
+      recordWorkspaceOwnerMembership({
+        coreDb: stage,
+        workspaceId: selector.workspaceId,
+        ownerUserId: responsibleUserId,
+      });
+      applyScopedMigrations(workspace);
+      await openTestNativeWorkspace(workspace);
+      const entry = await createTestQueueEntry(stage, {
+        ...selector,
+        backendId: 'nanohost',
+        queueEntryId: 'joined-serving-queue',
+        requestedAgentId: 'agent_worker',
+        triggerActor: { kind: 'user', id: responsibleUserId },
+        turnId: testEntityId('tu', 'joined-serving'),
+        text: 'Reserve the joined serving resident.',
+      });
+      const { attemptId } = createSchedulerExecutionAttempt(stage, {
+        entry,
+        preparationInput: { admission: entry },
+      });
+      const storageOwner: AdmittedWorkerStorageAttachment = {
+        attemptId,
+        target: admittedTarget.value,
+        read: owner.read,
+        write: owner.writeStorageAttachment,
+        authorizeContributor: (contributor) =>
+          contributor.workspaceId === selector.workspaceId &&
+          contributor.threadId === selector.threadId &&
+          contributor.responsibleUserId === responsibleUserId,
+        isCurrentAttempt: () => requireSchedulerExecutionAttempt(stage, attemptId).phase === 'open',
+        placement: {
+          createOperationId: `create:${attemptId}`,
+          createPayloadDigest: `sha256:${'e'.repeat(64)}`,
+          createPrincipalRef: 'joined-serving-principal',
+          createDeadline: '2026-11-21T00:01:00.000Z',
+          providerGatewayRef: 'joined-serving-gateway',
+          providerWorkspace: 'joined-serving-workspace',
+          providerMappingVersion: 1,
+          providerRequestUuid: null,
+          projection,
+        },
+      };
+      const reserved = await createAndReserveWorkerStorageAttachment(
+        stage,
+        {
+          ...selector,
+          agentSessionId,
+          authorizeContributor: storageOwner.authorizeContributor,
+          deploymentId: target.deploymentId,
+          layout: {
+            family: null,
+            version: null,
+            uid: 1000,
+            gid: 1000,
+            platform: { os: 'linux', architecture: 'amd64' },
+            workingDirectory: '/workspace',
+            targets: [{ target: '/workspace' }],
+          },
+          now: target.observedAt,
+          purpose: 'work',
+          responsibleUserId,
+          runtimeTargetId: target.targetId,
+        },
+        storageOwner
+      );
+      const placement = owner.read((sqlite) =>
+        getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+      );
+      if (placement.state !== 'ready' || !placement.value)
+        throw new Error('Joined fixture has no committed original placement.');
+      original = placement.value;
+      await activateWorkerStorageAttachment(
+        stage,
+        residentActivation(original, reserved, admittedTarget.value, projection.sandboxBindingRef),
+        storageOwner
+      );
+    } finally {
+      workspace.sqlite.close();
+      stage.sqlite.close();
+    }
     await createNanoHostHarnessRuntime(owner, {
       adapterId: 'codex',
       adapterVersion: 'fixture',
       harnessBindingRef: 'joined-harness-binding',
       harnessCompatibilityKey: 'b'.repeat(64),
       harnessInstanceId,
-      imageDigest,
-      originPhysicalEpoch: physicalEpoch,
-      runtimeTargetId: target.targetId,
-      sandboxBindingRef: 'joined-sandbox-binding',
-      sandboxCompatibilityKey: 'c'.repeat(64),
-      sandboxIntegrationBindingRef: 'joined-sandbox-integration',
-      sandboxRuntimeId: 'joined-sandbox',
+      imageDigest: projection.imageDigest,
+      originPhysicalEpoch: original.originHostEpochId,
+      runtimeTargetId: original.runtimeTargetId,
+      sandboxBindingRef: projection.sandboxBindingRef,
+      sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
+      sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
+      sandboxRuntimeId: original.sandboxRuntimeId,
       timestamp: target.observedAt,
     });
     expect(readOriginal()).toBeNull();
     const binding = {
       ...selector,
       agentSessionCompatibilityKey: 'd'.repeat(64),
-      agentSessionId: 'joined-session',
+      agentSessionId,
       agentSessionRuntimeBindingId: 'joined-session-binding',
       effectiveSetupGeneration: 1,
       harnessInstanceId,
