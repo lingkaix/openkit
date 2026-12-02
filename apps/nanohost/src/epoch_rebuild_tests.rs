@@ -162,9 +162,7 @@ async fn sample_public_pairing(
     let core_root = root.join("pair-core");
     fs::create_dir(&core_root).unwrap();
     let mut peer = crate::app_replacement_tests::AppPeer::start_pair(&core, &core_root);
-    let address = peer
-        .observation("pairing Core setup")
-        .await;
+    let address = peer.observation("pairing Core setup").await;
     let url = format!("http://127.0.0.1:{}", address["port"].as_u64().unwrap());
     let slots = SlotPairPaths {
         slot_a_secret: root.join("pair-A"),
@@ -316,7 +314,8 @@ async fn ready_peer(
     while let Some(request) = connection.accept().await {
         let (request, mut respond) = request.unwrap();
         let path = request.uri().path().to_owned();
-        let bytes = crate::tests::read_session_fixture_body(&mut connection, request.into_body()).await;
+        let bytes =
+            crate::tests::read_session_fixture_body(&mut connection, request.into_body()).await;
         if path == "/api/nanohost/transport/session/admit" {
             assert!(!admitted);
             assert_eq!(bytes, b"{}");
