@@ -2029,7 +2029,7 @@ it.each([
         const result = { state: 'absent', capacity: {} };
         await dispatch.result(physical, 'storage.inspect', { requestId, ...result });
         await expect(wait).resolves.toEqual(result);
-        expect(consumeResult.mock.calls).toEqual([[result]]);
+        expect(consumeResult.mock.calls).toEqual([[result, { connectionGeneration: 1 }]]);
       }
       return;
     }
@@ -2535,7 +2535,7 @@ it.each([
         ...result,
       });
       expect(await pendingInspect).toEqual({ value: result });
-      expect(consumeResult.mock.calls).toEqual([[result]]);
+      expect(consumeResult.mock.calls).toEqual([[result, { connectionGeneration: 2 }]]);
       return;
     }
     if (
