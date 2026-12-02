@@ -3566,7 +3566,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -4021,13 +4021,13 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(volumes!.get(foreign[0])?.bytes).toEqual(foreignBytes);
       return;
     }
-    if (scenario === 'workspace completion' || scenario === 'workspace completion with a second ref') {
+    if (scenario === 'workspace completion' || scenario === 'workspace completion with a second ref' || scenario === 'invalid purged storage proof' || scenario === 'deleted Workspace read fault recovery') {
       const { getWorkspaceRegistryLifecycleFact } = await import('../workspace-sharing.js');
-      const removeWorkspace = (selectedApp = app, bearer?: string) => request(selectedApp, 'workspace.delete', {
+      const removeWorkspace = (selectedApp = app, bearer?: string, requestId?: string) => request(selectedApp, 'workspace.delete', {
         workspaceId: workspaceA,
         expectedRegistryRevision: 1,
         confirmation: `permanently-delete-workspace:${workspaceA}:1`,
-      }, undefined, bearer);
+      }, requestId, bearer);
       const direct = await removeWorkspace();
       expect(direct.status, await direct.clone().text()).toBe(409);
       const refusal = await direct.json();
@@ -4075,6 +4075,92 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(purgedByHost).toEqual([firstRef.storageRef]);
       const purged = readAdmittedTestNanoHost(coreDb, (sqlite) => storageOwners.getWorkerStorageBinding({ sqlite }, firstRef));
       expect(purged).toMatchObject({ state: 'purged', purgedAt: expect.any(String), contributors: firstRef.contributors });
+      expect(purged!.attachmentGeneration).toBeGreaterThan(0);
+      if (scenario === 'invalid purged storage proof') {
+        // Damage only the lawful proof after positive-generation Host purge and Native settlement.
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+          const changed = sqlite.prepare(`UPDATE worker_storage_bindings SET purged_at='invalid'
+            WHERE storage_ref=? AND revision=? AND state='purged'`).run(purged!.storageRef, purged!.revision);
+          expect(changed.changes).toBe(1);
+        });
+        const refused = await removeWorkspace();
+        expect(refused.status, await refused.clone().text()).toBe(409);
+        const error = await refused.json();
+        expect(error).toMatchObject({ code: 'recovery_required', message: expect.stringMatching(/inspect.*cleanup.*retry/i) });
+        expect(JSON.stringify(error)).not.toContain(firstRef.storageRef);
+        expect(JSON.stringify(error)).not.toContain(threadA1);
+        expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceA)).toMatchObject({ status: 'active', registryRevision: 1 });
+        expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(coreDb.dataRoot, workspaceA)).toBe(false);
+        expect(existsSync(join(coreDb.dataRoot, 'workspaces', workspaceA))).toBe(true);
+        return;
+      }
+      if (scenario === 'deleted Workspace read fault recovery') {
+        const deletionOwner = await import('../workspace-deletion-request.js');
+        const id = randomUUID();
+        const write = deletionOwner.writeWorkspaceDeletionRequest;
+        const publication = vi.spyOn(deletionOwner, 'writeWorkspaceDeletionRequest').mockImplementation((root, record) => {
+          const published = write(root, record);
+          if (published.phase === 'deleted') throw new Error('Stop after genuine Workspace tombstone publication.');
+          return published;
+        });
+        try {
+          const interrupted = await removeWorkspace(app, undefined, id);
+          expect(interrupted.status, await interrupted.clone().text()).toBe(409);
+        } finally {
+          publication.mockRestore();
+        }
+        const retained = deletionOwner.readWorkspaceDeletionRequest(coreDb.dataRoot, workspaceA, id);
+        expect(retained.phase).toBe('deleted');
+        const staging = join(coreDb.dataRoot, retained.stagingRelativePath!);
+        expect(existsSync(staging)).toBe(true);
+        await native.runtime.executionReconciler.stop();
+        await native.restore();
+        dispatch.close();
+        await shutdownControlStoreWorkerClient();
+        const reopened = await reopenAdmittedTestNanoHost(coreDb);
+        const restarted = appOwner.createApp({
+          ...appOptions, mode: 'local', localUserId, store: new FsStore({ dataRoot: coreDb.dataRoot }),
+          nanoHostStorage: reopened,
+        });
+        const client = getControlStoreWorkerClient();
+        const read = client.readAdmittedNanoHost.bind(client);
+        let refusedReads = 0;
+        const failBindingRead = vi.spyOn(client, 'readAdmittedNanoHost').mockImplementation((root, query) => {
+          if (root !== coreDb.dataRoot) return read(root, query);
+          return read(root, (sqlite) => {
+            const prepare = sqlite.prepare.bind(sqlite);
+            const fail = vi.spyOn(sqlite, 'prepare').mockImplementation((sql) => {
+              if (/\bFROM\s+worker_storage_bindings\b/i.test(sql)) {
+                refusedReads++;
+                throw new Error('Worker storage ledger binding read is unavailable.');
+              }
+              return prepare(sql);
+            });
+            try { return query(sqlite); } finally { fail.mockRestore(); }
+          });
+        });
+        try {
+          const refused = await removeWorkspace(restarted, undefined, id);
+          expect(refused.status, await refused.clone().text()).toBe(409);
+          expect(await refused.json()).toMatchObject({ code: 'recovery_required', message: expect.stringMatching(/repair.*ledger-read fault/i) });
+          expect(refusedReads).toBeGreaterThan(0);
+          expect(deletionOwner.readWorkspaceDeletionRequest(coreDb.dataRoot, workspaceA, id)).toEqual(retained);
+          expect(existsSync(staging)).toBe(true);
+          const repeatPurge = await request(restarted, 'worker-environment.purge', {
+            workspaceId: workspaceA, storageRef: purged!.storageRef, expectedRevision: purged!.revision,
+            confirmation: `purge-worker-environment:${purged!.storageRef}:${purged!.revision}`,
+          });
+          expect(repeatPurge.status, await repeatPurge.clone().text()).toBe(403);
+          expect(purgedByHost).toEqual([firstRef.storageRef]);
+        } finally {
+          failBindingRead.mockRestore();
+        }
+        const resumed = await removeWorkspace(restarted, undefined, id);
+        expect(resumed.status, await resumed.clone().text()).toBe(200);
+        expect(await resumed.json()).toMatchObject({ deletion: { status: 'deleted', phase: 'cleaned', retainedStaging: false } });
+        expect(existsSync(staging)).toBe(false);
+        return;
+      }
       if (scenario === 'workspace completion with a second ref') {
         const other = detached.find(({ storageRef }) => storageRef !== firstRef.storageRef)!;
         expect(other).toMatchObject({ state: 'idle' });
