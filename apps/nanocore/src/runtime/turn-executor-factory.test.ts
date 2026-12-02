@@ -26474,6 +26474,43 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             ...args: [NanoHostSessionEffectRequest] | [object, NanoHostSessionEffectRequest]
           ) => {
             const request = args.length === 1 ? args[0] : args[1];
+            if (request.kind === 'storage.inspect') {
+              const storage = retainedStorageBeforeCorruption!;
+              const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                getNanoHostRuntimeTarget({ sqlite }, harness.runtimeTargetId)
+              );
+              if (
+                !target ||
+                !request.consumeResult ||
+                request.input.storageRef !== storage.storageRef ||
+                request.input.attachmentGeneration !== storage.attachmentGeneration
+              )
+                throw new Error('Expected inspection of the original storage generation.');
+              const beforeDelivery = await request.beforeDelivery?.();
+              const recheck =
+                typeof beforeDelivery === 'function'
+                  ? beforeDelivery
+                  : beforeDelivery?.kind === 'valid'
+                    ? beforeDelivery.value
+                    : undefined;
+              if (recheck?.()?.kind !== 'valid')
+                throw new Error('The original storage inspection lost authority.');
+              effects.push(request);
+              const inspection = {
+                attachment: null,
+                layoutDigest: storage.layoutDigest,
+                scopeDigest: storage.scopeDigest,
+                state: 'available',
+                storageRef: storage.storageRef,
+                targets: storage.targets
+                  .filter(({ active }) => active)
+                  .map(({ target, volumeRef, initialized }) => ({ target, volumeRef, initialized })),
+              };
+              await request.consumeResult(inspection, {
+                connectionGeneration: target.connectionGeneration,
+              });
+              return inspection;
+            }
             if (request.kind === 'sandbox.delete') {
               deleteEntered.resolve(request);
               await deleteReleased.promise;
@@ -26495,7 +26532,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             }),
           ]);
           expect(deletion.input.sandboxId).toBe(
-            before.find(({ kind }) => kind === 'sandbox.create')?.input.sandboxId
+            WorkerStoragePlacementRecordSchema.parse(
+              before.find(({ kind }) => kind === 'sandbox.create')?.input.placement
+            ).providerAddress
           );
           expect(oldStorage()).toEqual(retainedStorageBeforeCorruption);
           expect(readIncomingSession()).toBeNull();
@@ -26524,6 +26563,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           expect(effects.slice(before.length).map((effect) => effect.kind)).toEqual([
             'bridge.close',
             'sandbox.delete',
+            'storage.inspect',
           ]);
           expect(
             readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -26552,6 +26592,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           expect(effects.slice(before.length).map((effect) => effect.kind)).toEqual([
             'bridge.close',
             'sandbox.delete',
+            'storage.inspect',
             'image.acquire',
             'image.inspect',
             'sandbox.create',
@@ -26563,9 +26604,25 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           });
           expect(
             readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
+              sqlite.prepare(`SELECT create_attempt_id AS createAttemptId,
+                sandbox_binding_ref AS sandboxBindingRef, origin_host_epoch_id AS originHostEpochId,
+                release_proof_ref IS NOT NULL AS released
+                FROM sandbox_runtime_records ORDER BY released DESC, create_attempt_id`).all()
             )
-          ).toEqual({ count: 1 });
+          ).toEqual([
+            {
+              createAttemptId: firstAttemptId,
+              sandboxBindingRef: 'sandbox-binding:restart_unproved_old',
+              originHostEpochId: factoryHostEpoch,
+              released: 1,
+            },
+            {
+              createAttemptId: incomingAttemptId,
+              sandboxBindingRef: 'lease-binding:restart-unproved',
+              originHostEpochId: factoryHostEpoch,
+              released: 0,
+            },
+          ]);
           expect(
             readAdmittedTestNanoHost(coreDb, (sqlite) =>
               sqlite.prepare('SELECT COUNT(*) AS count FROM agent_session_runtime_bindings').get()
