@@ -10340,6 +10340,7 @@ describe('createConfiguredTurnExecutor', () => {
     const bytes = Buffer.from('\n');
     let serial = 0;
     const f = await admitIdleSupplyResident('export_barrier', {
+      enrollHost: true,
       onExport: async () => {
         const directory = join(root, String(serial++));
         mkdirSync(directory);
@@ -10448,7 +10449,7 @@ describe('createConfiguredTurnExecutor', () => {
   });
   it('compares a Git report to the pin without reading a host repository', async () => {
     const commit = 'a'.repeat(64);
-    const f = await admitIdleSupplyResident('remote_git_report');
+    const f = await admitIdleSupplyResident('remote_git_report', { enrollHost: true });
     const original = f.session as { environmentPackage: AgentEnvironmentPackage };
     const session = {
       ...original,
