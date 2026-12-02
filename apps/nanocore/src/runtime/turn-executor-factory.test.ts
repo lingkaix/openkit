@@ -3570,7 +3570,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3844,9 +3844,13 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     if (scenario === 'busy resident') return;
     const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
     expect(original).toBeDefined();
-    if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery' || scenario === 'unmarked fenced Epoch recovery') {
+    const unmarkedEpochRecovery =
+      scenario === 'unmarked fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
+    const twiceFenced =
+      scenario === 'twice-fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
+    if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery' || unmarkedEpochRecovery || twiceFenced) {
       const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
-      const { sandboxBindingRef, placement } = scenario === 'unmarked fenced Epoch recovery'
+      const { sandboxBindingRef, placement } = unmarkedEpochRecovery
         ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
             const owner = { sqlite };
             const original = readOriginalNanoHostPlacementForAttempt(owner, getWorkerBackendSession(owner, first.attemptId)!, 'held');
@@ -3884,8 +3888,22 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         expect(retained.attachment).toMatchObject({ generation: placement.writerGeneration });
         return;
       }
-      const fresh = await reconnect(testEntityId('hepoch', 'release-min-fenced-successor'));
-      if (scenario === 'unmarked fenced Epoch recovery') {
+      const middle = await reconnect(testEntityId('hepoch', 'release-min-fenced-successor'));
+      let fresh = middle;
+      if (twiceFenced) {
+        const { readProvedNanoHostPredecessorEpoch } = await import('../storage/nanohost-epoch-invalidation-native.js');
+        const readPrevious = () =>
+          readAdmittedTestNanoHost(coreDb, (sqlite) => readProvedNanoHostPredecessorEpoch(sqlite, target.targetId));
+        expect(readPrevious()?.predecessor.physicalEpoch).toBe(placement.originHostEpochId);
+        if (!unmarkedEpochRecovery) expect(readAbsence().absence).toBe('epoch');
+        retained.attachment = null;
+        fresh = await reconnect(testEntityId('hepoch', 'r2d-second-successor'));
+        expect(readPrevious()?.predecessor.physicalEpoch).toBe(middle.physicalEpoch);
+        expect(fresh.ready).toBe(true);
+        expect(retained.attachment).toBeNull();
+        expect(readProjectAStorage()).toContainEqual(original);
+      }
+      if (unmarkedEpochRecovery) {
         retained.attachment = null;
         expect(readProjectAStorage()).toContainEqual(original);
         expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)).toBeNull();
@@ -3910,6 +3928,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
           state: 'idle', revision: original!.revision + 1, currentSandboxBindingRef: null,
         }));
         expect(volumes!.get(placement.storageRef)).toBe(retained);
+        expect(retained.bytes).toEqual(Buffer.from(`retained:${placement.storageRef}`));
         await complete(workspaceA, threadA1);
         expect(volumes!.get(placement.storageRef)).toMatchObject({
           bytes: retained.bytes, attachment: { generation: placement.writerGeneration + 1 },
@@ -3928,15 +3947,17 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         expect(readProjectAStorage()).toContainEqual(original);
         expect(readAbsence().original.placement.releaseProofRef).toBeNull();
       };
-      await refuseWithoutDetach(); // Host still reports the writer attached.
-      volumes!.delete(placement.storageRef);
-      await refuseWithoutDetach();
-      volumes!.set(placement.storageRef, {
-        ...retained, attachment: null, targets: retained.targets.map((target) => ({ ...target, initialized: false })),
-      });
-      await refuseWithoutDetach();
-      volumes!.set(placement.storageRef, { ...retained, attachment: null, generation: retained.generation + 1 });
-      await refuseWithoutDetach();
+      if (!twiceFenced) {
+        await refuseWithoutDetach(); // Host still reports the writer attached.
+        volumes!.delete(placement.storageRef);
+        await refuseWithoutDetach();
+        volumes!.set(placement.storageRef, {
+          ...retained, attachment: null, targets: retained.targets.map((target) => ({ ...target, initialized: false })),
+        });
+        await refuseWithoutDetach();
+        volumes!.set(placement.storageRef, { ...retained, attachment: null, generation: retained.generation + 1 });
+        await refuseWithoutDetach();
+      }
 
       // The outside owner detaches before the local process can inspect and commit. Reopen both owners.
       retained.attachment = null;

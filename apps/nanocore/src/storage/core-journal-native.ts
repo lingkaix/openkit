@@ -146,7 +146,10 @@ import {
   requireSchedulerAdmissionEntry,
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
-import { readNanoHostEpochFenceRecord } from './command-request-records.js';
+import {
+  hasSettledNanoHostEpochFenceBefore,
+  readNanoHostEpochFenceRecord,
+} from './command-request-records.js';
 import type {
   ExecutionGrant,
   ExecutionHandoff,
@@ -4212,7 +4215,7 @@ function requireIdleDeletePredecessor(
   ];
 }
 
-/** Joins the exact Native predecessor fence and fresh readiness to the settled Core receipt. */
+/** Proves the original Epoch absent without treating the current predecessor as its identity. */
 function hasAppliedOriginalEpochFence(
   core: CoreDb,
   native: CoreDb['sqlite'],
@@ -4221,13 +4224,22 @@ function hasAppliedOriginalEpochFence(
 ): boolean {
   const fence = readProvedNanoHostPredecessorEpoch(native, target.targetId);
   const receipt = fence && readNanoHostEpochFenceRecord(core, fence.receipt.intent.requestId);
-  return (
-    fence !== null &&
-    fence.predecessor.physicalEpoch === originalEpoch &&
-    fence.successor.identityId === target.identityId &&
-    receipt?.state === 'settled' &&
-    isDeepStrictEqual(receipt.receipt, fence.receipt)
-  );
+  if (
+    !fence ||
+    fence.successor.identityId !== target.identityId ||
+    receipt?.state !== 'settled' ||
+    !isDeepStrictEqual(receipt.receipt, fence.receipt)
+  )
+    return false;
+  if (fence.predecessor.physicalEpoch === originalEpoch) return true;
+  // Native cannot replace a retiring generation until it applies that generation's exact Core
+  // receipt. Keep the original fence readable in Core; the latest Native proof pins readiness.
+  return hasSettledNanoHostEpochFenceBefore(core, {
+    deploymentId: target.deploymentId,
+    runtimeTargetId: target.targetId,
+    physicalEpoch: originalEpoch,
+    generation: Number(fence.predecessor.generation),
+  });
 }
 
 /** Qualifies covering Host absence for one v1-marked placement; it does not prove Volume detachment. */
