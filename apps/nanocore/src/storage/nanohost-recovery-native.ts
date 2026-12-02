@@ -3,7 +3,6 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   canonicalJsonText,
-  entityIdPattern,
   isEntityId,
   readRetainedV1,
   WorkspaceIdSchema,
@@ -28,6 +27,7 @@ import {
   createNanoHostInitialImageRequest,
   nanoHostCleanupEffectInput,
 } from '../runtime/nanohost-effect-identity.js';
+import { NanoHostPhysicalEpochSchema } from '../runtime/nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -59,7 +59,7 @@ export const NanoHostCleanupOccurrenceSchema = z.strictObject({
   identityId: z.string().min(1),
   deploymentId: z.string().min(1),
   connectionGeneration: z.number().int().positive().safe(),
-  physicalEpoch: z.string().regex(entityIdPattern('hepoch')),
+  physicalEpoch: NanoHostPhysicalEpochSchema,
   firstOperation: z.enum(['bridge.close', 'sandbox.delete']),
   firstRequestId: z.string().regex(/^[a-f0-9]{64}$/),
   deleteRequestId: z.string().regex(/^[a-f0-9]{64}$/),

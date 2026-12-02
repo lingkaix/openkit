@@ -1,17 +1,61 @@
+import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { expect, it } from 'vitest';
+import {
+  WorkerStoragePlacementInputSchema,
+  WorkerStoragePlacementRecordSchema,
+} from '../runtime/worker-storage-binding-records.js';
+import {
+  CONTROL_WORKER_VERSION,
+  isControlWorkerReply,
+  isControlWorkerRequest,
+} from './control-store-worker-protocol.js';
 import {
   ControlCoreImageResultSchema,
   ControlCoreJournalInputSchema,
   ControlNanoHostOrphanRetirementInputSchema,
   ControlNanoHostTerminalReleaseInputSchema,
 } from './core-journal-codecs.js';
+import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 import { NanoHostEpochPlacementSchema } from './nanohost-epoch-invalidation-codecs.js';
+import { inspectNanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-native.js';
+import {
+  NanoHostEpochKernelInputSchema,
+  NanoHostEpochKernelReplySchema,
+} from './nanohost-epoch-kernel-codecs.js';
+import {
+  NanoHostCleanupOccurrenceSchema,
+  NanoHostUnenqueuedTurnStartSchema,
+} from './nanohost-recovery-native.js';
 import { ControlRuntimeTargetResultSchema } from './runtime-target-codecs.js';
+import { HarnessLoginContextSchema, HarnessLoginRemovalSchema } from './vault-native-codecs.js';
 import { ControlBackendSessionResultSchema } from './worker-backend-session-codecs.js';
 
 const liveEpoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
 const digest = 'a'.repeat(64);
+const now = '2026-11-21T00:00:00.000Z';
+const uuid = '019af584-8888-7abc-8123-bbbbbbbbbbbb';
+const sha256Digest = `sha256:${digest}`;
+const invalidLiveEpochs = [
+  '',
+  'pre-witness',
+  digest,
+  liveEpoch.toUpperCase(),
+  liveEpoch.replace('-7abc-', '-4abc-'),
+  `${liveEpoch}\n`,
+] as const;
+const invalidStoredEpochs = [
+  '',
+  digest,
+  liveEpoch.toUpperCase(),
+  liveEpoch.replace('-7abc-', '-4abc-'),
+  `${liveEpoch}\n`,
+] as const;
+
 const idleIntent = ControlCoreJournalInputSchema.options.find(
   (option) => option.shape.kind.value === 'idle-intent'
 );
@@ -31,18 +75,115 @@ function target(physicalEpoch: string) {
   };
 }
 
+/** Supplies one runtime target result payload for readiness and epoch pairing checks. */
+function runtimeTargetResult(ready: boolean, physicalEpoch: string | null) {
+  return {
+    targetId: 'target',
+    identityId: 'host',
+    deploymentId: 'deployment',
+    connectionGeneration: 1,
+    predecessorFenced: ready,
+    ready,
+    freshEmpty: ready,
+    physicalEpoch,
+    observedAt: now,
+    slotCount: 1 as const,
+  };
+}
+
+/** Supplies one epoch invalidation intent with the chosen physical epoch. */
+function epochIntent(physicalEpoch: string) {
+  return {
+    deploymentId: 'deployment',
+    sourceOwner: 'nanohost' as const,
+    verb: 'fence-vault-epoch' as const,
+    occurrenceKey: 'fence-occurrence',
+    requestId: uuid,
+    expectedGeneration: '1',
+    inputDigest: digest,
+    target: {
+      runtimeTargetId: 'target',
+      physicalEpoch,
+      holderReceiptIds: ['holder-1'],
+    },
+  };
+}
+
+/** Wraps one epoch-kernel input into a private worker request frame. */
+function epochKernelRequest(input: unknown) {
+  return {
+    version: CONTROL_WORKER_VERSION,
+    id: 1,
+    operation: 'nanohost-epoch-kernel',
+    database: '/tmp/core.sqlite',
+    openingRequestId: 1,
+    input,
+  };
+}
+
+/** Wraps one worker result into a private worker reply frame. */
+function workerReply(operation: string, result: unknown) {
+  return {
+    version: CONTROL_WORKER_VERSION,
+    id: 1,
+    status: 'ok',
+    operation,
+    result,
+  };
+}
+
+/** Supplies one valid runtime.create harness lifecycle command for epoch checks. */
+function runtimeCreateInput(originPhysicalEpoch: string) {
+  return {
+    kind: 'runtime.create' as const,
+    adapterId: 'codex',
+    adapterVersion: '1.0.0',
+    harnessBindingRef: 'harness-binding',
+    harnessCompatibilityKey: digest,
+    harnessInstanceId: 'harness-1',
+    imageDigest: sha256Digest,
+    originPhysicalEpoch,
+    sandboxBindingRef: 'sandbox-binding',
+    sandboxCompatibilityKey: digest,
+    sandboxIntegrationBindingRef: 'integration-binding',
+    sandboxRuntimeId: 'sandbox-1',
+    runtimeTargetId: 'target',
+    timestamp: now,
+  };
+}
+
+/** Supplies one valid sandbox.claim-idle-drain command for stored-origin checks. */
+function idleSandboxDrainInput(originPhysicalEpoch: string) {
+  return {
+    kind: 'sandbox.claim-idle-drain' as const,
+    sandboxRuntimeId: 'sandbox-1',
+    sandboxBindingRef: 'sandbox-binding',
+    sandboxCompatibilityKey: digest,
+    runtimeTargetId: 'target',
+    originPhysicalEpoch,
+    physicalAbsent: true,
+    timestamp: now,
+    incoming: {
+      workspaceId: 'ws-1',
+      threadId: 'th-1',
+      turnId: 'tu-1',
+      packageSnapshotId: 'snap-1',
+      backendId: 'nanohost',
+    },
+    bindings: [],
+  };
+}
+
 it.each([
   [
     'ready target result',
     (physicalEpoch: string) =>
-      ControlRuntimeTargetResultSchema.safeParse({
-        ...target(physicalEpoch),
-        ready: true,
-        freshEmpty: true,
-        predecessorFenced: true,
-        observedAt: '2026-11-21T00:00:00.000Z',
-        slotCount: 1,
-      }).success,
+      ControlRuntimeTargetResultSchema.safeParse(runtimeTargetResult(true, physicalEpoch)).success,
+  ],
+  [
+    'worker reply ready target result',
+    (physicalEpoch: string) =>
+      isControlWorkerReply(workerReply('runtime-target', runtimeTargetResult(true, physicalEpoch))),
   ],
   [
     'image target',
@@ -91,55 +232,413 @@ it.each([
         generation: '1',
       }).success,
   ],
+  [
+    'epoch-kernel reserve input',
+    (physicalEpoch: string) =>
+      isControlWorkerRequest(
+        epochKernelRequest({
+          kind: 'reserve',
+          placement: {
+            deploymentId: 'deployment',
+            runtimeTargetId: 'target',
+            physicalEpoch,
+            generation: '1',
+          },
+          ownerIdentity: '1:1',
+        })
+      ),
+  ],
+  [
+    'epoch-kernel fence input',
+    (physicalEpoch: string) =>
+      isControlWorkerRequest(
+        epochKernelRequest({
+          kind: 'fence',
+          intent: epochIntent(physicalEpoch),
+          ownerIdentity: '1:1',
+        })
+      ),
+  ],
+  [
+    'epoch-kernel inspect input',
+    (physicalEpoch: string) =>
+      isControlWorkerRequest(
+        epochKernelRequest({
+          kind: 'inspect',
+          intent: epochIntent(physicalEpoch),
+        })
+      ),
+  ],
+  [
+    'epoch-kernel reserve settled reply',
+    (physicalEpoch: string) =>
+      isControlWorkerReply(
+        workerReply('nanohost-epoch-kernel', {
+          kind: 'reserve',
+          value: { state: 'settled', receipt: epochIntent(physicalEpoch) },
+        })
+      ),
+  ],
+  [
+    'epoch-kernel fence applied reply',
+    (physicalEpoch: string) =>
+      isControlWorkerReply(
+        workerReply('nanohost-epoch-kernel', {
+          kind: 'fence',
+          value: {
+            state: 'settled',
+            receipt: {
+              disposition: 'applied',
+              intent: epochIntent(physicalEpoch),
+              receiptDigest: digest,
+              result: { fencedHolderReceiptIds: ['holder-1'] },
+            },
+          },
+        })
+      ),
+  ],
+  [
+    'epoch-kernel fence refused reply',
+    (physicalEpoch: string) =>
+      isControlWorkerReply(
+        workerReply('nanohost-epoch-kernel', {
+          kind: 'fence',
+          value: {
+            state: 'settled',
+            receipt: {
+              disposition: 'refused',
+              intent: epochIntent(physicalEpoch),
+              receiptDigest: digest,
+              reason: 'conflict',
+            },
+          },
+        })
+      ),
+  ],
+  [
+    'epoch-kernel inspect applied reply',
+    (physicalEpoch: string) =>
+      isControlWorkerReply(
+        workerReply('nanohost-epoch-kernel', {
+          kind: 'inspect',
+          value: {
+            state: 'settled',
+            receipt: {
+              disposition: 'applied',
+              intent: epochIntent(physicalEpoch),
+              receiptDigest: digest,
+              result: { fencedHolderReceiptIds: ['holder-1'] },
+            },
+          },
+        })
+      ),
+  ],
+  [
+    'epoch-kernel inspect refused reply',
+    (physicalEpoch: string) =>
+      NanoHostEpochKernelReplySchema.safeParse({
+        kind: 'inspect',
+        value: {
+          state: 'settled',
+          receipt: {
+            disposition: 'refused',
+            intent: epochIntent(physicalEpoch),
+            receiptDigest: digest,
+            reason: 'conflict',
+          },
+        },
+      }).success,
+  ],
+  [
+    'harness runtime.create input',
+    (physicalEpoch: string) =>
+      ControlHarnessLifecycleInputSchema.safeParse(runtimeCreateInput(physicalEpoch)).success,
+  ],
+  [
+    'harness idle-capture drain input',
+    (physicalEpoch: string) =>
+      ControlHarnessLifecycleInputSchema.safeParse({
+        kind: 'harness.claim-idle-capture-drain',
+        harnessBindingRef: 'harness-binding',
+        harnessInstanceId: 'harness-1',
+        agentSessionId: 'as-1',
+        agentSessionRuntimeBindingId: 'binding-1',
+        attemptId: 'attempt-1',
+        sandboxBindingRef: 'sandbox-binding',
+        originPhysicalEpoch: physicalEpoch,
+      }).success,
+  ],
+  [
+    'recovery cleanup occurrence',
+    (physicalEpoch: string) =>
+      NanoHostCleanupOccurrenceSchema.safeParse({
+        ...target(physicalEpoch),
+        firstOperation: 'bridge.close',
+        firstRequestId: digest,
+        deleteRequestId: digest,
+      }).success,
+  ],
+  [
+    'recovery unenqueued turn start',
+    (physicalEpoch: string) =>
+      NanoHostUnenqueuedTurnStartSchema.safeParse({
+        operationId: 'op-1',
+        requestId: null,
+        runtimeBindingId: 'binding-1',
+        harnessInstanceId: 'harness-1',
+        connectionGeneration: 1,
+        physicalEpoch,
+        refusedAt: now,
+      }).success,
+  ],
+  [
+    'vault login context',
+    (physicalEpoch: string) =>
+      HarnessLoginContextSchema.safeParse({
+        workspaceId: 'ws-1',
+        threadId: 'th-1',
+        agentSessionId: 'as-1',
+        agentSessionRuntimeBindingId: 'binding-1',
+        packageSnapshotId: 'snap-1',
+        turnId: 'tu-1',
+        leaseId: 'lease-1',
+        turnSequence: 0,
+        runtimeTargetId: 'target',
+        physicalEpoch,
+        connectionGeneration: 1,
+      }).success,
+  ],
+  [
+    'vault login removal',
+    (physicalEpoch: string) =>
+      HarnessLoginRemovalSchema.safeParse({
+        workspaceId: 'ws-1',
+        threadId: 'th-1',
+        agentSessionId: 'as-1',
+        agentSessionRuntimeBindingId: 'binding-1',
+        harnessInstanceId: 'harness-1',
+        runtimeTargetId: 'target',
+        physicalEpoch,
+        connectionGeneration: 1,
+        deadline: now,
+        operationId: digest,
+        sequence: 1,
+        completedAt: now,
+        expectedReferenceId: null,
+      }).success,
+  ],
+  [
+    'worker storage placement input',
+    (physicalEpoch: string) =>
+      WorkerStoragePlacementInputSchema.safeParse({
+        target: {
+          identityId: 'host',
+          deploymentId: 'deployment',
+          connectionGeneration: 1,
+          originHostEpochId: physicalEpoch,
+        },
+        createAttemptId: allocateEntityId('attempt'),
+        createOperationId: 'op-1',
+        createPayloadDigest: sha256Digest,
+        createPrincipalRef: 'principal-1',
+        createDeadline: now,
+        providerGatewayRef: 'gw-1',
+        providerWorkspace: 'ws-1',
+        providerMappingVersion: 1,
+        providerRequestUuid: uuid,
+        projection: {
+          sandboxBindingRef: 'sandbox-binding',
+          sandboxIntegrationBindingRef: 'integration-binding',
+          sandboxCompatibilityKey: sha256Digest,
+          imageDigest: sha256Digest,
+          environmentClass: 'default',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      }).success,
+  ],
+  [
+    'worker storage placement record',
+    (physicalEpoch: string) =>
+      WorkerStoragePlacementRecordSchema.safeParse({
+        schemaVersion: 1,
+        sandboxRuntimeId: allocateEntityId('sbxi'),
+        runtimeTargetId: 'target',
+        originHostEpochId: physicalEpoch,
+        storageRef: allocateEntityId('wst'),
+        writerGeneration: 1,
+        providerGatewayRef: 'gw-1',
+        providerWorkspace: 'ws-1',
+        providerAddress: 'nh-aaaaaaaaaaaaaaaa',
+        providerMappingVersion: 1,
+        createAttemptId: allocateEntityId('attempt'),
+        createOperationId: 'op-1',
+        createPayloadDigest: sha256Digest,
+        createPrincipalRef: 'principal-1',
+        createDeadline: now,
+        providerRequestUuid: uuid,
+        providerNativeId: null,
+        releaseProofRef: null,
+      }).success,
+  ],
 ] as const)('requires a canonical live epoch at the %s decoder', (_name, accepts) => {
   expect(accepts(liveEpoch)).toBe(true);
   expect(accepts(allocateEntityId('hepoch'))).toBe(true);
-  for (const invalid of [
-    '',
-    'pre-witness',
-    digest,
-    liveEpoch.toUpperCase(),
-    liveEpoch.replace('-7abc-', '-4abc-'),
-    `${liveEpoch}\n`,
-  ]) {
+  for (const invalid of invalidLiveEpochs) {
     expect(accepts(invalid), JSON.stringify(invalid)).toBe(false);
   }
 });
 
-it('still admits null physicalEpoch on an unready runtime target result', () => {
+it('keeps epoch-kernel input schema aligned with worker request validation', () => {
   expect(
-    ControlRuntimeTargetResultSchema.safeParse({
-      targetId: 'target',
-      identityId: 'host',
-      deploymentId: 'deployment',
-      connectionGeneration: 1,
-      predecessorFenced: false,
-      ready: false,
-      freshEmpty: false,
-      physicalEpoch: null,
-      observedAt: '2026-11-21T00:00:00.000Z',
-      slotCount: 1,
+    NanoHostEpochKernelInputSchema.safeParse({
+      kind: 'fence',
+      intent: epochIntent(liveEpoch),
+      ownerIdentity: '1:1',
     }).success
   ).toBe(true);
+  for (const invalid of ['pre-witness', digest] as const) {
+    expect(
+      NanoHostEpochKernelInputSchema.safeParse({
+        kind: 'fence',
+        intent: epochIntent(invalid),
+        ownerIdentity: '1:1',
+      }).success
+    ).toBe(false);
+    expect(
+      NanoHostEpochKernelInputSchema.safeParse({
+        kind: 'inspect',
+        intent: epochIntent(invalid),
+      }).success
+    ).toBe(false);
+  }
+});
+
+it('enforces readiness and epoch pairing across target result decoders and worker replies', () => {
+  const unwrapped = ControlRuntimeTargetResultSchema.unwrap();
+  const strictTarget = unwrapped.strict();
+  const cases: readonly [string, boolean, string | null, boolean][] = [
+    ['ready with canonical epoch', true, liveEpoch, true],
+    ['ready with null epoch', true, null, false],
+    ['unready with canonical epoch', false, liveEpoch, false],
+    ['unready with null epoch', false, null, true],
+    ['ready with cold marker', true, 'pre-witness', false],
+    ['ready with 64-hex digest', true, digest, false],
+    ['unready with cold marker', false, 'pre-witness', false],
+    ['unready with 64-hex digest', false, digest, false],
+  ];
+  for (const [label, ready, physicalEpoch, expected] of cases) {
+    const candidate = runtimeTargetResult(ready, physicalEpoch);
+    expect(ControlRuntimeTargetResultSchema.safeParse(candidate).success, label).toBe(expected);
+    expect(unwrapped.safeParse(candidate).success, label).toBe(expected);
+    expect(strictTarget.safeParse(candidate).success, label).toBe(expected);
+    expect(isControlWorkerReply(workerReply('runtime-target', candidate)), label).toBe(expected);
+  }
+  expect(ControlRuntimeTargetResultSchema.safeParse(null).success).toBe(true);
+  expect(isControlWorkerReply(workerReply('runtime-target', null))).toBe(true);
+  expect(strictTarget.safeParse({ ...runtimeTargetResult(false, null), extra: true }).success).toBe(
+    false
+  );
+});
+
+it('rejects contradictory or malformed replayed transition results from retained target state', () => {
+  const sqlite = new Database(':memory:');
+  try {
+    migrate(drizzle(sqlite), {
+      migrationsFolder: fileURLToPath(
+        new URL('../../drizzle/extensions/nanohost/', import.meta.url)
+      ),
+    });
+    const transition = {
+      occurrenceId: 'occ-1',
+      predecessor: null,
+      retirement: null,
+      input: {
+        kind: 'allocate' as const,
+        targetId: 'target',
+        identityId: 'host',
+        deploymentId: 'deployment',
+        observedAt: now,
+      },
+    };
+    const originalDigest = sha256CanonicalJson(transition);
+    sqlite
+      .prepare(`INSERT INTO nanohost_runtime_targets
+        (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+         ready, fresh_empty, physical_epoch, observed_at, slot_count, vault_epoch_fence_json)
+        VALUES ('target', 'host', 'deployment', 1, 0, 0, 0, NULL, ?, 1, NULL)`)
+      .run(now);
+    const seedReplay = (result: unknown) => {
+      sqlite
+        .prepare('UPDATE nanohost_runtime_targets SET vault_epoch_fence_json=? WHERE target_id=?')
+        .run(
+          JSON.stringify({
+            schemaVersion: 1,
+            placement: null,
+            intent: null,
+            receipt: null,
+            lastTransition: { occurrenceId: transition.occurrenceId, originalDigest, result },
+          }),
+          'target'
+        );
+    };
+
+    for (const valid of [runtimeTargetResult(true, liveEpoch), runtimeTargetResult(false, null)]) {
+      seedReplay(valid);
+      expect(inspectNanoHostRuntimeTargetTransition(sqlite, transition)).toEqual({
+        state: 'ready',
+        value: { state: 'committed', result: valid },
+      });
+    }
+    for (const invalid of [
+      runtimeTargetResult(true, null),
+      runtimeTargetResult(false, liveEpoch),
+      runtimeTargetResult(true, 'pre-witness'),
+      runtimeTargetResult(true, digest),
+    ]) {
+      seedReplay(invalid);
+      expect(() => inspectNanoHostRuntimeTargetTransition(sqlite, transition)).toThrow();
+    }
+  } finally {
+    sqlite.close();
+  }
 });
 
 it.each([
-  ['backend session result', ControlBackendSessionResultSchema.shape.originPhysicalEpoch],
-  ['idle intent', idleOriginSchema],
+  [
+    'backend session result',
+    (originPhysicalEpoch: string) =>
+      ControlBackendSessionResultSchema.shape.originPhysicalEpoch.safeParse(originPhysicalEpoch)
+        .success,
+  ],
+  [
+    'idle intent',
+    (originPhysicalEpoch: string) => idleOriginSchema.safeParse(originPhysicalEpoch).success,
+  ],
+  [
+    'harness sandbox.claim-idle-drain',
+    (originPhysicalEpoch: string) =>
+      ControlHarnessLifecycleInputSchema.safeParse(idleSandboxDrainInput(originPhysicalEpoch))
+        .success,
+  ],
+  [
+    'harness sandbox.drain',
+    (originPhysicalEpoch: string) =>
+      ControlHarnessLifecycleInputSchema.safeParse({
+        kind: 'sandbox.drain',
+        sandboxBindingRef: 'sandbox-binding',
+        originPhysicalEpoch,
+      }).success,
+  ],
 ] as const)(
   'allows cold provenance only as a %s stored origin and rejects legacy digests',
-  (_name, schema) => {
-    expect(schema.safeParse(liveEpoch).success).toBe(true);
-    expect(schema.safeParse(allocateEntityId('hepoch')).success).toBe(true);
-    expect(schema.safeParse('pre-witness').success).toBe(true);
-    for (const invalid of [
-      '',
-      digest,
-      liveEpoch.toUpperCase(),
-      liveEpoch.replace('-7abc-', '-4abc-'),
-      `${liveEpoch}\n`,
-    ]) {
-      expect(schema.safeParse(invalid).success, JSON.stringify(invalid)).toBe(false);
+  (_name, accepts) => {
+    expect(accepts(liveEpoch)).toBe(true);
+    expect(accepts(allocateEntityId('hepoch'))).toBe(true);
+    expect(accepts('pre-witness')).toBe(true);
+    for (const invalid of invalidStoredEpochs) {
+      expect(accepts(invalid), JSON.stringify(invalid)).toBe(false);
     }
   }
 );

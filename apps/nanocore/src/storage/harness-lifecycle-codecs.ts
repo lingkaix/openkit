@@ -1,5 +1,9 @@
 import { HarnessResultEnvelopeReaderSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import {
+  NanoHostPhysicalEpochSchema,
+  StoredNanoHostPhysicalEpochSchema,
+} from '../runtime/nanohost-physical-epoch.js';
 
 const identity = z.string().min(1);
 const timestamp = identity;
@@ -56,7 +60,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       harnessCompatibilityKey: identity,
       harnessInstanceId: identity,
       imageDigest: identity,
-      originPhysicalEpoch: identity,
+      originPhysicalEpoch: NanoHostPhysicalEpochSchema,
       sandboxBindingRef: identity,
       sandboxCompatibilityKey: identity,
       sandboxIntegrationBindingRef: identity,
@@ -72,7 +76,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       sandboxBindingRef: identity,
       sandboxCompatibilityKey: identity,
       runtimeTargetId: identity,
-      originPhysicalEpoch: identity,
+      originPhysicalEpoch: StoredNanoHostPhysicalEpochSchema,
       physicalAbsent: z.boolean(),
       timestamp,
       incoming: z
@@ -112,7 +116,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       agentSessionRuntimeBindingId: identity,
       attemptId: identity,
       sandboxBindingRef: identity,
-      originPhysicalEpoch: identity,
+      originPhysicalEpoch: NanoHostPhysicalEpochSchema,
     })
     .strict(),
   z
@@ -143,7 +147,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('sandbox.drain'),
       sandboxBindingRef: identity,
-      originPhysicalEpoch: identity,
+      originPhysicalEpoch: StoredNanoHostPhysicalEpochSchema,
     })
     .strict(),
   z

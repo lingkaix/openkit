@@ -1,9 +1,16 @@
 import { z } from 'zod';
+import { NanoHostPhysicalEpochSchema } from '../runtime/nanohost-physical-epoch.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
 import { NanoHostEpochPlacementSchema } from './nanohost-epoch-invalidation-codecs.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import type { StorageDecision, StorageReceiptLookup } from './storage-owner.js';
-import { NanoHostEpochInvalidationSchema as intent } from './vault-native-codecs.js';
+import { NanoHostEpochInvalidationSchema as vaultEpochInvalidation } from './vault-native-codecs.js';
+
+const intent = vaultEpochInvalidation.extend({
+  target: vaultEpochInvalidation.shape.target.extend({
+    physicalEpoch: NanoHostPhysicalEpochSchema,
+  }),
+});
 
 const text = z.string().min(1);
 const holderIds = z.array(text).max(4096);

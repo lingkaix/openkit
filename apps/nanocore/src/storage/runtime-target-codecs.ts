@@ -1,5 +1,8 @@
 import { z } from 'zod';
-import { NanoHostPhysicalEpochSchema } from '../runtime/nanohost-physical-epoch.js';
+import {
+  isNanoHostPhysicalEpoch,
+  NanoHostPhysicalEpochSchema,
+} from '../runtime/nanohost-physical-epoch.js';
 
 const id = z.string();
 const observed = { observedAt: z.string() };
@@ -46,6 +49,9 @@ export const ControlRuntimeTargetResultSchema = z
     observedAt: z.string(),
     slotCount: z.literal(1),
   })
+  .refine((value) =>
+    value.ready ? isNanoHostPhysicalEpoch(value.physicalEpoch) : value.physicalEpoch === null
+  )
   .nullable();
 /** Original row after covering FULL acknowledgement. */
 export type ControlRuntimeTargetResult = z.infer<typeof ControlRuntimeTargetResultSchema>;

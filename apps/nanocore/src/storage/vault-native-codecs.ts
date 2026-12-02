@@ -15,6 +15,7 @@ import {
   readRetainedV1,
 } from '@openkit/protocol';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
+import { NanoHostPhysicalEpochSchema } from '../runtime/nanohost-physical-epoch.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';
 import type {
@@ -2050,7 +2051,7 @@ export const HarnessLoginContextSchema = z
     leaseId: z.string().min(1).max(512),
     turnSequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
     runtimeTargetId: z.string().min(1).max(512),
-    physicalEpoch: z.string().refine((value): boolean => isEntityId('hepoch', value)),
+    physicalEpoch: NanoHostPhysicalEpochSchema,
     connectionGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   })
   .strict();
@@ -2082,7 +2083,7 @@ export const HarnessLoginRemovalSchema = z
     agentSessionRuntimeBindingId: z.string().min(1).max(512),
     harnessInstanceId: z.string().min(1).max(512),
     runtimeTargetId: z.string().min(1).max(512),
-    physicalEpoch: z.string().refine((value): boolean => isEntityId('hepoch', value)),
+    physicalEpoch: NanoHostPhysicalEpochSchema,
     connectionGeneration: z.number().int().positive().safe(),
     deadline: z.iso.datetime({ precision: 3 }),
     operationId: z.string().regex(/^[0-9a-f]{64}$/),
