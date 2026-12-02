@@ -22793,7 +22793,7 @@ describe('createConfiguredTurnExecutor', () => {
                 const body = await response.json();
                 expect(body).toMatchObject({
                   code: 'recovery_required',
-                  message: 'The AgentSession runtime binding changed after scheduler dispatch.',
+                  message: 'AgentSession continuity preparation failed after scheduler dispatch.',
                 });
                 expect(body).not.toHaveProperty('cause');
                 expect(failedDeletes).toHaveLength(1);

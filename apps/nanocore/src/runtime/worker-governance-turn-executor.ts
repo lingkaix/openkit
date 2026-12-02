@@ -1864,7 +1864,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           throw error;
         const failure = new TurnStartValidationError(
           'recovery_required',
-          'The AgentSession runtime binding changed after scheduler dispatch.',
+          'AgentSession continuity preparation failed after scheduler dispatch.',
           409
         );
         Object.defineProperty(failure, 'cause', {

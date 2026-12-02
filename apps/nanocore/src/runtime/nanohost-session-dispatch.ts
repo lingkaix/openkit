@@ -2050,7 +2050,12 @@ export function createNanoHostSessionDispatch(
           );
         }
         if (mutatingOutcomeUnknown) {
-          await input.sessionAuthority.closePhysicalConnection(physicalConnection);
+          try {
+            await input.sessionAuthority.closePhysicalConnection(physicalConnection);
+          } catch (cause) {
+            // The authority already fenced this connection. A failed publication cannot change the poll refusal.
+            unknown.cause = cause;
+          }
           throw unknown;
         }
       }
@@ -6206,7 +6211,9 @@ function privateEffectError(error: unknown): Response {
     return asApiError(error.message, error.code, error.status);
   if (error instanceof WorkerImageSettlementDeferred || isNativeAcknowledgementUnavailable(error))
     return new Response(null, { status: 503 });
-  const message = error instanceof Error ? error.message : 'NanoHost effect request failed.';
+  const detail: unknown =
+    error instanceof Error ? error.message : 'NanoHost effect request failed.';
+  const message = typeof detail === 'string' ? detail : '';
   const explicitStatus = (error as { readonly status?: unknown } | null)?.status;
   const status =
     explicitStatus === 400 ||

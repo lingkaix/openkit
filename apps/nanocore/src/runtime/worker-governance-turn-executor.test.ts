@@ -2463,7 +2463,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             },
           ]),
         })
-      ).rejects.toThrow('The AgentSession runtime binding changed after scheduler dispatch.');
+      ).rejects.toThrow('AgentSession continuity preparation failed after scheduler dispatch.');
       expect(continuity.mock.calls.some(([input]) => !input.reuseAllowed)).toBe(true);
       const original = store.getTurnById(turn.id);
       const originalEvents = store.getTurnEvents(turn.id);
