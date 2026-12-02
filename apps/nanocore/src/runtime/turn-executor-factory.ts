@@ -5636,8 +5636,40 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
         cleanupProved = true;
       }
-      if (eviction.physicalAbsent && eviction.retirementOwner)
-        await this.idleCleanup.join(this.durableBackendSessionIdentity(eviction.retirementOwner));
+      if (eviction.physicalAbsent && eviction.retirementOwner) {
+        const { retirementOwner } = eviction;
+        const identity = this.durableBackendSessionIdentity(retirementOwner);
+        if (
+          originalStorageBinding &&
+          !readCorePlacementRetirement(
+            this.coreDb,
+            eviction.sandboxBindingRef,
+            eviction.sandboxRuntimeId
+          )
+        ) {
+          // The old Epoch cannot receive an operation. Core reserves and cancels the original
+          // cleanup step in one commit, only after qualifying the predecessor fence itself.
+          const input = nanoHostCleanupEffectInput(identity, retirementOwner.attemptId);
+          await this.beginIdleCleanupJournal(
+            identity,
+            retirementOwner.attemptId,
+            'sandbox.delete',
+            createNanoHostEffectRequest(
+              identity,
+              retirementOwner.attemptId,
+              'sandbox.delete',
+              input
+            ).requestId!,
+            input,
+            eviction.originPhysicalEpoch,
+            Date.now() + NANO_HOST_HARNESS_RESULT_BUDGET_MS,
+            undefined,
+            undefined,
+            true
+          );
+        }
+        await this.idleCleanup.join(identity);
+      }
       // The reconciler, not the incoming Turn, owns release. A still-held claim never admits a successor.
       this.requireSandboxReplacementStorageReleased(eviction);
       const releasedBinding =
@@ -9537,9 +9569,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   }
 
   /**
-   * Admits one exact idle physical operation under COORD 23:5x, never an ended Turn.
-   * The closed attempt and immutable package supply provenance; the current resident/Epoch
-   * supplies physical authority. A repeated key is result-only and cannot renew contact.
+   * Admits one original idle cleanup through Core. The closed attempt and immutable package supply
+   * provenance. The local predecessor path requires a cancelled step; it never calls the transport.
    */
   private async beginIdleCleanupJournal(
     identity: WorkerGovernanceBackendSessionIdentity,
@@ -9550,7 +9581,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     originPhysicalEpoch: string,
     deadlineUnixMs: number,
     predecessor?: ExecutionCandidate,
-    incomingRetirementClaim?: IncomingRetirementClaim
+    incomingRetirementClaim?: IncomingRetirementClaim,
+    localPredecessorClosure = false
   ): Promise<ExecutionJournalIntent> {
     if (!['bridge.close', 'sandbox.delete', 'workspace.collect', 'file.export'].includes(operation))
       throw new Error('Core idle cleanup has no admitted physical producer.');
@@ -9578,7 +9610,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       anchor.packageSnapshotId !== attempt.inputRef ||
       anchor.sandboxBindingRef !== attempt.bindingRef ||
       anchor.originPhysicalEpoch !== originPhysicalEpoch ||
-      this.requireCurrentPhysicalEpoch(identity.runtimeTargetId) !== originPhysicalEpoch
+      (this.requireCurrentPhysicalEpoch(identity.runtimeTargetId) !== originPhysicalEpoch) !==
+        localPredecessorClosure
     )
       throw new Error(
         'Core idle cleanup has no exact closed resident provenance or current Epoch.'
@@ -9749,6 +9782,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       original.carriage.requestId !== requestId ||
       original.carriage.operation !== operation ||
       original.carriage.bindingRef !== resident.sandboxBindingRef ||
+      (original.state === 'cancelled') !== localPredecessorClosure ||
       !isDeepStrictEqual(original.ref.execution, intent.execution.ref) ||
       original.ref.stepId !== intent.stepId
     )

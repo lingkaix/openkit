@@ -3565,7 +3565,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3837,12 +3837,19 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     if (scenario === 'busy resident') return;
     const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
     expect(original).toBeDefined();
-    if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery') {
+    if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery' || scenario === 'unmarked fenced Epoch recovery') {
       const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
-      const { sandboxBindingRef, placement } = await expectOriginalPlacementClosure({
-        coreDb, target, first, original: original!, localUserId,
-        deleteResult: scenario === 'permanent closure' ? 'original' : scenario === 'foreign Delete refusal' ? 'foreign' : 'absent',
-      });
+      const { sandboxBindingRef, placement } = scenario === 'unmarked fenced Epoch recovery'
+        ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
+            const owner = { sqlite };
+            const original = readOriginalNanoHostPlacementForAttempt(owner, getWorkerBackendSession(owner, first.attemptId)!, 'held');
+            if (!original) throw new Error('The first Turn has no held original placement.');
+            return original;
+          })
+        : await expectOriginalPlacementClosure({
+            coreDb, target, first, original: original!, localUserId,
+            deleteResult: scenario === 'permanent closure' ? 'original' : scenario === 'foreign Delete refusal' ? 'foreign' : 'absent',
+          });
       if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal') return;
       const readAbsence = () => readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
         requireCorePlacementWriterAbsence(coreDb, { sqlite }, first.attemptId, sandboxBindingRef)
@@ -3871,6 +3878,37 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         return;
       }
       const fresh = await reconnect(testEntityId('hepoch', 'release-min-fenced-successor'));
+      if (scenario === 'unmarked fenced Epoch recovery') {
+        retained.attachment = null;
+        expect(readProjectAStorage()).toContainEqual(original);
+        expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)).toBeNull();
+        expect(readAbsence).toThrow('Placement writer absence requires exact permanent closure.');
+        const before = native.effects.length;
+        try {
+          await complete(workspaceB, threadB1);
+        } catch (error) {
+          expect(readProjectAStorage()).toContainEqual(original);
+          expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)).toBeNull();
+          throw new Error('Successor cannot reuse the held unmarked placement.', { cause: error });
+        }
+        const closure = readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId);
+        expect(closure).toMatchObject({ state: 'cancelled', control: { outputRefs: [] }, carriage: {
+          operation: 'sandbox.delete', placementRetirement: { placementRef: placement.sandboxRuntimeId },
+        } });
+        expect(journalOwners.readExecutionJournalRoot(coreDb, closure!.ref.execution)).toMatchObject({ phase: 'closed', exclusionRefs: [] });
+        expect(journalOwners.readExecutionJournalLinkedInspections(coreDb, closure!.ref)).toEqual([]);
+        expect(native.effects.slice(before).filter(({ kind }) => kind === 'sandbox.delete' || kind === 'bridge.close')).toEqual([]);
+        expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
+          storageRef: placement.storageRef, attachmentGeneration: placement.writerGeneration,
+          state: 'idle', revision: original!.revision + 1, currentSandboxBindingRef: null,
+        }));
+        expect(volumes!.get(placement.storageRef)).toBe(retained);
+        await complete(workspaceA, threadA1);
+        expect(volumes!.get(placement.storageRef)).toMatchObject({
+          bytes: retained.bytes, attachment: { generation: placement.writerGeneration + 1 },
+        });
+        return;
+      }
       const absence = readAbsence();
       expect(absence).toMatchObject({ absence: 'epoch', target: {
         identityId: fresh.identityId, deploymentId: fresh.deploymentId,
