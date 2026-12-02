@@ -3571,7 +3571,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3655,6 +3655,19 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     await dispatch.readiness(connection, factoryLoginProviderReadiness(current.physicalEpoch), admittedReadinessTarget({ ...current, coreDb }));
     return connection;
   };
+  /** Opens the successor through the product RuntimeTarget owner, then acknowledges Host readiness. */
+  async function reconnectPeer(physical: object, physicalEpoch: string) {
+    await authority.closePhysicalConnection(physical);
+    const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+      targetId: target.targetId, identityId: target.identityId, deploymentId: target.deploymentId,
+      observedAt: new Date().toISOString(),
+    });
+    const ready = await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+      ...allocated, physicalEpoch, observedAt: new Date().toISOString(),
+      ready: true, freshEmpty: true, predecessorFenced: true,
+    });
+    return { ready, connection: await connectPeer(ready) };
+  }
   const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
   try {
     let physical = await connectPeer(target);
@@ -3668,6 +3681,11 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     const resumeCreate = Promise.withResolvers<void>();
     let paused = false;
     const purgedByHost: string[] = [];
+    const providerCreates: string[] = [];
+    function observeCreate(request: NanoHostSessionEffectRequest) {
+      if (!request.requestId) throw new Error('Provider Create requires its original key.');
+      providerCreates.push(request.requestId);
+    }
     const admin = scenario === 'revoked purge authority' ? createOpenKitAccessTokenRecord(coreDb, {
       ownerUserId: localUserId, scope: 'server-admin', workspaceIds: [], expiresAt: '2099-01-01T00:00:00.000Z',
     }) : undefined;
@@ -3679,6 +3697,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         await resumeInspection.promise;
       },
       afterCreatePoll: async (request, placement) => {
+        observeCreate(request);
         if (scenario !== 'paused Create and late retry' || paused) return;
         paused = true;
         beforeStorage.resolve({ request, placement });
@@ -3845,11 +3864,139 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     if (scenario === 'busy resident') return;
     const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
     expect(original).toBeDefined();
+    function readOriginalRelease(db = coreDb) {
+      return readAdmittedTestNanoHost(db, (sqlite) => {
+        const claim = storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: first.attemptId });
+        const participant = claim && storageOwners.getWorkerStorageParticipant({ sqlite }, {
+          storageRef: claim.storageRef,
+          attachmentGeneration: claim.writerGeneration,
+          agentSessionId: first.agentSessionId,
+        });
+        return { claim, participant };
+      });
+    }
+    if (scenario === 'sent Delete without result') {
+      const delivered = Promise.withResolvers<string>();
+      const cancel = new AbortController();
+      const modeled = dispatch.effect.bind(dispatch);
+      const providerDeletes: string[] = [];
+      expect(providerCreates).toHaveLength(1);
+      // Use the real poll/first-write owner for Delete. The outside peer withholds only the result.
+      dispatch.effect = async (connectionOrRequest: object, carried?: NanoHostSessionEffectRequest) => {
+        const effect = carried ?? (connectionOrRequest as NanoHostSessionEffectRequest);
+        if (effect.kind !== 'sandbox.delete')
+          return carried ? modeled(connectionOrRequest, carried) : modeled(effect);
+        const pending = enqueueCreate({ ...effect,
+          signal: effect.signal ? AbortSignal.any([effect.signal, cancel.signal]) : cancel.signal,
+        });
+        const call = (async () => {
+          while (!cancel.signal.aborted) {
+            const command = await dispatch.poll(physical, 'sandbox.delete', undefined, undefined,
+              (selected, commit) => commit(() => {
+                const requestId = String(selected.requestId);
+                providerDeletes.push(requestId);
+                delivered.resolve(requestId);
+              }));
+            if (command) return;
+            await nextTurn();
+          }
+        })();
+        await Promise.race([call, pending]);
+        return pending;
+      };
+      const contender = complete(workspaceB, threadB1);
+      const noResult = contender.then(() => { throw new Error('Contender started before the original Delete result.'); });
+      void noResult.catch(() => undefined);
+      let requestId: string;
+      try {
+        requestId = await Promise.race([delivered.promise, noResult]);
+      } finally {
+        cancel.abort(new Error('Caller cancelled after actual Delete delivery.'));
+      }
+      await expect(contender).rejects.toBeInstanceOf(Error);
+      const originalRef = { execution: { owner: { kind: 'server' as const }, executionId: `idle-cleanup:${requestId}` }, stepId: `effect:${requestId}` };
+      const pendingDelete = journalOwners.readExecutionJournalInvocation(coreDb, originalRef);
+      expect(pendingDelete).toMatchObject({ state: 'unknown', carriage: { operation: 'sandbox.delete', requestId } });
+      const placement = readOriginalRelease()?.claim;
+      expect(placement).toMatchObject({ releaseProofRef: null });
+      function assertHeld() {
+        expect(readOriginalRelease()).toMatchObject({ claim: { releaseProofRef: null }, participant: { releaseProofRef: null } });
+        expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
+          storageRef: original!.storageRef,
+          currentSandboxBindingRef: original!.currentSandboxBindingRef,
+          attachmentGeneration: original!.attachmentGeneration,
+          state: 'unknown',
+        }));
+        expect(volumes!.get(original!.storageRef)?.attachment).toMatchObject({ generation: original!.attachmentGeneration });
+        expect(providerCreates, 'The held writer must still charge the only slot').toHaveLength(1);
+      }
+      assertHeld();
+      const repoll = await dispatch.poll(physical, 'sandbox.delete');
+      if (repoll) providerDeletes.push(String(repoll.requestId));
+      expect(providerDeletes, 'An accepted Delete must not be delivered again after caller loss').toEqual([requestId]);
+      await native.runtime.executionReconciler.runOnce();
+      await native.runtime.executionReconciler.runOnce();
+      assertHeld();
+      const previous = native;
+      await previous.runtime.executionReconciler.stop();
+      await previous.restore();
+      dispatch.close();
+      await shutdownControlStoreWorkerClient();
+      dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      const enqueue = dispatch.effect.bind(dispatch);
+      native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => config, nanoHostSessionDispatch: dispatch,
+      }, previous.outside);
+      await dispatch.readiness(physical, factoryLoginProviderReadiness(target.physicalEpoch), admittedReadinessTarget({ ...target, coreDb }));
+      installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, volumes, {
+        afterCreatePoll: async (request) => observeCreate(request),
+      });
+      expect(await dispatch.poll(physical, 'sandbox.delete')).toBeNull();
+      const resultOnly = vi.spyOn(dispatch, 'expectResultOnly');
+      try {
+        await native.runtime.executionReconciler.runOnce();
+        await native.runtime.executionReconciler.runOnce();
+        const resent = await dispatch.poll(physical, 'sandbox.delete');
+        if (resent) providerDeletes.push(String(resent.requestId));
+        expect(providerDeletes, 'Only the original Delete may reach the receiver').toEqual([requestId]);
+        expect(resultOnly).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({
+          kind: 'sandbox.delete', requestId, originPhysicalEpoch: target.physicalEpoch,
+        })]);
+        expect(journalOwners.readExecutionJournalInvocation(coreDb, originalRef)).toEqual(pendingDelete);
+        assertHeld();
+      } finally {
+        resultOnly.mockRestore();
+      }
+      const successor = await reconnectPeer(physical, testEntityId('hepoch', 'release-after-missing-delete'));
+      physical = successor.connection;
+      expect(await dispatch.poll(physical, 'sandbox.delete')).toBeNull();
+      const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+      const { proofRef } = await owner.afterWorkerControlAcknowledgement(() =>
+        readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
+          requireCorePlacementWriterAbsence(coreDb, { sqlite }, first.attemptId, original!.currentSandboxBindingRef!)
+        )
+      );
+      await expect(native.runtime.executionReconciler.runOnce()).rejects.toMatchObject({
+        errors: expect.arrayContaining([expect.objectContaining({ message: 'Host did not prove detached initialized storage.' })]),
+      });
+      assertHeld();
+      // Only the outside Host can prove detachment after the original domain is gone.
+      volumes!.get(original!.storageRef)!.attachment = null;
+      const fenced = readProjectAStorage()!.find(({ storageRef }) => storageRef === original!.storageRef)!;
+      await expect(native.runtime.executionReconciler.runOnce(), 'The applied original fence and exact detach must complete the held Delete').resolves.toBeUndefined();
+      expect(readOriginalRelease()).toMatchObject({ claim: { releaseProofRef: proofRef }, participant: { releaseProofRef: proofRef } });
+      expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
+        storageRef: fenced.storageRef, attachmentGeneration: fenced.attachmentGeneration,
+        state: 'idle', currentSandboxBindingRef: null, revision: fenced.revision + 1,
+      }));
+      expect(providerDeletes).toEqual([requestId]);
+      return;
+    }
     const unmarkedEpochRecovery =
       scenario === 'unmarked fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
     const twiceFenced =
       scenario === 'twice-fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
-    if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery' || unmarkedEpochRecovery || twiceFenced) {
+    if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery' || scenario === 'release commit with lost caller ACK' || unmarkedEpochRecovery || twiceFenced) {
       const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
       const { sandboxBindingRef, placement } = unmarkedEpochRecovery
         ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
@@ -3867,17 +4014,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         requireCorePlacementWriterAbsence(coreDb, { sqlite }, first.attemptId, sandboxBindingRef)
       );
       const reconnect = async (physicalEpoch: string) => {
-        await authority.closePhysicalConnection(physical);
-        const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
-          targetId: target.targetId, identityId: target.identityId, deploymentId: target.deploymentId,
-          observedAt: new Date().toISOString(),
-        });
-        const next = await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
-          ...allocated, physicalEpoch, observedAt: new Date().toISOString(),
-          ready: true, freshEmpty: true, predecessorFenced: true,
-        });
-        physical = await connectPeer(next);
-        return next;
+        const successor = await reconnectPeer(physical, physicalEpoch);
+        physical = successor.connection;
+        return successor.ready;
       };
       const retained = volumes!.get(placement.storageRef)!;
       expect(retained.attachment).toMatchObject({ generation: placement.writerGeneration });
@@ -3985,6 +4124,62 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         turnExecutor: native.executor,
       });
       expect(readAbsence().proofRef).toBe(absence.proofRef);
+      if (scenario === 'release commit with lost caller ACK') {
+        const writer = currentAdmittedTestNanoHostOwner(coreDb)!;
+        const commit = writer.releaseCoveredStorage.bind(writer);
+        const ackLost = new Error('Caller did not observe the committed covering release.');
+        let originalPost: Parameters<typeof commit>[0] | undefined;
+        const loseAck = vi.spyOn(writer, 'releaseCoveredStorage').mockImplementationOnce(async (post) => {
+          await commit(post);
+          originalPost = post;
+          throw ackLost;
+        });
+        try {
+          await expect(native.runtime.executionReconciler.runOnce()).rejects.toMatchObject({ errors: [ackLost] });
+          expect(loseAck).toHaveBeenCalledTimes(1);
+        } finally {
+          loseAck.mockRestore();
+        }
+        if (!originalPost) throw new Error('Fault did not follow a committed covering release.');
+        const committed = readOriginalRelease();
+        expect(committed).toMatchObject({
+          claim: { releaseProofRef: absence.proofRef }, participant: { releaseProofRef: absence.proofRef },
+        });
+        function readBinding(db: typeof coreDb) {
+          return readAdmittedTestNanoHost(db, (sqlite) =>
+            storageOwners.getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef })
+          );
+        }
+        const idle = readBinding(coreDb);
+        expect(idle).toMatchObject({ state: 'idle', revision: original!.revision + 1,
+          attachmentGeneration: placement.writerGeneration, currentSandboxBindingRef: null });
+        const sent = native.effects.length;
+        await native.runtime.executionReconciler.stop();
+        await native.restore();
+        dispatch.close();
+        await shutdownControlStoreWorkerClient();
+        const reopened = openCoreDb(coreDb.dataRoot);
+        try {
+          const reopenedStorage = await openAdmittedTestNanoHost(reopened);
+          expect(readBinding(reopened)).toEqual(idle);
+          expect(readOriginalRelease(reopened)).toEqual(committed);
+          await expect.soft(reopenedStorage.value.owner.releaseCoveredStorage(originalPost), 'Replaying the exact committed release after reopen must succeed').resolves.toEqual(idle);
+          expect(readBinding(reopened)).toEqual(idle);
+          expect(readOriginalRelease(reopened)).toEqual(committed);
+          await expect(reopenedStorage.value.owner.releaseCoveredStorage({
+            ...originalPost,
+            proofRef: `${originalPost.proofRef}:foreign`,
+          })).rejects.toThrow('Original release replay conflicts with the committed placement.');
+          expect(readBinding(reopened)).toEqual(idle);
+          expect(readOriginalRelease(reopened)).toEqual(committed);
+          expect(native.effects).toHaveLength(sent);
+          expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
+        } finally {
+          await shutdownControlStoreWorkerClient();
+          reopened.sqlite.close();
+        }
+        return;
+      }
       await native.runtime.executionReconciler.runOnce();
       expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
         storageRef: placement.storageRef, attachmentGeneration: placement.writerGeneration,
@@ -4209,15 +4404,6 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(JSON.stringify(completion)).not.toContain(threadA1);
       return;
     }
-    const readOriginalRelease = () => readAdmittedTestNanoHost(coreDb, (sqlite) => {
-      const claim = storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: first.attemptId });
-      const participant = claim && storageOwners.getWorkerStorageParticipant({ sqlite }, {
-        storageRef: claim.storageRef,
-        attachmentGeneration: claim.writerGeneration,
-        agentSessionId: first.agentSessionId,
-      });
-      return { claim, participant };
-    });
     const originalBytes = volumes!.get(original!.storageRef)!.bytes;
     const writer = currentAdmittedTestNanoHostOwner(coreDb)!;
     type ReleasePost = Parameters<typeof writer.releaseCoveredStorage>[0];
