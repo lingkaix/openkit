@@ -4028,14 +4028,22 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         expectedRegistryRevision: 1,
         confirmation: `permanently-delete-workspace:${workspaceA}:1`,
       }, requestId, bearer);
-      const direct = await removeWorkspace();
-      expect(direct.status, await direct.clone().text()).toBe(409);
-      const refusal = await direct.json();
-      expect(refusal).toMatchObject({ code: 'recovery_required', message: expect.stringMatching(/purge.*only.*active.*contributor/i) });
-      expect(JSON.stringify(refusal)).not.toContain(original!.storageRef);
+      const expectActiveStorageRefusal = async (response: Response) => {
+        expect(response.status, await response.clone().text()).toBe(409);
+        const error = await response.json();
+        expect(error).toMatchObject({ code: 'recovery_required', message: expect.stringMatching(/inspect.*cleanup.*retry/i) });
+        expect(error.message).toContain('administration.cleanup-read');
+        expect(error.message).toContain('worker-environment.purge');
+        expect(error.message).toMatch(/purge.*only.*active.*contributor/i);
+        expect(error.message).toMatch(/cleanup.*unavailable.*after-v0.1.0/i);
+        expect(JSON.stringify(error)).not.toContain(original!.storageRef);
+        expect(JSON.stringify(error)).not.toContain(threadA1);
+        expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceA)).toMatchObject({ status: 'active', registryRevision: 1 });
+        expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(coreDb.dataRoot, workspaceA)).toBe(false);
+        expect(existsSync(join(coreDb.dataRoot, 'workspaces', workspaceA))).toBe(true);
+      };
+      await expectActiveStorageRefusal(await removeWorkspace());
       expect(readProjectAStorage()).toContainEqual(original);
-      expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceA)).toMatchObject({ status: 'active', registryRevision: 1 });
-      expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(coreDb.dataRoot, workspaceA)).toBe(false);
       if (scenario === 'workspace completion with a second ref') await complete(workspaceA, threadA2);
       await complete(workspaceB, threadB1);
       const detached = readProjectAStorage()!;
@@ -4047,6 +4055,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(volumes!.get(firstRef.storageRef)).toMatchObject({ attachment: null, bytes: Buffer.from(`retained:${firstRef.storageRef}`) });
       let deletingAdmin: { app: typeof app; secret: string } | undefined;
       if (scenario === 'workspace completion') {
+        await expectActiveStorageRefusal(await removeWorkspace());
+        expect(readProjectAStorage()).toContainEqual(firstRef);
+        expect(purgedByHost).toEqual([]);
         const userId = testEntityId('usr', 'release-deletion-other-admin');
         recordActiveHumanWorkspaceMember(coreDb, {
           userId, workspaceId: workspaceA, email: 'release-deletion-other@example.invalid',
@@ -4083,15 +4094,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
             WHERE storage_ref=? AND revision=? AND state='purged'`).run(purged!.storageRef, purged!.revision);
           expect(changed.changes).toBe(1);
         });
-        const refused = await removeWorkspace();
-        expect(refused.status, await refused.clone().text()).toBe(409);
-        const error = await refused.json();
-        expect(error).toMatchObject({ code: 'recovery_required', message: expect.stringMatching(/inspect.*cleanup.*retry/i) });
-        expect(JSON.stringify(error)).not.toContain(firstRef.storageRef);
-        expect(JSON.stringify(error)).not.toContain(threadA1);
-        expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceA)).toMatchObject({ status: 'active', registryRevision: 1 });
-        expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(coreDb.dataRoot, workspaceA)).toBe(false);
-        expect(existsSync(join(coreDb.dataRoot, 'workspaces', workspaceA))).toBe(true);
+        await expectActiveStorageRefusal(await removeWorkspace());
         return;
       }
       if (scenario === 'deleted Workspace read fault recovery') {
