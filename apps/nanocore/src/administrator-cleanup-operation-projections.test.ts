@@ -44,7 +44,6 @@ import type { ExecutionInvocation, ExecutionJournalRef } from './runtime/executi
 import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
-  removeNanoHostSandboxRuntimeByBinding,
 } from './runtime/nanohost-harness.js';
 import { getWorkerBackendSession } from './runtime/worker-backend-session-records.js';
 import { createWorkerStorageBinding } from './runtime/worker-storage-binding-records.js';
@@ -147,8 +146,13 @@ const CREATED = '2026-10-16T00:00:00.000Z';
 const CHANGED = '2026-10-16T00:00:01.000Z';
 const TARGET = 'target_cleanup';
 const EPOCH = testEntityId('hepoch', 'epoch-a');
-// Core-only hold-reader cases retain a journal coordinate, not a live RuntimeTarget Epoch.
-const RETAINED_CORE_EPOCH = 'a'.repeat(64);
+// Hold, original, intervening, and foreign fences are distinct canonical Host Epochs.
+const RETAINED_CORE_EPOCH = testEntityId('hepoch', 'retained-hold');
+const RETAINED_ORIGINAL_EPOCH = testEntityId('hepoch', 'retained-original');
+const RETAINED_INTERVENING_EPOCH = testEntityId('hepoch', 'retained-intervening');
+const RETAINED_FOREIGN_EPOCH = testEntityId('hepoch', 'retained-foreign');
+const SANDBOX_KEY = `sha256:${'d'.repeat(64)}`;
+const SANDBOX_IMAGE = `sha256:${'c'.repeat(64)}`;
 const PRIVATE = 'private-cleanup-operation-canary';
 const REQUEST = '00000000-0000-4000-8000-000000000226';
 const SOURCES = [
@@ -301,6 +305,80 @@ async function readyTarget(f: Fixture) {
   return target;
 }
 
+/** Inserts the admitted Sandbox row a Harness create now requires. */
+function insertAdmittedSandbox(
+  sqlite: Database.Database,
+  input: {
+    sandboxRuntimeId: string;
+    runtimeTargetId: string;
+    originPhysicalEpoch: string;
+    sandboxBindingRef: string;
+    sandboxIntegrationBindingRef: string;
+    sandboxCompatibilityKey: string;
+    imageDigest: string;
+    timestamp: string;
+    storageRef?: string;
+  }
+): void {
+  const linked = input.storageRef !== undefined;
+  const enforce = linked ? undefined : (sqlite.pragma('foreign_keys', { simple: true }) as 0 | 1);
+  if (!linked) sqlite.pragma('foreign_keys = OFF');
+  try {
+    sqlite
+      .prepare(
+        `INSERT INTO sandbox_runtime_records (
+          sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
+          schema_version, provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version,
+          create_attempt_id, create_operation_id, create_payload_digest, create_principal_ref, create_deadline,
+          provider_request_uuid, provider_native_id, release_proof_ref,
+          sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+          environment_class, max_open_sessions, max_harnesses, max_active_turns,
+          lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+        ) VALUES (
+          ?, ?, ?, ?, 1,
+          1, 'fixture-gateway', ?, 'nh-fixtureaddress01', 1,
+          ?, ?, ?, 'fixture-principal', ?,
+          NULL, NULL, NULL,
+          ?, ?, ?, ?,
+          'fixture', 8, 2, 1,
+          'open', 'ready', 'accepting', 'clean', ?, ?
+        )`
+      )
+      .run(
+        input.sandboxRuntimeId,
+        input.runtimeTargetId,
+        input.originPhysicalEpoch,
+        input.storageRef ?? `unreferenced:${input.sandboxBindingRef}`,
+        input.sandboxBindingRef,
+        `create:${input.sandboxBindingRef}`,
+        `operation:${input.sandboxBindingRef}`,
+        `sha256:${'0'.repeat(64)}`,
+        input.timestamp,
+        input.sandboxBindingRef,
+        input.sandboxIntegrationBindingRef,
+        input.sandboxCompatibilityKey,
+        input.imageDigest,
+        input.timestamp,
+        input.timestamp
+      );
+  } finally {
+    if (!linked) sqlite.pragma(`foreign_keys = ${enforce === 1 ? 'ON' : 'OFF'}`);
+  }
+}
+
+/** Commits one admitted Sandbox on the NanoHost file before the worker creates its Harness. */
+function admitSandboxOnFixture(
+  f: { dataRoot: string },
+  input: Parameters<typeof insertAdmittedSandbox>[1]
+): void {
+  const sqlite = new Database(serverStoragePath(f.dataRoot, 'nanohost'), { fileMustExist: true });
+  try {
+    insertAdmittedSandbox(sqlite, input);
+  } finally {
+    sqlite.close();
+  }
+}
+
 /** Seeds retained physical facts that do not have a standalone serving writer on this candidate. */
 function seedNanoHost<Value>(f: Fixture, write: (sqlite: Database.Database) => Value): Value {
   const sqlite = new Database(serverStoragePath(f.dataRoot, 'nanohost'), { fileMustExist: true });
@@ -334,20 +412,25 @@ async function bindNanoHostWriter(f: Fixture) {
 
 /** Creates a native Sandbox identity to exercise complete UTF-8 response bounds. */
 async function sandbox(f: Fixture, id: string): Promise<void> {
+  const placement = {
+    sandboxRuntimeId: id,
+    runtimeTargetId: TARGET,
+    originPhysicalEpoch: EPOCH,
+    sandboxBindingRef: `sandbox_binding_${id}`,
+    sandboxIntegrationBindingRef: `integration_${id}`,
+    sandboxCompatibilityKey: SANDBOX_KEY,
+    imageDigest: SANDBOX_IMAGE,
+    timestamp: CREATED,
+  };
+  // No worker-storage row: these identities are the byte oracle, not a second cleanup source.
+  admitSandboxOnFixture(f, placement);
   await createNanoHostHarnessRuntime(f.nanoHostStorage.value.owner, {
     adapterId: 'pi',
     adapterVersion: '1',
     harnessInstanceId: `harness_${id}`,
     harnessBindingRef: `harness_binding_${id}`,
     harnessCompatibilityKey: 'b'.repeat(64),
-    imageDigest: `sha256:${'c'.repeat(64)}`,
-    originPhysicalEpoch: EPOCH,
-    sandboxBindingRef: `sandbox_binding_${id}`,
-    sandboxCompatibilityKey: 'd'.repeat(64),
-    sandboxIntegrationBindingRef: `integration_${id}`,
-    sandboxRuntimeId: id,
-    runtimeTargetId: TARGET,
-    timestamp: CREATED,
+    ...placement,
   });
 }
 
@@ -373,32 +456,7 @@ async function populate(f: Fixture) {
 /** Populates the four Native sources with the exact Core attempt lineage. */
 async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>) {
   const { deploymentId, targetId } = await readyTarget(f);
-  await createNanoHostHarnessRuntime(f.nanoHostStorage.value.owner, {
-    adapterId: 'pi',
-    adapterVersion: '1',
-    harnessInstanceId: 'harness_cleanup',
-    harnessBindingRef: 'harness_binding_cleanup',
-    harnessCompatibilityKey: 'b'.repeat(64),
-    imageDigest: `sha256:${'c'.repeat(64)}`,
-    originPhysicalEpoch: EPOCH,
-    sandboxBindingRef: 'sandbox_binding_cleanup',
-    sandboxCompatibilityKey: 'd'.repeat(64),
-    sandboxIntegrationBindingRef: 'integration_cleanup',
-    sandboxRuntimeId: 'sandbox_cleanup',
-    runtimeTargetId: TARGET,
-    timestamp: CREATED,
-  });
-  await openNanoHostAgentSessionBinding(f.nanoHostStorage.value.owner, {
-    agentSessionCompatibilityKey: 'b'.repeat(64),
-    agentSessionId: execution.agentSessionId!,
-    agentSessionRuntimeBindingId: 'binding_cleanup',
-    effectiveSetupGeneration: 1,
-    harnessInstanceId: 'harness_cleanup',
-    threadId: execution.threadId,
-    workspaceId: execution.workspaceId,
-    timestamp: CREATED,
-  });
-  return seedNanoHost(f, (sqlite) => {
+  const storage = seedNanoHost(f, (sqlite) => {
     sqlite
       .prepare(`INSERT INTO worker_backend_sessions (
         attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
@@ -423,8 +481,8 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
         CREATED,
         CREATED
       );
-    // This idle binding has no contributors or live writer.
-    return createWorkerStorageBinding(
+    // This idle binding has no contributors or live writer. The Sandbox points at it and stays unactivated.
+    const binding = createWorkerStorageBinding(
       { sqlite },
       {
         deploymentId,
@@ -442,7 +500,45 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
         workspaceId: execution.workspaceId,
       }
     );
+    insertAdmittedSandbox(sqlite, {
+      storageRef: binding.storageRef,
+      sandboxRuntimeId: 'sandbox_cleanup',
+      runtimeTargetId: TARGET,
+      originPhysicalEpoch: EPOCH,
+      sandboxBindingRef: 'sandbox_binding_cleanup',
+      sandboxIntegrationBindingRef: 'integration_cleanup',
+      sandboxCompatibilityKey: SANDBOX_KEY,
+      imageDigest: SANDBOX_IMAGE,
+      timestamp: CREATED,
+    });
+    return binding;
   });
+  await createNanoHostHarnessRuntime(f.nanoHostStorage.value.owner, {
+    adapterId: 'pi',
+    adapterVersion: '1',
+    harnessInstanceId: 'harness_cleanup',
+    harnessBindingRef: 'harness_binding_cleanup',
+    harnessCompatibilityKey: 'b'.repeat(64),
+    imageDigest: SANDBOX_IMAGE,
+    originPhysicalEpoch: EPOCH,
+    sandboxBindingRef: 'sandbox_binding_cleanup',
+    sandboxCompatibilityKey: SANDBOX_KEY,
+    sandboxIntegrationBindingRef: 'integration_cleanup',
+    sandboxRuntimeId: 'sandbox_cleanup',
+    runtimeTargetId: TARGET,
+    timestamp: CREATED,
+  });
+  await openNanoHostAgentSessionBinding(f.nanoHostStorage.value.owner, {
+    agentSessionCompatibilityKey: 'b'.repeat(64),
+    agentSessionId: execution.agentSessionId!,
+    agentSessionRuntimeBindingId: 'binding_cleanup',
+    effectiveSetupGeneration: 1,
+    harnessInstanceId: 'harness_cleanup',
+    threadId: execution.threadId,
+    workspaceId: execution.workspaceId,
+    timestamp: CREATED,
+  });
+  return storage;
 }
 
 /** Captures every table in one owner to detect writes during observation. */
@@ -659,7 +755,7 @@ function recordSandboxHold(
       'sandbox.release-refusal',
       [],
       options.conflictOriginalOrder ? 1 : null,
-      '1'.repeat(64)
+      RETAINED_ORIGINAL_EPOCH
     );
     recordSandboxHandoff(coreDb, predecessor.attemptId, original.executionId);
     const intermediate = (options.intervening ?? []).map((kind, index) => {
@@ -671,7 +767,7 @@ function recordSandboxHold(
         kind === 'automatic' ? 'sandbox.release-refusal' : 'sandbox.release-refusal-hold',
         kind === 'automatic' ? [] : [original.executionId],
         null,
-        '2'.repeat(64)
+        RETAINED_INTERVENING_EPOCH
       );
       if (kind === 'repaired') recordSandboxRepair(coreDb, order);
       recordSandboxHandoff(coreDb, attempt.attemptId, order.executionId);
@@ -850,7 +946,14 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   expect(payload).toEqual(expected);
   expect(snapshot(f.coreDb)).toEqual(before);
 
-  await removeNanoHostSandboxRuntimeByBinding(f.nanoHostStorage.value.owner, oldBinding);
+  seedNanoHost(f, (sqlite) => {
+    sqlite
+      .prepare('DELETE FROM harness_instance_records WHERE sandbox_runtime_id = ?')
+      .run(sandboxRuntimeId);
+    sqlite
+      .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+      .run(sandboxRuntimeId);
+  });
   await shutdownControlStoreWorkerClient();
   f.coreDb.sqlite.close();
   const cold = openCoreDb(f.dataRoot);
@@ -884,20 +987,24 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   });
   expect(ready).toMatchObject({ ready: true, freshEmpty: true, physicalEpoch: newEpoch });
   const newBinding = 'replacement-sandbox-binding';
+  const replacement = {
+    sandboxRuntimeId,
+    runtimeTargetId: target.targetId,
+    originPhysicalEpoch: newEpoch,
+    sandboxBindingRef: newBinding,
+    sandboxIntegrationBindingRef: 'replacement-integration',
+    sandboxCompatibilityKey: SANDBOX_KEY,
+    imageDigest: SANDBOX_IMAGE,
+    timestamp: CHANGED,
+  };
+  admitSandboxOnFixture(reopened, replacement);
   await createNanoHostHarnessRuntime(nanoHostStorage.value.owner, {
     adapterId: 'pi',
     adapterVersion: '1',
     harnessInstanceId: 'replacement-harness',
     harnessBindingRef: 'replacement-harness-binding',
     harnessCompatibilityKey: 'b'.repeat(64),
-    imageDigest: `sha256:${'c'.repeat(64)}`,
-    originPhysicalEpoch: newEpoch,
-    sandboxBindingRef: newBinding,
-    sandboxCompatibilityKey: 'd'.repeat(64),
-    sandboxIntegrationBindingRef: 'replacement-integration',
-    sandboxRuntimeId,
-    runtimeTargetId: target.targetId,
-    timestamp: CHANGED,
+    ...replacement,
   });
   expect(nativeRuntimes(cold)).toEqual([
     { runtimeId: sandboxRuntimeId, bindingRef: newBinding, epoch: newEpoch },
@@ -926,7 +1033,7 @@ it.each([
     f.coreDb,
     'sandbox-held',
     'sandbox-binding',
-    'a'.repeat(64),
+    RETAINED_CORE_EPOCH,
     {
       omitOriginalReference: scenario === 'missing reference',
       conflictOriginalOrder: scenario === 'conflicting order',
@@ -1037,7 +1144,7 @@ it.each(['missing', 'foreign'] as const)(
 
 it.each([1, 2])('recommends repair after %i exact deliberate handoffs', async (count) => {
   const f = await fixture();
-  const { hold } = recordSandboxHold(f.coreDb, 'sandbox-held', 'binding', 'a'.repeat(64), {
+  const { hold } = recordSandboxHold(f.coreDb, 'sandbox-held', 'binding', RETAINED_CORE_EPOCH, {
     intervening: Array.from({ length: count }, () => 'repaired' as const),
   });
   await expect(
@@ -1064,7 +1171,7 @@ describe.each(['intermediate', 'visible'] as const)('%s Sandbox repair identity'
       f.coreDb,
       'sandbox-held',
       'binding',
-      'a'.repeat(64),
+      RETAINED_CORE_EPOCH,
       { intervening: position === 'intermediate' ? ['repaired'] : [] }
     );
     const repairedHold = position === 'intermediate' ? intermediate[0]!.order : hold;
@@ -1125,13 +1232,13 @@ it.each([
   const f = await fixture();
   const originalReference =
     scenario === 'foreign original after repair'
-      ? recordSandboxHold(f.coreDb, 'sandbox-foreign', 'foreign', 'b'.repeat(64)).original
+      ? recordSandboxHold(f.coreDb, 'sandbox-foreign', 'foreign', RETAINED_FOREIGN_EPOCH).original
           .executionId
       : scenario === 'contradictory original reference'
         ? `sandbox-release-refusal:${commandInputHash([
             CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
             'target_cleanup',
-            'a'.repeat(64),
+            RETAINED_CORE_EPOCH,
             'binding',
           ])}`
         : undefined;
@@ -1139,7 +1246,7 @@ it.each([
     f.coreDb,
     'sandbox-held',
     'binding',
-    'a'.repeat(64),
+    RETAINED_CORE_EPOCH,
     {
       intervening:
         scenario === 'second automatic order claimed as original'
@@ -1285,7 +1392,7 @@ it.each([
     f.coreDb,
     'sandbox-held',
     'binding',
-    'a'.repeat(64),
+    RETAINED_CORE_EPOCH,
     {
       ...(scenario === 'own fence' ? { ownFenceSequence: 1 } : {}),
       ...(scenario === 'unavailable closed-handoff projection'

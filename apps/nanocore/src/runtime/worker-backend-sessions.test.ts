@@ -45,6 +45,61 @@ import {
   markWorkerBackendWorkspaceHandoffComplete,
   recordWorkerBackendSessionMaterializing,
 } from './worker-backend-sessions.js';
+import { createWorkerStorageBinding } from './worker-storage-binding-records.js';
+
+/** Inserts the admitted Sandbox row a Harness create now requires. */
+function insertAdmittedSandbox(
+  sqlite: Database.Database,
+  input: {
+    sandboxRuntimeId: string;
+    runtimeTargetId: string;
+    originPhysicalEpoch: string;
+    sandboxBindingRef: string;
+    sandboxIntegrationBindingRef: string;
+    sandboxCompatibilityKey: string;
+    imageDigest: string;
+    timestamp: string;
+    storageRef: string;
+  }
+): void {
+  sqlite
+    .prepare(
+      `INSERT INTO sandbox_runtime_records (
+        sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
+        schema_version, provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version,
+        create_attempt_id, create_operation_id, create_payload_digest, create_principal_ref, create_deadline,
+        provider_request_uuid, provider_native_id, release_proof_ref,
+        sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+        environment_class, max_open_sessions, max_harnesses, max_active_turns,
+        lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, 1,
+        1, 'fixture-gateway', ?, 'nh-fixtureaddress01', 1,
+        ?, ?, ?, 'fixture-principal', ?,
+        NULL, NULL, NULL,
+        ?, ?, ?, ?,
+        'fixture', 8, 2, 1,
+        'open', 'ready', 'accepting', 'clean', ?, ?
+      )`
+    )
+    .run(
+      input.sandboxRuntimeId,
+      input.runtimeTargetId,
+      input.originPhysicalEpoch,
+      input.storageRef,
+      input.sandboxBindingRef,
+      `create:${input.sandboxBindingRef}`,
+      `operation:${input.sandboxBindingRef}`,
+      `sha256:${'0'.repeat(64)}`,
+      input.timestamp,
+      input.sandboxBindingRef,
+      input.sandboxIntegrationBindingRef,
+      input.sandboxCompatibilityKey,
+      input.imageDigest,
+      input.timestamp,
+      input.timestamp
+    );
+}
 
 const nativeFixtures = new WeakMap<CoreDb, Database.Database>();
 const ORIGINAL_PHYSICAL_EPOCH = testEntityId('hepoch', 'epoch-a');
@@ -232,17 +287,50 @@ async function prepareBackendLaunch(
   const harnessInstanceId = 'fixture-backend-harness';
   const sandboxIntegrationBindingRef = 'fixture-backend-integration';
   const agentSessionRuntimeBindingId = 'fixture-backend-session-binding';
+  const sandboxCompatibilityKey = `sha256:${'d'.repeat(64)}`;
+  const imageDigest = `sha256:${'c'.repeat(64)}`;
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const storage = createWorkerStorageBinding(
+      { sqlite },
+      {
+        deploymentId: identity.deploymentId,
+        layout: {
+          family: 'worker',
+          version: '1',
+          uid: 1000,
+          gid: 1000,
+          workingDirectory: '/workspace',
+          platform: { architecture: 'amd64', os: 'linux' },
+          targets: [{ target: '/workspace' }],
+        },
+        now: timestamp,
+        runtimeTargetId: identity.runtimeTargetId,
+        workspaceId: lineage.workspaceId,
+      }
+    );
+    insertAdmittedSandbox(sqlite, {
+      storageRef: storage.storageRef,
+      sandboxRuntimeId: 'fixture-backend-sandbox',
+      runtimeTargetId: identity.runtimeTargetId,
+      originPhysicalEpoch: ORIGINAL_PHYSICAL_EPOCH,
+      sandboxBindingRef,
+      sandboxIntegrationBindingRef,
+      sandboxCompatibilityKey,
+      imageDigest,
+      timestamp,
+    });
+  });
   await createNanoHostHarnessRuntime(owner, {
     adapterId: 'codex',
     adapterVersion: 'fixture',
     harnessBindingRef: 'fixture-backend-harness-binding',
     harnessCompatibilityKey: 'b'.repeat(64),
     harnessInstanceId,
-    imageDigest: `sha256:${'c'.repeat(64)}`,
+    imageDigest,
     originPhysicalEpoch: ORIGINAL_PHYSICAL_EPOCH,
     runtimeTargetId: identity.runtimeTargetId,
     sandboxBindingRef,
-    sandboxCompatibilityKey: 'd'.repeat(64),
+    sandboxCompatibilityKey,
     sandboxIntegrationBindingRef,
     sandboxRuntimeId: 'fixture-backend-sandbox',
     timestamp,

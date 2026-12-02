@@ -2041,7 +2041,10 @@ describe('persisted execution journal contracts', () => {
     ).rejects.toMatchObject({ code: 'recovery_required' });
     expect(dispatch).not.toHaveBeenCalled();
     expect(() =>
-      submit({ ...input, placement: { ...placement, physicalEpoch: 'b'.repeat(64) } })
+      submit({
+        ...input,
+        placement: { ...placement, physicalEpoch: testEntityId('hepoch', 'epoch-b') },
+      })
     ).toThrow('Execution grant conflicts with its original operation.');
     expect(history()).toEqual(retained);
   });
@@ -2666,6 +2669,7 @@ describe('persisted execution journal contracts', () => {
       stagingDirectoryRef: `fixture-staging-${attemptId}`,
       transientProviderInstanceId: null,
     };
+    const hostId = testEntityId('host', 'idle-reservation');
     native.setup((sqlite) => {
       sqlite
         .prepare('UPDATE worker_backend_sessions SET backend_session_id = ? WHERE attempt_id = ?')
@@ -2689,18 +2693,25 @@ describe('persisted execution journal contracts', () => {
         projection,
         now: createdAt,
       });
+      sqlite
+        .prepare(
+          `UPDATE sandbox_runtime_records
+           SET health_state = 'ready', drain_state = 'accepting', cleanup_state = 'clean'
+           WHERE sandbox_runtime_id = ?`
+        )
+        .run(placement.sandboxRuntimeId);
       createNanoHostHarnessRuntime(
         { sqlite },
         {
           adapterId: 'codex',
           adapterVersion: 'version',
-          harnessInstanceId: 'idle-harness',
+          harnessInstanceId: 'fixture-harness',
           harnessBindingRef: 'idle-harness-binding',
           harnessCompatibilityKey: '1'.repeat(64),
           sandboxRuntimeId: placement.sandboxRuntimeId,
           sandboxBindingRef,
           sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
-          sandboxCompatibilityKey: sandboxKey,
+          sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
           imageDigest: projection.imageDigest,
           originPhysicalEpoch: placement.originHostEpochId,
           runtimeTargetId: target.targetId,
@@ -2708,6 +2719,15 @@ describe('persisted execution journal contracts', () => {
         }
       );
       drainNanoHostSandboxAdmission({ sqlite }, { sandboxBindingRef, originPhysicalEpoch });
+      sqlite
+        .prepare('UPDATE nanohost_runtime_targets SET identity_id = ? WHERE target_id = ?')
+        .run(hostId, target.targetId);
+      sqlite
+        .prepare(
+          `INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
+           VALUES (?, ?, 'active', ?)`
+        )
+        .run(hostId, target.deploymentId, createdAt);
     });
     const closing = markSchedulerExecutionAttemptClosing(f.db, {
       attemptId,

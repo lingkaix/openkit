@@ -223,22 +223,91 @@ async function fixture() {
   return { coreDb, dataRoot, actor, token };
 }
 
+const SANDBOX_KEY = `sha256:${'d'.repeat(64)}`;
+const SANDBOX_IMAGE = `sha256:${'c'.repeat(64)}`;
+
+/** Inserts the admitted Sandbox row a Harness create now requires. */
+function insertAdmittedSandbox(
+  sqlite: Database.Database,
+  input: {
+    sandboxRuntimeId: string;
+    runtimeTargetId: string;
+    originPhysicalEpoch: string;
+    sandboxBindingRef: string;
+    sandboxIntegrationBindingRef: string;
+    sandboxCompatibilityKey: string;
+    imageDigest: string;
+    timestamp: string;
+    storageRef?: string;
+  }
+): void {
+  const linked = input.storageRef !== undefined;
+  const enforce = linked ? undefined : (sqlite.pragma('foreign_keys', { simple: true }) as 0 | 1);
+  if (!linked) sqlite.pragma('foreign_keys = OFF');
+  try {
+    sqlite
+      .prepare(
+        `INSERT INTO sandbox_runtime_records (
+          sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
+          schema_version, provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version,
+          create_attempt_id, create_operation_id, create_payload_digest, create_principal_ref, create_deadline,
+          provider_request_uuid, provider_native_id, release_proof_ref,
+          sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+          environment_class, max_open_sessions, max_harnesses, max_active_turns,
+          lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+        ) VALUES (
+          ?, ?, ?, ?, 1,
+          1, 'fixture-gateway', ?, 'nh-fixtureaddress01', 1,
+          ?, ?, ?, 'fixture-principal', ?,
+          NULL, NULL, NULL,
+          ?, ?, ?, ?,
+          'fixture', 8, 2, 1,
+          'open', 'ready', 'accepting', 'clean', ?, ?
+        )`
+      )
+      .run(
+        input.sandboxRuntimeId,
+        input.runtimeTargetId,
+        input.originPhysicalEpoch,
+        input.storageRef ?? `unreferenced:${input.sandboxBindingRef}`,
+        input.sandboxBindingRef,
+        `create:${input.sandboxBindingRef}`,
+        `operation:${input.sandboxBindingRef}`,
+        `sha256:${'0'.repeat(64)}`,
+        input.timestamp,
+        input.sandboxBindingRef,
+        input.sandboxIntegrationBindingRef,
+        input.sandboxCompatibilityKey,
+        input.imageDigest,
+        input.timestamp,
+        input.timestamp
+      );
+  } finally {
+    if (!linked) sqlite.pragma(`foreign_keys = ${enforce === 1 ? 'ON' : 'OFF'}`);
+  }
+}
+
 /** Creates one opaque native Sandbox record for a UTF-8 byte-budget proof. */
 async function sandbox(coreDb: CoreDb, sandboxId: string): Promise<void> {
+  const placement = {
+    sandboxRuntimeId: sandboxId,
+    runtimeTargetId: 'target_cleanup',
+    originPhysicalEpoch: testEntityId('hepoch', 'epoch-a'),
+    sandboxBindingRef: 'sandbox_binding_cleanup',
+    sandboxIntegrationBindingRef: 'integration_cleanup',
+    sandboxCompatibilityKey: SANDBOX_KEY,
+    imageDigest: SANDBOX_IMAGE,
+    timestamp: CREATED,
+  };
+  // The byte oracle is this Sandbox alone. A storage source row would move the truncation.
+  insertAdmittedSandbox(nativeFixture(coreDb).sqlite, placement);
   await createNanoHostHarnessRuntime(nativeFixture(coreDb).storage.value.owner, {
     adapterId: 'pi',
     adapterVersion: '1',
     harnessInstanceId: 'harness_cleanup',
     harnessBindingRef: 'harness_binding_cleanup',
     harnessCompatibilityKey: 'b'.repeat(64),
-    imageDigest: `sha256:${'c'.repeat(64)}`,
-    originPhysicalEpoch: testEntityId('hepoch', 'epoch-a'),
-    sandboxBindingRef: 'sandbox_binding_cleanup',
-    sandboxCompatibilityKey: 'd'.repeat(64),
-    sandboxIntegrationBindingRef: 'integration_cleanup',
-    sandboxRuntimeId: sandboxId,
-    runtimeTargetId: 'target_cleanup',
-    timestamp: CREATED,
+    ...placement,
   });
 }
 
@@ -295,31 +364,6 @@ async function populate(coreDb: CoreDb, sandboxId = 'sandbox_cleanup') {
     sandboxBindingRef: execution.bindingRef!,
     now: () => CREATED,
   });
-  await createNanoHostHarnessRuntime(nativeFixture(coreDb).storage.value.owner, {
-    adapterId: 'pi',
-    adapterVersion: '1',
-    harnessInstanceId: 'harness_cleanup',
-    harnessBindingRef: 'harness_binding_cleanup',
-    harnessCompatibilityKey: 'b'.repeat(64),
-    imageDigest: `sha256:${'c'.repeat(64)}`,
-    originPhysicalEpoch: testEntityId('hepoch', 'epoch-a'),
-    sandboxBindingRef: 'sandbox_binding_cleanup',
-    sandboxCompatibilityKey: 'd'.repeat(64),
-    sandboxIntegrationBindingRef: 'integration_cleanup',
-    sandboxRuntimeId: sandboxId,
-    runtimeTargetId: 'target_cleanup',
-    timestamp: CREATED,
-  });
-  await openNanoHostAgentSessionBinding(nativeFixture(coreDb).storage.value.owner, {
-    agentSessionCompatibilityKey: 'b'.repeat(64),
-    agentSessionId: execution.agentSessionId!,
-    agentSessionRuntimeBindingId: 'binding_cleanup',
-    effectiveSetupGeneration: 1,
-    harnessInstanceId: 'harness_cleanup',
-    threadId: execution.threadId,
-    workspaceId: execution.workspaceId,
-    timestamp: CREATED,
-  });
   // Retained pre-admission idle records have no contributors; this isolated fixture has no live writer.
   const storage = createWorkerStorageBinding(nativeFixture(coreDb), {
     deploymentId: fixtureDeployment(coreDb),
@@ -335,6 +379,43 @@ async function populate(coreDb: CoreDb, sandboxId = 'sandbox_cleanup') {
     now: CREATED,
     runtimeTargetId: 'target_cleanup',
     workspaceId: 'ws_00000000-0000-740d-a2ee-b63efda55617',
+  });
+  const placement = {
+    storageRef: storage.storageRef,
+    sandboxRuntimeId: sandboxId,
+    runtimeTargetId: 'target_cleanup',
+    originPhysicalEpoch: testEntityId('hepoch', 'epoch-a'),
+    sandboxBindingRef: 'sandbox_binding_cleanup',
+    sandboxIntegrationBindingRef: 'integration_cleanup',
+    sandboxCompatibilityKey: SANDBOX_KEY,
+    imageDigest: SANDBOX_IMAGE,
+    timestamp: CREATED,
+  };
+  insertAdmittedSandbox(nativeFixture(coreDb).sqlite, placement);
+  await createNanoHostHarnessRuntime(nativeFixture(coreDb).storage.value.owner, {
+    adapterId: 'pi',
+    adapterVersion: '1',
+    harnessInstanceId: 'harness_cleanup',
+    harnessBindingRef: 'harness_binding_cleanup',
+    harnessCompatibilityKey: 'b'.repeat(64),
+    imageDigest: placement.imageDigest,
+    originPhysicalEpoch: placement.originPhysicalEpoch,
+    sandboxBindingRef: placement.sandboxBindingRef,
+    sandboxCompatibilityKey: placement.sandboxCompatibilityKey,
+    sandboxIntegrationBindingRef: placement.sandboxIntegrationBindingRef,
+    sandboxRuntimeId: placement.sandboxRuntimeId,
+    runtimeTargetId: placement.runtimeTargetId,
+    timestamp: placement.timestamp,
+  });
+  await openNanoHostAgentSessionBinding(nativeFixture(coreDb).storage.value.owner, {
+    agentSessionCompatibilityKey: 'b'.repeat(64),
+    agentSessionId: execution.agentSessionId!,
+    agentSessionRuntimeBindingId: 'binding_cleanup',
+    effectiveSetupGeneration: 1,
+    harnessInstanceId: 'harness_cleanup',
+    threadId: execution.threadId,
+    workspaceId: execution.workspaceId,
+    timestamp: CREATED,
   });
   return { execution, storage };
 }

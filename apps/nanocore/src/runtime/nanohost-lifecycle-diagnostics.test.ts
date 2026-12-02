@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setImmediate as nextLoop } from 'node:timers/promises';
 import { getRequestListener } from '@hono/node-server';
+import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { runWorkerHarness, WorkerHarness } from '../../../../packages/worker-shim/src/harness.js';
@@ -20,6 +21,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
+  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHostSettled,
 } from '../test-support/admitted-nanohost.js';
@@ -56,6 +58,61 @@ import {
   recordWorkerBackendSessionMaterializing,
   transitionWorkerBackendSessionState,
 } from './worker-backend-sessions.js';
+import { createWorkerStorageBinding } from './worker-storage-binding-records.js';
+
+/** Inserts the admitted Sandbox row a Harness create now requires. */
+function insertAdmittedSandbox(
+  sqlite: Database.Database,
+  input: {
+    sandboxRuntimeId: string;
+    runtimeTargetId: string;
+    originPhysicalEpoch: string;
+    sandboxBindingRef: string;
+    sandboxIntegrationBindingRef: string;
+    sandboxCompatibilityKey: string;
+    imageDigest: string;
+    timestamp: string;
+    storageRef: string;
+  }
+): void {
+  sqlite
+    .prepare(
+      `INSERT INTO sandbox_runtime_records (
+        sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
+        schema_version, provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version,
+        create_attempt_id, create_operation_id, create_payload_digest, create_principal_ref, create_deadline,
+        provider_request_uuid, provider_native_id, release_proof_ref,
+        sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+        environment_class, max_open_sessions, max_harnesses, max_active_turns,
+        lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, 1,
+        1, 'fixture-gateway', ?, 'nh-fixtureaddress01', 1,
+        ?, ?, ?, 'fixture-principal', ?,
+        NULL, NULL, NULL,
+        ?, ?, ?, ?,
+        'fixture', 8, 2, 1,
+        'open', 'ready', 'accepting', 'clean', ?, ?
+      )`
+    )
+    .run(
+      input.sandboxRuntimeId,
+      input.runtimeTargetId,
+      input.originPhysicalEpoch,
+      input.storageRef,
+      input.sandboxBindingRef,
+      `create:${input.sandboxBindingRef}`,
+      `operation:${input.sandboxBindingRef}`,
+      `sha256:${'0'.repeat(64)}`,
+      input.timestamp,
+      input.sandboxBindingRef,
+      input.sandboxIntegrationBindingRef,
+      input.sandboxCompatibilityKey,
+      input.imageDigest,
+      input.timestamp,
+      input.timestamp
+    );
+}
 
 // Inject histogram readings so sibling test load cannot choose the diagnostic oracle.
 // Keep real sample arrival to exercise deferred reset and one-shot carry.
@@ -500,6 +557,39 @@ describe('Harness delivery localization through real Core and shim owners', () =
           ).status
         ).toBe(204);
         const now = new Date().toISOString();
+        const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
+        const imageDigest = `sha256:${'f'.repeat(64)}`;
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+          const storage = createWorkerStorageBinding(
+            { sqlite },
+            {
+              deploymentId: target.deploymentId,
+              layout: {
+                family: 'worker',
+                version: '1',
+                uid: 1000,
+                gid: 1000,
+                workingDirectory: '/workspace',
+                platform: { architecture: 'amd64', os: 'linux' },
+                targets: [{ target: '/workspace' }],
+              },
+              now,
+              runtimeTargetId: target.identityId,
+              workspaceId: testEntityId('ws', 'diag-workspace'),
+            }
+          );
+          insertAdmittedSandbox(sqlite, {
+            storageRef: storage.storageRef,
+            sandboxRuntimeId: 'diag-sandbox',
+            runtimeTargetId: target.identityId,
+            originPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+            sandboxBindingRef: 'diag-turn-binding',
+            sandboxIntegrationBindingRef: 'diag-integration',
+            sandboxCompatibilityKey,
+            imageDigest,
+            timestamp: now,
+          });
+        });
         await owner.harnessLifecycle({
           kind: 'runtime.create',
           adapterId: 'codex',
@@ -507,10 +597,10 @@ describe('Harness delivery localization through real Core and shim owners', () =
           harnessBindingRef: 'diag-harness-binding',
           harnessCompatibilityKey: 'b'.repeat(64),
           harnessInstanceId: 'diag-harness',
-          imageDigest: `sha256:${'f'.repeat(64)}`,
+          imageDigest,
           originPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
           sandboxBindingRef: 'diag-turn-binding',
-          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxCompatibilityKey,
           sandboxIntegrationBindingRef: 'diag-integration',
           sandboxRuntimeId: 'diag-sandbox',
           runtimeTargetId: target.identityId,
