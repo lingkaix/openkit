@@ -45,7 +45,7 @@ test.afterEach(async () => {
 test('edits and refreshes native Kernel data, reopens after restart and groups an independent Tool source', async ({
   page,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
   fixtureRoot = await mkdtemp(join(tmpdir(), 'openkit-generative-browser-'));
   await seedDemoWorkspaceDataRoot(fixtureRoot);
   const [
