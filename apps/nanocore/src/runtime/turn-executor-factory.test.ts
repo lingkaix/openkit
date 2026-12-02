@@ -3563,7 +3563,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reattachment', 'busy resident', 'workspace completion', 'workspace completion with a second ref'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'workspace completion', 'workspace completion with a second ref'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3646,7 +3646,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
     const firstInspection = Promise.withResolvers<void>();
     const resumeInspection = Promise.withResolvers<void>();
     installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate, volumes, async () => {
-      if (scenario !== 'idle eviction and reattachment') return;
+      if (scenario !== 'idle eviction and reattachment' && scenario !== 'release rollback and replay') return;
       firstInspection.resolve();
       await resumeInspection.promise;
     });
@@ -3788,6 +3788,36 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
       return { claim, participant };
     });
     const originalBytes = volumes!.get(original!.storageRef)!.bytes;
+    const writer = currentAdmittedTestNanoHostOwner(coreDb)!;
+    type ReleasePost = Parameters<typeof writer.releaseCoveredStorage>[0];
+    let firstRelease: ReleasePost | undefined;
+    let releasePosts = 0;
+    const rollback = Promise.withResolvers<void>();
+    void rollback.promise.catch(() => {});
+    const writeRelease = writer.releaseCoveredStorage.bind(writer);
+    const probe = scenario === 'release rollback and replay' ? vi.spyOn(writer, 'releaseCoveredStorage').mockImplementation(async (post) => {
+      if (post.storageRef !== original!.storageRef || firstRelease) return writeRelease(post);
+      firstRelease = post;
+      releasePosts++;
+      const before = readOriginalRelease();
+      // Fail the last write, after both proof updates have run, without changing either decision.
+      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`CREATE TRIGGER abort_covering_release
+        BEFORE UPDATE OF state ON worker_storage_bindings WHEN NEW.state='idle' AND OLD.state='attached'
+        BEGIN SELECT RAISE(IGNORE); END;`));
+      try {
+        await expect(writeRelease(post)).rejects.toThrow('Original attachment release compare and set failed.');
+        expect(readOriginalRelease()).toEqual(before);
+        expect(readProjectAStorage()).toContainEqual(original);
+        expect(volumes!.get(post.storageRef)).toMatchObject({ attachment: null, bytes: originalBytes });
+      } catch (error) {
+        rollback.reject(error);
+        throw error;
+      } finally {
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec('DROP TRIGGER abort_covering_release'));
+      }
+      rollback.resolve();
+      return writeRelease(post);
+    }) : undefined;
     const incoming = complete(workspaceA, threadA2);
     try {
       await Promise.race([
@@ -3802,7 +3832,12 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
     } finally {
       resumeInspection.resolve();
     }
-    await incoming;
+    try {
+      if (probe) await Promise.race([rollback.promise, incoming]);
+      await incoming;
+    } finally {
+      probe?.mockRestore();
+    }
     expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
       state: 'idle', revision: original!.revision + 1, storageRef: original!.storageRef,
       attachmentGeneration: original!.attachmentGeneration, currentSandboxBindingRef: null,
@@ -3811,8 +3846,20 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
     expect(retired.claim?.releaseProofRef).toEqual(expect.any(String));
     expect(retired.participant?.releaseProofRef).toBe(retired.claim?.releaseProofRef);
     expect(volumes!.get(original!.storageRef)).toMatchObject({ attachment: null, bytes: originalBytes });
+    if (scenario === 'release rollback and replay') {
+      expect(releasePosts).toBe(1);
+      const beforeReplay = readProjectAStorage();
+      await expect(writeRelease(firstRelease!)).resolves.toMatchObject({ revision: original!.revision + 1, state: 'idle' });
+      expect(readProjectAStorage()).toEqual(beforeReplay);
+      expect(readOriginalRelease()).toEqual(retired);
+    }
     await complete(workspaceB, threadB1);
     await complete(workspaceA, threadA1);
+    if (scenario === 'release rollback and replay') {
+      const later = readProjectAStorage();
+      await expect(writeRelease(firstRelease!)).rejects.toThrow('Original release generation changed.');
+      expect(readProjectAStorage()).toEqual(later);
+    }
     expect(volumes!.get(original!.storageRef)).toMatchObject({ bytes: originalBytes, attachment: { generation: original!.attachmentGeneration + 1 } });
     expect(readOriginalRelease()).toEqual(retired);
     expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
