@@ -11376,7 +11376,7 @@ describe('createConfiguredTurnExecutor', () => {
         const storageBefore = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, retainedSession.retainedStorage!))!;
         expect(storageBefore).toBeTruthy();
         const current = readAdmittedTestNanoHost(coreDb, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, anchor.runtimeTargetId!))!;
-        expect(anchor.originPhysicalEpoch).toBe('a'.repeat(64));
+        expect(anchor.originPhysicalEpoch).toBe(factoryHostEpoch);
         const generation = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
           deploymentId: current.deploymentId,
           identityId: current.identityId,
@@ -11393,7 +11393,7 @@ describe('createConfiguredTurnExecutor', () => {
           observedAt: new Date().toISOString(),
         });
         expect(replacement).toMatchObject({
-          physicalEpoch: 'b'.repeat(64),
+          physicalEpoch: factorySuccessorEpoch,
           predecessorFenced: true,
           freshEmpty: true,
           ready: true,
@@ -14722,12 +14722,12 @@ describe('createConfiguredTurnExecutor', () => {
         expect(expectResultOnly).toHaveBeenCalledExactlyOnceWith([
           {
             kind: 'bridge.close',
-            originPhysicalEpoch: 'a'.repeat(64),
+            originPhysicalEpoch: factoryHostEpoch,
             requestId: expect.any(String),
           },
           {
             kind: 'sandbox.delete',
-            originPhysicalEpoch: 'a'.repeat(64),
+            originPhysicalEpoch: factoryHostEpoch,
             requestId: expect.any(String),
           },
         ]);
