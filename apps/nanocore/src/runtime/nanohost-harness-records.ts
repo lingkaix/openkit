@@ -82,6 +82,7 @@ import {
   getWorkerStorageBindingForSandbox,
   getWorkerStoragePlacement,
   type WorkerStorageContributor,
+  WorkerStoragePlacementInputSchema,
   type WorkerStoragePlacementRecord,
 } from './worker-storage-binding-records.js';
 
@@ -614,7 +615,11 @@ export function createNanoHostHarnessRuntime(
   requireSha256(input.harnessCompatibilityKey, 'Harness compatibility key');
   requireIdentity(input.sandboxIntegrationBindingRef, 'Sandbox Integration binding');
   requireIdentity(input.adapterVersion, 'Adapter version');
-  if (!/^sha256:[0-9a-f]{64}$/.test(input.sandboxCompatibilityKey)) {
+  const sandboxCompatibilityKey =
+    WorkerStoragePlacementInputSchema.shape.projection.shape.sandboxCompatibilityKey.safeParse(
+      input.sandboxCompatibilityKey
+    );
+  if (!sandboxCompatibilityKey.success) {
     throw new Error('NanoHost Sandbox compatibility key is invalid.');
   }
   if (!/^sha256:[0-9a-f]{64}$/.test(input.imageDigest)) {
@@ -678,7 +683,7 @@ export function createNanoHostHarnessRuntime(
       sandbox.origin_host_epoch_id !== input.originPhysicalEpoch ||
       sandbox.sandbox_binding_ref !== input.sandboxBindingRef ||
       sandbox.sandbox_integration_binding_ref !== input.sandboxIntegrationBindingRef ||
-      sandbox.sandbox_compatibility_key !== input.sandboxCompatibilityKey ||
+      sandbox.sandbox_compatibility_key !== sandboxCompatibilityKey.data ||
       sandbox.image_digest !== input.imageDigest
     ) {
       throw new Error('NanoHost retained Sandbox is incompatible with the requested Harness.');

@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+import { WorkerStoragePlacementInputSchema } from './worker-storage-binding-records.js';
 
 /** Native identity projection; optional historical backend metadata is read after capture presence. */
 type NanoHostCaptureAnchorHint = Pick<
@@ -96,7 +97,11 @@ export function readNanoHostWorkspaceCaptureAnchors(
 
 /** Derives the Core correlation ID from a canonical reuse key, not a provider address. */
 export function nanoHostSandboxId(sandboxCompatibilityKey: string): string {
-  if (!/^sha256:[0-9a-f]{64}$/.test(sandboxCompatibilityKey))
-    throw new Error('NanoHost Sandbox compatibility key is invalid.');
-  return `nh-${sandboxCompatibilityKey.slice(7, 23)}`;
+  const key =
+    WorkerStoragePlacementInputSchema.shape.projection.shape.sandboxCompatibilityKey.safeParse(
+      sandboxCompatibilityKey
+    );
+  if (!key.success) throw new Error('NanoHost Sandbox compatibility key is invalid.');
+  const digest = key.data.slice('sha256:'.length);
+  return `nh-${digest.slice(0, 16)}`;
 }

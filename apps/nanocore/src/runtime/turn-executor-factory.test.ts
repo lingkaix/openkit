@@ -204,6 +204,7 @@ import {
   openTestNativeWorkspace,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
+import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
 import { type VaultBackend, VaultBackendError } from '../vault/vault-backend.js';
 import { createVaultGrant, getVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
 import {
@@ -3363,6 +3364,26 @@ it('allocates exact placement refs per original attempt with equal Sandbox compa
   for (const item of [first, second]) {
     expect(item.activation?.sandboxBindingRef).toBe(item.projection!.sandboxBindingRef);
     expect(item.original!.placement.releaseProofRef).toBeNull();
+  }
+});
+
+it('admits a Harness with the original A4 Sandbox key and refuses an unprefixed key', async () => {
+  const f = await observeOriginalCreateReservation('harness-allocation', 'harness_placement_codec');
+  try {
+    const admitted = f.harnessInput!;
+    expect(admitted.sandboxCompatibilityKey).toBe(f.projection!.sandboxCompatibilityKey);
+    expect(admitted.sandboxCompatibilityKey).toMatch(/^sha256:[0-9a-f]{64}$/);
+    const { createNanoHostHarnessRuntime } = await import('./nanohost-harness-records.js');
+    expect(() =>
+      readAdmittedTestNanoHostRefusing(f.coreDb, (sqlite) =>
+        createNanoHostHarnessRuntime(
+          { sqlite },
+          { ...admitted, sandboxCompatibilityKey: admitted.sandboxCompatibilityKey.slice(7) }
+        )
+      )
+    ).toThrow('NanoHost Sandbox compatibility key is invalid.');
+  } finally {
+    await f.dispose();
   }
 });
 
