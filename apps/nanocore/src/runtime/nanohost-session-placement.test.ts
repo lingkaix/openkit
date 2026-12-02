@@ -23,12 +23,14 @@ import {
   clonePlacementRecordHistory,
   readPlacementHistoryRuntimeIdForOperation,
   readPlacementLifecycleColumn,
+  recordPlacementIdleDelete,
   snapshotPlacementJournalRows,
   writePlacementRecordSchemaVersion,
 } from '../storage/test-support/nanohost-placement-witness.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -46,6 +48,10 @@ import {
   finalizeSchedulerExecutionAttemptInput,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
+import { CORE_IDLE_CLEANUP_EXECUTION_DEFINITION } from './execution-journal.js';
+import { readConsumedIdleDelete } from './execution-reconciler.js';
+import type { ExecutionJournalIntent } from './execution-step-journal.js';
+import { commandInputHash } from './idempotent-command.js';
 import {
   createNanoHostEffectRequest,
   stableNanoHostEffectJson,
@@ -55,7 +61,10 @@ import {
   NanoHostEffectNotEnqueuedError,
   registerNanoHostSessionEffectRoutes,
 } from './nanohost-session-dispatch.js';
-import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
+import {
+  getWorkerBackendSession,
+  recordWorkerBackendSessionMaterializing,
+} from './worker-backend-sessions.js';
 import * as storageRecords from './worker-storage-binding-records.js';
 import {
   getWorkerStoragePlacement,
@@ -260,6 +269,7 @@ it.each([
   'review r2f direct import bytes buffer',
   'claim changes after enqueue',
   'cleaned original Delete redelivery',
+  'consumed historical Delete redelivery',
 ] as const)('C1 native reservation to exact physical receiver: %s', async (change) => {
   const root = mkdtempSync(join(tmpdir(), 'c1-reservation-carriage-'));
   const coreDb = createTestCoreDb(root);
@@ -509,7 +519,10 @@ it.each([
       },
       ...(change === 'missing' ? {} : { storageReservation: receipt }),
     };
-    if (change === 'cleaned original Delete redelivery') {
+    if (
+      change === 'cleaned original Delete redelivery' ||
+      change === 'consumed historical Delete redelivery'
+    ) {
       await nativeStorage.owner.writeStorageAttachment(
         { kind: 'bind-placement-native-id', original: placement!, providerNativeId: 'native-id' },
         owner
@@ -569,7 +582,93 @@ it.each([
       await expect(
         dispatch.result(physical, 'sandbox.delete', { ...result, state: 'unknown' })
       ).rejects.toThrow('does not match a pending request');
-      await expect(dispatch.result(physical, 'sandbox.delete', result)).resolves.toBeUndefined();
+      const redelivery = client.request({
+        ':method': 'POST',
+        ':path': '/api/nanohost/transport/effects/sandbox.delete/result',
+        'content-type': 'application/json',
+      });
+      const response = once(redelivery, 'response');
+      redelivery.end(JSON.stringify(result));
+      const [headers] = await response;
+      expect(headers[':status']).toBe(204);
+      const body: Buffer[] = [];
+      for await (const chunk of redelivery) body.push(Buffer.from(chunk));
+      expect(Buffer.concat(body)).toHaveLength(0);
+      const committedId = requestId!;
+      const consumed =
+        change === 'consumed historical Delete redelivery'
+          ? { ...result, sandboxId: logicalId }
+          : result;
+      const fingerprint = commandInputHash({
+        sandboxId: consumed.sandboxId,
+        state: consumed.state,
+      });
+      const span = {
+        traceId: 'a'.repeat(32),
+        spanId: 'b'.repeat(16),
+        name: 'sandbox.delete',
+        kind: 'INTERNAL' as const,
+        flags: 0,
+        startTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
+        endTimeUnixNano: null,
+        status: { code: 'UNSET' as const },
+        attributes: [],
+        droppedAttributesCount: 0,
+        events: [],
+        droppedEventsCount: 0,
+        links: [],
+        droppedLinksCount: 0,
+        instrumentationScope: { name: 'openkit.test', attributes: [], droppedAttributesCount: 0 },
+        resource: { attributes: [], droppedAttributesCount: 0 },
+      };
+      const intent: ExecutionJournalIntent = {
+        execution: {
+          ref: { owner: { kind: 'server' }, executionId: `idle-cleanup:${committedId}` },
+          definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+          workId: committedId,
+          fingerprint,
+          exclusionRefs: [sandboxBindingRef, physicalEpoch],
+          span,
+        },
+        stepId: `effect:${committedId}`,
+        parentStepId: null,
+        parent: null,
+        inspectedStep: null,
+        carriage: {
+          operation: 'sandbox.delete',
+          requestId: committedId,
+          sequence: null,
+          bindingRef: sandboxBindingRef,
+        },
+        control: {
+          definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+          kind: 'release',
+          target: { backendKind: 'openshell', targetId, allocationRef: sandboxBindingRef },
+          workId: committedId,
+          operationId: committedId,
+          attemptId: attempt.attemptId,
+          invocationId: committedId,
+          actor: entry.triggerActor,
+          inputRefs: [identity.packageSnapshotId],
+          outputRefs: [],
+          fingerprint,
+          permittingDecisionRef: null,
+          authorityRefs: [sandboxBindingRef],
+          retryDeclarationRef: null,
+          retryPermitted: false,
+          deadlineUnixNano: null,
+          physicalFenceRefs: [physicalEpoch],
+        },
+        span: { ...span, spanId: 'c'.repeat(16), parentSpanId: span.spanId },
+      };
+      recordPlacementIdleDelete(coreDb, intent, fingerprint);
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) => {
+          const cleaned = getWorkerBackendSession({ sqlite }, attempt.attemptId)!;
+          return readConsumedIdleDelete(coreDb, cleaned, { sqlite });
+        })
+      ).toMatchObject({ kind: 'idle-deleted', requestId });
+      await expect(dispatch.result(physical, 'sandbox.delete', consumed)).resolves.toBeUndefined();
       return;
     }
     if (change.startsWith('review r2i cleanup')) {

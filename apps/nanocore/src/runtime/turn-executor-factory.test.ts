@@ -2273,7 +2273,7 @@ async function observeOriginalCreateReservation(
     | 'post-ack-contradictory-native-id'
     | 'post-commit-ack-lost',
   original = mode as string,
-  probeDelete = false
+  probeDelete: 'cold' | 'grant' | false = false
 ) {
   const badKeyCorrelation = mode === 'bad-key-correlation';
   const fullMismatch = mode === 'ack-mismatch' || badKeyCorrelation;
@@ -2327,6 +2327,8 @@ async function observeOriginalCreateReservation(
   const backend = (
     fixture.executor as unknown as {
       backend: Pick<WorkerGovernanceBackend, 'materialize'> & {
+        prepareCleanupRecovery(identity: WorkerGovernanceBackendSessionIdentity): boolean;
+        awaitCleanupRecoveryResult(identity: WorkerGovernanceBackendSessionIdentity): Promise<void>;
         effect(...args: [unknown, unknown, string, unknown, ...unknown[]]): Promise<unknown>;
       };
     }
@@ -2452,6 +2454,8 @@ async function observeOriginalCreateReservation(
   const publishHarness = harnessModule.createNanoHostHarnessRuntime;
   const deleteBoundary = 'Controlled stop after observing the original Sandbox delete command.';
   let deleteRequestObserved = false;
+  let deleteReceiptVerified = false;
+  let deleteReceiptFailure: unknown;
   const harnessPublisher =
     reachesActivation || missingResultContext || closesBeforeActivation
       ? vi
@@ -2460,28 +2464,114 @@ async function observeOriginalCreateReservation(
             expect(activations).toHaveLength(1);
             await publishHarness(...args);
             if (probeDelete) {
-              const attemptId = activations[0]!.createSuccess!.original.createAttemptId;
-              const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                getWorkerBackendSession({ sqlite }, attemptId)
-              )!;
-              const input = {
-                attemptId,
-                sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
-              };
-              expect(
-                readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                  readNanoHostOriginalSandboxBinding({ sqlite }, anchor.sandboxBindingRef)
-                )?.placement.providerNativeId
-              ).toBe(nativeId);
-              await expect(
-                backend.effect(
-                  { ...anchor, backendKind: 'openshell' },
+              try {
+                const attemptId = activations[0]!.createSuccess!.original.createAttemptId;
+                const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                  getWorkerBackendSession({ sqlite }, attemptId)
+                )!;
+                const input = {
                   attemptId,
-                  'sandbox.delete',
-                  input
-                )
-              ).rejects.toThrow(deleteBoundary);
-              expect(deleteRequestObserved).toBe(true);
+                  sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+                };
+                expect(
+                  readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                    readNanoHostOriginalSandboxBinding({ sqlite }, anchor.sandboxBindingRef)
+                  )?.placement.providerNativeId
+                ).toBe(nativeId);
+                if (probeDelete === 'grant') {
+                  const reader = fixture.executor as unknown as {
+                    hasConsumedGrantRemovalDelete(
+                      db: typeof coreDb,
+                      session: typeof anchor,
+                      native: { readonly sqlite: typeof coreDb.sqlite }
+                    ): boolean;
+                  };
+                  const wasConsumed = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                    reader.hasConsumedGrantRemovalDelete(coreDb, anchor, { sqlite })
+                  );
+                  expect(wasConsumed()).toBe(false);
+                  await backend.effect(
+                    { ...anchor, backendKind: 'openshell' }, attemptId, 'sandbox.delete', input
+                  );
+                  expect(wasConsumed()).toBe(true);
+                } else {
+                  await expect(
+                    backend.effect(
+                      { ...anchor, backendKind: 'openshell' },
+                      attemptId,
+                      'sandbox.delete',
+                      input
+                    )
+                  ).rejects.toThrow(deleteBoundary);
+                  expect(deleteRequestObserved).toBe(true);
+
+                  // A fresh dispatcher has no command or result in memory. The Factory must supply
+                  // the retained original binding before that dispatcher can acknowledge a receipt.
+                  const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                    getNanoHostRuntimeTarget({ sqlite }, anchor.runtimeTargetId)
+                  )!;
+                  const authority = createNanoHostTransportSessionAuthority();
+                  const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+                  const physicalReady = Promise.withResolvers<object>();
+                  const server = createHttp2Server((request, response) => {
+                    physicalReady.resolve(readNanoHostPhysicalConnectionContext(request)!);
+                    response.end();
+                  });
+                  let client: ReturnType<typeof connectHttp2> | undefined;
+                  try {
+                    server.listen(0, '127.0.0.1');
+                    await once(server, 'listening');
+                    const address = server.address();
+                    if (!address || typeof address === 'string')
+                      throw new Error('Delete recovery witness has no H2 address.');
+                    client = connectHttp2(`http://127.0.0.1:${address.port}`);
+                    client.request({ ':method': 'POST', ':path': '/' }).end();
+                    const physical = await physicalReady.promise;
+                    authority.admit({
+                      identityId: target.identityId,
+                      connectionGeneration: target.connectionGeneration,
+                      physicalConnection: physical,
+                    });
+                    const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                      readNanoHostOriginalSandboxBinding({ sqlite }, anchor.sandboxBindingRef)
+                    )!.placement;
+                    await dispatch.readiness!(
+                      physical,
+                      Buffer.from(JSON.stringify({
+                        physicalEpoch: original.originHostEpochId,
+                        providerGatewayRef: original.providerGatewayRef,
+                        providerWorkspace: original.providerWorkspace,
+                        providerMappingVersion: original.providerMappingVersion,
+                        createPrincipalRef: original.createPrincipalRef,
+                      })),
+                      admittedReadinessTarget({ ...target, coreDb })
+                    );
+                    fixture.sessionDispatch.expectResultOnly = dispatch.expectResultOnly;
+                    const identity = { ...anchor, backendKind: 'openshell' as const };
+                    expect(backend.prepareCleanupRecovery(identity)).toBe(false);
+                    const settled = backend.awaitCleanupRecoveryResult(identity);
+                    void settled.catch(() => undefined);
+                    const { requestId } = createNanoHostEffectRequest(identity, attemptId, 'sandbox.delete', input);
+                    const result = { requestId, sandboxId: original.providerAddress, state: 'deleted' };
+                    await expect(
+                      dispatch.result(physical, 'sandbox.delete', { ...result, sandboxId: input.sandboxId })
+                    ).rejects.toThrow('NanoHost retained cleanup result contradicts the original request.');
+                    await expect(
+                      dispatch.result(physical, 'sandbox.delete', { ...result, state: 'unknown' })
+                    ).rejects.toThrow('NanoHost retained cleanup result contradicts the original request.');
+                    await dispatch.result(physical, 'sandbox.delete', result);
+                    await settled;
+                  } finally {
+                    dispatch.close?.();
+                    client?.destroy();
+                    await new Promise<void>((resolve) => server.close(() => resolve()));
+                  }
+                }
+                deleteReceiptVerified = true;
+              } catch (error) {
+                deleteReceiptFailure = error;
+                throw error;
+              }
             }
             // The separate bridge/import pairing is not part of this Factory result witness.
             throw new Error(harnessBoundary);
@@ -2587,6 +2677,8 @@ async function observeOriginalCreateReservation(
             placement: { ...original.placement, providerNativeId: nativeId },
           });
           deleteRequestObserved = true;
+          if (probeDelete === 'grant')
+            return { sandboxId: original.placement.providerAddress, state: 'deleted' };
         }
         // The controlled Harness boundary may start cleanup after a known activation.
         // Keep that separate physical effect outside the Create receipt witness.
@@ -2921,6 +3013,11 @@ async function observeOriginalCreateReservation(
       expect.objectContaining({ message: 'Control product transition precondition failed.' }),
     ]);
   }
+  if (probeDelete) {
+    await admission.catch(() => undefined);
+    if (deleteReceiptFailure) throw deleteReceiptFailure;
+    expect(deleteReceiptVerified).toBe(true);
+  }
   if (mode === 'matching' || canActivate)
     await expect(admission).rejects.toThrow(
       canActivate ? harnessBoundary : 'Controlled paired Create receiver boundary.'
@@ -3234,7 +3331,11 @@ it.each([
 );
 
 it('carries the original bound placement on Sandbox deletion without changing its request identity', async () => {
-  await observeOriginalCreateReservation('harness-allocation', 'original_lifecycle_delete', true);
+  await observeOriginalCreateReservation('harness-allocation', 'original_lifecycle_delete', 'cold');
+});
+
+it('recognizes the original Workspace Delete consumed by the grant removal join', async () => {
+  await observeOriginalCreateReservation('harness-allocation', 'original_grant_delete', 'grant');
 });
 
 it('allocates exact placement refs per original attempt with equal Sandbox compatibility', async () => {
@@ -34184,7 +34285,7 @@ describe('inert initial private Login exchange through the concrete backend sess
           const outcome = closeout
             .then(
               (value) => ({ kind: 'succeeded' as const, value }),
-              () => ({ kind: 'refused' as const })
+              (error: unknown) => ({ kind: 'refused' as const, error })
             )
             .finally(() => {
               closeoutSettled = true;
@@ -34227,12 +34328,13 @@ describe('inert initial private Login exchange through the concrete backend sess
             await expect(replayClose()).rejects.toThrow();
             expect(removalCalls).toBe(0);
           } else {
-            expect(
-              await Promise.race([
-                removalEntered.promise.then(() => 'removal-entered'),
-                outcome.then(() => 'returned'),
-              ])
-            ).toBe('removal-entered');
+            const removal = await Promise.race([
+              removalEntered.promise.then(() => ({ kind: 'removal-entered' as const })),
+              outcome,
+            ]);
+            expect(removal.kind, removal.kind === 'refused' ? String(removal.error) : undefined).toBe(
+              'removal-entered'
+            );
             if (!closeResult || closeSettlement?.disposition !== 'settled')
               throw new Error('Actual first close settlement evidence is unavailable.');
             const consumed = harnessRecords.readConsumedNanoHostHarnessResult(coreDb, closeResult);

@@ -1,4 +1,10 @@
 import type Database from 'better-sqlite3';
+import { settleCoreIdleJournal } from '../../runtime/core-journal-records.js';
+import {
+  executionJournalProcessWitness,
+  writeExecutionJournalIntent,
+} from '../../runtime/execution-journal.js';
+import type { ExecutionJournalIntent } from '../../runtime/execution-step-journal.js';
 import type { CoreDb } from '../db.js';
 
 type Row = Record<string, unknown>;
@@ -75,4 +81,17 @@ export function provePreparationRowAbsent(coreDb: CoreDb, workId: string): void 
     )
     .get(workId);
   if (row !== undefined) throw new Error('Unexpected durable preparation journal row.');
+}
+
+/** Records a prior idle Delete and its linked consumption to exercise retained readers. */
+export function recordPlacementIdleDelete(
+  coreDb: CoreDb,
+  intent: ExecutionJournalIntent,
+  fingerprint: string
+): void {
+  const witness = executionJournalProcessWitness();
+  coreDb.sqlite.transaction(() => {
+    writeExecutionJournalIntent(coreDb, intent, witness);
+    settleCoreIdleJournal(coreDb, intent, 'completed', fingerprint, witness);
+  })();
 }
