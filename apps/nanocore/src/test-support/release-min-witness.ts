@@ -20,6 +20,7 @@ import {
 } from '../runtime/nanohost-effect-identity.js';
 import {
   claimNanoHostIdleSandboxDrain,
+  markNanoHostHarnessOperationUnknown,
   restoreNanoHostSandboxAdmissionIfSafe,
 } from '../runtime/nanohost-harness.js';
 import {
@@ -33,17 +34,18 @@ import type { CoreDb } from '../storage/db.js';
 import { openCoreReadDb, openWorkspaceDb } from '../storage/db.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { currentAdmittedTestNanoHostOwner, readAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { queueTestPreparedHarnessOperation } from './execution-attempt.js';
 import type { recordTestNativeRuntimeTarget } from './native-environment.js';
 import { readAdmittedTestNanoHostRefusing } from './tail-port-a.js';
 
-/** Uses real journal and Native writers to show that only the qualified original closes ingress. */
+/** Uses the real journal and Native writers to test original-placement closure or refusal. */
 export async function expectOriginalPlacementClosure(input: {
   readonly coreDb: CoreDb;
   readonly first: SchedulerExecutionAttemptRecord;
   readonly original: WorkerStorageBinding;
   readonly target: Awaited<ReturnType<typeof recordTestNativeRuntimeTarget>>;
   readonly localUserId: string;
-  readonly deleteResult: 'original' | 'foreign' | 'absent';
+  readonly outcome: 'original' | 'foreign' | 'absent' | 'unknown-close';
 }) {
   const { coreDb, first, original, localUserId, target } = input;
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
@@ -119,13 +121,16 @@ export async function expectOriginalPlacementClosure(input: {
     );
   const inspect = () => createNanoHostCoreReads(owner).readResident(sandboxBindingRef);
 
-  // The identical Native restore command must work before closure, but not after issuance.
-  await drain();
-  await restore();
-  expect(inspect()).toMatchObject({ state: 'ready', value: { drain: 'accepting' } });
-  await drain();
+  const unknownClose = input.outcome === 'unknown-close';
+  if (!unknownClose) {
+    // The identical Native restore command must work before closure, but not after issuance.
+    await drain();
+    await restore();
+    expect(inspect()).toMatchObject({ state: 'ready', value: { drain: 'accepting' } });
+    await drain();
+  }
 
-  const operation = 'sandbox.delete';
+  const operation = unknownClose ? 'bridge.close' : 'sandbox.delete';
   const requestId = createNanoHostEffectRequest(
     session,
     session.attemptId,
@@ -168,7 +173,7 @@ export async function expectOriginalPlacementClosure(input: {
     carriage: { operation, requestId, sequence: null, bindingRef: sandboxBindingRef },
     control: {
       definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-      kind: 'release',
+      kind: operation === 'bridge.close' ? 'inspect-cleanup' : 'release',
       target: {
         backendKind: 'openshell',
         targetId: session.runtimeTargetId,
@@ -221,6 +226,63 @@ export async function expectOriginalPlacementClosure(input: {
         sandboxBindingRef,
       }))!
     );
+  if (unknownClose) {
+    const integration = readAdmittedTestNanoHost(
+      coreDb,
+      (sqlite) =>
+        sqlite
+          .prepare(`SELECT sandbox_integration_binding_ref AS ref FROM sandbox_runtime_records
+            WHERE sandbox_runtime_id = ?`)
+          .get(placement.sandboxRuntimeId) as { ref: string } | undefined
+    );
+    if (!integration?.ref) throw new Error('The original Sandbox has no admitted Harness route.');
+    const body = {
+      agentSessionId: binding.agentSessionId,
+      agentSessionRuntimeBindingId: binding.agentSessionRuntimeBindingId,
+    };
+    await queueTestPreparedHarnessOperation(
+      coreDb,
+      {
+        harnessInstanceId: binding.harnessInstanceId,
+        operation: 'session.close',
+        body,
+        timestamp: claimedAt,
+      },
+      owner.harnessTurnLifecycle
+    );
+    const close = await owner.harnessTurnLifecycle.dispatch({
+      sandboxIntegrationBindingRef: integration.ref,
+      now: () => new Date().toISOString(),
+    });
+    if (!close) throw new Error('Expected the original idle Harness close.');
+    expect(close).toMatchObject({ operation: 'session.close', body });
+    await markNanoHostHarnessOperationUnknown(owner, {
+      harnessBindingRef: binding.harnessBindingRef,
+      operationId: close.operationId,
+      timestamp: new Date().toISOString(),
+    });
+    const assertUnknownClose = () => {
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite
+            .prepare(`SELECT operation, operation_state AS state, result_json AS result,
+              active_turn_count AS activeTurns FROM harness_instance_records
+              WHERE harness_instance_id = ? AND operation_id = ?`)
+            .get(binding.harnessInstanceId, close.operationId)
+        )
+      ).toEqual({ operation: 'session.close', state: 'unknown', result: null, activeTurns: 0 });
+    };
+    assertUnknownClose();
+    // The original writer drained this resident, but the same Epoch does not prove absence.
+    await expect(
+      admit(intent),
+      'same-Epoch idle-intent must refuse the unknown close'
+    ).rejects.toThrow('Core idle cleanup resident is stale or has live work.');
+    expect(
+      readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)
+    ).toBeNull();
+    return { sandboxBindingRef, placement, assertUnknownClose };
+  }
   const admitted = await admit(intent);
   expect(admitted.carriage.placementRetirement).toMatchObject({
     version: 1,
@@ -250,13 +312,13 @@ export async function expectOriginalPlacementClosure(input: {
   expect(readAbsence).toThrow(
     'Placement writer absence requires the exact consumed physical Delete.'
   );
-  if (input.deleteResult === 'absent') return { sandboxBindingRef, placement };
+  if (input.outcome === 'absent') return { sandboxBindingRef, placement };
   // The modeled external result enters the real Core consumption owner. The logical address is
   // a valid historical ACK shape, but cannot prove this physical writer gone.
   const result = {
     state: 'deleted',
     sandboxId:
-      input.deleteResult === 'foreign'
+      input.outcome === 'foreign'
         ? nanoHostSandboxIdFromBackendSessionId(session.backendSessionId)
         : placement.providerAddress,
   };
@@ -274,7 +336,7 @@ export async function expectOriginalPlacementClosure(input: {
     }),
     processWitness: executionJournalProcessWitness(),
   });
-  if (input.deleteResult === 'foreign') {
+  if (input.outcome === 'foreign') {
     expect(readAbsence).toThrow(
       'Placement writer absence requires the exact consumed physical Delete.'
     );

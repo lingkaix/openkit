@@ -4537,15 +4537,17 @@ export function reserveCoreIdleCleanupInDb(
     (refusal && (originalDrain?.state !== 'ready' || !originalDrain.value?.refusalDrained)) ||
     live ||
     (!refusal &&
+      // The qualified predecessor cannot produce another effect. Its unknown outcome stays unknown.
       native
         .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ?
         AND (h.schema_version <> 1 OR h.active_turn_count <> 0
-          OR h.operation_state NOT IN ('idle', 'settled')
+          OR (h.operation_state NOT IN ('idle', 'settled')
+            AND NOT (? = 1 AND h.operation_state = 'unknown'))
           OR EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
             WHERE b.harness_instance_id = h.harness_instance_id
             AND (b.schema_version <> 1 OR b.current_turn_id IS NOT NULL
               OR b.current_attempt_id IS NOT NULL))) LIMIT 1`)
-        .get(resident.id))
+        .get(resident.id, fencedPredecessor ? 1 : 0))
   )
     throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
 

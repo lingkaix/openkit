@@ -3854,7 +3854,21 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       scenario === 'twice-fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
     if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery' || unmarkedEpochRecovery || twiceFenced) {
       const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
-      const { sandboxBindingRef, placement } = unmarkedEpochRecovery
+      let unknownClose: Awaited<ReturnType<typeof expectOriginalPlacementClosure>> | undefined;
+      if (scenario === 'unmarked fenced Epoch recovery') {
+        // Do not let the ordinary modeled peer auto-answer the one lost close.
+        const route = native.outside.integrationBindingRef;
+        native.outside.integrationBindingRef = undefined;
+        try {
+          unknownClose = await expectOriginalPlacementClosure({
+            coreDb, target, first, original: original!, localUserId, outcome: 'unknown-close',
+          });
+          expect(unknownClose.assertUnknownClose).toBeTypeOf('function');
+        } finally {
+          native.outside.integrationBindingRef = route;
+        }
+      }
+      const { sandboxBindingRef, placement } = unknownClose ?? (unmarkedEpochRecovery
         ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
             const owner = { sqlite };
             const original = readOriginalNanoHostPlacementForAttempt(owner, getWorkerBackendSession(owner, first.attemptId)!, 'held');
@@ -3863,8 +3877,8 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
           })
         : await expectOriginalPlacementClosure({
             coreDb, target, first, original: original!, localUserId,
-            deleteResult: scenario === 'permanent closure' ? 'original' : scenario === 'foreign Delete refusal' ? 'foreign' : 'absent',
-          });
+            outcome: scenario === 'permanent closure' ? 'original' : scenario === 'foreign Delete refusal' ? 'foreign' : 'absent',
+          }));
       if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal') return;
       const readAbsence = () => readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
         requireCorePlacementWriterAbsence(coreDb, { sqlite }, first.attemptId, sandboxBindingRef)
@@ -3927,6 +3941,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         expect(journalOwners.readExecutionJournalRoot(coreDb, closure!.ref.execution)).toMatchObject({ phase: 'closed', exclusionRefs: [] });
         expect(journalOwners.readExecutionJournalLinkedInspections(coreDb, closure!.ref)).toEqual([]);
         expect(native.effects.slice(before).filter(({ kind }) => kind === 'sandbox.delete' || kind === 'bridge.close')).toEqual([]);
+        unknownClose?.assertUnknownClose?.();
         expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
           storageRef: placement.storageRef, attachmentGeneration: placement.writerGeneration,
           state: 'idle', revision: original!.revision + 1, currentSandboxBindingRef: null,
