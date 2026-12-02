@@ -8344,6 +8344,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       const backend = (runtime.turnExecutor as unknown as { backend: WorkerGovernanceBackend })
         .backend;
+      // Keep the original AgentSession so the new Turn rechecks the resident without retirement.
       const incoming = await completeNanoHostPackage({
         snapshotId: 'snapshot_release_resident_incoming',
         agentSetup,
@@ -8352,7 +8353,6 @@ describe('createConfiguredTurnExecutor', () => {
           ...original.pkg.scope,
           requestId: testEntityId('tu', 'request_release_resident_next').slice(3),
           turnId: testEntityId('tu', 'release_resident_next'),
-          agentSessionId: testEntityId('as', 'release_resident_next'),
         },
       });
       await authorizeNanoHostPackage(coreDb, incoming);
