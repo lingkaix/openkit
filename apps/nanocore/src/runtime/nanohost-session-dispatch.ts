@@ -59,6 +59,7 @@ import {
   type ReadDecision,
   readEffectFact,
 } from './effect-read-decision.js';
+import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
@@ -1254,6 +1255,15 @@ export function createNanoHostSessionDispatch(
         storage.attachmentGeneration !== placement.writerGeneration
       )
         return invalidPlacement(409, 'NanoHost original storage binding is invalid.');
+      if (firstWrite) {
+        // This original Core stop remains authoritative even for a queued command with a live Native reservation.
+        const ingress = readEffectFact(() =>
+          requireSchedulerExecutionAttempt(runtimeTarget.coreDb, placement.createAttemptId)
+        );
+        if (ingress.kind !== 'valid') return ingress;
+        if (ingress.value.backendId !== 'nanohost' || ingress.value.phase !== 'open')
+          return invalidPlacement(409, 'NanoHost original Create ingress is closed.');
+      }
       return { kind: 'valid', value: deadline };
     }
     if (operation === 'sandbox.delete' && placement.providerNativeId === null)

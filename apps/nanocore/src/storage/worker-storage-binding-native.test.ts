@@ -53,6 +53,7 @@ import {
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
@@ -60,6 +61,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './db.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import {
   type ControlWorkerStorageInput,
@@ -262,7 +264,7 @@ function placementFor(createAttemptId: string): WorkerStoragePlacementInput {
 }
 
 /** Provisions real Core, Workspace and NanoHost acknowledgements and a pending original attempt. */
-async function admittedPlacementFixture() {
+async function admittedPlacementFixture(deployment?: 'b7-preserved' | 'b7-disjoint') {
   const root = mkdtempSync(join(tmpdir(), 'openkit-a4-placement-'));
   const coreDb = openCoreDb(root);
   onTestFinished(async () => {
@@ -274,23 +276,36 @@ async function admittedPlacementFixture() {
   const admitted = await openAdmittedTestNanoHost(coreDb);
   const path = serverStoragePath(root, 'nanohost');
   const now = '2026-11-20T00:00:00.000Z';
-  const targetId = 'fixture-a4-target';
-  const sqlite = new Database(path, { fileMustExist: true });
-  try {
-    sqlite
-      .prepare(`INSERT INTO nanohost_runtime_targets (
-      target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-      ready, fresh_empty, physical_epoch, observed_at, slot_count
-    ) VALUES (?, ?, 'fixture-a4-deployment', 1, 1, 1, 1, ?, ?, 1)`)
-      .run(targetId, testEntityId('host', 'a4-host'), testEntityId('hepoch', 'a4-origin'), now);
-  } finally {
-    sqlite.close();
+  const targetId = deployment ?? 'fixture-a4-target';
+  const deploymentId = deployment
+    ? readDataRootLayoutMarker(root).deploymentId
+    : 'fixture-a4-deployment';
+  const identityId = testEntityId('host', deployment ?? 'a4-host');
+  const physicalEpoch = testEntityId('hepoch', deployment ?? 'a4-origin');
+  if (deployment) {
+    await recordTestNativeRuntimeTarget(coreDb, targetId, {
+      deploymentId,
+      identityId,
+      physicalEpoch,
+    });
+  } else {
+    const sqlite = new Database(path, { fileMustExist: true });
+    try {
+      sqlite
+        .prepare(`INSERT INTO nanohost_runtime_targets (
+        target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+        ready, fresh_empty, physical_epoch, observed_at, slot_count
+      ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`)
+        .run(targetId, identityId, deploymentId, physicalEpoch, now);
+    } finally {
+      sqlite.close();
+    }
   }
-  const storageRef = testEntityId('wst', 'a4-storage');
+  const storageRef = testEntityId('wst', deployment ?? 'a4-storage');
   const facts = {
     kind: 'create-and-reserve' as const,
     agentSessionId: testEntityId('as', 'a4-session'),
-    deploymentId: 'fixture-a4-deployment',
+    deploymentId,
     expectedRevision: 1,
     layout: {
       family: 'openkit-worker',
@@ -340,7 +355,15 @@ async function admittedPlacementFixture() {
   const command = {
     ...facts,
     authorizedContributorRefs: [contributor.contributorRef],
-    placement: placementFor(attempt.attemptId),
+    placement: {
+      ...placementFor(attempt.attemptId),
+      target: {
+        deploymentId,
+        identityId,
+        connectionGeneration: 1,
+        originHostEpochId: physicalEpoch,
+      },
+    },
   };
   const write = (
     input: Parameters<typeof admitted.value.owner.writeStorageAttachment>[0] = command,
@@ -356,7 +379,7 @@ async function admittedPlacementFixture() {
               .prepare(
                 'SELECT 1 FROM nanohost_runtime_targets WHERE target_id = ? AND ready = 1 AND physical_epoch = ?'
               )
-              .get(targetId, testEntityId('hepoch', 'a4-origin'))
+              .get(targetId, physicalEpoch)
           )),
     });
   const targetReader = new Database(path, { fileMustExist: true, readonly: true });
@@ -2852,6 +2875,69 @@ it('A4.1 keeps same-configuration associations distinct without reserving anothe
   } finally {
     independent.close();
   }
+});
+
+/** The storage part of the B7 exit uses a new deployment and never frees the original claim. */
+it('B7 refuses release and purge of the held original while a disjoint deployment reserves storage', async () => {
+  const f = await admittedPlacementFixture('b7-preserved');
+  const reserved = await f.write();
+  const original = await f.write({
+    kind: 'mark-unknown',
+    storageRef: f.storageRef,
+    expectedRevision: reserved.revision,
+    attachmentGeneration: reserved.attachmentGeneration,
+    now: f.command.now,
+  });
+  const snapshot = (owner: typeof f.admitted.value.owner) =>
+    owner.read((sqlite) => ({
+      binding: getWorkerStorageBinding({ sqlite }, { storageRef: f.storageRef }),
+      claim: getWorkerStoragePlacement({ sqlite }, { createAttemptId: f.attempt.attemptId }),
+    }));
+  const before = snapshot(f.admitted.value.owner);
+  expect(before).toMatchObject({
+    state: 'ready',
+    value: {
+      binding: original,
+      claim: { storageRef: f.storageRef, releaseProofRef: null },
+    },
+  });
+  await expect(
+    f.write({
+      kind: 'release',
+      storageRef: f.storageRef,
+      expectedRevision: original.revision,
+      attachmentGeneration: original.attachmentGeneration,
+      cleanupProved: true,
+      sandboxBindingRef: original.currentSandboxBindingRef,
+      now: f.command.now,
+    })
+  ).rejects.toMatchObject({
+    code: 'storage_fenced',
+    message: 'Worker storage original placement requires qualified release proof.',
+  });
+  await expect(
+    f.admitted.value.owner.reserveStoragePurge(
+      {
+        kind: 'purge-pending',
+        storageRef: f.storageRef,
+        expectedRevision: original.revision,
+        schedulerRows: workerStorageSchedulerRows(f.coreDb, f.storageRef, f.command.workspaceId),
+        now: f.command.now,
+      },
+      () => true
+    )
+  ).rejects.toMatchObject({ code: 'purge_blocked' });
+  expect(snapshot(f.admitted.value.owner)).toEqual(before);
+
+  const disjoint = await admittedPlacementFixture('b7-disjoint');
+  const replacement = await disjoint.write();
+  expect(replacement).toMatchObject({ state: 'reserved', attachmentGeneration: 1 });
+  expect(replacement.deploymentId).not.toBe(original.deploymentId);
+  expect(replacement.storageRef).not.toBe(original.storageRef);
+  expect(replacement.targets[0]?.volumeRef).not.toBe(original.targets[0]?.volumeRef);
+  await shutdownControlStoreWorkerClient();
+  const reopened = await f.reopen();
+  expect(snapshot(reopened.value.owner)).toEqual(before);
 });
 
 /** Fresh successor readiness cannot free the original target slot while its unknown claim remains held. */
