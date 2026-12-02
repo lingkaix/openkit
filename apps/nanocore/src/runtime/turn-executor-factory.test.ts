@@ -14889,7 +14889,16 @@ describe('createConfiguredTurnExecutor', () => {
           },
         })
       );
-      await harnessRecords.fenceNanoHostSandboxRuntime(owner.value.owner, { sandboxBindingRef, timestamp });
+      await expect(runtime.cleanupBackendSession(identity)).rejects.toThrow(
+        'NanoHost unknown cleanup fence is contradictory.'
+      );
+      expect(effect).not.toHaveBeenCalled();
+      expect(expectResultOnly).not.toHaveBeenCalled();
+
+      await harnessRecords.fenceNanoHostSandboxRuntime(owner.value.owner, {
+        sandboxBindingRef,
+        timestamp,
+      });
       await nativeAttemptOwners.closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
         attemptId,
         cause: 'worker-final-phase',
