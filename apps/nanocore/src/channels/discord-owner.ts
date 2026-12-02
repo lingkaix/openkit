@@ -173,6 +173,8 @@ function refusalReply(code: string): string {
       return 'Pairing challenge unavailable. Start pairing in OpenKit.';
     case 'channel_binding_conflict':
       return 'An active binding exists. Revoke it in OpenKit before pairing again.';
+    case 'channel_reservation_interrupted':
+      return 'This interaction stopped before OpenKit could handle it. Start a new interaction if needed.';
     default:
       return `OpenKit refused this input: ${code}. Inspect the request in OpenKit.`;
   }
@@ -533,7 +535,6 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
     envelope: ChannelInboundEnvelope,
     externalAccountId: string
   ): Promise<string> {
-    if (handling.has(envelope.requestId)) return unknownReply;
     try {
       if (original.state === 'settled') {
         if (
@@ -584,16 +585,51 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
     const kernelReadiness = kernel.status();
     if (kernelReadiness.state !== 'ready') requireChannelStorage(kernelReadiness);
     const envelope = discordInteractionEnvelope(options.deploymentId, eventId, input.payloadDigest);
+    const alreadyHandling = handling.has(envelope.requestId);
+    if (!alreadyHandling) handling.add(envelope.requestId);
+    try {
+      return await handleCommand(command, envelope, alreadyHandling);
+    } finally {
+      if (!alreadyHandling) handling.delete(envelope.requestId);
+    }
+  }
+
+  /** A live original owns the posting slot from local staging through settlement. */
+  async function handleCommand(
+    command: Extract<
+      ReturnType<typeof readVerifiedDiscordCommand>,
+      { state: 'command' }
+    >['command'],
+    envelope: ChannelInboundEnvelope,
+    alreadyHandling: boolean
+  ): Promise<DiscordReply> {
+    const externalAccountId = command.user.id;
+    const subcommand = command.data.options[0]!;
+    const conflictReply = 'Interaction identity conflict. Inspect the request in OpenKit.';
     let admission: Awaited<ReturnType<typeof reserveDiscordInteraction>>;
     try {
-      const staged = requireChannelStorage(await storage.stageEnvelope(envelope, command.user.id));
+      const staged = requireChannelStorage(
+        await storage.stageEnvelope(envelope, externalAccountId)
+      );
+      if (staged === 'conflict') return reply(conflictReply);
+      if (alreadyHandling) return reply(unknownReply);
       admission = await reserveDiscordInteraction(kernel, envelope, staged);
+      if (admission.state === 'absent') {
+        const proof = requireChannelStorage(storage.readInboundProof(envelope, null));
+        // A retained origin or receipt contradicts a pre-reservation interruption.
+        if (!proof || proof.receiptDigest !== null) return reply(unknownReply);
+        const code = proof.refusalCode ?? 'channel_reservation_interrupted';
+        if (proof.refusalCode === null) {
+          // The original posting is quiescent. A duplicate can settle it without dispatch authority.
+          requireChannelStorage(await storage.settleRefusal({ envelope, origin: null, code }));
+        }
+        return reply(refusalReply(code));
+      }
     } catch {
-      // Both owners were ready before posting. A failed stage may have committed.
+      // An interruption can hide a commit in either owner.
       return reply(unknownReply);
     }
-    if (admission.state === 'conflict')
-      return reply('Interaction identity conflict. Inspect the request in OpenKit.');
+    if (admission.state === 'conflict') return reply(conflictReply);
     if (admission.state !== 'reserved-now') {
       return reply(
         admission.state === 'inspect-original'
@@ -603,9 +639,7 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
     }
 
     let posting = false;
-    handling.add(envelope.requestId);
     try {
-      const subcommand = command.data.options[0]!;
       const values = Object.create(null) as Record<string, string>;
       for (const option of subcommand.options) {
         if (Object.hasOwn(values, option.name))
@@ -613,7 +647,6 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
         values[option.name] = option.value;
       }
       const names = Object.keys(values).sort().join(',');
-      const externalAccountId = command.user.id;
       if (subcommand.name === 'pair') {
         if (names !== 'challenge') {
           return reply(await refuse(envelope, null, 'unsupported_pairing_input'));
@@ -727,8 +760,6 @@ function createCommunicationDiscordChannel(options: CommunicationDiscordChannelO
     } catch (error) {
       const code = definiteRefusalCode(error);
       return reply(!posting && code ? await refuse(envelope, null, code) : unknownReply);
-    } finally {
-      handling.delete(envelope.requestId);
     }
   }
 

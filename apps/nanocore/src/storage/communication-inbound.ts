@@ -53,16 +53,15 @@ export function discordInteractionEnvelope(
   return { ...occurrence, requestId: storageRequestId(occurrence), inputDigest };
 }
 
-/** Exposes only the original inspection lineage on duplicate delivery, never a new admission. */
+/** Exposes original reservation evidence, including proved absence, without reserving on inspection. */
 export async function reserveDiscordInteraction(
   kernel: Pick<ControlKernelStore, 'reserveChannelInbound' | 'inspectChannelInbound'>,
   envelope: ChannelInboundEnvelope,
-  admission: 'staged-now' | 'inspect-original' | 'conflict'
+  admission: 'staged-now' | 'inspect-original'
 ): Promise<
-  | { readonly state: 'reserved-now' | 'conflict' | 'unknown' }
+  | { readonly state: 'reserved-now' | 'conflict' | 'absent' | 'unknown' }
   | { readonly state: 'inspect-original'; readonly original: ChannelInboundState }
 > {
-  if (admission === 'conflict') return { state: 'conflict' };
   if (admission === 'staged-now') {
     const reserved = requireChannelStorage(await kernel.reserveChannelInbound(envelope));
     if (reserved.state !== 'inspect-original') return { state: reserved.state };
@@ -72,6 +71,9 @@ export async function reserveDiscordInteraction(
   const original = requireChannelStorage(
     await kernel.inspectChannelInbound({ deploymentId, sourceOwner, verb, occurrenceKey })
   );
+  if (original.state === 'absent') {
+    return { state: admission === 'inspect-original' ? 'absent' : 'unknown' };
+  }
   const originalEnvelope =
     original.state === 'reserved'
       ? original.envelope

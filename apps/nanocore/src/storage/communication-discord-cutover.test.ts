@@ -1005,6 +1005,7 @@ describe('communication owner Discord DM cutover', () => {
     );
     f.restart();
     expect(text(await f.replayWithFreshSignature(applied))).toContain('already handled');
+    vi.spyOn(f.kernel, 'inspectChannelInbound').mockResolvedValueOnce(ready({ state: 'unknown' }));
     expect(text(await f.replayWithFreshSignature(unresolved))).toContain('outcome is unknown');
     expect(
       f.sqlite
@@ -1036,7 +1037,39 @@ describe('communication owner Discord DM cutover', () => {
     expect(f.invoke).toHaveBeenCalledTimes(1);
   });
 
-  it('does not turn absent kernel evidence into a second reservation after a lost ACK', async () => {
+  it('releases the deletion hold after Core proves the interrupted reservation was absent', async () => {
+    const f = fixture({ fileBacked: true });
+    const administrator = { userId: alice, kind: 'local' } as const;
+    const selection = { kind: 'delete-account', externalAccountId } as const;
+    await f.pair(alice, '201');
+    const disclosure = await f.disclose('202');
+    const original = signedDm('203', 'deny', { ...target, disclosure });
+    vi.mocked(f.kernel.reserveChannelInbound).mockRejectedValueOnce(
+      new Error('Interrupted before the Core reservation')
+    );
+    expect(text(await f.send(original))).toContain('outcome is unknown');
+    expect(f.events.size).toBe(2);
+
+    f.restart();
+    await f.unbind(alice);
+    await expect(f.retain(administrator, randomUUID(), selection)).rejects.toMatchObject({
+      code: 'channel_retention_recovery_required',
+    });
+    f.loseRefusalAck();
+    expect(text(await f.replayWithFreshSignature(original))).toContain('outcome is unknown');
+    expect(await f.retain(administrator, randomUUID(), selection)).toMatchObject(
+      ready({ bindings: 1, redactedInbound: 3, heldInbound: 0 })
+    );
+    f.restart();
+    expect(text(await f.replayWithFreshSignature(original))).toContain(
+      'stopped before OpenKit could handle it'
+    );
+    expect(f.events.size).toBe(2);
+    expect(f.kernel.reserveChannelInbound).toHaveBeenCalledTimes(3);
+    expect(f.invoke).not.toHaveBeenCalled();
+  });
+
+  it('does not reserve again when Core cannot prove the original reservation was absent', async () => {
     const f = fixture();
     await f.pair(alice, '201');
     const disclosure = await f.disclose('202');
@@ -1047,9 +1080,41 @@ describe('communication owner Discord DM cutover', () => {
     expect(text(await f.send(original))).toContain('outcome is unknown');
     expect(f.kernel.reserveChannelInbound).toHaveBeenCalledTimes(3);
     f.restart();
+    vi.spyOn(f.kernel, 'inspectChannelInbound').mockResolvedValueOnce(ready({ state: 'unknown' }));
     expect(text(await f.send(original))).toContain('outcome is unknown');
     expect(f.kernel.reserveChannelInbound).toHaveBeenCalledTimes(3);
     expect(f.invoke).not.toHaveBeenCalled();
+  });
+
+  it('keeps the staged event open while the original can still reserve it in Core', async () => {
+    const f = fixture();
+    await f.pair(alice, '201');
+    const disclosure = await f.disclose('202');
+    const input = signedDm('203', 'deny', { ...target, disclosure });
+    const reserve = vi.mocked(f.kernel.reserveChannelInbound);
+    const reserveNormally = reserve.getMockImplementation()!;
+
+    const reserving = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    reserve.mockImplementationOnce(async (envelope) => {
+      reserving.resolve();
+      await release.promise;
+      return reserveNormally(envelope);
+    });
+    const original = f.send(input);
+    try {
+      await expect(Promise.race([reserving.promise, original])).resolves.toBeUndefined();
+      expect(text(await f.send(input))).toContain('outcome is unknown');
+      expect(
+        text(await f.send(signedDm('203', 'deny', { ...target, disclosure: 'changed' })))
+      ).toContain('identity conflict');
+    } finally {
+      release.resolve();
+    }
+    expect(text(await original)).toContain('accepted the response');
+    expect(text(await f.send(input))).toContain('already handled');
+    expect(reserve).toHaveBeenCalledTimes(3);
+    expect(f.invoke).toHaveBeenCalledTimes(1);
   });
 
   it('keeps an uncommitted local origin from invoking or replaying the effect', async () => {
