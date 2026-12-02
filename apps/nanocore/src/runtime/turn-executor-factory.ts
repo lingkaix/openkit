@@ -5451,8 +5451,29 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         eviction.sandboxBindingRef,
         replacementSelection
       );
-      if (selectedBinding.currentSandboxBindingRef === eviction.sandboxBindingRef)
+      if (selectedBinding.currentSandboxBindingRef === eviction.sandboxBindingRef) {
+        // Selection grants use of the association, not retirement of another Thread's held slot.
+        // A proved physically absent predecessor still uses the existing retirement owner.
+        if (
+          !eviction.physicalAbsent &&
+          this.readNanoHost(({ sqlite }) =>
+            sqlite
+              .prepare(`SELECT 1 FROM worker_storage_participants
+                WHERE storage_ref=? AND attachment_generation=? AND release_proof_ref IS NULL
+                AND (workspace_id<>? OR thread_id<>?) LIMIT 1`)
+              .get(
+                selectedBinding.storageRef,
+                selectedBinding.attachmentGeneration,
+                replacementSelection.workspaceId,
+                replacementSelection.threadId
+              )
+          )
+        )
+          throw new WorkerGovernanceCapacityUnavailableError(
+            'The selected resident association is held by another Thread.'
+          );
         authorizedReplacementBinding = selectedBinding;
+      }
     }
     // A completed handoff without a drain is already an inspectMaterializationCapacity outcome.
     // Refusal/crash here keeps that recoverable state; no physical cleanup has started.

@@ -4267,12 +4267,28 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       rollback.resolve();
       return writeRelease(post);
     }) : undefined;
+    const drain = scenario === 'idle eviction and reattachment'
+      ? vi.spyOn(harnessRecords, 'claimNanoHostIdleSandboxDrain')
+      : undefined;
+    if (drain) onTestFinished(() => { drain.mockRestore(); });
     const incoming = complete(workspaceA, threadA2);
     try {
       await Promise.race([
         firstInspection.promise,
         incoming.then(() => { throw new Error('Successor completed before Host detachment was inspected.'); }),
       ]);
+      if (drain) {
+        const originalSandbox = readOriginalRelease().claim!;
+        expect(drain).toHaveBeenCalledExactlyOnceWith(
+          coreDb,
+          expect.objectContaining({ sandboxRuntimeId: originalSandbox.sandboxRuntimeId }),
+          expect.anything()
+        );
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite.prepare('SELECT drain_state AS drainState FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
+            .get(originalSandbox.sandboxRuntimeId)
+        )).toEqual({ drainState: 'draining' });
+      }
       expect(volumes!.get(original!.storageRef)).toMatchObject({ attachment: null, bytes: originalBytes });
       expect(readProjectAStorage()).toContainEqual(original);
       expect(readOriginalRelease()).toMatchObject({
@@ -4284,6 +4300,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     try {
       if (probe) await Promise.race([rollback.promise, incoming]);
       await incoming;
+      if (drain) expect(drain).toHaveBeenCalledTimes(1);
     } finally {
       probe?.mockRestore();
     }
@@ -31909,7 +31926,8 @@ async function expectHeldLoginRetirement(
   coreDb: CoreDb,
   native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>>,
   storageRef: string,
-  request: () => Promise<unknown>
+  request: () => Promise<unknown>,
+  expectRefusal?: (pending: Promise<unknown>) => Promise<void>
 ): Promise<void> {
   const readResident = () =>
     readAdmittedTestNanoHost(coreDb, (sqlite) => {
@@ -31965,10 +31983,16 @@ async function expectHeldLoginRetirement(
   const commandStart = commands.mock.calls.length;
   const resultStart = results.mock.calls.length;
   try {
-    await expect(request()).rejects.toMatchObject({
-      code: 'storage_fenced',
-      message: 'A held Work Slot blocks the whole one-slot v0.2.0 target. Use v0.2.1 p1-b2 retirement, start a new Thread on an unheld target, or request an operator pre-stable deployment reset.',
-    });
+    if (expectRefusal) {
+      expect(before.sandbox).toMatchObject({ drain_state: 'accepting' });
+      await expectRefusal(request());
+      expect(native.effects.slice(effectStart)).toEqual([]);
+    } else {
+      await expect(request()).rejects.toMatchObject({
+        code: 'storage_fenced',
+        message: 'A held Work Slot blocks the whole one-slot v0.2.0 target. Use v0.2.1 p1-b2 retirement, start a new Thread on an unheld target, or request an operator pre-stable deployment reset.',
+      });
+    }
     expect(
       native.effects.slice(effectStart).filter(({ kind }) =>
         kind === 'sandbox.delete' || kind === 'bridge.close' || kind === 'sandbox.create'
@@ -35199,6 +35223,21 @@ it('fences same-account Login replacement until the actual shared survivor settl
     const manager = createRuntimeConfigManager({ dataRoot: coreDb.dataRoot });
     const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
     const enqueueCreate = dispatch.effect.bind(dispatch);
+    const hostId = testEntityId('host', 'shared-login-drain');
+    const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId: hostId });
+    expect(target.identityId).toBe(hostId);
+    await currentAdmittedTestNanoHostOwner(coreDb)!.enrollTransport({
+      kind: 'enroll',
+      actor: { kind: 'local', userId: ownerUserId },
+      record: {
+        tokenId: testEntityId('nhtok', 'shared-login-drain'),
+        tokenHash: `sha256:${'e'.repeat(64)}`,
+        ownerNanoHostIdentityId: hostId,
+        deploymentId: target.deploymentId,
+        responsibleServerAdminActorId: ownerUserId,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+    });
     native = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () => manager.current(),
       vaultBackend: () => vault.backend(),
@@ -35216,7 +35255,6 @@ it('fences same-account Login replacement until the actual shared survivor settl
       })
     );
     await manager.bindNativePolicyPublication(coreDb);
-    const target = await recordTestNativeRuntimeTarget(coreDb);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const address = server.address();
@@ -35530,15 +35568,36 @@ it('fences same-account Login replacement until the actual shared survivor settl
     };
     expect(attached.state).toBe('attached');
     expect(before.receipts.some((receipt) => receipt.receiptId === initialReceipt.receiptId)).toBe(true);
-    await expectHeldLoginRetirement(coreDb, f, oldStorage.storageRef, async () =>
-      start(await createAdmission(threadS.id, 'Establish independent survivor', {
-        kind: 'selected',
-        storageRef: oldStorage.storageRef,
-        expectedRevision: attached.revision,
-        purpose: 'work',
-        goalId: null,
-        taskId: null,
-      }))
+    const contender = await createAdmission(threadS.id, 'Establish independent survivor', {
+      kind: 'selected',
+      storageRef: oldStorage.storageRef,
+      expectedRevision: attached.revision,
+      purpose: 'work',
+      goalId: null,
+      taskId: null,
+    });
+    await expectHeldLoginRetirement(
+      coreDb,
+      f,
+      oldStorage.storageRef,
+      () => start(contender),
+      async (pending) => {
+        await expect(pending).rejects.toThrow('Native admission returned without its Turn.');
+        const job = dispatches.find(({ queue }) => queue === contender.queueEntryId);
+        if (!job?.claim) throw new Error('Expected the scheduler disposition for the blocked Login.');
+        const queued = { startedTurns: [], terminalResult: { status: 'queued', reason: 'backend-busy' } };
+        await expect(job.public).resolves.toMatchObject(queued);
+        await expect(job.claim).resolves.toMatchObject(queued);
+        expect(store.getTurnById(contender.turnId)).toMatchObject({ status: 'pending' });
+        expect(attemptActionOwners.listQueuedSchedulerAdmissionEntries(coreDb)).toContainEqual(
+          expect.objectContaining({ queueEntryId: contender.queueEntryId, turnId: contender.turnId })
+        );
+        expect(attempts.listSchedulerExecutionAttemptsByTurnId(coreDb, contender.turnId))
+          .toMatchObject([{
+            phase: 'closed', disposition: 'not_accepted', terminalCause: 'backend-busy',
+            operationId: null, deadline: null,
+          }]);
+      }
     );
     expect({ affinity: privateLogin(threadA.id), oauthCalls,
       uses: listVaultUseRecords(db), receipts: listVaultInjectionReceipts(coreDb),
