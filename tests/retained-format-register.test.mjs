@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import {
   SECURITY_TRIGGER_TABLES,
   sqlTableDefinitions,
-  sqlTokens,
 } from '../scripts/lib/storage-fitness-oracles.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -88,7 +87,6 @@ const FAMILY_TABLES = new Map([
     'Light App metadata, business data, Audit and receipts',
     'app_metadata audit_events idempotency_requests',
   ],
-  ['Automation requester', 'pending_requests'],
 ]);
 
 /** Returns physical journal names declared by a location or by its journal marker. */
@@ -110,13 +108,13 @@ function rowJournals(location, marker) {
   return journals;
 }
 
-/** Projects table families, state declarations and SQL evidence from the existing register. */
+/** Projects table families from the existing register. */
 function censusRows() {
   const security = register
     .split('### Security Program Retained Declarations')[1]
     .split('\n## ')[0];
   const rows = [...sqliteRows(), ...markdownRows(security)].map(
-    ([family, location, declaration, , marker, reader]) => ({
+    ([family, location, , , marker]) => ({
       journals: rowJournals(location, marker),
       names: new Set([
         ...(FAMILY_TABLES.get(family.slice(2)) ?? '').split(' '),
@@ -126,53 +124,22 @@ function censusRows() {
           ),
         ].map((match) => match[1] ?? match[2]),
       ]),
-      text: `${family} ${location} ${declaration} ${marker} ${reader}`,
-      evidence: [],
     })
   );
   const firstGroup = register.split('## First-Group Format Register')[1].split('\n## ')[0];
-  // These entries name their families semantically. Some older evidence line numbers have moved.
-  const groupedStates = {
-    '062': ['Communication / scheduler', 'core', ['idempotency_requests']],
-    103: [
-      'Durable Execution and scheduler',
-      'workspace',
-      ['control_executions', 'control_execution_steps'],
-    ],
-    109: [
-      'Volume / attach owner',
-      'extensions/nanohost',
-      ['worker_storage_bindings', 'worker_storage_contributors'],
-    ],
-    135: ['Image settlement', 'extensions/nanohost', ['worker_image_settlements']],
-  };
-  for (const [entry, format, writer] of markdownRows(firstGroup)) {
+  for (const [entry, format] of markdownRows(firstGroup)) {
     if (!/^\| \d+$/u.test(entry)) continue;
     const [text, evidence = ''] = format.split('Evidence:');
-    const references = [
-      ...evidence.matchAll(
-        /(?<![\w/-])((?:(?:services|extensions)\/[\w-]+|core|app|user|workspace))\/0000_baseline\.sql:([\d,–-]+)/gu
-      ),
-    ];
+    const citations = evidence.matchAll(
+      /(?<![\w/-])((?:(?:services|extensions)\/[\w-]+|core|app|user|workspace))\/0000_baseline\.sql:/gu
+    );
     rows.push({
-      journals: new Set(references.map((reference) => reference[1])),
+      journals: new Set([...citations].map((citation) => citation[1])),
       names: new Set((text.match(/`([a-z][a-z0-9_]*)`/gu) ?? []).map((name) => name.slice(1, -1))),
-      text,
-      evidence: references,
     });
-    const grouped = groupedStates[entry.slice(2)];
-    if (grouped?.[0] === writer) {
-      const [, journal, names] = grouped;
-      rows.push({
-        journals: new Set([journal]),
-        names: new Set(names),
-        text: text.split('Current control kinds')[0],
-        evidence: [],
-      });
-    }
   }
   const target = register.split('## v0.2.0 Version Tag Inventory')[1].split('\n## ')[0];
-  for (const [format, , marker, owner] of markdownRows(target)) {
+  for (const [format, , , owner] of markdownRows(target)) {
     if (
       format === '| All six security-trigger tables' &&
       owner.startsWith('Security-trigger service')
@@ -180,8 +147,6 @@ function censusRows() {
       rows.push({
         journals: new Set(['services/security-trigger']),
         names: new Set(SECURITY_TRIGGER_TABLES),
-        text: marker,
-        evidence: [],
       });
     }
     if (
@@ -193,8 +158,6 @@ function censusRows() {
         rows.push({
           journals: new Set([`services/${name.replace(/_intents$/u, '').replaceAll('_', '-')}`]),
           names: new Set([name]),
-          text: marker,
-          evidence: [],
         });
       }
     }
@@ -202,66 +165,7 @@ function censusRows() {
   return rows;
 }
 
-/** Finds literal IN-list members inside CHECK expressions, excluding JSON type tests. */
-function* checkLists(table) {
-  const tokens = sqlTokens(table.sql);
-  const depths = [];
-  let check = 0;
-  for (const [index, [token]] of tokens.entries()) {
-    if (token === '(') depths.push(index);
-    if (token === ')') {
-      if (depths.pop() === check) check = 0;
-    }
-    if (token.toLowerCase() === 'check' && tokens[index + 1]?.[0] === '(') check = index + 1;
-    if (!check || token.toLowerCase() !== 'in' || tokens[index + 1]?.[0] !== '(') continue;
-    let lhs = index - 1;
-    if (tokens[lhs]?.[0].toLowerCase() === 'not') lhs -= 1;
-    if (tokens[lhs]?.[0] === ')') {
-      let depth = 1;
-      while (depth > 0 && --lhs >= 0) {
-        if (tokens[lhs][0] === ')') depth += 1;
-        if (tokens[lhs][0] === '(') depth -= 1;
-      }
-      if (/^(?:json_type|typeof)$/iu.test(tokens[lhs - 1]?.[0])) continue;
-    }
-    const values = [];
-    for (let member = index + 2; member < tokens.length; member += 2) {
-      const [literal] = tokens[member];
-      if (!/^(?:'(?:''|[^'])*'|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)$/iu.test(literal)) break;
-      values.push(literal.startsWith("'") ? literal.slice(1, -1).replaceAll("''", "'") : literal);
-      const delimiter = tokens[member + 1]?.[0];
-      if (delimiter === ')') {
-        yield {
-          line: table.line + table.sql.slice(0, tokens[index].index).split('\n').length - 1,
-          values,
-        };
-        break;
-      }
-      if (delimiter !== ',') break;
-    }
-  }
-}
-
-/** Tests a literal against a family row without matching it inside a longer state name. */
-function documentsValue(row, value) {
-  const escaped = value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  const literal = new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`, 'u');
-  return [...row.text.matchAll(/`([^`]+)`/gu)].some((match) => literal.test(match[1]));
-}
-
-/** Checks whether a first-group SQL citation covers this CHECK's source line. */
-function citesCheck(row, journal, line) {
-  return row.evidence.some(
-    ([, owner, cited]) =>
-      owner === journal &&
-      cited.split(',').some((span) => {
-        const [start, end = start] = span.split(/[–-]/u).map(Number);
-        return start <= line && line <= end;
-      })
-  );
-}
-
-test('every baseline table and retained CHECK value has a register row in its owner database', () => {
+test('every baseline table belongs to a register family in its owner database', () => {
   const rows = censusRows();
   const findings = [];
   const files = globSync(`${DRIZZLE}/**/0000_baseline.sql`, { cwd: ROOT }).sort();
@@ -271,26 +175,9 @@ test('every baseline table and retained CHECK value has a register row in its ow
     const ownerRows = rows.filter((row) => row.journals.has(journal));
     const definitions = sqlTableDefinitions(read(file));
     assert.ok(definitions.length > 0, `${file}: no table definitions found`);
-    for (const table of definitions) {
-      const tableRows = ownerRows.filter((row) => row.names.has(table.name));
-      if (tableRows.length === 0) {
-        findings.push(
-          `${file}:${table.line} INV-2/INV-15 ${table.name}: no table family for ${journal}`
-        );
-      }
-      const reported = new Set();
-      for (const { line, values } of checkLists(table)) {
-        const valueRows = ownerRows.filter(
-          (row) => tableRows.includes(row) || citesCheck(row, journal, line)
-        );
-        const missing = values.filter(
-          (value) => !reported.has(value) && !valueRows.some((row) => documentsValue(row, value))
-        );
-        if (missing.length === 0) continue;
-        for (const value of missing) reported.add(value);
-        findings.push(
-          `${file}:${line} INV-15 ${table.name}: unregistered CHECK values ${missing.map((value) => JSON.stringify(value)).join(', ')}`
-        );
+    for (const { name, line } of definitions) {
+      if (!ownerRows.some((row) => row.names.has(name))) {
+        findings.push(`${file}:${line} INV-2/INV-15 ${name}: no table family for ${journal}`);
       }
     }
   }

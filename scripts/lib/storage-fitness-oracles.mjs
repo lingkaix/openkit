@@ -826,10 +826,10 @@ function locateSql(files, needle) {
 }
 
 /** Reads SQLite tokens with source offsets and skips comments. */
-export function sqlTokens(sql) {
+function sqlTokens(sql) {
   return [
     ...sql.matchAll(
-      /--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?|\w+|[^\s]/giu
+      /--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|\w+|[^\s]/gu
     ),
   ].filter(([token]) => !token.startsWith('--') && !token.startsWith('/*'));
 }
@@ -851,9 +851,7 @@ export function sqlTableDefinitions(sql) {
     let name = identifier;
     if (quote === '[') name = identifier.slice(1, -1);
     if (/^['"`]$/u.test(quote)) name = identifier.slice(1, -1).replaceAll(quote.repeat(2), quote);
-    const start = tokens[index].index;
-    const end = tokens.find((item, position) => position > cursor && item[0] === ';')?.index;
-    tables.push({ name, line: lineNumber(sql, start), sql: sql.slice(start, end) });
+    tables.push({ name, line: lineNumber(sql, tokens[index].index) });
   }
   return tables;
 }
