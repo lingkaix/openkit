@@ -4090,6 +4090,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       if (scenario === 'invalid purged storage proof') {
         // Damage only the lawful proof after positive-generation Host purge and Native settlement.
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+          // RAW-SQL(corruption): invalidate a settled purge timestamp; the product writer emits a valid timestamp.
           const changed = sqlite.prepare(`UPDATE worker_storage_bindings SET purged_at='invalid'
             WHERE storage_ref=? AND revision=? AND state='purged'`).run(purged!.storageRef, purged!.revision);
           expect(changed.changes).toBe(1);
@@ -4204,7 +4205,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       firstRelease = post;
       releasePosts++;
       const before = readOriginalRelease();
-      // Fail the last write, after both proof updates have run, without changing either decision.
+      // RAW-SQL(corruption): suppress the final CAS after both proof updates; the product writer has no partial-write path.
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`CREATE TRIGGER abort_covering_release
         BEFORE UPDATE OF state ON worker_storage_bindings WHEN NEW.state='idle' AND OLD.state='attached'
         BEGIN SELECT RAISE(IGNORE); END;`));
