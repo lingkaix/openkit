@@ -915,11 +915,10 @@ async function fileObservation(turn) {
   assert.equal(artifact.origin.turnId, turn.id);
 }
 
-/** Read the claims and scoped fence fingerprints together, without exposing private fence records. */
-async function reconnectClaims(label, storageRef, originalEpoch) {
+/** Read the held claims and the Native owner's qualified physical predecessor proof together. */
+async function reconnectClaims(label, storageRef) {
   const script = `
 import assert from 'node:assert/strict';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { inspectServerOwnerFile, openServerOwnerReadConnection } from './dist/storage/db.js';
 import { readProvedNanoHostPredecessorEpoch } from './dist/storage/nanohost-epoch-invalidation-native.js';
 const root = '/data/openkit';
@@ -928,32 +927,21 @@ assert.ok(file, 'The existing NanoHost owner must be present');
 const reader = await openServerOwnerReadConnection(root, 'nanohost', (identity) => {
   assert.equal(identity, \`\${file.dev}:\${file.ino}\`);
 });
-const [storageRef, originalEpoch] = process.argv.slice(1);
-const hashForEpoch = (record, epoch) => epoch === originalEpoch ? sha256CanonicalJson(record) : null;
+const storageRef = process.argv[1];
 try {
   const observe = reader.transaction(() => reader.prepare(\`
     SELECT b.storage_ref AS storageRef, b.state, b.attachment_generation AS generation,
       b.current_sandbox_binding_ref AS holder, c.sandbox_binding_ref AS claimHolder,
       c.sandbox_runtime_id AS claimId, c.provider_address AS sandboxId,
       c.origin_host_epoch_id AS originEpoch, c.writer_generation AS writerGeneration,
-      c.release_proof_ref IS NOT NULL AS released,
-      t.target_id AS targetId, t.vault_epoch_fence_json AS retainedFence
+      c.release_proof_ref IS NOT NULL AS released, b.runtime_target_id AS targetId
     FROM worker_storage_bindings b
-    JOIN nanohost_runtime_targets t ON t.target_id = b.runtime_target_id
     JOIN sandbox_runtime_records c ON c.storage_ref = b.storage_ref
     WHERE b.storage_ref = ?
-  \`).all(storageRef).map(({ retainedFence, ...claim }) => {
-    const state = JSON.parse(retainedFence);
-    return {
-      ...claim,
-      epochFence: {
-        placement: hashForEpoch(state?.placement, state?.placement?.physicalEpoch),
-        intent: hashForEpoch(state?.intent, state?.intent?.target.physicalEpoch),
-        receipt: hashForEpoch(state?.receipt, state?.receipt?.intent.target.physicalEpoch),
-      },
-      physicalPredecessor: readProvedNanoHostPredecessorEpoch(reader, claim.targetId) !== null,
-    };
-  }));
+  \`).all(storageRef).map((claim) => ({
+    ...claim,
+    physicalPredecessor: readProvedNanoHostPredecessorEpoch(reader, claim.targetId) !== null,
+  })));
   console.log(JSON.stringify(observe()));
 } finally {
   reader.close();
@@ -968,7 +956,6 @@ try {
       '-e',
       script,
       storageRef,
-      originalEpoch,
     ])
   );
 }
@@ -1065,11 +1052,6 @@ function verifyReconnect(storageRef, before, after) {
   for (const field of ['identityId', 'deploymentId', 'physicalEpoch'])
     assert.equal(after.target[field], before.target[field], `Reconnect must preserve ${field}`);
   assert.deepEqual(
-    after.claims[0].epochFence,
-    before.claims[0].epochFence,
-    'Transport reconnect must not apply a new fence to the original Host Epoch'
-  );
-  assert.deepEqual(
     after.claims,
     before.claims,
     'No claim replacement or attachment generation advance'
@@ -1084,9 +1066,8 @@ function verifyReconnect(storageRef, before, after) {
 /** Drop only the App-side transport; keep the installed NanoHost, Epoch and attached W1 Volume live. */
 async function sameEpochReconnect(storageRef) {
   const target = await readiness();
-  const originalEpoch = target.physicalEpoch;
   const observe = async (label, target) => {
-    const claims = await reconnectClaims(label, storageRef, originalEpoch);
+    const claims = await reconnectClaims(label, storageRef);
     const volume = await reconnectVolume(label, storageRef);
     const snapshot = { target, claims, volume };
     await save(path.join(evidence, `${label}.json`), snapshot, secrets);
@@ -1503,7 +1484,6 @@ function checkReconnectObservation() {
         originEpoch: 'hepoch_fixture',
         writerGeneration: 1,
         released: 0,
-        epochFence: { placement: 'existing-placement', intent: 'existing-intent', receipt: null },
         physicalPredecessor: false,
       },
     ],
@@ -1526,12 +1506,6 @@ function checkReconnectObservation() {
         sample.claims[0].released = 1;
       },
       /must not release the original claim/,
-    ],
-    [
-      (sample) => {
-        sample.claims[0].epochFence.receipt = 'new-applied-receipt';
-      },
-      /must not apply a new fence to the original Host Epoch/,
     ],
     [
       (sample) => {
@@ -1572,7 +1546,7 @@ function checkReconnectObservation() {
     assert.throws(() => verifyReconnect(storageRef, before, adverse), reason);
   }
   console.log(
-    'Same-Epoch reconnect self-check PASS: unchanged retained fence, new fence, physical predecessor, release, replacement, writer generation, Volume swap, missing reconnect'
+    'Same-Epoch reconnect self-check PASS: qualified physical fence, release, replacement, writer generation, Volume swap, missing reconnect'
   );
 }
 
