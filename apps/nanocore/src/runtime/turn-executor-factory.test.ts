@@ -122,6 +122,7 @@ import {
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostRecoveryRelease,
   inspectCoreNanoHostTerminalRelease,
+  requireCorePlacementWriterAbsence,
 } from '../storage/core-journal-native.js';
 import {
   openAdmittedWorkspaceReadDb,
@@ -3563,7 +3564,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'workspace completion', 'workspace completion with a second ref'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'workspace completion', 'workspace completion with a second ref'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3622,7 +3623,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
     nanoHostSessionDispatch: dispatch,
   });
   expect(target.slotCount).toBe(1);
-  const connected = Promise.withResolvers<object>();
+  let connected = Promise.withResolvers<object>();
   const server = createHttp2Server((incoming, response) => {
     connected.resolve(readNanoHostPhysicalConnectionContext(incoming)!);
     response.writeHead(204).end();
@@ -3631,21 +3632,28 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
   await once(server, 'listening');
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Test peer has no port.');
-  const client = connectHttp2(`http://127.0.0.1:${address.port}`);
-  const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
-  try {
+  const clients: ReturnType<typeof connectHttp2>[] = [];
+  const connectPeer = async (current: typeof target) => {
+    connected = Promise.withResolvers<object>();
+    const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+    clients.push(client);
     const stream = client.request({ ':method': 'POST', ':path': '/' });
     const ended = once(stream, 'end');
     stream.resume();
     stream.end();
-    const physical = await connected.promise;
+    const connection = await connected.promise;
     await ended;
-    authority.admit({ identityId: target.identityId, connectionGeneration: target.connectionGeneration, physicalConnection: physical });
-    await dispatch.readiness(physical, factoryLoginProviderReadiness(target.physicalEpoch), admittedReadinessTarget({ ...target, coreDb }));
+    authority.admit({ identityId: current.identityId, connectionGeneration: current.connectionGeneration, physicalConnection: connection });
+    await dispatch.readiness(connection, factoryLoginProviderReadiness(current.physicalEpoch), admittedReadinessTarget({ ...current, coreDb }));
+    return connection;
+  };
+  const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
+  try {
+    let physical = await connectPeer(target);
     const volumes = scenario === 'permanent closure' || scenario === 'foreign Delete refusal' ? undefined : new Map<string, ModeledRetainedVolume>();
     const firstInspection = Promise.withResolvers<void>();
     const resumeInspection = Promise.withResolvers<void>();
-    installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate, volumes, async () => {
+    installFactoryLoginCreatePeer(dispatch, () => physical, enqueueCreate, volumes, async () => {
       if (scenario !== 'idle eviction and reattachment' && scenario !== 'release rollback and replay') return;
       firstInspection.resolve();
       await resumeInspection.promise;
@@ -3732,10 +3740,59 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
     if (scenario === 'busy resident') return;
     const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
     expect(original).toBeDefined();
-    if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal') {
+    if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery') {
       const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
-      await expectOriginalPlacementClosure({ coreDb, target, first, original: original!, localUserId,
-        foreignDelete: scenario === 'foreign Delete refusal' });
+      const { sandboxBindingRef, placement } = await expectOriginalPlacementClosure({
+        coreDb, target, first, original: original!, localUserId,
+        deleteResult: scenario === 'permanent closure' ? 'original' : scenario === 'foreign Delete refusal' ? 'foreign' : 'absent',
+      });
+      if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal') return;
+      const readAbsence = () => readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
+        requireCorePlacementWriterAbsence(coreDb, { sqlite }, first.attemptId, sandboxBindingRef)
+      );
+      const reconnect = async (physicalEpoch: string) => {
+        await authority.closePhysicalConnection(physical);
+        const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+          targetId: target.targetId, identityId: target.identityId, deploymentId: target.deploymentId,
+          observedAt: new Date().toISOString(),
+        });
+        const next = await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+          ...allocated, physicalEpoch, observedAt: new Date().toISOString(),
+          ready: true, freshEmpty: true, predecessorFenced: true,
+        });
+        physical = await connectPeer(next);
+        return next;
+      };
+      const retained = volumes!.get(placement.storageRef)!;
+      expect(retained.attachment).toMatchObject({ generation: placement.writerGeneration });
+      if (scenario === 'same Epoch reconnect refusal') {
+        const reconnectSame = await reconnect(placement.originHostEpochId);
+        expect(reconnectSame.connectionGeneration).toBeGreaterThan(target.connectionGeneration);
+        expect(readAbsence).toThrow('Placement writer absence requires the exact consumed physical Delete.');
+        expect(readProjectAStorage()).toContainEqual(original);
+        expect(retained.attachment).toMatchObject({ generation: placement.writerGeneration });
+        return;
+      }
+      const fresh = await reconnect(testEntityId('hepoch', 'release-min-fenced-successor'));
+      // Only the outside Host reports its completed renewal and detachment of the original writer.
+      retained.attachment = null;
+      const absence = readAbsence();
+      expect(absence).toMatchObject({ absence: 'epoch', target: {
+        identityId: fresh.identityId, deploymentId: fresh.deploymentId,
+        connectionGeneration: fresh.connectionGeneration, physicalEpoch: fresh.physicalEpoch,
+      } });
+      await native.runtime.executionReconciler.runOnce();
+      expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
+        storageRef: placement.storageRef, attachmentGeneration: placement.writerGeneration,
+        state: 'idle', revision: original!.revision + 1, currentSandboxBindingRef: null,
+      }));
+      expect(volumes!.get(placement.storageRef)).toBe(retained);
+      expect(retained.bytes).toEqual(Buffer.from(`retained:${placement.storageRef}`));
+      expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(0);
+      await complete(workspaceA, threadA1);
+      expect(volumes!.get(placement.storageRef)).toMatchObject({
+        bytes: retained.bytes, attachment: { generation: placement.writerGeneration + 1 },
+      });
       return;
     }
     if (scenario === 'workspace completion' || scenario === 'workspace completion with a second ref') {
@@ -3869,7 +3926,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
     }));
   } finally {
     admissions.mockRestore();
-    client.destroy();
+    for (const client of clients) client.destroy();
     await authority.closeAllPhysicalConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await native.restore();
@@ -30481,7 +30538,7 @@ type ModeledRetainedVolume = {
 /** Lets the peer reply to a Create or release inspection only after authenticated transport admission. */
 function installFactoryLoginCreatePeer(
   dispatch: NanoHostSessionDispatch,
-  physical: object,
+  readPhysical: () => object,
   enqueue: (request: NanoHostSessionEffectRequest) => Promise<unknown>,
   volumes?: Map<string, ModeledRetainedVolume>,
   beforeInspection?: () => Promise<void>
@@ -30490,6 +30547,7 @@ function installFactoryLoginCreatePeer(
   dispatch.effect = async (requestOrConnection: object, carried?: NanoHostSessionEffectRequest) => {
     const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
     const kind = request.kind;
+    const physical = readPhysical();
     if (kind !== 'sandbox.create' && !(volumes && (kind === 'storage.inspect' || kind === 'storage.purge'))) {
       const result = await (carried ? modeledEffect(requestOrConnection, carried) : modeledEffect(request));
       if (kind === 'sandbox.delete' && volumes)
@@ -32690,7 +32748,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             identityId: target.identityId,
           })
         );
-        installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate);
+        installFactoryLoginCreatePeer(dispatch, () => physical, enqueueCreate);
         const accept = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
         const failDelivery = native.runtime.failNanoHostHarnessDelivery.bind(native.runtime);
         observeDeliveryFailure = vi
@@ -34807,7 +34865,7 @@ it('fences same-account Login replacement until the actual shared survivor settl
         identityId: target.identityId,
       })
     );
-    installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate);
+    installFactoryLoginCreatePeer(dispatch, () => physical, enqueueCreate);
     const db = repositoryWorkspaceDb(workspaceId);
     const createAdmission = async (
       threadId: string,

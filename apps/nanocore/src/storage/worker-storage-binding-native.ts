@@ -138,6 +138,13 @@ export function applyCoveringWorkerStorageRelease(
         );
       if (changed.changes !== 1)
         return refuse('Original attachment release compare and set failed.');
+      // A fenced predecessor cannot return session.close. Retire its live Thread projections
+      // after Factory hands off their ready proofs. Keep the placement and operation history.
+      owner.sqlite
+        .prepare(`DELETE FROM agent_session_runtime_bindings WHERE harness_instance_id IN (
+          SELECT harness_instance_id FROM harness_instance_records WHERE sandbox_runtime_id=?
+        )`)
+        .run(placement.sandboxRuntimeId);
       return {
         binding: getWorkerStorageBinding(owner, { storageRef: binding.storageRef })!,
         firstCommit: false,

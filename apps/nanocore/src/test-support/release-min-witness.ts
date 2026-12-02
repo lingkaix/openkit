@@ -43,8 +43,8 @@ export async function expectOriginalPlacementClosure(input: {
   readonly original: WorkerStorageBinding;
   readonly target: Awaited<ReturnType<typeof recordTestNativeRuntimeTarget>>;
   readonly localUserId: string;
-  readonly foreignDelete: boolean;
-}): Promise<void> {
+  readonly deleteResult: 'original' | 'foreign' | 'absent';
+}) {
   const { coreDb, first, original, localUserId, target } = input;
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
   if (!owner || !target.physicalEpoch)
@@ -250,13 +250,15 @@ export async function expectOriginalPlacementClosure(input: {
   expect(readAbsence).toThrow(
     'Placement writer absence requires the exact consumed physical Delete.'
   );
+  if (input.deleteResult === 'absent') return { sandboxBindingRef, placement };
   // The modeled external result enters the real Core consumption owner. The logical address is
   // a valid historical ACK shape, but cannot prove this physical writer gone.
   const result = {
     state: 'deleted',
-    sandboxId: input.foreignDelete
-      ? nanoHostSandboxIdFromBackendSessionId(session.backendSessionId)
-      : placement.providerAddress,
+    sandboxId:
+      input.deleteResult === 'foreign'
+        ? nanoHostSandboxIdFromBackendSessionId(session.backendSessionId)
+        : placement.providerAddress,
   };
   expect(placement.providerAddress).not.toBe(
     nanoHostSandboxIdFromBackendSessionId(session.backendSessionId)
@@ -272,11 +274,12 @@ export async function expectOriginalPlacementClosure(input: {
     }),
     processWitness: executionJournalProcessWitness(),
   });
-  if (input.foreignDelete) {
+  if (input.deleteResult === 'foreign') {
     expect(readAbsence).toThrow(
       'Placement writer absence requires the exact consumed physical Delete.'
     );
   } else {
     expect(readAbsence()).toMatchObject({ absence: 'delete', original: { placement } });
   }
+  return { sandboxBindingRef, placement };
 }
