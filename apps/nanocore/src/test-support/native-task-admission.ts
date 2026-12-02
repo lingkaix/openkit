@@ -32,6 +32,7 @@ import { configuredFileStorageAdmission } from '../storage/configured-file-admis
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from './nanohost-provider-readiness.js';
 import { recordTestNativeRuntimeTarget } from './native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
 
@@ -189,9 +190,33 @@ export async function createNativeTaskAdmissionFixture(
   const unsupported = () => Promise.reject(new Error('Native peer operation is not admitted.'));
   // Only placement effects are modeled. Supplied private routing and physical checks remain real.
   const peerDispatch: NanoHostSessionDispatch = {
-    readAcceptedProviderReadiness() {
-      throw Object.assign(new Error('Native peer has no authenticated provider readiness.'), {
-        status: 503,
+    readAcceptedProviderReadiness(target) {
+      if (stopped) throw Object.assign(new Error('Native peer is stopped.'), { status: 503 });
+      const selected = { ...target };
+      const assertCurrent = () => {
+        if (stopped) throw Object.assign(new Error('Native peer is stopped.'), { status: 503 });
+        const current = owner.readRuntimeTarget(selected.targetId);
+        if (current.state !== 'ready')
+          throw Object.assign(new Error('NanoHost provider readiness is unavailable.'), {
+            status: 503,
+          });
+        const record = current.value;
+        if (
+          !record?.ready ||
+          record.identityId !== selected.identityId ||
+          record.deploymentId !== selected.deploymentId ||
+          record.targetId !== selected.targetId ||
+          record.connectionGeneration !== selected.connectionGeneration ||
+          record.physicalEpoch !== selected.physicalEpoch
+        )
+          throw Object.assign(new Error('NanoHost provider readiness authority changed.'), {
+            status: 409,
+          });
+      };
+      assertCurrent();
+      return Object.freeze({
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        assertCurrent,
       });
     },
     async effect(requestOrConnection: object, carried?: NanoHostSessionEffectRequest) {
@@ -242,14 +267,31 @@ export async function createNativeTaskAdmissionFixture(
         };
       if (request.kind === 'sandbox.create') {
         const storage = request.input.storage as { targets: object[] };
-        return {
-          sandboxId: request.input.sandboxId,
-          state: 'created',
+        const placement = request.input.placement as
+          | {
+              readonly providerAddress: string;
+              readonly runtimeTargetId: string;
+              readonly sandboxRuntimeId: string;
+            }
+          | undefined;
+        const result = {
+          sandboxId: placement?.providerAddress ?? request.input.sandboxId,
+          state: placement ? placement.providerAddress : 'created',
+          providerNativeId: `native-${placement?.sandboxRuntimeId ?? request.requestId ?? 'sandbox'}`,
           storage: {
             ...storage,
             targets: storage.targets.map((target) => ({ ...target, initialized: true })),
           },
         };
+        if (placement && request.consumeResult) {
+          const target = owner.readRuntimeTarget(placement.runtimeTargetId);
+          if (target.state !== 'ready' || !target.value?.ready)
+            throw new Error('Native peer Sandbox create has no ready RuntimeTarget.');
+          await request.consumeResult(result, {
+            connectionGeneration: target.value.connectionGeneration,
+          });
+        }
+        return result;
       }
       if (request.kind === 'bridge.open') {
         const ref = request.input.sandboxIntegrationBindingRef;

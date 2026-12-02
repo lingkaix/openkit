@@ -59,6 +59,7 @@ import { createDemoStore } from './src/test-support/demo-store.js';
 import { testEntityId } from './src/test-support/entity-ids.js';
 import { ensureLocalUser } from './src/test-support/local-user.js';
 import { admitTestMcpApproval } from './src/test-support/mcp-tool-policy.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from './src/test-support/nanohost-provider-readiness.js';
 import {
   admitTestNativeEnvironmentForRoot,
   transitionTestNativeRuntimeTargetFields,
@@ -240,11 +241,45 @@ export async function assertCapturedOutcome(
   const sandboxSessionRoot = join(dataRoot, 'sandbox-sessions');
   let liveFilePath = '';
   const nanoHostSessionDispatch: NanoHostSessionDispatch = {
+    readAcceptedProviderReadiness(selectedTarget) {
+      const selected = { ...selectedTarget };
+      const assertCurrent = () => {
+        const current = nanoHostStorage.value.owner.readRuntimeTarget(selected.targetId);
+        if (current.state !== 'ready')
+          throw Object.assign(new Error('NanoHost provider readiness is unavailable.'), {
+            status: 503,
+          });
+        const record = current.value;
+        if (
+          !record?.ready ||
+          record.identityId !== selected.identityId ||
+          record.deploymentId !== selected.deploymentId ||
+          record.targetId !== selected.targetId ||
+          record.connectionGeneration !== selected.connectionGeneration ||
+          record.physicalEpoch !== selected.physicalEpoch
+        )
+          throw Object.assign(new Error('NanoHost provider readiness authority changed.'), {
+            status: 409,
+          });
+      };
+      assertCurrent();
+      return Object.freeze({
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        assertCurrent,
+      });
+    },
     async effect(
       requestOrConnection: object,
       carriedRequest?: NanoHostSessionEffectRequest
     ): Promise<unknown> {
       const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+      if (
+        request.cleanupCarriage &&
+        (request.kind === 'bridge.close' || request.kind === 'sandbox.delete')
+      ) {
+        if (!request.requestId) throw new Error('Claimed cleanup has no original command ID.');
+        request.cleanupCarriage.admit({ kind: request.kind, requestId: request.requestId });
+      }
       if (request.kind === 'image.acquire') return { digest: `sha256:${'a'.repeat(64)}` };
       if (request.kind === 'image.inspect') {
         return {
@@ -267,17 +302,37 @@ export async function assertCapturedOutcome(
         };
       }
       if (request.kind === 'sandbox.create') {
-        return {
-          sandboxId: request.input.sandboxId,
-          state: 'created',
+        const storage = request.input.storage as { targets: object[] };
+        const placement = request.input.placement as
+          | {
+              readonly providerAddress: string;
+              readonly runtimeTargetId: string;
+              readonly sandboxRuntimeId: string;
+            }
+          | undefined;
+        const result = {
+          sandboxId: placement?.providerAddress ?? request.input.sandboxId,
+          state: placement ? placement.providerAddress : 'created',
+          providerNativeId: `native-${placement?.sandboxRuntimeId ?? request.requestId ?? 'sandbox'}`,
           storage: {
-            ...request.input.storage,
-            targets: request.input.storage.targets.map((target) => ({
+            ...storage,
+            targets: storage.targets.map((target) => ({
               ...target,
               initialized: true,
             })),
           },
         };
+        if (placement && request.consumeResult) {
+          const currentTarget = nanoHostStorage.value.owner.readRuntimeTarget(
+            placement.runtimeTargetId
+          );
+          if (currentTarget.state !== 'ready' || !currentTarget.value?.ready)
+            throw new Error('Native peer Sandbox create has no ready RuntimeTarget.');
+          await request.consumeResult(result, {
+            connectionGeneration: currentTarget.value.connectionGeneration,
+          });
+        }
+        return result;
       }
       if (request.kind === 'workspace.collect') {
         // This source-less fixture accepts the real empty baseline before native Turn admission.
@@ -331,7 +386,9 @@ export async function assertCapturedOutcome(
         };
       }
       if (request.kind === 'bridge.close' || request.kind === 'sandbox.delete') {
-        return { state: 'deleted' };
+        return request.kind === 'sandbox.delete'
+          ? { state: 'deleted', sandboxId: request.input.sandboxId }
+          : { state: 'deleted' };
       }
       throw new Error(`Unexpected NanoHost effect: ${request.kind}`);
     },
@@ -341,6 +398,15 @@ export async function assertCapturedOutcome(
     async result() {},
     async route() {
       throw new Error('Unexpected semantic route.');
+    },
+    async fileExportResult() {
+      throw new Error('Unexpected file export result.');
+    },
+    async workspaceCollectResult() {
+      throw new Error('Unexpected workspace collect result.');
+    },
+    async imageBuildInput() {
+      throw new Error('Unexpected image build input.');
     },
   };
   const workerControlGateway = createDefaultWorkerControlGateway(
