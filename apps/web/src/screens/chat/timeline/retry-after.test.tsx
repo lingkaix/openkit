@@ -138,6 +138,10 @@ describe('busy Retry-After', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
+    expect(meta).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
     expect(meta).toHaveBeenCalledTimes(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000);

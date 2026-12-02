@@ -176,7 +176,7 @@ export function useConnection(): Connection {
   const query = useQuery({
     queryKey: ['core', 'meta'],
     queryFn: () => client.core.meta(),
-    retry: 1,
+    retry: (failureCount, error) => !isBusyStatus(error) && failureCount < 1,
     retryDelay: (failureCount, error) =>
       isBusyStatus(error)
         ? retryAfterDelayMs(readRetryAfterSeconds(error))
