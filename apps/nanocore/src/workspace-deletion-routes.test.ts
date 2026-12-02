@@ -4393,17 +4393,7 @@ it('replays historical cleaned requests without rewriting them when Worker stora
   }
 }, 180_000);
 
-/** Observes the actual mutation gate where an otherwise lawful late reservation would have to enter. */
-function reserveDuringDeletionFreeze(
-  f: Awaited<ReturnType<typeof nativeDeletionRouteFixture>>
-): PlantedDeletionStorage {
-  const release = getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, f.workspace.id);
-  if (!release) throw new Error('Workspace is temporarily frozen.');
-  release();
-  throw new Error('The deletion freeze did not block late Workspace admission.');
-}
-
-/** Checks the same deletion phase predicate for a real late fault or a deferred setup. */
+/** Checks how a late retained-storage fault affects each genuine deletion phase. */
 async function expectLateStorageRefusal(phase: 'fenced' | 'closure-sealed' | 'staged' | 'deleted') {
   const f = await nativeDeletionRouteFixture();
   const write = deletionRequestOwner.writeWorkspaceDeletionRequest;
@@ -4411,13 +4401,12 @@ async function expectLateStorageRefusal(phase: 'fenced' | 'closure-sealed' | 'st
   let planted: PlantedDeletionStorage | undefined;
   let plantError: unknown;
   try {
-    const restoreLateBinding =
-      phase === 'deleted' ? await prepareLateDeletionStorageFault(f) : undefined;
+    const restoreLateBinding = await prepareLateDeletionStorageFault(f);
     phaseWrite.mockImplementation((root, record) => {
       const result = write(root, record);
       if (result.phase === phase && !planted && !plantError) {
         try {
-          planted = restoreLateBinding ? restoreLateBinding() : reserveDuringDeletionFreeze(f);
+          planted = restoreLateBinding();
         } catch (error) {
           plantError = error;
           throw error;
@@ -4462,21 +4451,13 @@ async function expectLateStorageRefusal(phase: 'fenced' | 'closure-sealed' | 'st
   }
 }
 
-const lateStorageRefusalTitle =
-  'refuses unproved Worker storage before destruction after phase publication: %s';
-it.each(['deleted'] as const)(lateStorageRefusalTitle, expectLateStorageRefusal, 180_000);
-
-// CARRIED(t-release-min): WAIVE-CARRY-SPINE-2; Workspace is temporarily frozen (fenced, closure-sealed, staged).
-it
-  .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
-  .each(['fenced', 'closure-sealed', 'staged'] as const)(
-  lateStorageRefusalTitle,
+it.each(['fenced', 'closure-sealed', 'staged', 'deleted'] as const)(
+  'refuses unproved Worker storage before destruction after phase publication: %s',
   expectLateStorageRefusal,
   180_000
 );
 
-// CARRIED(t-release-min): WAIVE-CARRY-SPINE-2; Workspace is temporarily frozen. The requested route reports 409 recovery_required: Workspace deletion state requires operator recovery.
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
+it.each([
   ['requested', false],
   ['fenced', false],
   ['fenced', true],
@@ -4490,11 +4471,12 @@ it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
     const createSpy = vi.spyOn(deletionRequestOwner, 'createWorkspaceDeletionRequest');
     let planted: PlantedDeletionStorage | undefined;
     try {
+      const restoreLateBinding = await prepareLateDeletionStorageFault(f);
       if (phase === 'requested') {
         // The owner publishes requested under the deletion freeze.
         createSpy.mockImplementation((root, input) => {
           const request = create(root, input);
-          planted = reserveDuringDeletionFreeze(f);
+          planted = restoreLateBinding();
           return request;
         });
       } else {
@@ -4523,7 +4505,7 @@ it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
         if (cut) expect(published.recoveryBackupManifestDigest).toEqual(expect.any(String));
         else expect(published.recoveryBackupManifestDigest).toBeNull();
         phaseWrite.mockRestore();
-        planted = reserveDuringDeletionFreeze(f);
+        planted = restoreLateBinding();
       }
       const response = await f.invoke();
       expect(response.status, await response.clone().text()).toBe(409);

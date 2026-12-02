@@ -16,7 +16,7 @@ import {
   createRuntimeConfigManager,
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
-import type { FsStore } from '../lib/store.js';
+import { FsStore } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
 import * as productTurn from '../runtime/product-turn-start.js';
@@ -197,7 +197,9 @@ export async function reserveDeletionStorage(
 
 /** Makes an actual detached generation using two App Turns on one slot and an authenticated Host peer. */
 async function qualifyDeletionStorage(f: DeletionStorageFixture) {
-  const { coreDb, store, actorId } = f;
+  const { coreDb, actorId } = f;
+  // The temporary App must not replace the deletion Store's policy publisher.
+  const store = new FsStore({ dataRoot: coreDb.dataRoot });
   const agent = createTestAgentSetup({
     requiredCapabilities: ['trusted-worker-inference-relay'],
   }).manifest;
@@ -441,7 +443,7 @@ export async function prepareLateDeletionStorageFault(f: DeletionStorageFixture)
   return () => {
     const sqlite = openCorruptionHandle(f.coreDb);
     try {
-      // RAW-SQL(corruption): roll a proved purged record back to its qualified idle state after deletion.
+      // RAW-SQL(corruption): roll a proved purged record back to its qualified idle state during deletion or retry; admission cannot resurrect purged storage.
       const changed = sqlite
         .prepare(
           `UPDATE worker_storage_bindings SET state='idle', purged_at=NULL, revision=?, updated_at=? WHERE storage_ref=? AND state='purged' AND attachment_generation=?`
