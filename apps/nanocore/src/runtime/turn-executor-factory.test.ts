@@ -23034,6 +23034,11 @@ describe('createConfiguredTurnExecutor', () => {
             },
           });
         });
+      const { identityId } = await enrollAdmittedTestNanoHost(
+        coreDb,
+        await openAdmittedTestNanoHost(coreDb)
+      );
+      await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
       let native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
       const outside = native.outside;
       const effects = outside.effects;
