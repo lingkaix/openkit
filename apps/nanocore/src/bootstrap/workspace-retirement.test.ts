@@ -265,7 +265,7 @@ function memoryDependencies(f: Awaited<ReturnType<typeof fixture>>) {
   };
 }
 
-/** Runs the real source entry in a separate process, with no watcher, built-App dependency or Host fixture. */
+/** Runs the real source entry's invocation-private compiled entry in a separate process. */
 async function startRetirementProcess(dataRoot: string, observerManifest?: string) {
   const reservation = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -280,6 +280,7 @@ async function startRetirementProcess(dataRoot: string, observerManifest?: strin
     reservation.close((error) => (error ? reject(error) : resolve()))
   );
   const appRoot = fileURLToPath(new URL('../../', import.meta.url));
+  const compiledEntry = join(tmpdir(), 'nanocore-worker', 'dist', 'index.js');
   const child = spawn(
     process.execPath,
     observerManifest
@@ -288,11 +289,9 @@ async function startRetirementProcess(dataRoot: string, observerManifest?: strin
           fileURLToPath(
             new URL('../test-support/published-main-handle-observer.cjs', import.meta.url)
           ),
-          '--import',
-          'tsx',
-          'src/index.ts',
+          compiledEntry,
         ]
-      : ['--import', 'tsx', 'src/index.ts'],
+      : [compiledEntry],
     {
       cwd: appRoot,
       env: {
