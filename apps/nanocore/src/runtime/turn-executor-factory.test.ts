@@ -342,6 +342,10 @@ import {
 import { WorkerStoragePlacementRecordSchema } from './worker-storage-binding-records.js';
 import * as storageOwners from './worker-storage-bindings.js';
 import {
+  prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+} from './worker-storage-binding-records.js';
+import {
   activateWorkerStorageAttachment,
   type AdmittedWorkerStorageAttachment,
   createAndReserveWorkerStorageAttachment,
@@ -4723,7 +4727,7 @@ describe('createConfiguredTurnExecutor', () => {
     const dispatch = createNanoHostSessionDispatch({ sessionAuthority: authority });
     const runtimeTarget = {
       coreDb,
-      deploymentId: 'deployment_effect_carriage',
+      deploymentId: readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
       identityId: 'identity_effect_carriage',
       targetId: 'target_effect_carriage',
     };
@@ -4803,22 +4807,118 @@ describe('createConfiguredTurnExecutor', () => {
         releaseIdentity: null,
       });
 
+      const leaseId = testEntityId('attempt', 'lease_effect_carriage');
+      const userId = ensureLocalUser(coreDb);
+      await createDemoStore({ dataRoot: coreDb.dataRoot });
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId: DEMO_WORKSPACE_ID });
+      const entry = await createTestQueueEntry(coreDb, {
+        workspaceId: DEMO_WORKSPACE_ID,
+        threadId: DEMO_THREAD_ID,
+        backendId: 'nanohost',
+        queueEntryId: 'queue-effect-carriage',
+        requestedAgentId: 'agent_worker',
+        text: 'Admit the original Create for the carriage check.',
+        triggerActor: { kind: 'user', id: userId },
+        turnId: testEntityId('tu', 'effect-carriage'),
+      });
+      attempts.createSchedulerExecutionAttempt(coreDb, {
+        entry,
+        attemptId: leaseId,
+        preparationInput: { admission: entry },
+      });
+      const owner = currentAdmittedTestNanoHostOwner(coreDb);
+      if (!owner) throw new Error('Create carriage fixture requires the Native owner.');
+      const storageRef = 'wst_00000000-0000-748a-8c09-e3eb26ff4e25';
+      const now = new Date().toISOString();
+      const layout = {
+        family: 'worker',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'amd64' as const, os: 'linux' as const },
+        targets: [{ target: '/workspace' }],
+      };
+      const draft = {
+        storageRef,
+        workspaceId: DEMO_WORKSPACE_ID,
+        attachmentGeneration: 0,
+        targets: [],
+      };
+      const storage = projectWorkerStorageReservation(draft, layout).storage;
+      const selection = {
+        storageRef,
+        deploymentId: runtimeTarget.deploymentId,
+        runtimeTargetId: runtimeTarget.targetId,
+        agentSessionId: identity.agentSessionId,
+        workspaceId: DEMO_WORKSPACE_ID,
+        threadId: DEMO_THREAD_ID,
+        expectedRevision: 1,
+        responsibleUserId: userId,
+        purpose: 'work' as const,
+        now,
+        layout,
+      };
+      const contributor = prepareWorkerStorageContributor(
+        { ...draft, contributors: [] },
+        { ...selection, authorizeContributor: () => true },
+        now,
+        1
+      );
+      const createInput = {
+        imageDigest,
+        policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+        storage,
+      };
+      const prepared = createNanoHostEffectRequest(identity, leaseId, 'sandbox.create', createInput);
+      const reservation = await owner.writeStorageReservation(
+        {
+          ...selection,
+          kind: 'create-and-reserve',
+          authorizedContributorRefs: [contributor.contributorRef],
+          placement: {
+            ...TEST_NANOHOST_PROVIDER_READINESS,
+            target: {
+              identityId: runtimeTarget.identityId,
+              deploymentId: runtimeTarget.deploymentId,
+              connectionGeneration: 1,
+              originHostEpochId: factoryHostEpoch,
+            },
+            createAttemptId: leaseId,
+            createOperationId: prepared.requestId!,
+            createPayloadDigest: nanoHostEffectIdentity.nanoHostSandboxCreatePayloadDigest(
+              prepared.input
+            ),
+            createDeadline: new Date(Date.parse(now) + 60_000).toISOString(),
+            providerRequestUuid: null,
+            projection: {
+              sandboxBindingRef: 'binding-effect-carriage',
+              sandboxIntegrationBindingRef: 'integration-effect-carriage',
+              sandboxCompatibilityKey: `sha256:${'c'.repeat(64)}`,
+              imageDigest,
+              environmentClass: 'fixture',
+              maxOpenSessions: 1,
+              maxHarnesses: 1,
+              maxActiveTurns: 1,
+            },
+          },
+        },
+        {
+          attemptId: leaseId,
+          verifyBeforePost: () =>
+            attempts.requireSchedulerExecutionAttempt(coreDb, leaseId).phase === 'open',
+        }
+      );
+      const placement = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: leaseId })
+      );
+      if (!placement) throw new Error('Create carriage fixture requires the original placement.');
       const sandboxCreate = createNanoHostEffectRequest(
         identity,
-        testEntityId('attempt', 'lease_effect_carriage'),
+        leaseId,
         'sandbox.create',
-        {
-          imageDigest,
-          sandboxId: 'sandbox-effect-carriage',
-          policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
-          storage: {
-            attachmentGeneration: 1,
-            layoutDigest: `sha256:${'a'.repeat(64)}`,
-            scopeDigest: `sha256:${'b'.repeat(64)}`,
-            storageRef: 'wst_00000000-0000-748a-8c09-e3eb26ff4e25',
-            targets: [{ target: '/workspace', volumeRef: 'wsv_effect_carriage' }],
-          },
-        }
+        createInput,
+        placement
       );
       expect(sandboxCreate.input).toMatchObject({
         backendSessionId: identity.backendSessionId,
@@ -4826,7 +4926,10 @@ describe('createConfiguredTurnExecutor', () => {
         packageSnapshotId: identity.packageSnapshotId,
         storage: { storageRef: 'wst_00000000-0000-748a-8c09-e3eb26ff4e25' },
       });
-      const pendingSandbox = dispatch.effect(sandboxCreate);
+      const pendingSandbox = dispatch.effect({
+        ...sandboxCreate,
+        storageReservation: reservation,
+      });
       void pendingSandbox.catch(() => undefined);
       await expect(dispatch.poll(physical, 'sandbox.create')).resolves.toEqual({
         ...sandboxCreate.input,
