@@ -4317,7 +4317,8 @@ function flush(owner: OwnedDatabase): void {
                     }
                     if (
                       request.input.kind === 'idle-intent' ||
-                      request.input.kind === 'sandbox-release-refusal'
+                      request.input.kind === 'sandbox-release-refusal' ||
+                      request.input.kind === 'image-abandon'
                     ) {
                       return sqlite
                         .transaction(() =>

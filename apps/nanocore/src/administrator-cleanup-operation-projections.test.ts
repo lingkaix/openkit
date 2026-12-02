@@ -57,6 +57,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { readCoreImageEpochHolds } from './storage/core-journal-native.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from './storage/db.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import { applyMigrations } from './storage/migrate.js';
@@ -65,6 +66,7 @@ import {
   prepareNanoHostRuntimeTargetTransition,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
+  readProvedNanoHostPredecessorEpoch,
 } from './storage/nanohost-epoch-invalidation-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from './storage/runtime-target-codecs.js';
@@ -321,6 +323,8 @@ async function bindNanoHostWriter(f: Fixture) {
       prepareNanoHostRuntimeTargetTransition,
       readNanoHostEpochInvalidation,
       readPendingNanoHostEpochRetirement,
+      readProvedNanoHostPredecessorEpoch,
+      readCoreImageEpochHolds,
     },
     { enabled: () => true }
   );

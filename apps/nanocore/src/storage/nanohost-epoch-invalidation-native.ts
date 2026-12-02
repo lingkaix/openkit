@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { isEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -95,6 +96,36 @@ function readRetainedTargetState(raw: string | null | undefined) {
   return state;
 }
 
+/** A retired transport generation is physical fence proof only with distinct fresh-Epoch readiness. */
+export function readProvedNanoHostPredecessorEpoch(sqlite: Database.Database, targetId: string) {
+  const row = readTarget(sqlite, targetId);
+  const fence = readEpochFence(row?.epochFence);
+  const successor = fence?.lastTransition?.result;
+  if (
+    !row ||
+    !fence ||
+    fence.receipt?.disposition !== 'applied' ||
+    !successor?.ready ||
+    !successor.freshEmpty ||
+    !successor.predecessorFenced ||
+    row.ready !== 1 ||
+    row.freshEmpty !== 1 ||
+    row.predecessorFenced !== 1 ||
+    row.targetId !== successor.targetId ||
+    row.identityId !== successor.identityId ||
+    row.deploymentId !== successor.deploymentId ||
+    row.generation !== successor.connectionGeneration ||
+    row.physicalEpoch !== successor.physicalEpoch ||
+    !isEntityId('hepoch', row.physicalEpoch) ||
+    row.physicalEpoch === fence.placement.physicalEpoch ||
+    fence.placement.deploymentId !== row.deploymentId ||
+    fence.placement.runtimeTargetId !== row.targetId ||
+    Number(fence.placement.generation) >= row.generation
+  )
+    return null;
+  return { successor, predecessor: fence.placement, receipt: fence.receipt };
+}
+
 function readEpochFence(raw: string | null | undefined) {
   const state = readRetainedTargetState(raw);
   return state?.placement ? { ...state, placement: state.placement } : null;
@@ -103,6 +134,7 @@ function readEpochFence(raw: string | null | undefined) {
 const targetSelection = `SELECT target_id AS targetId, identity_id AS identityId,
   deployment_id AS deploymentId, physical_epoch AS physicalEpoch,
   connection_generation AS generation, ready, fresh_empty AS freshEmpty,
+  predecessor_fenced AS predecessorFenced,
   vault_epoch_fence_json AS epochFence FROM nanohost_runtime_targets`;
 
 type EpochTargetRow = {
@@ -113,6 +145,7 @@ type EpochTargetRow = {
   readonly generation: number;
   readonly ready: 0 | 1;
   readonly freshEmpty: 0 | 1;
+  readonly predecessorFenced: 0 | 1;
   readonly epochFence: string | null;
 };
 

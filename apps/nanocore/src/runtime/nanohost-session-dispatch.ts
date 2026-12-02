@@ -37,7 +37,9 @@ import {
 import { OperationError, WorkerControlGatewayError } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
+import { readCoreImageEpochHolds } from '../storage/core-journal-native.js';
 import type { CoreDb } from '../storage/db.js';
+import { readProvedNanoHostPredecessorEpoch } from '../storage/nanohost-epoch-invalidation-native.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
   type AdmittedNanoHostTransportStorage,
@@ -58,6 +60,7 @@ import {
   type ReadDecision,
   readEffectFact,
 } from './effect-read-decision.js';
+import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
@@ -1258,6 +1261,15 @@ export function createNanoHostSessionDispatch(
         storage.attachmentGeneration !== placement.writerGeneration
       )
         return invalidPlacement(409, 'NanoHost original storage binding is invalid.');
+      if (firstWrite) {
+        // This original Core stop remains authoritative even for a queued command with a live Native reservation.
+        const ingress = readEffectFact(() =>
+          requireSchedulerExecutionAttempt(runtimeTarget.coreDb, placement.createAttemptId)
+        );
+        if (ingress.kind !== 'valid') return ingress;
+        if (ingress.value.backendId !== 'nanohost' || ingress.value.phase !== 'open')
+          return invalidPlacement(409, 'NanoHost original Create ingress is closed.');
+      }
       return { kind: 'valid', value: deadline };
     }
     if (operation === 'sandbox.delete' && placement.providerNativeId === null)
@@ -2372,6 +2384,16 @@ export function createNanoHostSessionDispatch(
       if (native) {
         requireCurrentReadiness(acceptedReadiness);
         await native.owner.releaseRefusal?.reconcile();
+        const fence = native.owner.read((sqlite) =>
+          readProvedNanoHostPredecessorEpoch(sqlite, observation.targetId)
+        );
+        if (fence.state === 'ready' && fence.value) {
+          for (const ref of readCoreImageEpochHolds(runtimeTarget.coreDb, fence.value)) {
+            requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
+            requireCurrentReadiness(acceptedReadiness);
+            await abandonImageExecution(runtimeTarget.coreDb, ref, true);
+          }
+        }
         requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
         requireCurrentReadiness(acceptedReadiness);
       }

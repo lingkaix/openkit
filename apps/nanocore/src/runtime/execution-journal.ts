@@ -1515,10 +1515,33 @@ export function settleExecutionJournalStep(
       .prepare('SELECT count(*) FROM control_execution_steps WHERE execution_id = ?')
       .pluck()
       .get(input.ref.execution.executionId) === 2;
+  // The Core image owner writes this existing inspection kind only after joining the exact
+  // prior Epoch fence to fresh successor readiness. It does not claim a Host result.
+  const qualifiedImageEpochInspection =
+    db.scope === 'core' &&
+    stored.root.definitionVersion === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION &&
+    stored.row.inspected_execution_id === input.ref.execution.executionId &&
+    inspectedRelease?.row.state === 'unknown' &&
+    inspectedRelease.control.kind === 'resolve-setup' &&
+    stored.control.kind === 'inspect-cleanup' &&
+    stored.control.invocationId === `${inspectedRelease.control.invocationId}:epoch-fence` &&
+    stored.invocation.carriage.operation === 'image.acquire' &&
+    isDeepStrictEqual(stored.invocation.carriage, inspectedRelease.invocation.carriage) &&
+    input.nextPhase === 'closed' &&
+    outcome === 'completed' &&
+    isDeepStrictEqual(outputRefs, stored.control.physicalFenceRefs) &&
+    outputRefs.length === 1 &&
+    db.sqlite
+      .prepare(
+        `SELECT count(*) FROM control_execution_steps WHERE execution_id = ? AND state = 'unknown'`
+      )
+      .pluck()
+      .get(input.ref.execution.executionId) === 1;
   if (
     hasUnknown &&
     !qualifiedRelease &&
     !qualifiedImageResult &&
+    !qualifiedImageEpochInspection &&
     releaseAuthority !== verifiedKernelRelease &&
     (input.nextPhase === 'closed' ||
       stored.root.exclusionRefs.some((ref) => !exclusionRefs.includes(ref)))

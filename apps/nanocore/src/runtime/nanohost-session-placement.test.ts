@@ -50,6 +50,7 @@ import {
   finalizeSchedulerExecutionAttemptInput,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
+import { markSchedulerExecutionAttemptClosing } from './execution-attempts.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   executionJournalProcessWitness,
@@ -146,6 +147,8 @@ it.each([
   'first',
   'queued',
   'expired before first write',
+  'original closes before first write',
+  'first write wins before original closure',
   'poller loses authority',
   'native busy before first write',
   'review busy status',
@@ -2325,6 +2328,120 @@ it.each([
       expect(await pendingEffect).toEqual({ value: observed });
       expect(consumeResult).toHaveBeenCalledTimes(1);
       expect(consumeResult.mock.calls[0]?.[0]).toEqual(observed);
+      return;
+    }
+    if (change === 'original closes before first write') {
+      const before = nativeStorage.owner.read((sqlite) => ({
+        placement: getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId }),
+        binding: storageRecords.getWorkerStorageBinding(
+          { sqlite },
+          { storageRef: facts.storageRef }
+        ),
+      }));
+      expect(before).toMatchObject({ state: 'ready', value: { placement } });
+      const pending = dispatch.effect({ ...request, beforeDelivery: () => () => {} });
+      const refused = pending.catch((error: unknown) => error);
+      let writes = 0;
+      let sawBeforeWrite = false;
+      const command = await dispatch.poll(
+        physical,
+        'sandbox.create',
+        undefined,
+        () => {},
+        async (_command, commit) => {
+          sawBeforeWrite = true;
+          await markSchedulerExecutionAttemptClosing(coreDb, {
+            attemptId: attempt.attemptId,
+            cause: 'turn-start-failed',
+          });
+          expect(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase).toBe('closing');
+          return commit(() => {
+            writes += 1;
+          });
+        }
+      );
+      expect(sawBeforeWrite).toBe(true);
+      expect(writes, 'closed original must write zero Create bytes').toBe(0);
+      expect(command).toBeNull();
+      expect(await refused).toMatchObject({
+        status: 409,
+        message: 'NanoHost original Create ingress is closed.',
+      });
+      expect(
+        nativeStorage.owner.read((sqlite) => ({
+          placement: getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId }),
+          binding: storageRecords.getWorkerStorageBinding(
+            { sqlite },
+            { storageRef: facts.storageRef }
+          ),
+        }))
+      ).toEqual(before);
+      return;
+    }
+    if (change === 'first write wins before original closure') {
+      const consumeResult = vi.fn(async () => {});
+      const beforeDelivery = () => () => {};
+      const pending = dispatch.effect({ ...request, beforeDelivery, consumeResult });
+      void pending.catch(() => undefined);
+      let writes = 0;
+      const write = async (_body: unknown, commit: (write: () => void) => Promise<boolean>) =>
+        commit(() => {
+          writes += 1;
+        });
+      expect(
+        await dispatch.poll(physical, 'sandbox.create', undefined, () => {}, write)
+      ).toMatchObject({ requestId: prepared.requestId });
+      await expect(
+        dispatch.poll(physical, 'sandbox.create', undefined, () => {}, write)
+      ).resolves.toBeNull();
+      expect(writes).toBe(1);
+      expect(consumeResult).not.toHaveBeenCalled();
+      const replay = await nativeStorage.owner.writeStorageReservation(command, owner);
+      expect(replay).toEqual({ firstCommit: false, binding: first.binding });
+      const reopened = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      await reopened.readiness!(
+        physical,
+        Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
+        target
+      );
+      const replayed = reopened.effect({ ...request, storageReservation: replay, beforeDelivery });
+      void replayed.catch(() => undefined);
+      await expect(
+        reopened.poll(physical, 'sandbox.create', undefined, () => {}, write)
+      ).resolves.toBeNull();
+      expect(writes, 'reservation readback must not open a second Create').toBe(1);
+      await expect(replayed).rejects.toMatchObject({ status: 409 });
+      await markSchedulerExecutionAttemptClosing(coreDb, {
+        attemptId: attempt.attemptId,
+        cause: 'turn-start-failed',
+      });
+      expect(requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase).toBe('closing');
+      const held = await nativeStorage.owner
+        .reserveStoragePurge(
+          {
+            kind: 'purge-pending',
+            storageRef: facts.storageRef,
+            expectedRevision: first.binding.revision,
+            schedulerRows: storageRecords.workerStorageSchedulerRows(
+              coreDb,
+              facts.storageRef,
+              workspaceId
+            ),
+          },
+          () => true
+        )
+        .catch((error: unknown) => error);
+      expect(held).toMatchObject({ code: 'purge_blocked' });
+      expect(
+        nativeStorage.owner.read((sqlite) =>
+          getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+        )
+      ).toEqual({ state: 'ready', value: placement });
+      expect(consumeResult).not.toHaveBeenCalled();
+      await dispatch.result(physical, 'sandbox.create', createResult);
+      await pending;
+      expect(consumeResult).toHaveBeenCalledTimes(1);
+      expect(writes).toBe(1);
       return;
     }
     if (change === 'expired before first write') {

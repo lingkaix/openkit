@@ -28,6 +28,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { readCoreImageEpochHolds } from './core-journal-native.js';
 import { openCoreReadDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
@@ -37,6 +38,7 @@ import {
   prepareNanoHostRuntimeTargetTransition,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
+  readProvedNanoHostPredecessorEpoch,
 } from './nanohost-epoch-invalidation-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
@@ -295,6 +297,8 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
           readNanoHostEpochInvalidation,
           inspectNanoHostRuntimeTargetTransition,
           readPendingNanoHostEpochRetirement,
+          readProvedNanoHostPredecessorEpoch,
+          readCoreImageEpochHolds,
         },
         { enabled: () => true }
       );
