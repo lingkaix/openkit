@@ -286,15 +286,11 @@ async function stub() {
       let tool;
       let text;
       let toolResult;
+      const lengthStop = phase === 'progress-witness' && witnessReply === null;
       if (phase === 'administration') text = 'Golden path setup ready.';
       else if (phase === 'progress-witness') {
-        // A real failed Worker final drives the ordinary non-reusable close path.
-        if (witnessReply === null) {
-          response.writeHead(400, { 'content-type': 'application/json' });
-          response.end(JSON.stringify({ error: { message: 'Progress witness model refusal' } }));
-          return;
-        }
-        text = witnessReply;
+        // Preserve the streamed source and let Pi end its first Turn without a reusable session.
+        text = witnessReply ?? 'Progress witness reached the model output limit.';
       } else {
         const result = body.messages.findLast((message) => message.role === 'tool');
         if (step > 0) {
@@ -396,7 +392,7 @@ async function stub() {
             }
           : { role: 'assistant', content: text }
       );
-      send({}, tool ? 'tool_calls' : 'stop');
+      send({}, tool ? 'tool_calls' : lengthStop ? 'length' : 'stop');
       response.end('data: [DONE]\n\n');
     } catch (error) {
       await save(
@@ -1256,6 +1252,21 @@ async function selfCheck() {
       phase = 'second-turn';
       assert.ok((await ask(null)).includes('read'));
       assert.ok((await ask(marker)).includes('GOLDEN SECOND OK'));
+      const priorReply = witnessReply;
+      try {
+        phase = 'progress-witness';
+        witnessReply = null;
+        const frames = (await ask(null)).trimEnd().split('\n\n');
+        assert.equal(frames.pop(), 'data: [DONE]');
+        const terminal = JSON.parse(frames.pop().slice('data: '.length));
+        assert.equal(terminal.choices[0].finish_reason, 'length');
+        assert.ok(terminal.usage.total_tokens > 0);
+        const initial = JSON.parse(frames[0].slice('data: '.length));
+        assert.equal(initial.choices[0].delta.role, 'assistant');
+        assert.ok(initial.choices[0].delta.content.length > 0);
+      } finally {
+        witnessReply = priorReply;
+      }
     } finally {
       await new Promise((resolve) => provider.close(resolve));
     }
