@@ -3563,7 +3563,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reattachment'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reattachment', 'workspace completion', 'workspace completion with a second ref'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3642,10 +3642,11 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
     await ended;
     authority.admit({ identityId: target.identityId, connectionGeneration: target.connectionGeneration, physicalConnection: physical });
     await dispatch.readiness(physical, factoryLoginProviderReadiness(target.physicalEpoch), admittedReadinessTarget({ ...target, coreDb }));
-    const volumes = scenario === 'idle eviction and reattachment' ? new Map<string, ModeledRetainedVolume>() : undefined;
+    const volumes = scenario === 'permanent closure' || scenario === 'foreign Delete refusal' ? undefined : new Map<string, ModeledRetainedVolume>();
     const firstInspection = Promise.withResolvers<void>();
     const resumeInspection = Promise.withResolvers<void>();
     installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate, volumes, async () => {
+      if (scenario !== 'idle eviction and reattachment') return;
       firstInspection.resolve();
       await resumeInspection.promise;
     });
@@ -3653,6 +3654,8 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
       coreDb, dataRoot: coreDb.dataRoot, store, mode: 'local', localUserId,
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       fileAdmission: native.fileAdmission,
+      nanoHostSessionDispatch: dispatch,
+      nanoHostStorage: { state: 'ready', value: currentAdmittedTestNanoHostStorage(coreDb)! },
       workerControlGateway: native.workerControlGateway,
       turnExecutor: native.executor,
       runtimeConfigManager: createRuntimeConfigManager({ dataRoot: coreDb.dataRoot, initialSnapshot: config }),
@@ -3704,10 +3707,50 @@ it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reatt
     const first = await complete(workspaceA, threadA1);
     const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
     expect(original).toBeDefined();
-    if (scenario !== 'idle eviction and reattachment') {
+    if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal') {
       const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
       await expectOriginalPlacementClosure({ coreDb, target, first, original: original!, localUserId,
         foreignDelete: scenario === 'foreign Delete refusal' });
+      return;
+    }
+    if (scenario === 'workspace completion' || scenario === 'workspace completion with a second ref') {
+      const removeWorkspace = () => request(app, 'workspace.delete', {
+        workspaceId: workspaceA,
+        expectedRegistryRevision: 1,
+        confirmation: `permanently-delete-workspace:${workspaceA}:1`,
+      });
+      const direct = await removeWorkspace();
+      expect(direct.status, await direct.clone().text()).toBe(409);
+      expect(await direct.json()).toMatchObject({ code: 'recovery_required' });
+      if (scenario === 'workspace completion with a second ref') await complete(workspaceA, threadA2);
+      await complete(workspaceB, threadB1);
+      const detached = readProjectAStorage()!;
+      const firstRef = detached.find(({ storageRef }) => storageRef === original!.storageRef)!;
+      expect(firstRef).toMatchObject({ state: 'idle', attachmentGeneration: original!.attachmentGeneration, currentSandboxBindingRef: null });
+      expect(volumes!.get(firstRef.storageRef)).toMatchObject({ attachment: null, bytes: Buffer.from(`retained:${firstRef.storageRef}`) });
+      const purge = async ({ storageRef, revision }: { storageRef: string; revision: number }) => {
+        const response = await request(app, 'worker-environment.purge', {
+          workspaceId: workspaceA, storageRef, expectedRevision: revision,
+          confirmation: `purge-worker-environment:${storageRef}:${revision}`,
+        });
+        expect(response.status, await response.clone().text()).toBe(200);
+        expect(await response.json()).toMatchObject({ outcome: 'purged' });
+        expect(volumes!.has(storageRef)).toBe(false);
+      };
+      await purge(firstRef);
+      if (scenario === 'workspace completion with a second ref') {
+        const other = detached.find(({ storageRef }) => storageRef !== firstRef.storageRef)!;
+        expect(other).toMatchObject({ state: 'idle' });
+        expect(volumes!.get(other.storageRef)).toMatchObject({ attachment: null, bytes: Buffer.from(`retained:${other.storageRef}`) });
+        const blocked = await removeWorkspace();
+        expect(blocked.status, await blocked.clone().text()).toBe(409);
+        expect(await blocked.json()).toMatchObject({ code: 'recovery_required' });
+        expect(volumes!.has(other.storageRef)).toBe(true);
+        await purge(other);
+      }
+      const removed = await removeWorkspace();
+      expect(removed.status, await removed.clone().text()).toBe(200);
+      expect(await removed.json()).toMatchObject({ deletion: { status: 'deleted', phase: 'cleaned', retainedStaging: false } });
       return;
     }
     const readOriginalRelease = () => readAdmittedTestNanoHost(coreDb, (sqlite) => {
