@@ -2256,7 +2256,7 @@ impl NanoHostOpenShellClient {
     ///
     /// # Errors
     ///
-    /// Only a pre-identity refusal permits exact cleanup within the original deadline.
+    /// A pre-identity refusal permits local cleanup only after scoped absence within the original deadline.
     /// Redelivery only inspects the original address. Late or unproved outcomes retain the admission.
     #[allow(clippy::too_many_arguments)] // Keep original UUID explicit without a second request/envelope owner.
     pub(crate) async fn create_incarnation(
@@ -2386,14 +2386,16 @@ impl NanoHostOpenShellClient {
                         .id
                 }
                 Err(status) if create_refused_before_identity(status.code()) => {
-                    return Err(self
-                        .failed_create_after_absence(
-                            bound.scope().workspace,
-                            bound.name(),
-                            deadline,
-                            uncertain(CreateCertaintyLossPoint::CreateRequestUnproved),
-                        )
-                        .await);
+                    // The refusal grants no native identity. Treat any occupant or
+                    // unavailable observation as uncertain to protect foreign data.
+                    let observed = client
+                        .workspace(bound.scope().workspace)
+                        .get_sandbox(bound.name())
+                        .await;
+                    if matches!(observed, Err(openshell_sdk::SdkError::NotFound { .. })) {
+                        return Err(LifecycleEffectError::CreateCleanupProved);
+                    }
+                    return Err(uncertain(CreateCertaintyLossPoint::CreateRequestUnproved).into());
                 }
                 Err(_) => {
                     return Err(uncertain(CreateCertaintyLossPoint::CreateRequestUnproved).into());
@@ -3770,6 +3772,9 @@ pub(crate) mod tests {
                                 "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
                                 "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
                                 "CreateSandbox" => match case {
+                                    "refused-create-invalid-argument" | "refused-create-observation-unavailable" => ("3", Vec::new()),
+                                    "refused-create-failed-precondition" | "refused-create-foreign-occupant" => ("9", Vec::new()),
+                                    "refused-create-resource-exhausted" => ("8", Vec::new()),
                                     "invalid-argument" | "invalid-argument-delete-not-found"
                                         | "delete-not-found-unproved" | "delete-unproved" | "absence-error"
                                         | "absence-unproved" | "delete-stalled" | "absence-stalled" => ("3", Vec::new()),
@@ -3783,6 +3788,10 @@ pub(crate) mod tests {
                                     "wrong-name" => ("0", placement_response("native-id", Some("other-name"), 1)),
                                     _ => ("0", placement_response("native-id", None, 1)),
                                 },
+                                "GetSandbox" if case == "refused-create-foreign-occupant" && !absent =>
+                                    ("0", incarnation_response("incarnation-foreign-incarnation", original.as_ref())),
+                                "GetSandbox" if case == "refused-create-observation-unavailable" => ("14", Vec::new()),
+                                "GetSandbox" if case.starts_with("refused-create-") => ("5", Vec::new()),
                                 "GetSandbox" if absent && matches!(case, "absence-error" | "delete-not-found-unproved") => ("14", Vec::new()),
                                 "GetSandbox" if absent && case != "absence-unproved" => ("5", Vec::new()),
                                 "GetSandbox" => match case {
@@ -3802,7 +3811,7 @@ pub(crate) mod tests {
                                         "invalid-argument-delete-not-found" | "delete-not-found-unproved" => "5",
                                         _ => "0",
                                     }, match case {
-                                        "foreign-delete-completed" | "incarnation-foreign-delete-completed" => b"\x10\x01\x1a\x08other-id".to_vec(),
+                                        "refused-create-foreign-occupant" | "foreign-delete-completed" | "incarnation-foreign-delete-completed" => b"\x10\x01\x1a\x08other-id".to_vec(),
                                         "foreign-delete-accepted" | "incarnation-foreign-delete-accepted" => b"\x10\x02\x1a\x08other-id".to_vec(),
                                         _ => b"\x10\x01\x1a\x09native-id".to_vec(),
                                     })
