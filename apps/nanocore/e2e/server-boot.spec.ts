@@ -104,6 +104,7 @@ describe('nanocore e2e server boot', () => {
       expect(enrollment.status, body.code).toBe(201);
       expect(body).toMatchObject({ deploymentId, targetSlot: 'A' });
       expect(isEntityId('host', body.identityId)).toBe(true);
+      expect(body.identityId).not.toBe(identityId);
       expect(await lstat(slot('A').secretPath)).toMatchObject({ mode: 0o100600 });
       const companion = await readFile(slot('A').companionPath, 'utf8');
       expect(companion).toContain(`=${deploymentId}\n`);
