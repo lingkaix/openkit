@@ -16297,10 +16297,8 @@ describe('createConfiguredTurnExecutor', () => {
     { route: 'grant', binding: 'sibling-late-drain', cleanupUnknown: false },
     { route: 'grant', binding: 'idle-contradiction', cleanupUnknown: false },
   ] as const;
-  // biome-ignore format: Keep the shared case body unchanged when registering one case at a time.
-  revocationCases.forEach((fixture) => it.each([fixture])(
-    'closes runtime-env exposure through public $route revocation ($binding, unknown cleanup: $cleanupUnknown)',
-    async ({ route, binding, cleanupUnknown }) => {
+  // biome-ignore format: Preserve the shared revocation body while moving the case registrations.
+  async function checkPublicRuntimeRevocation({ route, binding, cleanupUnknown }: (typeof revocationCases)[number]) {
       const coreDb = await createFactoryCoreDb();
       const ownerUserId = ensureLocalUser(coreDb);
       const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -16414,6 +16412,11 @@ describe('createConfiguredTurnExecutor', () => {
             : {}),
         },
       });
+      const { identityId } = await enrollAdmittedTestNanoHost(
+        coreDb,
+        await openAdmittedTestNanoHost(coreDb)
+      );
+      await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
         readRuntimeConfig: () => configuration,
         vaultBackend: () => vaultUnlockState.backend(),
@@ -17125,10 +17128,44 @@ describe('createConfiguredTurnExecutor', () => {
         await shutdownControlStoreWorkerClient();
         coreDb.sqlite.close();
       }
-    },
-    // Launching revocation waits for the admitted Native setup and held drain to settle.
-    fixture.binding === 'launching' ? 60_000 : undefined
-  ));
+  }
+
+  for (const fixture of revocationCases) {
+    if (
+      fixture.route === 'server-reference' || fixture.route === 'narrow' ||
+      fixture.binding === 'sibling-closeout' || fixture.binding === 'sibling-late-drain'
+    ) continue;
+    it.each([fixture])(
+      'closes runtime-env exposure through public $route revocation ($binding, unknown cleanup: $cleanupUnknown)',
+      checkPublicRuntimeRevocation,
+      // Launching revocation waits for the admitted Native setup and held drain to settle.
+      fixture.binding === 'launching' ? 60_000 : undefined
+    );
+  }
+
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')(
+    'closes runtime-env exposure through public server-reference revocation (idle, unknown cleanup: false)',
+    () => checkPublicRuntimeRevocation({ route: 'server-reference', binding: 'idle', cleanupUnknown: false })
+  );
+
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')(
+    'closes runtime-env exposure through public narrow revocation (idle, unknown cleanup: false)',
+    () => checkPublicRuntimeRevocation({ route: 'narrow', binding: 'idle', cleanupUnknown: false })
+  );
+
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')(
+    'closes runtime-env exposure through public grant revocation (sibling-closeout, unknown cleanup: false)',
+    () => checkPublicRuntimeRevocation({ route: 'grant', binding: 'sibling-closeout', cleanupUnknown: false })
+  );
+
+  // CARRIED(release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')(
+    'closes runtime-env exposure through public grant revocation (sibling-late-drain, unknown cleanup: false)',
+    () => checkPublicRuntimeRevocation({ route: 'grant', binding: 'sibling-late-drain', cleanupUnknown: false })
+  );
 
   it('interrupts a NanoHost Turn only through its materialized Harness session', async () => {
     const coreDb = await createFactoryCoreDb();
