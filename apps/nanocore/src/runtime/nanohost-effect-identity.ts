@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { compareCodeUnits } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import type {
   NanoHostEffectOperation,
   NanoHostSessionEffectRequest,
@@ -54,17 +54,15 @@ export function createNanoHostEffectRequest(
   const identityInput = privateKeys
     ? Object.fromEntries(Object.entries(commandInput).filter(([key]) => !privateKeys.has(key)))
     : commandInput;
-  const requestId = createHash('sha256')
-    .update(
-      stableNanoHostEffectJson({
-        backendSessionId: identity.backendSessionId,
-        input: identityInput,
-        leaseId: attemptId,
-        operation,
-        packageSnapshotId: identity.packageSnapshotId,
-      })
-    )
-    .digest('hex');
+  const requestId = sha256Hex(
+    stableNanoHostEffectJson({
+      backendSessionId: identity.backendSessionId,
+      input: identityInput,
+      leaseId: attemptId,
+      operation,
+      packageSnapshotId: identity.packageSnapshotId,
+    })
+  );
   return {
     input: placement === undefined ? commandInput : { ...commandInput, placement },
     kind: operation,
@@ -83,7 +81,7 @@ export function nanoHostSandboxCreatePayloadDigest(
 ): string {
   if (Object.hasOwn(commandInput, 'placement') || Object.hasOwn(commandInput, 'requestId'))
     throw new Error('Sandbox Create payload requires ordinary pre-carriage command input.');
-  return `sha256:${createHash('sha256').update(stableNanoHostEffectJson(commandInput), 'utf8').digest('hex')}`;
+  return `sha256:${sha256Hex(stableNanoHostEffectJson(commandInput))}`;
 }
 
 /** Identifies the first image operation from the immutable Worker package and anchor. */

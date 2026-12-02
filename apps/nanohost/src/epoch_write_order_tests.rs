@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use super::tests::{origin_storage_record, retained_binding_observation};
 use super::{
     EpochCoordinator, EpochFault, EpochMemberMonitor, LifecycleEffectOutput, MemberFailureSignal,
-    RuntimeEffectKind, WriterAbsenceProof,
+    RuntimeEffectKind, STORAGE_WRITE_EPOCH_FENCED, WriterAbsenceProof,
 };
 use crate::environment_provider::LifecycleEffectError;
 #[cfg(target_os = "linux")]
@@ -37,13 +37,14 @@ use crate::openshell_client::{
     LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest,
 };
 use crate::persistent_volume::tests::{stored_association, stored_layout, test_store};
-use crate::persistent_volume::{StorageAttachmentRequest, StorageMount, StorageTargetBinding};
+use crate::persistent_volume::{
+    StorageAttachAdmission, StorageAttachmentRequest, StorageMount, StorageTargetBinding,
+};
 use crate::sandbox_bridge::{EffectCarriage, ImportEntry};
 use crate::workspace_collect::{WorkspaceCollectDelivery, execute_collect, pause_at_boundary};
 
 const STORAGE_REF: &str = "wst_019af584-1234-7abc-8123-456789abcdef";
 const ADDRESS: &str = "nh-keplbp5c6sa3ohuf";
-const REFUSED: &str = "sandbox original storage binding refused";
 const IMAGE_ACQUIRE_REFUSED: &str = "image.acquire refused by failed epoch";
 const IMAGE_BUILD_REFUSED: &str = "image.build refused by failed epoch";
 
@@ -373,6 +374,7 @@ fn attach(
     coordinator: &mut EpochCoordinator,
     storage_ref: &str,
     generation: u64,
+    admission: StorageAttachAdmission,
 ) -> Result<Vec<StorageMount>, &'static str> {
     let record = origin_storage_record(coordinator.physical_epoch(), storage_ref, generation);
     let original = OriginalPlacement::from_record(&record).unwrap();
@@ -382,6 +384,7 @@ fn attach(
         &format!("sha256:{}", "a".repeat(64)),
         &reattach_request(storage_ref, generation),
         &original,
+        admission,
     )
 }
 
@@ -391,11 +394,9 @@ fn prepare_credential_target(
     volume: &Path,
 ) -> Result<(), &'static str> {
     coordinator.fixture_storage_layout = Some(stored_layout());
-    let mut mounts = vec![StorageMount {
-        source: volume.to_path_buf(),
-        target: "/sandbox".into(),
-        credential: None,
-    }];
+    let mut mounts = vec![coordinator
+        .persistent_volumes
+        .fixture_retained_mount(volume, "/sandbox")];
     let bindings = vec![crate::credential_carrier::CredentialBinding {
         declaration_id: "declaration-one".into(),
         plan_id: "plan-one".into(),
@@ -440,9 +441,14 @@ fn assert_nothing_written(
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn attach_after_fence_writes_nothing_and_healthy_attach_writes() {
     // An existing detached association reaches the metadata write. A new one reaches association creation.
-    for (label, storage_ref, generation) in [
-        ("attach-existing", STORAGE_REF, 2),
-        ("attach-new", "wst_019af584-9999-7abc-8123-456789abcdef", 1),
+    for (label, storage_ref, generation, admission) in [
+        ("attach-existing", STORAGE_REF, 2, StorageAttachAdmission::ExistingOnly),
+        (
+            "attach-new",
+            "wst_019af584-9999-7abc-8123-456789abcdef",
+            1,
+            StorageAttachAdmission::AuthorizedFirstCreate,
+        ),
     ] {
         for fenced in [true, false] {
             let root = fresh_root(label);
@@ -453,9 +459,9 @@ async fn attach_after_fence_writes_nothing_and_healthy_attach_writes() {
             if fenced {
                 fence_first(&mut coordinator, &root);
             }
-            let outcome = attach(&mut coordinator, storage_ref, generation);
+            let outcome = attach(&mut coordinator, storage_ref, generation, admission);
             if fenced {
-                assert_eq!(outcome.unwrap_err(), REFUSED, "{label}");
+                assert_eq!(outcome.unwrap_err(), STORAGE_WRITE_EPOCH_FENCED, "{label}");
                 assert_nothing_written(label, &root, coordinator, &before);
             } else {
                 assert_ne!(
@@ -494,7 +500,7 @@ async fn credential_target_after_fence_writes_nothing_and_healthy_target_is_crea
         }
         let outcome = prepare_credential_target(&mut coordinator, &volume);
         if fenced {
-            assert_eq!(outcome.unwrap_err(), REFUSED);
+            assert_eq!(outcome.unwrap_err(), STORAGE_WRITE_EPOCH_FENCED);
             assert_nothing_written("credential-target", &root, coordinator, &before);
         } else {
             // The fixture has no private mount namespace, so preparation stops after the retained target exists.
@@ -531,7 +537,7 @@ async fn purge_after_fence_writes_nothing_and_healthy_purge_removes() {
             }
             let outcome = coordinator.purge_storage(STORAGE_REF, 1);
             if fenced {
-                assert_eq!(outcome.unwrap_err(), REFUSED, "{label}");
+                assert_eq!(outcome.unwrap_err(), STORAGE_WRITE_EPOCH_FENCED, "{label}");
                 assert_nothing_written(label, &root, coordinator, &before);
             } else {
                 assert_eq!(outcome.unwrap()["state"], "purged", "{label}");
@@ -704,7 +710,7 @@ async fn paused_registered_purge_ends_before_the_marker_and_the_report() {
         let before = retained_bytes(&root);
         assert_eq!(
             coordinator.purge_storage("storage-one", 1).unwrap_err(),
-            REFUSED
+            STORAGE_WRITE_EPOCH_FENCED
         );
         assert_nothing_written(label, &root, coordinator, &before);
         fs::remove_dir_all(root).unwrap();
@@ -724,7 +730,7 @@ async fn paused_registered_attach_ends_before_the_marker_and_the_report() {
         &mut coordinator,
         ended,
         |coordinator| {
-            attach(coordinator, STORAGE_REF, 2).unwrap();
+            attach(coordinator, STORAGE_REF, 2, StorageAttachAdmission::ExistingOnly).unwrap();
         },
     );
     drop(coordinator);
@@ -2299,7 +2305,7 @@ fn create_refused_inside_the_fence_gets_the_member_fault_before_any_result() {
                     );
                     let before = retained_bytes(&root);
                     let executed = crate::execute_effect_command(&mut coordinator, &mut command);
-                    assert_eq!(executed.err(), Some(REFUSED), "{label}");
+                    assert_eq!(executed.err(), Some(STORAGE_WRITE_EPOCH_FENCED), "{label}");
                     assert_eq!(creates(), 0, "{label}: a Create was submitted after the fence");
                     assert_eq!(
                         retained_bytes(&root),

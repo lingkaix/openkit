@@ -89,13 +89,24 @@ interface EffectCommand {
   imageReference: string;
   imageDigest: string;
   sandboxId: string;
+  placement?: {
+    providerAddress: string;
+    providerNativeId: string | null;
+    storageRef: string;
+    writerGeneration: number;
+  };
   sandboxBindingRef: string;
   sandboxIntegrationBindingRef: string;
   mode: 'baseline' | 'capture';
   relativePath: string;
   presence: string;
   slot: string;
-  storage: { targets: Array<{ target: string; initialized?: boolean }>; [key: string]: unknown };
+  storage: {
+    attachmentGeneration: number;
+    storageRef: string;
+    targets: Array<{ target: string; initialized?: boolean }>;
+    [key: string]: unknown;
+  };
   body: {
     agentSessionId: string;
     workspaceId: string;
@@ -556,11 +567,18 @@ async function runPublicWorkerMcpTurn(input: {
     },
   });
   const sandbox = await waitForEffect(h2, 'sandbox.create', () => taskFailure);
-  const sandboxId = requireString(sandbox.command.sandboxId, 'Sandbox id');
+  const original = sandbox.command.placement;
+  assert.ok(original, 'Sandbox Create must carry the original placement.');
+  const sandboxId = requireString(original.providerAddress, 'Original provider address');
+  assert.equal(original.providerNativeId, null);
+  assert.equal(original.storageRef, sandbox.command.storage.storageRef);
+  assert.equal(original.writerGeneration, sandbox.command.storage.attachmentGeneration);
+  const providerNativeId = `fixture-${sandboxId}`;
   await settleJsonEffect(h2, 'sandbox.create', {
     requestId: sandbox.command.requestId,
     sandboxId,
-    state: 'created',
+    providerNativeId,
+    state: sandboxId,
     storage: {
       ...sandbox.command.storage,
       targets: sandbox.command.storage.targets.map((target) => ({
@@ -571,6 +589,8 @@ async function runPublicWorkerMcpTurn(input: {
   });
 
   const bridge = await waitForEffect(h2, 'bridge.open', () => taskFailure);
+  assert.equal(bridge.command.placement?.providerAddress, sandboxId);
+  assert.equal(bridge.command.placement?.providerNativeId, providerNativeId);
   const integrationBindingRef = requireString(
     bridge.command.sandboxIntegrationBindingRef,
     'Sandbox Integration binding'
