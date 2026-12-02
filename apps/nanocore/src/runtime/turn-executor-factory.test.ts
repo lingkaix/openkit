@@ -10142,6 +10142,7 @@ describe('createConfiguredTurnExecutor', () => {
       let sourcePath = '';
       let serial = 0;
       const f = await admitIdleSupplyResident(`observation_bridge_${mode}`, {
+        enrollHost: true,
         ...(mode === 'committed' ? { finalSequence: 2 } : {}),
         configurePackage: async (pkg, coreDb) => {
           pkg.observability.captureCoverage = { scope: 'server', value: 'on' };
@@ -10613,6 +10614,7 @@ describe('createConfiguredTurnExecutor', () => {
     const tree = 'b'.repeat(40);
     const source = collectionGitSource(commit);
     const f = await admitIdleSupplyResident('remote_git_baseline', {
+      enrollHost: true,
       admittedHarnessPeer: true,
       gitBaseline: { commit, tree },
       workspaceDataSourceCatalog: source.catalog,
@@ -10695,6 +10697,7 @@ describe('createConfiguredTurnExecutor', () => {
         finish = resolve;
       });
       const f = await admitIdleSupplyResident(`capture_${boundary}`, {
+        enrollHost: true,
         finishAfterLiveCheck: boundary === 'release',
         onCollection: async (request) => {
           if (request.input.mode === 'baseline')
@@ -10719,6 +10722,45 @@ describe('createConfiguredTurnExecutor', () => {
         carried?: NanoHostSessionEffectRequest
       ) => {
         const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+        if (request.kind === 'storage.inspect') {
+          const placement = WorkerStoragePlacementRecordSchema.parse(
+            f.effects.find(({ kind }) => kind === 'sandbox.create')?.input.placement
+          );
+          const { storage, target } = readAdmittedTestNanoHost(f.coreDb, (sqlite) => ({
+            storage: getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef }),
+            target: getNanoHostRuntimeTarget({ sqlite }, placement.runtimeTargetId),
+          }));
+          if (
+            !storage ||
+            !target ||
+            !request.consumeResult ||
+            request.input.storageRef !== placement.storageRef ||
+            request.input.attachmentGeneration !== placement.writerGeneration
+          )
+            throw new Error('Expected inspection of the original storage generation.');
+          const beforeDelivery = await request.beforeDelivery?.();
+          const recheck =
+            typeof beforeDelivery === 'function'
+              ? beforeDelivery
+              : beforeDelivery?.kind === 'valid'
+                ? beforeDelivery.value
+                : undefined;
+          if (recheck?.()?.kind !== 'valid')
+            throw new Error('The original storage inspection lost authority.');
+          f.effects.push(request);
+          const retained = {
+            attachment: null,
+            layoutDigest: storage.layoutDigest,
+            scopeDigest: storage.scopeDigest,
+            state: 'available',
+            storageRef: storage.storageRef,
+            targets: storage.targets
+              .filter(({ active }) => active)
+              .map(({ target, volumeRef, initialized }) => ({ target, volumeRef, initialized })),
+          };
+          await request.consumeResult(retained, { connectionGeneration: target.connectionGeneration });
+          return retained;
+        }
         const result = carried
           ? await dispatchEffect(requestOrConnection, carried)
           : await dispatchEffect(request);
@@ -10743,6 +10785,12 @@ describe('createConfiguredTurnExecutor', () => {
           await inspection;
         }
         const original = f.environmentPackage.scope;
+        if (boundary !== 'turn-end') {
+          await new FsStore({ dataRoot: f.coreDb.dataRoot }).updateAgentSession(
+            original.agentSessionId,
+            { nativeHandleDigest: f.readyDigest }
+          );
+        }
         const successor =
           boundary === 'successor'
             ? await completeNanoHostPackage({
@@ -10942,6 +10990,7 @@ describe('createConfiguredTurnExecutor', () => {
         }
       };
       const f = await admitIdleSupplyResident(`candidate_${gitSource}_${format}`, {
+        enrollHost: true,
         ...(gitSource
           ? {
               admittedHarnessPeer: true,
@@ -11997,6 +12046,7 @@ describe('createConfiguredTurnExecutor', () => {
   it('preserves a refused collection without a cursor advance, receipt, or review', async () => {
     const failure = { outcome: 'credential_hit' };
     const f = await admitIdleSupplyResident('closed_failures', {
+      enrollHost: true,
       onCollection: async (request) =>
         request.input.mode === 'baseline'
           ? {
@@ -12040,6 +12090,7 @@ describe('createConfiguredTurnExecutor', () => {
       finish = resolve;
     });
     const f = await admitIdleSupplyResident('prior_capture', {
+      enrollHost: true,
       onCollection: async (request) => {
         if (request.input.mode === 'baseline')
           return {
