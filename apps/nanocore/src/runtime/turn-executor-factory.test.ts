@@ -19510,11 +19510,28 @@ describe('createConfiguredTurnExecutor', () => {
           schemaVersion: 2 as const,
           sequence: command.sequence,
         };
-        await settleNanoHostHarnessOperation(coreDb, {
+        const settlement = settleNanoHostHarnessOperation(coreDb, {
           result,
           sandboxIntegrationBindingRef: integrationRef,
           timestamp: '2026-09-06T00:00:01.000Z',
         });
+        if (operation === 'session.open' && openedDigest !== predecessorDigest) {
+          const message = 'NanoHost Harness open conflicts with the original resume digest.';
+          await expect(settlement.catch((failure: unknown) => {
+            if (!(failure instanceof Error)) throw failure;
+            runtime.failNanoHostHarnessDelivery(command, failure);
+            throw failure;
+          })).rejects.toMatchObject({
+            message,
+            cause: {
+              code: 'precondition',
+              commit: 'not-committed',
+              domain: { operation: 'nanohost-owner', code: 'harness_refused', message, status: 409 },
+            },
+          });
+          return command;
+        }
+        await settlement;
         await runtime.acceptNanoHostHarnessResult(result);
         return command;
       };
@@ -19547,8 +19564,12 @@ describe('createConfiguredTurnExecutor', () => {
         },
       });
       if (openedDigest !== predecessorDigest) {
-        await expect(launch).rejects.toThrow('session.open result is incompatible');
+        await expect(launch).rejects.toThrow('NanoHost Harness session.open delivery incomplete: outcome unknown.');
         expect(recordedDigests).toEqual([]);
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite.prepare(`SELECT COUNT(*) AS count FROM harness_instance_records
+            WHERE operation = 'turn.start' OR active_turn_count <> 0`).get()
+        )).toEqual({ count: 0 });
         return;
       }
       await settleNext('turn.start', {
