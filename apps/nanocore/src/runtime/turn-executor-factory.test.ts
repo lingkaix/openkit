@@ -3563,7 +3563,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'idle eviction and reattachment'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3587,7 +3587,10 @@ it.each(['permanent closure', 'foreign Delete refusal'] as const)(
     return id;
   };
   const workspaceA = await create('workspace.create', { name: 'Project A' });
+  const workspaceB = await create('workspace.create', { name: 'Project B' });
   const threadA1 = await create('thread.create', { workspaceId: workspaceA, name: 'First', visibility: 'workspace' });
+  const threadA2 = await create('thread.create', { workspaceId: workspaceA, name: 'Second', visibility: 'workspace' });
+  const threadB1 = await create('thread.create', { workspaceId: workspaceB, name: 'First', visibility: 'workspace' });
   const agent = createTestAgentSetup({ requiredCapabilities: ['trusted-worker-inference-relay'] }).manifest;
   const config = createInMemoryRuntimeConfigSnapshot({
     ...loadRuntimeConfig(coreDb.dataRoot),
@@ -3639,7 +3642,13 @@ it.each(['permanent closure', 'foreign Delete refusal'] as const)(
     await ended;
     authority.admit({ identityId: target.identityId, connectionGeneration: target.connectionGeneration, physicalConnection: physical });
     await dispatch.readiness(physical, factoryLoginProviderReadiness(target.physicalEpoch), admittedReadinessTarget({ ...target, coreDb }));
-    installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate);
+    const volumes = scenario === 'idle eviction and reattachment' ? new Map<string, ModeledRetainedVolume>() : undefined;
+    const firstInspection = Promise.withResolvers<void>();
+    const resumeInspection = Promise.withResolvers<void>();
+    installFactoryLoginCreatePeer(dispatch, physical, enqueueCreate, volumes, async () => {
+      firstInspection.resolve();
+      await resumeInspection.promise;
+    });
     const app = appOwner.createApp({
       coreDb, dataRoot: coreDb.dataRoot, store, mode: 'local', localUserId,
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -3695,9 +3704,54 @@ it.each(['permanent closure', 'foreign Delete refusal'] as const)(
     const first = await complete(workspaceA, threadA1);
     const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
     expect(original).toBeDefined();
-    const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
-    await expectOriginalPlacementClosure({ coreDb, target, first, original: original!, localUserId,
-      foreignDelete: scenario === 'foreign Delete refusal' });
+    if (scenario !== 'idle eviction and reattachment') {
+      const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
+      await expectOriginalPlacementClosure({ coreDb, target, first, original: original!, localUserId,
+        foreignDelete: scenario === 'foreign Delete refusal' });
+      return;
+    }
+    const readOriginalRelease = () => readAdmittedTestNanoHost(coreDb, (sqlite) => {
+      const claim = storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: first.attemptId });
+      const participant = claim && storageOwners.getWorkerStorageParticipant({ sqlite }, {
+        storageRef: claim.storageRef,
+        attachmentGeneration: claim.writerGeneration,
+        agentSessionId: first.agentSessionId,
+      });
+      return { claim, participant };
+    });
+    const originalBytes = volumes!.get(original!.storageRef)!.bytes;
+    const incoming = complete(workspaceA, threadA2);
+    try {
+      await Promise.race([
+        firstInspection.promise,
+        incoming.then(() => { throw new Error('Successor completed before Host detachment was inspected.'); }),
+      ]);
+      expect(volumes!.get(original!.storageRef)).toMatchObject({ attachment: null, bytes: originalBytes });
+      expect(readProjectAStorage()).toContainEqual(original);
+      expect(readOriginalRelease()).toMatchObject({
+        claim: { releaseProofRef: null }, participant: { releaseProofRef: null },
+      });
+    } finally {
+      resumeInspection.resolve();
+    }
+    await incoming;
+    expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
+      state: 'idle', revision: original!.revision + 1, storageRef: original!.storageRef,
+      attachmentGeneration: original!.attachmentGeneration, currentSandboxBindingRef: null,
+    }));
+    const retired = readOriginalRelease()!;
+    expect(retired.claim?.releaseProofRef).toEqual(expect.any(String));
+    expect(retired.participant?.releaseProofRef).toBe(retired.claim?.releaseProofRef);
+    expect(volumes!.get(original!.storageRef)).toMatchObject({ attachment: null, bytes: originalBytes });
+    await complete(workspaceB, threadB1);
+    await complete(workspaceA, threadA1);
+    expect(volumes!.get(original!.storageRef)).toMatchObject({ bytes: originalBytes, attachment: { generation: original!.attachmentGeneration + 1 } });
+    expect(readOriginalRelease()).toEqual(retired);
+    expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
+      storageRef: original!.storageRef,
+      attachmentGeneration: original!.attachmentGeneration + 1,
+      state: 'attached',
+    }));
   } finally {
     admissions.mockRestore();
     client.destroy();
@@ -30300,40 +30354,94 @@ function factoryLoginProviderReadiness(physicalEpoch: string | null): Buffer {
   }));
 }
 
-/** Lets the Login peer reply to a Create only after authenticated transport admission. */
+type ModeledRetainedVolume = {
+  readonly generation: number;
+  readonly scopeDigest: string;
+  readonly layoutDigest: string;
+  readonly targets: readonly Readonly<Record<string, unknown>>[];
+  readonly bytes: Buffer;
+  attachment: { readonly generation: number; readonly sandboxId: string } | null;
+};
+
+/** Lets the peer reply to a Create or release inspection only after authenticated transport admission. */
 function installFactoryLoginCreatePeer(
   dispatch: NanoHostSessionDispatch,
   physical: object,
-  enqueue: (request: NanoHostSessionEffectRequest) => Promise<unknown>
+  enqueue: (request: NanoHostSessionEffectRequest) => Promise<unknown>,
+  volumes?: Map<string, ModeledRetainedVolume>,
+  beforeInspection?: () => Promise<void>
 ): void {
   const modeledEffect = dispatch.effect.bind(dispatch);
   dispatch.effect = async (requestOrConnection: object, carried?: NanoHostSessionEffectRequest) => {
     const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
-    if (request.kind !== 'sandbox.create')
-      return carried ? modeledEffect(requestOrConnection, carried) : modeledEffect(request);
+    const kind = request.kind;
+    if (kind !== 'sandbox.create' && !(volumes && (kind === 'storage.inspect' || kind === 'storage.purge'))) {
+      const result = await (carried ? modeledEffect(requestOrConnection, carried) : modeledEffect(request));
+      if (kind === 'sandbox.delete' && volumes)
+        for (const volume of volumes.values())
+          if (volume.attachment?.sandboxId === request.input.sandboxId) volume.attachment = null;
+      return result;
+    }
 
     const pending = enqueue(request);
     let polling = true;
     const command = await Promise.race([
       pending.then(() => {
-        throw new Error('Create settled without an authenticated poll.');
+        throw new Error(`${kind} settled without an authenticated poll.`);
       }),
       (async () => {
         while (polling) {
           request.signal?.throwIfAborted();
-          const command = await dispatch.poll(physical, 'sandbox.create');
+          const command = await dispatch.poll(physical, kind);
           if (command) return command;
           await nextTurn();
         }
-        throw new Error('Create poll stopped without a command.');
+        throw new Error(`${kind} poll stopped without a command.`);
       })(),
     ]).finally(() => {
       polling = false;
     });
+    if (kind !== 'sandbox.create') {
+      const storageRef = String(command.storageRef);
+      const volume = volumes!.get(storageRef);
+      expect(volume?.generation, 'Host command uses the original writer generation').toBe(command.attachmentGeneration);
+      if (kind === 'storage.purge') {
+        expect(volume?.attachment).toBeNull();
+        volumes!.delete(storageRef);
+        await dispatch.result(physical, kind, { requestId: command.requestId, storageRef, state: 'purged' });
+      } else {
+        const { attachment, scopeDigest, layoutDigest, targets } = volume!;
+        await beforeInspection?.();
+        await dispatch.result(physical, kind, {
+          requestId: command.requestId, storageRef,
+          state: attachment ? 'attached' : 'available', attachment, scopeDigest, layoutDigest, targets,
+          capacity: { availableBytes: 65_536, totalBytes: 131_072 },
+        });
+      }
+      return pending;
+    }
     const original = WorkerStoragePlacementRecordSchema.parse(command.placement);
     const storage = command.storage as {
+      readonly storageRef: string;
+      readonly attachmentGeneration: number;
+      readonly scopeDigest: string;
+      readonly layoutDigest: string;
       readonly targets: readonly Readonly<Record<string, unknown>>[];
     };
+    const targets = storage.targets.map((target) => ({ ...target, initialized: true }));
+    if (volumes) {
+      const prior = volumes.get(storage.storageRef);
+      if (prior) {
+        expect(prior.attachment).toBeNull();
+        expect(storage.attachmentGeneration).toBe(prior.generation + 1);
+      }
+      volumes.set(storage.storageRef, {
+        generation: storage.attachmentGeneration,
+        scopeDigest: storage.scopeDigest, layoutDigest: storage.layoutDigest, targets,
+        bytes: prior?.bytes ?? Buffer.from(`retained:${storage.storageRef}`),
+        attachment: { generation: storage.attachmentGeneration, sandboxId: original.providerAddress },
+      });
+    }
     expect(original.createOperationId).toBe(command.requestId);
     expect(original.providerNativeId).toBeNull();
     await dispatch.result(physical, 'sandbox.create', {
@@ -30341,10 +30449,7 @@ function installFactoryLoginCreatePeer(
       sandboxId: original.providerAddress,
       providerNativeId: `factory-login-${original.providerAddress}`,
       state: original.providerAddress,
-      storage: {
-        ...storage,
-        targets: storage.targets.map((target) => ({ ...target, initialized: true })),
-      },
+      storage: { ...storage, targets },
     });
     return pending;
   };

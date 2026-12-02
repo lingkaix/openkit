@@ -287,7 +287,7 @@ function claimIdleSandboxDrain(
   const targets = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id, sandbox_binding_ref AS binding,
     sandbox_compatibility_key AS compatibility, origin_host_epoch_id AS epoch
-    FROM sandbox_runtime_records WHERE runtime_target_id=?`)
+    FROM sandbox_runtime_records WHERE runtime_target_id=? AND release_proof_ref IS NULL`)
     .all(input.runtimeTargetId) as Array<{
     id: string;
     binding: string;

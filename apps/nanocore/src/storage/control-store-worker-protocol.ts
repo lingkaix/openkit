@@ -398,6 +398,8 @@ import {
   type ControlWorkerStorageInput,
   ControlWorkerStorageInputSchema,
   ControlWorkerStorageRefusalSchema,
+  type ControlWorkerStorageRelease,
+  ControlWorkerStorageReleaseSchema,
   ControlWorkerStorageResultSchema,
 } from './worker-storage-binding-codecs.js';
 import {
@@ -1128,6 +1130,11 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
     input: ControlWorkerStorageInputSchema.refine((input) => input.kind === 'purge-pending'),
     coreIdentity: z.string().regex(/^\d+:\d+$/),
   }),
+  z.strictObject({
+    kind: z.literal('worker-storage-release'),
+    input: ControlWorkerStorageReleaseSchema,
+    coreIdentity: z.string().regex(/^\d+:\d+$/),
+  }),
 ]);
 
 /** Original local tuples posted only on a specific acknowledged NanoHost opening. */
@@ -1195,6 +1202,11 @@ export type NanoHostOwnerMutation =
     }
   | { readonly kind: 'worker-storage-binding'; readonly input: NanoHostLocalWorkerStorageInput }
   | {
+      readonly kind: 'worker-storage-release';
+      readonly input: ControlWorkerStorageRelease;
+      readonly coreIdentity: string;
+    }
+  | {
       readonly kind: 'worker-storage-purge';
       readonly input: Extract<ControlWorkerStorageInput, { kind: 'purge-pending' }>;
       readonly coreIdentity: string;
@@ -1255,13 +1267,17 @@ const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
     kind: z.literal('worker-storage-purge'),
     value: ControlWorkerStorageResultSchema,
   }),
+  z.strictObject({
+    kind: z.literal('worker-storage-release'),
+    value: ControlWorkerStorageResultSchema,
+  }),
 ]);
 
 /** Correlates the original tuple's local result with the covering FULL acknowledgement. */
 export type NanoHostOwnerMutationResult =
   | Exclude<
       z.infer<typeof nanoHostOwnerResultSchema>,
-      { kind: 'worker-storage-binding' | 'worker-storage-purge' }
+      { kind: 'worker-storage-binding' | 'worker-storage-purge' | 'worker-storage-release' }
     >
   | {
       readonly kind: 'worker-storage-binding';
@@ -1269,6 +1285,10 @@ export type NanoHostOwnerMutationResult =
     }
   | {
       readonly kind: 'worker-storage-purge';
+      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageReservationAcknowledgement;
+    }
+  | {
+      readonly kind: 'worker-storage-release';
       readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageReservationAcknowledgement;
     };
 
