@@ -654,7 +654,7 @@ async function health() {
 }
 
 /** Require the authenticated configured RuntimeTarget, including fresh epoch acknowledgement. */
-async function readiness() {
+async function readiness(priorConnectionGeneration) {
   return until(
     'NanoHost readiness',
     async () => {
@@ -665,7 +665,12 @@ async function readiness() {
         throw error;
       }
     },
-    (value) => value?.ready && value.freshEmpty && value.predecessorFenced
+    (value) =>
+      value?.ready &&
+      value.freshEmpty &&
+      value.predecessorFenced &&
+      (priorConnectionGeneration === undefined ||
+        value.connectionGeneration > priorConnectionGeneration)
   );
 }
 
@@ -907,6 +912,165 @@ async function fileObservation(turn) {
   assert.equal(artifact.origin.turnId, turn.id);
 }
 
+/** Observe only the original association, its placement claims and its epoch-fence fact in a live query. */
+async function reconnectClaims(label, storageRef) {
+  const script = `
+import assert from 'node:assert/strict';
+import { inspectServerOwnerFile, openServerOwnerReadConnection } from './dist/storage/db.js';
+const root = '/data/openkit';
+const file = await inspectServerOwnerFile(root, 'nanohost');
+assert.ok(file, 'The existing NanoHost owner must be present');
+const reader = await openServerOwnerReadConnection(root, 'nanohost', (identity) => {
+  assert.equal(identity, \`\${file.dev}:\${file.ino}\`);
+});
+try {
+  console.log(JSON.stringify(reader.prepare(\`
+    SELECT b.storage_ref AS storageRef, b.state, b.attachment_generation AS generation,
+      b.current_sandbox_binding_ref AS holder, c.sandbox_binding_ref AS claimHolder,
+      c.sandbox_runtime_id AS claimId, c.provider_address AS sandboxId,
+      c.origin_host_epoch_id AS originEpoch, c.writer_generation AS writerGeneration,
+      c.release_proof_ref IS NOT NULL AS released,
+      (json_extract(t.vault_epoch_fence_json, '$.placement') IS NOT NULL OR
+       json_extract(t.vault_epoch_fence_json, '$.intent') IS NOT NULL OR
+       json_extract(t.vault_epoch_fence_json, '$.receipt') IS NOT NULL) AS epochFence
+    FROM worker_storage_bindings b
+    JOIN nanohost_runtime_targets t ON t.target_id = b.runtime_target_id
+    JOIN sandbox_runtime_records c ON c.storage_ref = b.storage_ref
+    WHERE b.storage_ref = ?
+  \`).all(process.argv[1])));
+} finally {
+  reader.close();
+}
+`;
+  return JSON.parse(
+    await command(`${label}-claims`, 'docker', [
+      'exec',
+      'golden-path-app',
+      'node',
+      '--input-type=module',
+      '-e',
+      script,
+      storageRef,
+    ])
+  );
+}
+
+/** Read the real Host Volume owner without invoking a lifecycle or transport effect. */
+async function reconnectVolume(label, storageRef) {
+  const status = await command(`${label}-host`, 'systemctl', [
+    'show',
+    '--property=MainPID',
+    '--property=InvocationID',
+    'openkit-nanohost.service',
+  ]);
+  const { MainPID: pid, InvocationID: invocation } = Object.fromEntries(
+    status
+      .trim()
+      .split('\n')
+      .map((line) => line.split('='))
+  );
+  assert.match(pid ?? '', /^[1-9]\d*$/, 'NanoHost must be running during the reconnect');
+  assert.match(invocation ?? '', /^(?!0+$)[a-f0-9]{32}$/, 'A live service invocation is required');
+  const key = (ref) => createHash('sha256').update(ref).digest('hex');
+  const association = `/proc/${pid}/root/var/lib/openkit/nanohost-work/${key(storageRef)}`;
+  const metadata = JSON.parse(await fs.readFile(path.join(association, 'identity.json'), 'utf8'));
+  const volumes = [];
+  for (const { volumeRef, initialized } of metadata.targets) {
+    const stat = await fs.lstat(path.join(association, 'volumes', key(volumeRef)), {
+      bigint: true,
+    });
+    assert.ok(stat.isDirectory(), 'Each retained Volume must have a real directory');
+    volumes.push({ volumeRef, initialized, directory: `${stat.dev}:${stat.ino}` });
+  }
+  return {
+    pid,
+    invocation,
+    storageRef: metadata.storageRef,
+    state: metadata.state,
+    generation: metadata.attachmentGeneration,
+    attachment: metadata.attachment && {
+      generation: metadata.attachment.generation,
+      sandboxId: metadata.attachment.sandboxId,
+    },
+    volumes,
+  };
+}
+
+/** A new transport generation must not act as a fence or release for the retained writer. */
+function verifyReconnect(storageRef, before, after) {
+  for (const { target, claims, volume } of [before, after]) {
+    assert.match(
+      target.physicalEpoch ?? '',
+      /^hepoch_[a-z0-9-]+$/,
+      'Require a positive Host Epoch'
+    );
+    assert.ok(Number.isSafeInteger(target.connectionGeneration) && target.connectionGeneration > 0);
+    assert.equal(claims.length, 1, 'W1 must retain exactly its original placement claim');
+    const [claim] = claims;
+    assert.equal(claim.epochFence, 0, 'Transport reconnect must not record a Host Epoch fence');
+    assert.equal(claim.released, 0, 'Transport reconnect must not release the original claim');
+    assert.equal(
+      claim.originEpoch,
+      target.physicalEpoch,
+      'The held claim must name the live Epoch'
+    );
+    assert.equal(claim.storageRef, storageRef);
+    assert.equal(claim.state, 'attached');
+    assert.ok(
+      claim.holder && claim.holder === claim.claimHolder,
+      'The original holder must stay attached'
+    );
+    assert.ok(Number.isSafeInteger(claim.generation) && claim.generation > 0);
+    assert.equal(claim.writerGeneration, claim.generation);
+    assert.equal(volume.storageRef, storageRef);
+    assert.equal(volume.state, 'attached');
+    assert.equal(volume.generation, claim.generation);
+    assert.deepEqual(volume.attachment, {
+      generation: claim.generation,
+      sandboxId: claim.sandboxId,
+    });
+    assert.ok(volume.volumes.length > 0 && volume.volumes.every(({ initialized }) => initialized));
+  }
+  assert.ok(
+    after.target.connectionGeneration > before.target.connectionGeneration,
+    'Require a new authenticated connection'
+  );
+  assert.equal(
+    after.target.predecessorFenced,
+    true,
+    'The old connection, not the Host Epoch, must be fenced'
+  );
+  for (const field of ['identityId', 'deploymentId', 'physicalEpoch'])
+    assert.equal(after.target[field], before.target[field], `Reconnect must preserve ${field}`);
+  assert.deepEqual(
+    after.claims,
+    before.claims,
+    'No claim replacement or attachment generation advance'
+  );
+  assert.deepEqual(
+    after.volume,
+    before.volume,
+    'The same service and physical Volume must stay attached'
+  );
+}
+
+/** Drop only the App-side transport; keep the installed NanoHost, Epoch and attached W1 Volume live. */
+async function sameEpochReconnect(storageRef) {
+  const observe = async (label, priorGeneration) => {
+    const target = await readiness(priorGeneration);
+    const claims = await reconnectClaims(label, storageRef);
+    const volume = await reconnectVolume(label, storageRef);
+    const snapshot = { target, claims, volume };
+    await save(path.join(evidence, `${label}.json`), snapshot, secrets);
+    return snapshot;
+  };
+  const before = await observe('same-epoch-before');
+  await command('same-epoch-app-restart', 'docker', ['restart', 'golden-path-app']);
+  await health();
+  const after = await observe('same-epoch-after', before.target.connectionGeneration);
+  verifyReconnect(storageRef, before, after);
+}
+
 /** Reads attempt evidence using the exact readers packaged in this run's App image. */
 async function captureAttemptRecords() {
   if (observedTurns.length === 0) return;
@@ -1055,6 +1219,8 @@ async function run() {
       'A positive persistent association identity is required'
     );
     await save(path.join(evidence, 'w1-first.json'), { status: 'passed', ...w1 }, secrets);
+    phase = 'same-epoch-reconnect';
+    await sameEpochReconnect(before[0].storageRef);
     selector = w2;
     await fileObservation(await turn('first-turn', 'GOLDEN FIRST OK'));
     assert.equal(
@@ -1286,6 +1452,95 @@ async function checkTurnCaptureRetry() {
   }
 }
 
+/** Keep the same-Epoch verdict sensitive to an unjustified release even if the Host still holds bytes. */
+function checkReconnectObservation() {
+  const storageRef = 'wst_fixture';
+  const before = {
+    target: {
+      identityId: 'host-fixture',
+      deploymentId: 'dep_fixture',
+      physicalEpoch: 'hepoch_fixture',
+      connectionGeneration: 7,
+      predecessorFenced: true,
+    },
+    claims: [
+      {
+        storageRef,
+        state: 'attached',
+        generation: 1,
+        holder: 'binding',
+        claimHolder: 'binding',
+        claimId: 'claim',
+        sandboxId: 'sandbox',
+        originEpoch: 'hepoch_fixture',
+        writerGeneration: 1,
+        released: 0,
+        epochFence: 0,
+      },
+    ],
+    volume: {
+      pid: '23',
+      invocation: 'invocation',
+      storageRef,
+      state: 'attached',
+      generation: 1,
+      attachment: { generation: 1, sandboxId: 'sandbox' },
+      volumes: [{ volumeRef: 'volume', initialized: true, directory: '3:19' }],
+    },
+  };
+  const after = structuredClone(before);
+  after.target.connectionGeneration++;
+  verifyReconnect(storageRef, before, after);
+  for (const [change, reason] of [
+    [
+      (sample) => {
+        sample.claims[0].released = 1;
+      },
+      /must not release the original claim/,
+    ],
+    [
+      (sample) => {
+        sample.claims[0].epochFence = 1;
+      },
+      /must not record a Host Epoch fence/,
+    ],
+    [
+      (sample) => {
+        sample.claims[0].claimId = 'replacement';
+      },
+      /No claim replacement/,
+    ],
+    [
+      (sample) => {
+        sample.claims[0].generation++;
+        sample.claims[0].writerGeneration++;
+        sample.volume.generation++;
+        sample.volume.attachment.generation++;
+      },
+      /No claim replacement or attachment generation advance/,
+    ],
+    [
+      (sample) => {
+        sample.volume.volumes[0].directory = '3:20';
+      },
+      /same service and physical Volume/,
+    ],
+    [
+      (sample) => {
+        sample.target.connectionGeneration--;
+      },
+      /Require a new authenticated connection/,
+    ],
+  ]) {
+    const adverse = structuredClone(after);
+    change(adverse);
+    assert.throws(() => verifyReconnect(storageRef, before, adverse), reason);
+  }
+  console.log(
+    'Same-Epoch reconnect self-check PASS: retained writer, predecessor release, Epoch fence, replacement, writer generation, physical Volume swap, missing reconnect'
+  );
+}
+
 /** Admit the actual public-record oracle against stable non-product targets. */
 async function selfCheck() {
   const realFetch = globalThis.fetch;
@@ -1498,6 +1753,7 @@ async function selfCheck() {
 
 const mode = process.argv[2];
 if (mode === 'self-check') {
+  checkReconnectObservation();
   await checkTurnCaptureRetry();
   await checkDownloadRetry();
   await selfCheck();
