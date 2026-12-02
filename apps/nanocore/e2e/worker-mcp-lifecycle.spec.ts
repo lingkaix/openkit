@@ -181,10 +181,14 @@ interface EffectCommand {
   relativePath: string;
   presence: string;
   slot: string;
+  storageRef: string;
+  attachmentGeneration: number;
   storage: {
     attachmentGeneration: number;
     storageRef: string;
-    targets: Array<{ target: string; initialized?: boolean }>;
+    scopeDigest: string;
+    layoutDigest: string;
+    targets: Array<{ target: string; volumeRef: string; initialized?: boolean }>;
     [key: string]: unknown;
   };
   body: {
