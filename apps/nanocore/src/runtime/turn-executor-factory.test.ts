@@ -4932,8 +4932,14 @@ describe('createConfiguredTurnExecutor', () => {
       });
       void pendingSandbox.catch(() => undefined);
       await expect(dispatch.poll(physical, 'sandbox.create')).resolves.toEqual({
-        ...sandboxCreate.input,
-        requestId: sandboxCreate.requestId,
+        backendSessionId: identity.backendSessionId,
+        leaseId,
+        packageSnapshotId: identity.packageSnapshotId,
+        imageDigest,
+        policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+        storage,
+        placement,
+        requestId: prepared.requestId,
       });
       await dispatch.result(physical, 'sandbox.create', {
         failureCode: 'effect_failed',
