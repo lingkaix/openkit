@@ -89,7 +89,7 @@ The OSV location exists before the v0.1.0 tag, even if its list is still empty.
 
 - The scanner reads every committed lock file and every released image by digest, including operating-system packages. It is pinned, checksum-verified and run with a read-only token.
 - **Lock-file check.** It fails when the change under check introduces a new K, C or H match. Matches that already existed are reported but do not fail an unrelated change.
-- **Release gate.** Every K or C finding in the candidate needs one of these records: a current `mitigated` record; a reviewed `not_affected` record; or an unexpired `accepted` record that the engineer decided. This applies whether or not a fix exists. A finding that is `open`, or whose acceptance has expired, fails the gate. A `fixed` finding is no longer in the candidate. In v0.1.0 findings gate only the release; App update admission on instances does not read findings.
+- **Release gate.** Apply the [Security Release Predicates](20260829-release_management.md#security-release-predicates) as the single admission rule. Scanner-confirmed upstream findings with positive evidence of no available fix are recorded publicly and do not gate. All other K or C matches and known-exploited findings require current clearance, including urgent findings with available or unknown fixes and all first-party or unattributed urgent findings. In v0.1.0 findings gate only the release; App update admission on instances does not read findings.
 - **Between changes.** The repository's private dependency alerts watch the lock files. A daily job rescans the latest release images.
 - Public logs may show advisory ids and package names, because anyone can derive them from public artifacts. Reachability analysis never appears in a public log.
 
