@@ -856,6 +856,7 @@ fn a5_native_bound_projection_validates_paged_inventory_and_exact_inspection() {
 /// Unknown Create redelivery reads the original object without a second mutation or payload change.
 #[test]
 fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
+    use crate::environment_provider::LifecycleEffectError;
     use crate::openshell_address::{AddressError, BoundAddress};
     use crate::openshell_client::tests::{
         GatewayObservation, incarnation_gateway_fixture, on_create_fixture_stack,
@@ -897,7 +898,7 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             tokio::time::timeout(DEADLINE, async {
                 loop {
                     tokio::select! {
-                        result = &mut duplicate => { assert!(matches!(result, Err(AddressError::Unknown))); break; },
+                        result = &mut duplicate => { assert!(matches!(result, Err(LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_))))); break; },
                         () = tokio::task::yield_now() => {}
                     }
                     assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "CreateSandbox").count(), 1, "unknown redelivery must not send another Create");
@@ -908,15 +909,15 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             wrong_projection[0].attachment_generation += 1;
             let wrong_bound = BoundAddress::from_rows(wrong_projection[0].scope, &mut wrong_projection, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
             let before_generation = receiver.calls.lock().unwrap().len();
-            assert!(matches!(client.create_incarnation(&wrong_bound, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "redelivery must keep the original Native writer generation");
+            assert!(matches!(client.create_incarnation(&wrong_bound, intent, spec(), policy(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))), "redelivery must keep the original Native writer generation");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_generation);
             let mut changed = spec();
             changed.image = Some("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into());
             let before_changed = receiver.calls.lock().unwrap().len();
-            assert!(matches!(client.create_incarnation(&bound, intent, changed, policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "a changed native payload must be a local conflict");
+            assert!(matches!(client.create_incarnation(&bound, intent, changed, policy(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))), "a changed native payload must be a local conflict");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_changed, "changed payload has no provider contact authority");
             receiver.observe(GatewayObservation::ForeignEpoch);
-            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)));
+            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))));
             let unbound = native.native_request(serde_json::json!({"kind":"observe"}), "observed").await;
             assert!(unbound["original"]["providerNativeId"].is_null());
             receiver.observe(GatewayObservation::Original);
@@ -944,22 +945,22 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
             let mut changed_reopened = spec();
             changed_reopened.image = Some("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into());
             let before_changed_reopened = receiver.calls.lock().unwrap().len();
-            assert!(matches!(client.create_incarnation(&reopened, "different-intent", spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "bound redelivery still checks the original operation");
-            assert!(matches!(client.create_incarnation(&reopened, intent, changed_reopened, policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "bound redelivery still checks the original native payload");
+            assert!(matches!(client.create_incarnation(&reopened, "different-intent", spec(), policy(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))), "bound redelivery still checks the original operation");
+            assert!(matches!(client.create_incarnation(&reopened, intent, changed_reopened, policy(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))), "bound redelivery still checks the original native payload");
             let mut wrong_reopened_rows = native_claim_rows(&retained);
             wrong_reopened_rows[0].attachment_generation += 1;
             let wrong_reopened = BoundAddress::from_rows(wrong_reopened_rows[0].scope, &mut wrong_reopened_rows, original["sandboxRuntimeId"].as_str().unwrap()).unwrap();
-            assert!(matches!(client.create_incarnation(&wrong_reopened, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "bound redelivery still checks the original generation");
+            assert!(matches!(client.create_incarnation(&wrong_reopened, intent, spec(), policy(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))), "bound redelivery still checks the original generation");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_changed_reopened);
             let (fresh_sdk, fresh_receiver) = incarnation_gateway_fixture("incarnation-owned", &retained["original"]).await;
             let mut fresh_client = crate::openshell_client::NanoHostOpenShellClient::new("fixture-original-route".into(), PathBuf::new());
             fresh_client.bind_provider_gateway(original["providerGatewayRef"].as_str().unwrap()).unwrap();
             fresh_client.fixture_client(fresh_sdk);
-            assert!(matches!(fresh_client.create_incarnation(&reopened, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "a bound row cannot authorize a fresh mutation without an original admission");
+            assert!(matches!(fresh_client.create_incarnation(&reopened, intent, spec(), policy(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))), "a bound row cannot authorize a fresh mutation without an original admission");
             assert!(fresh_receiver.calls.lock().unwrap().is_empty());
             fresh_receiver.peer.abort(); let _ = fresh_receiver.peer.await;
             receiver.observe(GatewayObservation::ForeignNative);
-            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline, None).await, Err(AddressError::Conflict)), "matched first native evidence cannot be replaced under an old unbound view");
+            assert!(matches!(client.create_incarnation(&bound, intent, spec(), policy(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))), "matched first native evidence cannot be replaced under an old unbound view");
             let stale_unbound = native_claim_rows(&initial);
             assert!(matches!(client.inventory_incarnations(stale_unbound[0].scope, &stale_unbound, 1).await, Err(AddressError::Conflict)), "inventory must also retain first matched native evidence");
             let unchanged = native.native_request(serde_json::json!({"kind":"observe"}), "observed").await;
@@ -1007,9 +1008,9 @@ fn a5_unknown_create_redelivery_inspects_original_and_binds_matched_evidence() {
                     () = tokio::task::yield_now() => {}
                 }
             };
-            assert!(matches!(expired_result, Err(AddressError::Unknown)), "redelivery cannot extend the original deadline");
+            assert!(matches!(expired_result, Err(LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_)))), "redelivery cannot extend the original deadline");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_expired, "an expired create has no provider contact authority");
-            assert!(matches!(client.create_incarnation(&reopened, intent, spec(), policy(), &[], tokio::time::Instant::now() + Duration::from_secs(120), None).await, Err(AddressError::Unknown)), "the bound projection cannot extend the original deadline either");
+            assert!(matches!(client.create_incarnation(&reopened, intent, spec(), policy(), &[], tokio::time::Instant::now() + Duration::from_secs(120), None).await, Err(LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_)))), "the bound projection cannot extend the original deadline either");
             assert_eq!(receiver.calls.lock().unwrap().len(), before_expired);
             tokio::time::resume();
             receiver.peer.abort(); let _ = receiver.peer.await;

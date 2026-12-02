@@ -79,6 +79,16 @@ enum ReadinessFailure {
     IdentityMismatch,
 }
 
+/// Identifies the Gateway statuses that refuse Create before accepting a Sandbox identity.
+fn create_refused_before_identity(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::InvalidArgument
+            | tonic::Code::FailedPrecondition
+            | tonic::Code::ResourceExhausted
+    )
+}
+
 /// Classifies one typed Ready observation without retaining SDK diagnostics.
 fn classify_ready_observation(
     observation: Result<(SandboxPhase, &str, &str), ()>,
@@ -1154,17 +1164,12 @@ impl NanoHostOpenShellClient {
             Ok(response) => response,
             // These statuses reject the request before an accepted identity. A status
             // alone never proves absence; exact deletion below must also settle.
-            Err(status)
-                if matches!(
-                    status.code(),
-                    tonic::Code::InvalidArgument
-                        | tonic::Code::FailedPrecondition
-                        | tonic::Code::ResourceExhausted
-                ) =>
-            {
+            Err(status) if create_refused_before_identity(status.code()) => {
                 return Err(self
                     .failed_create_after_absence(
+                        "default",
                         &expected_name,
+                        tokio::time::Instant::now() + READY_POLL_TIMEOUT,
                         uncertain(CreateCertaintyLossPoint::CreateRequestUnproved),
                     )
                     .await);
@@ -1223,20 +1228,27 @@ impl NanoHostOpenShellClient {
         }
     }
 
-    /// Bounds the complete exact-name delete and native absence proof after failed creation.
+    /// Bounds the exact scoped delete and separate native absence observation after a pre-identity refusal.
     async fn failed_create_after_absence(
         &self,
+        workspace: &str,
         name: &str,
+        deadline: tokio::time::Instant,
         unproved: EpochFault,
     ) -> LifecycleEffectError {
-        let deadline = tokio::time::Instant::now() + READY_POLL_TIMEOUT;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return unproved.into();
+        }
         match tokio::time::timeout_at(
             deadline,
-            self.delete_sandbox("default", name, None, READY_POLL_TIMEOUT),
+            self.delete_sandbox(workspace, name, None, remaining),
         )
         .await
         {
-            Ok(Ok(())) => LifecycleEffectError::CreateCleanupProved,
+            Ok(Ok(())) if tokio::time::Instant::now() < deadline => {
+                LifecycleEffectError::CreateCleanupProved
+            }
             // Keep the original create lineage, loss point, and elapsed evidence
             // when compensating cleanup cannot prove the request has no effects.
             _ => unproved.into(),
@@ -2240,7 +2252,12 @@ impl NanoHostOpenShellClient {
         Ok(Some(observed))
     }
 
-    /// Submits the already-authorized original Create once with its exact nullable SDK UUID; redelivery only inspects its original address. Late readiness stays Unknown and retains the admission under its original deadline.
+    /// Submits the already-authorized original Create once with its exact nullable SDK UUID.
+    ///
+    /// # Errors
+    ///
+    /// Only a pre-identity refusal permits exact cleanup within the original deadline.
+    /// Redelivery only inspects the original address. Late or unproved outcomes retain the admission.
     #[allow(clippy::too_many_arguments)] // Keep original UUID explicit without a second request/envelope owner.
     pub(crate) async fn create_incarnation(
         &self,
@@ -2251,15 +2268,36 @@ impl NanoHostOpenShellClient {
         mounts: &[StorageMount],
         deadline: tokio::time::Instant,
         original_request_uuid: Option<&str>,
-    ) -> Result<SandboxRef, AddressError> {
+    ) -> Result<SandboxRef, LifecycleEffectError> {
+        let started = Instant::now();
+        let uncertain = |point| {
+            EpochFault::CreateOutcomeUncertain(CreateUncertainty::new(
+                point,
+                bound.name(),
+                original_intent,
+                started.elapsed(),
+            ))
+        };
+        let address_fault = |error, point| match error {
+            AddressError::Conflict => EpochFault::IdentityMismatch,
+            AddressError::Unknown => uncertain(point),
+        };
+        let request_fault =
+            |error| address_fault(error, CreateCertaintyLossPoint::CreateRequestUnproved);
+        let observation_fault =
+            |error| address_fault(error, CreateCertaintyLossPoint::ReadyObservationUnproved);
         if !crate::openshell_address::valid_provider_request_uuid(original_request_uuid) {
-            return Err(AddressError::Conflict);
+            return Err(EpochFault::IdentityMismatch.into());
         }
-        bound.create_labels(original_intent, &mut spec.labels)?;
+        bound
+            .create_labels(original_intent, &mut spec.labels)
+            .map_err(request_fault)?;
         if spec.name.is_some() {
-            return Err(AddressError::Conflict);
+            return Err(EpochFault::IdentityMismatch.into());
         }
-        let client = self.incarnation_client(bound.scope())?;
+        let client = self
+            .incarnation_client(bound.scope())
+            .map_err(request_fault)?;
         let mut request = Self::sandbox_create_request(
             spec,
             policy,
@@ -2267,7 +2305,7 @@ impl NanoHostOpenShellClient {
             bound.name().to_owned(),
             bound.scope().workspace,
         )
-        .map_err(|_| AddressError::Conflict)?;
+        .map_err(|_| EpochFault::IdentityMismatch)?;
         // This is the original SDK UUID, not the Core operation's correlation hash.
         request.request_id = original_request_uuid.unwrap_or_default().to_owned();
         let key = (bound.scope().workspace.to_owned(), bound.name().to_owned());
@@ -2275,7 +2313,7 @@ impl NanoHostOpenShellClient {
             let mut admitted = self
                 .incarnation_creates
                 .lock()
-                .map_err(|_| AddressError::Unknown)?;
+                .map_err(|_| uncertain(CreateCertaintyLossPoint::CreateRequestUnproved))?;
             if let Some(original) = admitted.get(&key) {
                 if original.operation_id != original_intent
                     || original.attachment_generation != bound.attachment_generation()
@@ -2284,13 +2322,13 @@ impl NanoHostOpenShellClient {
                     || original.native_id.as_deref().zip(bound.native_id())
                         .is_some_and(|(known, expected)| known != expected)
                 {
-                    return Err(AddressError::Conflict);
+                    return Err(EpochFault::IdentityMismatch.into());
                 }
                 (true, original.deadline.min(deadline))
             } else {
                 // A bound row may recover a recognized request, never authorize a fresh Create.
                 if bound.native_id().is_some() {
-                    return Err(AddressError::Conflict);
+                    return Err(EpochFault::IdentityMismatch.into());
                 }
                 // Retain an expired first deadline too; redelivery cannot reopen its mutation window.
                 admitted.insert(
@@ -2306,18 +2344,24 @@ impl NanoHostOpenShellClient {
                 (false, deadline)
             }
         };
+        let mut deadline_loss = CreateCertaintyLossPoint::CreateRequestUnproved;
         if tokio::time::Instant::now() >= deadline {
-            return Err(AddressError::Unknown);
+            return Err(uncertain(deadline_loss).into());
         }
         let result = tokio::time::timeout_at(deadline, async {
             if redelivery {
+                deadline_loss = CreateCertaintyLossPoint::ReadyTimeout;
                 let observed = self
                     .inspect_incarnation(bound)
-                    .await?
-                    .ok_or(AddressError::Unknown)?;
+                    .await
+                    .map_err(observation_fault)?
+                    .ok_or_else(|| uncertain(CreateCertaintyLossPoint::ReadyObservationUnproved))?;
                 return match observed.phase {
                     SandboxPhase::Ready => Ok(observed),
-                    _ => Err(AddressError::Unknown),
+                    SandboxPhase::Error => {
+                        Err(uncertain(CreateCertaintyLossPoint::ReadyErrorPhase).into())
+                    }
+                    _ => Err(uncertain(CreateCertaintyLossPoint::ReadyObservationUnproved).into()),
                 };
             }
             let accepted_id = match client.raw_grpc().create_sandbox(request).await {
@@ -2326,43 +2370,67 @@ impl NanoHostOpenShellClient {
                         .into_inner()
                         .sandbox
                         .and_then(|item| item.metadata)
-                        .ok_or(AddressError::Unknown)?;
-                    bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
+                        .ok_or_else(|| {
+                            uncertain(CreateCertaintyLossPoint::CreateResponseInvalid)
+                        })?;
+                    bound
+                        .observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)
+                        .map_err(request_fault)?;
                     meta.id
                 }
                 Err(status) if status.code() == tonic::Code::AlreadyExists => {
                     self.inspect_incarnation(bound)
-                        .await?
-                        .ok_or(AddressError::Conflict)?
+                        .await
+                        .map_err(request_fault)?
+                        .ok_or(EpochFault::IdentityMismatch)?
                         .id
                 }
-                Err(_) => return Err(AddressError::Unknown),
+                Err(status) if create_refused_before_identity(status.code()) => {
+                    return Err(self
+                        .failed_create_after_absence(
+                            bound.scope().workspace,
+                            bound.name(),
+                            deadline,
+                            uncertain(CreateCertaintyLossPoint::CreateRequestUnproved),
+                        )
+                        .await);
+                }
+                Err(_) => {
+                    return Err(uncertain(CreateCertaintyLossPoint::CreateRequestUnproved).into());
+                }
             };
-            self.remember_incarnation_native_id(&key, &accepted_id)?;
+            self.remember_incarnation_native_id(&key, &accepted_id)
+                .map_err(request_fault)?;
+            deadline_loss = CreateCertaintyLossPoint::ReadyTimeout;
             loop {
                 let observed = self
                     .inspect_incarnation(bound)
-                    .await?
-                    .ok_or(AddressError::Unknown)?;
+                    .await
+                    .map_err(observation_fault)?
+                    .ok_or_else(|| uncertain(CreateCertaintyLossPoint::ReadyObservationUnproved))?;
                 if observed.id != accepted_id {
-                    return Err(AddressError::Conflict);
+                    return Err(EpochFault::IdentityMismatch.into());
                 }
                 match observed.phase {
                     SandboxPhase::Ready => return Ok(observed),
-                    SandboxPhase::Error | SandboxPhase::Deleting => {
-                        return Err(AddressError::Unknown);
+                    SandboxPhase::Error => {
+                        return Err(uncertain(CreateCertaintyLossPoint::ReadyErrorPhase).into());
+                    }
+                    SandboxPhase::Deleting => {
+                        return Err(
+                            uncertain(CreateCertaintyLossPoint::ReadyObservationUnproved).into(),
+                        );
                     }
                     _ => tokio::time::sleep(READY_POLL_INITIAL_DELAY).await,
                 }
             }
         })
-        .await
-        .map_err(|_| AddressError::Unknown)?;
-        // Ready I/O can win timeout_at polling after expiry, on initial dispatch or redelivery.
+        .await;
+        // Ready or cleanup I/O can win timeout_at polling after expiry.
         if tokio::time::Instant::now() >= deadline {
-            return Err(AddressError::Unknown);
+            return Err(uncertain(deadline_loss).into());
         }
-        result
+        result.map_err(|_| uncertain(deadline_loss))?
     }
 
     /// Keeps first matched native evidence for this dispatch; the Native owner still binds it durably.
@@ -4109,7 +4177,6 @@ pub(crate) mod tests {
     /// The public recipient preserves null/nonzero UUIDs and rejects changed or invalid original UUIDs before contact.
     #[tokio::test]
     async fn incarnation_create_preserves_original_nullable_request_uuid() {
-        use crate::openshell_address::AddressError;
         for original_uuid in [None, Some("12345678-1234-4234-ABCD-123456789ABC")] {
             let (sdk, receiver) = create_gateway_fixture("incarnation-owned").await;
             let mut client = NanoHostOpenShellClient::new("original-route".into(), PathBuf::new());
@@ -4165,7 +4232,7 @@ pub(crate) mod tests {
             };
             assert_eq!(
                 create(replacement).await.map(|sandbox| sandbox.id),
-                Err(AddressError::Conflict),
+                Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch)),
                 "redelivery cannot replace the first nullable UUID"
             );
             for invalid in [
@@ -4176,7 +4243,7 @@ pub(crate) mod tests {
             ] {
                 assert_eq!(
                     create(Some(invalid)).await.map(|sandbox| sandbox.id),
-                    Err(AddressError::Conflict)
+                    Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
                 );
             }
             assert_eq!(
@@ -4340,7 +4407,7 @@ pub(crate) mod tests {
                 assert_eq!(client.create_incarnation(&unbound, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.unwrap().id, "native-id", "an unbound original view is not a known contradictory ID");
                 receiver.observe(GatewayObservation::Missing);
                 let before_miss = receiver.calls.lock().unwrap().len();
-                assert_eq!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Unknown));
+                assert!(matches!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_)))));
                 assert_eq!(receiver.calls.lock().unwrap().len(), before_miss + 1, "a non-conflicting miss must still perform its exact read");
                 let mut foreign_rows = incarnation_rows(false);
                 foreign_rows[0].native_id = Some("foreign-id");
@@ -4348,7 +4415,7 @@ pub(crate) mod tests {
                 for visibility in [GatewayObservation::Missing, GatewayObservation::Original] {
                     receiver.observe(visibility);
                     let before = receiver.calls.lock().unwrap().len();
-                    assert_eq!(client.create_incarnation(&foreign, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Conflict), "two known unequal IDs must not be masked by a miss");
+                    assert_eq!(client.create_incarnation(&foreign, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.map(|observed| observed.id), Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch)), "two known unequal IDs must not be masked by a miss");
                     assert_eq!(receiver.calls.lock().unwrap().len(), before, "a known native-ID contradiction must refuse before any SDK contact");
                 }
                 assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "CreateSandbox").count(), 1);
@@ -4384,17 +4451,19 @@ pub(crate) mod tests {
                         if delete {
                             client.delete_incarnation(&bound, "native-id", 7, deadline).await.map(|proof| {
                                 assert_eq!(proof, crate::environment_provider::Absent::AwaitingPhysicalProof);
-                            })
+                            }).map_err(|error| assert_eq!(error, crate::openshell_address::AddressError::Unknown))
                         } else {
-                            client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], deadline, None).await.map(|observed| { assert_eq!(observed.id, "native-id"); })
+                            client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], deadline, None).await.map(|observed| { assert_eq!(observed.id, "native-id"); }).map_err(|error| {
+                                assert!(matches!(error, LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_))));
+                            })
                         }
                     };
                     let now = tokio::time::Instant::now();
                     let result = mutate(if expired { now } else { now + Duration::from_secs(120) }).await;
                     if expired {
-                        assert_eq!(result, Err(crate::openshell_address::AddressError::Unknown));
+                        assert_eq!(result, Err(()));
                         assert!(receiver.calls.lock().unwrap().is_empty(), "a pre-expired first call must send no SDK RPC");
-                        assert_eq!(mutate(tokio::time::Instant::now() + Duration::from_secs(120)).await, Err(crate::openshell_address::AddressError::Unknown), "delete={delete}: a later deadline cannot reopen the first expired window");
+                        assert_eq!(mutate(tokio::time::Instant::now() + Duration::from_secs(120)).await, Err(()), "delete={delete}: a later deadline cannot reopen the first expired window");
                         assert!(receiver.calls.lock().unwrap().is_empty(), "expired redelivery must send neither mutation nor inspection");
                     } else {
                         assert_eq!(result, Ok(()), "the same SDK route and original tuple must work within their first window");
@@ -4462,10 +4531,14 @@ pub(crate) mod tests {
                     assert_eq!(control.phase, SandboxPhase::Ready);
                     assert_eq!(tokio::time::Instant::now() >= deadline, late);
                     let result = publication.await.map(|observed| observed.id);
-                    assert_eq!(result, if late { Err(crate::openshell_address::AddressError::Unknown) } else { Ok("native-id".into()) }, "redelivery={redelivery}, late={late}: Ready publication must obey the original deadline");
+                    if late {
+                        assert!(matches!(result, Err(LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_)))), "redelivery={redelivery}: late Ready must leave Create uncertain");
+                    } else {
+                        assert_eq!(result, Ok("native-id".into()), "redelivery={redelivery}: in-time Ready must settle Create");
+                    }
                     let before_retry = receiver.calls.lock().unwrap().len();
                     tokio::time::advance(Duration::from_secs(121)).await;
-                    assert_eq!(create(tokio::time::Instant::now() + Duration::from_secs(120)).await.map(|observed| observed.id), Err(crate::openshell_address::AddressError::Unknown));
+                    assert!(matches!(create(tokio::time::Instant::now() + Duration::from_secs(120)).await, Err(LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_)))));
                     assert_eq!(receiver.calls.lock().unwrap().len(), before_retry, "Unknown must retain the original admission, not renew its deadline or resend Create");
                     let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
                     let expected = if redelivery { vec!["CreateSandbox", "GetSandbox", "GetSandbox", "GetSandbox"] } else { vec!["CreateSandbox", "GetSandbox", "GetSandbox"] };
@@ -4734,7 +4807,7 @@ pub(crate) mod tests {
                                 None
                             )
                             .await,
-                        Err(AddressError::Conflict)
+                        Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
                     ));
                     assert!(default_receiver.calls.lock().unwrap().is_empty());
                     let observed = original.inspect_incarnation(&bound).await.unwrap().unwrap();
