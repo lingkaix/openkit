@@ -947,11 +947,20 @@ describe('scoped storage databases', () => {
         timestamp,
         timestamp
       );
+      // thread_material_bindings_bound_thread_idx is intentionally non-unique (d7d2c1344);
+      // the fresh baseline accepts distinct bound Materials per Thread while primary-key uniqueness stays enforced.
+      insertBinding.run(
+        'mat_00000000-0000-767f-bbad-a40ec391166e',
+        'bound',
+        'req_bound_2',
+        timestamp,
+        timestamp
+      );
       expect(() =>
         insertBinding.run(
-          'mat_00000000-0000-767f-bbad-a40ec391166e',
+          'mat_00000000-0000-7f5d-9d10-61611f2ff771',
           'bound',
-          'req_bound_2',
+          'req_bound_dup',
           timestamp,
           timestamp
         )

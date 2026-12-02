@@ -200,9 +200,9 @@ describe('storage cutover baseline', () => {
         (storage_ref, sandbox_id, runtime_target_id, deployment_id, workspace_id,
          scope_digest, layout_digest, platform_os, platform_architecture, owner_uid, owner_gid,
          working_directory, targets_json, revision, attachment_generation, state,
-         current_agent_session_id, current_thread_id, current_work_slot_ref, created_at, updated_at)
+         created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'linux', 'amd64', 1000, 1000, '/workspace', ?, 1, 1,
-          'reserved', ?, ?, ?, '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z')`);
+          'reserved', '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z')`);
       const claim = sqlite.prepare(`INSERT INTO sandbox_runtime_records
         (sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
          schema_version, provider_gateway_ref, provider_workspace, provider_address,
@@ -228,10 +228,7 @@ describe('storage cutover baseline', () => {
           allocateEntityId('ws'),
           `sha256:${digest}`,
           `sha256:${digest}`,
-          JSON.stringify([{ target: '/workspace', volumeRef: `wsv_${digest.slice(0, 32)}` }]),
-          allocateEntityId('as'),
-          allocateEntityId('th'),
-          `wsl_${digest.slice(0, 32)}`
+          JSON.stringify([{ target: '/workspace', volumeRef: `wsv_${digest.slice(0, 32)}` }])
         );
         claim.run(
           incarnation,

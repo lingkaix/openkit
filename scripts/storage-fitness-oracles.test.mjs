@@ -69,7 +69,7 @@ function writeSource(root, relativePath, text) {
   writeFileSync(absolute, text);
 }
 
-test('signed partition names the 57 live tables and 2 retired tables', () => {
+test('signed partition names the 58 live tables and 2 retired tables', () => {
   const live = [
     ...KERNEL_TABLES,
     ...SERVER_WORK_TABLES,
@@ -81,9 +81,9 @@ test('signed partition names the 57 live tables and 2 retired tables', () => {
   assert.equal(SERVER_WORK_TABLES.length, 7);
   assert.equal(COMMUNICATION_TABLES.length, 5);
   assert.equal(SECURITY_TRIGGER_TABLES.length, 6);
-  assert.equal(NANOHOST_TABLES.length, 15);
+  assert.equal(NANOHOST_TABLES.length, 16);
   assert.equal(RETIRED_TABLES.length, 2);
-  assert.equal(new Set([...live, ...RETIRED_TABLES]).size, 59);
+  assert.equal(new Set([...live, ...RETIRED_TABLES]).size, 60);
 });
 
 test('partition oracle assigns the approved original-start relation to NanoHost, not Kernel', () => {
@@ -92,7 +92,7 @@ test('partition oracle assigns the approved original-start relation to NanoHost,
   assert.deepEqual(nanoHost.extra, [], 'register 052 worker_start_bindings must not be extra');
   assert.deepEqual(nanoHost.missing, []);
   assert.deepEqual(nanoHost.applyErrors, []);
-  assert.equal(nanoHost.expectedMoved, 15);
+  assert.equal(nanoHost.expectedMoved, 16);
   assert.equal(nanoHost.verdict, 'PASS');
 
   withRoot((fixtureRoot) => {

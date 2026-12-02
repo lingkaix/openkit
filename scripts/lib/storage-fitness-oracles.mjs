@@ -102,6 +102,7 @@ export const NANOHOST_TABLES = [
   'worker_start_bindings',
   'worker_storage_bindings',
   'worker_storage_contributors',
+  'worker_storage_participants',
 ];
 
 /** Tables that must not remain in any owner journal or any reachable lookup. */
