@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { isEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -99,13 +100,15 @@ describe('nanocore e2e server boot', () => {
         }),
       };
       const enrollment = await fetch(url, request);
-      const body = (await enrollment.json()) as { code?: string };
+      const body = (await enrollment.json()) as { code?: string; identityId?: string };
       expect(enrollment.status, body.code).toBe(201);
-      expect(body).toMatchObject({ deploymentId, identityId, targetSlot: 'A' });
+      expect(body).toMatchObject({ deploymentId, targetSlot: 'A' });
+      expect(isEntityId('host', body.identityId)).toBe(true);
+      expect(body.identityId).not.toBe(identityId);
       expect(await lstat(slot('A').secretPath)).toMatchObject({ mode: 0o100600 });
       const companion = await readFile(slot('A').companionPath, 'utf8');
       expect(companion).toContain(`=${deploymentId}\n`);
-      expect(companion).toContain(`=${identityId}\n`);
+      expect(companion.split('\n')).toContain(`identity_id=${body.identityId}`);
       const duplicate = await fetch(url, request);
       expect(duplicate.status).toBe(409);
       await expect(duplicate.json()).resolves.toMatchObject({ code: 'nanohost_already_enrolled' });
