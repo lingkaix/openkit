@@ -7728,7 +7728,18 @@ mod tests {
                 let result = original.execute_lifecycle_effect(&request,
                     Some(openshell_sdk::SandboxSpec { name: Some(address.into()), image: Some("fixture-image".into()), ..Default::default() }),
                     Some(openshell_sdk::raw::proto::SandboxPolicy::default()), Vec::new(), None, (&placement, Some(deadline)));
-                assert!(matches!(result, Err(super::LifecycleEffectError::Epoch(EpochFault::MemberExited(None)))));
+                assert!(
+                    matches!(
+                        result,
+                        Err(super::LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(
+                            super::CreateUncertainty {
+                                certainty_loss: super::CreateCertaintyLossPoint::ReadyTimeout,
+                                ..
+                            }
+                        )))
+                    ),
+                    "an accepted Create with no timely Ready proof must fence as uncertain"
+                );
                 let methods = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>();
                 assert_eq!(methods, ["CreateSandbox", "GetSandbox"], "accepted Create must reach held original Get, with zero Delete or repeated Create");
                 assert_eq!(original.inspect_storage(storage_ref, 1)["state"], "attached");
