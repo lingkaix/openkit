@@ -859,9 +859,9 @@ async function steerRunningTurn(target, gate) {
         input: steerInput,
       });
     } catch (error) {
-      // Infra or an explicit unknown result: the POST may have reached the Worker. Never resend it.
+      // Classify this POST's delivery independently of read retry eligibility. Never resend it.
       if (
-        transientObservationFault(error) ||
+        error instanceof GoldenObservationUnknown ||
         error.status >= 500 ||
         error.code === 'steer_outcome_unknown'
       ) {
@@ -1989,6 +1989,14 @@ async function selfCheck() {
       if (steerFault === 'lost') throw new TypeError('fixture lost response');
       steered = true;
       status = 'completed';
+      if (steerFault === 'truncated') {
+        const body = new ReadableStream({
+          start(stream) {
+            stream.error(new TypeError('fixture lost the HTTP 200 acknowledgement body'));
+          },
+        });
+        return new Response(body, { status: 200 });
+      }
       data = {
         ...selector,
         turnId: 'fixture-turn',
@@ -2086,6 +2094,22 @@ async function selfCheck() {
     assert.equal(steerCalls, 3, 'An unknown delivery must not resend steer');
     assert.deepEqual(lost.steer, { status: 'unknown', reason: 'steer_outcome_unknown' });
 
+    for (const [fault, outcome] of [
+      [undefined, { status: 'accepted' }],
+      ['truncated', { status: 'unknown', reason: 'steer_outcome_unknown' }],
+      ['refused', { status: 'refused', reason: 'steer_unsupported' }],
+    ]) {
+      status = 'running';
+      steerFault = fault;
+      const gate = { ...newSteerGate(), requested: true };
+      const before = steerCalls;
+      const ack = steerRunningTurn({ ...selector, turnId: 'fixture-turn' }, gate);
+      if (outcome.reason) await assert.rejects(ack, { code: outcome.reason });
+      else assert.equal(await ack, steerItemId);
+      assert.deepEqual(gate.steer, outcome);
+      assert.equal(steerCalls, before + 1, 'Every steer acknowledgement case sends one POST');
+    }
+
     // Exercise the actual SSE script against synthetic native tool results, without a product process.
     const gate = newSteerGate();
     const provider = await stub(gate);
@@ -2144,7 +2168,7 @@ async function selfCheck() {
     }
     await scan(evidence, secrets);
     console.log(
-      'Golden path oracle self-check PASS: Turn and Artifact controls, bounded same-Turn reads, distinct not-run/refused/unknown steer, native intake'
+      'Golden path oracle self-check PASS: Turn and Artifact controls, bounded same-Turn reads, single-shot steer outcomes including truncated 200, native intake'
     );
   } finally {
     globalThis.fetch = realFetch;
