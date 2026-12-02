@@ -27026,13 +27026,18 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         native = undefined;
         await shutdownControlStoreWorkerClient();
         if (missingStorage) {
-          // Deliberate stopped-owner fault: preserve the accepted pair and historical attachment.
-          mutateStoppedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare('DELETE FROM worker_storage_contributors WHERE storage_ref = ?')
-            .run(retained.storageRef));
-          mutateStoppedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare('DELETE FROM worker_storage_bindings WHERE storage_ref = ?')
-            .run(retained.storageRef));
+          // RAW-SQL(corruption): Remove the current association while retaining its historical authority rows.
+          const fault = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+            fileMustExist: true,
+          });
+          try {
+            fault.pragma('foreign_keys = OFF');
+            const removed = fault.prepare('DELETE FROM worker_storage_bindings WHERE storage_ref = ?')
+              .run(retained.storageRef);
+            if (removed.changes !== 1) throw new Error('Expected the original storage association.');
+          } finally {
+            fault.close();
+          }
         }
         coreDb.sqlite.close();
         coreDb = openCoreDb(dataRoot);
