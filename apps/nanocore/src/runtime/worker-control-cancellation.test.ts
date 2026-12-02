@@ -1266,56 +1266,59 @@ describe('Core cancellation-only final admission', () => {
   });
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
-  it
-    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
-    .each(['startup', 'heartbeat', 'absolute'] as const)(
-    'refuses the real-backend first final and retains cleanup at the original %s deadline',
-    async (kind) => {
-      const fixture = await createFixture();
-      const ports = recoveryPorts();
-      try {
-        await retainCancellationPlacement(fixture);
-        const backend = launchedBackend(fixture);
-        if (kind === 'heartbeat')
-          await fixture.gateway.recordHeartbeat({
-            authorization: `Bearer ${CONTROL_TOKEN}`,
-            lineage: fixture.lineage,
-            operation: 'heartbeat',
-            schemaVersion: 2,
-            sequence: 1,
-            body: { status: 'running' },
-          });
-        fixture.close();
-        const deadlines = nativeDeadlines(fixture);
-        const canonical = fixture.productState().canonical;
-        vi.setSystemTime(
-          new Date(
-            kind === 'startup'
-              ? deadlines.startupDeadline
-              : kind === 'heartbeat'
-                ? deadlines.heartbeatDeadline
-                : deadlines.deadline!
-          )
-        );
-        await fixture.restartThroughStartup(ports.input);
-        await expectOrdinaryEffectsRefused(fixture);
-        await expectAsyncRefusal(fixture, () =>
-          fixture.gateway.recordFinalStatus(finalInput(fixture))
-        );
-        await fixture.reconnectFreshTarget();
-        const boot = bootRecovery(fixture, ports);
-        await expectFirstCleanup(fixture, boot, backend);
-        expect(ports.cleanupBackendSession).not.toHaveBeenCalled();
-        expect(nativeDeadlines(fixture)).toEqual(deadlines);
-        expect(fixture.productState().canonical).toEqual(canonical);
-        expect(requireSchedulerExecutionAttempt(fixture.coreDb, ATTEMPT_ID)).toMatchObject({
-          phase: 'closing',
-          terminalCause: 'turn-cancelled',
-          fenceRef: null,
-        });
-      } finally {
-        fixture.dispose();
-      }
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: refuses the real-backend first final and retains cleanup at the original case deadline',
+    () => {
+      it.each(['startup', 'heartbeat', 'absolute'] as const)(
+        'refuses the real-backend first final and retains cleanup at the original %s deadline',
+        async (kind) => {
+          const fixture = await createFixture();
+          const ports = recoveryPorts();
+          try {
+            await retainCancellationPlacement(fixture);
+            const backend = launchedBackend(fixture);
+            if (kind === 'heartbeat')
+              await fixture.gateway.recordHeartbeat({
+                authorization: `Bearer ${CONTROL_TOKEN}`,
+                lineage: fixture.lineage,
+                operation: 'heartbeat',
+                schemaVersion: 2,
+                sequence: 1,
+                body: { status: 'running' },
+              });
+            fixture.close();
+            const deadlines = nativeDeadlines(fixture);
+            const canonical = fixture.productState().canonical;
+            vi.setSystemTime(
+              new Date(
+                kind === 'startup'
+                  ? deadlines.startupDeadline
+                  : kind === 'heartbeat'
+                    ? deadlines.heartbeatDeadline
+                    : deadlines.deadline!
+              )
+            );
+            await fixture.restartThroughStartup(ports.input);
+            await expectOrdinaryEffectsRefused(fixture);
+            await expectAsyncRefusal(fixture, () =>
+              fixture.gateway.recordFinalStatus(finalInput(fixture))
+            );
+            await fixture.reconnectFreshTarget();
+            const boot = bootRecovery(fixture, ports);
+            await expectFirstCleanup(fixture, boot, backend);
+            expect(ports.cleanupBackendSession).not.toHaveBeenCalled();
+            expect(nativeDeadlines(fixture)).toEqual(deadlines);
+            expect(fixture.productState().canonical).toEqual(canonical);
+            expect(requireSchedulerExecutionAttempt(fixture.coreDb, ATTEMPT_ID)).toMatchObject({
+              phase: 'closing',
+              terminalCause: 'turn-cancelled',
+              fenceRef: null,
+            });
+          } finally {
+            fixture.dispose();
+          }
+        }
+      );
     }
   );
 
@@ -1418,11 +1421,14 @@ describe('Core cancellation-only final admission', () => {
   );
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
-  it
-    .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
-    .each(['handoff-pending', 'needs-evidence', 'non-cancellation'] as const)(
-    contradictoryFinalEvidenceTest,
-    checkContradictoryFinalEvidence
+  describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'Carried: real-backend first final with contradictory evidence',
+    () => {
+      it.each(['handoff-pending', 'needs-evidence', 'non-cancellation'] as const)(
+        contradictoryFinalEvidenceTest,
+        checkContradictoryFinalEvidence
+      );
+    }
   );
 
   it('keeps a failed first cleanup claimed and never resends it', async () => {

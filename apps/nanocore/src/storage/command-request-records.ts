@@ -314,6 +314,37 @@ export function readNanoHostEpochFenceRecord(
   }
 }
 
+/** Reads an exact physical Epoch's settled Core fence before a later admitted generation. */
+export function hasSettledNanoHostEpochFenceBefore(
+  db: CoreDb,
+  scope: {
+    readonly deploymentId: string;
+    readonly runtimeTargetId: string;
+    readonly physicalEpoch: string;
+    readonly generation: number;
+  }
+): boolean {
+  const rows = db.sqlite
+    .prepare(`SELECT request_key AS requestKey FROM idempotency_requests
+      WHERE command_name='fence-vault-epoch' AND response_id=?`)
+    .all(scope.runtimeTargetId) as { requestKey: string }[];
+  let found = false;
+  for (const { requestKey } of rows) {
+    const record = readNanoHostEpochFenceRecord(db, requestKey);
+    if (record.state === 'unknown' || record.state === 'absent') return false;
+    if (record.state !== 'settled') continue;
+    const { intent } = record.receipt;
+    if (
+      intent.deploymentId === scope.deploymentId &&
+      intent.target.runtimeTargetId === scope.runtimeTargetId &&
+      intent.target.physicalEpoch === scope.physicalEpoch &&
+      Number(intent.expectedGeneration) < scope.generation
+    )
+      found = true;
+  }
+  return found;
+}
+
 export function inspectNanoHostEpochFenceReceipt(
   db: CoreDb,
   input: NanoHostEpochInvalidation,
