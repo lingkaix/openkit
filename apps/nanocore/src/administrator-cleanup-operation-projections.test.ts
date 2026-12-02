@@ -144,7 +144,7 @@ const OPERATION = 'administration.cleanup-read';
 const CREATED = '2026-10-16T00:00:00.000Z';
 const CHANGED = '2026-10-16T00:00:01.000Z';
 const TARGET = 'target_cleanup';
-const EPOCH = 'a'.repeat(64);
+const EPOCH = testEntityId('hepoch', 'epoch-a');
 const PRIVATE = 'private-cleanup-operation-canary';
 const REQUEST = '00000000-0000-4000-8000-000000000226';
 const SOURCES = [
@@ -778,7 +778,7 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   const allocated = await transitionTarget(reopened, { kind: 'allocate', ...nextTarget });
   if (!allocated) throw new Error('Expected a replacement RuntimeTarget allocation.');
   expect(allocated.connectionGeneration).toBe(2);
-  const newEpoch = 'c'.repeat(64);
+  const newEpoch = testEntityId('hepoch', 'epoch-c');
   const ready = await transitionTarget(reopened, {
     kind: 'ready',
     ...nextTarget,

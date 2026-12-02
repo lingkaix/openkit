@@ -228,7 +228,7 @@ export async function assertCapturedOutcome(
     ...target,
     freshEmpty: true,
     observedAt: '2026-09-03T00:00:01.000Z',
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'worker-mcp-lifecycle'),
     predecessorFenced: true,
     ready: true,
   });

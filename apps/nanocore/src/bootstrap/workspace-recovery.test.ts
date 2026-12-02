@@ -1001,8 +1001,11 @@ describe('D0-3 actual next-boot admission', () => {
           },
           { observedAt: now, placementDeploymentId: deploymentId }
         ));
-        const runtimeTargetId = 'test-target-' + pkg.scope.turnId;
-        const originPhysicalEpoch = 'a'.repeat(64);
+        const runtimeTargetId = `test-target-${pkg.scope.turnId}`;
+        const retainedTarget = native.owner.readRuntimeTarget(runtimeTargetId);
+        if (retainedTarget.state !== 'ready' || !retainedTarget.value?.physicalEpoch)
+          throw new Error('Boot fixture has no acknowledged RuntimeTarget.');
+        const originPhysicalEpoch = retainedTarget.value.physicalEpoch;
         const sandboxBindingRef = 'original-boot-binding';
         const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(pkg);
         const harnessCompatibilityKey = nanoHostHarnessCompatibilityKey(pkg);

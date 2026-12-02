@@ -13,6 +13,7 @@ import {
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-bindings.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -64,7 +65,7 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
       ready: true,
       freshEmpty: true,
       predecessorFenced: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
     })
   ).resolves.toMatchObject({ state: 'ready' });
   const target = getNanoHostRuntimeTarget({ sqlite: read }, placement.targetId)!;

@@ -23,6 +23,7 @@ import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -45,7 +46,7 @@ import { ControlWorkerImageInputSchema } from './worker-image-codecs.js';
 it('commits local Harness and image tuples without admitting mixed Core operations', async () => {
   const timestamp = '2026-11-21T00:00:00.000Z';
   const targetId = 'target-native';
-  const physicalEpoch = 'f'.repeat(64);
+  const physicalEpoch = testEntityId('hepoch', 'epoch-f');
   const imageDigest = `sha256:${'a'.repeat(64)}`;
   const harnessInstanceId = 'harness-native';
   const agentSessionRuntimeBindingId = 'binding-native';
@@ -319,7 +320,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       identityId: 'joined-identity',
       observedAt: '2026-11-21T00:00:00.000Z',
     };
-    const physicalEpoch = 'e'.repeat(64);
+    const physicalEpoch = testEntityId('hepoch', 'epoch-e');
     await expect(
       transitionAdmittedNanoHostRuntimeTarget(nativeStorage, {
         kind: 'allocate',

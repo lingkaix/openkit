@@ -161,6 +161,7 @@ afterEach(async () => {
 
 const NOW = '2026-10-05T00:00:00.000Z';
 const DIGEST = 'a'.repeat(64);
+const BOOT_REFUSAL_EPOCH = testEntityId('hepoch', 'boot-refusal');
 
 /** Reuses the factory tests' fixed-effect double; native work and host effects are outside this crossing. */
 function operationDouble(
@@ -3316,7 +3317,7 @@ async function bootRefusalFixture() {
     targetId: 'refusal-boot-host',
     deploymentId: 'refusal-deployment',
     identityId: 'refusal-boot-host',
-    physicalEpoch: DIGEST,
+    physicalEpoch: BOOT_REFUSAL_EPOCH,
     connectionGeneration: 1,
   };
   await transitionTestNativeRuntimeTargetFields('allocate', coreDb, { ...target, observedAt: NOW });
@@ -3335,7 +3336,7 @@ async function bootRefusalFixture() {
       harnessCompatibilityKey: createHash('sha256').update(harness).digest('hex'),
       harnessInstanceId: `harness-${harness}`,
       imageDigest: `sha256:${DIGEST}`,
-      originPhysicalEpoch: DIGEST,
+      originPhysicalEpoch: target.physicalEpoch,
       runtimeTargetId: target.targetId,
       sandboxBindingRef: `sandbox-binding-${key}`,
       sandboxCompatibilityKey: DIGEST,
@@ -3634,7 +3635,7 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
         harnessCompatibilityKey: DIGEST,
         harnessInstanceId: 'harness-refusal-successor',
         imageDigest: `sha256:${DIGEST}`,
-        originPhysicalEpoch: DIGEST,
+        originPhysicalEpoch: BOOT_REFUSAL_EPOCH,
         runtimeTargetId: targetId,
         sandboxBindingRef: successor,
         sandboxCompatibilityKey: DIGEST,

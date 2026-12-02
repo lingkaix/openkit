@@ -134,7 +134,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-a'),
     observedAt: timestamp,
   });
   const entry = await createTestQueueEntry(coreDb, {
