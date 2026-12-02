@@ -3243,6 +3243,25 @@ pub(crate) mod tests {
         (association, volume)
     }
 
+    /// Serves first-Create seeding from a one-file image archive instead of the private Docker daemon,
+    /// as `attach_guard_fixture` does; admission, association and metadata stay with the real owner.
+    pub(crate) fn serve_seed_from_fixture_archive(store: &mut PersistentVolumeStore) {
+        let layout = stored_layout();
+        let mut archive = Vec::new();
+        append_tar_entry(
+            &mut archive,
+            &tar_header("./", b'5', 0, 0o700, layout.uid, layout.gid, None),
+            &[],
+        );
+        append_tar_entry(
+            &mut archive,
+            &tar_header("image.txt", b'0', 10, 0o600, layout.uid, layout.gid, None),
+            b"image seed",
+        );
+        archive.extend_from_slice(&[0; TAR_BLOCK_BYTES * 2]);
+        store.attach_fixture.seed_archive = Some(archive);
+    }
+
     fn tar_header(
         name: &str,
         entry_type: u8,
