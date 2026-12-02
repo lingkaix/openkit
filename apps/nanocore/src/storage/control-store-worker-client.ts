@@ -356,6 +356,7 @@ import type {
   inspectCoreNanoHostRecoveryRelease,
   inspectCoreNanoHostTerminalRelease,
   nanoHostTerminalReleaseWorkspaceStep,
+  readCoreImageEpochHolds,
 } from './core-journal-native.js';
 import {
   type CoreDb,
@@ -393,6 +394,7 @@ import type {
   prepareNanoHostRuntimeTargetTransition,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
+  readProvedNanoHostPredecessorEpoch,
 } from './nanohost-epoch-invalidation-native.js';
 import type {
   NanoHostEpochKernelInput,
@@ -736,6 +738,8 @@ interface NanoHostOwnerReaders {
     input: Parameters<AdmittedNanoHostHarnessTurnLifecycle['settle']>[0]
   ) => boolean;
   readonly readPendingNanoHostEpochRetirement: typeof readPendingNanoHostEpochRetirement;
+  readonly readProvedNanoHostPredecessorEpoch: typeof readProvedNanoHostPredecessorEpoch;
+  readonly readCoreImageEpochHolds: typeof readCoreImageEpochHolds;
 }
 
 /** Serving composition supplies current proofs from the deciding owners immediately before posting. */
@@ -3839,13 +3843,15 @@ class ControlStoreWorkerClient {
       };
 
       const withNativeReadForCore = <Value>(
-        run: (core: Opening, openingRequestId: number, nativeIdentity: string) => Promise<Value>
-      ) =>
-        afterWorkerControlAcknowledgement(async () => {
-          assertCurrent();
-          readCurrent(() => undefined);
+        run: (core: Opening, openingRequestId: number, nativeIdentity: string) => Promise<Value>,
+        targetTransition?: Promise<void>,
+        owedClose?: () => boolean
+      ) => {
+        const pinned = async () => {
+          assertCurrent(false, owedClose);
+          readCurrent(() => undefined, false, owedClose);
           if (
-            opening.nanoHostTargetTransition ||
+            opening.nanoHostTargetTransition !== targetTransition ||
             opening.nanoHostCoreHoldPending ||
             !opening.identity ||
             this.backupHold
@@ -3880,7 +3886,10 @@ class ControlStoreWorkerClient {
             acknowledged.resolve();
             releaseNative();
           }
-        });
+        };
+        // Only the producer already holding this exact transition can consume its predecessor proof.
+        return targetTransition ? pinned() : afterWorkerControlAcknowledgement(pinned);
+      };
 
       // K8b: a guarded capture publication consumes Core and Native proof. Its Workspace commit rechecks
       // that proof in these pinned files, while Core postings and other Native writers wait.
@@ -4225,7 +4234,7 @@ class ControlStoreWorkerClient {
             (await write({ kind: 'harness-turn-lifecycle', input: original, coreIdentity })).value
         );
       };
-      const readRefusalCore = <Value>(identity: string, read: (db: CoreDb) => Value): Value => {
+      const readPinnedCore = <Value>(identity: string, read: (db: CoreDb) => Value): Value => {
         const reader = openCoreReadDb(root);
         try {
           if (readPhysicalDatabaseIdentity(reader.sqlite.name).identity !== identity)
@@ -4260,7 +4269,7 @@ class ControlStoreWorkerClient {
           const original = structuredClone(input);
           const expected = structuredClone(attachment);
           const attemptId = await withCoreHold(async (coreIdentity) => {
-            const attemptId = readRefusalCore(
+            const attemptId = readPinnedCore(
               coreIdentity,
               (db) =>
                 readSandboxReleaseRefusalOrder(db, original.ref.execution.executionId)?.attemptId
@@ -4302,7 +4311,7 @@ class ControlStoreWorkerClient {
         },
         reconcile: async () => {
           const orders = await withCoreHold(async (identity) =>
-            readRefusalCore(identity, listSandboxReleaseRefusalOrders)
+            readPinnedCore(identity, listSandboxReleaseRefusalOrders)
           );
           const completed: string[] = [];
           for (const executionId of orders) {
@@ -4334,7 +4343,7 @@ class ControlStoreWorkerClient {
               resident.epoch,
               resident.bindingRef
             );
-            return readRefusalCore(identity, (db) =>
+            return readPinnedCore(identity, (db) =>
               handoff(isSandboxReleaseRefusalFenced(db, executionId))
             );
           }),
@@ -4577,9 +4586,60 @@ class ControlStoreWorkerClient {
           return writeUnavailable(error);
         }
       };
-      const epochForTransition = (owedClose?: () => boolean): NanoHostRuntimeTargetEpochStore => ({
+      /** Consumes proved image holds before the next retirement can replace their Native witness. */
+      const settleImageHoldsBeforeEpochRetirement = async (
+        placement: NanoHostEpochPlacement,
+        targetTransition?: Promise<void>,
+        owedClose?: () => boolean
+      ) => {
+        const targetId = placement.runtimeTargetId;
+        const readFence = (sqlite: Database.Database) =>
+          readers.readProvedNanoHostPredecessorEpoch(sqlite, targetId);
+        if (!readCurrent(readFence, false, owedClose)) return;
+        await withNativeReadForCore(
+          async (core, _, nanoHostOwnerIdentity) => {
+            const fence = readCurrent(readFence, true, owedClose);
+            const coreIdentity = core.identity;
+            if (!fence || !coreIdentity)
+              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+            const holds = () =>
+              readPinnedCore(coreIdentity, (db) => readers.readCoreImageEpochHolds(db, fence));
+            for (const ref of holds()) {
+              if (ref.execution.owner.kind !== 'server')
+                throw new ControlStoreWorkerError('integrity', 'not-committed');
+              await this.request({
+                operation: 'core-journal',
+                database: core.command.database,
+                nanoHostOwnerIdentity,
+                input: {
+                  kind: 'image-abandon',
+                  accepted: true,
+                  ref: {
+                    execution: {
+                      owner: { kind: 'server' },
+                      executionId: ref.execution.executionId,
+                    },
+                    stepId: ref.stepId,
+                  },
+                },
+              });
+            }
+            // A declined or uncommitted Core decision must leave the old proof in place for retry.
+            if (holds().length !== 0)
+              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          },
+          targetTransition,
+          owedClose
+        );
+      };
+
+      const epochForTransition = (
+        owedClose?: () => boolean,
+        targetTransition?: Promise<void>
+      ): NanoHostRuntimeTargetEpochStore => ({
         beginEpochRetirement: (input) =>
           result(async () => {
+            await settleImageHoldsBeforeEpochRetirement(input, targetTransition, owedClose);
             await write({ kind: 'begin-retirement', input }, undefined, owedClose);
           }),
         stageEpochInvalidation: (input) =>
@@ -4631,13 +4691,18 @@ class ControlStoreWorkerClient {
           if (owedClose) {
             // The allocation producer already owns the drain, through this close's ACK.
             return await transitionNanoHostRuntimeTarget(
-              epochForTransition(owedClose),
+              epochForTransition(owedClose, acknowledged.promise),
               kernel,
               original
             );
           }
           return await this.runOperation(
-            () => transitionNanoHostRuntimeTarget(epoch, kernel, original),
+            () =>
+              transitionNanoHostRuntimeTarget(
+                epochForTransition(undefined, acknowledged.promise),
+                kernel,
+                original
+              ),
             undefined,
             database
           );

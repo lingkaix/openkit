@@ -12,6 +12,7 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import { readNanoHostEpochFenceRecord } from '../storage/command-request-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { readCoreImageAcquisitionRef } from '../storage/core-journal-native.js';
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
@@ -926,6 +927,7 @@ async function reconcileColdAcceptedImage(outcome: ColdImageCase) {
 it.each([
   ['crashed intent', ['intent']],
   ['unknown without result', ['unknown']],
+  ['interrupted settlement', ['unknown']],
   ['same-Epoch reconnect', ['unknown']],
   ['direct failure', ['failed']],
   ['late failure', ['unknown', 'failed']],
@@ -961,6 +963,7 @@ it.each([
     await f.reopen();
     if (
       heldState === 'unknown without result' ||
+      heldState === 'interrupted settlement' ||
       heldState === 'same-Epoch reconnect' ||
       heldState === 'late failure'
     ) {
@@ -993,7 +996,53 @@ it.each([
       return;
     }
 
-    const successor = await f.admitSuccessor('hepoch_00000000-0000-7000-8000-000000000002');
+    const epochB = 'hepoch_00000000-0000-7000-8000-000000000002';
+    let priorProof: { requestId: string; receiptDigest: string } | undefined;
+    const nativeTarget = () =>
+      inspectNativeImage(f.db, ({ sqlite }) =>
+        sqlite
+          .prepare(
+            'SELECT physical_epoch, ready, fresh_empty, vault_epoch_fence_json FROM nanohost_runtime_targets'
+          )
+          .get()
+      ) as {
+        physical_epoch: string;
+        ready: number;
+        fresh_empty: number;
+        vault_epoch_fence_json: string;
+      };
+    if (heldState === 'interrupted settlement') {
+      f.db.sqlite.exec(`CREATE TRIGGER refuse_epoch_inspection BEFORE INSERT ON control_execution_steps
+        WHEN json_extract(NEW.control_json,'$.kind')='inspect-cleanup'
+        BEGIN SELECT RAISE(ABORT,'injected Core inspection failure'); END`);
+      await expect(f.admitSuccessor(epochB)).rejects.toMatchObject({ commit: 'not-committed' });
+      const ready = nativeTarget();
+      expect(ready).toMatchObject({ physical_epoch: epochB, ready: 1, fresh_empty: 1 });
+      const fence = JSON.parse(ready.vault_epoch_fence_json);
+      expect(fence).toMatchObject({
+        receipt: { disposition: 'applied' },
+        placement: { physicalEpoch: f.target.physicalEpoch },
+      });
+      expect(root()).toStrictEqual(original);
+      expect(steps()).toStrictEqual(originalSteps);
+      priorProof = {
+        requestId: fence.receipt.intent.requestId,
+        receiptDigest: fence.receipt.receiptDigest,
+      };
+      f.db.sqlite.exec('DROP TRIGGER refuse_epoch_inspection');
+    }
+    const successor = await f.admitSuccessor(epochB);
+    if (priorProof) {
+      expect(JSON.parse(nativeTarget().vault_epoch_fence_json)).toMatchObject({
+        receipt: { disposition: 'applied' },
+        placement: { physicalEpoch: epochB },
+      });
+      await f.reopen();
+      expect(readNanoHostEpochFenceRecord(f.db, priorProof.requestId)).toMatchObject({
+        state: 'settled',
+        receipt: { receiptDigest: priorProof.receiptDigest },
+      });
+    }
     expect(root()).toEqual({ phase: 'closed', exclusion_refs_json: '[]' });
     if (heldState === 'crashed intent') expect(steps()[0]?.state).toBe('unknown');
     else expect(steps().slice(0, originalSteps.length)).toStrictEqual(originalSteps);
@@ -1001,6 +1050,13 @@ it.each([
     const fencedSteps = steps();
     expect(fencedSteps).toHaveLength(originalSteps.length + 1);
     expect(fencedSteps.at(-1)).toMatchObject({ state: 'completed' });
+    if (priorProof) {
+      const inspection = fencedSteps.at(-1) as { control_json?: string } | undefined;
+      expect(JSON.parse(inspection?.control_json ?? 'null')).toMatchObject({
+        kind: 'inspect-cleanup',
+        outputRefs: [priorProof.receiptDigest],
+      });
+    }
     await expect(f.dispatch.poll(successor, 'image.acquire')).resolves.toBeNull();
     await f.reopen();
     expect(root()).toEqual({ phase: 'closed', exclusion_refs_json: '[]' });

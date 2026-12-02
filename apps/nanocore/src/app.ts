@@ -309,6 +309,7 @@ import {
   nanoHostTerminalReleaseWorkspaceStep,
   readContainmentEvidenceHandoff,
   readCoreImageAcquisitionRef,
+  readCoreImageEpochHolds,
 } from './storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
@@ -319,6 +320,7 @@ import {
   prepareNanoHostRuntimeTargetTransition,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
+  readProvedNanoHostPredecessorEpoch,
 } from './storage/nanohost-epoch-invalidation-native.js';
 import type { AdmittedNanoHostTransportStorage } from './storage/nanohost-transport-owner.js';
 import {
@@ -897,6 +899,8 @@ export async function prepareNanoHostOwner(
       prepareNanoHostRuntimeTargetTransition,
       readNanoHostEpochInvalidation,
       readPendingNanoHostEpochRetirement,
+      readProvedNanoHostPredecessorEpoch,
+      readCoreImageEpochHolds,
     },
     {
       // Activation has already rechecked its Administrator and exact candidate audiences.

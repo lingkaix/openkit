@@ -113,6 +113,7 @@ import {
   type ControlSqlStatement,
   type ControlWorkerRequest,
 } from './control-store-worker-protocol.js';
+import { readCoreImageEpochHolds } from './core-journal-native.js';
 import { createDataRootAdminOperationImplementations } from './data-root-admin-operations.js';
 import * as dataRootBackup from './data-root-backup.js';
 import {
@@ -144,6 +145,7 @@ import {
   prepareNanoHostRuntimeTargetTransition,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
+  readProvedNanoHostPredecessorEpoch,
 } from './nanohost-epoch-invalidation-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
@@ -1316,6 +1318,8 @@ const nanoHostReaders = {
   readNanoHostEpochInvalidation,
   inspectNanoHostRuntimeTargetTransition,
   readPendingNanoHostEpochRetirement,
+  readProvedNanoHostPredecessorEpoch,
+  readCoreImageEpochHolds,
 };
 
 /** Uses the shipped journals and intercepts only the NanoHost file's real FULL commit. */
