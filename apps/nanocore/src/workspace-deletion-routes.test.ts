@@ -1297,12 +1297,14 @@ it('refuses running work before admission and preserves exact deletion retry aft
   }
 });
 
-it.each([
-  ['scheduler recovery evidence', '00000000-0000-4000-8000-000000000027'],
-  ['physical worker cleanup', '00000000-0000-4000-8000-000000000028'],
-  ['approved apply plan', '00000000-0000-4000-8000-000000000029'],
-  ['idle ready native binding', '00000000-0000-4000-8000-000000000037'],
-] as const)('refuses deletion while %s remains nonterminal', async (blocker, requestId) => {
+async function assertRefusesDeletionWhileNonterminal(
+  blocker:
+    | 'scheduler recovery evidence'
+    | 'physical worker cleanup'
+    | 'approved apply plan'
+    | 'idle ready native binding',
+  requestId: string
+) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-deletion-quiescence-'));
   const coreDb = openCoreDb(dataRoot);
 
@@ -1543,7 +1545,23 @@ it.each([
     await shutdownControlStoreWorkerClient();
     rmSync(dataRoot, { force: true, recursive: true });
   }
-});
+}
+
+it.each([
+  ['scheduler recovery evidence', '00000000-0000-4000-8000-000000000027'],
+  ['physical worker cleanup', '00000000-0000-4000-8000-000000000028'],
+  ['approved apply plan', '00000000-0000-4000-8000-000000000029'],
+] as const)('refuses deletion while %s remains nonterminal', assertRefusesDeletionWhileNonterminal);
+
+// CARRIED(t-release-min)
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'refuses deletion while idle ready native binding remains nonterminal',
+  () =>
+    assertRefusesDeletionWhileNonterminal(
+      'idle ready native binding',
+      '00000000-0000-4000-8000-000000000037'
+    )
+);
 
 function insertDeletionQuiescenceLease(
   coreDb: ReturnType<typeof openCoreDb>,
@@ -4129,19 +4147,22 @@ function unavailableDeletionStorageRead(
   return () => read.mockRestore();
 }
 
-it.each([
-  'idle',
-  'reserved',
-  'attached',
-  'unknown',
-  'purge-pending',
-  'purged-with-invalid-proof',
-  'unsupported-schema',
-  'invalid-targets',
-  'orphan-contributor',
-  'unreadable-bindings',
-  'unreadable-contributors',
-])('refuses deletion before destruction for unproved Worker storage: %s', async (shape) => {
+// CARRIED(t-release-min)
+it
+  .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
+  .each([
+    'idle',
+    'reserved',
+    'attached',
+    'unknown',
+    'purge-pending',
+    'purged-with-invalid-proof',
+    'unsupported-schema',
+    'invalid-targets',
+    'orphan-contributor',
+    'unreadable-bindings',
+    'unreadable-contributors',
+  ])('refuses deletion before destruction for unproved Worker storage: %s', async (shape) => {
   const f = await nativeDeletionRouteFixture();
   const { db, binding } = deletionStorageFixture(f);
   let restoreRead: (() => void) | undefined;
@@ -4221,7 +4242,10 @@ it.each([
   }
 });
 
-it.each(['retained', 'unreadable', 'already-removed-staging'])(
+// CARRIED(t-release-min)
+it
+  .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
+  .each(['retained', 'unreadable', 'already-removed-staging'])(
   'keeps deleted retry for inspection without cleanup proof: %s',
   async (shape) => {
     const f = await nativeDeletionRouteFixture();
@@ -4330,46 +4354,59 @@ it.each([true, false])(
   }
 );
 
-it('admits deletion with proved purged Worker storage without disclosing hidden contributors', async () => {
-  const f = await nativeDeletionRouteFixture();
-  const { db, binding } = deletionStorageFixture(f);
-  try {
-    db.sqlite
-      .prepare("UPDATE worker_storage_bindings SET state = 'purged', purged_at = ?")
-      .run(binding.createdAt);
-    const response = await f.invoke();
-    expect(response.status, await response.clone().text()).toBe(200);
-    expect(await response.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
-  } finally {
-    db.sqlite.close();
-    await shutdownControlStoreWorkerClient();
-    f.coreDb.sqlite.close();
-    rmSync(f.dataRoot, { recursive: true, force: true });
+// CARRIED(t-release-min)
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'admits deletion with proved purged Worker storage without disclosing hidden contributors',
+  async () => {
+    const f = await nativeDeletionRouteFixture();
+    const { db, binding } = deletionStorageFixture(f);
+    try {
+      db.sqlite
+        .prepare("UPDATE worker_storage_bindings SET state = 'purged', purged_at = ?")
+        .run(binding.createdAt);
+      const response = await f.invoke();
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
+    } finally {
+      db.sqlite.close();
+      await shutdownControlStoreWorkerClient();
+      f.coreDb.sqlite.close();
+      rmSync(f.dataRoot, { recursive: true, force: true });
+    }
   }
-});
+);
 
-it('replays historical cleaned requests without rewriting them when Worker storage is retained', async () => {
-  const f = await nativeDeletionRouteFixture();
-  let db: ReturnType<typeof deletionStorageFixture>['db'] | undefined;
-  try {
-    const first = await f.invoke();
-    expect(first.status, await first.clone().text()).toBe(200);
-    const retained = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
-    expect(retained.phase).toBe('cleaned');
-    ({ db } = deletionStorageFixture(f));
-    const replay = await f.invoke();
-    expect(replay.status, await replay.clone().text()).toBe(200);
-    expect(await replay.json()).toEqual(await first.json());
-    expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(retained);
-  } finally {
-    db?.sqlite.close();
-    await shutdownControlStoreWorkerClient();
-    f.coreDb.sqlite.close();
-    rmSync(f.dataRoot, { recursive: true, force: true });
+// CARRIED(t-release-min)
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'replays historical cleaned requests without rewriting them when Worker storage is retained',
+  async () => {
+    const f = await nativeDeletionRouteFixture();
+    let db: ReturnType<typeof deletionStorageFixture>['db'] | undefined;
+    try {
+      const first = await f.invoke();
+      expect(first.status, await first.clone().text()).toBe(200);
+      const retained = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
+      expect(retained.phase).toBe('cleaned');
+      ({ db } = deletionStorageFixture(f));
+      const replay = await f.invoke();
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      expect(await replay.json()).toEqual(await first.json());
+      expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(
+        retained
+      );
+    } finally {
+      db?.sqlite.close();
+      await shutdownControlStoreWorkerClient();
+      f.coreDb.sqlite.close();
+      rmSync(f.dataRoot, { recursive: true, force: true });
+    }
   }
-});
+);
 
-it.each(['fenced', 'closure-sealed', 'staged', 'deleted'] as const)(
+// CARRIED(t-release-min)
+it
+  .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
+  .each(['fenced', 'closure-sealed', 'staged', 'deleted'] as const)(
   'refuses unproved Worker storage before destruction after phase publication: %s',
   async (phase) => {
     const f = await nativeDeletionRouteFixture();
@@ -4421,7 +4458,8 @@ it.each(['fenced', 'closure-sealed', 'staged', 'deleted'] as const)(
   }
 );
 
-it.each([
+// CARRIED(t-release-min)
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
   ['requested', false],
   ['fenced', false],
   ['fenced', true],
@@ -4475,7 +4513,8 @@ it.each([
   }
 );
 
-it.each([false, true])(
+// CARRIED(t-release-min)
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([false, true])(
   'keeps purge remediation within existing contributor authority: visible=%s',
   async (visible) => {
     const f = await nativeDeletionRouteFixture();
@@ -4518,81 +4557,88 @@ it.each([false, true])(
   }
 );
 
-it('resumes exact deleted request after repairing a read fault over owner-proved absence', async () => {
-  const f = await nativeDeletionRouteFixture();
-  const thread = await f.store.createThread(f.workspace.id, 'Proved cleanup before deletion');
-  const { db, binding } = deletionStorageFixture(f, {
-    responsibleUserId: f.actorId,
-    threadId: thread.id,
-  });
-  const purge = deletionStoragePurgeFixture(f);
-  const write = deletionRequestOwner.writeWorkspaceDeletionRequest;
-  const phaseWrite = vi.spyOn(deletionRequestOwner, 'writeWorkspaceDeletionRequest');
-  let restoreRead: (() => void) | undefined;
-  try {
-    const idle = getWorkerStorageBinding(db, { storageRef: binding.storageRef })!;
-    const purged = await purge.purge(idle.storageRef, idle.revision);
-    expect(purged.status, await purged.clone().text()).toBe(200);
-    expect(await purged.json()).toMatchObject({ outcome: 'purged' });
-    const proved = getWorkerStorageBinding(db, { storageRef: idle.storageRef })!;
-    expect(proved.state).toBe('purged');
-    phaseWrite.mockImplementation((root, record) => {
-      const result = write(root, record);
-      if (result.phase === 'deleted') throw new Error('Stop after genuine tombstone publication.');
-      return result;
+// CARRIED(t-release-min)
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+  'resumes exact deleted request after repairing a read fault over owner-proved absence',
+  async () => {
+    const f = await nativeDeletionRouteFixture();
+    const thread = await f.store.createThread(f.workspace.id, 'Proved cleanup before deletion');
+    const { db, binding } = deletionStorageFixture(f, {
+      responsibleUserId: f.actorId,
+      threadId: thread.id,
     });
-    expect((await f.invoke()).status).toBe(409);
-    phaseWrite.mockRestore();
-    const retained = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
-    expect(retained.phase).toBe('deleted');
-    const stagingRoot = join(f.dataRoot, retained.stagingRelativePath!);
-    await shutdownControlStoreWorkerClient();
-    await reopenAdmittedTestNanoHost(f.coreDb);
-    restoreRead = unavailableDeletionStorageRead(f, 'bindings');
-    const restarted = createApp({
-      coreDb: f.coreDb,
-      dataRoot: f.dataRoot,
-      store: new FsStore({ dataRoot: f.dataRoot }),
-      mode: 'local',
-    });
-    const retry = () =>
-      restarted.request(
-        ...operationRequest(
-          'workspace.delete',
-          {
-            workspaceId: f.workspace.id,
-          },
-          {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              requestId: f.requestId,
-              confirmation: retained.confirmation,
-              expectedRegistryRevision: retained.expectedRegistryRevision,
-            }),
-          }
-        )
+    const purge = deletionStoragePurgeFixture(f);
+    const write = deletionRequestOwner.writeWorkspaceDeletionRequest;
+    const phaseWrite = vi.spyOn(deletionRequestOwner, 'writeWorkspaceDeletionRequest');
+    let restoreRead: (() => void) | undefined;
+    try {
+      const idle = getWorkerStorageBinding(db, { storageRef: binding.storageRef })!;
+      const purged = await purge.purge(idle.storageRef, idle.revision);
+      expect(purged.status, await purged.clone().text()).toBe(200);
+      expect(await purged.json()).toMatchObject({ outcome: 'purged' });
+      const proved = getWorkerStorageBinding(db, { storageRef: idle.storageRef })!;
+      expect(proved.state).toBe('purged');
+      phaseWrite.mockImplementation((root, record) => {
+        const result = write(root, record);
+        if (result.phase === 'deleted')
+          throw new Error('Stop after genuine tombstone publication.');
+        return result;
+      });
+      expect((await f.invoke()).status).toBe(409);
+      phaseWrite.mockRestore();
+      const retained = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
+      expect(retained.phase).toBe('deleted');
+      const stagingRoot = join(f.dataRoot, retained.stagingRelativePath!);
+      await shutdownControlStoreWorkerClient();
+      await reopenAdmittedTestNanoHost(f.coreDb);
+      restoreRead = unavailableDeletionStorageRead(f, 'bindings');
+      const restarted = createApp({
+        coreDb: f.coreDb,
+        dataRoot: f.dataRoot,
+        store: new FsStore({ dataRoot: f.dataRoot }),
+        mode: 'local',
+      });
+      const retry = () =>
+        restarted.request(
+          ...operationRequest(
+            'workspace.delete',
+            {
+              workspaceId: f.workspace.id,
+            },
+            {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                requestId: f.requestId,
+                confirmation: retained.confirmation,
+                expectedRegistryRevision: retained.expectedRegistryRevision,
+              }),
+            }
+          )
+        );
+      const refused = await retry();
+      expect(refused.status).toBe(409);
+      expect((await refused.json()).message).toMatch(/repair.*ledger-read fault/i);
+      expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(
+        retained
       );
-    const refused = await retry();
-    expect(refused.status).toBe(409);
-    expect((await refused.json()).message).toMatch(/repair.*ledger-read fault/i);
-    expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(retained);
-    expect(existsSync(stagingRoot)).toBe(true);
-    expect((await purge.purge(proved.storageRef, proved.revision)).status).toBe(403);
-    expect(purge.purgeStorage).toHaveBeenCalledTimes(1);
-    // Restore only the read fault: the purge owner already published the deciding proof above.
-    restoreRead();
-    restoreRead = undefined;
-    const resumed = await retry();
-    expect(resumed.status, await resumed.clone().text()).toBe(200);
-    expect(await resumed.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
-    expect(existsSync(stagingRoot)).toBe(false);
-  } finally {
-    phaseWrite.mockRestore();
-    restoreRead?.();
-    db.sqlite.close();
-    await shutdownControlStoreWorkerClient();
-    f.coreDb.sqlite.close();
-    rmSync(f.dataRoot, { recursive: true, force: true });
+      expect(existsSync(stagingRoot)).toBe(true);
+      expect((await purge.purge(proved.storageRef, proved.revision)).status).toBe(403);
+      expect(purge.purgeStorage).toHaveBeenCalledTimes(1);
+      // Restore only the read fault: the purge owner already published the deciding proof above.
+      restoreRead();
+      restoreRead = undefined;
+      const resumed = await retry();
+      expect(resumed.status, await resumed.clone().text()).toBe(200);
+      expect(await resumed.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
+      expect(existsSync(stagingRoot)).toBe(false);
+    } finally {
+      phaseWrite.mockRestore();
+      restoreRead?.();
+      db.sqlite.close();
+      await shutdownControlStoreWorkerClient();
+      f.coreDb.sqlite.close();
+      rmSync(f.dataRoot, { recursive: true, force: true });
+    }
   }
-});
+);

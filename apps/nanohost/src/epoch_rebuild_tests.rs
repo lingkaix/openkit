@@ -240,6 +240,7 @@ async fn sample_public_pairing(
 
 /// A2.1 samples identity repeatedly from a real start, not the collection fixture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "CARRIED(p1-a11): requires live OpenShell/systemd real runtime unavailable in container CI"]
 async fn a2_1_real_runtime_issues_one_typed_epoch() {
     let root = FixtureRoot::new();
     let before = crate::epoch_coordinator::runtime_start_counts();
@@ -269,6 +270,7 @@ async fn a2_1_real_runtime_issues_one_typed_epoch() {
 
 /// A2.3 actual stop and restart with the same configuration creates a new runtime identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "CARRIED(p1-a11): requires live OpenShell/systemd real runtime unavailable in container CI"]
 async fn a2_3_real_restart_issues_distinct_epoch() {
     let root = FixtureRoot::new();
     let before = crate::epoch_coordinator::runtime_start_counts();

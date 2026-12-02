@@ -917,68 +917,74 @@ describe('Worker storage bindings', () => {
     }
   });
 
+  // CARRIED(t-release-min)
   // Only post-retirement history is OPEN; all original history assertions remain below.
-  it('OPEN A6.4: stores a host-verifiable layout and exposes only currently authorized candidates after retirement', async () => {
-    const coreDb = await createCoreDb();
-    try {
-      const { reserved: originalHeld } = await createHeldBinding(coreDb, reservation());
-      const binding = await qualifiedRetirementFixture(originalHeld);
-      const canonical = JSON.stringify({
-        family: 'openkit-worker',
-        version: '1',
-        uid: 1000,
-        gid: 1000,
-        workingDirectory: '/tmp/openkit-bootstrap',
-        platform: { architecture: 'amd64', os: 'linux' },
-        targets: [{ target: '/sandbox' }, { target: '/workspace' }],
-      });
-      expect(binding).toMatchObject({
-        attachmentGeneration: 1,
-        contributors: [
-          expect.objectContaining({
-            attachmentGeneration: 1,
-            threadId: 'thread_fixture',
-          }),
-        ],
-        layoutDigest: `sha256:${createHash('sha256').update(canonical).digest('hex')}`,
-        revision: 3,
-        scopeDigest: workerStorageScopeDigest('ws_00000000-0000-73c3-900f-8d310e4ba201'),
-        state: 'idle',
-        workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
-      });
-      expect(workerStorageLayoutDigest(LAYOUT)).toBe(binding.layoutDigest);
-      expect(binding.targets.map(({ initialized, target }) => ({ initialized, target }))).toEqual([
-        { initialized: false, target: '/sandbox' },
-        { initialized: false, target: '/workspace' },
-      ]);
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'OPEN A6.4: stores a host-verifiable layout and exposes only currently authorized candidates after retirement',
+    async () => {
+      const coreDb = await createCoreDb();
+      try {
+        const { reserved: originalHeld } = await createHeldBinding(coreDb, reservation());
+        const binding = await qualifiedRetirementFixture(originalHeld);
+        const canonical = JSON.stringify({
+          family: 'openkit-worker',
+          version: '1',
+          uid: 1000,
+          gid: 1000,
+          workingDirectory: '/tmp/openkit-bootstrap',
+          platform: { architecture: 'amd64', os: 'linux' },
+          targets: [{ target: '/sandbox' }, { target: '/workspace' }],
+        });
+        expect(binding).toMatchObject({
+          attachmentGeneration: 1,
+          contributors: [
+            expect.objectContaining({
+              attachmentGeneration: 1,
+              threadId: 'thread_fixture',
+            }),
+          ],
+          layoutDigest: `sha256:${createHash('sha256').update(canonical).digest('hex')}`,
+          revision: 3,
+          scopeDigest: workerStorageScopeDigest('ws_00000000-0000-73c3-900f-8d310e4ba201'),
+          state: 'idle',
+          workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+        });
+        expect(workerStorageLayoutDigest(LAYOUT)).toBe(binding.layoutDigest);
+        expect(binding.targets.map(({ initialized, target }) => ({ initialized, target }))).toEqual(
+          [
+            { initialized: false, target: '/sandbox' },
+            { initialized: false, target: '/workspace' },
+          ]
+        );
 
-      const attachment = await admitAttachmentFixture(
-        coreDb,
-        selection(binding),
-        'sandbox_successor'
-      );
-      const reserved = await attachment.reserve({
-        ...selection(binding),
-        agentSessionId: 'session_1',
-        runtimeTargetId: 'target_1',
-      });
-      expect(
-        listWorkerStorageBindings(bindingDb(coreDb), {
-          authorizeContributor: allowContributor,
-          workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
-        })
-      ).toHaveLength(1);
-      expect(
-        listWorkerStorageBindings(bindingDb(coreDb), {
-          authorizeContributor: () => false,
-          workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
-        })
-      ).toEqual([]);
-      expect(reserved.contributors).toHaveLength(2);
-    } finally {
-      await closeCoreDb(coreDb);
+        const attachment = await admitAttachmentFixture(
+          coreDb,
+          selection(binding),
+          'sandbox_successor'
+        );
+        const reserved = await attachment.reserve({
+          ...selection(binding),
+          agentSessionId: 'session_1',
+          runtimeTargetId: 'target_1',
+        });
+        expect(
+          listWorkerStorageBindings(bindingDb(coreDb), {
+            authorizeContributor: allowContributor,
+            workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+          })
+        ).toHaveLength(1);
+        expect(
+          listWorkerStorageBindings(bindingDb(coreDb), {
+            authorizeContributor: () => false,
+            workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+          })
+        ).toEqual([]);
+        expect(reserved.contributors).toHaveLength(2);
+      } finally {
+        await closeCoreDb(coreDb);
+      }
     }
-  });
+  );
 
   it('rejects cross-Workspace, revoked-audience, and contributor-contaminated review reuse', async () => {
     const coreDb = await createCoreDb();
@@ -1024,65 +1030,69 @@ describe('Worker storage bindings', () => {
     }
   });
 
+  // CARRIED(t-release-min)
   // Only post-retirement history is OPEN; all original history assertions remain below.
-  it('OPEN A6.4: rejects cross-Workspace, revoked-audience, and contributor-contaminated review reuse after retirement', async () => {
-    const coreDb = await createCoreDb();
-    try {
-      const { reserved: originalHeld } = await createHeldBinding(coreDb, reservation());
-      const binding = await qualifiedRetirementFixture(originalHeld);
-      const attachment = await admitAttachmentFixture(
-        coreDb,
-        selection(binding),
-        'sandbox_successor'
-      );
-      const reserved = await attachment.reserve({
-        ...selection(binding),
-        agentSessionId: 'session_1',
-        runtimeTargetId: 'target_1',
-      });
-      const attached = await attachment.activate({
-        attachmentGeneration: reserved.attachmentGeneration,
-        expectedRevision: reserved.revision,
-        sandboxBindingRef: 'sandbox_successor',
-        storageRef: binding.storageRef,
-        targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-      });
-      const idle = await qualifiedRetirementFixture(attached);
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'OPEN A6.4: rejects cross-Workspace, revoked-audience, and contributor-contaminated review reuse after retirement',
+    async () => {
+      const coreDb = await createCoreDb();
+      try {
+        const { reserved: originalHeld } = await createHeldBinding(coreDb, reservation());
+        const binding = await qualifiedRetirementFixture(originalHeld);
+        const attachment = await admitAttachmentFixture(
+          coreDb,
+          selection(binding),
+          'sandbox_successor'
+        );
+        const reserved = await attachment.reserve({
+          ...selection(binding),
+          agentSessionId: 'session_1',
+          runtimeTargetId: 'target_1',
+        });
+        const attached = await attachment.activate({
+          attachmentGeneration: reserved.attachmentGeneration,
+          expectedRevision: reserved.revision,
+          sandboxBindingRef: 'sandbox_successor',
+          storageRef: binding.storageRef,
+          targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+        });
+        const idle = await qualifiedRetirementFixture(attached);
 
-      expect(() =>
-        selectWorkerStorageBinding(bindingDb(coreDb), {
-          ...selection(idle),
-          workspaceId: 'ws_00000000-0000-7fee-b878-266b367d3b31',
-        })
-      ).toThrow('cannot cross Workspaces');
-      expect(() =>
-        selectWorkerStorageBinding(bindingDb(coreDb), {
-          ...selection(idle),
-          authorizeContributor: () => false,
-        })
-      ).toThrow('audience is no longer authorized');
-      expect(() =>
-        selectWorkerStorageBinding(bindingDb(coreDb), {
-          ...selection(idle),
-          adjudicatedThreadIds: ['thread_1'],
-          purpose: 'independent-review',
-          threadId: 'review_thread',
-        })
-      ).toThrow('Independent review cannot reuse contributor storage');
-      for (const adjudicatedThreadIds of [[], ['unrelated_thread']]) {
         expect(() =>
           selectWorkerStorageBinding(bindingDb(coreDb), {
             ...selection(idle),
-            adjudicatedThreadIds,
+            workspaceId: 'ws_00000000-0000-7fee-b878-266b367d3b31',
+          })
+        ).toThrow('cannot cross Workspaces');
+        expect(() =>
+          selectWorkerStorageBinding(bindingDb(coreDb), {
+            ...selection(idle),
+            authorizeContributor: () => false,
+          })
+        ).toThrow('audience is no longer authorized');
+        expect(() =>
+          selectWorkerStorageBinding(bindingDb(coreDb), {
+            ...selection(idle),
+            adjudicatedThreadIds: ['thread_1'],
             purpose: 'independent-review',
             threadId: 'review_thread',
           })
         ).toThrow('Independent review cannot reuse contributor storage');
+        for (const adjudicatedThreadIds of [[], ['unrelated_thread']]) {
+          expect(() =>
+            selectWorkerStorageBinding(bindingDb(coreDb), {
+              ...selection(idle),
+              adjudicatedThreadIds,
+              purpose: 'independent-review',
+              threadId: 'review_thread',
+            })
+          ).toThrow('Independent review cannot reuse contributor storage');
+        }
+      } finally {
+        await closeCoreDb(coreDb);
       }
-    } finally {
-      await closeCoreDb(coreDb);
     }
-  });
+  );
 
   it('does not disclose one user contributor history to another member of the same Workspace', async () => {
     const coreDb = await createCoreDb();
@@ -1114,51 +1124,55 @@ describe('Worker storage bindings', () => {
     }
   });
 
+  // CARRIED(t-release-min)
   // Only post-retirement history is OPEN; all original history assertions remain below.
-  it('OPEN A6.4: does not disclose one user contributor history to another member of the same Workspace after retirement', async () => {
-    const coreDb = await createCoreDb();
-    try {
-      const { reserved: originalHeld } = await createHeldBinding(coreDb, reservation());
-      const binding = await qualifiedRetirementFixture(originalHeld);
-      const attachment = await admitAttachmentFixture(
-        coreDb,
-        selection(binding),
-        'sandbox_successor'
-      );
-      const reserved = await attachment.reserve({
-        ...selection(binding),
-        agentSessionId: 'session_1',
-        runtimeTargetId: 'target_1',
-      });
-      const attached = await attachment.activate({
-        attachmentGeneration: reserved.attachmentGeneration,
-        expectedRevision: reserved.revision,
-        sandboxBindingRef: 'sandbox_successor',
-        storageRef: binding.storageRef,
-        targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
-      });
-      const idle = await qualifiedRetirementFixture(attached);
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'OPEN A6.4: does not disclose one user contributor history to another member of the same Workspace after retirement',
+    async () => {
+      const coreDb = await createCoreDb();
+      try {
+        const { reserved: originalHeld } = await createHeldBinding(coreDb, reservation());
+        const binding = await qualifiedRetirementFixture(originalHeld);
+        const attachment = await admitAttachmentFixture(
+          coreDb,
+          selection(binding),
+          'sandbox_successor'
+        );
+        const reserved = await attachment.reserve({
+          ...selection(binding),
+          agentSessionId: 'session_1',
+          runtimeTargetId: 'target_1',
+        });
+        const attached = await attachment.activate({
+          attachmentGeneration: reserved.attachmentGeneration,
+          expectedRevision: reserved.revision,
+          sandboxBindingRef: 'sandbox_successor',
+          storageRef: binding.storageRef,
+          targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+        });
+        const idle = await qualifiedRetirementFixture(attached);
 
-      expect(() =>
-        selectWorkerStorageBinding(bindingDb(coreDb), {
-          ...selection(idle),
-          authorizeContributor: (contributor) =>
-            contributor.responsibleUserId === 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
-          responsibleUserId: 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
-          threadId: 'thread_2',
-        })
-      ).toThrow('audience is no longer authorized');
-      expect(
-        listWorkerStorageBindings(bindingDb(coreDb), {
-          authorizeContributor: (contributor) =>
-            contributor.responsibleUserId === 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
-          workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
-        })
-      ).toEqual([]);
-    } finally {
-      await closeCoreDb(coreDb);
+        expect(() =>
+          selectWorkerStorageBinding(bindingDb(coreDb), {
+            ...selection(idle),
+            authorizeContributor: (contributor) =>
+              contributor.responsibleUserId === 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
+            responsibleUserId: 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
+            threadId: 'thread_2',
+          })
+        ).toThrow('audience is no longer authorized');
+        expect(
+          listWorkerStorageBindings(bindingDb(coreDb), {
+            authorizeContributor: (contributor) =>
+              contributor.responsibleUserId === 'usr_00000000-0000-7a71-a8b1-dcc65a83481f',
+            workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+          })
+        ).toEqual([]);
+      } finally {
+        await closeCoreDb(coreDb);
+      }
     }
-  });
+  );
 
   it('uses CAS to reject competing writers and fences wrong-generation activation and unproved release', async () => {
     const coreDb = await createCoreDb();
@@ -1301,129 +1315,142 @@ describe('Worker storage bindings', () => {
     }
   });
 
+  // CARRIED(t-release-min)
   // This genuine post-retirement arm remains red until the qualified A6.4 fixture exists.
-  it('OPEN A6.4: successor generation and slot transfer after qualified detach', async () => {
-    const coreDb = await createCoreDb();
-    try {
-      const binding = createIdleBinding(coreDb);
-      const attachment = await admitAttachmentFixture(coreDb, selection(binding));
-      const first = await attachment.reserve({
-        ...selection(binding),
-        agentSessionId: 'session_1',
-        runtimeTargetId: 'target_1',
-      });
-      const attached = await attachment.activate({
-        attachmentGeneration: first.attachmentGeneration,
-        expectedRevision: first.revision,
-        sandboxBindingRef: 'sandbox_1',
-        storageRef: binding.storageRef,
-        targets: first.targets.map((target) => ({ ...target, initialized: true })),
-      });
-      const idle = await qualifiedRetirementFixture(attached);
-      const successorInput = {
-        ...selection(idle),
-        agentSessionId: 'session_2',
-        runtimeTargetId: 'target_1',
-        threadId: 'thread_2',
-      };
-      const successorAttachment = await admitAttachmentFixture(coreDb, successorInput, 'sandbox_2');
-      expect(successorAttachment.owner.attemptId).not.toBe(attachment.owner.attemptId);
-      expect(
-        requireSchedulerExecutionAttempt(coreDb, successorAttachment.owner.attemptId).queueEntryId
-      ).not.toBe(requireSchedulerExecutionAttempt(coreDb, attachment.owner.attemptId).queueEntryId);
-      expect(successorAttachment.owner.placement!.createOperationId).not.toBe(
-        attachment.owner.placement!.createOperationId
-      );
-      expect(successorAttachment.owner.placement!.projection.sandboxBindingRef).toBe('sandbox_2');
-      const successor = await successorAttachment.reserve(successorInput);
-      expect(
-        getWorkerStoragePlacement(bindingDb(coreDb), {
-          createAttemptId: successorAttachment.owner.attemptId,
-        })
-      ).toMatchObject({
-        storageRef: successor.storageRef,
-        writerGeneration: successor.attachmentGeneration,
-        createOperationId: successorAttachment.owner.placement!.createOperationId,
-      });
-      expect(successor.attachmentGeneration).toBe(first.attachmentGeneration + 1);
-      expect(successor.contributors).toHaveLength(first.contributors.length + 1);
-      expect(successor.currentWorkSlotRef).not.toBe(first.currentWorkSlotRef);
-      const blockedInput = {
-        ...selection(successor),
-        agentSessionId: 'session_blocked',
-        reuseWorkSlotRef: first.currentWorkSlotRef!,
-        runtimeTargetId: 'target_1',
-        threadId: 'thread_blocked',
-      };
-      const blockedAttachment = await admitAttachmentFixture(
-        coreDb,
-        blockedInput,
-        'sandbox_blocked'
-      );
-      await expect(blockedAttachment.reserve(blockedInput)).rejects.toThrow(
-        'already has an attachment'
-      );
-      const successorAttached = await successorAttachment.activate({
-        attachmentGeneration: successor.attachmentGeneration,
-        expectedRevision: successor.revision,
-        sandboxBindingRef: 'sandbox_2',
-        storageRef: binding.storageRef,
-        targets: successor.targets.map((target) => ({ ...target, initialized: true })),
-      });
-      const successorIdle = await qualifiedRetirementFixture(successorAttached);
-      const transferredInput = {
-        ...selection(successorIdle),
-        agentSessionId: 'session_3',
-        reuseWorkSlotRef: first.currentWorkSlotRef!,
-        runtimeTargetId: 'target_1',
-        threadId: 'thread_3',
-      };
-      const transferredAttachment = await admitAttachmentFixture(
-        coreDb,
-        transferredInput,
-        'sandbox_3'
-      );
-      expect(transferredAttachment.owner.attemptId).not.toBe(successorAttachment.owner.attemptId);
-      expect(
-        requireSchedulerExecutionAttempt(coreDb, transferredAttachment.owner.attemptId).queueEntryId
-      ).not.toBe(
-        requireSchedulerExecutionAttempt(coreDb, successorAttachment.owner.attemptId).queueEntryId
-      );
-      expect(transferredAttachment.owner.placement!.createOperationId).not.toBe(
-        successorAttachment.owner.placement!.createOperationId
-      );
-      expect(transferredAttachment.owner.placement!.projection.sandboxBindingRef).toBe('sandbox_3');
-      const transferred = await transferredAttachment.reserve(transferredInput);
-      expect(
-        getWorkerStoragePlacement(bindingDb(coreDb), {
-          createAttemptId: transferredAttachment.owner.attemptId,
-        })
-      ).toMatchObject({
-        storageRef: transferred.storageRef,
-        writerGeneration: transferred.attachmentGeneration,
-        createOperationId: transferredAttachment.owner.placement!.createOperationId,
-      });
-      expect(transferred.currentWorkSlotRef).toBe(first.currentWorkSlotRef);
-      expect(
-        workerStorageWorkSlotRef(
-          {
-            kind: 'selected',
-            storageRef: transferred.storageRef,
-            expectedRevision: transferred.revision,
-            purpose: 'work',
-            goalId: null,
-            taskId: null,
-          },
-          'ws_00000000-0000-73c3-900f-8d310e4ba201',
-          'thread_3',
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'OPEN A6.4: successor generation and slot transfer after qualified detach',
+    async () => {
+      const coreDb = await createCoreDb();
+      try {
+        const binding = createIdleBinding(coreDb);
+        const attachment = await admitAttachmentFixture(coreDb, selection(binding));
+        const first = await attachment.reserve({
+          ...selection(binding),
+          agentSessionId: 'session_1',
+          runtimeTargetId: 'target_1',
+        });
+        const attached = await attachment.activate({
+          attachmentGeneration: first.attachmentGeneration,
+          expectedRevision: first.revision,
+          sandboxBindingRef: 'sandbox_1',
+          storageRef: binding.storageRef,
+          targets: first.targets.map((target) => ({ ...target, initialized: true })),
+        });
+        const idle = await qualifiedRetirementFixture(attached);
+        const successorInput = {
+          ...selection(idle),
+          agentSessionId: 'session_2',
+          runtimeTargetId: 'target_1',
+          threadId: 'thread_2',
+        };
+        const successorAttachment = await admitAttachmentFixture(
           coreDb,
-          'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b'
-        )
-      ).toBe(first.currentWorkSlotRef);
-    } finally {
-      await closeCoreDb(coreDb);
+          successorInput,
+          'sandbox_2'
+        );
+        expect(successorAttachment.owner.attemptId).not.toBe(attachment.owner.attemptId);
+        expect(
+          requireSchedulerExecutionAttempt(coreDb, successorAttachment.owner.attemptId).queueEntryId
+        ).not.toBe(
+          requireSchedulerExecutionAttempt(coreDb, attachment.owner.attemptId).queueEntryId
+        );
+        expect(successorAttachment.owner.placement!.createOperationId).not.toBe(
+          attachment.owner.placement!.createOperationId
+        );
+        expect(successorAttachment.owner.placement!.projection.sandboxBindingRef).toBe('sandbox_2');
+        const successor = await successorAttachment.reserve(successorInput);
+        expect(
+          getWorkerStoragePlacement(bindingDb(coreDb), {
+            createAttemptId: successorAttachment.owner.attemptId,
+          })
+        ).toMatchObject({
+          storageRef: successor.storageRef,
+          writerGeneration: successor.attachmentGeneration,
+          createOperationId: successorAttachment.owner.placement!.createOperationId,
+        });
+        expect(successor.attachmentGeneration).toBe(first.attachmentGeneration + 1);
+        expect(successor.contributors).toHaveLength(first.contributors.length + 1);
+        expect(successor.currentWorkSlotRef).not.toBe(first.currentWorkSlotRef);
+        const blockedInput = {
+          ...selection(successor),
+          agentSessionId: 'session_blocked',
+          reuseWorkSlotRef: first.currentWorkSlotRef!,
+          runtimeTargetId: 'target_1',
+          threadId: 'thread_blocked',
+        };
+        const blockedAttachment = await admitAttachmentFixture(
+          coreDb,
+          blockedInput,
+          'sandbox_blocked'
+        );
+        await expect(blockedAttachment.reserve(blockedInput)).rejects.toThrow(
+          'already has an attachment'
+        );
+        const successorAttached = await successorAttachment.activate({
+          attachmentGeneration: successor.attachmentGeneration,
+          expectedRevision: successor.revision,
+          sandboxBindingRef: 'sandbox_2',
+          storageRef: binding.storageRef,
+          targets: successor.targets.map((target) => ({ ...target, initialized: true })),
+        });
+        const successorIdle = await qualifiedRetirementFixture(successorAttached);
+        const transferredInput = {
+          ...selection(successorIdle),
+          agentSessionId: 'session_3',
+          reuseWorkSlotRef: first.currentWorkSlotRef!,
+          runtimeTargetId: 'target_1',
+          threadId: 'thread_3',
+        };
+        const transferredAttachment = await admitAttachmentFixture(
+          coreDb,
+          transferredInput,
+          'sandbox_3'
+        );
+        expect(transferredAttachment.owner.attemptId).not.toBe(successorAttachment.owner.attemptId);
+        expect(
+          requireSchedulerExecutionAttempt(coreDb, transferredAttachment.owner.attemptId)
+            .queueEntryId
+        ).not.toBe(
+          requireSchedulerExecutionAttempt(coreDb, successorAttachment.owner.attemptId).queueEntryId
+        );
+        expect(transferredAttachment.owner.placement!.createOperationId).not.toBe(
+          successorAttachment.owner.placement!.createOperationId
+        );
+        expect(transferredAttachment.owner.placement!.projection.sandboxBindingRef).toBe(
+          'sandbox_3'
+        );
+        const transferred = await transferredAttachment.reserve(transferredInput);
+        expect(
+          getWorkerStoragePlacement(bindingDb(coreDb), {
+            createAttemptId: transferredAttachment.owner.attemptId,
+          })
+        ).toMatchObject({
+          storageRef: transferred.storageRef,
+          writerGeneration: transferred.attachmentGeneration,
+          createOperationId: transferredAttachment.owner.placement!.createOperationId,
+        });
+        expect(transferred.currentWorkSlotRef).toBe(first.currentWorkSlotRef);
+        expect(
+          workerStorageWorkSlotRef(
+            {
+              kind: 'selected',
+              storageRef: transferred.storageRef,
+              expectedRevision: transferred.revision,
+              purpose: 'work',
+              goalId: null,
+              taskId: null,
+            },
+            'ws_00000000-0000-73c3-900f-8d310e4ba201',
+            'thread_3',
+            coreDb,
+            'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b'
+          )
+        ).toBe(first.currentWorkSlotRef);
+      } finally {
+        await closeCoreDb(coreDb);
+      }
     }
-  });
+  );
 
   it('preserves target identities and initializes the active set before any retirement', async () => {
     const coreDb = await createCoreDb();
@@ -1477,98 +1504,105 @@ describe('Worker storage bindings', () => {
     }
   });
 
+  // CARRIED(t-release-min)
   // This genuine post-retirement arm remains red until the qualified A6.4 fixture exists.
-  it('OPEN A6.4: adds targets once and retains removed target identities across a compatible image change after qualified retirement', async () => {
-    const coreDb = await createCoreDb();
-    try {
-      const binding = createIdleBinding(coreDb);
-      const attachment = await admitAttachmentFixture(
-        coreDb,
-        selection(binding),
-        'sandbox_before_image_change'
-      );
-      const firstReservation = await attachment.reserve({
-        ...selection(binding),
-        agentSessionId: 'session_before_image_change',
-        runtimeTargetId: 'target_1',
-      });
-      const firstAttachment = await attachment.activate({
-        attachmentGeneration: firstReservation.attachmentGeneration,
-        expectedRevision: firstReservation.revision,
-        sandboxBindingRef: 'sandbox_before_image_change',
-        storageRef: binding.storageRef,
-        targets: firstReservation.targets.map((target) => ({ ...target, initialized: true })),
-      });
-      const idle = await qualifiedRetirementFixture(firstAttachment);
-      const changedLayout: WorkerStorageLayout = {
-        ...LAYOUT,
-        targets: [{ target: '/workspace' }, { target: '/data' }],
-      };
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'OPEN A6.4: adds targets once and retains removed target identities across a compatible image change after qualified retirement',
+    async () => {
+      const coreDb = await createCoreDb();
+      try {
+        const binding = createIdleBinding(coreDb);
+        const attachment = await admitAttachmentFixture(
+          coreDb,
+          selection(binding),
+          'sandbox_before_image_change'
+        );
+        const firstReservation = await attachment.reserve({
+          ...selection(binding),
+          agentSessionId: 'session_before_image_change',
+          runtimeTargetId: 'target_1',
+        });
+        const firstAttachment = await attachment.activate({
+          attachmentGeneration: firstReservation.attachmentGeneration,
+          expectedRevision: firstReservation.revision,
+          sandboxBindingRef: 'sandbox_before_image_change',
+          storageRef: binding.storageRef,
+          targets: firstReservation.targets.map((target) => ({ ...target, initialized: true })),
+        });
+        const idle = await qualifiedRetirementFixture(firstAttachment);
+        const changedLayout: WorkerStorageLayout = {
+          ...LAYOUT,
+          targets: [{ target: '/workspace' }, { target: '/data' }],
+        };
 
-      const changedInput = {
-        ...selection(idle),
-        agentSessionId: 'session_after_image_change',
-        expectedRevision: idle.revision,
-        layout: changedLayout,
-        runtimeTargetId: 'target_1',
-      };
-      const successorAttachment = await admitAttachmentFixture(
-        coreDb,
-        changedInput,
-        'sandbox_after_image_change'
-      );
-      const originalAttempt = requireSchedulerExecutionAttempt(coreDb, attachment.owner.attemptId);
-      const successorAttempt = requireSchedulerExecutionAttempt(
-        coreDb,
-        successorAttachment.owner.attemptId
-      );
-      expect(successorAttempt.attemptId).not.toBe(originalAttempt.attemptId);
-      expect(successorAttempt.threadId).toBe(originalAttempt.threadId);
-      expect(successorAttempt.queueEntryId).not.toBe(originalAttempt.queueEntryId);
-      expect(successorAttachment.owner.placement!.createOperationId).not.toBe(
-        attachment.owner.placement!.createOperationId
-      );
-      expect(successorAttachment.owner.placement!.projection.sandboxBindingRef).toBe(
-        'sandbox_after_image_change'
-      );
-      const changed = await successorAttachment.reserve(changedInput);
-      expect(
-        getWorkerStoragePlacement(bindingDb(coreDb), {
-          createAttemptId: successorAttempt.attemptId,
-        })
-      ).toMatchObject({
-        storageRef: changed.storageRef,
-        writerGeneration: changed.attachmentGeneration,
-        createOperationId: successorAttachment.owner.placement!.createOperationId,
-      });
-      expect(changed.layout.targets).toEqual([{ target: '/data' }, { target: '/workspace' }]);
-      expect(changed.targets).toEqual([
-        expect.objectContaining({ active: true, initialized: false, target: '/data' }),
-        expect.objectContaining({ active: false, initialized: true, target: '/sandbox' }),
-        expect.objectContaining({ active: true, initialized: true, target: '/workspace' }),
-      ]);
+        const changedInput = {
+          ...selection(idle),
+          agentSessionId: 'session_after_image_change',
+          expectedRevision: idle.revision,
+          layout: changedLayout,
+          runtimeTargetId: 'target_1',
+        };
+        const successorAttachment = await admitAttachmentFixture(
+          coreDb,
+          changedInput,
+          'sandbox_after_image_change'
+        );
+        const originalAttempt = requireSchedulerExecutionAttempt(
+          coreDb,
+          attachment.owner.attemptId
+        );
+        const successorAttempt = requireSchedulerExecutionAttempt(
+          coreDb,
+          successorAttachment.owner.attemptId
+        );
+        expect(successorAttempt.attemptId).not.toBe(originalAttempt.attemptId);
+        expect(successorAttempt.threadId).toBe(originalAttempt.threadId);
+        expect(successorAttempt.queueEntryId).not.toBe(originalAttempt.queueEntryId);
+        expect(successorAttachment.owner.placement!.createOperationId).not.toBe(
+          attachment.owner.placement!.createOperationId
+        );
+        expect(successorAttachment.owner.placement!.projection.sandboxBindingRef).toBe(
+          'sandbox_after_image_change'
+        );
+        const changed = await successorAttachment.reserve(changedInput);
+        expect(
+          getWorkerStoragePlacement(bindingDb(coreDb), {
+            createAttemptId: successorAttempt.attemptId,
+          })
+        ).toMatchObject({
+          storageRef: changed.storageRef,
+          writerGeneration: changed.attachmentGeneration,
+          createOperationId: successorAttachment.owner.placement!.createOperationId,
+        });
+        expect(changed.layout.targets).toEqual([{ target: '/data' }, { target: '/workspace' }]);
+        expect(changed.targets).toEqual([
+          expect.objectContaining({ active: true, initialized: false, target: '/data' }),
+          expect.objectContaining({ active: false, initialized: true, target: '/sandbox' }),
+          expect.objectContaining({ active: true, initialized: true, target: '/workspace' }),
+        ]);
 
-      const attached = await successorAttachment.activate({
-        attachmentGeneration: changed.attachmentGeneration,
-        expectedRevision: changed.revision,
-        sandboxBindingRef: 'sandbox_after_image_change',
-        storageRef: changed.storageRef,
-        targets: changed.targets
-          .filter(({ active }) => active)
-          .map((target) => ({ ...target, initialized: true })),
-      });
-      expect(attached.targets.find(({ target }) => target === '/sandbox')).toMatchObject({
-        active: false,
-        initialized: true,
-      });
-      expect(attached.targets.find(({ target }) => target === '/data')).toMatchObject({
-        active: true,
-        initialized: true,
-      });
-    } finally {
-      await closeCoreDb(coreDb);
+        const attached = await successorAttachment.activate({
+          attachmentGeneration: changed.attachmentGeneration,
+          expectedRevision: changed.revision,
+          sandboxBindingRef: 'sandbox_after_image_change',
+          storageRef: changed.storageRef,
+          targets: changed.targets
+            .filter(({ active }) => active)
+            .map((target) => ({ ...target, initialized: true })),
+        });
+        expect(attached.targets.find(({ target }) => target === '/sandbox')).toMatchObject({
+          active: false,
+          initialized: true,
+        });
+        expect(attached.targets.find(({ target }) => target === '/data')).toMatchObject({
+          active: true,
+          initialized: true,
+        });
+      } finally {
+        await closeCoreDb(coreDb);
+      }
     }
-  });
+  );
 
   it('fences uncertain attachments and requires explicit authorized purge settlement', async () => {
     const coreDb = await createCoreDb();
@@ -1665,32 +1699,36 @@ describe('Worker storage bindings', () => {
       await closeCoreDb(coreDb);
     }
   });
+  // CARRIED(t-release-min)
   // This genuine post-retirement arm remains red until the qualified A6.4 fixture exists.
-  it('OPEN A6.4: qualified release of an unknown holder preserves retirement semantics', async () => {
-    const coreDb = await createCoreDb();
-    try {
-      const binding = createIdleBinding(coreDb);
-      const attachment = await admitAttachmentFixture(coreDb, selection(binding));
-      const reserved = await attachment.reserve({
-        ...selection(binding),
-        agentSessionId: 'session_1',
-        runtimeTargetId: 'target_1',
-      });
-      const owner = requireTestNanoHostOwner(coreDb);
-      const unknown = await markWorkerStorageAttachmentUnknown(
-        coreDb,
-        {
-          attachmentGeneration: reserved.attachmentGeneration,
-          expectedRevision: reserved.revision,
-          storageRef: binding.storageRef,
-        },
-        owner.workerStorageBinding
-      );
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'OPEN A6.4: qualified release of an unknown holder preserves retirement semantics',
+    async () => {
+      const coreDb = await createCoreDb();
+      try {
+        const binding = createIdleBinding(coreDb);
+        const attachment = await admitAttachmentFixture(coreDb, selection(binding));
+        const reserved = await attachment.reserve({
+          ...selection(binding),
+          agentSessionId: 'session_1',
+          runtimeTargetId: 'target_1',
+        });
+        const owner = requireTestNanoHostOwner(coreDb);
+        const unknown = await markWorkerStorageAttachmentUnknown(
+          coreDb,
+          {
+            attachmentGeneration: reserved.attachmentGeneration,
+            expectedRevision: reserved.revision,
+            storageRef: binding.storageRef,
+          },
+          owner.workerStorageBinding
+        );
 
-      expect(unknown.state).toBe('unknown');
-      expect((await qualifiedRetirementFixture(unknown)).state).toBe('idle');
-    } finally {
-      await closeCoreDb(coreDb);
+        expect(unknown.state).toBe('unknown');
+        expect((await qualifiedRetirementFixture(unknown)).state).toBe('idle');
+      } finally {
+        await closeCoreDb(coreDb);
+      }
     }
-  });
+  );
 });

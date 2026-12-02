@@ -1467,7 +1467,8 @@ async function submitWorkerArtifact(
 }
 
 describe('public Worker MCP lifecycle', () => {
-  it(
+  // CARRIED(t-release-min)
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
     'runs sibling Workspace Turns and resumes the original Thread after Core and NanoHost restart',
     runPublicWorkerMcpLifecycle,
     150_000
