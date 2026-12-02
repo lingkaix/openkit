@@ -23,11 +23,8 @@ import { StartTaskModeResponseSchema } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { postWhenCaptureAllows } from './capture-fence.js';
-import { readFixtureNanoHost } from './demo-data.js';
+import { readFixtureNanoHost, syntheticLocalSchedulerEpoch } from './demo-data.js';
 import { startIsolatedWebStack } from './servers.js';
-
-const SYNTHETIC_LOCAL_EPOCH = 'a'.repeat(64);
-const SYNTHETIC_RESTARTED_EPOCH = '2'.padStart(64, '0');
 
 /**
  * Retains actual startup children when a marker or assertion fails before PID observation.
@@ -588,7 +585,7 @@ test('restarts Core on the same port and data root before final cleanup', async 
     const beforeTarget = await readFixtureLocalRuntimeTarget(dataRoot);
     expect(beforeTarget).toMatchObject({
       freshEmpty: true,
-      physicalEpoch: SYNTHETIC_LOCAL_EPOCH,
+      physicalEpoch: syntheticLocalSchedulerEpoch(dataRoot, 1),
       predecessorFenced: true,
       ready: true,
       targetId: 'target_local',
@@ -613,7 +610,7 @@ test('restarts Core on the same port and data root before final cleanup', async 
     await expect(fetch(`${coreUrl}/api/health`)).resolves.toMatchObject({ ok: true });
     expect(afterTarget).toMatchObject({
       freshEmpty: true,
-      physicalEpoch: SYNTHETIC_RESTARTED_EPOCH,
+      physicalEpoch: syntheticLocalSchedulerEpoch(dataRoot, 2),
       predecessorFenced: true,
       ready: true,
       targetId: 'target_local',
