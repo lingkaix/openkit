@@ -118,6 +118,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import type { ControlWorkerCommand, ControlWorkerReply } from '../storage/control-store-worker-protocol.js';
+import { readCorePlacementRetirement } from './core-journal-records.js';
 import {
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostRecoveryRelease,
@@ -3564,7 +3565,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'workspace completion', 'workspace completion with a second ref'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'busy resident', 'paused Create and late retry', 'workspace completion', 'workspace completion with a second ref'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3653,10 +3654,24 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     const volumes = scenario === 'permanent closure' || scenario === 'foreign Delete refusal' ? undefined : new Map<string, ModeledRetainedVolume>();
     const firstInspection = Promise.withResolvers<void>();
     const resumeInspection = Promise.withResolvers<void>();
-    installFactoryLoginCreatePeer(dispatch, () => physical, enqueueCreate, volumes, async () => {
-      if (scenario !== 'idle eviction and reattachment' && scenario !== 'release rollback and replay') return;
-      firstInspection.resolve();
-      await resumeInspection.promise;
+    const beforeStorage = Promise.withResolvers<{
+      request: NanoHostSessionEffectRequest;
+      placement: ReturnType<typeof WorkerStoragePlacementRecordSchema.parse>;
+    }>();
+    const resumeCreate = Promise.withResolvers<void>();
+    let paused = false;
+    installFactoryLoginCreatePeer(dispatch, () => physical, enqueueCreate, volumes, {
+      beforeInspection: async () => {
+        if (scenario !== 'idle eviction and reattachment' && scenario !== 'release rollback and replay' && scenario !== 'paused Create and late retry') return;
+        firstInspection.resolve();
+        await resumeInspection.promise;
+      },
+      afterCreatePoll: async (request, placement) => {
+        if (scenario !== 'paused Create and late retry' || paused) return;
+        paused = true;
+        beforeStorage.resolve({ request, placement });
+        await resumeCreate.promise;
+      },
     });
     const app = appOwner.createApp({
       coreDb, dataRoot: coreDb.dataRoot, store, mode: 'local', localUserId,
@@ -3716,6 +3731,71 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     const readProjectAStorage = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
       listWorkerStorageBindings({ sqlite }, { workspaceId: workspaceA, authorizeContributor: () => true })
     );
+    if (scenario === 'paused Create and late retry') {
+      const starting = complete(workspaceA, threadA1);
+      const original = await Promise.race([
+        beforeStorage.promise,
+        starting.then(() => { throw new Error('First Turn completed before the accepted Create reached Host storage.'); }),
+      ]);
+      const { placement } = original;
+      const purge = (revision: number) => request(app, 'worker-environment.purge', {
+        workspaceId: workspaceA, storageRef: placement.storageRef, expectedRevision: revision,
+        confirmation: `purge-worker-environment:${placement.storageRef}:${revision}`,
+      });
+      try {
+        const duringCreate = readProjectAStorage()!.find(({ storageRef }) => storageRef === placement.storageRef)!;
+        expect(duringCreate).toMatchObject({ state: 'reserved', attachmentGeneration: placement.writerGeneration });
+        expect(volumes!.has(placement.storageRef)).toBe(false);
+        expect(readCorePlacementRetirement(coreDb, null, placement.sandboxRuntimeId)).toBeNull();
+        expect(attempts.requireSchedulerExecutionAttempt(coreDb, placement.createAttemptId).phase).toBe('open');
+        const blocked = await purge(duringCreate.revision);
+        expect(blocked.status, await blocked.clone().text()).toBe(409);
+        expect(await blocked.json()).toMatchObject({ code: 'purge_blocked' });
+        expect(await dispatch.poll(physical, 'sandbox.create')).toBeNull();
+        expect(readProjectAStorage()).toContainEqual(duringCreate);
+      } finally {
+        resumeCreate.resolve();
+      }
+      await starting;
+      const evicting = complete(workspaceB, threadB1);
+      try {
+        await Promise.race([
+          firstInspection.promise,
+          evicting.then(() => { throw new Error('Successor completed before original inspection.'); }),
+        ]);
+        expect(readCorePlacementRetirement(coreDb, null, placement.sandboxRuntimeId)?.carriage.placementRetirement).toMatchObject({ placementRef: placement.sandboxRuntimeId });
+        expect(readProjectAStorage()).toContainEqual(expect.objectContaining({ storageRef: placement.storageRef, state: 'attached' }));
+        expect(await dispatch.poll(physical, 'sandbox.create')).toBeNull();
+        expect(volumes!.get(placement.storageRef)?.attachment).toBeNull();
+      } finally {
+        resumeInspection.resolve();
+      }
+      await evicting;
+      const idle = readProjectAStorage()!.find(({ storageRef }) => storageRef === placement.storageRef)!;
+      expect(idle).toMatchObject({ state: 'idle', attachmentGeneration: placement.writerGeneration });
+      const purged = await purge(idle.revision);
+      expect(purged.status, await purged.clone().text()).toBe(200);
+      expect(await purged.json()).toMatchObject({ outcome: 'purged' });
+      const reopened = openCoreReadDb(coreDb.dataRoot);
+      try {
+        expect(readCorePlacementRetirement(reopened, null, placement.sandboxRuntimeId)?.carriage.placementRetirement).toMatchObject({ placementRef: placement.sandboxRuntimeId });
+      } finally {
+        reopened.sqlite.close();
+      }
+      const coldDispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      try {
+        await coldDispatch.readiness(physical, factoryLoginProviderReadiness(target.physicalEpoch), admittedReadinessTarget({ ...target, coreDb }));
+        await expect(coldDispatch.effect(original.request)).rejects.toThrow('NanoHost original placement');
+        expect(await coldDispatch.poll(physical, 'sandbox.create')).toBeNull();
+        expect(volumes!.has(placement.storageRef)).toBe(false);
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) => storageOwners.getWorkerStorageBinding({ sqlite }, placement))).toMatchObject({
+          storageRef: placement.storageRef, state: 'purged',
+        });
+      } finally {
+        coldDispatch.close();
+      }
+      return;
+    }
     const first = await complete(workspaceA, threadA1, scenario === 'busy resident' ? async () => {
       const held = readProjectAStorage()!.find(({ state }) => state === 'attached');
       expect(held).toBeDefined();
@@ -30541,7 +30621,13 @@ function installFactoryLoginCreatePeer(
   readPhysical: () => object,
   enqueue: (request: NanoHostSessionEffectRequest) => Promise<unknown>,
   volumes?: Map<string, ModeledRetainedVolume>,
-  beforeInspection?: () => Promise<void>
+  observations?: {
+    beforeInspection?: () => Promise<void>;
+    afterCreatePoll?: (
+      request: NanoHostSessionEffectRequest,
+      placement: ReturnType<typeof WorkerStoragePlacementRecordSchema.parse>
+    ) => Promise<void>;
+  }
 ): void {
   const modeledEffect = dispatch.effect.bind(dispatch);
   dispatch.effect = async (requestOrConnection: object, carried?: NanoHostSessionEffectRequest) => {
@@ -30584,7 +30670,7 @@ function installFactoryLoginCreatePeer(
         await dispatch.result(physical, kind, { requestId: command.requestId, storageRef, state: 'purged' });
       } else {
         const { attachment, scopeDigest, layoutDigest, targets } = volume!;
-        await beforeInspection?.();
+        await observations?.beforeInspection?.();
         await dispatch.result(physical, kind, {
           requestId: command.requestId, storageRef,
           state: attachment ? 'attached' : 'available', attachment, scopeDigest, layoutDigest, targets,
@@ -30594,6 +30680,7 @@ function installFactoryLoginCreatePeer(
       return pending;
     }
     const original = WorkerStoragePlacementRecordSchema.parse(command.placement);
+    await observations?.afterCreatePoll?.(request, original);
     const storage = command.storage as {
       readonly storageRef: string;
       readonly attachmentGeneration: number;
