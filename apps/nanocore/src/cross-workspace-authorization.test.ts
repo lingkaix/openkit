@@ -8,10 +8,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { createBetterAuth } from './auth/better-auth.js';
 import { FsStore } from './lib/store.js';
+import { listSchedulerAdmissionEntriesForWorkspace } from './scheduler-records.js';
 import { createApp } from './test-support/app.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from './test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
@@ -23,17 +25,33 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['channel.discord.status', 'no-scoped-identifier'],
   ['channel.discord.pair', 'no-scoped-identifier'],
   ['notification.list', 'no-scoped-identifier'],
-  ['notification.send', 'skipped', 'fixture too heavy for slice 1'],
+  ['notification.send', 'skipped', 'delivery notification fixture is too heavy for this slice'],
   ['runtime.agent-environment-read', 'no-scoped-identifier'],
   ['runtime.agent-environment-update', 'no-scoped-identifier'],
   ['runtime.reload', 'no-scoped-identifier'],
   ['runtime.file-list', 'no-scoped-identifier'],
-  ['runtime.file-read', 'skipped', 'owned by an open runtime, storage, or NanoHost tree'],
-  ['runtime.file-create', 'skipped', 'owned by an open runtime, storage, or NanoHost tree'],
-  ['runtime.file-update', 'skipped', 'owned by an open runtime, storage, or NanoHost tree'],
+  [
+    'runtime.file-read',
+    'skipped',
+    'server-scoped runtime operation is outside Workspace bearer authority',
+  ],
+  [
+    'runtime.file-create',
+    'skipped',
+    'server-scoped runtime operation is outside Workspace bearer authority',
+  ],
+  [
+    'runtime.file-update',
+    'skipped',
+    'server-scoped runtime operation is outside Workspace bearer authority',
+  ],
   ['runtime.file-delete', 'no-scoped-identifier'],
   ['runtime.schemas', 'no-scoped-identifier'],
-  ['runtime.validate', 'skipped', 'owned by an open runtime, storage, or NanoHost tree'],
+  [
+    'runtime.validate',
+    'skipped',
+    'server-scoped runtime operation is outside Workspace bearer authority',
+  ],
   ['provider-subscription.provider-list', 'no-scoped-identifier'],
   ['provider-subscription.account-list', 'no-scoped-identifier'],
   ['provider-subscription.account-create', 'no-scoped-identifier'],
@@ -82,7 +100,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['vault.server-use-list', 'no-scoped-identifier'],
   ['app.search', 'no-scoped-identifier'],
   ['environment.snapshot-list', 'covered'],
-  ['environment.snapshot-read', 'skipped', 'AEP snapshot fixture is too heavy for slice 1'],
+  ['environment.snapshot-read', 'skipped', 'AEP snapshot fixture is too heavy for this slice'],
   ['automation.list', 'no-scoped-identifier'],
   ['automation.history', 'skipped', 'opaque child fixture is too heavy for slice 1'],
   ['automation.create', 'skipped', 'fixture too heavy for slice 1'],
@@ -91,10 +109,10 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['automation.event-admit', 'skipped', 'fixture too heavy for slice 1'],
   ['scheduler.list', 'covered'],
   ['scheduler.retry', 'skipped', 'fixture too heavy for slice 1'],
-  ['scheduler.cancel', 'skipped', 'fixture too heavy for slice 1'],
+  ['scheduler.cancel', 'covered'],
   ['recovery.worker-list', 'no-scoped-identifier'],
   ['recovery.checkpoint-retry', 'skipped', 'fixture too heavy for slice 1'],
-  ['kernel.apps.get', 'skipped', 'fixture too heavy for slice 1'],
+  ['kernel.apps.get', 'covered'],
   ['kernel.records.create', 'skipped', 'fixture too heavy for slice 1'],
   ['kernel.apps.list', 'covered'],
   ['kernel.apps.create', 'skipped', 'fixture too heavy for slice 1'],
@@ -160,7 +178,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['knowledge.answer', 'covered'],
   ['knowledge.source.list', 'covered'],
   ['knowledge.source.register', 'skipped', 'fixture too heavy for slice 1'],
-  ['knowledge.source.read', 'skipped', 'fixture too heavy for slice 1'],
+  ['knowledge.source.read', 'covered'],
   ['knowledge.indexes', 'covered'],
   ['knowledge.retrieval', 'skipped', 'fixture too heavy for slice 1'],
   ['knowledge.context.prepare', 'skipped', 'fixture too heavy for slice 1'],
@@ -207,7 +225,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['artifact.read', 'covered'],
   ['artifact.import', 'skipped', 'streaming fixture is outside slice 1'],
   ['artifact.download', 'skipped', 'streaming fixture is outside slice 1'],
-  ['artifact.folder-read', 'skipped', 'file Artifact fixture is outside slice 1'],
+  ['artifact.folder-read', 'covered'],
   ['artifact.folder-extract', 'skipped', 'fixture too heavy for slice 1'],
   ['artifact.introduce', 'covered'],
   ['artifact.review-list', 'covered'],
@@ -222,7 +240,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['goal.plan.approve', 'skipped', 'fixture too heavy for slice 1'],
   ['goal.cancel', 'skipped', 'fixture too heavy for slice 1'],
   ['goal.completion.accept', 'skipped', 'fixture too heavy for slice 1'],
-  ['goal.read', 'skipped', 'fixture too heavy for slice 1'],
+  ['goal.read', 'skipped', 'continuous Goal fixture is too heavy for this slice'],
   ['sync.review-list', 'covered'],
   ['sync.review-read', 'skipped', 'fixture too heavy for slice 1'],
   ['sync.review-decide', 'skipped', 'fixture too heavy for slice 1'],
@@ -274,7 +292,11 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['catalog.mcp-binding', 'skipped', 'fixture too heavy for slice 1'],
   ['catalog.plugin-list', 'covered'],
   ['catalog.plugin-import', 'skipped', 'fixture too heavy for slice 1'],
-  ['administration.mcp-discovery-preview', 'skipped', 'fixture too heavy for slice 1'],
+  [
+    'administration.mcp-discovery-preview',
+    'skipped',
+    'administrator-scoped preview is outside Workspace bearer authority',
+  ],
   ['administration.server-mcp-list', 'no-scoped-identifier'],
   ['administration.server-mcp-read', 'no-scoped-identifier'],
   ['administration.server-mcp-create', 'no-scoped-identifier'],
@@ -321,7 +343,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['permission.server-list', 'no-scoped-identifier'],
   ['material.list', 'covered'],
   ['material.create', 'skipped', 'fixture too heavy for slice 1'],
-  ['material.read', 'skipped', 'fixture too heavy for slice 1'],
+  ['material.read', 'covered'],
   ['material.revision-list', 'skipped', 'fixture too heavy for slice 1'],
   ['material.revision-save', 'skipped', 'fixture too heavy for slice 1'],
   ['material.revision-read', 'skipped', 'fixture too heavy for slice 1'],
@@ -374,10 +396,18 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['token.my-admin-list', 'no-scoped-identifier'],
   ['token.my-admin-default', 'no-scoped-identifier'],
   ['token.create', 'skipped', 'fixture too heavy for slice 1'],
-  ['token.rotate', 'skipped', 'fixture too heavy for slice 1'],
+  [
+    'token.rotate',
+    'skipped',
+    'server-scoped token operation is outside Workspace bearer authority',
+  ],
   ['bootstrap.consume', 'no-scoped-identifier'],
   ['credential.list', 'no-scoped-identifier'],
-  ['credential.revoke', 'skipped', 'fixture too heavy for slice 1'],
+  [
+    'credential.revoke',
+    'skipped',
+    'server-scoped credential operation is outside Workspace bearer authority',
+  ],
   ['policy.write', 'skipped', 'native operation has no public JSON route in this slice'],
   ['mcp.call-tool', 'skipped', 'native operation has no public JSON route in this slice'],
 ];
@@ -401,6 +431,9 @@ const secretMarkers = [
   'Boundary B Artifact secret',
   'Boundary B Knowledge secret',
   'Boundary B Proposal secret',
+  'Boundary B Light App secret',
+  'Boundary B Material secret',
+  'Boundary B Scheduler secret',
 ];
 
 function requestId(): string {
@@ -426,7 +459,11 @@ function covered(id: string, expected: ExpectedRefusal, input: CoveredCase['inpu
 const COVERED_CASES = [
   covered('environment.snapshot-list', denied, (f) => direct(f)),
   covered('scheduler.list', denied, (f) => direct(f)),
+  covered('scheduler.cancel', denied, (f) =>
+    direct(f, { queueEntryId: f.schedulerEntryB.queueEntryId })
+  ),
   covered('kernel.apps.list', denied, (f) => direct(f)),
+  covered('kernel.apps.get', denied, (f) => direct(f, { appId: f.lightAppB.appId })),
   covered('workspace.read', denied, (f) => direct(f)),
   covered('workspace.dashboard', denied, (f) => direct(f)),
   covered('workspace.resources', denied, (f) => direct(f)),
@@ -442,6 +479,7 @@ const COVERED_CASES = [
   covered('knowledge.ask', denied, (f) => direct(f, { question: 'What is retained?' })),
   covered('knowledge.answer', denied, (f) => direct(f, { query: 'boundary' })),
   covered('knowledge.source.list', denied, (f) => direct(f)),
+  covered('knowledge.source.read', denied, (f) => direct(f, { sourceId: f.knowledgeSourceB.id })),
   covered('knowledge.indexes', denied, (f) => direct(f)),
   covered('knowledge.repair.suggest', denied, (f) => direct(f)),
   covered('knowledge.health.check', denied, (f) => direct(f)),
@@ -519,6 +557,9 @@ const COVERED_CASES = [
   ),
   covered('artifact.read', artifactNotFound, (f) => foreignArtifact(f)),
   covered('artifact.review-list', artifactNotFound, (f) => foreignArtifact(f)),
+  covered('artifact.folder-read', denied, (f) =>
+    direct(f, { artifactId: f.artifactFileB.artifactId, artifactVersion: 1, offset: 0 })
+  ),
   covered('artifact.introduce', artifactNotFound, (f) => ({
     workspaceId: f.workspaceA.id,
     threadId: f.threadA.id,
@@ -530,6 +571,7 @@ const COVERED_CASES = [
     workspaceId: f.workspaceA.id,
     proposalId: f.proposalB.id,
   })),
+  covered('material.read', denied, (f) => direct(f, { materialId: f.materialB.materialId })),
   covered('material.thread-read', threadNotFound, (f) => foreignThread(f)),
   covered('conversation.targets', threadNotFound, (f) => foreignThread(f)),
   covered('vault.grant-request-list', threadNotFound, (f) => foreignThread(f)),
@@ -628,6 +670,127 @@ async function createBoundaryFixture() {
     expiresAt: '2099-01-01T00:00:00.000Z',
   });
   const app = createApp({ mode: 'server', coreDb, dataRoot, store });
+  const ownerJson = async (
+    operation: OperationId,
+    selectors: Record<string, unknown>,
+    input: Record<string, unknown>,
+    expectedStatus: number,
+    headers: Record<string, string> = {}
+  ) => {
+    const response = await app.request(
+      ...operationRequest(operation, selectors, {
+        headers: { authorization: `Bearer ${ownerToken.secret}`, ...headers },
+        body: JSON.stringify(input),
+      })
+    );
+    if (response.status !== expectedStatus)
+      throw new Error(`${operation} fixture failed: ${await response.text()}`);
+    return (await response.json()) as Record<string, unknown>;
+  };
+  const lightAppB = await ownerJson(
+    'kernel.apps.create',
+    { workspaceId: workspaceB.id },
+    {
+      format: 'openkit.light-app',
+      schemaVersion: 1,
+      title: 'Boundary B Light App secret',
+      purpose: 'Boundary B Light App secret purpose.',
+      collections: [
+        {
+          name: 'boundary_records',
+          type: 'base',
+          description: 'Boundary records.',
+          fields: [
+            {
+              name: 'secret',
+              type: 'text',
+              required: true,
+              description: 'Boundary B Light App secret field.',
+            },
+          ],
+          indexes: [],
+        },
+      ],
+    },
+    201,
+    { 'x-openkit-request-id': requestId() }
+  );
+  const zipArtifactBytes = Buffer.from(
+    'UEsDBBQAAAAIAKFqgl05iXaHJwAAACUAAAAeAAAAQm91bmRhcnkgQiBBcnRpZmFjdCBzZWNyZXQudHh0c8ovzUtJLKpUcFJwLCrJTEtMLlEoTk0uSi1RSMvMSVVIyk+p5AIAUEsBAhQDFAAAAAgAoWqCXTmJdocnAAAAJQAAAB4AAAAAAAAAAAAAAIABAAAAAEJvdW5kYXJ5IEIgQXJ0aWZhY3Qgc2VjcmV0LnR4dFBLBQYAAAAAAQABAEwAAABjAAAAAAA=',
+    'base64'
+  );
+  const artifactFileDigest = `sha256:${createHash('sha256').update(zipArtifactBytes).digest('hex')}`;
+  const artifactImportResponse = await app.request(
+    `/api/app/operations/artifact.import?${new URLSearchParams({
+      workspaceId: workspaceB.id,
+      title: 'Boundary B Artifact secret folder',
+      mediaType: 'application/zip',
+      contentDigest: artifactFileDigest,
+      byteLength: String(zipArtifactBytes.byteLength),
+    })}`,
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${ownerToken.secret}`,
+        'content-type': 'application/zip',
+        'x-openkit-request-id': requestId(),
+      },
+      body: zipArtifactBytes,
+    }
+  );
+  if (artifactImportResponse.status !== 201)
+    throw new Error(`artifact.import fixture failed: ${await artifactImportResponse.text()}`);
+  const artifactFileB = (await artifactImportResponse.json()) as {
+    artifactId: string;
+    artifactVersion: number;
+  };
+  const sourceResponse = await ownerJson(
+    'knowledge.source.register',
+    { workspaceId: workspaceB.id },
+    {
+      requestId: requestId(),
+      kind: 'document',
+      title: 'Boundary B Knowledge secret source',
+      content: 'Boundary B Knowledge secret source body.',
+      uri: 'file://boundary-source.md',
+      originatingThreadId: threadB.id,
+    },
+    200
+  );
+  const knowledgeSourceB = sourceResponse.source as { id: string };
+  const materialB = await ownerJson(
+    'material.create',
+    { workspaceId: workspaceB.id },
+    {
+      requestId: requestId(),
+      title: 'Boundary B Material secret',
+      kind: 'markdown',
+      sensitivity: 'internal',
+    },
+    201
+  );
+  const materialContent = '# Boundary B Material secret\n';
+  await ownerJson(
+    'material.revision-save',
+    { workspaceId: workspaceB.id, materialId: materialB.materialId as string },
+    {
+      requestId: requestId(),
+      expectedRevisionId: null,
+      content: materialContent,
+      contentDigest: `sha256:${createHash('sha256').update(materialContent).digest('hex')}`,
+    },
+    201
+  );
+  const schedulerEntryB = await createTestQueueEntry(coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: 'queue_boundary_b',
+    workspaceId: workspaceB.id,
+    threadId: threadB.id,
+    turnId: turnB.id,
+    triggerActor: { kind: 'user', id: ownerUserId },
+    requestedAgentId: 'agent_boundary_fixture',
+    text: 'Boundary B Scheduler secret',
+  });
   const initialNotebookRevision = readTestWorkspaceNotebookSelection(dataRoot, workspaceB.id).head
     .notebookCommit;
   const publishInput = {
@@ -687,10 +850,15 @@ async function createBoundaryFixture() {
   return {
     app,
     artifactB,
+    artifactFileB,
     coreDb,
     dataRoot,
     itemB,
+    knowledgeSourceB,
+    lightAppB: lightAppB as { appId: string },
+    materialB: materialB as { materialId: string },
     proposalB,
+    schedulerEntryB,
     store,
     threadA,
     threadB,
@@ -708,6 +876,12 @@ function ownerSnapshot(fixture: BoundaryFixture, mutating: boolean) {
     artifacts: fixture.store.listArtifacts(fixture.workspaceB.id),
     items,
     proposals: mutating ? fixture.store.listKnowledgeProposals(fixture.workspaceB.id) : [],
+    scheduler: mutating
+      ? listSchedulerAdmissionEntriesForWorkspace(fixture.coreDb, {
+          workspaceId: fixture.workspaceB.id,
+          statuses: ['queued', 'denied'],
+        })
+      : [],
     threads: fixture.store.listThreads(fixture.workspaceB.id),
     turns,
     workspace: fixture.store.getWorkspace(fixture.workspaceB.id),
