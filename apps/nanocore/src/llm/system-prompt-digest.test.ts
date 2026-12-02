@@ -164,7 +164,7 @@ describe('digestLlmSystemPrompt', () => {
 });
 
 describe('persistLlmCapabilityCallSystemPromptDigest', () => {
-  it('records the digest for both Gateway entry IDs and refuses non-LLM calls', async () => {
+  it('records digests only for Gateway entry calls and keeps the ledger readable', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-system-prompt-digest-'));
     const workspaceId = testEntityId('ws', 'system-prompt-digest');
     const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
@@ -175,6 +175,7 @@ describe('persistLlmCapabilityCallSystemPromptDigest', () => {
       for (const [family, capabilityId, eligible] of [
         ['llm', 'llm.chat_completions', true],
         ['llm', 'llm.responses', true],
+        ['llm', 'inference.local.goal_coordinator', false],
         ['mcp', 'mcp.call-tool', false],
       ] as const) {
         const call = await startCapabilityCall({

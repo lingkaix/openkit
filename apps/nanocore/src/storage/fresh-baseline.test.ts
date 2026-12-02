@@ -229,7 +229,7 @@ describe('fresh Core and Workspace setup', () => {
     }
   });
 
-  it('stores native prompt attribution by Workspace capability family', () => {
+  it('checks Workspace prompt digests by family and validates the retained writer format', () => {
     const sqlite = new Database(':memory:');
     try {
       applyNativeScopeMigrations(sqlite, 'workspace');
@@ -246,23 +246,13 @@ describe('fresh Core and Workspace setup', () => {
       );
       insert.run('call-mcp', workspaceDb.workspaceId, 'mcp.call-tool', 'mcp', 'call-tool');
       const systemPromptDigest = `sha256:${createHash('sha256').update('prompt').digest('hex')}`;
-      persistLlmCapabilityCallSystemPromptDigestInDb({
-        workspaceDb,
-        callId: 'call-llm',
-        systemPromptDigest,
-      });
-      expect(() =>
-        persistLlmCapabilityCallSystemPromptDigestInDb({
-          workspaceDb,
-          callId: 'call-mcp',
-          systemPromptDigest,
-        })
-      ).toThrow('LLM capability call system-prompt digest was not recorded');
-      expect(() =>
-        sqlite
-          .prepare('UPDATE capability_calls SET system_prompt_digest = ? WHERE call_id = ?')
-          .run(systemPromptDigest, 'call-mcp')
-      ).toThrow('CHECK constraint failed: capability_calls_system_prompt_digest_check');
+      const update = sqlite.prepare(
+        'UPDATE capability_calls SET system_prompt_digest = ? WHERE call_id = ?'
+      );
+      expect(update.run(systemPromptDigest, 'call-llm').changes).toBe(1);
+      expect(() => update.run(systemPromptDigest, 'call-mcp')).toThrow(
+        'CHECK constraint failed: capability_calls_system_prompt_digest_check'
+      );
       expect(
         sqlite
           .prepare('SELECT call_id, system_prompt_digest FROM capability_calls ORDER BY call_id')
@@ -271,13 +261,14 @@ describe('fresh Core and Workspace setup', () => {
         { call_id: 'call-llm', system_prompt_digest: systemPromptDigest },
         { call_id: 'call-mcp', system_prompt_digest: null },
       ]);
+      insert.run('call-gateway', workspaceDb.workspaceId, 'llm.responses', 'llm', 'responses');
       sqlite
         .prepare('UPDATE capability_calls SET schema_version = 2 WHERE call_id = ?')
-        .run('call-llm');
+        .run('call-gateway');
       expect(() =>
         persistLlmCapabilityCallSystemPromptDigestInDb({
           workspaceDb,
-          callId: 'call-llm',
+          callId: 'call-gateway',
           systemPromptDigest,
         })
       ).toThrow('Unsupported retained record format.');
