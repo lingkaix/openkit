@@ -1815,8 +1815,10 @@ describe('admitted NanoHost owner worker', () => {
             { ...attachment, authorizedContributorRefs: [contributor.contributorRef] },
             { attemptId: attempt.attemptId, verifyBeforePost: guard }
           );
+          // Surface a pre-post refusal instead of waiting for a writer hold that cannot occur.
+          const refusal = reserving.then(() => Promise.withResolvers<never>().promise);
           try {
-            await waitForHold(f.gate);
+            await Promise.race([waitForHold(f.gate), refusal]);
             expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
               state: 'ready',
               value: { connectionGeneration: 1, ready: true, deploymentId },
