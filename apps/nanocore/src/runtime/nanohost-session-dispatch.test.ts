@@ -4597,7 +4597,12 @@ async function privateLoginDispatchFixture(
   const coreDb = openCoreDb(root);
   const nativeStorage = options.withNativeStorage?.(nanoHost.storage) ?? nanoHost.storage;
   const authority = createNanoHostTransportSessionAuthority();
-  const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
+  const shutdown = new AbortController();
+  const dispatch = createFixtureDispatch({
+    coreDb,
+    sessionAuthority: authority,
+    shutdownSignal: shutdown.signal,
+  });
   const target = {
     deploymentId: 'private-login',
     identityId: 'private-login',
@@ -4621,7 +4626,7 @@ async function privateLoginDispatchFixture(
     },
     ...(options.harnessResultSettled ? { harnessResultSettled: options.harnessResultSettled } : {}),
   });
-  if (options.withNativeStorage) registerNanoHostSessionEffectRoutes({ app, dispatch });
+  registerNanoHostSessionEffectRoutes({ app, dispatch });
   const listener = getRequestListener(app.fetch);
   let physicalConnection: object | undefined;
   const server = createHttp2Server((request, response) => {
@@ -4640,6 +4645,7 @@ async function privateLoginDispatchFixture(
   let closing: Promise<void> | undefined;
   const close = () => {
     closing ??= (async () => {
+      shutdown.abort();
       client?.destroy();
       try {
         await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -4727,6 +4733,40 @@ async function privateLoginDispatchFixture(
     throw error;
   }
 }
+
+it('stops the result-only Epoch scan when the first rejection fences the poller', async () => {
+  const f = await privateLoginDispatchFixture();
+  const originPhysicalEpoch = 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb';
+  try {
+    const first = f.dispatch.expectResultOnly!([
+      { kind: 'bridge.close', originPhysicalEpoch, requestId: '6'.repeat(64) },
+    ]).catch((error: unknown) => {
+      f.authority.fenceAuthoritative(f.target.identityId);
+      return error;
+    });
+    let secondSettled = false;
+    const second = f.dispatch.expectResultOnly!([
+      { kind: 'sandbox.delete', originPhysicalEpoch, requestId: '7'.repeat(64) },
+    ]);
+    const markSecondSettled = () => {
+      secondSettled = true;
+    };
+    void second.then(markSecondSettled, markSecondSettled);
+
+    const headers = await f.post('/api/nanohost/transport/effects/storage.inspect', '{}');
+
+    await expect(first).resolves.toMatchObject({
+      message: expect.stringMatching(/origin physical Epoch/),
+    });
+    expect(f.authority.mayCarryWork(f.physical())).toBe(false);
+    expect({ secondSettled, status: headers[':status'] }).toEqual({
+      secondSettled: false,
+      status: 409,
+    });
+  } finally {
+    await f.close();
+  }
+});
 
 it.each(['sandbox.create', 'sandbox.delete'] as const)(
   'recovers the exact accepted %s result after dispatcher recreation without redispatching',

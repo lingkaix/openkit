@@ -1164,7 +1164,7 @@ export function createNanoHostSessionDispatch(
     return durable.kind === 'unknown' ? { ...durable, admitted: true } : durable;
   }
 
-  /** Applies the same physical proof to non-poll callers. */
+  /** Requires current physical and durable authority at a carriage barrier. */
   function assertCurrentCarriage(physical: object, readiness: NanoHostPhysicalReadiness): void {
     const decision = readCurrentCarriage(physical, readiness);
     if (decision.kind !== 'valid') throw firstWriteError(decision);
@@ -1968,16 +1968,8 @@ export function createNanoHostSessionDispatch(
       const admission = readFirstWriteProof(recheckAdmission);
       if (admission.kind !== 'valid') throw firstWriteError(admission);
       const pollingPhysicalEpoch = pollingReadiness.physicalEpoch;
-      // Contract violation: this poll's readiness observation is gone. Stop before another entry.
-      const refuseStaleReadiness = () => {
-        if (currentReadiness === pollingReadiness) return;
-        throw firstWriteError({
-          kind: 'pollerLost',
-          error: lostEffectPoller('NanoHost effect connection readiness changed.'),
-        });
-      };
       for (const [candidateOperation, candidate] of pendingEffects.entries()) {
-        refuseStaleReadiness();
+        assertCurrentCarriage(physicalConnection, pollingReadiness);
         if (
           !candidate.resultOnlyGroup ||
           candidate.originPhysicalEpoch === undefined ||
@@ -2016,7 +2008,7 @@ export function createNanoHostSessionDispatch(
         );
         const rejectedResultOnlyGroups = new Set<NanoHostResultOnlyGroup>();
         for (const [candidateOperation, candidate] of priorConnectionEffects) {
-          refuseStaleReadiness();
+          assertCurrentCarriage(physicalConnection, pollingReadiness);
           if (!pendingEffects.owns(candidateOperation, candidate)) continue;
           if (
             candidate.resultOnlyGroup &&
@@ -2062,7 +2054,7 @@ export function createNanoHostSessionDispatch(
           throw unknown;
         }
       }
-      refuseStaleReadiness();
+      assertCurrentCarriage(physicalConnection, pollingReadiness);
       const pending = pendingEffects.get(operation);
       if (!pending) {
         completedEffectPollConnections.add(physicalConnection);
