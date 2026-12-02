@@ -3573,7 +3573,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'equal-time readiness after current close', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3683,16 +3683,18 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     const lateClose = scenario === 'late close then readiness retry' || scenario === 'late close then prepared readiness' || scenario === 'lower generation close';
     const replayAcknowledgement = scenario === 'lower generation acknowledgement';
     const delayClose = lateClose || replayAcknowledgement;
-    const closing = vi.fn(async (closed: NanoHostTransportPhysicalConnectionCloseResult) => {
+    const equalTime = scenario === 'equal-time readiness after current close';
+    const publishClose = async (closed: NanoHostTransportPhysicalConnectionCloseResult, observedAt = new Date().toISOString()) => {
       if (closed.closedGeneration === null) throw new Error('The old connection has no close generation.');
       const { transitionAdmittedNanoHostRuntimeTarget } = await import('../storage/nanohost-transport-owner.js');
       return transitionAdmittedNanoHostRuntimeTarget(currentAdmittedTestNanoHostStorage(coreDb)!, {
         kind: 'close', targetId: target.targetId, closedGeneration: closed.closedGeneration,
-        authoritativeGeneration: closed.authoritativeGeneration, observedAt: new Date().toISOString(),
+        authoritativeGeneration: closed.authoritativeGeneration, observedAt,
       });
-    });
+    };
+    const closing = vi.fn(publishClose);
     let physical = await connectPeer(target, delayClose ? async (closed) => { await closing(closed); } : undefined);
-    if (delayClose || scenario === 'retiring readiness retry' || scenario === 'prepared retiring readiness' ||
+    if (delayClose || equalTime || scenario === 'retiring readiness retry' || scenario === 'prepared retiring readiness' ||
         scenario === 'lower generation readiness') {
       const { transitionAdmittedNanoHostRuntimeTarget } = await import('../storage/nanohost-transport-owner.js');
       const storage = currentAdmittedTestNanoHostStorage(coreDb)!;
@@ -3719,7 +3721,12 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       if (allocated.state !== 'ready' || !allocated.value) throw new Error('Generation 2 did not allocate.');
       const generation = allocated.value.connectionGeneration;
       expect(generation).toBe(target.connectionGeneration + 1);
-      physical = await admitPeer(allocated.value);
+      let preparedAt: string | undefined;
+      const currentClose = vi.fn(publishClose);
+      physical = await admitPeer(allocated.value, equalTime ? async (closed) => {
+        if (!preparedAt) throw new Error('The equal-time readiness did not prepare.');
+        await currentClose(closed, preparedAt);
+      } : undefined);
       const provider = factoryLoginProviderReadiness(target.physicalEpoch);
       const readinessTarget = { ...target, coreDb, nativeStorage: storage };
       const publish = storage.owner.transitionRuntimeTarget.bind(storage.owner);
@@ -3752,7 +3759,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
           observed.mockRestore();
         }
       }
-      const prepared = await owner.prepareRuntimeTarget(readyInput(generation), randomUUID());
+      const report = readyInput(generation);
+      preparedAt = report.observedAt;
+      const prepared = await owner.prepareRuntimeTarget(report, randomUUID());
       if (prepared.state !== 'ready') throw new Error('The competing readiness did not prepare.');
       const hold = {
         deploymentId: target.deploymentId, runtimeTargetId: target.targetId,
@@ -3809,6 +3818,17 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         expect(await readTargetRow()).toEqual(before);
       }
 
+      if (equalTime) {
+        await authority.closePhysicalConnection(physical);
+        expect(currentClose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          closedGeneration: generation, authoritativeGeneration: null,
+        }), preparedAt);
+        await expect(currentClose.mock.results[0]!.value).resolves.toMatchObject({
+          state: 'ready', value: { connectionGeneration: generation, ready: false, observedAt: preparedAt },
+        });
+        expect(await owner.readPendingEpochRetirement()).toEqual({ state: 'ready', value: null });
+      }
+
       const acknowledged = scenario === 'retiring readiness retry' || scenario === 'late close then readiness retry'
         ? await dispatch.readiness(physical, provider, readinessTarget).then(() => true, () => false)
         : await owner.transitionRuntimeTarget(storage.kernel, prepared.value).then((result) => result.state === 'ready');
@@ -3816,11 +3836,15 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         'SELECT ready FROM nanohost_runtime_targets WHERE target_id = ?',
       ).pluck().get(target.targetId));
       const pending = await owner.readPendingEpochRetirement();
-      expect([acknowledged, ready, pending.state === 'ready' && pending.value]).toEqual([false, 0, hold]);
-      await expect(owner.transitionRuntimeTarget(storage.kernel, committedReadiness)).resolves.toEqual({
-        state: 'unavailable', owner: 'nanohost', reason: 'recovery-required',
-      });
-      expect(await owner.readPendingEpochRetirement()).toEqual({ state: 'ready', value: hold });
+      if (equalTime) {
+        expect([acknowledged, ready]).toEqual([false, 0]);
+      } else {
+        expect([acknowledged, ready, pending.state === 'ready' && pending.value]).toEqual([false, 0, hold]);
+        await expect(owner.transitionRuntimeTarget(storage.kernel, committedReadiness)).resolves.toEqual({
+          state: 'unavailable', owner: 'nanohost', reason: 'recovery-required',
+        });
+        expect(await owner.readPendingEpochRetirement()).toEqual({ state: 'ready', value: hold });
+      }
 
       await authority.closePhysicalConnection(physical);
       const resumed = await transitionAdmittedNanoHostRuntimeTarget(storage, allocate());

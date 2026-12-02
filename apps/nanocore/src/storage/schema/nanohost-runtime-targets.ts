@@ -10,6 +10,8 @@ export const nanohostRuntimeTargets = sqliteTable('nanohost_runtime_targets', {
   deploymentId: text('deployment_id').notNull(),
   /** Monotonic authoritative transport connection generation. */
   connectionGeneration: integer('connection_generation').notNull(),
+  /** Highest transport generation permanently closed to readiness. */
+  closedThroughGeneration: integer('closed_through_generation').default(0).notNull(),
   /** Whether the predecessor connection is fenced. */
   predecessorFenced: integer('predecessor_fenced', { mode: 'boolean' }).notNull(),
   /** Whether the current generation reports ready admission. */

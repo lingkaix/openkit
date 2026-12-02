@@ -4,7 +4,9 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import {
+  assertNanoHostGenerationBounds,
   getNanoHostRuntimeTarget,
+  mayReadyNanoHostGeneration,
   mutateNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
 } from '../runtime/nanohost-runtime-target-records.js';
@@ -134,7 +136,8 @@ function readEpochFence(raw: string | null | undefined) {
 
 const targetSelection = `SELECT target_id AS targetId, identity_id AS identityId,
   deployment_id AS deploymentId, physical_epoch AS physicalEpoch,
-  connection_generation AS generation, ready, fresh_empty AS freshEmpty,
+  connection_generation AS generation, closed_through_generation AS closedThrough,
+  ready, fresh_empty AS freshEmpty,
   predecessor_fenced AS predecessorFenced,
   vault_epoch_fence_json AS epochFence FROM nanohost_runtime_targets`;
 
@@ -144,16 +147,24 @@ type EpochTargetRow = {
   readonly deploymentId: string;
   readonly physicalEpoch: string | null;
   readonly generation: number;
+  readonly closedThrough: number;
   readonly ready: 0 | 1;
   readonly freshEmpty: 0 | 1;
   readonly predecessorFenced: 0 | 1;
   readonly epochFence: string | null;
 };
 
+function checkedTarget(row: EpochTargetRow | undefined) {
+  if (row) assertNanoHostGenerationBounds(row.generation, row.closedThrough);
+  return row;
+}
+
 function readTarget(sqlite: Database.Database, targetId: string) {
-  return sqlite.prepare(`${targetSelection} WHERE target_id = ?`).get(targetId) as
-    | EpochTargetRow
-    | undefined;
+  return checkedTarget(
+    sqlite.prepare(`${targetSelection} WHERE target_id = ?`).get(targetId) as
+      | EpochTargetRow
+      | undefined
+  );
 }
 
 function readTransitionTarget(sqlite: Database.Database, input: ControlRuntimeTargetInput) {
@@ -161,7 +172,7 @@ function readTransitionTarget(sqlite: Database.Database, input: ControlRuntimeTa
   const targets = sqlite.prepare(`${targetSelection} LIMIT 2`).all() as EpochTargetRow[];
   if (targets.length > 1)
     throw new RuntimeTargetRefusal('NanoHost restart found multiple configured RuntimeTargets.');
-  return targets[0];
+  return checkedTarget(targets[0]);
 }
 
 function assertRetiringTarget(
@@ -219,28 +230,6 @@ function pendingRepeatRetirement(
   return reusesAppliedEpochFence(fence, original) ? original : null;
 }
 
-/** Both first and repeated retirements fence the exact current transport generation. */
-function hasCurrentTransportRetirement(
-  target: EpochTargetRow,
-  retained: ReturnType<typeof readRetainedTargetState>
-): boolean {
-  return (
-    retained?.placement?.generation === String(target.generation) ||
-    pendingRepeatRetirement(target, retained) !== null
-  );
-}
-
-/** An older applied receipt does not make the current retiring transport eligible for readiness. */
-function assertReadyTransportGeneration(
-  target: EpochTargetRow,
-  fence: ReturnType<typeof readRetainedTargetState>,
-  generation: number
-): void {
-  if (generation !== target.generation || hasCurrentTransportRetirement(target, fence)) {
-    throw new RuntimeTargetRefusal('The NanoHost RuntimeTarget generation cannot become ready.');
-  }
-}
-
 function readRetirement(
   target: EpochTargetRow | undefined,
   input: ControlRuntimeTargetInput,
@@ -268,7 +257,14 @@ function readRetirement(
   }
 
   if (input.kind === 'ready') {
-    assertReadyTransportGeneration(target, fence, input.connectionGeneration);
+    if (
+      !mayReadyNanoHostGeneration(
+        input.connectionGeneration,
+        target.generation,
+        target.closedThrough
+      )
+    )
+      throw new RuntimeTargetRefusal('The NanoHost RuntimeTarget generation cannot become ready.');
     return target.ready === 0 ? (fence?.placement ?? null) : null;
   }
   if (fence && fence.receipt?.disposition !== 'applied') {
@@ -329,7 +325,13 @@ function readExactTransitionOutcome(
   // A retained ready result identifies the pending close. It is not a current acknowledgement.
   if (
     last.originalDigest !== sha256CanonicalJson(original) ||
-    (last.result?.ready && target?.ready !== 1)
+    (last.result?.ready &&
+      (!target ||
+        !mayReadyNanoHostGeneration(
+          last.result.connectionGeneration,
+          target.generation,
+          target.closedThrough
+        )))
   )
     return recoveryRequired;
   return { state: 'ready', value: last.result } as const;
@@ -465,10 +467,12 @@ export function beginNanoHostEpochRetirement(
   const changed = sqlite
     .prepare(
       `UPDATE nanohost_runtime_targets SET ready = 0, fresh_empty = 0, physical_epoch = NULL,
+        closed_through_generation = max(closed_through_generation, ?),
         vault_epoch_fence_json = ? WHERE target_id = ? AND connection_generation = ?
         AND physical_epoch = ? AND vault_epoch_fence_json IS ?`
     )
     .run(
+      target.generation,
       JSON.stringify(fence),
       placement.runtimeTargetId,
       target.generation,
@@ -523,7 +527,7 @@ function readCurrentEpochFence(sqlite: Database.Database) {
     .all() as EpochTargetRow[];
   if (targets.length > 1)
     throw new RuntimeTargetRefusal('NanoHost epoch fence target is ambiguous.');
-  const target = targets[0];
+  const target = checkedTarget(targets[0]);
   const fence = readEpochFence(target?.epochFence);
   if (fence && fence.receipt?.disposition !== 'applied')
     assertRetiringTarget(target, fence.placement);
@@ -582,11 +586,7 @@ function assertNanoHostEpochTransition(
   const fence = retained?.placement;
   if (fence && retained?.receipt?.disposition !== 'applied')
     throw new RuntimeTargetRefusal('NanoHost epoch fence has no applied Vault receipt.');
-  if (input.kind === 'ready') {
-    assertReadyTransportGeneration(target, retained, input.connectionGeneration);
-    return;
-  }
-  if (target.physicalEpoch !== null)
+  if (input.kind !== 'ready' && target.physicalEpoch !== null)
     throw new RuntimeTargetRefusal(
       'The current NanoHost epoch must be fenced before invalidation.'
     );
@@ -625,7 +625,7 @@ export function applyNanoHostRuntimeTargetMutation(
     change.closedGeneration < target.generation &&
     (change.authoritativeGeneration === null ||
       change.authoritativeGeneration <= target.generation) &&
-    hasCurrentTransportRetirement(target, retained)
+    target.closedThrough === target.generation
   ) {
     // Acknowledge the physical close, but do not replace the higher generation's retirement evidence.
     return { state: 'ready', value: getNanoHostRuntimeTarget({ sqlite }, target.targetId) };

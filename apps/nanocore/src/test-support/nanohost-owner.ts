@@ -325,6 +325,19 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
   const receipts = new Map<string, NanoHostEpochReceipt>();
   const kernel: NanoHostRuntimeTargetEpochKernel = {
     async reserveHolderIntent(placement) {
+      // The fixture has no holders. Reuse an applied restriction only while Native still retains it.
+      for (const receipt of receipts.values()) {
+        const { intent } = receipt;
+        if (
+          receipt.disposition === 'applied' &&
+          intent.deploymentId === placement.deploymentId &&
+          intent.target.runtimeTargetId === placement.runtimeTargetId &&
+          intent.target.physicalEpoch === placement.physicalEpoch &&
+          Number(intent.expectedGeneration) < Number(placement.generation) &&
+          readNanoHostEpochInvalidation(reader, intent.requestId)
+        )
+          return ready(intent);
+      }
       const occurrence = vaultEpochFenceOccurrence(placement);
       const target = {
         runtimeTargetId: placement.runtimeTargetId,

@@ -78,6 +78,7 @@ CREATE TABLE `nanohost_runtime_targets` (
 	`identity_id` text NOT NULL,
 	`deployment_id` text NOT NULL,
 	`connection_generation` integer NOT NULL,
+	`closed_through_generation` integer DEFAULT 0 NOT NULL,
 	`predecessor_fenced` integer NOT NULL,
 	`ready` integer NOT NULL,
 	`fresh_empty` integer NOT NULL,
