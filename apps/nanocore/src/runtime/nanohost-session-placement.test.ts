@@ -23,7 +23,9 @@ import {
   clonePlacementRecordHistory,
   readPlacementHistoryRuntimeIdForOperation,
   readPlacementLifecycleColumn,
+  recordConflictingPlacementIdleJournal,
   recordPlacementIdleDelete,
+  settlePlacementIdleJournal,
   snapshotPlacementJournalRows,
   writePlacementRecordSchemaVersion,
 } from '../storage/test-support/nanohost-placement-witness.js';
@@ -42,7 +44,6 @@ import {
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { settleCoreIdleJournal } from './core-journal-records.js';
 import {
   bindSchedulerExecutionAttemptSession,
   closeSchedulerExecutionAttemptWithoutEffects,
@@ -53,11 +54,7 @@ import {
 import { markSchedulerExecutionAttemptClosing } from './execution-attempts.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
-  executionJournalProcessWitness,
   readExecutionJournalInvocation,
-  readExecutionJournalRoot,
-  settleExecutionJournalStep,
-  writeExecutionJournalIntent,
 } from './execution-journal.js';
 import { readConsumedIdleDelete } from './execution-reconciler.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
@@ -710,7 +707,6 @@ it.each([
         span: { ...span, spanId: 'c'.repeat(16), parentSpanId: span.spanId },
       };
       if (change === 'late historical Delete redelivery') {
-        const witness = executionJournalProcessWitness();
         const ref = { execution: intent.execution.ref, stepId: intent.stepId };
         const decoy: ExecutionJournalIntent = {
           ...intent,
@@ -738,32 +734,11 @@ it.each([
             ],
           },
         };
-        coreDb.sqlite.transaction(() => {
-          writeExecutionJournalIntent(coreDb, intent, witness);
-          settleCoreIdleJournal(coreDb, intent, 'unknown', undefined, witness);
-          writeExecutionJournalIntent(coreDb, decoy, witness);
-          const root = readExecutionJournalRoot(coreDb, ref.execution);
-          settleExecutionJournalStep(coreDb, {
-            ref: { execution: ref.execution, stepId: decoy.stepId },
-            expectedExecutionRevision: root.revision,
-            state: 'completed',
-            outputRefs: [fingerprint],
-            span: {
-              ...decoy.span,
-              endTimeUnixNano: decoy.span.startTimeUnixNano,
-              status: { code: 'OK' },
-            },
-            nextPhase: 'closing',
-            terminalCause: root.terminalCause,
-            exclusionRefs: root.exclusionRefs,
-          });
-        })();
+        const witness = recordConflictingPlacementIdleJournal(coreDb, intent, decoy, fingerprint);
         await expect(dispatch.result(physical, 'sandbox.delete', consumed)).rejects.toThrow(
           'NanoHost idle cleanup retained consumption conflicts.'
         );
-        coreDb.sqlite.transaction(() =>
-          settleCoreIdleJournal(coreDb, intent, 'completed', fingerprint, witness)
-        )();
+        settlePlacementIdleJournal(coreDb, intent, fingerprint, witness);
         await expect(
           dispatch.result(physical, 'sandbox.delete', consumed)
         ).resolves.toBeUndefined();
@@ -2518,27 +2493,29 @@ it.each([
       const successor = await captured.promise;
       let oldWrites = 0;
       let successorWrites = 0;
-      const oldOutcome = await dispatch.poll(
-        physical,
-        'storage.inspect',
-        undefined,
-        () => {},
-        async (_command, commit) => {
-          // The poll was admitted on generation one. Lose carriage only inside the first-write callback.
-          await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation);
-          authority.admit({ physicalConnection: successor, identityId, connectionGeneration: 2 });
-          authority.fencePredecessor(identityId, 1);
-          await dispatch.readiness!(
-            successor,
-            Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
-            target
-          );
-          return commit(() => {
-            oldWrites += 1;
-          });
-        }
-      );
-      expect(oldOutcome).toBeNull();
+      // Losing the connection after the owner wait refuses this poller and leaves the command queued.
+      await expect(
+        dispatch.poll(
+          physical,
+          'storage.inspect',
+          undefined,
+          () => {},
+          async (_command, commit) => {
+            // The poll was admitted on generation one. Lose carriage only inside the first-write callback.
+            await transitionAdmittedNanoHostRuntimeTarget(nativeStorage, allocation);
+            authority.admit({ physicalConnection: successor, identityId, connectionGeneration: 2 });
+            authority.fencePredecessor(identityId, 1);
+            await dispatch.readiness!(
+              successor,
+              Buffer.from(JSON.stringify({ physicalEpoch, ...provider })),
+              target
+            );
+            return commit(() => {
+              oldWrites += 1;
+            });
+          }
+        )
+      ).rejects.toThrow(/connection readiness changed/);
       expect(oldWrites).toBe(0);
       const successorOutcome = await dispatch.poll(
         successor,

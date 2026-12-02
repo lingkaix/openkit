@@ -953,10 +953,14 @@ interface CompletedNanoHostEffect {
   redeliveredConnection?: object;
 }
 
-/** Poller-local and exposure refusals never carry an original invalidity fact. */
+/**
+ * Poller-local and exposure refusals never carry an original invalidity fact.
+ * `emptyPoll` is a slot race or a foreign selector: 204, and the command stays queued.
+ * `pollerLost` refuses this poller with 409 and also leaves the command queued.
+ */
 type FirstWriteDecision<T> =
   | ReadDecision<T>
-  | { readonly kind: 'pollerLost' | 'refused'; readonly error: Error };
+  | { readonly kind: 'pollerLost' | 'emptyPoll' | 'refused'; readonly error: Error };
 
 /** Carries affirmative local admission through a temporarily unavailable durable carriage read. */
 type CarriageDecision =
@@ -1160,7 +1164,7 @@ export function createNanoHostSessionDispatch(
     return durable.kind === 'unknown' ? { ...durable, admitted: true } : durable;
   }
 
-  /** Applies the same physical proof to non-poll callers. */
+  /** Requires current physical and durable authority at a carriage barrier. */
   function assertCurrentCarriage(physical: object, readiness: NanoHostPhysicalReadiness): void {
     const decision = readCurrentCarriage(physical, readiness);
     if (decision.kind !== 'valid') throw firstWriteError(decision);
@@ -1965,7 +1969,7 @@ export function createNanoHostSessionDispatch(
       if (admission.kind !== 'valid') throw firstWriteError(admission);
       const pollingPhysicalEpoch = pollingReadiness.physicalEpoch;
       for (const [candidateOperation, candidate] of pendingEffects.entries()) {
-        if (currentReadiness !== pollingReadiness) return null;
+        assertCurrentCarriage(physicalConnection, pollingReadiness);
         if (
           !candidate.resultOnlyGroup ||
           candidate.originPhysicalEpoch === undefined ||
@@ -2004,7 +2008,7 @@ export function createNanoHostSessionDispatch(
         );
         const rejectedResultOnlyGroups = new Set<NanoHostResultOnlyGroup>();
         for (const [candidateOperation, candidate] of priorConnectionEffects) {
-          if (currentReadiness !== pollingReadiness) return null;
+          assertCurrentCarriage(physicalConnection, pollingReadiness);
           if (!pendingEffects.owns(candidateOperation, candidate)) continue;
           if (
             candidate.resultOnlyGroup &&
@@ -2050,7 +2054,7 @@ export function createNanoHostSessionDispatch(
           throw unknown;
         }
       }
-      if (currentReadiness !== pollingReadiness) return null;
+      assertCurrentCarriage(physicalConnection, pollingReadiness);
       const pending = pendingEffects.get(operation);
       if (!pending) {
         completedEffectPollConnections.add(physicalConnection);
@@ -2087,7 +2091,7 @@ export function createNanoHostSessionDispatch(
       };
       const preflight = (): FirstWriteDecision<void> => {
         if (!ownsUnsent())
-          return { kind: 'pollerLost', error: lostEffectPoller('NanoHost effect slot changed.') };
+          return { kind: 'emptyPoll', error: lostEffectPoller('NanoHost effect slot changed.') };
         const current = readCurrentCarriage(physicalConnection, pollingReadiness);
         if (current.kind !== 'valid') return current;
         const originalProvider = originalReadiness.provider;
@@ -2102,13 +2106,37 @@ export function createNanoHostSessionDispatch(
           (['sandbox.create', 'reference.import', 'file.export'].includes(operation) &&
             pollingProvider.providerWorkspace !== originalProvider.providerWorkspace) ||
           (operation === 'sandbox.create' &&
-            pollingProvider.createPrincipalRef !== originalProvider.createPrincipalRef) ||
-          (pending.cleanupTarget && !matchesCleanupTarget(pending.cleanupTarget, pollingReadiness))
+            pollingProvider.createPrincipalRef !== originalProvider.createPrincipalRef)
         )
           return {
-            kind: 'pollerLost',
+            kind: 'emptyPoll',
             error: lostEffectPoller('NanoHost effect poller does not match the original selector.'),
           };
+        if (
+          pending.cleanupTarget &&
+          !matchesCleanupTarget(pending.cleanupTarget, pollingReadiness)
+        ) {
+          // Contract violation: current authority proved a later generation of this same pin.
+          // A foreign selector already returned empty above, so it cannot retire this command.
+          const pin = pending.cleanupTarget;
+          const provedSuccessor =
+            pollingReadiness.runtimeTarget.targetId === pin.targetId &&
+            pollingReadiness.runtimeTarget.identityId === pin.identityId &&
+            pollingReadiness.runtimeTarget.deploymentId === pin.deploymentId &&
+            pollingReadiness.physicalEpoch === pin.physicalEpoch &&
+            pollingReadiness.connectionGeneration > pin.connectionGeneration;
+          if (!provedSuccessor)
+            return {
+              kind: 'pollerLost',
+              error: lostEffectPoller('NanoHost effect connection readiness changed.'),
+            };
+          const error = new Error('NanoHost recovery cleanup generation changed before delivery.');
+          void pendingEffects.retireUnsent(operation, pending, {
+            kind: 'originalInvalid',
+            fact: { kind: 'invalid', error },
+          });
+          throw error;
+        }
         if (!effectAllowanceIsLive(pending))
           return {
             kind: 'invalid',
@@ -2130,8 +2158,10 @@ export function createNanoHostSessionDispatch(
         switch (decision.kind) {
           case 'unknown':
           case 'refused':
-            throw firstWriteError(decision);
           case 'pollerLost':
+            // Contract violation: refuse this poller. Slot and selector loss stay empty below.
+            throw firstWriteError(decision);
+          case 'emptyPoll':
             return false;
           case 'invalid': {
             const signal = pending.signal;
