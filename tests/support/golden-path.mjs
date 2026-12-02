@@ -261,7 +261,8 @@ async function operation(id, input = {}, retain = true, signal) {
     data = await response.json();
   } catch (error) {
     // Infra: distinguish an absent or non-JSON observation from a valid product refusal.
-    if (!['turn.read', 'thread.items', 'task.steer'].includes(id)) throw error;
+    if (!['turn.read', 'thread.items', 'task.steer', 'nanohost.runtime-target'].includes(id))
+      throw error;
     if (response && !response.ok && error instanceof SyntaxError) data = null;
     else if (request.signal.aborted || error instanceof TypeError || error instanceof SyntaxError)
       throw new GoldenObservationUnknown(
@@ -639,27 +640,31 @@ async function install(providerPort) {
 }
 
 /** Wait for App boot without treating an unavailable boot response as product success. */
-async function health() {
+async function health(outcomeCode) {
   await until(
     'App health',
-    async () => {
+    async (deadline) => {
       try {
-        return (await fetch(`${appOrigin}/api/health`, { signal: AbortSignal.timeout(2000) })).ok;
+        const signal = AbortSignal.timeout(Math.max(1, Math.min(2000, deadline - Date.now())));
+        return (await fetch(`${appOrigin}/api/health`, { signal })).ok;
       } catch {
         return false;
       }
     },
-    Boolean
+    Boolean,
+    120_000,
+    outcomeCode
   );
 }
 
-/** Require the authenticated configured RuntimeTarget, including fresh epoch acknowledgement. */
+/** Require the authenticated configured RuntimeTarget under one observation budget. */
 async function readiness(priorConnectionGeneration) {
+  const outcomeCode = 'nanohost_readiness_unknown';
   return until(
     'NanoHost readiness',
-    async () => {
+    async (deadline) => {
       try {
-        return await operation('nanohost.runtime-target');
+        return await observeRead('nanohost.runtime-target', {}, deadline, outcomeCode);
       } catch (error) {
         if (error.status === 404 && error.code === 'nanohost_runtime_target_not_found') return null;
         throw error;
@@ -670,7 +675,9 @@ async function readiness(priorConnectionGeneration) {
       value.freshEmpty &&
       value.predecessorFenced &&
       (priorConnectionGeneration === undefined ||
-        value.connectionGeneration > priorConnectionGeneration)
+        value.connectionGeneration > priorConnectionGeneration),
+    120_000,
+    outcomeCode
   );
 }
 
@@ -687,7 +694,7 @@ function transientObservationFault(error) {
 }
 
 /** Retry only the same read-only observation, at most twice, inside its original deadline. */
-async function observeRead(id, target, deadline) {
+async function observeRead(id, target, deadline, outcomeCode = 'turn_observation_unknown') {
   let lastFault;
   for (let attempt = 0; attempt < 3; attempt++) {
     const remaining = deadline - Date.now();
@@ -701,11 +708,7 @@ async function observeRead(id, target, deadline) {
       if (attempt < 2 && wait > 0) await delay(wait);
     }
   }
-  throw new GoldenObservationUnknown(
-    'turn_observation_unknown',
-    `${id} observation exhausted`,
-    lastFault
-  );
+  throw new GoldenObservationUnknown(outcomeCode, `${id} observation exhausted`, lastFault);
 }
 
 /** Create one provider gate and its public delivery evidence; it does not start a Turn. */
@@ -912,32 +915,46 @@ async function fileObservation(turn) {
   assert.equal(artifact.origin.turnId, turn.id);
 }
 
-/** Observe only the original association, its placement claims and its epoch-fence fact in a live query. */
-async function reconnectClaims(label, storageRef) {
+/** Read the claims and scoped fence fingerprints together, without exposing private fence records. */
+async function reconnectClaims(label, storageRef, originalEpoch) {
   const script = `
 import assert from 'node:assert/strict';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { inspectServerOwnerFile, openServerOwnerReadConnection } from './dist/storage/db.js';
+import { readProvedNanoHostPredecessorEpoch } from './dist/storage/nanohost-epoch-invalidation-native.js';
 const root = '/data/openkit';
 const file = await inspectServerOwnerFile(root, 'nanohost');
 assert.ok(file, 'The existing NanoHost owner must be present');
 const reader = await openServerOwnerReadConnection(root, 'nanohost', (identity) => {
   assert.equal(identity, \`\${file.dev}:\${file.ino}\`);
 });
+const [storageRef, originalEpoch] = process.argv.slice(1);
+const hashForEpoch = (record, epoch) => epoch === originalEpoch ? sha256CanonicalJson(record) : null;
 try {
-  console.log(JSON.stringify(reader.prepare(\`
+  const observe = reader.transaction(() => reader.prepare(\`
     SELECT b.storage_ref AS storageRef, b.state, b.attachment_generation AS generation,
       b.current_sandbox_binding_ref AS holder, c.sandbox_binding_ref AS claimHolder,
       c.sandbox_runtime_id AS claimId, c.provider_address AS sandboxId,
       c.origin_host_epoch_id AS originEpoch, c.writer_generation AS writerGeneration,
       c.release_proof_ref IS NOT NULL AS released,
-      (json_extract(t.vault_epoch_fence_json, '$.placement') IS NOT NULL OR
-       json_extract(t.vault_epoch_fence_json, '$.intent') IS NOT NULL OR
-       json_extract(t.vault_epoch_fence_json, '$.receipt') IS NOT NULL) AS epochFence
+      t.target_id AS targetId, t.vault_epoch_fence_json AS retainedFence
     FROM worker_storage_bindings b
     JOIN nanohost_runtime_targets t ON t.target_id = b.runtime_target_id
     JOIN sandbox_runtime_records c ON c.storage_ref = b.storage_ref
     WHERE b.storage_ref = ?
-  \`).all(process.argv[1])));
+  \`).all(storageRef).map(({ retainedFence, ...claim }) => {
+    const state = JSON.parse(retainedFence);
+    return {
+      ...claim,
+      epochFence: {
+        placement: hashForEpoch(state?.placement, state?.placement?.physicalEpoch),
+        intent: hashForEpoch(state?.intent, state?.intent?.target.physicalEpoch),
+        receipt: hashForEpoch(state?.receipt, state?.receipt?.intent.target.physicalEpoch),
+      },
+      physicalPredecessor: readProvedNanoHostPredecessorEpoch(reader, claim.targetId) !== null,
+    };
+  }));
+  console.log(JSON.stringify(observe()));
 } finally {
   reader.close();
 }
@@ -951,6 +968,7 @@ try {
       '-e',
       script,
       storageRef,
+      originalEpoch,
     ])
   );
 }
@@ -1007,7 +1025,11 @@ function verifyReconnect(storageRef, before, after) {
     assert.ok(Number.isSafeInteger(target.connectionGeneration) && target.connectionGeneration > 0);
     assert.equal(claims.length, 1, 'W1 must retain exactly its original placement claim');
     const [claim] = claims;
-    assert.equal(claim.epochFence, 0, 'Transport reconnect must not record a Host Epoch fence');
+    assert.equal(
+      claim.physicalPredecessor,
+      false,
+      'Same Epoch must not prove a physical predecessor'
+    );
     assert.equal(claim.released, 0, 'Transport reconnect must not release the original claim');
     assert.equal(
       claim.originEpoch,
@@ -1043,6 +1065,11 @@ function verifyReconnect(storageRef, before, after) {
   for (const field of ['identityId', 'deploymentId', 'physicalEpoch'])
     assert.equal(after.target[field], before.target[field], `Reconnect must preserve ${field}`);
   assert.deepEqual(
+    after.claims[0].epochFence,
+    before.claims[0].epochFence,
+    'Transport reconnect must not apply a new fence to the original Host Epoch'
+  );
+  assert.deepEqual(
     after.claims,
     before.claims,
     'No claim replacement or attachment generation advance'
@@ -1056,18 +1083,19 @@ function verifyReconnect(storageRef, before, after) {
 
 /** Drop only the App-side transport; keep the installed NanoHost, Epoch and attached W1 Volume live. */
 async function sameEpochReconnect(storageRef) {
-  const observe = async (label, priorGeneration) => {
-    const target = await readiness(priorGeneration);
-    const claims = await reconnectClaims(label, storageRef);
+  const target = await readiness();
+  const originalEpoch = target.physicalEpoch;
+  const observe = async (label, target) => {
+    const claims = await reconnectClaims(label, storageRef, originalEpoch);
     const volume = await reconnectVolume(label, storageRef);
     const snapshot = { target, claims, volume };
     await save(path.join(evidence, `${label}.json`), snapshot, secrets);
     return snapshot;
   };
-  const before = await observe('same-epoch-before');
+  const before = await observe('same-epoch-before', target);
   await command('same-epoch-app-restart', 'docker', ['restart', 'golden-path-app']);
-  await health();
-  const after = await observe('same-epoch-after', before.target.connectionGeneration);
+  await health('reconnect_app_health_unknown');
+  const after = await observe('same-epoch-after', await readiness(target.connectionGeneration));
   verifyReconnect(storageRef, before, after);
 }
 
@@ -1475,7 +1503,8 @@ function checkReconnectObservation() {
         originEpoch: 'hepoch_fixture',
         writerGeneration: 1,
         released: 0,
-        epochFence: 0,
+        epochFence: { placement: 'existing-placement', intent: 'existing-intent', receipt: null },
+        physicalPredecessor: false,
       },
     ],
     volume: {
@@ -1500,9 +1529,15 @@ function checkReconnectObservation() {
     ],
     [
       (sample) => {
-        sample.claims[0].epochFence = 1;
+        sample.claims[0].epochFence.receipt = 'new-applied-receipt';
       },
-      /must not record a Host Epoch fence/,
+      /must not apply a new fence to the original Host Epoch/,
+    ],
+    [
+      (sample) => {
+        sample.claims[0].physicalPredecessor = true;
+      },
+      /must not prove a physical predecessor/,
     ],
     [
       (sample) => {
@@ -1537,7 +1572,52 @@ function checkReconnectObservation() {
     assert.throws(() => verifyReconnect(storageRef, before, adverse), reason);
   }
   console.log(
-    'Same-Epoch reconnect self-check PASS: retained writer, predecessor release, Epoch fence, replacement, writer generation, physical Volume swap, missing reconnect'
+    'Same-Epoch reconnect self-check PASS: unchanged retained fence, new fence, physical predecessor, release, replacement, writer generation, Volume swap, missing reconnect'
+  );
+}
+
+/** Exercise the successor read budget without restarting any process. */
+async function checkReconnectReadiness() {
+  const realFetch = globalThis.fetch;
+  const realNow = Date.now;
+  const ready = { ready: true, freshEmpty: true, predecessorFenced: true, connectionGeneration: 8 };
+  let reads = 0;
+  let mode = 'transient';
+  let clock = realNow();
+  globalThis.fetch = async () => {
+    reads++;
+    if (mode === 'refused') return Response.json({ code: 'authorization_denied' }, { status: 403 });
+    if (mode === 'stale') {
+      clock += 120_001;
+      return Response.json({ ...ready, connectionGeneration: 7 });
+    }
+    if (mode === 'persistent' || reads === 1) {
+      if (mode === 'persistent') clock += 60_001;
+      return Response.json({ code: 'nanohost_transport_storage_unavailable' }, { status: 503 });
+    }
+    return Response.json(ready);
+  };
+  Date.now = () => clock;
+  try {
+    assert.equal((await readiness(7)).connectionGeneration, 8);
+    assert.equal(reads, 2, 'Recover from one transient target read');
+    mode = 'persistent';
+    reads = 0;
+    const unknown = { name: 'GoldenObservationUnknown', code: 'nanohost_readiness_unknown' };
+    await assert.rejects(readiness(7), unknown);
+    assert.equal(reads, 2, 'Do not read again after the absolute deadline');
+    mode = 'stale';
+    await assert.rejects(readiness(7), unknown);
+    mode = 'refused';
+    reads = 0;
+    await assert.rejects(readiness(7), { status: 403, code: 'authorization_denied' });
+    assert.equal(reads, 1, 'Do not retry a product refusal');
+  } finally {
+    Date.now = realNow;
+    globalThis.fetch = realFetch;
+  }
+  console.log(
+    'Same-Epoch readiness self-check PASS: recovered 503, persistent 503 deadline, stale generation, single 403'
   );
 }
 
@@ -1754,6 +1834,7 @@ async function selfCheck() {
 const mode = process.argv[2];
 if (mode === 'self-check') {
   checkReconnectObservation();
+  await checkReconnectReadiness();
   await checkTurnCaptureRetry();
   await checkDownloadRetry();
   await selfCheck();
