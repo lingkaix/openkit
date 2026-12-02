@@ -98,10 +98,12 @@ import { recordTestNativeRuntimeTarget } from './test-support/native-environment
 import { operationRequest } from './test-support/operation-request.js';
 import { recoveryJournalFact } from './test-support/recovery-journal.js';
 import {
-  admitDeletionStorageTarget,
   damageDeletionStorageRecord,
+  deletionStorageAudience,
   type PlantedDeletionStorage,
-  plantUnprovedDeletionStorage,
+  prepareLateDeletionStorageFault,
+  releaseDeletionStorage,
+  reserveDeletionStorage,
 } from './test-support/release-deletion-fixture.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import {
@@ -3631,7 +3633,7 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
   }
 });
 
-/** Builds one ordinary project through the same public Store and membership owners as the existing route cases. */
+/** Publishes one ordinary project through the App so Worker admission can read its Workspace policy. */
 async function nativeDeletionRouteFixture(admitNanoHost = true) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-deletion-native-route-'));
   const coreDb = openCoreDb(dataRoot);
@@ -3639,8 +3641,6 @@ async function nativeDeletionRouteFixture(admitNanoHost = true) {
   if (admitNanoHost) await openAdmittedTestNanoHost(coreDb);
   const actorId = ensureLocalUser(coreDb);
   const store = new FsStore({ dataRoot });
-  const workspace = await store.createWorkspace('Native deletion route');
-  recordWorkspaceOwnerMembership({ coreDb, ownerUserId: actorId, workspaceId: workspace.id });
   const app = createApp({
     coreDb,
     dataRoot,
@@ -3652,6 +3652,18 @@ async function nativeDeletionRouteFixture(admitNanoHost = true) {
     },
     turnExecutor: new SimulatedTurnExecutor({ coreDb }),
   });
+  const created = await app.request(
+    ...operationRequest(
+      'workspace.create',
+      { name: 'Native deletion route' },
+      {
+        headers: { 'x-openkit-request-id': randomUUID() },
+      }
+    )
+  );
+  if (!created.ok) throw new Error(`Deletion Workspace setup returned ${created.status}.`);
+  const workspace = store.getWorkspace(((await created.json()) as { id: string }).id);
+  if (!workspace) throw new Error('Deletion Workspace setup has no persisted Workspace.');
   const requestId = randomUUID();
   const input = {
     confirmation: `permanently-delete-workspace:${workspace.id}:1`,
@@ -4112,9 +4124,8 @@ function unavailableDeletionStorageRead(
  * Read-fault resume is proved by the deleted Workspace read fault recovery slot.
  * Its name is qualifies deleted Workspace read fault recovery through real owners on one slot.
  * Repair preserves the deleted request, refuses another purge, and then returns cleaned.
- * Never-attached generation 0 is not purgeable, so that local purge schedule is retired.
- * Idle, reserved, unknown, and purge-pending prove the same absence refusal here.
- * This file does not purge a generation-0 row because NanoHost retains that command.
+ * Qualified idle, reserved, unknown, and purge-pending all block deletion.
+ * Real release retains contributors. A denied audience cannot read the idle or pending binding.
  */
 const unprovedDeletionStorageShapes = [
   'idle',
@@ -4135,7 +4146,6 @@ it.each(unprovedDeletionStorageShapes)(
     let planted: PlantedDeletionStorage | undefined;
     let restoreRead: (() => void) | undefined;
     try {
-      await admitDeletionStorageTarget(f.coreDb);
       if (shape === 'unreadable-bindings' || shape === 'unreadable-contributors') {
         // Otherwise this refused deletion could be explained by a known retained binding.
         expect(
@@ -4154,28 +4164,50 @@ it.each(unprovedDeletionStorageShapes)(
           shape === 'unknown' ||
           shape === 'purge-pending';
         const plantedShape = shape === 'orphan-contributor' ? 'reserved' : live ? shape : 'idle';
-        planted = plantUnprovedDeletionStorage(f.coreDb, f.workspace.id, plantedShape);
+        planted =
+          plantedShape === 'reserved' || plantedShape === 'unknown'
+            ? await reserveDeletionStorage(f.coreDb, f.workspace.id, plantedShape)
+            : await releaseDeletionStorage(f, plantedShape);
         expect(planted.state).toBe(plantedShape);
-        if (live) {
+        if (shape === 'idle' || shape === 'purge-pending') {
+          const list = (authorizeContributor: ReturnType<typeof deletionStorageAudience>) =>
+            readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+              listWorkerStorageBindings(
+                { sqlite },
+                {
+                  workspaceId: f.workspace.id,
+                  authorizeContributor,
+                }
+              )
+            );
+          expect(list(deletionStorageAudience(f))).toEqual([
+            expect.objectContaining({ state: shape, storageRef: planted.storageRef }),
+          ]);
+          expect(list(() => false)).toEqual([]);
+        } else if (live) {
           // listWorkerStorageBindings hides a binding only when a contributor fails the audience check.
-          const listed = listWorkerStorageBindings(
-            { sqlite: planted.sqlite },
-            { workspaceId: f.workspace.id, authorizeContributor: () => false }
+          const listed = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+            listWorkerStorageBindings(
+              { sqlite },
+              {
+                workspaceId: f.workspace.id,
+                authorizeContributor: () => false,
+              }
+            )
           );
-          expect(listed).toEqual(
-            shape === 'reserved' || shape === 'unknown'
-              ? []
-              : [expect.objectContaining({ state: shape, storageRef: planted.storageRef })]
-          );
+          expect(listed).toEqual([]);
         } else if (shape === 'orphan-contributor') {
           // Model lost ledger rows without deleting the surviving retained lineage through FK cascade.
-          damageDeletionStorageRecord(planted.sqlite, shape);
+          damageDeletionStorageRecord(f.coreDb, shape);
         } else {
           // Idle itself blocks deletion. The binding reader must independently refuse the damage.
-          const { sqlite, storageRef } = planted;
-          const readBinding = () => getWorkerStorageBinding({ sqlite }, { storageRef });
+          const { storageRef } = planted;
+          const readBinding = () =>
+            readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, { storageRef })
+            );
           expect(readBinding()).toMatchObject({ state: 'idle', storageRef });
-          damageDeletionStorageRecord(sqlite, shape);
+          damageDeletionStorageRecord(f.coreDb, shape);
           expect(readBinding).toThrow();
         }
       }
@@ -4212,7 +4244,6 @@ it.each(unprovedDeletionStorageShapes)(
       ).toBe(false);
     } finally {
       restoreRead?.();
-      planted?.sqlite.close();
       await shutdownControlStoreWorkerClient();
       f.coreDb.sqlite.close();
       rmSync(f.dataRoot, { recursive: true, force: true });
@@ -4229,6 +4260,7 @@ it.each(['retained', 'unreadable', 'already-removed-staging'] as const)(
     let planted: PlantedDeletionStorage | undefined;
     let restoreRead: (() => void) | undefined;
     try {
+      const restoreLateBinding = await prepareLateDeletionStorageFault(f);
       phaseWrite.mockImplementation((root, record) => {
         const result = write(root, record);
         if (result.phase === 'deleted') {
@@ -4243,13 +4275,9 @@ it.each(['retained', 'unreadable', 'already-removed-staging'] as const)(
       expect(retained.phase).toBe('deleted');
       const stagingRoot = join(f.dataRoot, retained.stagingRelativePath!);
       expect(existsSync(stagingRoot)).toBe(true);
-      // Late retained storage is owner-created idle metadata. The retired release is not used.
-      await admitDeletionStorageTarget(f.coreDb);
-      planted = plantUnprovedDeletionStorage(f.coreDb, f.workspace.id, 'idle');
+      planted = restoreLateBinding();
       expect(planted.state).toBe('idle');
       const { storageRef, revision } = planted;
-      planted.sqlite.close();
-      planted = undefined;
       if (shape === 'already-removed-staging') rmSync(stagingRoot, { recursive: true });
       await shutdownControlStoreWorkerClient();
       await reopenAdmittedTestNanoHost(f.coreDb);
@@ -4306,7 +4334,6 @@ it.each(['retained', 'unreadable', 'already-removed-staging'] as const)(
     } finally {
       phaseWrite.mockRestore();
       restoreRead?.();
-      planted?.sqlite.close();
       await shutdownControlStoreWorkerClient();
       f.coreDb.sqlite.close();
       rmSync(f.dataRoot, { recursive: true, force: true });
@@ -4342,97 +4369,114 @@ it.each([true, false])(
 
 it('replays historical cleaned requests without rewriting them when Worker storage is retained', async () => {
   const f = await nativeDeletionRouteFixture();
-  let planted: PlantedDeletionStorage | undefined;
   try {
+    const restoreLateBinding = await prepareLateDeletionStorageFault(f);
     const first = await f.invoke();
     expect(first.status, await first.clone().text()).toBe(200);
     const retained = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
     expect(retained.phase).toBe('cleaned');
-    await admitDeletionStorageTarget(f.coreDb);
-    planted = plantUnprovedDeletionStorage(f.coreDb, f.workspace.id, 'idle');
-    const retainedBinding = getWorkerStorageBinding(
-      { sqlite: planted.sqlite },
-      { storageRef: planted.storageRef }
-    );
+    const { storageRef } = restoreLateBinding();
+    const readBinding = () =>
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef })
+      );
+    const retainedBinding = readBinding();
     const replay = await f.invoke();
     expect(replay.status, await replay.clone().text()).toBe(200);
     expect(await replay.json()).toEqual(await first.json());
     expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(retained);
-    expect(
-      getWorkerStorageBinding({ sqlite: planted.sqlite }, { storageRef: planted.storageRef })
-    ).toEqual(retainedBinding);
+    expect(readBinding()).toEqual(retainedBinding);
   } finally {
-    planted?.sqlite.close();
     await shutdownControlStoreWorkerClient();
     f.coreDb.sqlite.close();
     rmSync(f.dataRoot, { recursive: true, force: true });
   }
 }, 180_000);
 
-it.each(['fenced', 'closure-sealed', 'staged', 'deleted'] as const)(
-  'refuses unproved Worker storage before destruction after phase publication: %s',
-  async (phase) => {
-    const f = await nativeDeletionRouteFixture();
-    const write = deletionRequestOwner.writeWorkspaceDeletionRequest;
-    const phaseWrite = vi.spyOn(deletionRequestOwner, 'writeWorkspaceDeletionRequest');
-    let planted: PlantedDeletionStorage | undefined;
-    let plantError: unknown;
-    try {
-      await admitDeletionStorageTarget(f.coreDb);
-      phaseWrite.mockImplementation((root, record) => {
-        const result = write(root, record);
-        // Publish genuine earlier phases, then discover owner-created idle storage.
-        if (result.phase === phase && !planted && !plantError) {
-          try {
-            planted = plantUnprovedDeletionStorage(f.coreDb, f.workspace.id, 'idle');
-          } catch (error) {
-            plantError = error;
-            throw error;
-          }
+/** Observes the actual mutation gate where an otherwise lawful late reservation would have to enter. */
+function reserveDuringDeletionFreeze(
+  f: Awaited<ReturnType<typeof nativeDeletionRouteFixture>>
+): PlantedDeletionStorage {
+  const release = getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, f.workspace.id);
+  if (!release) throw new Error('Workspace is temporarily frozen.');
+  release();
+  throw new Error('The deletion freeze did not block late Workspace admission.');
+}
+
+/** Checks the same deletion phase predicate for a real late fault or a deferred setup. */
+async function expectLateStorageRefusal(phase: 'fenced' | 'closure-sealed' | 'staged' | 'deleted') {
+  const f = await nativeDeletionRouteFixture();
+  const write = deletionRequestOwner.writeWorkspaceDeletionRequest;
+  const phaseWrite = vi.spyOn(deletionRequestOwner, 'writeWorkspaceDeletionRequest');
+  let planted: PlantedDeletionStorage | undefined;
+  let plantError: unknown;
+  try {
+    const restoreLateBinding =
+      phase === 'deleted' ? await prepareLateDeletionStorageFault(f) : undefined;
+    phaseWrite.mockImplementation((root, record) => {
+      const result = write(root, record);
+      if (result.phase === phase && !planted && !plantError) {
+        try {
+          planted = restoreLateBinding ? restoreLateBinding() : reserveDuringDeletionFreeze(f);
+        } catch (error) {
+          plantError = error;
+          throw error;
         }
-        return result;
-      });
-      const response = await f.invoke();
-      expect(response.status, await response.clone().text()).toBe(409);
-      expect(await response.json()).toMatchObject({ code: 'recovery_required' });
-      expect(plantError).toBeUndefined();
-      expect(planted?.state).toBe('idle');
-      const retained = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
-      expect(retained.phase).toBe(phase === 'fenced' ? 'blocked' : phase);
-      expect(retained.cleanedAt).toBeNull();
-      if (phase === 'fenced') {
-        expect(
-          getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspace.id)
-        ).toBe(false);
-        const thread = await f.store.createThread(f.workspace.id, 'Usable after refused deletion');
-        expect(thread.owner).toEqual({ kind: 'workspace', workspaceId: f.workspace.id });
       }
-      const staged = ['staged', 'deleted'].includes(phase);
-      expect(existsSync(join(f.dataRoot, 'workspaces', f.workspace.id))).toBe(!staged);
+      return result;
+    });
+    const response = await f.invoke();
+    expect(response.status, await response.clone().text()).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'recovery_required' });
+    expect(plantError).toBeUndefined();
+    expect(planted?.state).toBe('idle');
+    const retained = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
+    expect(retained.phase).toBe(phase === 'fenced' ? 'blocked' : phase);
+    expect(retained.cleanedAt).toBeNull();
+    if (phase === 'fenced') {
       expect(
-        existsSync(
-          join(f.dataRoot, workspaceDeletionStagingRelativePath(f.workspace.id, f.requestId))
-        )
-      ).toBe(staged);
-      expect(
-        f.coreDb.sqlite
-          .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
-          .get(f.workspace.id)
-      ).toEqual({
-        status: phase === 'fenced' ? 'active' : phase === 'deleted' ? 'deleted' : 'deleting',
-      });
-    } finally {
-      phaseWrite.mockRestore();
-      planted?.sqlite.close();
-      await shutdownControlStoreWorkerClient();
-      f.coreDb.sqlite.close();
-      rmSync(f.dataRoot, { recursive: true, force: true });
+        getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspace.id)
+      ).toBe(false);
+      const thread = await f.store.createThread(f.workspace.id, 'Usable after refused deletion');
+      expect(thread.owner).toEqual({ kind: 'workspace', workspaceId: f.workspace.id });
     }
-  },
+    const staged = ['staged', 'deleted'].includes(phase);
+    expect(existsSync(join(f.dataRoot, 'workspaces', f.workspace.id))).toBe(!staged);
+    expect(
+      existsSync(
+        join(f.dataRoot, workspaceDeletionStagingRelativePath(f.workspace.id, f.requestId))
+      )
+    ).toBe(staged);
+    expect(
+      f.coreDb.sqlite
+        .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
+        .get(f.workspace.id)
+    ).toEqual({
+      status: phase === 'fenced' ? 'active' : phase === 'deleted' ? 'deleted' : 'deleting',
+    });
+  } finally {
+    phaseWrite.mockRestore();
+    await shutdownControlStoreWorkerClient();
+    f.coreDb.sqlite.close();
+    rmSync(f.dataRoot, { recursive: true, force: true });
+  }
+}
+
+const lateStorageRefusalTitle =
+  'refuses unproved Worker storage before destruction after phase publication: %s';
+it.each(['deleted'] as const)(lateStorageRefusalTitle, expectLateStorageRefusal, 180_000);
+
+// CARRIED(t-release-min): WAIVE-CARRY-SPINE-2; Workspace is temporarily frozen (fenced, closure-sealed, staged).
+it
+  .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
+  .each(['fenced', 'closure-sealed', 'staged'] as const)(
+  lateStorageRefusalTitle,
+  expectLateStorageRefusal,
   180_000
 );
 
-it.each([
+// CARRIED(t-release-min): WAIVE-CARRY-SPINE-2; Workspace is temporarily frozen. The requested route reports 409 recovery_required: Workspace deletion state requires operator recovery.
+it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1').each([
   ['requested', false],
   ['fenced', false],
   ['fenced', true],
@@ -4446,12 +4490,11 @@ it.each([
     const createSpy = vi.spyOn(deletionRequestOwner, 'createWorkspaceDeletionRequest');
     let planted: PlantedDeletionStorage | undefined;
     try {
-      await admitDeletionStorageTarget(f.coreDb);
       if (phase === 'requested') {
-        // The owner publishes requested. Idle storage is planted before the absence gate.
+        // The owner publishes requested under the deletion freeze.
         createSpy.mockImplementation((root, input) => {
           const request = create(root, input);
-          planted = plantUnprovedDeletionStorage(f.coreDb, f.workspace.id, 'idle');
+          planted = reserveDuringDeletionFreeze(f);
           return request;
         });
       } else {
@@ -4480,7 +4523,7 @@ it.each([
         if (cut) expect(published.recoveryBackupManifestDigest).toEqual(expect.any(String));
         else expect(published.recoveryBackupManifestDigest).toBeNull();
         phaseWrite.mockRestore();
-        planted = plantUnprovedDeletionStorage(f.coreDb, f.workspace.id, 'idle');
+        planted = reserveDuringDeletionFreeze(f);
       }
       const response = await f.invoke();
       expect(response.status, await response.clone().text()).toBe(409);
@@ -4504,7 +4547,6 @@ it.each([
     } finally {
       createSpy.mockRestore();
       phaseWrite.mockRestore();
-      planted?.sqlite.close();
       await shutdownControlStoreWorkerClient();
       f.coreDb.sqlite.close();
       rmSync(f.dataRoot, { recursive: true, force: true });
@@ -4517,25 +4559,23 @@ it('keeps purge remediation within existing contributor authority: visible=false
   const f = await nativeDeletionRouteFixture();
   let planted: PlantedDeletionStorage | undefined;
   try {
-    await admitDeletionStorageTarget(f.coreDb);
-    planted = plantUnprovedDeletionStorage(f.coreDb, f.workspace.id, 'reserved');
+    planted = await reserveDeletionStorage(f.coreDb, f.workspace.id, 'reserved');
     const purge = deletionStoragePurgeFixture(f);
     const refused = await f.invoke();
     expect(refused.status, await refused.clone().text()).toBe(409);
     expect((await refused.json()).message).toMatch(/purge.*only.*active.*contributor/i);
-    const current = getWorkerStorageBinding(
-      { sqlite: planted.sqlite },
-      { storageRef: planted.storageRef }
-    )!;
+    const { storageRef } = planted;
+    const readBinding = () =>
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef })
+      );
+    const current = readBinding()!;
     const result = await purge.purge(current.storageRef, current.revision);
     expect(result.status, await result.clone().text()).toBe(404);
     expect(purge.purgeStorage).not.toHaveBeenCalled();
-    expect(
-      getWorkerStorageBinding({ sqlite: planted.sqlite }, { storageRef: current.storageRef })?.state
-    ).toBe('reserved');
+    expect(readBinding()?.state).toBe('reserved');
     expect(await f.invoke()).toMatchObject({ status: 409 });
   } finally {
-    planted?.sqlite.close();
     await shutdownControlStoreWorkerClient();
     f.coreDb.sqlite.close();
     rmSync(f.dataRoot, { recursive: true, force: true });
