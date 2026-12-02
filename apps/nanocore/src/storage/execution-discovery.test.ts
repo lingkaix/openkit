@@ -19,6 +19,7 @@ import { settleCoreIdleJournal } from '../runtime/core-journal-records.js';
 import {
   closeSchedulerExecutionAttemptWithFence,
   markSchedulerExecutionAttemptClosing,
+  recordSchedulerExecutionOperation,
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempt-records.js';
@@ -48,6 +49,11 @@ import {
   mutateNanoHostRuntimeTarget,
 } from '../runtime/nanohost-runtime-target-records.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
+import {
+  markWorkerBackendWorkspaceHandoffComplete,
+  recordWorkerBackendSessionMaterializing,
+  transitionWorkerBackendSessionState,
+} from '../runtime/worker-backend-session-records.js';
 import {
   admitWorkerImageEnvironment,
   insertWorkerImageSettlementInTransaction,
@@ -394,26 +400,10 @@ async function openPendingResidentFixture() {
       bindingRef: sandboxBindingRef,
       sessionCompatibilityKey: 'pending-selection',
       now: () => createdAt,
-      operationId: 'pending-selection-submit',
     });
     const originalTurn = await store.completeTurn(entry.turnId, {
       status: 'completed',
       completedAt: createdAt,
-    });
-    const attempt = controlStoreFor(db.sqlite).write(() => {
-      markSchedulerExecutionAttemptClosing(db, { attemptId, cause: 'terminal-publication' });
-      return closeSchedulerExecutionAttemptWithFence(db, {
-        correlation: schedulerExecutionCorrelation(prepared),
-        fenceRef: 'fence:pending-selection',
-        proof: {
-          terminalHandoff: true,
-          output: true,
-          evidence: true,
-          outsideWorkspaceCollection: true,
-          integrationDrain: true,
-          routesRevoked: true,
-        },
-      });
     });
     const originPhysicalEpoch = TEST_NANOHOST_PHYSICAL_EPOCH;
     const imageDigest = `sha256:${'a'.repeat(64)}`;
@@ -564,32 +554,29 @@ async function openPendingResidentFixture() {
           sandboxRuntimeId: placement.sandboxRuntimeId,
           timestamp: createdAt,
         });
-        // The fixture begins with an original backend session emitted by materialization.
-        // Its subsequent selection reads the actual admitted record through the owner codec.
-        writer
-          // RAW-SQL(corruption): closed attempt has no live materialization lease
-          .prepare(`INSERT INTO worker_backend_sessions (
-        attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
-        backend_kind, deployment_id, backend_version, backend_session_id, runtime_target_id,
-        origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, staging_directory_ref,
-        workspace_handoff_state, state, created_at, updated_at
-      ) VALUES (
-        @attemptId, @workspaceId, @threadId, @turnId, @agentSessionId, @packageSnapshotId,
-        @backendKind, @deploymentId, 'fixture', @backendSessionId, @runtimeTargetId,
-        @originPhysicalEpoch, @backendLineage, @sandboxBindingRef, @stagingDirectoryRef,
-        'complete', 'cleanup-pending', @createdAt, @createdAt
-      )`)
-          .run({
-            ...identity,
-            attemptId,
-            workspaceId: entry.workspaceId,
-            threadId: entry.threadId,
-            turnId: entry.turnId,
-            originPhysicalEpoch,
-            backendLineage: JSON.stringify({ imageRef: imageDigest }),
+        recordWorkerBackendSessionMaterializing(
+          db,
+          {
+            identity,
+            backendVersion: 'fixture',
+            backendLineage: { kind: 'reference', imageRef: imageDigest },
+            lineage: {
+              workspaceId: entry.workspaceId,
+              threadId: entry.threadId,
+              turnId: entry.turnId,
+            },
             sandboxBindingRef,
-            createdAt,
-          });
+            now: () => createdAt,
+          },
+          { owner, attempt: prepared }
+        );
+        markWorkerBackendWorkspaceHandoffComplete(owner, { attemptId, now: () => createdAt });
+        transitionWorkerBackendSessionState(owner, {
+          attemptId,
+          fromState: 'materializing',
+          toState: 'cleanup-pending',
+          now: () => createdAt,
+        });
       })
       .immediate();
     writer
@@ -597,6 +584,27 @@ async function openPendingResidentFixture() {
         drainNanoHostSandboxAdmission(owner, { sandboxBindingRef, originPhysicalEpoch });
       })
       .immediate();
+    const attempt = controlStoreFor(db.sqlite).write(() => {
+      const submitted = recordSchedulerExecutionOperation(db, {
+        attemptId,
+        operationId: 'pending-selection-submit',
+        submission: true,
+        now: () => createdAt,
+      });
+      markSchedulerExecutionAttemptClosing(db, { attemptId, cause: 'terminal-publication' });
+      return closeSchedulerExecutionAttemptWithFence(db, {
+        correlation: schedulerExecutionCorrelation(submitted),
+        fenceRef: 'fence:pending-selection',
+        proof: {
+          terminalHandoff: true,
+          output: true,
+          evidence: true,
+          outsideWorkspaceCollection: true,
+          integrationDrain: true,
+          routesRevoked: true,
+        },
+      });
+    });
     expect(
       read((sqlite) => readWorkerImageSettlement({ sqlite }, 'd'.repeat(64))).value
     ).toMatchObject({ outcome: { kind: 'success', imageDigest } });

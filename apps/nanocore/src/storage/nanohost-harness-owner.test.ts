@@ -240,8 +240,8 @@ function withHarnessOwner(
   }
 }
 
-// CARRIED(t-release-min): Worker storage placement is already held.
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+// CARRIED(n-slot): Worker storage placement is already held.
+it.skipIf(process.env.OPENKIT_CARRIED_N_SLOT !== '1')(
   'keeps measured lineage after exact Sandbox removal without removing a sibling binding',
   () => {
     withHarnessOwner((owner, reopenReadOnly) => {
@@ -251,7 +251,7 @@ it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
       const write = (action: () => void) => owner.sqlite.transaction(action).immediate();
       expect(() =>
         write(() =>
-          createAdmittedHarness(owner, {
+          createNanoHostHarnessRuntime(owner, {
             ...retiredRuntime,
             originPhysicalEpoch: testEntityId('hepoch', 'epoch-f'),
           })
@@ -295,8 +295,8 @@ it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
   }
 );
 
-// CARRIED(t-release-min): Original Sandbox placement history requires qualified retirement.
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+// CARRIED(p1-b2): Original Sandbox placement history requires qualified retirement.
+it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')(
   'returns the last genuine A-B-A binding after Sandbox removal and reopen',
   () => {
     withHarnessOwner((owner, reopenReadOnly) => {
@@ -338,8 +338,8 @@ it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
   }
 );
 
-// CARRIED(t-release-min): Worker storage placement is already held.
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+// CARRIED(n-slot): Worker storage placement is already held.
+it.skipIf(process.env.OPENKIT_CARRIED_N_SLOT !== '1')(
   'refuses a contradicting live digest copy and leaves an exact copy idempotent',
   () => {
     withHarnessOwner((owner, reopenReadOnly) => {
@@ -526,13 +526,15 @@ function withQueuedHarness(
     core: ReturnType<typeof openCoreDb>,
     owner: { readonly sqlite: Database.Database },
     reopenReadOnly: () => void
-  ) => void
+  ) => void,
+  beforeQueue?: (owner: { readonly sqlite: Database.Database }) => void
 ) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-harness-queue-probe-'));
   const core = openCoreDb(root);
   try {
     applyMigrations(core);
     withHarnessOwner((owner, reopenReadOnly) => {
+      beforeQueue?.(owner);
       const queued = runtimeFacts('queued');
       owner.sqlite
         .transaction(() => {
@@ -555,8 +557,8 @@ function withQueuedHarness(
   }
 }
 
-// CARRIED(t-release-min): Worker storage placement is already held.
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+// CARRIED(n-slot): Worker storage placement is already held.
+it.skipIf(process.env.OPENKIT_CARRIED_N_SLOT !== '1')(
   'observes an exact empty Harness queue even when a sibling Integration has a command',
   () => {
     withQueuedHarness((_core, owner, reopenReadOnly) => {
@@ -595,26 +597,36 @@ it('observes a queued Harness command read-only and leaves it for deciding dispa
   });
 });
 
-// CARRIED(t-release-min): Worker storage placement is already held.
-it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
-  'refuses foreign and retired Integration bindings when observing the Harness queue',
-  () => {
-    withQueuedHarness((_core, owner, reopenReadOnly) => {
-      const retired = runtimeFacts('retired');
-      owner.sqlite
-        .transaction(() => {
-          createAdmittedHarness(owner, retired);
-          removeNanoHostSandboxRuntimeForHarness(owner, retired.harnessInstanceId);
-        })
-        .immediate();
-      reopenReadOnly();
+it('refuses a foreign Integration binding when observing the Harness queue', () => {
+  withQueuedHarness((_core, owner, reopenReadOnly) => {
+    reopenReadOnly();
+    expect(() => hasQueuedNanoHostHarnessOperation(owner, 'integration-binding-foreign')).toThrow(
+      'NanoHost Sandbox Integration binding is missing or stale.'
+    );
+  });
+});
 
-      for (const binding of ['integration-binding-foreign', retired.sandboxIntegrationBindingRef]) {
-        expect(() => hasQueuedNanoHostHarnessOperation(owner, binding)).toThrow(
-          'NanoHost Sandbox Integration binding is missing or stale.'
-        );
+// CARRIED(p1-b2): Original Sandbox placement history requires qualified retirement.
+it.skipIf(process.env.OPENKIT_CARRIED_P1_B2 !== '1')(
+  'refuses a retired Integration binding when observing the Harness queue',
+  () => {
+    const retired = runtimeFacts('retired');
+    withQueuedHarness(
+      (_core, owner, reopenReadOnly) => {
+        reopenReadOnly();
+        expect(() =>
+          hasQueuedNanoHostHarnessOperation(owner, retired.sandboxIntegrationBindingRef)
+        ).toThrow('NanoHost Sandbox Integration binding is missing or stale.');
+      },
+      (owner) => {
+        owner.sqlite.transaction(() => createAdmittedHarness(owner, retired)).immediate();
+        owner.sqlite
+          .transaction(() =>
+            removeNanoHostSandboxRuntimeForHarness(owner, retired.harnessInstanceId)
+          )
+          .immediate();
       }
-    });
+    );
   }
 );
 
