@@ -532,7 +532,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   );
   await page.getByRole('button', { name: 'Refresh local note', exact: true }).click();
   await refreshed;
-  await expect(page.getByText(/^Current/)).toBeVisible();
+  await expect(page.getByText('Refreshed', { exact: true })).toBeVisible();
   await expect(note).toHaveValue('Keep this unsaved draft');
 
   // A distinct owner write makes the displayed compare-and-set revision stale.
@@ -594,7 +594,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   );
   await page.getByRole('button', { name: 'Refresh local note', exact: true }).click();
   expect((await currentObservation).ok()).toBe(true);
-  await expect(page.getByText(/^Current/)).toBeVisible();
+  await expect(page.getByText('Refreshed', { exact: true })).toBeVisible();
   await expect(note).toHaveValue('Concurrent owner note');
   expect(
     (
