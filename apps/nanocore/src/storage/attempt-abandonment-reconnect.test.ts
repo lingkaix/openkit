@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalJsonText } from '@openkit/protocol';
+import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
@@ -89,7 +89,7 @@ it('replays the original committed abandonment while the next Host generation is
       ready: true,
       freshEmpty: true,
       predecessorFenced: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: allocateEntityId('hepoch'),
       observedAt: new Date().toISOString(),
     });
     if (ready.state !== 'ready' || !ready.value) throw new Error('Target readiness failed.');
