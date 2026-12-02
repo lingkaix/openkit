@@ -29583,7 +29583,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         const later = await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
           ...successor,
           physicalEpoch:
-            anchor.originPhysicalEpoch === 'b'.repeat(64) ? 'c'.repeat(64) : 'b'.repeat(64),
+            anchor.originPhysicalEpoch === factorySuccessorEpoch
+              ? factoryPredecessorEpoch
+              : factorySuccessorEpoch,
           predecessorFenced: true,
           ready: true,
           freshEmpty: true,
@@ -29911,7 +29913,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           observedAt: new Date(nextObservationMs).toISOString(),
         });
         const laterEpoch =
-          anchor.originPhysicalEpoch === 'b'.repeat(64) ? 'c'.repeat(64) : 'b'.repeat(64);
+          anchor.originPhysicalEpoch === factorySuccessorEpoch
+            ? factoryPredecessorEpoch
+            : factorySuccessorEpoch;
         const setReadinessFault = (
           epoch: string | null,
           ready: boolean,
