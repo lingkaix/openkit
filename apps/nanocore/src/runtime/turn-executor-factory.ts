@@ -9608,7 +9608,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('Core idle cleanup resident is stale or has live work.');
     if (predecessor && predecessor.ref.execution.owner.kind !== 'server')
       throw new Error('Core journal owner conflicts.');
-    await publishCoreJournal(this.coreDb, {
+    const committedJson = await publishCoreJournal(this.coreDb, {
       kind: 'idle-intent',
       intentJson: encodeExecutionJournalValue(intent),
       processWitness: executionJournalProcessWitness(),
@@ -9642,8 +9642,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             },
           }),
     });
+    if (committedJson === null)
+      throw new Error('Core idle cleanup admission returned no committed invocation.');
+    const { decodeExecutionJournalInvocation } = await import('./execution-journal.js');
+    const committed = decodeExecutionJournalInvocation(committedJson);
     this.idleCleanup.onCommit();
-    return intent;
+    return {
+      ...intent,
+      control: { ...committed.control, outputRefs: [] },
+      carriage: committed.carriage,
+    };
   }
 
   /**
