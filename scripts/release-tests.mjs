@@ -2,8 +2,9 @@
 /** Execute deterministic suites once; inventory-only proves collection equivalence before recipe admission. */
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join, relative, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Reuse the existing skip guard while streaming deciding test output to CI. */
 function guardedExecution({ cwd, command, env }) {
@@ -45,16 +46,46 @@ export function testOwners(root) {
       })
   );
 }
-/** Compare complete collected case names and file identities, preserving duplicate cardinality. */
+/** Collect actual Vitest tasks, including the skips omitted by Vitest 5's list formatter. */
+async function collectCases(args) {
+  const require = createRequire(join(process.cwd(), 'package.json'));
+  const { createVitest, parseCLI } = await import(pathToFileURL(require.resolve('vitest/node')));
+  const { options } = parseCLI(['vitest', 'list', ...args]);
+  // Match Vitest's run/list environment before it loads the owner's config.
+  process.env.TEST = 'true';
+  process.env.VITEST = 'true';
+  process.env.NODE_ENV ??= 'test';
+  const runner = await createVitest({ ...options, watch: false, run: true });
+  try {
+    const { testModules, unhandledErrors } = await runner.collect([], { staticParse: false });
+    if (unhandledErrors.length || process.exitCode)
+      throw Error('Test Strategy: Vitest case collection did not complete successfully');
+    return testModules.flatMap((module) =>
+      Array.from(module.children.allTests(), (test) => ({
+        file: module.moduleId,
+        name: test.fullName,
+        ...(test.result().state === 'skipped' ? { skipped: true } : {}),
+      }))
+    );
+  } finally {
+    await runner.close();
+  }
+}
+/** Compare complete collected case and skip identities, preserving duplicate cardinality. */
 export function compareInventory(unit, covered) {
   const normalize = (list) => {
     if (
       !Array.isArray(list) ||
       !list.length ||
-      list.some((v) => typeof v.name !== 'string' || typeof v.file !== 'string')
+      list.some(
+        (v) =>
+          typeof v.name !== 'string' ||
+          typeof v.file !== 'string' ||
+          (v.skipped !== undefined && typeof v.skipped !== 'boolean')
+      )
     )
       throw Error('Test Strategy: missing collected inventory');
-    return list.map(({ name, file }) => JSON.stringify([file, name])).sort();
+    return list.map(({ name, file, skipped }) => JSON.stringify([file, name, !!skipped])).sort();
   };
   const a = normalize(unit),
     b = normalize(covered);
@@ -96,18 +127,15 @@ export function coveredSuite(
     const r = spawn(
       process.execPath,
       [
-        cli,
-        'list',
-        '--json',
-        // Vitest 5 parses statically by default, which ignores --shard and approximates case names.
-        '--no-static-parse',
+        ...(filesOnly
+          ? [cli, 'list', '--json', '--filesOnly']
+          : [fileURLToPath(import.meta.url), '--collect-cases']),
         `--maxWorkers=${nanoCore ? workers : 4}`,
         '--pool=threads',
         // Partition collection only builds a case inventory. Let those files share one module graph;
         // isolated coverage execution still decides the actual inventory and any mismatch fails closed.
         ...(nanoCore && partition ? ['--no-isolate'] : []),
         ...(coverage ? ['--coverage'] : []),
-        ...(filesOnly ? ['--filesOnly'] : []),
         ...partitionArgs,
       ],
       { cwd: owner.cwd, env, encoding: 'utf8', timeout: 600000, maxBuffer: 64 * 1024 * 1024 }
@@ -202,16 +230,13 @@ export function verifyCoveragePartitions(partitions, expectedFiles, count) {
     for (const file of entry.report.testResults) {
       if (
         file.status !== 'passed' ||
-        file.assertionResults.some((result) => result.status !== 'passed')
+        file.assertionResults.some((result) => !['passed', 'skipped'].includes(result.status))
       )
         throw Error('Test Strategy: non-passing coverage partition case');
       files.push(file.name);
-      cases.push(
-        ...file.assertionResults.map((a) => ({
-          file: file.name,
-          name: [...a.ancestorTitles, a.title].join(' > '),
-        }))
-      );
+      // The identity check above binds each skip to collection. The TAP guard checks the
+      // existing file-bound declarations in both the shard run and the merged blob output.
+      cases.push(...executionCases([file]));
     }
   }
   if (
@@ -283,6 +308,16 @@ export function mergeCoveredSuite(
   };
 }
 
+/** Project the executed Vitest JSON hierarchy, retaining skips for the same identity comparison. */
+function executionCases(files) {
+  return files.flatMap((file) =>
+    file.assertionResults.map((result) => ({
+      file: file.name,
+      name: [...result.ancestorTitles, result.title].join(' > '),
+      ...(result.status === 'skipped' ? { skipped: true } : {}),
+    }))
+  );
+}
 /** Compare collected case and file cardinality with the actual JSON reporter, including duplicate names. */
 export function verifyExecutionInventory(expected, report) {
   if (report?.success !== true || !Array.isArray(report.testResults))
@@ -292,13 +327,7 @@ export function verifyExecutionInventory(expected, report) {
   if (JSON.stringify([...files].sort()) !== JSON.stringify(expectedFiles))
     throw Error('Test Strategy: a collected file did not execute exactly once');
   if (expected.every((c) => c.name === undefined)) return files.length;
-  const executed = report.testResults.flatMap((r) =>
-    r.assertionResults.map((a) => ({
-      file: r.name,
-      name: [...a.ancestorTitles, a.title].join(' > '),
-    }))
-  );
-  return compareInventory(expected, executed);
+  return compareInventory(expected, executionCases(report.testResults));
 }
 /** Run distinct package tests under the same failure and skip admission as coverage and root suites. */
 export function packageSuite(owner, { root = process.cwd(), run = guardedExecution } = {}) {
@@ -478,7 +507,9 @@ export function releaseTests({ root = process.cwd(), inventoryOnly = false } = {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const args = process.argv.slice(2);
-    if (args.length === 1 && args[0] === '--root-node') rootNodeSuite();
+    if (args[0] === '--collect-cases')
+      console.log(JSON.stringify(await collectCases(args.slice(1))));
+    else if (args.length === 1 && args[0] === '--root-node') rootNodeSuite();
     else if (args.length === 1 && args[0] === '--node-inventory')
       console.log(JSON.stringify(rootNodeInventory()));
     else if (!args.length || (args.length === 1 && args[0] === '--inventory-only'))
