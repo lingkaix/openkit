@@ -68,7 +68,9 @@ import { listSqliteAuditEvents, listWorkspaceAuditEvents } from '../audit-events
 import { createOpenKitAccessTokenRecord, revokeOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import {
+  type AdmitNanoHostTransportSessionInput,
   createNanoHostTransportSessionAuthority,
+  type NanoHostTransportPhysicalConnectionCloseResult,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import { currentWorkerLineageWorkspaceAuthority } from '../auth/operation-authorizer.js';
@@ -3571,7 +3573,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -3642,7 +3644,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Test peer has no port.');
   const clients: ReturnType<typeof connectHttp2>[] = [];
-  const admitPeer = async (current: Pick<typeof target, 'identityId' | 'connectionGeneration'>) => {
+  const admitPeer = async (
+    current: Pick<typeof target, 'identityId' | 'connectionGeneration'>,
+    onClose?: AdmitNanoHostTransportSessionInput['onClose'],
+  ) => {
     connected = Promise.withResolvers<object>();
     const client = connectHttp2(`http://127.0.0.1:${address.port}`);
     clients.push(client);
@@ -3652,11 +3657,11 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     stream.end();
     const connection = await connected.promise;
     await ended;
-    authority.admit({ identityId: current.identityId, connectionGeneration: current.connectionGeneration, physicalConnection: connection });
+    authority.admit({ identityId: current.identityId, connectionGeneration: current.connectionGeneration, physicalConnection: connection, ...(onClose && { onClose }) });
     return connection;
   };
-  const connectPeer = async (current: typeof target) => {
-    const connection = await admitPeer(current);
+  const connectPeer = async (current: typeof target, onClose?: AdmitNanoHostTransportSessionInput['onClose']) => {
+    const connection = await admitPeer(current, onClose);
     await dispatch.readiness(connection, factoryLoginProviderReadiness(current.physicalEpoch), admittedReadinessTarget({ ...current, coreDb }));
     return connection;
   };
@@ -3675,8 +3680,20 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   }
   const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
   try {
-    let physical = await connectPeer(target);
-    if (scenario === 'retiring readiness retry' || scenario === 'prepared retiring readiness') {
+    const lateClose = scenario === 'late close then readiness retry' || scenario === 'late close then prepared readiness' || scenario === 'lower generation close';
+    const replayAcknowledgement = scenario === 'lower generation acknowledgement';
+    const delayClose = lateClose || replayAcknowledgement;
+    const closing = vi.fn(async (closed: NanoHostTransportPhysicalConnectionCloseResult) => {
+      if (closed.closedGeneration === null) throw new Error('The old connection has no close generation.');
+      const { transitionAdmittedNanoHostRuntimeTarget } = await import('../storage/nanohost-transport-owner.js');
+      return transitionAdmittedNanoHostRuntimeTarget(currentAdmittedTestNanoHostStorage(coreDb)!, {
+        kind: 'close', targetId: target.targetId, closedGeneration: closed.closedGeneration,
+        authoritativeGeneration: closed.authoritativeGeneration, observedAt: new Date().toISOString(),
+      });
+    });
+    let physical = await connectPeer(target, delayClose ? async (closed) => { await closing(closed); } : undefined);
+    if (delayClose || scenario === 'retiring readiness retry' || scenario === 'prepared retiring readiness' ||
+        scenario === 'lower generation readiness') {
       const { transitionAdmittedNanoHostRuntimeTarget } = await import('../storage/nanohost-transport-owner.js');
       const storage = currentAdmittedTestNanoHostStorage(coreDb)!;
       const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
@@ -3684,7 +3701,20 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         kind: 'allocate' as const, targetId: target.targetId, identityId: target.identityId,
         deploymentId: target.deploymentId, observedAt: new Date().toISOString(),
       });
-      await authority.closePhysicalConnection(physical);
+      const readyInput = (connectionGeneration: number) => ({
+        ...allocate(), kind: 'ready' as const, connectionGeneration, physicalEpoch: target.physicalEpoch,
+        ready: true, freshEmpty: true, predecessorFenced: true,
+      });
+      const olderReady = scenario === 'lower generation readiness'
+        ? await owner.prepareRuntimeTarget(readyInput(target.connectionGeneration), randomUUID())
+        : null;
+      const predecessor = physical;
+      if (delayClose) {
+        const { fenceNanoHostTransportAuthority } = await import('../auth/nanohost-transport-lifecycle.js');
+        await fenceNanoHostTransportAuthority(storage, authority, hostId, new Date().toISOString());
+      } else {
+        await authority.closePhysicalConnection(physical);
+      }
       const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage, allocate());
       if (allocated.state !== 'ready' || !allocated.value) throw new Error('Generation 2 did not allocate.');
       const generation = allocated.value.connectionGeneration;
@@ -3707,10 +3737,22 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       } finally {
         lostAck.mockRestore();
       }
-      const prepared = await owner.prepareRuntimeTarget({
-        ...allocate(), kind: 'ready', connectionGeneration: generation, physicalEpoch: target.physicalEpoch,
-        ready: true, freshEmpty: true, predecessorFenced: true,
-      }, randomUUID());
+      let acknowledgedClose: Parameters<typeof publish>[1] | undefined;
+      if (replayAcknowledgement) {
+        // Capture the real callback occurrence while its result still reports generation 2 as ready.
+        const observed = vi.spyOn(storage.owner, 'transitionRuntimeTarget');
+        try {
+          await authority.closePhysicalConnection(predecessor);
+          await expect(closing.mock.results[0]!.value).resolves.toMatchObject({
+            state: 'ready', value: { ready: true, connectionGeneration: generation },
+          });
+          expect(observed).toHaveBeenCalledTimes(1);
+          acknowledgedClose = observed.mock.calls[0]![1];
+        } finally {
+          observed.mockRestore();
+        }
+      }
+      const prepared = await owner.prepareRuntimeTarget(readyInput(generation), randomUUID());
       if (prepared.state !== 'ready') throw new Error('The competing readiness did not prepare.');
       const hold = {
         deploymentId: target.deploymentId, runtimeTargetId: target.targetId,
@@ -3726,7 +3768,48 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(refusedReservation).toHaveBeenCalledExactlyOnceWith(hold);
       expect(await owner.readPendingEpochRetirement()).toEqual({ state: 'ready', value: hold });
 
-      const acknowledged = scenario === 'retiring readiness retry'
+      const readTargetRow = () => readAdmittedTestNanoHostSettled(coreDb, (sqlite) => sqlite.prepare(
+        'SELECT * FROM nanohost_runtime_targets WHERE target_id = ?',
+      ).get(target.targetId));
+      if (lateClose || olderReady || acknowledgedClose) {
+        const before = await readTargetRow();
+        if (lateClose) {
+          // The standalone close case has no remaining process authority to report.
+          const noAuthority = scenario === 'lower generation close';
+          if (noAuthority) authority.fenceAuthoritative(hostId);
+          await authority.closePhysicalConnection(predecessor);
+          expect(closing).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            closedGeneration: target.connectionGeneration, authoritativeGeneration: noAuthority ? null : generation,
+          }));
+          await expect(closing.mock.results[0]!.value).resolves.toMatchObject({
+            state: 'ready', value: { ready: false, connectionGeneration: generation },
+          });
+        } else if (olderReady) {
+          if (olderReady.state !== 'ready') throw new Error('The prior readiness did not prepare.');
+          await expect(owner.transitionRuntimeTarget(storage.kernel, olderReady.value)).resolves.toEqual({
+            state: 'unavailable', owner: 'nanohost', reason: 'recovery-required',
+          });
+        } else if (acknowledgedClose) {
+          await expect(owner.transitionRuntimeTarget(storage.kernel, acknowledgedClose)).resolves.toEqual({
+            state: 'unavailable', owner: 'nanohost', reason: 'recovery-required',
+          });
+          const { vaultEpochFenceOccurrence } = await import('../storage/nanohost-epoch-invalidation.js');
+          const { storageRequestId } = await import('../storage/storage-owner.js');
+          const older = { ...hold, generation: String(target.connectionGeneration) };
+          const original = await owner.readEpochInvalidation(storageRequestId(vaultEpochFenceOccurrence(older)));
+          if (original.state !== 'ready' || !original.value) throw new Error('The prior intent is missing.');
+          const result = await storage.kernel.inspectNanoHostEpochFence(original.value);
+          if (result.state !== 'ready' || result.value.state !== 'settled' || result.value.receipt.disposition !== 'applied')
+            throw new Error('The prior acknowledgement is missing.');
+          const receipt = result.value.receipt;
+          expect(receipt.intent.expectedGeneration).toBe(older.generation);
+          await expect(owner.settleEpochInvalidation(receipt)).resolves.toMatchObject({ state: 'ready' });
+        }
+        expect(await owner.readPendingEpochRetirement()).toEqual({ state: 'ready', value: hold });
+        expect(await readTargetRow()).toEqual(before);
+      }
+
+      const acknowledged = scenario === 'retiring readiness retry' || scenario === 'late close then readiness retry'
         ? await dispatch.readiness(physical, provider, readinessTarget).then(() => true, () => false)
         : await owner.transitionRuntimeTarget(storage.kernel, prepared.value).then((result) => result.state === 'ready');
       const ready = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => sqlite.prepare(
