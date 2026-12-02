@@ -4846,7 +4846,7 @@ it.each(['sandbox.create', 'sandbox.delete'] as const)(
         restarted.result(f.physical(), kind, { ...result, requestId: reference.requestId })
       ).rejects.toThrow(
         kind === 'sandbox.create'
-          ? /different physical Epoch|no matching original command/
+          ? 'NanoHost Create result has no matching original command.'
           : /different physical Epoch/
       );
       expect(consume).not.toHaveBeenCalled();
