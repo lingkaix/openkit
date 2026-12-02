@@ -539,6 +539,8 @@ it.each(['harness', 'sandbox', 'epoch', 'state'] as const)(
         timestamp,
       });
     const before = tuple(f.db);
+    const originPhysicalEpoch =
+      changed === 'epoch' ? testEntityId('hepoch', 'restore-foreign-epoch') : physicalEpoch;
     await expect(
       claimNanoHostIdleCaptureDrain(
         f.db,
@@ -547,7 +549,7 @@ it.each(['harness', 'sandbox', 'epoch', 'state'] as const)(
           harnessBindingRef:
             changed === 'harness' ? 'other-harness-binding' : 'restore-harness-binding',
           sandboxBindingRef: changed === 'sandbox' ? 'other-sandbox-binding' : sandboxBindingRef,
-          originPhysicalEpoch: changed === 'epoch' ? 'c'.repeat(64) : physicalEpoch,
+          originPhysicalEpoch,
         },
         f.owner.harnessTurnLifecycle
       )
