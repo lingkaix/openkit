@@ -2065,6 +2065,18 @@ mod tests {
         ));
     }
 
+    /// Binds the coordinator to a healthy, authenticated test Gateway for the session lifetime.
+    pub(super) async fn bind_session_fixture_provider(
+        coordinator: &mut crate::epoch_coordinator::EpochCoordinator,
+    ) -> crate::openshell_client::tests::CreateGatewayFixture {
+        let tls = crate::openshell_client::tests::ProviderTlsFixture::new();
+        let gateway = tls.receiver("provider-readiness", None).await;
+        let mut client = tls.provider("default");
+        tls.connect(&mut client, &gateway).await.unwrap();
+        coordinator.fixture_bound_gateway(client);
+        gateway
+    }
+
     /// Returns the exact non-secret execution-host environment projection.
     fn valid_nanohost_environment() -> BTreeMap<String, String> {
         [
@@ -2658,8 +2670,6 @@ mod tests {
     /// Exercises the actual TCP timeout arm and production invalidation export without host effects.
     #[tokio::test]
     async fn tcp_startup_deadline_exports_epoch_creation_failure() {
-        use crate::credential_slots::SlotPairPaths;
-        use crate::nanocore_session::{TlsTrustMaterial, prepare_verified_session_transport};
         use tokio::net::{TcpSocket, TcpStream};
 
         struct FixtureRoot(std::path::PathBuf);
@@ -2685,22 +2695,8 @@ mod tests {
             "fixture must prove a pending TCP connection before paused time starts"
         );
         let url = format!("https://{address}");
-        let inputs = super::NanoHostSessionInputs {
-            rebuild_marker: root.0.join("fence-started"),
-            transport: prepare_verified_session_transport(&url, &TlsTrustMaterial::Platform)
-                .unwrap(),
-            rendezvous_url: url,
-            slot_paths: SlotPairPaths {
-                slot_a_secret: root.0.join("absent-a"),
-                slot_a_companion: root.0.join("absent-a-metadata"),
-                slot_b_secret: root.0.join("absent-b"),
-                slot_b_companion: root.0.join("absent-b-metadata"),
-            },
-            selection_context: super::CredentialSelectionContext {
-                identity_id: "fixture-host".into(),
-                deployment_id: "fixture-deployment".into(),
-            },
-        };
+        std::fs::create_dir_all(&root.0).unwrap();
+        let inputs = loopback_session_inputs(&root.0, &url);
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
         let reports = coordinator.fixture_invalidation_reports(&root.0);
