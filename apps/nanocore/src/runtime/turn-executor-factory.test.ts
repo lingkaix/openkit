@@ -21395,6 +21395,7 @@ describe('createConfiguredTurnExecutor', () => {
     'ordinary admission preserves native proof across eviction or incompatible replacement after restart: %s',
     async (scenario) => {
       const preNaming = scenario.includes('pre-naming');
+      const preNamingRecorded = scenario === 'cross-thread-pre-naming-recorded';
       const ignored = scenario.startsWith('ignored-package');
       const historicalFirst = preNaming || ignored;
       // Scenarios that change the first Turn must establish their own original state.
@@ -22403,13 +22404,14 @@ describe('createConfiguredTurnExecutor', () => {
         const known = scenario.startsWith('known-package');
         if (preNaming || known || ignored) {
           const retained = JSON.parse(initialBytes);
-          if (preNaming)
+          if (preNaming) {
+            // RAW-SQL(pre-0.2-format): Alter the retained AEP file to use pre-0.2 MCP route aliases.
             retained.snapshot.capabilities.routes = [
               'mcp.list_servers',
               'mcp.list_tools',
               'mcp.call_tool',
             ];
-          else if (ignored)
+          } else if (ignored)
             // Current admission plus a rehashed addition is corruption, not historical authority.
             retained.snapshot.control.transcript.artifactsPath = '/retired-transcript-artifacts';
           else
@@ -22684,7 +22686,8 @@ describe('createConfiguredTurnExecutor', () => {
           admitFactoryNativeEnvironment(coreDb, manifests[0]!);
         }
         const second = await entryFor(2, crossThread ? 1 : 0, crossThread ? 1 : 0);
-        const negative = corrupted || scenario.endsWith('pre-naming-live') || known || ignored;
+        const negative =
+          preNamingRecorded || corrupted || scenario.endsWith('pre-naming-live') || known || ignored;
         if (negative) {
           const effectsBefore = [...outside.effects];
           const commandsBefore = [...commands];
@@ -22708,7 +22711,25 @@ describe('createConfiguredTurnExecutor', () => {
               })
             );
           } else {
-            for (const observation of await dispatch(second)) {
+            const observations = await dispatch(second);
+            if (preNamingRecorded) {
+              expect(observations).toContainEqual({
+                status: 'rejected',
+                reason: expect.any(TurnStartValidationError),
+              });
+              expect(observations).toContainEqual({
+                status: 'rejected',
+                reason: expect.objectContaining({
+                  code: 'recovery_required',
+                  status: 409,
+                  message: 'The AgentSession runtime binding changed after scheduler dispatch.',
+                  cause: expect.objectContaining({
+                    message: 'The retained record could not be read.',
+                  }),
+                }),
+              });
+            }
+            for (const observation of observations) {
               if (observation.status === 'rejected')
                 expect(observation.reason).toMatchObject({
                   code: 'recovery_required',
