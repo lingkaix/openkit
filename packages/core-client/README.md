@@ -1,5 +1,7 @@
 # @openkit/core-client
 
+Use `client.operations['nanohost.runtime-target']({})` for the configured NanoHost status with the existing read credentials. A ready response carries a lowercase `hepoch_` UUIDv7; an unready response carries null. BREAKING-020 changes this operation in place; legacy hex epochs are rejected.
+
 SSE preserves bounded `item-preview` events and their exact body selector. Receiving a preview does not fetch its body. Call `client.operations['thread.item-body']` only for an explicit full-body read; source admission is repeated by NanoCore.
 
 

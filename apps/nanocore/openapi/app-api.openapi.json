@@ -175307,7 +175307,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^[a-f0-9]{64}$"
+                "pattern": "^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -175339,7 +175339,31 @@
           "freshEmpty",
           "observedAt"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ready": {
+                "const": true
+              },
+              "physicalEpoch": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ready": {
+                "const": false
+              },
+              "physicalEpoch": {
+                "type": "null"
+              }
+            }
+          }
+        ]
       },
       "nanohost.token-issue.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -183960,5 +183984,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:097a5fae18fc1f6eb449f6a3819b573a6887cde5ba9be9e8f5754c02403963c4"
+  "x-openkit-source-digest": "sha256:aedb5b82331ef308e030aed884ac06fca85b577ac678c29ac434fd923d3653ee"
 }

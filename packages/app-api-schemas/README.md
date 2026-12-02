@@ -1,5 +1,7 @@
 # @openkit/app-api-schemas
 
+The public NanoHost runtime epoch schema projects `entityIdPattern('hepoch')` from Protocol, including its strict end-of-string assertion. Generated OpenAPI and CLI artifacts must retain that assertion so non-JavaScript regex consumers also reject a trailing newline. The repository-level public-pattern regression checks the generated contract with raw PCRE2 as well as the JavaScript owner and schema.
+
 Notification read schemas recognize the durable `security-notice` source reference. This structural tag grants no send or answer authority; current recipient, source, audience and channel admission remain with NanoCore.
 
 `vault.binding-deliver` returns the existing realized-protection receipt for a file binding or the existing `WorkspaceVaultInjectionReceipt` for completed access-only delivery. Both results contain metadata only. Token delivery does not claim file protection, and this response projection supplies no native readiness, credential authority or Thread activation proof.
@@ -49,7 +51,7 @@ Notebook edits, Proposal previews and history/diff paths use `@sources/<source-i
 
 Catalog operation definitions expose immutable Skill version metadata, exact content reads, inventory comparison, removal and reference-gated purge. Version and candidate projections retain producer, source and decision lineage. Default selection and candidate decisions name the expected current digest; pin updates name the expected prior pin. Own-candidate withdrawal uses `workspace.write`, while configuration decisions retain `workspace.configure`. See the [Skill owner](../../docs/specs/20260711-skill_catalog_versioning_pinning.md).
 
-`NanoHostRuntimeTargetStatusResponseSchema` requires `physicalEpoch` as the exact stored 64-character lowercase hexadecimal witness or `null` when no current witness is proved. The configured server-admin `nanohost.runtime-target` read is a stored authenticated observation, not a live host probe; omitted witnesses are invalid. The existing RuntimeTarget owner clears its witness with readiness on connection or authority loss and restart.
+BREAKING-020 changes `nanohost.runtime-target` and `NanoHostRuntimeTargetStatusResponseSchema` in place: ready rows carry their original canonical `hepoch_` UUIDv7 and unready rows carry null. The schema rejects legacy hex epochs, wrong kinds or UUID versions, and null on a ready result. The configured target key selects the row; the response carries its Core-issued Host identity. This is a stored authenticated observation, not a live host probe. No old-reader fallback, rehash, or ready-value masking is permitted.
 
 `src/caller.ts` and `src/caller-operations.ts` define the non-secret `caller.read` identity and optional owned-Workspace count observation. Workspace list/read projections share the actual owner, membership status and current access cause. Missing membership revision remains null when administration grants access; these response projections do not change durable Workspace records or authorization. The [caller owner](../../docs/specs/20260910-agent_operator_skill.md#current-caller-and-retained-work-read) defines the bounded first response.
 

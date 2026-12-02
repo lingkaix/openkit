@@ -1,1 +1,2 @@
 # Draft of ### Breaking operation changes; copied into release-notes/v0.2.0.md at publishing commit C (R1)
+- `nanohost.runtime-target` `sha256:538ff5f1e60d81e991bd363a0a64aac1bbc7687ba6f0ec4f23a28eb5592ff9d2` → `sha256:2977f0b3892b2ea4fbb59ed7dd17cd30fc2d4ce8f90ee84ef933fe2055af54f6` — Return the stored canonical hepoch UUIDv7 when ready and null when unready. Reject legacy digests and trailing characters.

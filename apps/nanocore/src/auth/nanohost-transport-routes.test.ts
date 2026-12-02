@@ -16,6 +16,7 @@ import {
   ADMINISTRATION_OPERATION_DEFINITIONS,
   operationMcpEligible,
 } from '@openkit/app-api-schemas';
+import { isEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createCoreClient } from '../../../../packages/core-client/src/index.js';
@@ -28,6 +29,7 @@ import type {
   RecordNanoHostRuntimeTargetConnectionCloseInput,
   UpsertNanoHostRuntimeTargetInput,
 } from '../runtime/nanohost-runtime-target.js';
+import * as runtimeTargetOperations from '../runtime/nanohost-runtime-target.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target.js';
 import { mutateNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
@@ -36,6 +38,7 @@ import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -372,7 +375,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         predecessorFenced: true,
         ready: true,
         freshEmpty: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         observedAt: '2026-08-15T01:02:03.000Z',
       });
 
@@ -405,14 +408,14 @@ describe('NanoHost transport App API safe-sink routes', () => {
         predecessorFenced: true,
         ready: true,
         freshEmpty: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         observedAt: '2026-08-15T01:02:03.000Z',
       });
 
       for (const mismatch of [
         {
-          column: 'identity_id',
-          name: 'identity-mismatch',
+          column: 'target_id',
+          name: 'target-key-mismatch',
           value: 'integration_nanohost_stale',
         },
         {
@@ -452,7 +455,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         nativeFixtures
           .get(coreDb)!
           .sqlite.prepare(`UPDATE nanohost_runtime_targets SET ${mismatch.column} = ?`)
-          .run(mismatch.column === 'identity_id' ? config.identityId : config.deploymentId);
+          .run(mismatch.column === 'target_id' ? config.identityId : config.deploymentId);
       }
     } finally {
       await shutdownControlStoreWorkerClient();
@@ -641,7 +644,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           predecessorFenced: true,
           ready: true,
           freshEmpty: true,
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         });
         const target = () =>
           getNanoHostRuntimeTarget(
@@ -2312,6 +2315,108 @@ async function administrationFixture(acceptingProductWork = true) {
 }
 
 describe('definition-derived deployment administration cutover', () => {
+  it('C1.2 reads the admitted Host epoch only after the held ACK on HTTP and MCP', async () => {
+    const createImplementations = nanoHostOperations.createNanoHostOperationImplementations;
+    let ack = Promise.withResolvers<void>();
+    let queued = Promise.withResolvers<void>();
+    let held = false;
+    const factory = vi
+      .spyOn(nanoHostOperations, 'createNanoHostOperationImplementations')
+      .mockImplementation((options) =>
+        createImplementations({
+          ...options,
+          async afterNanoHostTransportAcknowledgement(read) {
+            if (!held) return read();
+            const pendingAck = ack.promise;
+            queued.resolve();
+            await pendingAck;
+            return read();
+          },
+        })
+      );
+    const read = vi.spyOn(runtimeTargetOperations, 'readConfiguredNanoHostRuntimeTargetStatus');
+    let fixture: Awaited<ReturnType<typeof administrationFixture>> | undefined;
+    try {
+      fixture = await administrationFixture();
+      const f = fixture;
+      const enrolled = await f.client.operations['nanohost.enroll']({
+        targetSlot: 'A',
+        expiresAt: '2999-01-01T00:00:00.000Z',
+      });
+      expect(isEntityId('host', enrolled.identityId)).toBe(true);
+      expect(enrolled.identityId).not.toBe(f.config.identityId);
+      const identity = {
+        targetId: f.config.identityId,
+        identityId: enrolled.identityId,
+        deploymentId: f.config.deploymentId,
+      };
+      const allocated = await transitionAdmittedNanoHostRuntimeTarget(f.nanoHostStorage.value, {
+        kind: 'allocate',
+        ...identity,
+        observedAt: '2026-10-03T00:00:00.000Z',
+      });
+      if (allocated.state !== 'ready' || !allocated.value)
+        throw Error('Admitted allocation unavailable');
+      const epoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
+      const published = await transitionAdmittedNanoHostRuntimeTarget(f.nanoHostStorage.value, {
+        kind: 'ready',
+        ...identity,
+        connectionGeneration: allocated.value.connectionGeneration,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch,
+        observedAt: '2026-10-03T00:00:01.000Z',
+      });
+      expect(published.state).toBe('ready');
+      held = true;
+      read.mockClear();
+      const pending = f.app.request(
+        ...operationRequest('nanohost.runtime-target', {}, { headers: f.headers })
+      );
+      await queued.promise;
+      expect(read).not.toHaveBeenCalled();
+      ack.resolve();
+      const response = await pending;
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({
+        identityId: enrolled.identityId,
+        deploymentId: f.config.deploymentId,
+        connectionGeneration: allocated.value.connectionGeneration,
+        ready: true,
+        physicalEpoch: epoch,
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+      ack = Promise.withResolvers<void>();
+      queued = Promise.withResolvers<void>();
+      read.mockClear();
+      const mcp = f.mcp('openkit_read', { operation: 'nanohost.runtime-target', input: {} });
+      await queued.promise;
+      expect(read).not.toHaveBeenCalled();
+      ack.resolve();
+      await expect(mcp).resolves.toMatchObject({ isError: false, result: body });
+      expect(read).toHaveBeenCalledTimes(1);
+      const invalid = await f.app.request(
+        ...operationRequest(
+          'nanohost.runtime-target',
+          { identityId: f.config.identityId },
+          { headers: f.headers }
+        )
+      );
+      expect(invalid.status).toBe(400);
+      expect((await f.app.request(...operationRequest('nanohost.runtime-target', {}))).status).toBe(
+        401
+      );
+    } finally {
+      ack.resolve();
+      read.mockRestore();
+      factory.mockRestore();
+      await shutdownControlStoreWorkerClient();
+      fixture?.coreDb.sqlite.close();
+    }
+  });
+
   it('serves an honest unready RuntimeTarget after the delayed restart admission ACK', async () => {
     const ack = Promise.withResolvers<void>();
     const queued = Promise.withResolvers<AbortSignal | undefined>();
@@ -2366,7 +2471,7 @@ describe('definition-derived deployment administration cutover', () => {
         predecessorFenced: true,
         ready: true,
         freshEmpty: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
         observedAt: '2026-10-03T00:00:01.000Z',
       });
       const successor = await allocateFixtureTarget(f.coreDb, {
@@ -2420,7 +2525,7 @@ describe('definition-derived deployment administration cutover', () => {
     async (loss) => {
       const f = await administrationFixture();
       try {
-        const physicalEpoch = '0123456789abcdef'.repeat(4);
+        const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-0123456789ab';
         insertActiveNanoHostIdentity(f.coreDb, f.config.identityId, f.config.deploymentId);
         const transport = await createNanoHostTransportTokenRecord(
           nativeFixtures.get(f.coreDb)!.storage.value,
@@ -2588,7 +2693,7 @@ describe('definition-derived deployment administration cutover', () => {
   it('refuses caller-selected RuntimeTarget input and non-administrator reads without exposing a stored Epoch', async () => {
     const f = await administrationFixture();
     try {
-      const physicalEpoch = 'fedcba9876543210'.repeat(4);
+      const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-fedcba987654';
       const identity = {
         targetId: f.config.identityId,
         identityId: f.config.identityId,

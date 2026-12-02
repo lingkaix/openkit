@@ -5,6 +5,7 @@ import {
   ActivateWorkerEnvironmentRequestSchema,
   ActivateWorkerEnvironmentResponseSchema,
   AppUpdatePreflightResponseSchema,
+  NanoHostRuntimeTargetStatusResponseSchema,
   PrepareWorkerEnvironmentResponseSchema,
   WorkerEnvironmentPrepareInputSchema,
 } from '@openkit/app-api-schemas';
@@ -215,7 +216,9 @@ export async function updateWorkerEnvironment(target, params, evidenceDir, io) {
     );
     const selection = releaseSelection(p);
     requireFact(
-      /^[a-f0-9]{64}$/.test(p.previousPhysicalEpoch ?? '') &&
+      NanoHostRuntimeTargetStatusResponseSchema.shape.physicalEpoch
+        .unwrap()
+        .safeParse(p.previousPhysicalEpoch).success &&
         typeof p.nanoHostReplacementReference === 'string' &&
         p.nanoHostReplacementReference.length > 0 &&
         p.nanoHostReplacementReference.length <= 128 &&

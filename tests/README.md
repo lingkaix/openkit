@@ -6,6 +6,9 @@ Package and app unit, contract, integration, and browser tests remain with their
 
 ## Layout
 
+- `nanohost-runtime-target-stability.test.mjs` checks the original operation, its recorded digest transition, the actual registry, and refusal of legacy hex epochs. `openkit-skill-interface.test.mjs` runs the current projection in a depth-one checkout. The full-history gate owns historical validation.
+- `nanohost-public-epoch-pattern.test.mjs` checks the generated pattern with raw PCRE2 on Linux and checks the shared runtime predicate in JavaScript. Build App API schemas and Protocol before running it.
+
 - `check-commit-msg.test.mjs` checks the commit-message command and its metadata-only mode with in-memory fixtures.
 - `biome-check.test.mjs` checks the repository Biome guard, including zero-file refusal, colored checked-file summaries, per-channel complete lines and split CRLF summaries, byte-for-byte long-line forwarding on either channel under a 64 MiB old-space cap, streamed large output, live progress, signal termination, and pinned Biome scope behavior in a checkout beneath `temp` with checkout-local temporary evidence excluded.
 - `ci-shard-run.test.mjs` executes the shard evidence wrapper in temporary workspaces. It checks unchanged uninstrumented execution, preserved command output and exit status, explicit incomplete/completed/failed states, an unwritable evidence directory, a short marker write, a 64-byte file write that still exits 153, fixed disk-log labels with an unreadable private name omitted, periodic byte and inode samples, and inherited worker settings.

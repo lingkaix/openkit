@@ -3,7 +3,7 @@ import { test } from 'node:test';
 
 const target = 'https://staging.example.invalid';
 const machineIdentityDigest = '1'.repeat(64);
-const physicalEpoch = '2'.repeat(64);
+const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-222222222222';
 const effectiveStateDigest = '3'.repeat(64);
 const bootId = '11111111-1111-4111-8111-111111111111';
 const archiveAttribution = {
@@ -157,7 +157,7 @@ for (const stage of ['before', 'after']) {
     ['identityId', 'another-nanohost'],
     ['deploymentId', 'dep_0190f4c8-0000-7000-8000-000000000002'],
     ['connectionGeneration', 9],
-    ['physicalEpoch', '8'.repeat(64)],
+    ['physicalEpoch', 'hepoch_019af584-8888-7abc-8123-888888888888'],
     ['ready', false],
     ['freshEmpty', false],
     ['predecessorFenced', false],
@@ -202,7 +202,7 @@ for (const [name, change] of [
   [
     'different Epoch',
     (body) => {
-      body.physicalEpoch = '8'.repeat(64);
+      body.physicalEpoch = 'hepoch_019af584-8888-7abc-8123-888888888888';
     },
   ],
   [
