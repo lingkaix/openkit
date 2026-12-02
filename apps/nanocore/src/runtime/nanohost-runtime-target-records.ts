@@ -10,10 +10,13 @@ import {
   type ControlRuntimeTargetInput,
   RuntimeTargetRefusal,
 } from '../storage/runtime-target-codecs.js';
+import {
+  isNanoHostPhysicalEpoch,
+  isStoredNanoHostPhysicalEpoch,
+  matchesNanoHostPhysicalEpoch,
+} from './nanohost-physical-epoch.js';
 
-/** Canonical Host runtime identity; connection generations and old digests are not epochs. */
-const hostEpochPattern =
-  /^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+export { isNanoHostPhysicalEpoch, isStoredNanoHostPhysicalEpoch, matchesNanoHostPhysicalEpoch };
 
 /** Expected cleanup exclusion while the matching target lacks fresh replacement Epoch proof. */
 export class NanoHostCleanupFencePendingError extends Error {
@@ -509,7 +512,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
     );
   }
   if (
-    (row.ready === 1 && (!row.physical_epoch || !hostEpochPattern.test(row.physical_epoch))) ||
+    (row.ready === 1 && !isNanoHostPhysicalEpoch(row.physical_epoch)) ||
     (row.ready === 0 && row.physical_epoch !== null)
   ) {
     throw new RuntimeTargetRefusal(
@@ -532,14 +535,16 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
 
 /** Validates one live physical Epoch witness and rejects the reserved cutover marker. */
 export function requireNanoHostPhysicalEpoch(value: string): string {
-  if (!hostEpochPattern.test(value)) {
+  if (!isNanoHostPhysicalEpoch(value)) {
     throw new RuntimeTargetRefusal('NanoHost physical Epoch witness is invalid.');
   }
   return value;
 }
 
-/** Validates one immutable live origin or the sole cold-cutover provenance marker. */
+/** Validates one immutable origin without promoting it to live evidence. */
 export function requireStoredNanoHostPhysicalEpoch(value: string): string {
-  if (value === 'pre-witness') return value;
-  return requireNanoHostPhysicalEpoch(value);
+  if (!isStoredNanoHostPhysicalEpoch(value)) {
+    throw new RuntimeTargetRefusal('NanoHost physical Epoch witness is invalid.');
+  }
+  return value;
 }

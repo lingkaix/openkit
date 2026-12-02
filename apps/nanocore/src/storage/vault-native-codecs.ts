@@ -15,6 +15,7 @@ import {
   readRetainedV1,
 } from '@openkit/protocol';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
+import { NanoHostPhysicalEpochSchema } from '../runtime/nanohost-physical-epoch.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';
 import type {
@@ -1554,6 +1555,11 @@ export const VaultEpochPlacementSchema = z.strictObject({
 
 export type VaultEpochPlacement = z.infer<typeof VaultEpochPlacementSchema>;
 
+/** Live physical placement for new writer delegation; retained rows keep VaultEpochPlacementSchema. */
+const liveVaultEpochPlacementSchema = VaultEpochPlacementSchema.extend({
+  physicalEpoch: NanoHostPhysicalEpochSchema,
+});
+
 export const NanoHostEpochInvalidationSchema = z.strictObject({
   deploymentId: VaultEpochPlacementSchema.shape.deploymentId,
   sourceOwner: z.literal('nanohost'),
@@ -2050,7 +2056,7 @@ export const HarnessLoginContextSchema = z
     leaseId: z.string().min(1).max(512),
     turnSequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
     runtimeTargetId: z.string().min(1).max(512),
-    physicalEpoch: z.string().refine((value): boolean => isEntityId('hepoch', value)),
+    physicalEpoch: NanoHostPhysicalEpochSchema,
     connectionGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   })
   .strict();
@@ -2082,7 +2088,7 @@ export const HarnessLoginRemovalSchema = z
     agentSessionRuntimeBindingId: z.string().min(1).max(512),
     harnessInstanceId: z.string().min(1).max(512),
     runtimeTargetId: z.string().min(1).max(512),
-    physicalEpoch: z.string().refine((value): boolean => isEntityId('hepoch', value)),
+    physicalEpoch: NanoHostPhysicalEpochSchema,
     connectionGeneration: z.number().int().positive().safe(),
     deadline: z.iso.datetime({ precision: 3 }),
     operationId: z.string().regex(/^[0-9a-f]{64}$/),
@@ -2247,7 +2253,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
           receiptId: z.string().min(1),
           expectedVersion: z.number().int().positive().safe(),
           expectedGeneration: z.number().int().nonnegative().safe(),
-          placement: VaultEpochPlacementSchema.optional(),
+          placement: liveVaultEpochPlacementSchema.optional(),
           // Core supplies this only for the same delivery refused before dispatch.
           neverSent: z
             .object({ receiptId: z.string().min(1) })

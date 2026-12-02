@@ -1,6 +1,5 @@
 import { scheduler } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { isEntityId } from '@openkit/protocol';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
 import type { CoreDb } from '../storage/db.js';
@@ -29,6 +28,7 @@ import {
   matchConsumedNanoHostDelete,
   readOriginalNanoHostDeleteAddress,
 } from './nanohost-harness-records.js';
+import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
@@ -249,7 +249,7 @@ export class ExecutionReconciler {
       target.ready &&
       target.freshEmpty &&
       target.physicalEpoch &&
-      isEntityId('hepoch', target.physicalEpoch) &&
+      isNanoHostPhysicalEpoch(target.physicalEpoch) &&
       target.physicalEpoch !== session.originPhysicalEpoch;
     if (residentBinding !== undefined && (deleted || absent)) {
       const resident = nanoHost.readResident(residentBinding);
@@ -357,7 +357,7 @@ export class ExecutionReconciler {
       !target.freshEmpty ||
       target.deploymentId !== session.deploymentId ||
       !target.physicalEpoch ||
-      !isEntityId('hepoch', target.physicalEpoch)
+      !isNanoHostPhysicalEpoch(target.physicalEpoch)
     )
       throw new NanoHostCleanupFencePendingError();
     if (target.physicalEpoch !== session.originPhysicalEpoch)

@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
-import { isEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import {
   mutateNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -116,7 +116,7 @@ export function readProvedNanoHostPredecessorEpoch(sqlite: Database.Database, ta
     row.deploymentId !== successor.deploymentId ||
     row.generation !== successor.connectionGeneration ||
     row.physicalEpoch !== successor.physicalEpoch ||
-    !isEntityId('hepoch', row.physicalEpoch) ||
+    !isNanoHostPhysicalEpoch(row.physicalEpoch) ||
     row.physicalEpoch === fence.placement.physicalEpoch ||
     fence.placement.deploymentId !== row.deploymentId ||
     fence.placement.runtimeTargetId !== row.targetId ||

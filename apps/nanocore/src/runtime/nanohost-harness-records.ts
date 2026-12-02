@@ -69,6 +69,10 @@ import {
 } from './nanohost-compatibility.js';
 import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
+  isNanoHostPhysicalEpoch,
+  matchesNanoHostPhysicalEpoch,
+} from './nanohost-physical-epoch.js';
+import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
 } from './nanohost-runtime-target-records.js';
@@ -193,7 +197,7 @@ export function requireReleasedLoginPredecessor(
     physical.sandboxKey !== nanoHostSandboxCompatibilityKey(successor) ||
     physical.harnessKey !== nanoHostHarnessCompatibilityKey(successor) ||
     physical.runtimeTargetId !== context.runtimeTargetId ||
-    physical.originPhysicalEpoch !== context.physicalEpoch
+    !matchesNanoHostPhysicalEpoch(physical.originPhysicalEpoch, context.physicalEpoch)
   )
     refuse();
   const storage = getWorkerStorageBinding(native, { storageRef: retained.storageRef });
@@ -324,8 +328,8 @@ export function requireReleasedLoginPredecessor(
       !oldTarget.predecessorFenced ||
       !oldTarget.freshEmpty ||
       !oldTarget.physicalEpoch ||
-      !isEntityId('hepoch', oldTarget.physicalEpoch) ||
-      !isEntityId('hepoch', domain.originPhysicalEpoch)
+      !isNanoHostPhysicalEpoch(oldTarget.physicalEpoch) ||
+      !isNanoHostPhysicalEpoch(domain.originPhysicalEpoch)
     )
       refuse();
     if (
@@ -629,7 +633,7 @@ export function createNanoHostHarnessRuntime(
   if (!/^sha256:[0-9a-f]{64}$/.test(input.imageDigest)) {
     throw new Error('NanoHost image digest is invalid.');
   }
-  if (!isEntityId('hepoch', input.originPhysicalEpoch)) {
+  if (!isNanoHostPhysicalEpoch(input.originPhysicalEpoch)) {
     throw new Error('NanoHost Sandbox physical Epoch origin is invalid.');
   }
   if (
@@ -3093,7 +3097,7 @@ export function readNanoHostRecoveredHarnessClose(
     !target.freshEmpty ||
     !target.predecessorFenced ||
     !target.physicalEpoch ||
-    !isEntityId('hepoch', target.physicalEpoch)
+    !isNanoHostPhysicalEpoch(target.physicalEpoch)
   )
     return null;
   const command = requireHarnessCloseCommand(harness);

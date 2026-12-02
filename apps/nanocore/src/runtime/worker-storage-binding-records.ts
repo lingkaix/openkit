@@ -14,6 +14,7 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { presentControlFacts } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
+import { NanoHostPhysicalEpochSchema } from './nanohost-physical-epoch.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 
 type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
@@ -369,7 +370,7 @@ export const WorkerStoragePlacementInputSchema = z
         identityId: placementIdentity,
         deploymentId: placementIdentity,
         connectionGeneration: placementRevision.positive(),
-        originHostEpochId: z.string().regex(entityIdPattern('hepoch')),
+        originHostEpochId: NanoHostPhysicalEpochSchema,
       })
       .strict(),
     createAttemptId: z.string().regex(entityIdPattern('attempt')),
@@ -400,7 +401,7 @@ export const WorkerStoragePlacementRecordSchema = z.object({
   schemaVersion: z.literal(1),
   sandboxRuntimeId: z.string().regex(entityIdPattern('sbxi')),
   runtimeTargetId: placementIdentity,
-  originHostEpochId: z.string().regex(entityIdPattern('hepoch')),
+  originHostEpochId: NanoHostPhysicalEpochSchema,
   storageRef: z.string().regex(entityIdPattern('wst')),
   writerGeneration: placementRevision.positive(),
   providerGatewayRef: placementIdentity,

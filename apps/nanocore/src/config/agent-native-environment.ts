@@ -17,6 +17,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { FsStore } from '../lib/store.js';
+import { matchesNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
 import {
   type NanoHostEnvironmentRead,
   resolvePublicNativeEnvironment,
@@ -121,8 +122,7 @@ export function createAgentNativeEnvironmentService(input: {
           row.harnessState !== 'open' ||
           row.sandboxState !== 'open' ||
           row.targetReady !== 1 ||
-          !row.originEpoch ||
-          row.physicalEpoch !== row.originEpoch
+          !matchesNanoHostPhysicalEpoch(row.physicalEpoch, row.originEpoch)
             ? ('unknown' as const)
             : row.applied === 1
               ? ('acknowledged' as const)

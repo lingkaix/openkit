@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { expect, it, vi } from 'vitest';
 import {
@@ -130,7 +130,7 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
     const placement = {
       deploymentId: readDataRootLayoutMarker(root).deploymentId,
       runtimeTargetId: 'original-target',
-      physicalEpoch: 'original-physical-epoch',
+      physicalEpoch: 'hepoch_00000000-0000-7000-8000-000000000001',
       generation: 'original-connection-generation',
     };
     const createReference = () => {
@@ -248,7 +248,7 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
       reserve(successor, 'disjoint-writer', {
         ...placement,
         generation: 'new-generation',
-        physicalEpoch: 'new-physical-epoch',
+        physicalEpoch: 'hepoch_00000000-0000-7000-8000-000000000002',
       })
     ).not.toThrow();
     abandon(abandoned, 'abandoned-holder');
@@ -292,6 +292,96 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
     expect(
       db.sqlite.prepare('SELECT count(*) FROM scheduler_execution_attempts').pluck().get()
     ).toBe(0);
+  } finally {
+    db.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('rejects non-canonical delegate placements and holds epoch census on unresolved retained holders', () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-vault-epoch-hold-'));
+  const db = openCoreDb(root);
+  try {
+    applyMigrations(db);
+    const deploymentId = readDataRootLayoutMarker(root).deploymentId;
+    const liveEpoch = 'hepoch_00000000-0000-7000-8000-000000000001';
+    const digest = 'a'.repeat(64);
+    const placement = {
+      deploymentId,
+      runtimeTargetId: 'original-target',
+      physicalEpoch: liveEpoch,
+      generation: '1',
+    };
+    const referenceId = allocateEntityId('vault');
+    db.sqlite.transaction(() =>
+      applyControlVault(db, {
+        kind: 'reference-create',
+        record: {
+          referenceId,
+          ownerScope: 'server',
+          displayName: 'Unresolved epoch fixture',
+          secretKind: 'provider-api-key',
+          backendKind: 'encrypted-file',
+        },
+      })
+    )();
+
+    for (const invalid of ['pre-witness', digest] as const) {
+      expect(() =>
+        db.sqlite.transaction(() =>
+          applyControlVault(db, {
+            kind: 'reference-writer',
+            record: {
+              action: 'delegate',
+              referenceId,
+              receiptId: `bad-${invalid.slice(0, 8)}`,
+              expectedVersion: 1,
+              expectedGeneration: 0,
+              placement: { ...placement, physicalEpoch: invalid },
+            },
+          })
+        )()
+      ).toThrow();
+      expect(
+        db.sqlite.transaction(() =>
+          reserveVaultEpochFenceInDb(db, { ...placement, physicalEpoch: invalid }, true, () => true)
+        )()
+      ).toEqual({ state: 'conflict' });
+    }
+
+    const seedRetainedWriter = (physicalEpoch: string, state: 'pending' | 'active' | 'fenced') => {
+      db.sqlite
+        .prepare('UPDATE vault_references SET credential_writer_json=? WHERE reference_id=?')
+        .run(
+          JSON.stringify(
+            writeRetainedV1({
+              generation: 1,
+              mode: 'gateway',
+              holder: 'retained-holder',
+              placement: { ...placement, physicalEpoch },
+              state,
+            })
+          ),
+          referenceId
+        );
+    };
+
+    for (const invalid of ['pre-witness', digest] as const) {
+      for (const state of ['pending', 'active'] as const) {
+        seedRetainedWriter(invalid, state);
+        expect(
+          db.sqlite.transaction(() =>
+            reserveVaultEpochFenceInDb(db, placement, true, () => true)
+          )(),
+          `${invalid}:${state}`
+        ).toEqual({ state: 'unknown' });
+      }
+    }
+
+    seedRetainedWriter('pre-witness', 'fenced');
+    expect(
+      db.sqlite.transaction(() => reserveVaultEpochFenceInDb(db, placement, true, () => true))()
+    ).toMatchObject({ state: 'settled', receipt: { target: { holderReceiptIds: [] } } });
   } finally {
     db.sqlite.close();
     rmSync(root, { recursive: true, force: true });

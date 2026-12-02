@@ -1,5 +1,4 @@
 import { isDeepStrictEqual } from 'node:util';
-import { isEntityId } from '@openkit/protocol';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
@@ -16,6 +15,7 @@ import {
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
 } from '../runtime/nanohost-harness-records.js';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from '../runtime/worker-governance-backend.js';
@@ -797,7 +797,7 @@ export function bindBootNanoHostAttemptRecovery(
                 !target.freshEmpty ||
                 !target.predecessorFenced ||
                 !target.physicalEpoch ||
-                !isEntityId('hepoch', target.physicalEpoch) ||
+                !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
                 target.deploymentId !== session.deploymentId ||
                 Number(lease.grant.generation) > target.connectionGeneration ||
                 (Number(lease.grant.generation) === target.connectionGeneration &&
