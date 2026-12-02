@@ -6553,13 +6553,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
         },
         owner.releaseIdleSandboxStorage
       );
-      // A prior explicit handoff supplied a slot that differs from the Thread's generated default.
-      await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
-        sqlite
-          .prepare('UPDATE worker_storage_contributors SET work_slot_ref = ? WHERE storage_ref = ?')
-          .run('slot-exact', binding.storageRef);
-      });
-      const retainedStorage = { storageRef: binding.storageRef, workSlotRef: 'slot-exact' };
+      // t-release-min must publish the prior explicit handoff before this fixture can use its retired slot.
+      const contributor = binding.contributors.find(({ workSlotRef }) => workSlotRef === 'slot-exact');
+      if (!contributor) throw new Error('The retired nondefault Work Slot has no writer-backed fixture.');
+      const retainedStorage = { storageRef: binding.storageRef, workSlotRef: contributor.workSlotRef };
       await store.createAgentSession({
         id: testEntityId('as', 'as_retained_proof'),
         agentId: 'agent_codex_host',

@@ -21,13 +21,20 @@ import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
+import {
+  admitTestNativeEnvironment,
+  recordTestNativeRuntimeTarget,
+} from '../test-support/native-environment.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -35,6 +42,10 @@ import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js'
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import * as attempts from './execution-attempt-records.js';
 import { commandInputHash } from './idempotent-command.js';
+import {
+  createNanoHostHarnessRuntime,
+  openNanoHostAgentSessionBinding,
+} from './nanohost-harness.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
   upsertNanoHostRuntimeTarget,
@@ -57,6 +68,15 @@ import {
   hasWorkerCheckpointNeverSubmittedProof,
   resolveInterruptedWorkerRetryDecision,
 } from './worker-recovery.js';
+import {
+  getWorkerStoragePlacement,
+  projectWorkerStorageResult,
+} from './worker-storage-binding-records.js';
+import {
+  type AdmittedWorkerStorageAttachment,
+  activateWorkerStorageAttachment,
+  createAndReserveWorkerStorageAttachment,
+} from './worker-storage-bindings.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 import type { RunWorkerTurnLoopInput, WorkerTurnLoopStartWorkerInput } from './worker-turn-loop.js';
 import { runWorkerTurnLoop } from './worker-turn-loop.js';
@@ -1526,6 +1546,146 @@ function cancelledLoopInput(
   };
 }
 
+/** Publishes a real Native session for a different Turn before injecting a conflicting Turn link. */
+async function publishSessionForCancelledPreparationProbe(coreDb: CoreDb) {
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const threadId = 'th_00000000-0000-7000-8000-000000000001';
+  const userId = 'usr_00000000-0000-7000-8000-000000000001';
+  const agentSessionId = 'as_00000000-0000-7c9b-868b-c8bf0628ce98';
+  const target = await recordTestNativeRuntimeTarget(coreDb);
+  if (!target.physicalEpoch) throw new Error('Native fixture requires an admitted physical Epoch.');
+  const {
+    value: { owner },
+  } = await openAdmittedTestNanoHost(coreDb);
+  const entry = await createTestQueueEntry(coreDb, {
+    backendId: 'nanohost',
+    queueEntryId: 'queue-session-conflict-setup',
+    turnId: testEntityId('tu', 'session-conflict-setup'),
+    workspaceId,
+    threadId,
+    text: 'Prepare the original Native session.',
+    triggerActor: { kind: 'user', id: userId },
+    requestedAgentId: createTestAgentSetup().manifest.id,
+  });
+  const { attemptId } = attempts.createSchedulerExecutionAttempt(coreDb, {
+    entry,
+    preparationInput: { admission: entry },
+  });
+  const projection = {
+    sandboxBindingRef: 'sandbox-binding',
+    sandboxIntegrationBindingRef: 'integration-binding',
+    sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
+    imageDigest: `sha256:${'f'.repeat(64)}`,
+    environmentClass: 'shared-worker',
+    maxOpenSessions: 2,
+    maxHarnesses: 2,
+    maxActiveTurns: 1,
+  };
+  const authorizeContributor = () => true;
+  const attachment = {
+    attemptId,
+    target,
+    read: owner.read,
+    write: owner.writeStorageAttachment,
+    authorizeContributor,
+    isCurrentAttempt: () =>
+      attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase === 'open',
+    placement: {
+      createOperationId: 'session-conflict-create',
+      createPayloadDigest: commandInputHash({ attemptId }),
+      createPrincipalRef: userId,
+      createDeadline: new Date(Date.now() + 60_000).toISOString(),
+      providerGatewayRef: 'fixture-gateway',
+      providerWorkspace: 'fixture-provider-workspace',
+      providerMappingVersion: 1,
+      providerRequestUuid: null,
+      projection,
+    },
+  } satisfies AdmittedWorkerStorageAttachment;
+  const reserved = await createAndReserveWorkerStorageAttachment(
+    coreDb,
+    {
+      agentSessionId,
+      authorizeContributor,
+      deploymentId: target.deploymentId,
+      layout: {
+        family: 'openkit-worker',
+        version: '1',
+        gid: 1000,
+        uid: 1000,
+        workingDirectory: '/tmp/openkit-bootstrap',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({ target })),
+      },
+      purpose: 'work',
+      responsibleUserId: userId,
+      runtimeTargetId: target.targetId,
+      threadId,
+      workspaceId,
+    },
+    attachment
+  );
+  const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+  );
+  if (!original) throw new Error('Native fixture is missing its original placement.');
+  const storage = projectWorkerStorageResult(reserved);
+  // Model the peer's Create acknowledgement; the Native writer validates the original placement.
+  await activateWorkerStorageAttachment(
+    coreDb,
+    {
+      storageRef: reserved.storageRef,
+      attachmentGeneration: reserved.attachmentGeneration,
+      expectedRevision: reserved.revision,
+      sandboxBindingRef: projection.sandboxBindingRef,
+      targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+      createSuccess: {
+        original,
+        connectionGeneration: target.connectionGeneration,
+        result: {
+          sandboxId: original.providerAddress,
+          state: original.providerAddress,
+          providerNativeId: 'session-conflict-native-id',
+          storage: {
+            ...storage,
+            targets: storage.targets.map((target) => ({ ...target, initialized: true })),
+          },
+        },
+      },
+    },
+    attachment
+  );
+  const harnessInstanceId = 'harness';
+  const timestamp = new Date().toISOString();
+  await createNanoHostHarnessRuntime(owner, {
+    sandboxBindingRef: projection.sandboxBindingRef,
+    sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
+    sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
+    imageDigest: projection.imageDigest,
+    adapterId: 'codex',
+    adapterVersion: '0.153.4',
+    harnessBindingRef: 'harness-binding',
+    harnessCompatibilityKey: 'd'.repeat(64),
+    harnessInstanceId,
+    originPhysicalEpoch: original.originHostEpochId,
+    sandboxRuntimeId: original.sandboxRuntimeId,
+    runtimeTargetId: target.targetId,
+    timestamp,
+  });
+  const agentSessionRuntimeBindingId = 'as-binding';
+  await openNanoHostAgentSessionBinding(owner, {
+    agentSessionCompatibilityKey: 'b'.repeat(64),
+    agentSessionId,
+    agentSessionRuntimeBindingId,
+    effectiveSetupGeneration: 1,
+    harnessInstanceId,
+    threadId,
+    workspaceId,
+    timestamp,
+  });
+  return agentSessionRuntimeBindingId;
+}
+
 it.each([
   'lease',
   'turn',
@@ -1590,86 +1750,14 @@ it.each([
         );
       }
       if (kind === 'session') {
-        writeNanoHostFixture(coreDb, (owner) => {
-          owner.sqlite
-            .prepare(`INSERT INTO nanohost_runtime_targets (
-        target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-        ready, fresh_empty, physical_epoch, observed_at, slot_count
-      ) VALUES ('nanohost', 'identity', 'deployment', 1, 1, 1, 1, ?, ?, 1)`)
-            .run('e'.repeat(64), at);
-          owner.sqlite
-            .prepare(`INSERT INTO worker_storage_bindings (
-              storage_ref, sandbox_id, runtime_target_id, deployment_id, workspace_id,
-              scope_digest, layout_digest, layout_family, layout_version,
-              platform_os, platform_architecture, owner_uid, owner_gid, working_directory,
-              targets_json, revision, attachment_generation, state, current_sandbox_binding_ref,
-              created_at, updated_at, purged_at, schema_version
-            ) VALUES (?, 'sandbox', 'nanohost', 'deployment', ?, ?, ?, 'openkit-worker', '1',
-              'linux', 'amd64', 1000, 1000, '/tmp/openkit-bootstrap', '[]', 1, 1, 'attached',
-              'sandbox-binding', ?, ?, NULL, 1)`)
-            .run(
-              testEntityId('wst', 'worker-turn-loop-conflict-storage'),
-              'ws_00000000-0000-7000-8000-000000000001',
-              '4'.repeat(64),
-              '3'.repeat(64),
-              at,
-              at
-            );
-          owner.sqlite
-            .prepare(`INSERT INTO sandbox_runtime_records (
-              sandbox_runtime_id, runtime_target_id, origin_host_epoch_id, storage_ref, writer_generation,
-              schema_version, provider_gateway_ref, provider_workspace, provider_address, provider_mapping_version,
-              create_attempt_id, create_operation_id, create_payload_digest, create_principal_ref, create_deadline,
-              provider_request_uuid, provider_native_id, release_proof_ref,
-              sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
-              environment_class, max_open_sessions, max_harnesses, max_active_turns,
-              lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
-            ) VALUES ('sandbox', 'nanohost', ?, ?, 1, 1, 'gateway', 'provider-workspace', 'nh-aaaaaaaaaaaaaaaaaaa', 1,
-              'create-attempt', 'create-operation', ?, 'create-principal', '2099-01-01T00:00:00.000Z',
-              NULL, NULL, NULL, 'sandbox-binding', 'integration-binding', ?, ?, 'fixture', 2, 2, 1,
-              'open', 'ready', 'accepting', 'clean', ?, ?)`)
-            .run(
-              testEntityId('hepoch', 'epoch-e'),
-              testEntityId('wst', 'worker-turn-loop-conflict-storage'),
-              `sha256:${'6'.repeat(64)}`,
-              `sha256:${'5'.repeat(64)}`,
-              `sha256:${'f'.repeat(64)}`,
-              at,
-              at
-            );
-          owner.sqlite
-            .prepare(`INSERT INTO harness_instance_records (
-              harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
-              runtime_family, adapter_id, adapter_version, protocol_version,
-              capabilities_json, max_open_sessions, max_active_turns,
-              open_session_count, active_turn_count, lifecycle_state, drain_state,
-              next_sequence, operation_state, created_at, updated_at, schema_version
-            ) VALUES ('harness', 'sandbox', 'harness-binding', ?, 'openkit', 'codex', '0.153.4', 1,
-              '[]', 2, 1, 0, 0, 'open', 'accepting', 0, 'idle', ?, ?, 1)`)
-            .run(`sha256:${'d'.repeat(64)}`, at, at);
-          owner.sqlite
-            .prepare(`INSERT INTO agent_session_runtime_bindings (
-              agent_session_runtime_binding_id, harness_instance_id, agent_session_id,
-              workspace_id, thread_id, agent_session_compatibility_key, effective_setup_generation,
-              native_handle_state, native_handle_digest, lifecycle_state, current_turn_id, current_attempt_id,
-              next_turn_sequence, cleanup_state, created_at, updated_at, image_digest,
-              native_environment_json, native_environment_applied,
-              inference_loopback_credential_digest, capability_loopback_credential_digest,
-              runtime_env_check_versions_json, schema_version
-            ) VALUES ('as-binding', 'harness', ?, ?, ?, ?, 1, 'absent', NULL, 'open', NULL, NULL,
-              0, 'clean', ?, ?, ?, NULL, 0, NULL, NULL, NULL, 1)`)
-            .run(
-              'as_00000000-0000-7c9b-868b-c8bf0628ce98',
-              'ws_00000000-0000-7000-8000-000000000001',
-              'th_00000000-0000-7000-8000-000000000001',
-              `sha256:${'b'.repeat(64)}`,
-              at,
-              at,
-              `sha256:${'f'.repeat(64)}`
-            );
-          owner.sqlite
-            .prepare('UPDATE agent_session_runtime_bindings SET current_turn_id=?')
-            .run('tu_00000000-0000-7952-9279-bc2b017e274b');
+        const bindingId = await publishSessionForCancelledPreparationProbe(coreDb);
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+          sqlite
+            .prepare(
+              // RAW-SQL(corruption): A Native session points to a cancelled Turn; the writer requires an admitted Turn.
+              'UPDATE agent_session_runtime_bindings SET current_turn_id = ? WHERE agent_session_runtime_binding_id = ?'
+            )
+            .run('tu_00000000-0000-7952-9279-bc2b017e274b', bindingId);
         });
       }
       if (kind === 'backend')
