@@ -14,6 +14,7 @@ import {
   NANOHOST_TABLES,
   OWNERS,
   RETIRED_TABLES,
+  SCOPED_OWNERS,
   SECURITY_TRIGGER_TABLES,
   SERVER_WORK_TABLES,
   supportTableName,
@@ -53,7 +54,7 @@ function writeJournal(root, relativeDir, tables, extra = '') {
 }
 
 function writeSignedJournals(root, overrides = {}) {
-  for (const owner of OWNERS) {
+  for (const owner of [...OWNERS, ...SCOPED_OWNERS]) {
     writeJournal(
       root,
       owner.journal,
@@ -145,9 +146,30 @@ test('partition oracle passes a signed fixture and fails a misplaced table', () 
     const ran = spawnSync(process.execPath, [partitionScript, '--root', root], {
       encoding: 'utf8',
     });
-    assert.equal(ran.status, 0);
+    assert.equal(ran.status, 1);
     assert.match(ran.stdout, /table-partition-oracle: FAIL/);
     assert.match(ran.stdout, /control_threads -> server-work/);
+  });
+});
+
+test('partition gate refuses a kernel table in the App journal', () => {
+  withRoot((root) => {
+    writeSignedJournals(root);
+    const clean = spawnSync(process.execPath, [partitionScript, '--root', root], {
+      encoding: 'utf8',
+    });
+    assert.equal(clean.status, 0, clean.stdout);
+    assert.match(clean.stdout, /app: PASS journal=applied/);
+
+    writeSignedJournals(root, {
+      app: ['app_metadata', 'audit_events', 'idempotency_requests', 'server_settings'],
+    });
+    const failed = spawnSync(process.execPath, [partitionScript, '--root', root], {
+      encoding: 'utf8',
+    });
+    assert.equal(failed.status, 1, failed.stdout);
+    assert.match(failed.stdout, /app: FAIL journal=applied/);
+    assert.match(failed.stdout, /server_settings -> kernel/);
   });
 });
 
