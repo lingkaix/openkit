@@ -12,6 +12,7 @@ import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { getRequestListener } from '@hono/node-server';
 import {
   ADMINISTRATION_OPERATION_DEFINITIONS,
   operationMcpEligible,
@@ -2254,7 +2255,10 @@ describe('NanoHost transport App API safe-sink routes', () => {
 });
 
 /** Supplies explicit deployment authority, configured sinks and a real typed client for the cutover checks. */
-async function administrationFixture(acceptingProductWork = true) {
+async function administrationFixture(
+  acceptingProductWork = true,
+  nanohostTransportSessionAuthority?: ReturnType<typeof createNanoHostTransportSessionAuthority>
+) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-admin-projections-'));
   const slotRoot = mkdtempSync(join(tmpdir(), 'openkit-admin-projection-slots-'));
   const coreDb = openCoreDb(dataRoot);
@@ -2281,6 +2285,7 @@ async function administrationFixture(acceptingProductWork = true) {
     enableNanoHostEnrollment: true,
     openKitConfig: { nanohost: config },
     getBootReadiness: () => ({ ...createBootReadinessSnapshot(), acceptingProductWork }),
+    ...(nanohostTransportSessionAuthority ? { nanohostTransportSessionAuthority } : {}),
   });
   const client = createCoreClient({
     baseUrl: 'http://127.0.0.1',
@@ -2315,6 +2320,113 @@ async function administrationFixture(acceptingProductWork = true) {
 }
 
 describe('definition-derived deployment administration cutover', () => {
+  it('publishes readiness for the enrolled Host on first admission and reconnect', async () => {
+    const authority = createNanoHostTransportSessionAuthority();
+    const f = await administrationFixture(true, authority);
+    const receive = getRequestListener(f.app.fetch);
+    const wrongHost = 'host_019af584-8888-7abc-8123-eeeeeeeeeeee';
+    const server = createServer((request, response) => {
+      if (request.url !== '/fixture/wrong-host') {
+        void receive(request, response);
+        return;
+      }
+      const physicalConnection = readNanoHostPhysicalConnectionContext(request);
+      if (!physicalConnection) throw new Error('Missing fixture HTTP/2 connection.');
+      authority.admit({ physicalConnection, identityId: wrongHost, connectionGeneration: 2 });
+      response.writeHead(204).end();
+    });
+    const clients: ReturnType<typeof connect>[] = [];
+    try {
+      const enrolled = await f.client.operations['nanohost.enroll']({
+        targetSlot: 'A',
+        expiresAt: '2999-01-01T00:00:00.000Z',
+      });
+      expect(isEntityId('host', enrolled.identityId)).toBe(true);
+      expect(enrolled.identityId).not.toBe(f.config.identityId);
+      const token = readFileSync(f.config.credentialSlots.A.secretPath, 'utf8').trim();
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
+      const open = () => {
+        const client = connect(`http://127.0.0.1:${address.port}`);
+        clients.push(client);
+        return client;
+      };
+      const post = async (
+        client: ReturnType<typeof connect>,
+        path: string,
+        body: Record<string, unknown>
+      ) => {
+        const stream = client.request({
+          ':method': 'POST',
+          ':path': path,
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          'x-openkit-nanohost-transport-revision': String(transportRevision),
+        });
+        const response = once(stream, 'response');
+        const end = once(stream, 'end');
+        stream.resume();
+        stream.end(JSON.stringify(body));
+        const [headers] = await response;
+        await end;
+        return headers[':status'];
+      };
+      const epochs = [
+        'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+        'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
+      ];
+      const providerReadiness = {
+        providerGatewayRef: `sha256:${'a'.repeat(64)}`,
+        providerWorkspace: 'default',
+        providerMappingVersion: 1,
+        createPrincipalRef: `sha256:${'b'.repeat(64)}`,
+      };
+      for (const [index, physicalEpoch] of epochs.entries()) {
+        const client = open();
+        expect(await post(client, '/api/nanohost/transport/session/admit', {})).toBe(200);
+        expect(
+          await post(client, '/api/nanohost/transport/session/readiness', {
+            ...providerReadiness,
+            physicalEpoch,
+          })
+        ).toBe(204);
+        await expect(f.client.operations['nanohost.runtime-target']({})).resolves.toMatchObject({
+          identityId: enrolled.identityId,
+          deploymentId: f.config.deploymentId,
+          connectionGeneration: index + 1,
+          physicalEpoch,
+          ready: true,
+        });
+        await authority.closeAllPhysicalConnections();
+      }
+      const other = open();
+      expect(await post(other, '/fixture/wrong-host', {})).toBe(204);
+      expect(
+        await post(other, '/api/nanohost/transport/session/readiness', {
+          ...providerReadiness,
+          physicalEpoch: epochs[1],
+        })
+      ).toBe(409);
+      await expect(f.client.operations['nanohost.runtime-target']({})).resolves.toMatchObject({
+        identityId: enrolled.identityId,
+        connectionGeneration: 2,
+        physicalEpoch: null,
+        ready: false,
+      });
+    } finally {
+      try {
+        await authority.closeAllPhysicalConnections();
+      } finally {
+        for (const client of clients) client.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await shutdownControlStoreWorkerClient();
+        f.coreDb.sqlite.close();
+      }
+    }
+  });
+
   it('C1.2 reads the admitted Host epoch only after the held ACK on HTTP and MCP', async () => {
     const createImplementations = nanoHostOperations.createNanoHostOperationImplementations;
     let ack = Promise.withResolvers<void>();

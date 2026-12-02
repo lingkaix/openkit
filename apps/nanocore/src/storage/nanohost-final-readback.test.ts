@@ -1059,7 +1059,6 @@ async function actualCleanupDispatcher(
       coreDb,
       nativeStorage: native.value,
       deploymentId: target.deploymentId,
-      identityId: target.identityId,
       targetId: target.targetId,
     }
   );

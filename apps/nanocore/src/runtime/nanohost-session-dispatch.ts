@@ -425,13 +425,17 @@ export interface CreateNanoHostSessionDispatchInput {
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
 }
 
-/** Stable configured target binding used to recheck durable readiness at effect carriage. */
-interface NanoHostReadinessRuntimeTarget {
+/** Startup selectors for the durable row allocated during transport admission. */
+interface NanoHostReadinessTargetSelection {
   readonly coreDb: CoreDb;
   readonly nativeStorage?: AdmittedNanoHostTransportStorage;
   readonly deploymentId: string;
-  readonly identityId: string;
   readonly targetId: string;
+}
+
+/** Admitted Host binding used to recheck durable readiness at effect carriage. */
+interface NanoHostReadinessRuntimeTarget extends NanoHostReadinessTargetSelection {
+  readonly identityId: string;
 }
 
 /** Exact authenticated Core selection; none of these members comes from readiness JSON. */
@@ -610,14 +614,16 @@ export interface NanoHostSessionDispatch {
    *
    * @param physicalConnection Opaque native HTTP/2 session identity.
    * @param body Exact readiness request bytes.
-   * @param runtimeTarget Existing durable target and configured identity binding.
+   * @param selection Configured key, deployment and owner of the allocated target.
+   * @param signal Cancels a pending acknowledged read when the request closes.
    * @returns Completion after the durable projection commits.
    * @throws Error when carriage, authority, body, configuration, or durable projection fails.
    */
   readiness?(
     physicalConnection: object,
     body: Uint8Array,
-    runtimeTarget?: NanoHostReadinessRuntimeTarget
+    selection?: NanoHostReadinessTargetSelection,
+    signal?: AbortSignal
   ): Promise<void>;
   /** Dispatches one existing semantic route on the current generation. */
   route(physicalConnection: object, request: NanoHostSessionRouteRequest): Promise<unknown>;
@@ -2279,7 +2285,7 @@ export function createNanoHostSessionDispatch(
       }
     },
 
-    async readiness(physicalConnection, body, runtimeTarget) {
+    async readiness(physicalConnection, body, selection, signal) {
       if (!isNanoHostPhysicalConnectionContext(physicalConnection)) {
         throw new Error('NanoHost readiness requires a native physical connection.');
       }
@@ -2306,16 +2312,28 @@ export function createNanoHostSessionDispatch(
         assertCurrentCarriage(physicalConnection, previous);
         return;
       }
-      if (!runtimeTarget) {
+      if (!selection) {
         throw new Error('NanoHost RuntimeTarget readiness composition is unavailable.');
       }
-      requireBoundIdentity(physicalConnection, runtimeTarget.identityId);
+      const allocated = await afterAdmittedNanoHostAcknowledgement(
+        selection.nativeStorage,
+        () => readSelectedRuntimeTarget(selection),
+        signal
+      );
+      requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
       const connectionGeneration = input.sessionAuthority.connectionGeneration(physicalConnection);
-      if (connectionGeneration === null) {
-        throw new Error('NanoHost readiness connection generation is unavailable.');
+      if (
+        !allocated ||
+        allocated.targetId !== selection.targetId ||
+        allocated.deploymentId !== selection.deploymentId ||
+        allocated.connectionGeneration !== connectionGeneration
+      ) {
+        throw lostEffectPoller('NanoHost readiness has no matching allocated RuntimeTarget.');
       }
+      requireBoundIdentity(physicalConnection, allocated.identityId);
+      const runtimeTarget = { ...selection, identityId: allocated.identityId };
       const observation = {
-        connectionGeneration,
+        connectionGeneration: allocated.connectionGeneration,
         deploymentId: runtimeTarget.deploymentId,
         freshEmpty: true,
         identityId: runtimeTarget.identityId,
@@ -2338,7 +2356,7 @@ export function createNanoHostSessionDispatch(
         await upsertNanoHostRuntimeTarget(runtimeTarget.coreDb, observation);
       }
       const acceptedReadiness: NanoHostPhysicalReadiness = {
-        connectionGeneration,
+        connectionGeneration: allocated.connectionGeneration,
         physicalEpoch,
         runtimeTarget,
         physicalConnection,
@@ -2674,19 +2692,20 @@ function requireEffectRead<T>(decision: FirstWriteDecision<T>): T {
 
 /** Rechecks one process-local readiness observation against its durable current owner. */
 function requireCurrentReadiness(readiness: NanoHostPhysicalReadiness): string {
-  const { runtimeTarget } = readiness;
-  const owner = runtimeTarget.nativeStorage?.owner;
+  return assertCurrentReadiness(readiness, readSelectedRuntimeTarget(readiness.runtimeTarget));
+}
+
+/** Reads the selected row through the same admitted owner for readiness and effect rechecks. */
+function readSelectedRuntimeTarget(selection: NanoHostReadinessTargetSelection) {
+  const owner = selection.nativeStorage?.owner;
   if (owner?.readRuntimeTarget) {
-    const result = owner.readRuntimeTarget(runtimeTarget.targetId);
+    const result = owner.readRuntimeTarget(selection.targetId);
     if (result.state !== 'ready')
       throw effectTransportError(503, 'NanoHost RuntimeTarget storage is unavailable.');
-    return assertCurrentReadiness(readiness, result.value);
+    return result.value;
   }
-  return assertCurrentReadiness(
-    readiness,
-    readRuntimeTargetOwner(runtimeTarget, (owner) =>
-      getNanoHostRuntimeTarget(owner, runtimeTarget.targetId)
-    )
+  return readRuntimeTargetOwner(selection, (owner) =>
+    getNanoHostRuntimeTarget(owner, selection.targetId)
   );
 }
 
@@ -2711,7 +2730,7 @@ function assertCurrentReadiness(
 }
 
 function readRuntimeTargetOwner<Value>(
-  target: NanoHostReadinessRuntimeTarget,
+  target: NanoHostReadinessTargetSelection,
   read: (owner: { readonly sqlite: CoreDb['sqlite'] }) => Value
 ): Value {
   if (!target.nativeStorage) return read(target.coreDb);
@@ -4153,15 +4172,19 @@ export function registerNanoHostSessionSemanticRoutes(
       if (!input.coreDb || !input.nanoHostConfig) {
         throw new Error('NanoHost RuntimeTarget readiness composition is unavailable.');
       }
-      await input.dispatch.readiness(physicalConnection, body, {
-        coreDb: input.coreDb,
-        deploymentId: input.nanoHostConfig.deploymentId,
-        identityId: input.nanoHostConfig.identityId,
-        targetId: input.nanoHostConfig.identityId,
-        ...(input.nativeStorage?.state === 'ready'
-          ? { nativeStorage: input.nativeStorage.value }
-          : {}),
-      });
+      await input.dispatch.readiness(
+        physicalConnection,
+        body,
+        {
+          coreDb: input.coreDb,
+          deploymentId: input.nanoHostConfig.deploymentId,
+          targetId: input.nanoHostConfig.identityId,
+          ...(input.nativeStorage?.state === 'ready'
+            ? { nativeStorage: input.nativeStorage.value }
+            : {}),
+        },
+        context.req.raw.signal
+      );
       return context.body(null, 204);
     } catch (error) {
       return privateEffectError(error);
