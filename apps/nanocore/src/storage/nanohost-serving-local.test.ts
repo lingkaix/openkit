@@ -28,16 +28,19 @@ import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
+import { activateWorkerStorageAttachment as activateLocalStorage } from '../runtime/worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
   createAndReserveWorkerStorageAttachment,
+  getWorkerStorageBinding,
   getWorkerStoragePlacement,
   type WorkerStorageBinding,
   type WorkerStoragePlacementRecord,
 } from '../runtime/worker-storage-bindings.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { reserveTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -121,41 +124,23 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
   const timestamp = '2026-11-21T00:00:00.000Z';
   const targetId = 'target-native';
   const physicalEpoch = testEntityId('hepoch', 'epoch-f');
-  const imageDigest = `sha256:${'a'.repeat(64)}`;
+  const projection = servingProjection('sandbox-binding', 'sandbox-integration');
+  const { imageDigest, sandboxBindingRef, sandboxCompatibilityKey, sandboxIntegrationBindingRef } =
+    projection;
   const harnessInstanceId = 'harness-native';
   const agentSessionRuntimeBindingId = 'binding-native';
-  const inputs = [
-    {
-      kind: 'runtime.create',
-      adapterId: 'codex',
-      adapterVersion: 'fixture',
-      harnessBindingRef: 'harness-binding',
-      harnessCompatibilityKey: 'b'.repeat(64),
-      harnessInstanceId,
-      imageDigest,
-      originPhysicalEpoch: physicalEpoch,
-      runtimeTargetId: targetId,
-      sandboxBindingRef: 'sandbox-binding',
-      sandboxCompatibilityKey: 'c'.repeat(64),
-      sandboxIntegrationBindingRef: 'sandbox-integration',
-      sandboxRuntimeId: 'sandbox-runtime',
-      timestamp,
-    },
-    {
-      kind: 'session-binding.open',
-      agentSessionCompatibilityKey: 'd'.repeat(64),
-      agentSessionId: 'session-native',
-      agentSessionRuntimeBindingId,
-      effectiveSetupGeneration: 1,
-      harnessInstanceId,
-      threadId: 'thread-native',
-      timestamp,
-      workspaceId: 'workspace-native',
-    },
-  ].map((input) => ControlHarnessLifecycleInputSchema.nanoHostLocal.parse(input));
-  const restore = { kind: 'sandbox.restore-admission', sandboxRuntimeId: 'sandbox-runtime' };
-  expect(ControlHarnessLifecycleInputSchema.safeParse(restore).success).toBe(true);
-  expect(ControlHarnessLifecycleInputSchema.nanoHostLocal.safeParse(restore).success).toBe(false);
+  const session = ControlHarnessLifecycleInputSchema.nanoHostLocal.parse({
+    kind: 'session-binding.open',
+    agentSessionCompatibilityKey: 'd'.repeat(64),
+    agentSessionId: testEntityId('as', 'local-serving'),
+    agentSessionRuntimeBindingId,
+    effectiveSetupGeneration: 1,
+    harnessInstanceId,
+    threadId: testEntityId('th', 'local-serving'),
+    timestamp,
+    workspaceId: testEntityId('ws', 'local-serving'),
+  });
+  if (session.kind !== 'session-binding.open') throw new Error('Expected a local Session tuple.');
   const image = {
     authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b5',
     authoredArtifactVersion: 1,
@@ -178,29 +163,79 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
   const path = join(root, 'state.sqlite');
   try {
     const sqlite = new Database(path);
+    let original: WorkerStoragePlacementRecord;
     try {
+      sqlite.pragma('foreign_keys = ON');
+      sqlite.pragma('synchronous = FULL');
       migrate(drizzle(sqlite), {
         migrationsFolder: fileURLToPath(
           new URL('../../drizzle/extensions/nanohost/', import.meta.url)
         ),
       });
       const owner = { sqlite };
-      const target = allocateNanoHostRuntimeTargetConnectionGeneration(owner, {
+      const allocated = allocateNanoHostRuntimeTargetConnectionGeneration(owner, {
         deploymentId: 'deployment-native',
         identityId: 'identity-native',
         observedAt: timestamp,
         targetId,
       });
-      upsertNanoHostRuntimeTarget(owner, {
-        ...target,
+      const target = upsertNanoHostRuntimeTarget(owner, {
+        ...allocated,
         freshEmpty: true,
         physicalEpoch,
         predecessorFenced: true,
         ready: true,
       });
+      original = sqlite
+        .transaction(() => {
+          const placement = reserveTestNanoHostSandbox(sqlite, {
+            target,
+            attemptId: testEntityId('attempt', 'local-serving'),
+            agentSessionId: session.agentSessionId,
+            threadId: session.threadId,
+            workspaceId: session.workspaceId,
+            now: timestamp,
+            projection,
+          });
+          const binding = getWorkerStorageBinding(owner, placement);
+          if (!binding) throw new Error('Local fixture reservation has no storage binding.');
+          activateLocalStorage(
+            owner,
+            residentActivation(placement, binding, target, sandboxBindingRef)
+          );
+          return placement;
+        })
+        .immediate();
     } finally {
       sqlite.close();
     }
+    const harness = ControlHarnessLifecycleInputSchema.nanoHostLocal.parse({
+      kind: 'runtime.create',
+      adapterId: 'codex',
+      adapterVersion: 'fixture',
+      harnessBindingRef: 'harness-binding',
+      harnessCompatibilityKey: 'b'.repeat(64),
+      harnessInstanceId,
+      imageDigest,
+      originPhysicalEpoch: original.originHostEpochId,
+      runtimeTargetId: original.runtimeTargetId,
+      sandboxBindingRef,
+      sandboxCompatibilityKey,
+      sandboxIntegrationBindingRef,
+      sandboxRuntimeId: original.sandboxRuntimeId,
+      timestamp,
+    });
+    const restore = {
+      kind: 'sandbox.restore-admission',
+      sandboxRuntimeId: original.sandboxRuntimeId,
+    };
+    expect(ControlHarnessLifecycleInputSchema.safeParse(restore).success).toBe(true);
+    expect(ControlHarnessLifecycleInputSchema.nanoHostLocal.safeParse(restore).success).toBe(false);
+    const fence = ControlHarnessLifecycleInputSchema.nanoHostLocal.parse({
+      kind: 'sandbox.fence',
+      sandboxBindingRef,
+      timestamp,
+    });
     const worker = new Worker(
       `
       const assert = require('node:assert/strict');
@@ -209,6 +244,7 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
         const { applyControlHarnessLifecycle } = await import(workerData.handler);
         const { applyControlBackendSession } = await import(workerData.backendHandler);
         const { applyControlWorkerImage } = await import(workerData.imageHandler);
+        const { createNanoHostCoreReads } = await import(workerData.reads);
         const sqlite = new (require(workerData.sqlite))(workerData.path, { fileMustExist: true });
         try {
           sqlite.pragma('foreign_keys = ON');
@@ -222,22 +258,12 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
           assert.throws(() => sqlite.transaction(() => applyControlBackendSession(owner, {
             kind: 'transition', attemptId: 'fixture-attempt', fromState: 'materializing', toState: 'launching',
           })).immediate(), /transition precondition failed/);
-          const setup = workerData.inputs[0];
-          for (const suffix of ['-later', '-accepting']) {
-            assert.equal(applyHarness({
-              ...setup,
-              harnessBindingRef: setup.harnessBindingRef + suffix,
-              harnessInstanceId: setup.harnessInstanceId + suffix,
-              sandboxBindingRef: setup.sandboxBindingRef + suffix,
-              sandboxIntegrationBindingRef: setup.sandboxIntegrationBindingRef + suffix,
-              sandboxRuntimeId: setup.sandboxRuntimeId + suffix,
-            }), null);
-          }
-          sqlite.transaction(() => {
-            sqlite.prepare(
-              "UPDATE sandbox_runtime_records SET drain_state='draining' WHERE sandbox_binding_ref IN (?, ?)"
-            ).run(setup.sandboxBindingRef, setup.sandboxBindingRef + '-later');
-          }).immediate();
+          const observations = createNanoHostCoreReads({ read: query => ({ state: 'ready', value: query(sqlite) }) });
+          assert.deepEqual(observations.listDrainingResidents(null, 1), {
+            state: 'ready', value: { bindings: [], next: null },
+          });
+          // An uncertain Sandbox is draining but has no clean refusal-drain proof.
+          assert.equal(applyHarness(workerData.fence), null);
           const applyImage = input => sqlite.transaction(() =>
             applyControlWorkerImage(owner, input)
           ).immediate();
@@ -258,10 +284,12 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
             import.meta.url
           ).href,
           build,
+          fence,
           handler: new URL('../../dist/storage/harness-lifecycle-native.js', import.meta.url).href,
           imageHandler: new URL('../../dist/storage/worker-image-native.js', import.meta.url).href,
-          inputs,
+          inputs: [harness, session],
           path,
+          reads: new URL('../../dist/storage/nanohost-core-reads.js', import.meta.url).href,
           restore,
           sqlite: createRequire(import.meta.url).resolve('better-sqlite3'),
         },
@@ -310,12 +338,12 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
       expect(observations.listDrainingResidents(null, 1)).toEqual(
         ready({
           bindings: ['sandbox-binding'],
-          next: 'sandbox-binding',
+          next: null,
         })
       );
       expect(observations.listDrainingResidents('sandbox-binding', 1)).toEqual(
         ready({
-          bindings: ['sandbox-binding-later'],
+          bindings: [],
           next: null,
         })
       );
