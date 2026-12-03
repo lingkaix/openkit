@@ -1,6 +1,10 @@
-import { ApiCallError, type Thread } from '@openkit/core-client';
+import type { Thread } from '@openkit/core-client';
 import { timelineCopy } from './copy';
-import { classifySendFailure, sendFailureCopy } from './degraded';
+import {
+  classifySendFailure,
+  privateContextPermissionDeniedCopy,
+  sendFailureCopy,
+} from './degraded';
 
 /** Sending is its own state and is never styled as a sent message. */
 export function SendPending() {
@@ -26,13 +30,7 @@ export function SendFailure({
   onEdit: () => void;
 }) {
   const kind = classifySendFailure(error);
-  const copy =
-    threadVisibility === 'private' &&
-    error instanceof ApiCallError &&
-    error.status === 403 &&
-    error.code === 'context_permission_denied'
-      ? timelineCopy.privateContextPermissionDenied
-      : sendFailureCopy(kind);
+  const copy = privateContextPermissionDeniedCopy(error, threadVisibility) ?? sendFailureCopy(kind);
   return (
     <div className="mb-2 flex flex-col gap-2" data-send-state={kind} data-request-id={requestId}>
       <p role="alert" className="text-xs font-medium text-negative-fg">

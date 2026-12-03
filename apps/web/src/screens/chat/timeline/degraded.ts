@@ -1,4 +1,4 @@
-import { ApiCallError } from '@openkit/core-client';
+import { ApiCallError, type Thread } from '@openkit/core-client';
 import { fillCopy, timelineCopy } from './copy';
 import { formatRelativeAge } from './time';
 
@@ -284,6 +284,19 @@ export function classifySendFailure(error: unknown): SendFailureKind {
     return 'unknown';
   }
   return 'not-sent';
+}
+
+/** Copy only for Core's private-context refusal; every other failure stays with its existing class. */
+export function privateContextPermissionDeniedCopy(
+  error: unknown,
+  threadVisibility?: Thread['visibility']
+): string | null {
+  return threadVisibility === 'private' &&
+    error instanceof ApiCallError &&
+    error.status === 403 &&
+    error.code === 'context_permission_denied'
+    ? timelineCopy.privateContextPermissionDenied
+    : null;
 }
 
 /** Copy for a send failure. Never describes the failure as a worker report. */

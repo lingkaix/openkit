@@ -1645,6 +1645,52 @@ describe('chat starter (board 01)', () => {
     expect(submitConversation).toHaveBeenCalledTimes(1);
   });
 
+  it('names the administrator route when New uses a listed private Assistant', async () => {
+    const user = userEvent.setup();
+    const privateAssistant = {
+      ...THREAD,
+      id: 'th_00000000-0000-75c2-bada-0a01c17d153e',
+      name: 'Assistant',
+      entryPath: 'conversation' as const,
+      visibility: 'private' as const,
+      privateOwnerUserId: 'usr_00000000-0000-7609-aed5-db4b5c95e76c',
+    };
+    const createThread = vi.fn().mockResolvedValue(privateAssistant);
+    const submitConversation = vi.fn().mockRejectedValue(
+      new ApiCallError(403, 'Conversation context permission is unavailable.', {
+        code: 'context_permission_denied',
+      })
+    );
+    const client = makeClient(
+      {
+        'thread.create': createThread,
+        'thread.list': vi.fn().mockResolvedValue({ items: [privateAssistant] }),
+        'thread.read': vi.fn().mockResolvedValue(privateAssistant),
+      },
+      { 'conversation.submit': submitConversation }
+    );
+    renderApp('/new', client);
+    const input = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(input, 'First private reply');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+
+    expect(
+      await screen.findByText(
+        "OpenKit can't reply in this private conversation because the owner-direct context preset is unavailable. An administrator can review and apply Policy in Settings → Administration."
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Couldn't send that message. Try again.")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('Conversation context permission is unavailable.')
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('First private reply');
+
+    const submitted = submitConversation.mock.calls[0];
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    expect(submitConversation.mock.calls[1]).toEqual(submitted);
+  });
+
   it('retains the first draft and exact request in the created Thread after submission fails', async () => {
     const user = userEvent.setup();
     const createThread = vi
