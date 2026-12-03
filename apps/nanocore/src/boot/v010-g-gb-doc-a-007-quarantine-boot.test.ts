@@ -8,7 +8,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
+import { ensureLocalUser as initializeLocalIdentity } from '../auth/identity.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { serverStoragePath } from '../storage/db.js';
 import { SECURITY_TRIGGER_OWNER } from '../storage/security-trigger-port.js';
 import { recordWorkspaceOwnerMembership } from '../storage/workspace-owner-records.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -93,6 +95,38 @@ describe('GB-DOC-A-007 boot quarantine', () => {
     expect(quarantine?.message).toMatch(/check=/);
     expect(JSON.stringify(storage.reasons)).not.toContain(`workspace:${healthyId}`);
     expect(readFileSync(malformedPath, 'utf8')).toBe(malformedBody);
+  }, 120_000);
+
+  it('reports both unavailable Server storage owners in diagnostics.app', async () => {
+    const dataRoot = createRoot();
+    const core = createTestCoreDb(dataRoot);
+    try {
+      await initializeLocalIdentity(core);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(core);
+    }
+    for (const owner of ['server-work', 'communication'] as const) {
+      expect(existsSync(serverStoragePath(dataRoot, owner))).toBe(false);
+    }
+
+    const server = await startServer(dataRoot);
+    const diagnostics = await operation(server.baseUrl, 'diagnostics.app', {});
+    expect(diagnostics.status).toBe(200);
+    expect(diagnostics.body).toMatchObject({
+      boot: {
+        acceptingProductWork: true,
+        subsystems: {
+          storage: {
+            state: 'degraded',
+            reasons: expect.arrayContaining([
+              expect.objectContaining({ code: 'storage.server_work_unavailable', blocks: [] }),
+              expect.objectContaining({ code: 'storage.communication_unavailable', blocks: [] }),
+            ]),
+          },
+        },
+      },
+    });
   }, 120_000);
 
   it('refuses server boot when Server Knowledge is present but untrustworthy', async () => {
@@ -231,7 +265,8 @@ async function runUntilBootDecision(dataRoot: string): Promise<{
 
 function spawnServer(dataRoot: string, port: number): ChildProcess {
   const env = { ...process.env };
-  delete env.VITEST;
+  // Use the invocation's compiled native Worker for source-process boot.
+  env.VITEST = 'true';
   delete env.BETTER_AUTH_SECRET;
   env.OPENKIT_CORE_MODE = 'local';
   env.OPENKIT_BIND_HOST = '127.0.0.1';

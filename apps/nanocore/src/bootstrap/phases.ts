@@ -160,7 +160,7 @@ async function runBootPhase(phase: BootPhase): Promise<BootPhaseOutcome> {
 }
 
 /**
- * Converts phase outcomes into subsystem readiness overrides.
+ * Collects every phase reason in boot order and keeps each subsystem's highest severity.
  *
  * @param outcomes Phase outcomes that ran.
  * @returns Readiness subsystem overrides.
@@ -170,23 +170,15 @@ function readinessSubsystemsForOutcomes(
 ): Partial<BootReadinessSnapshot['subsystems']> {
   const subsystems: Partial<BootReadinessSnapshot['subsystems']> = {};
 
-  for (const outcome of outcomes) {
-    if (outcome.outcome.status === 'ok') {
-      const informational = outcome.outcome.reasons ?? [];
-      const existing = subsystems[outcome.subsystem];
-
-      if (!existing) {
-        subsystems[outcome.subsystem] = { state: 'ready', reasons: [...informational] };
-      } else if (informational.length > 0) {
-        existing.reasons = [...existing.reasons, ...informational];
-      }
-      continue;
+  for (const { subsystem, outcome } of outcomes) {
+    subsystems[subsystem] ??= { state: 'ready', reasons: [] };
+    const readiness = subsystems[subsystem];
+    if (outcome.status === 'ok') {
+      if (outcome.reasons) readiness.reasons.push(...outcome.reasons);
+    } else {
+      if (readiness.state !== 'failed') readiness.state = outcome.status;
+      readiness.reasons.push(outcome.reason);
     }
-
-    subsystems[outcome.subsystem] = {
-      state: outcome.outcome.status,
-      reasons: [outcome.outcome.reason],
-    };
   }
 
   return subsystems;
