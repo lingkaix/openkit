@@ -1757,7 +1757,7 @@
     {
       "id": "duplicate-openshell-release-pin",
       "conceptIds": ["nanohost_fixed_effect_operations"],
-      "summary": "The accepted OpenShell release is pinned in a specification and operator/test guides while the executable release metadata carries a different current pin.",
+      "summary": "The accepted OpenShell release pin is repeated across the specification and operator/test guides while executable release metadata remains the operational source.",
       "places": [
         {
           "label": "Gateway specification pin",
@@ -1772,7 +1772,7 @@
           "lineEnd": 3
         },
         {
-          "label": "Operations manual stale pin",
+          "label": "Operations manual pin",
           "path": "skills/openkit-ops/references/nanocore-operations.en.md",
           "lineStart": 319,
           "lineEnd": 319
@@ -1869,7 +1869,7 @@
     {
       "id": "docsmap-duplicate-14-documentation-lifecycle",
       "conceptIds": ["data_root_kernel_exclusive_lock"],
-      "summary": "Documentation lifecycle and terminal-archive rules are duplicated in the documentation model and Core README with incompatible terminal status and archive behavior.",
+      "summary": "Documentation lifecycle and terminal deletion rules are duplicated in the documentation model and Core README.",
       "places": [
         {
           "label": "docs/documentation-model.md",
