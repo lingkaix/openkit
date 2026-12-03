@@ -2471,7 +2471,11 @@ function applyNanoHostOwnerMutation(
                 : null;
             // The original coverage receipt does not detach an activated writer. Read the
             // exact retired history before recording absence as completed physical cleanup.
-            const placement = close?.absence
+            const laterClose =
+              close &&
+              classification.kind === 'transition' &&
+              classification.target.physicalEpoch !== session.originPhysicalEpoch;
+            const placement = laterClose
               ? readOriginalNanoHostPlacementForAttempt({ sqlite }, session, 'retained')
               : null;
             const bindingId = placement
@@ -2515,15 +2519,19 @@ function applyNanoHostOwnerMutation(
                   originalBindingId
                 ) ||
                 (!proof.cleanupOccurrence &&
-                  (!workspace ||
-                    !hasAbandonedWorkspaceCapture(workspace, session) ||
-                    !withCurrentPeerRead(
-                      owner.path,
-                      owner.identity,
-                      (native) =>
-                        inspectAcceptedNanoHostFinalInDb(core, native, lease.attempt.attemptId)
-                          .state === 'settled'
-                    )))
+                  !withCurrentPeerRead(owner.path, owner.identity, (native) => {
+                    const attemptId = lease.attempt.attemptId;
+                    if (
+                      readNanoHostFinalCloseDecision(core, native, attemptId, session).state ===
+                      'absent'
+                    )
+                      return true;
+                    return (
+                      !!workspace &&
+                      hasAbandonedWorkspaceCapture(workspace, session) &&
+                      inspectAcceptedNanoHostFinalInDb(core, native, attemptId).state === 'settled'
+                    );
+                  }))
               )
                 throw new ControlProductPreconditionError();
             }
@@ -2536,7 +2544,7 @@ function applyNanoHostOwnerMutation(
                   !!close &&
                   close.operationId === closeResult?.operationId &&
                   close.sequence === closeResult.sequence &&
-                  (!close.absence || detached),
+                  (!laterClose || (placement !== null && detached)),
                 readIdleDelete: (session) => readConsumedIdleDelete(core, session, { sqlite }),
                 verifyWorkspaceCleanup: (proof, exactSession) =>
                   workspace !== undefined &&

@@ -737,6 +737,8 @@ export function bindBootNanoHostAttemptRecovery(
             !target.ready ||
             !target.freshEmpty ||
             !target.predecessorFenced ||
+            !target.physicalEpoch ||
+            target.connectionGeneration <= Number(lease.grant.generation) ||
             !isDeepStrictEqual(current.session, session) ||
             !isDeepStrictEqual(current.proof, proof) ||
             !verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, session) ||
@@ -793,9 +795,19 @@ export function bindBootNanoHostAttemptRecovery(
       const acceptedCleanup = proof.cleanupOccurrence ? null : inspectAcceptedCleanup();
       const close = acceptedCleanup?.close;
       const abandoned = acceptedCleanup?.abandoned === true && !close;
-      // An abandoned capture grants teardown, not successful collection or logical release.
-      if (!proof.cleanupOccurrence && !close && !abandoned) return hold;
-      const absenceFence = !close || close.absence ? earlyFence : undefined;
+      const unclaimedNoFinal = later && !proof.cleanupOccurrence && !close && !abandoned;
+      const hasNoFinal = (sqlite: Parameters<typeof readNanoHostFinalCloseDecision>[1]) =>
+        lease.attempt.phase === 'closing' &&
+        readNanoHostFinalCloseDecision(coreDb, sqlite, lease.grant.attemptId, session).state ===
+          'absent';
+      if (unclaimedNoFinal) {
+        const decision = owner.readWorkerCompletion(hasNoFinal);
+        if (decision.state !== 'ready' || !decision.value) return hold;
+      } else if (!proof.cleanupOccurrence && !close && !abandoned) {
+        return hold;
+      }
+      // On a later Epoch, even an arrived Harness close does not release the original writer.
+      const absenceFence = later ? earlyFence : undefined;
       if ((!close || close.absence) && !absenceFence) return hold;
       if (
         absenceFence &&
@@ -831,7 +843,9 @@ export function bindBootNanoHostAttemptRecovery(
           const currentTarget = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
           return (
             lease.attempt.phase !== 'open' &&
-            ['cleanup-pending', 'cleanup-failed'].includes(current.session.state) &&
+            (['cleanup-pending', 'cleanup-failed'].includes(current.session.state) ||
+              (later && current.session.state === 'launching' && !proof.cleanupOccurrence)) &&
+            (!unclaimedNoFinal || hasNoFinal(sqlite)) &&
             isDeepStrictEqual(current.session, session) &&
             isDeepStrictEqual(current.proof, proof) &&
             isDeepStrictEqual(currentTarget, target) &&
@@ -842,6 +856,13 @@ export function bindBootNanoHostAttemptRecovery(
             (!proof.cleanupOccurrence ||
               target.identityId === proof.cleanupOccurrence.identityId) &&
             target.deploymentId === session.deploymentId &&
+            (!absenceFence ||
+              readAppliedOriginalEpochFenceRef(
+                coreDb,
+                sqlite,
+                target,
+                session.originPhysicalEpoch
+              ) === absenceFence) &&
             verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, session)
           );
         });
@@ -854,7 +875,7 @@ export function bindBootNanoHostAttemptRecovery(
       };
       assertCurrent();
       const result =
-        close && !close.absence
+        !later && close && !close.absence
           ? null
           : await cleanupOwners.cleanupClaimedBackendSession(identity, {
               target,
@@ -974,6 +995,7 @@ export function bindBootNanoHostAttemptRecovery(
       const { session: before, proof: beforeProof, lease, target, identity } = input;
       if (
         !isDeepStrictEqual(identity, cleanupIdentity(before)) ||
+        target.physicalEpoch !== before.originPhysicalEpoch ||
         (lease.attempt.phase === 'closing' && lease.attempt.fenceRef !== null) ||
         !['materializing', 'materialized', 'launching'].includes(before.state) ||
         beforeProof.cleanupOccurrence ||

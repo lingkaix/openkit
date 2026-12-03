@@ -1621,6 +1621,7 @@ export function applyNanoHostRecoveryMutation(
     if (
       occurrence &&
       (input.toState !== 'cleanup-pending' ||
+        target.physicalEpoch !== session.originPhysicalEpoch ||
         proof.cleanupOccurrence !== undefined ||
         !verifyOriginalPlacement?.(session) ||
         !isDeepStrictEqual(
@@ -1716,14 +1717,21 @@ export function applyNanoHostRecoveryMutation(
         throw new Error('NanoHost recovery cleanup has no exact original physical result.');
     }
     return sqlite.transaction(() => {
+      // A covered launch has no first command to claim. Traverse the same states within
+      // the receipt commit, without exposing an intermediate cleanup authority.
       const recovered =
         input.toState === 'physical-cleaned' &&
         input.cleanupResult &&
-        session.state === 'cleanup-failed';
+        (session.state === 'cleanup-failed' ||
+          (session.state === 'launching' &&
+            !proof.cleanupOccurrence &&
+            attempt.phase === 'closing' &&
+            attempt.fenceRef !== null &&
+            input.cleanupResult.kind === 'fenced-absence'));
       if (recovered)
         transitionWorkerBackendSessionState(owner, {
           ...key,
-          fromState: 'cleanup-failed',
+          fromState: session.state,
           toState: 'cleanup-pending',
         });
       const changed = transitionWorkerBackendSessionState(owner, {
