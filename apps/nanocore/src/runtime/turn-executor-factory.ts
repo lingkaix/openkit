@@ -808,6 +808,28 @@ function createNanoHostWorkerLifecycleRuntime(
             ))
           )
             return 'untouched-resident';
+          if (
+            finish &&
+            !readyBinding &&
+            !unenqueued &&
+            attempt.deadline === null &&
+            attempt.disposition === 'unknown' &&
+            attempt.terminalCause === 'credential-effect-unproved' &&
+            attempt.fenceRef === null
+          ) {
+            // Adopt only the observation this cleanup can have added between physical and finish.
+            // The Native writer still requires the exact detached original before finishing.
+            const fenced = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+            if (
+              fenced.fenceRef &&
+              isDeepStrictEqual(attempt, {
+                ...fenced,
+                updatedAt: attempt.updatedAt,
+                fenceRef: null,
+              })
+            )
+              attempt = fenced;
+          }
           return cleanupNanoHostPreparation(
             coreDb,
             {
@@ -943,6 +965,15 @@ function createNanoHostWorkerLifecycleRuntime(
           ) => {
             const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
             const unsubmitted = attempt.deadline === null;
+            // Cleanup can commit the original Epoch fence before the recovery caller projects the
+            // Workspace release. Use that early fence, not a cleanup clock, for the unknown import.
+            const releaseFence =
+              unsubmitted &&
+              !readyBinding &&
+              attempt.disposition === 'unknown' &&
+              attempt.terminalCause === 'credential-effect-unproved'
+                ? (attempt.fenceRef ?? fenceRef)
+                : fenceRef;
             if (attempt.disposition === 'accepted' || unsubmitted) {
               const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
               try {
@@ -950,7 +981,7 @@ function createNanoHostWorkerLifecycleRuntime(
                   sharedStore ?? new FsStore({ dataRoot: coreDb.dataRoot }),
                   workspace,
                   attempt.turnId,
-                  fenceRef,
+                  releaseFence,
                   { attemptId }
                 );
               } finally {
@@ -959,7 +990,7 @@ function createNanoHostWorkerLifecycleRuntime(
             }
             await nanoHostRecovery.releaseTerminalScopes!(
               attemptId,
-              fenceRef,
+              releaseFence,
               readyBinding ? 'ready-binding' : unsubmitted ? 'unused-preparation' : 'recovery'
             );
           },

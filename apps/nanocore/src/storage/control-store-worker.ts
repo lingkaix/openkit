@@ -407,6 +407,7 @@ import {
   matchesNanoHostCleanupInspection,
   NanoHostRecoveryRefusal,
   readNanoHostCleanupOnly,
+  readNanoHostFencedProviderImport,
   readNanoHostInitialImageDecision,
   readNanoHostOrphanCleanup,
   readNanoHostPreparationOccurrence,
@@ -2625,8 +2626,30 @@ function applyNanoHostOwnerMutation(
                     throw new ControlProductPreconditionError();
                   }
                 }
+                const providerImport =
+                  !readyBindingProof &&
+                  readNanoHostFencedProviderImport(
+                    core,
+                    workspace,
+                    sqlite,
+                    pkg.snapshot,
+                    attempt,
+                    coordinates,
+                    input.target
+                  );
                 let fencedUnactivated = false;
-                if (
+                if (providerImport) {
+                  const classification = input.classification;
+                  if (
+                    !providerImport.detached ||
+                    providerImport.materializationPending ||
+                    attempt.fenceRef !== providerImport.fenceRef ||
+                    (classification.kind !== 'finish' &&
+                      (classification.kind !== 'result' ||
+                        classification.result.kind !== 'fenced-absence'))
+                  )
+                    throw new ControlProductPreconditionError();
+                } else if (
                   !readyBindingProof &&
                   attempt.operationId !== null &&
                   attempt.deadline === null
@@ -2709,7 +2732,8 @@ function applyNanoHostOwnerMutation(
                           sqlite,
                           input.target,
                           session.originPhysicalEpoch
-                        ))
+                        )),
+                    Boolean(providerImport)
                   ),
                 };
               })
