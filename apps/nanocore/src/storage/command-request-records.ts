@@ -314,6 +314,12 @@ export function readNanoHostEpochFenceRecord(
   }
 }
 
+/** Reads when the verified original fence reservation closed predecessor admission. */
+export function readNanoHostEpochFenceReservedAt(db: CoreDb, fenceRef: string): string | null {
+  if (readNanoHostEpochFenceRecord(db, fenceRef).state !== 'settled') return null;
+  return readKernelRequestRow(db, fenceRef)?.createdAt ?? null;
+}
+
 /** Finds the last applied restriction for this physical Epoch, without consulting writer eligibility. */
 export function readPriorVaultEpochRestriction(
   db: CoreDb,

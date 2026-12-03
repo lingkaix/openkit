@@ -194,6 +194,7 @@ import { requireExecutionCredentialReceipts } from './execution-backend.js';
 import {
   createExecutionStepJournalReader,
   decodeExecutionJournalSpan,
+  readCompletedWorkerTurnCollection,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
@@ -7801,33 +7802,7 @@ export async function hasCompletedWorkerTurnCollection(
     'turnId' | 'attemptId' | 'sandboxBindingRef' | 'packageSnapshotId'
   >
 ): Promise<boolean> {
-  const { root, reader } = await readWorkerTurnJournal(workspaceDb, session.turnId);
-  const rows = workspaceDb.sqlite
-    .prepare(`SELECT step_id AS stepId FROM control_execution_steps
-    WHERE execution_id = ? AND json_extract(control_json, '$.kind') = 'collect'
-      AND json_extract(invocation_json, '$.carriage.operation') IN
-        ('worker.collect.transcript', 'worker.collect.capture', 'worker.collect.publication')
-    ORDER BY ordinal`)
-    .all(root.ref.executionId) as { stepId: string }[];
-  const operations = [
-    'worker.collect.transcript',
-    'worker.collect.capture',
-    'worker.collect.publication',
-  ];
-  let prefix = 0;
-  for (const { stepId } of rows) {
-    const invocation = await reader.readInvocation({ execution: root.ref, stepId });
-    if (
-      invocation.state === 'completed' &&
-      invocation.control.attemptId === session.attemptId &&
-      invocation.carriage.bindingRef === session.sandboxBindingRef &&
-      invocation.control.inputRefs.includes(session.packageSnapshotId) &&
-      invocation.carriage.operation === operations[prefix]
-    )
-      prefix += 1;
-    if (prefix === operations.length) return true;
-  }
-  return false;
+  return readCompletedWorkerTurnCollection(workspaceDb, session);
 }
 
 /** Retrieves one original planned obligation; absent or duplicate rows require recovery. */

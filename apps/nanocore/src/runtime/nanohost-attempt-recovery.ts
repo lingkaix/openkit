@@ -25,6 +25,7 @@ import {
   inspectAcceptedNanoHostFinalInDb,
   type NanoHostFinalCloseDecision,
   readNanoHostFinalCloseDecision,
+  readNanoHostLostReceiver,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
@@ -56,6 +57,7 @@ import {
   type SchedulerExecutionAttemptRecord,
   schedulerExecutionCorrelation,
 } from './execution-attempts.js';
+import { readCompletedWorkerTurnCollection } from './execution-journal.js';
 import {
   isNanoHostAttemptReconnectEligible,
   type NanoHostExecutionAttemptRecord,
@@ -93,7 +95,10 @@ import {
 } from './worker-governance-turn-executor.js';
 import { isAlreadyDecidedWorkerMcpItem } from './worker-mcp-decision.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
-import { hasPendingWorkspaceCapture } from './workspace-reconciliation-records.js';
+import {
+  hasAbandonedWorkspaceCapture,
+  hasPendingWorkspaceCapture,
+} from './workspace-reconciliation-records.js';
 import {
   listBackendWorkspaceHandles,
   listWorkspaceMaterializationRecords,
@@ -217,8 +222,7 @@ export async function finishStrandedNanoHostClose(
   attemptId: string
 ): Promise<boolean> {
   const { attempt, session, proof } = observeAdmittedAttempt(coreDb, recovery, attemptId);
-  if (attempt.phase !== 'closing' || !recovery.settleClaimAbsence || proof.cleanupOccurrence)
-    return false;
+  if (attempt.phase !== 'closing' || !recovery.settleClaimAbsence) return false;
   const lease = retainedLease(coreDb, attemptId);
   const target = requireRecoveryTarget(recovery, session);
   if (!target || target.physicalEpoch === session.originPhysicalEpoch) return false;
@@ -591,11 +595,34 @@ export async function runNanoHostAttemptRecoveryMaintenance(
       if (final) {
         if (input.isTurnExecutionActive?.(attempt.turnId)) continue;
         const lease = retainedLease(coreDb, session.attemptId);
-        if (
-          recovery.settleClaimAbsence &&
-          ['cleanup-pending', 'cleanup-failed'].includes(session.state)
-        ) {
-          const target = requireRecoveryTarget(recovery, session);
+        const claimed = ['cleanup-pending', 'cleanup-failed'].includes(session.state);
+        let target =
+          claimed && recovery.settleClaimAbsence
+            ? requireRecoveryTarget(recovery, session)
+            : undefined;
+        if (recovery.settleClaimAbsence && session.state === 'launching') {
+          const currentTarget = readRecovery(recovery, (sqlite) =>
+            getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId)
+          );
+          if (
+            currentTarget?.physicalEpoch &&
+            currentTarget.physicalEpoch !== session.originPhysicalEpoch
+          ) {
+            // Ordinary final recovery still owns publication of pending capture evidence.
+            // Once collection is complete or its original capture disposed, prove absence first.
+            const workspace = openRecoveryWorkspace(coreDb, native);
+            try {
+              if (
+                hasAbandonedWorkspaceCapture(workspace.db, session) ||
+                readCompletedWorkerTurnCollection(workspace.db, session)
+              )
+                target = currentTarget;
+            } finally {
+              workspace.db.sqlite.close();
+            }
+          }
+        }
+        if (target && recovery.settleClaimAbsence) {
           const settled = await recovery.settleClaimAbsence({
             lease,
             session,
@@ -679,6 +706,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
       // observation wakes that owner; the guard prevents a second physical cleanup takeover.
       if (input.isTurnExecutionActive?.(attempt.turnId)) continue;
       const workspace = openRecoveryWorkspace(coreDb, native);
+      let lostReceiver = false;
       try {
         assertEnvironmentPackageMatchesSession(workspace.environmentPackage, session);
         if (
@@ -779,6 +807,14 @@ export async function runNanoHostAttemptRecoveryMaintenance(
         );
         if (!cleaned) continue;
         session = cleaned;
+        if (finalDecision.state === 'absent' && native.disposition === 'accepted') {
+          const lease = retainedLease(coreDb, native.attemptId);
+          lostReceiver = readRecovery(
+            recovery,
+            (sqlite) =>
+              !!readNanoHostLostReceiver(coreDb, lease, { native: sqlite, workspace: workspace.db })
+          );
+        }
         const projection = await projectCleanup(
           workspace.db,
           session,
@@ -824,6 +860,22 @@ export async function runNanoHostAttemptRecoveryMaintenance(
           { kind: 'finish-cleanup' },
           now()
         );
+      if (lostReceiver) {
+        if (!settled || input.store?.getTurnById(native.turnId).status !== 'interrupted')
+          throw new Error('Lost NanoHost receiver has no interrupted Turn handoff.');
+        // The interrupted projection records no Worker result. Only governed abandonment
+        // may release the original exclusions when the collection handoffs cannot arrive.
+        await closeAdmittedAttempt(
+          coreDb,
+          recovery,
+          observeAdmittedAttempt(coreDb, recovery, native.attemptId),
+          closed.terminalCause ?? 'restart-native-recovery',
+          now(),
+          `turn:${native.turnId}:interrupted`,
+          finalDecision
+        );
+        continue;
+      }
       if (settled) {
         // Workspace evaluation prevented destructive loss of pending collection, and the
         // cleanup owner proved local destruction or an Epoch fence. Its handoff and teardown
@@ -1296,6 +1348,24 @@ async function cleanupPhysicalSession(
     )
       return null;
     throw new Error('NanoHost recovery retains the original cancellation final allowance.');
+  }
+  if (target.physicalEpoch !== originalSession.originPhysicalEpoch) {
+    // A successor Epoch is never a physical command target for this original attempt.
+    const lease = retainedLease(coreDb, originalSession.attemptId);
+    const current = readRecovery(recovery, (sqlite) => readNanoHostRecoveryLease(sqlite, lease));
+    if (!isDeepStrictEqual(current.session, originalSession) || !recovery.settleClaimAbsence)
+      throw new Error('NanoHost absence recovery has no exact original owner.');
+    const settled = await recovery.settleClaimAbsence({
+      lease,
+      session: originalSession,
+      proof: current.proof,
+      target,
+      identity: toRestartBackendIdentity(originalSession),
+      now,
+    });
+    if (settled.state !== 'ready' || settled.value === 'delegated-final')
+      throw new Error('NanoHost recovery has no exact physical absence acknowledgement.');
+    return settled.value.session;
   }
   if (recovery.claimCleanup && selectFirstOperation) {
     const lease = retainedLease(coreDb, originalSession.attemptId);

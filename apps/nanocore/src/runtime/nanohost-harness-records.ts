@@ -2833,6 +2833,49 @@ export function inspectNanoHostIdleCloseConsumption(
   return consumer === null ? null : { key: idleHarnessConsumptionKey(harness, result), consumer };
 }
 
+/** Reads the original Native close after its binding has been removed by successful projection. */
+export function hasSettledOriginalHarnessClose(
+  owner: NanoHostHarnessDb,
+  lease: NanoHostRecoveryLease,
+  sandboxRuntimeId: string
+): boolean {
+  const { attempt, grant } = lease;
+  const original = readNanoHostWorkerLease(owner, grant, attempt);
+  if (!original) return false;
+  const harness = requireHarness(owner, original.binding.harnessInstanceId);
+  const sequence = harness.operation_sequence;
+  const operationId = harness.operation_id;
+  if (
+    harness.sandbox_runtime_id !== sandboxRuntimeId ||
+    harness.operation !== 'session.close' ||
+    harness.operation_state !== 'settled' ||
+    !operationId ||
+    sequence === null ||
+    sequence <= original.binding.harnessSequence
+  )
+    return false;
+  const command = requireHarnessCloseCommand(harness);
+  const receipt = readRetainedHarnessResult(harness);
+  if (
+    command.agentSessionId !== attempt.agentSessionId ||
+    operationId !== harnessOperationId(harness, 'session.close', sequence, command) ||
+    !receipt ||
+    receipt.result.operationId !== operationId ||
+    receipt.result.sequence !== sequence ||
+    !isDeepStrictEqual(receipt.retained.consumerContext, {
+      workspaceId: attempt.workspaceId,
+      threadId: attempt.threadId,
+    })
+  )
+    return false;
+  const result = requireHarnessResult('session.close', receipt.result, harness.max_active_turns);
+  return (
+    result.disposition === 'succeeded' &&
+    result.body.state === 'closed' &&
+    result.body.privateState === 'absent'
+  );
+}
+
 /** Validates the close command retained by the same dispatch slot. */
 function requireHarnessCloseCommand(harness: HarnessRow) {
   if (
@@ -3040,6 +3083,61 @@ function requireConsumedHarnessResult(
   return consumption;
 }
 
+/** Reads only the retained settled result of this original Harness and Workspace consumer. */
+export function readCoveredNanoHostHarnessResult(
+  owner: NanoHostHarnessDb,
+  lease: NanoHostRecoveryLease,
+  sandboxRuntimeId: string
+) {
+  const { grant, attempt } = lease;
+  const original = readNanoHostWorkerLease(owner, grant, attempt);
+  if (!original) return null;
+  const harness = requireHarness(owner, original.binding.harnessInstanceId);
+  const operation = harness.operation;
+  const operationId = harness.operation_id;
+  const sequence = harness.operation_sequence;
+  if (
+    harness.sandbox_runtime_id !== sandboxRuntimeId ||
+    harness.operation_state !== 'settled' ||
+    !operation ||
+    !operationId ||
+    sequence === null ||
+    (operation === 'turn.start'
+      ? operationId !== original.binding.harnessOperationId ||
+        sequence !== original.binding.harnessSequence
+      : sequence <= original.binding.harnessSequence) ||
+    !harness.command_body_json ||
+    sha256Hex(harness.command_body_json) !== harness.command_fingerprint
+  )
+    return null;
+  const durableBody = readJsonObject(harness.command_body_json);
+  const command = requireDurableHarnessBody(operation, durableBody);
+  const receipt = readRetainedHarnessResult(harness);
+  if (
+    operationId !== harnessOperationId(harness, operation, sequence, durableBody) ||
+    command.agentSessionId !== attempt.agentSessionId ||
+    !receipt ||
+    receipt.result.operationId !== operationId ||
+    receipt.result.sequence !== sequence ||
+    (command.turnId !== undefined && command.turnId !== attempt.turnId) ||
+    (command.leaseId !== undefined && command.leaseId !== attempt.attemptId) ||
+    (command.packageSnapshotId !== undefined && command.packageSnapshotId !== attempt.inputRef)
+  )
+    return null;
+  // A successful close has already deleted its binding; its immutable receipt kept the receiver.
+  const context =
+    receipt.retained.consumerContext ?? readHarnessConsumerContext(owner, harness, command);
+  if (!isDeepStrictEqual(context, { workspaceId: attempt.workspaceId, threadId: attempt.threadId }))
+    return null;
+  return {
+    operation,
+    operationId,
+    sequence,
+    bindingRef: harness.harness_binding_ref,
+    result: requireHarnessResult(operation, receipt.result, harness.max_active_turns),
+  };
+}
+
 /**
  * Reads the original Turn's close from its retained Harness slot and Workspace invocation.
  * A consumed local result covers only its binding. A later fenced observation covers the old Sandbox.
@@ -3049,8 +3147,7 @@ export function readNanoHostRecoveredHarnessClose(
   owner: NanoHostHarnessDb,
   workspace: WorkspaceDb,
   lease: NanoHostRecoveryLease,
-  target: NanoHostRuntimeTargetRecord,
-  cleanupUnknownAt?: string
+  target: NanoHostRuntimeTargetRecord
 ) {
   const { attempt, grant } = lease;
   const original = readNanoHostWorkerLease(owner, grant, attempt);
@@ -3070,16 +3167,13 @@ export function readNanoHostRecoveredHarnessClose(
       target.targetId,
       session.originPhysicalEpoch
     );
+  const laterFence =
+    target.physicalEpoch !== session.originPhysicalEpoch
+      ? readAppliedOriginalEpochFenceRef(coreDb, owner.sqlite, target, session.originPhysicalEpoch)
+      : null;
   if (
     attempt.phase !== 'closing' ||
-    (attempt.fenceRef !== null &&
-      (target.physicalEpoch === session.originPhysicalEpoch ||
-        readAppliedOriginalEpochFenceRef(
-          coreDb,
-          owner.sqlite,
-          target,
-          session.originPhysicalEpoch
-        ) !== attempt.fenceRef)) ||
+    (attempt.fenceRef !== null && laterFence !== attempt.fenceRef) ||
     !['cleanup-pending', 'cleanup-failed'].includes(session.state) ||
     harness.operation !== 'session.close' ||
     !operationId ||
@@ -3248,26 +3342,20 @@ export function readNanoHostRecoveredHarnessClose(
       : null;
   }
 
+  // The absence writer can retire this exact queued/dispatched command to unknown after
+  // readiness, so a journal or Harness bookkeeping clock cannot qualify or disqualify it.
   if (
     !sandbox ||
-    (!(harness.operation_state === 'dispatched' && close.state === 'intent') &&
-      !(harness.operation_state === 'unknown' && close.state === 'unknown'))
-  )
-    return null;
-  if (
-    (receipt && receipt.result.disposition !== 'unknown') ||
+    !laterFence ||
     target.connectionGeneration <= Number(grant.generation) ||
-    target.physicalEpoch === session.originPhysicalEpoch ||
-    target.observedAt <= harness.updated_at ||
-    target.observedAt <= session.updatedAt ||
-    (cleanupUnknownAt !== undefined && target.observedAt <= cleanupUnknownAt)
+    (receipt && receipt.result.disposition !== 'unknown') ||
+    (!(
+      close.state === 'intent' &&
+      ['queued', 'dispatched', 'unknown'].includes(harness.operation_state)
+    ) &&
+      !(close.state === 'unknown' && harness.operation_state === 'unknown'))
   )
     return null;
-  if (close.state === 'unknown') {
-    const ended = readExecutionJournalEndedStep(workspace, close.ref);
-    if (BigInt(Date.parse(target.observedAt)) * 1_000_000n <= ended.span.endTimeUnixNano)
-      return null;
-  }
   const receiver = readHarnessConsumerContext(owner, harness, command);
   if (receiver.workspaceId !== attempt.workspaceId || receiver.threadId !== attempt.threadId)
     return null;

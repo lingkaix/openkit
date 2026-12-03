@@ -74,6 +74,22 @@ export async function createNativeTaskAdmissionFixture(
     hostReportsReadiness?: true;
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
+    /** Overrides `session.inspect` `childState` for rows modeling a live resident proof. */
+    terminalInspectChildState?: 'absent' | 'running';
+    /**
+     * Overrides `session.inspect` handle state for rows modeling an exited Codex child
+     * (`childState: 'absent'`, `state: 'failed'` -> `nativeHandleState: 'unknown', nativeHandleDigest: null`,
+     * packages/worker-shim/src/harness.ts:506-509,540-560,725,913-920;
+     * packages/worker-shim/src/adapters/codex.ts:620-632,654-657).
+     */
+    terminalInspectHandleState?: 'ready' | 'unknown';
+    /**
+     * Models a fresh Codex session where `session.open` and the first `turn.start` reply
+     * `nativeHandleState: 'pending'` with `nativeHandleDigest: null` before supply bind creates
+     * the native thread (packages/worker-shim/src/adapters/codex.ts:466-467,654-677,758-815,1313-1346;
+     * packages/worker-shim/src/harness.ts:493-516,763-767,906-933).
+     */
+    freshCodexStart?: true;
     /** Delegates only interrupt refusal to the receiving Harness under test. */
     interruptRefusal?: (
       command: harnessOwner.NanoHostHarnessCommand
@@ -255,7 +271,9 @@ export async function createNativeTaskAdmissionFixture(
         }
         return result;
       }
+      // Stock reply: apps/nanohost/src/main.rs:822-828; guard: epoch_coordinator.rs:3538-3579.
       if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
+      // Stock reply: apps/nanohost/src/main.rs:1022-1024; guard: epoch_coordinator.rs:2815-2819.
       if (request.kind === 'image.inspect')
         return {
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -274,6 +292,7 @@ export async function createNativeTaskAdmissionFixture(
             targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({ target })),
           },
         };
+      // Stock reply: apps/nanohost/src/main.rs:746-781; guard: epoch_coordinator.rs:3054-3167,3217-3363.
       if (request.kind === 'sandbox.create') {
         const storage = request.input.storage as { targets: object[] };
         const placement = request.input.placement as
@@ -302,6 +321,7 @@ export async function createNativeTaskAdmissionFixture(
         }
         return result;
       }
+      // Stock reply: apps/nanohost/src/main.rs:783-821; guard: epoch_coordinator.rs:3261-3382.
       if (request.kind === 'bridge.open') {
         const ref = request.input.sandboxIntegrationBindingRef;
         if (typeof ref !== 'string' || !ref)
@@ -327,6 +347,9 @@ export async function createNativeTaskAdmissionFixture(
               }
             : {}),
         };
+      // Stock replies: baseline apps/nanohost/src/main.rs:1047-1053, workspace_collect.rs:990-996;
+      // non-baseline no_new_head workspace_collect.rs:1024-1037;
+      // guard: resolve_collection at epoch_coordinator.rs:2777-2789 (called from workspace_collect.rs:491).
       if (request.kind === 'workspace.collect')
         return request.input.mode === 'baseline'
           ? {
@@ -338,6 +361,7 @@ export async function createNativeTaskAdmissionFixture(
               },
             }
           : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
+      // Stock reply: apps/nanohost/src/main.rs:903-982; guard: epoch_coordinator.rs:4007-4119.
       if (request.kind === 'file.export') {
         const transcript = [...transcripts.values()].find(
           (candidate) => candidate.lineage.packageSnapshotId === request.input.packageSnapshotId
@@ -621,6 +645,14 @@ export async function createNativeTaskAdmissionFixture(
             if (!binding) throw new Error('Native command lacks its opened Session.');
             turn = executions.get(String(command.body.turnId ?? binding.turnId));
             const ready = { nativeHandleState: 'ready', nativeHandleDigest: 'a'.repeat(64) };
+            // Stock fresh Codex starts without a thread or rollout until the first Turn's supply bind:
+            // packages/worker-shim/src/adapters/codex.ts:466-467,654-677,758-815,1313-1346;
+            // session.open (packages/worker-shim/src/harness.ts:493-516,906-933) and the first
+            // turn.start (packages/worker-shim/src/harness.ts:763-767) report pending with a null digest.
+            const pending = { nativeHandleState: 'pending', nativeHandleDigest: null };
+            const openHandle = options.freshCodexStart ? pending : ready;
+            const startHandle =
+              options.freshCodexStart && binding.state === 'open' ? pending : ready;
             const operations: Record<string, [string[], string, Record<string, unknown>]> = {
               'session.open': [
                 ['new'],
@@ -628,13 +660,17 @@ export async function createNativeTaskAdmissionFixture(
                 {
                   state: 'open',
                   maxActiveTurns: command.body.maxActiveTurns,
-                  ...ready,
+                  ...openHandle,
                   ...(options.workspaceGitBaseline
                     ? { workspaceGitBaseline: options.workspaceGitBaseline }
                     : {}),
                 },
               ],
-              'turn.start': [['open', 'completed'], 'running', { state: 'started', ...ready }],
+              'turn.start': [
+                ['open', 'completed'],
+                'running',
+                { state: 'started', ...startHandle },
+              ],
               'turn.steer': [
                 ['running'],
                 'running',
@@ -649,10 +685,15 @@ export async function createNativeTaskAdmissionFixture(
                 ['open', 'completed'],
                 binding.state,
                 {
+                  // Stock reply: packages/worker-shim/src/harness.ts:540-560,906-933;
+                  // Codex guard: packages/worker-shim/src/adapters/codex.ts:620-632,654-677
+                  // (ready requires a live running child; exited child reports absent/unknown/null).
                   state: options.requireTerminalSessionClose?.() ? 'failed' : 'open',
-                  childState: 'absent',
+                  childState: options.terminalInspectChildState ?? 'absent',
                   cleanupState: 'clean',
-                  ...ready,
+                  ...(options.terminalInspectHandleState === 'unknown'
+                    ? { nativeHandleState: 'unknown', nativeHandleDigest: null }
+                    : ready),
                 },
               ],
               'session.close': [

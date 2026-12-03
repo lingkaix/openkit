@@ -947,12 +947,15 @@ const nanoHostRecoveryClassificationInput = z
         (classification.kind === 'arm-reconnect' || classification.kind === 'needs-evidence'))
   )
   .refine(
-    ({ workspaceIdentity, classification }) =>
+    ({ workspaceIdentity, classification, expectedPhase, expectedRecovery }) =>
       Boolean(workspaceIdentity) ===
       (classification.kind === 'transition' &&
         (classification.cleanupResult?.kind === 'workspace-cleaned' ||
           (classification.toState === 'physical-cleaned' &&
-            classification.cleanupResult?.kind === 'harness-close')))
+            (classification.cleanupResult?.kind === 'harness-close' ||
+              (classification.cleanupResult?.kind === 'fenced-absence' &&
+                expectedPhase === 'closing' &&
+                !expectedRecovery.cleanupOccurrence)))))
   );
 
 const cleanupOnlyClassification = z.strictObject({

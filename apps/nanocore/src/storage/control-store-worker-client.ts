@@ -3320,6 +3320,23 @@ class ControlStoreWorkerClient {
     );
   }
 
+  /** Admits an existing Workspace writer before a Core/Native peer read needs its opening. */
+  private async openExistingWorkspaceKey(dataRoot: string, workspaceId: string): Promise<string> {
+    const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+    const database = `workspace:${workspaceDbPath(dataRoot, workspaceId)}`;
+    if (!this.openings.has(database))
+      await this.open({
+        database,
+        path: scope.path,
+        dataRoot,
+        create: false,
+        initialize: 'workspace',
+        productOwner: scope.owner,
+        contentMount: scope.contentMount,
+      });
+    return database;
+  }
+
   /** Opens an existing file after kernel boot and before its owner starts effects. */
   async openServerOwner<Owner extends ServerOwnerDescriptor['owner']>(
     dataRoot: string,
@@ -3986,18 +4003,7 @@ class ControlStoreWorkerClient {
         } finally {
           reader.sqlite.close();
         }
-        const workspaceScope = nativeProductScope(root, { kind: 'workspace', workspaceId });
-        const workspaceKey = `workspace:${workspaceDbPath(root, workspaceId)}`;
-        if (!this.openings.has(workspaceKey))
-          await this.open({
-            database: workspaceKey,
-            path: workspaceScope.path,
-            dataRoot: root,
-            create: false,
-            initialize: 'workspace',
-            productOwner: workspaceScope.owner,
-            contentMount: workspaceScope.contentMount,
-          });
+        const workspaceKey = await this.openExistingWorkspaceKey(root, workspaceId);
         const workspace = this.openings.get(workspaceKey);
         const workspaceIdentity = workspace?.identity;
         if (
@@ -5296,7 +5302,10 @@ class ControlStoreWorkerClient {
                   if (
                     classification.kind === 'transition' &&
                     (classification.cleanupResult?.kind === 'workspace-cleaned' ||
-                      classification.cleanupResult?.kind === 'harness-close')
+                      classification.cleanupResult?.kind === 'harness-close' ||
+                      (classification.cleanupResult?.kind === 'fenced-absence' &&
+                        expectedPhase === 'closing' &&
+                        !expectedRecovery.cleanupOccurrence))
                   )
                     return withCoreHold((identity) =>
                       withWorkspaceForAttempt(lease.grant.attemptId, (workspaceIdentity) =>
@@ -8926,18 +8935,21 @@ class ControlStoreWorkerClient {
             .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
             .pluck()
             .get(workspaceId);
-          const path = workspaceDbPath(dataRoot, workspaceId);
           if (status === 'retired') {
             // The closed execution gate stays closed. Capture exclusion protects this file pin.
+            const path = workspaceDbPath(dataRoot, workspaceId);
             const file = lstatSync(path, { throwIfNoEntry: false });
             if (!file?.isFile() || file.nlink !== 1 || realpathSync(path) !== path)
               throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
             retiredWorkspaceFileIdentity = `${file.dev}:${file.ino}`;
-          } else {
-            idleWorkspace = this.openings.get(`workspace:${path}`);
           }
         } finally {
           reader.sqlite.close();
+        }
+        if (retiredWorkspaceFileIdentity === undefined) {
+          // Cold boot verifies existing files. Admit only the non-retired writer under this gate.
+          const key = await this.openExistingWorkspaceKey(dataRoot, workspaceId);
+          idleWorkspace = this.openings.get(key);
         }
       }
       const workspaceOwnerIdentity =

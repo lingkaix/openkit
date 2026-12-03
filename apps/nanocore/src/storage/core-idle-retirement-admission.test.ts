@@ -479,6 +479,7 @@ it.each(['unchanged', 'withheld', 'substituted'] as const)(
     Atomics.store(observation, 0, 1);
     if (cut === 'unchanged') {
       await expect(publishCoreJournal(coreDb, input)).resolves.toEqual(expect.any(String));
+      expect(getControlStoreWorkerClient()['openings'].has(`workspace:${path}`)).toBe(false);
       expect(Array.from(observation)).toEqual([1, 1, 1, 1]);
     } else {
       await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(

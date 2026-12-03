@@ -98,6 +98,7 @@ import {
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
+  hasSettledOriginalHarnessClose,
   matchConsumedNanoHostDelete,
   readNanoHostReadyBindingCleanup,
   readOriginalNanoHostDeleteAddress,
@@ -1988,7 +1989,8 @@ function readTerminalReleaseWorkspace(
   workspace: WorkspaceDb,
   input: Pick<TerminalReleaseInput, 'workspaceExecutionId' | 'workspaceSteps' | 'fenceRef'>,
   lease: NanoHostRecoveryLease,
-  abandonment?: NonNullable<NanoHostRecoveryReleaseInput['abandonment']>
+  abandonment?: NonNullable<NanoHostRecoveryReleaseInput['abandonment']>,
+  lostReceiver?: true
 ) {
   const { attempt, grant } = lease;
   const owner = { kind: 'workspace' as const, workspaceId: attempt.workspaceId };
@@ -2015,9 +2017,10 @@ function readTerminalReleaseWorkspace(
     workspace.workspaceId !== attempt.workspaceId ||
     root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
     root.workId !== grant.turnId ||
-    root.phase !== 'closed' ||
-    root.openSteps.length !== 0 ||
-    root.exclusionRefs.length !== 0 ||
+    (!lostReceiver &&
+      (root.phase !== 'closed' ||
+        root.openSteps.length !== 0 ||
+        root.exclusionRefs.length !== 0)) ||
     root.fingerprint !== rootFingerprint(predecessor ?? attempt)
   )
     throw new CoreJournalRefusal('Original Workspace release is unresolved.');
@@ -2047,8 +2050,44 @@ function readTerminalReleaseWorkspace(
       throw new CoreJournalRefusal('Original Workspace release step conflicts.');
     return { ended, carriage: invocation.carriage };
   };
+  if (lostReceiver) {
+    const [release] = root.openSteps;
+    if (root.phase !== 'closing' || root.openSteps.length !== 1 || !release)
+      throw new CoreJournalRefusal('Original interrupted Workspace release is unresolved.');
+    const { control, carriage } = readExecutionJournalInvocation(workspace, release);
+    if (
+      control.kind !== 'release' ||
+      control.attemptId !== attempt.attemptId ||
+      control.workId !== attempt.turnId ||
+      !isDeepStrictEqual(control.inputRefs, [attempt.turnId, attempt.inputRef]) ||
+      carriage.operation !== 'worker.release' ||
+      carriage.bindingRef !== grant.bindingRef
+    )
+      throw new CoreJournalRefusal('Original interrupted Workspace release conflicts.');
+    const turn = readProduct(workspace.sqlite, owner, 'turn', attempt.turnId);
+    const scope = { ...nativeProductScope(db.dataRoot, owner), sqlite: workspace.sqlite };
+    const events = readNativeProductEntries(scope, attempt.turnId, 'event')
+      .map(({ value }) => StoredEventV1Schema.parse(value))
+      .filter((event) => event.event === 'turn.completed' || event.data.type === 'turn-completed');
+    const event = events[0];
+    if (
+      attempt.outcomeRef !== `turn:${attempt.turnId}:interrupted` ||
+      !turn ||
+      turn.record.status !== 'interrupted' ||
+      turn.record.threadId !== attempt.threadId ||
+      turn.record.agentSessionId !== attempt.agentSessionId ||
+      events.length !== 1 ||
+      event?.event !== 'turn.completed' ||
+      event.data.type !== 'turn-completed' ||
+      event.data.stopReason !== 'aborted' ||
+      event.timestamp !== turn.record.completedAt ||
+      !terminalEventMatchesTerminal(event.data, attempt.turnId, turn.record, turn.record)
+    )
+      throw new CoreJournalRefusal('Original interrupted Workspace handoff conflicts.');
+  }
   const handoffs: ExecutionHandoff[] = [];
   for (const [key, kind, stepKind, operation] of workerHandoffSteps) {
+    if (lostReceiver && key !== 'terminal') continue;
     if (abandonment?.missing.some((gap) => gap.kind === kind)) {
       // Accepted work can waive only the original transcript after an explicit Workspace loss.
       if (key !== 'evidence' || !abandonment.transcriptLoss)
@@ -2099,12 +2138,14 @@ function readTerminalReleaseWorkspace(
       digest: input.workspaceSteps[key].digest,
     });
   }
-  const release = inspect('release', 'release', 'worker.release');
-  if (
-    release.carriage.bindingRef !== grant.bindingRef ||
-    !isDeepStrictEqual(release.ended.control.outputRefs, [input.fenceRef])
-  )
-    throw new CoreJournalRefusal('Original Workspace release fence conflicts.');
+  if (!lostReceiver) {
+    const release = inspect('release', 'release', 'worker.release');
+    if (
+      release.carriage.bindingRef !== grant.bindingRef ||
+      !isDeepStrictEqual(release.ended.control.outputRefs, [input.fenceRef])
+    )
+      throw new CoreJournalRefusal('Original Workspace release fence conflicts.');
+  }
   const consume = inspect('consume', 'consume-receipt', 'turn.start');
   const [fingerprint] = consume.ended.control.inputRefs;
   if (
@@ -2772,6 +2813,46 @@ function inspectAttemptAbandonmentRequestKey(
   }
 }
 
+/** Proves the original receiver is gone without treating absence as a Workspace collection receipt. */
+export function readNanoHostLostReceiver(
+  db: CoreDb,
+  lease: NanoHostRecoveryLease,
+  readers: { readonly native: FinalNativeReader; readonly workspace: WorkspaceDb }
+) {
+  const { attempt } = lease;
+  const { native, workspace } = readers;
+  if (
+    attempt.disposition !== 'accepted' ||
+    !native.readonly ||
+    !workspace.sqlite.readonly ||
+    workspace.dataRoot !== db.dataRoot ||
+    workspace.workspaceId !== attempt.workspaceId
+  )
+    return null;
+  const session = getWorkerBackendSession({ sqlite: native }, attempt.attemptId);
+  const target = session && getNanoHostRuntimeTarget({ sqlite: native }, session.runtimeTargetId);
+  const physical = target && readQualifiedFencedNanoHostCloseout(db, native, lease, target);
+  if (
+    !physical ||
+    readNanoHostFinalCloseDecision(db, native, attempt.attemptId, physical.session).state !==
+      'absent' ||
+    listBackendWorkspaceHandles(workspace, attempt.workspaceId).some(
+      (handle) => handle.packageSnapshotId === attempt.inputRef
+    ) ||
+    listWorkspaceMaterializationRecords(workspace, attempt.workspaceId).some(
+      (record) => record.packageSnapshotId === attempt.inputRef
+    ) ||
+    workspace.sqlite
+      .prepare(`SELECT 1 FROM control_execution_steps AS s
+        JOIN control_executions AS e ON e.id=s.execution_id
+        WHERE e.work_id=? AND json_extract(s.invocation_json,'$.carriage.operation') IN (?,?,?)
+        LIMIT 1`)
+      .get(attempt.turnId, ...workerHandoffSteps.slice(1).map(([, , , operation]) => operation))
+  )
+    return null;
+  return physical;
+}
+
 /** Rebuilds the administrator command only from the pinned original Core, Workspace, and Native owners. */
 function readCoreNanoHostAttemptAbandonment(
   db: CoreDb,
@@ -2819,7 +2900,10 @@ function readCoreNanoHostAttemptAbandonment(
     connectionGeneration: cleanup.connectionGeneration,
     physicalEpoch: cleanup.physicalEpoch,
   };
-  const fenceRef = `worker-backend:${attempt.attemptId}:${cleanup.observedAt}`;
+  const lostReceiver = readNanoHostLostReceiver(db, lease, readers);
+  const fenceRef = lostReceiver
+    ? attempt.fenceRef!
+    : `worker-backend:${attempt.attemptId}:${cleanup.observedAt}`;
   if (!verifyNanoHostTerminalDrainAndRevocation(readers.native, lease, fenceRef, undefined, db))
     return null;
 
@@ -2861,12 +2945,9 @@ function readCoreNanoHostAttemptAbandonment(
     'consume-receipt',
     'turn.start'
   );
-  const release = readAbandonmentWorkspaceStep(
-    readers.workspace,
-    execution,
-    'release',
-    'worker.release'
-  );
+  const release = lostReceiver
+    ? null
+    : readAbandonmentWorkspaceStep(readers.workspace, execution, 'release', 'worker.release');
   const loss = readAbandonmentWorkspaceStep(
     readers.workspace,
     execution,
@@ -2901,6 +2982,14 @@ function readCoreNanoHostAttemptAbandonment(
     scopeRef: string;
   }[] = [];
   for (const scope of selection) {
+    if (lostReceiver) {
+      // No original collection occurrences exist to name. Record their absence for each
+      // selected scope, without accepting any submitted reference that has no owner.
+      if (scope.missingHandoffRefs.length !== 0) return null;
+      for (const [, kind] of workerHandoffSteps.slice(1))
+        missing.push({ kind, scopeRef: scope.scopeRef });
+      continue;
+    }
     for (const reference of scope.missingHandoffRefs) {
       const kind = [...refs].find(([, value]) => value === reference)?.[0];
       if (!kind) return null;
@@ -2931,7 +3020,8 @@ function readCoreNanoHostAttemptAbandonment(
       readers.workspace,
       { ...acceptedWorkspace, fenceRef },
       lease,
-      abandonment
+      abandonment,
+      lostReceiver ? true : undefined
     ).handoffs;
   } catch {
     return null;
@@ -3565,7 +3655,17 @@ function readCoreNanoHostSubmittedUnknownReleaseProof(
     physical.target.deploymentId !== input.target.deploymentId ||
     physical.cleanup.connectionGeneration !== input.target.connectionGeneration ||
     physical.cleanup.physicalEpoch !== input.target.physicalEpoch ||
-    input.fenceRef !== `worker-backend:${attempt.attemptId}:${physical.observedAt}` ||
+    (input.fenceRef !== `worker-backend:${attempt.attemptId}:${physical.observedAt}` &&
+      (physical.cleanup.physicalEpoch === physical.session.originPhysicalEpoch ||
+        !matchesNanoHostTerminalFence(
+          db,
+          native,
+          attempt,
+          physical.session,
+          input.fenceRef,
+          physical.observedAt
+        ) ||
+        (!receiptExists && !hasCoveredOriginalBackendBinding(db, native, lease)))) ||
     (!receiptExists &&
       !verifyNanoHostTerminalDrainAndRevocation(native, lease, input.fenceRef, true, db)) ||
     !native.readonly ||
@@ -4001,7 +4101,8 @@ export function releaseCoreNanoHostRecoveryInDb(
         readers.workspace,
         { ...input.acceptedWorkspace, fenceRef: input.fenceRef },
         lease,
-        abandonment
+        abandonment,
+        abandonment && readNanoHostLostReceiver(db, lease, readers) ? true : undefined
       );
       const native = readNanoHostWorkerLease({ sqlite: readers.native }, grant, attempt);
       if (
@@ -4527,6 +4628,46 @@ export function isRetiredOriginalAgentSessionBinding(
   }
 }
 
+/** Joins covering retirement to the retained original binding or its exact Native close. */
+export function hasCoveredOriginalBackendBinding(
+  core: CoreDb,
+  sqlite: CoreDb['sqlite'],
+  lease: NanoHostRecoveryLease
+): boolean {
+  const { attempt } = lease;
+  const bindingId = sqlite
+    .prepare(`SELECT agent_session_runtime_binding_id
+    FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
+    .pluck()
+    .get(attempt.agentSessionId);
+  if (typeof bindingId === 'string')
+    return isRetiredOriginalAgentSessionBinding(core, sqlite, attempt, bindingId);
+  if (bindingId !== undefined || !hasRetirementAttemptFence(attempt)) return false;
+  const native = { sqlite };
+  try {
+    const covered = requireCorePlacementWriterAbsence(
+      core,
+      native,
+      attempt.attemptId,
+      attempt.bindingRef,
+      'retained'
+    );
+    const { placement } = covered.original;
+    return (
+      covered.absence === 'epoch' &&
+      placement.releaseProofRef === covered.proofRef &&
+      !!placement.providerNativeId &&
+      readCorePlacementRetirement(core, attempt.bindingRef, placement.sandboxRuntimeId)?.control
+        .attemptId === attempt.attemptId &&
+      !getWorkerStorageBindingForSandbox(native, { sandboxBindingRef: attempt.bindingRef }) &&
+      hasSettledOriginalHarnessClose(native, lease, placement.sandboxRuntimeId)
+    );
+  } catch (error) {
+    if (error instanceof CoreJournalRefusal) return false;
+    throw error;
+  }
+}
+
 /** Qualifies only the already-detached original for terminal handoff under its committed fence. */
 export function readQualifiedFencedNanoHostCloseout(
   core: CoreDb,
@@ -4554,15 +4695,7 @@ export function readQualifiedFencedNanoHostCloseout(
     )
   )
     return null;
-  const bindingId = sqlite
-    .prepare(`SELECT agent_session_runtime_binding_id
-    FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
-    .pluck()
-    .get(attempt.agentSessionId);
-  return typeof bindingId === 'string' &&
-    isRetiredOriginalAgentSessionBinding(core, sqlite, attempt, bindingId)
-    ? receipt
-    : null;
+  return hasCoveredOriginalBackendBinding(core, sqlite, lease) ? receipt : null;
 }
 
 /** Reserves the original fenced resident's physical scope against one pinned Native snapshot. */
@@ -4766,6 +4899,18 @@ export function reserveCoreIdleCleanupInDb(
     read: (query) => ({ state: 'ready', value: query(native) }),
   });
   const originalDrain = refusal ? nativeRead.readResident(input.sandboxBindingRef) : undefined;
+  // An unproved interrupt retains its Native slot. Only the exact submitted Turn under the
+  // applied original Epoch fence may keep that historical slot through covering retirement.
+  const fencedLease =
+    fencedPredecessor &&
+    attempt.phase === 'closing' &&
+    attempt.deadline !== null &&
+    attempt.fenceRef ===
+      readAppliedOriginalEpochFenceRef(db, native, target, anchor.originPhysicalEpoch)
+      ? readRetainedNanoHostSubmission(db, attempt.attemptId)?.lease
+      : null;
+  const fencedActive =
+    fencedLease && verifyNanoHostCleanupSubmitPlacement(db, native, fencedLease, anchor);
   if (
     !resident ||
     (cleanup && resident.drain !== 'draining') ||
@@ -4774,15 +4919,29 @@ export function reserveCoreIdleCleanupInDb(
     (!refusal &&
       // The qualified predecessor cannot produce another effect. Its unknown outcome stays unknown.
       native
-        .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ?
-        AND (h.schema_version <> 1 OR h.active_turn_count <> 0
+        .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = @sandboxId
+        AND (h.schema_version <> 1 OR h.active_turn_count <> (
+            SELECT count(*) FROM agent_session_runtime_bindings b
+            WHERE b.harness_instance_id=h.harness_instance_id AND @fencedActive=1
+              AND b.agent_session_id=@agentSession AND b.current_turn_id=@turnId
+              AND b.current_attempt_id=@attemptId)
           OR (h.operation_state NOT IN ('idle', 'settled')
-            AND NOT (? = 1 AND h.operation_state = 'unknown'))
+            AND NOT (@fencedPredecessor = 1 AND h.operation_state = 'unknown'))
           OR EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
             WHERE b.harness_instance_id = h.harness_instance_id
-            AND (b.schema_version <> 1 OR b.current_turn_id IS NOT NULL
-              OR b.current_attempt_id IS NOT NULL))) LIMIT 1`)
-        .get(resident.id, fencedPredecessor ? 1 : 0))
+            AND (b.schema_version <> 1 OR ((b.current_turn_id IS NOT NULL
+              OR b.current_attempt_id IS NOT NULL) AND NOT (
+                @fencedActive=1 AND b.agent_session_id=@agentSession
+                AND b.current_turn_id IS @turnId AND b.current_attempt_id IS @attemptId
+              ))))) LIMIT 1`)
+        .get({
+          sandboxId: resident.id,
+          fencedActive: fencedActive ? 1 : 0,
+          fencedPredecessor: fencedPredecessor ? 1 : 0,
+          agentSession: anchor.agentSessionId,
+          turnId: attempt.turnId,
+          attemptId: attempt.attemptId,
+        }))
   )
     throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
 
