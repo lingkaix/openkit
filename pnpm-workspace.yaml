@@ -6,6 +6,7 @@ minimumReleaseAgeExclude: []
 strictDepBuilds: true
 blockExoticSubdeps: true
 patchedDependencies:
+  '@earendil-works/pi-ai@0.99.2': patches/@earendil-works__pi-ai@0.99.2.patch
   '@earendil-works/pi-coding-agent@1.5.2': patches/pi-coding-agent-1.5.2-openkit-native-state.patch
   '@pandatix/js-cvss@0.4.4': patches/js-cvss-0.4.4-node-esm.patch
 allowBuilds:

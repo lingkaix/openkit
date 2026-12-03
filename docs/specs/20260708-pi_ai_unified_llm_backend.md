@@ -264,6 +264,8 @@ Stock IR belongs only to in-flight calls. Retained OpenKit schemas own persisten
 
 Replacing the adapter must not change a public API or configuration contract so that it matches pi implementation vocabulary.
 
+Responses function-call argument deltas carry raw text and do not reparse the accumulated prefix. Consumers use the raw deltas and the parsed terminal arguments, not the parsed arguments in intermediate tool blocks. Preserve the event sequence, final parse, and partial arguments at stream failure. The pin-specific pi-ai 0.99.2 patch keeps the existing completion and failure rules; remove it when an upgrade supplies bounded parsing and passes the same contract tests.
+
 The old account and Responses source is physically removed. No live compatibility backend branch remains.
 
 ## Implementation
@@ -278,7 +280,6 @@ The old account and Responses source is physically removed. No live compatibilit
 
 - Codex real-use acceptance - An owner-governed opt-in run has not proved the exact release, injected store, native Responses and streaming, safely exercisable refresh, absence of ambient fallback, cache inputs, and reported cache usage when supplied; no cache hit is required. Dependency import, deterministic tests, and upgrade review do not replace this proof. - #814
 - xAI credential-backed real-use - Deterministic support does not establish entitlement or a completed acceptance run. Activation stays with the account owner. - #347
-- Streamed tool-argument parsing - Stock `@earendil-works/pi-ai` `0.99.2` reparses the accumulated Responses function-call argument on every argument delta in `processResponsesStream`. One offline pass, `apps/nanocore/scripts/measure-streamed-tool-arguments.ts`, fed 100, 1000, and 5000 deltas at 8 KB and at 64 KB. Accumulated-argument parse counts were 102, 1002, and 5002 at both sizes, which are the delta reparses plus the arguments-done and output-item-done parses. Elapsed times were 37.425 ms, 208.159 ms, and 984.043 ms at 8 KB, and 70.691 ms, 795.152 ms, and 4245.647 ms at 64 KB. `JSON.parse` calls were 300, 2999, and 14995 at 8 KB, and 300, 3000, and 15000 at 64 KB. Verdict: the cost is quadratic, and it is a problem at 8 KB and at 64 KB. - #167
 
 ## Decisions
 

@@ -1,9 +1,8 @@
 /**
- * Offline measurement of stock pi-ai streamed tool-argument parsing.
+ * Offline measurement of the installed pi-ai Responses tool-argument path.
  *
- * One Responses function call of N argument deltas goes through
- * `processResponsesStream`. That path reparses the accumulated argument
- * document on every delta. The run prints parse counts and elapsed time.
+ * One function call goes through `processResponsesStream`. The run prints
+ * accumulated-argument parse counts and elapsed time for each sample.
  */
 import { readFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
@@ -194,9 +193,10 @@ const max64KbMs = Math.max(
   at(65536, 1000).elapsedMs,
   at(65536, 5000).elapsedMs
 );
-// Fifty times as many deltas at a fixed size is about 50x for a full reparse per delta.
-const quadratic = Number(scaleDeltas8Kb) >= 10 && Number(scaleDeltas64Kb) >= 10;
-const growth = quadratic ? 'quadratic' : 'linear';
+// Even a cheap per-event path grows with event count. Count full parses separately from time.
+const growth = samples.every(({ deltas, argumentParses }) => argumentParses >= deltas)
+  ? 'per-delta-reparse'
+  : 'no-per-delta-reparse';
 
 console.log(`piAiVersion=${piAiVersion}`);
 console.log(`scaleDeltas8KiB=${scaleDeltas8Kb}`);
