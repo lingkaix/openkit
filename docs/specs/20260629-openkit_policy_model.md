@@ -77,7 +77,7 @@ The intended flow is:
 4. OpenShell enforces those artifacts inside the selected sandbox and returns backend evidence such as policy apply status, network deny events, supervisor logs, OCSF records, transcript files, artifacts, and collected workspace changes. Network enforcement matches the socket-owning executable or an executable in its observed ancestor chain against the grant's listed paths while enforcing the same endpoint restrictions.
 5. NanoCore normalizes backend evidence back into OpenKit audit, usage, review, artifact, and worker session records.
 
-OpenShell `0.0.99` is the current NanoHost release pin. The runtime has one loopback-only stock Gateway. Aggregate active-worker capacity is authored configuration owned by [Runtime Scheduling And Scale](20260703-durable_scheduler_design.md#scale-limits); its current default is 20. That capacity is not a Kernel limit. Each session keeps its own single-flight. [NanoHost Runtime And Transport](20260802-nanohost_runtime_and_transport.md) owns the runtime topology.
+OpenShell `0.1.10` is the current NanoHost release pin. The runtime has one loopback-only stock Gateway. Aggregate active-worker capacity is authored configuration owned by [Runtime Scheduling And Scale](20260703-durable_scheduler_design.md#scale-limits); its current default is 20. That capacity is not a Kernel limit. Each session keeps its own single-flight. [NanoHost Runtime And Transport](20260802-nanohost_runtime_and_transport.md) owns the runtime topology.
 
 Stock ancestor matching implements the authorized executable-and-descendant scope; it does not require a self-only matcher or custom rules ([decision](../decisions/20261004-egress_grant_descendant_scope.md)).
 

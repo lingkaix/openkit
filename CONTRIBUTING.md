@@ -119,7 +119,7 @@ Before committing, ensure:
 
 - The tracked `lefthook.yml` is the single canonical Git-hook configuration; the repository has no example configuration or promotion lifecycle.
 - `bash scripts/repo-init.sh` installs the Lefthook-managed hooks from that tracked configuration.
-- Pre-commit runs `lint:staged`, so only staged files are validated.
+- Pre-commit runs `lint:staged` and `check:security --staged`, so only staged files are validated.
 - Commit-msg runs `commitmsg:check` to validate the subject and scan the entire message for prohibited metadata.
 
 This document owns the commit syntax and allowed types. A commit
@@ -269,6 +269,14 @@ For local documentation roles:
 
 - `AGENTS.md` is for agent-facing execution guidance
 - `README.md` is for human-facing quick overview and usage
+
+## Task Entry Index: Land A Branch
+
+Use this repository-controlled reading order; it adds no rule.
+
+1. Start with [AGENTS.md](AGENTS.md), this contribution guide, [Toolchain](docs/toolchain.md), and [Test Strategy](docs/specs/20260529-test_strategy.md).
+2. When the branch touches NanoCore, read [NanoCore execution rules](apps/nanocore/AGENTS.md) and the nearest app or package guide before editing.
+3. Use the pre-commit checklist, local validation workflow, pull-request checklist, and review rules in this guide as the execution projection; do not treat generated coordination state as repository authority.
 
 ## Questions?
 
