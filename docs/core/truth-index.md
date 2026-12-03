@@ -20,7 +20,7 @@ Rows use the object-map names when the current repository still contains those o
 | Count | Value | Meaning |
 | --- | ---: | --- |
 | `duplicates` | 10 | Entries in the explicit duplicate-source findings list. |
-| `stale` | 16 | Entries in the explicit stale or contradictory-source findings list. |
+| `stale` | 12 | Entries in the explicit stale or contradictory-source findings list. |
 | `orphans` | 2 | Explicit missing spec, schema, owner, or test findings. |
 | `conceptsWithoutTest` | 1 | Concept rows with no named test. |
 
@@ -100,16 +100,12 @@ The checker prints exactly these four counts as JSON. Counts are observations on
 
 ## Stale Or Contradictory Sources
 
-- `stale-openshell-release-pin` — The OpenShell Gateway specification and two guides still pin 0.0.99/GHCR, while the executable release metadata pins 0.1.10/Quay. Document: `docs/specs/20261116-nanohost_openshell_gateway.md:112`. Contradicting source: `apps/nanohost/openshell/release.json:3`.
-- `stale-sandbox-drain-conformance` — The Core Sandbox aspect requires sibling drain in observable conformance and also states immediate replace-by-recycle for v0.2.0 in the same section. Document: `docs/core/sandbox.md:142`. Contradicting source: `docs/core/sandbox.md:160`.
-- `stale-runtime-delete-capacity-claim` — The runtime guide says successful sandbox.delete releases capacity, while the production OpenShell client states that stock inventory cannot join all accepted work and release requires epoch renewal. Document: `apps/nanocore/src/runtime/README.md:173`. Contradicting source: `apps/nanohost/src/openshell_client.rs:1988`.
-- `stale-breaking-list-location` — Contract evolution points readers to release-notes/v0.2.0.md for breaking operation changes, but the repository uses release-notes/v0.2.0-breaking-list.txt. Document: `docs/core/contract-evolution.md:99`. Contradicting source: `scripts/validate-operation-stability.mjs:12`.
-- `docsmap-stale-07-draft-compute-neutrality` — Accepted runtime and scheduler documents still cite Draft compute-neutrality text as a normative owner. Document: `docs/specs/20261020-compute_neutrality_target.md:2`. Contradicting source: `docs/documentation-model.md:63`.
+- `stale-breaking-list-location` — **Code defect.** Contract evolution and the engineer decision require the breaking operation list inside `release-notes/v0.2.0.md`, while the validator and release-notes guide use the separate `release-notes/v0.2.0-breaking-list.txt` draft as an input to validation. Document: `docs/core/contract-evolution.md:99`. Contradicting source: `scripts/validate-operation-stability.mjs:12`.
+- `docsmap-stale-07-draft-compute-neutrality` — **Unresolved authority conflict.** The compute-neutrality document still carries status Draft, but accepted runtime and scheduler owners cite its backend port and environment-provider contract as authoritative. Accepting or narrowing that contract is a governing design decision reserved to the engineer. Document: `docs/specs/20261020-compute_neutrality_target.md:2`. Contradicting source: `docs/documentation-model.md:63`.
 - `docsmap-stale-08-t2-transitional-validator-note` — The documentation model still says validators retain transitional spec-terminal branches, while the current field schema admits only Draft and Accepted. Document: `docs/documentation-model.md:133`. Contradicting source: `scripts/lib/doc-fields.mjs:26`.
 - `docsmap-stale-09-terminal-archive-rules` — The Core README still carries retired-archive rules deleted by the current documentation-model lifecycle. Document: `docs/core/README.md:206`. Contradicting source: `docs/documentation-model.md:63`.
 - `docsmap-stale-10-security-hook-omission` — Contribution and toolchain text omit the staged security command that the actual pre-commit hook runs. Document: `CONTRIBUTING.md:122`. Contradicting source: `lefthook.yml:4`.
 - `docsmap-stale-12-rc10-workspace-fixture` — The test guide still claims an rc.10 Workspace baseline fixture, while the current Workspace journal contains only the baseline entries visible in its journal file. Document: `tests/README.md:161`. Contradicting source: `apps/nanocore/drizzle/workspace/meta/_journal.json:9`.
-- `docsmap-stale-13-broken-runtime-anchor` — The runtime README links to a shared-sandbox-harness-topology anchor that does not exist; the current target uses Sandbox Incarnation Map. Document: `apps/nanocore/src/runtime/README.md:173`. Contradicting source: `docs/specs/20260802-nanohost_runtime_and_transport.md:115`.
 - `docsmap-stale-14-scheduler-hardcoded-lines` — The durable scheduler specification embeds hard-coded implementation line citations whose target lines have shifted. Document: `docs/specs/20260703-durable_scheduler_design.md:53`. Contradicting source: `apps/nanocore/src/scheduler-records.ts:96`.
 - `docsmap-stale-15-release-rollout-order` — Release documentation still gives incompatible host rollout orders. Document: `docs/specs/20260829-release_management.md:77`. Contradicting source: `docs/specs/20260829-release_management.md:400`.
 - `docsmap-stale-16-r001-release-contradiction` — The release cookbook still both announces direct stable v0.2.0 and says R001 blocks production stable publication. Document: `docs/cookbooks/release.md:199`. Contradicting source: `docs/cookbooks/release.md:9`.

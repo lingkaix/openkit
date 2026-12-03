@@ -1919,60 +1919,9 @@
   ],
   "stale": [
     {
-      "id": "stale-openshell-release-pin",
-      "conceptId": "nanohost_fixed_effect_operations",
-      "summary": "The OpenShell Gateway specification and two guides still pin 0.0.99/GHCR, while the executable release metadata pins 0.1.10/Quay.",
-      "doc": {
-        "label": "stale specification pin",
-        "path": "docs/specs/20261116-nanohost_openshell_gateway.md",
-        "lineStart": 112,
-        "lineEnd": 112
-      },
-      "code": {
-        "label": "current executable release pin",
-        "path": "apps/nanohost/openshell/release.json",
-        "lineStart": 3,
-        "lineEnd": 3
-      }
-    },
-    {
-      "id": "stale-sandbox-drain-conformance",
-      "conceptId": "sandbox_runtime_records",
-      "summary": "The Core Sandbox aspect requires sibling drain in observable conformance and also states immediate replace-by-recycle for v0.2.0 in the same section.",
-      "doc": {
-        "label": "immediate replace-by-recycle statement",
-        "path": "docs/core/sandbox.md",
-        "lineStart": 142,
-        "lineEnd": 142
-      },
-      "code": {
-        "label": "contradictory conformance statement",
-        "path": "docs/core/sandbox.md",
-        "lineStart": 160,
-        "lineEnd": 160
-      }
-    },
-    {
-      "id": "stale-runtime-delete-capacity-claim",
-      "conceptId": "sandbox_runtime_records",
-      "summary": "The runtime guide says successful sandbox.delete releases capacity, while the production OpenShell client states that stock inventory cannot join all accepted work and release requires epoch renewal.",
-      "doc": {
-        "label": "runtime guide capacity claim",
-        "path": "apps/nanocore/src/runtime/README.md",
-        "lineStart": 173,
-        "lineEnd": 173
-      },
-      "code": {
-        "label": "production stock delete boundary",
-        "path": "apps/nanohost/src/openshell_client.rs",
-        "lineStart": 1988,
-        "lineEnd": 1988
-      }
-    },
-    {
       "id": "stale-breaking-list-location",
       "conceptId": "idempotency_requests",
-      "summary": "Contract evolution points readers to release-notes/v0.2.0.md for breaking operation changes, but the repository uses release-notes/v0.2.0-breaking-list.txt.",
+      "summary": "Contract evolution and the engineer decision require the breaking operation list inside release-notes/v0.2.0.md, while the validator and release-notes guide use the separate release-notes/v0.2.0-breaking-list.txt draft as an input to validation.",
       "doc": {
         "label": "contract evolution breaking-list rule",
         "path": "docs/core/contract-evolution.md",
@@ -1984,7 +1933,8 @@
         "path": "scripts/validate-operation-stability.mjs",
         "lineStart": 12,
         "lineEnd": 12
-      }
+      },
+      "codeDefect": true
     },
     {
       "id": "docsmap-stale-07-draft-compute-neutrality",
@@ -2001,7 +1951,8 @@
         "path": "docs/documentation-model.md",
         "lineStart": 63,
         "lineEnd": 63
-      }
+      },
+      "unresolvedReason": "The compute-neutrality document still carries status Draft, but accepted runtime and scheduler owners cite its backend port and environment-provider contract as authoritative. Accepting or narrowing that contract is a governing design decision reserved to the engineer, so this lane cannot choose the owning side."
     },
     {
       "id": "docsmap-stale-08-t2-transitional-validator-note",
@@ -2069,23 +2020,6 @@
         "path": "apps/nanocore/drizzle/workspace/meta/_journal.json",
         "lineStart": 9,
         "lineEnd": 9
-      }
-    },
-    {
-      "id": "docsmap-stale-13-broken-runtime-anchor",
-      "conceptId": "sandbox_runtime_records",
-      "summary": "The runtime README links to a shared-sandbox-harness-topology anchor that does not exist; the current target uses Sandbox Incarnation Map.",
-      "doc": {
-        "label": "docs-map statement",
-        "path": "apps/nanocore/src/runtime/README.md",
-        "lineStart": 173,
-        "lineEnd": 173
-      },
-      "code": {
-        "label": "current contradicting or fixing source",
-        "path": "docs/specs/20260802-nanohost_runtime_and_transport.md",
-        "lineStart": 115,
-        "lineEnd": 115
       }
     },
     {
@@ -2207,7 +2141,7 @@
   ],
   "counts": {
     "duplicates": 10,
-    "stale": 16,
+    "stale": 12,
     "orphans": 2,
     "conceptsWithoutTest": 1
   }

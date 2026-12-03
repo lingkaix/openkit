@@ -139,7 +139,7 @@ Draining is a degraded mode of a Sandbox incarnation. It is accepted explicitly,
 5. The recycle stops the incarnation from outside and proves the absence of every process in it. Core settles each sibling by its own key from its own evidence.
 6. Queued Turns of the Threads in that Sandbox run after the wake.
 
-If no sibling attempt in the admitted set is eligible to finish, Core recycles at once. Core also recycles at once if the fence is ineffective for the unproved Worker or if the Sandbox owner or an administrator orders it. In v0.2.0, Core uses immediate replace-by-recycle.
+If no sibling attempt in the admitted set is eligible to finish, Core recycles at once. Core also recycles at once if the fence is ineffective for the unproved Worker or if the Sandbox owner or an administrator orders it.
 
 The drain bounds the time until Core orders the recycle. It does not prove that sibling work completes. During the drain the unproved Worker still shares one OS user and one filesystem with its siblings, so it can change their work trees, caches and local services. An owner who does not accept this uses the restricted placement.
 
