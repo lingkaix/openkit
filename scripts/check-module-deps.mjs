@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_MAP = join(REPO_ROOT, 'docs/core/module-map.json');
-const MODULE_IDS = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7', 'M8', 'M9'];
+const REQUIRED_MODULE_IDS = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7', 'M8', 'M9'];
 const COUNT_KEYS = [
   'filesWithoutModule',
   'filesInTwoModules',
@@ -142,7 +142,7 @@ function validateSchema(map, errors) {
 
   const ids = map.modules.map((module) => module?.id);
   if (new Set(ids).size !== ids.length) errors.push('module ids must be unique');
-  for (const id of MODULE_IDS) {
+  for (const id of REQUIRED_MODULE_IDS) {
     if (!ids.includes(id)) errors.push(`missing module ${id}`);
   }
   for (const module of map.modules) validateModule(module, errors);
@@ -155,10 +155,8 @@ function validateSchema(map, errors) {
       continue;
     }
     rejectUnknownKeys(edge, new Set(['from', 'to']), label, errors);
-    if (!MODULE_IDS.includes(edge.from))
-      errors.push(`${label}.from must be one of ${MODULE_IDS.join(', ')}`);
-    if (!MODULE_IDS.includes(edge.to))
-      errors.push(`${label}.to must be one of ${MODULE_IDS.join(', ')}`);
+    if (!ids.includes(edge.from)) errors.push(`${label}.from must name a declared module`);
+    if (!ids.includes(edge.to)) errors.push(`${label}.to must name a declared module`);
     if (edge.from === edge.to) errors.push(`${label} must not be a self dependency`);
     const key = `${edge.from}->${edge.to}`;
     if (dependencyKeys.has(key)) errors.push(`${label} duplicates ${key}`);
@@ -174,12 +172,14 @@ function validateModule(module, errors) {
   }
   rejectUnknownKeys(
     module,
-    new Set(['id', 'name', 'pathGlobs', 'ownedObjects', 'publicEntryPoints']),
+    new Set(['id', 'name', 'purpose', 'pathGlobs', 'ownedObjects', 'publicEntryPoints']),
     label,
     errors
   );
-  if (!MODULE_IDS.includes(module.id)) errors.push(`${label}.id is unknown`);
+  if (!/^(?:M[1-9]|N[1-9][0-9]*)$/.test(module.id)) errors.push(`${label}.id is unknown`);
   if (!isNonEmptyString(module.name)) errors.push(`${label}.name must be non-empty`);
+  if ('purpose' in module && !isNonEmptyString(module.purpose))
+    errors.push(`${label}.purpose must be non-empty when present`);
   if (!Array.isArray(module.pathGlobs) || module.pathGlobs.length === 0) {
     errors.push(`${label}.pathGlobs must be a non-empty array`);
   } else {

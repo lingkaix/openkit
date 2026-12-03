@@ -725,6 +725,273 @@
           "line": 66
         }
       ]
+    },
+    {
+      "id": "N1",
+      "name": "ApplicationShellAndOperations",
+      "purpose": "Root HTTP application composition, operations, artifacts, retrieval, and remote MCP routes.",
+      "pathGlobs": [
+        "apps/nanocore/src/action-center.ts",
+        "apps/nanocore/src/agent-reporting.ts",
+        "apps/nanocore/src/api-errors.ts",
+        "apps/nanocore/src/app-dashboard.ts",
+        "apps/nanocore/src/app-search-operation-implementations.ts",
+        "apps/nanocore/src/app.ts",
+        "apps/nanocore/src/artifact-authority.ts",
+        "apps/nanocore/src/artifact-catalog.ts",
+        "apps/nanocore/src/artifact-file-commands.ts",
+        "apps/nanocore/src/artifact-file-routes.ts",
+        "apps/nanocore/src/artifact-judgements.ts",
+        "apps/nanocore/src/artifact-operations.ts",
+        "apps/nanocore/src/artifact-review-codecs.ts",
+        "apps/nanocore/src/artifact-review-follow-up.ts",
+        "apps/nanocore/src/artifact-review-v1.ts",
+        "apps/nanocore/src/artifact-reviews.ts",
+        "apps/nanocore/src/audit-events.ts",
+        "apps/nanocore/src/bounded-read-text.ts",
+        "apps/nanocore/src/caller-operation-implementations.ts",
+        "apps/nanocore/src/channel-services.ts",
+        "apps/nanocore/src/composer-transcribe-operations.ts",
+        "apps/nanocore/src/conversation-file-body.ts",
+        "apps/nanocore/src/conversation-file-routes.ts",
+        "apps/nanocore/src/conversation-operation-implementations.ts",
+        "apps/nanocore/src/discord-interaction-routes.ts",
+        "apps/nanocore/src/evaluation-candidates.ts",
+        "apps/nanocore/src/evaluation-judgement-operations.ts",
+        "apps/nanocore/src/evaluation-operations.ts",
+        "apps/nanocore/src/evidence-bundles.ts",
+        "apps/nanocore/src/generative-operations.ts",
+        "apps/nanocore/src/governance-operation-implementations.ts",
+        "apps/nanocore/src/http-server-options.ts",
+        "apps/nanocore/src/index.ts",
+        "apps/nanocore/src/kernel-operation-implementations.ts",
+        "apps/nanocore/src/knowledge-manager.ts",
+        "apps/nanocore/src/knowledge-operations.ts",
+        "apps/nanocore/src/knowledge-source-authority.ts",
+        "apps/nanocore/src/light-app-definition-operations.ts",
+        "apps/nanocore/src/main-loop-observer.ts",
+        "apps/nanocore/src/material-operation-implementations.ts",
+        "apps/nanocore/src/material-range-corrections.ts",
+        "apps/nanocore/src/mcp-stateless-http.ts",
+        "apps/nanocore/src/memory-operations.ts",
+        "apps/nanocore/src/nanohost-listener.ts",
+        "apps/nanocore/src/native-listener-tls.ts",
+        "apps/nanocore/src/openapi-validation.ts",
+        "apps/nanocore/src/openapi.ts",
+        "apps/nanocore/src/openkit-operator.ts",
+        "apps/nanocore/src/openkit-restore.ts",
+        "apps/nanocore/src/operation-composition.ts",
+        "apps/nanocore/src/operation-contract.ts",
+        "apps/nanocore/src/operation-error-core.ts",
+        "apps/nanocore/src/operation-error.ts",
+        "apps/nanocore/src/operation-invocation.ts",
+        "apps/nanocore/src/operation-json-routes.ts",
+        "apps/nanocore/src/operation-resolvers.ts",
+        "apps/nanocore/src/remote-mcp-audit.ts",
+        "apps/nanocore/src/remote-mcp-input-contract.ts",
+        "apps/nanocore/src/remote-mcp-routes.ts",
+        "apps/nanocore/src/retrieval-knowledge-adapter.ts",
+        "apps/nanocore/src/retrieval-service.ts",
+        "apps/nanocore/src/retrieval-sources.ts",
+        "apps/nanocore/src/server-thread-operations.ts",
+        "apps/nanocore/src/service-routes.ts",
+        "apps/nanocore/src/skill-candidate-artifact.ts",
+        "apps/nanocore/src/telemetry-local-exporter.ts",
+        "apps/nanocore/src/telemetry.ts",
+        "apps/nanocore/src/worker-mcp-routes.ts"
+      ],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "OperationError",
+          "kind": "class",
+          "path": "apps/nanocore/src/operation-error-core.ts",
+          "line": 8
+        }
+      ]
+    },
+    {
+      "id": "N2",
+      "name": "AdministrationAndIdentity",
+      "purpose": "Administrator operations, identity, authentication, authorization, and security policy adapters.",
+      "pathGlobs": [
+        "apps/nanocore/src/administration/**/*.ts",
+        "apps/nanocore/src/auth/**/*.ts",
+        "apps/nanocore/src/security/**/*.ts"
+      ],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "isCurrentDeploymentAdministrator",
+          "kind": "function",
+          "path": "apps/nanocore/src/auth/operation-authorizer.ts",
+          "line": 1313
+        }
+      ]
+    },
+    {
+      "id": "N3",
+      "name": "AgentAndCatalogServices",
+      "purpose": "Agent setup, catalog, skill, and internal-agent product services.",
+      "pathGlobs": [
+        "apps/nanocore/src/agents/**/*.ts",
+        "apps/nanocore/src/catalog/**/*.ts",
+        "apps/nanocore/src/internal-agents/**/*.ts"
+      ],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "redactInternalAgentText",
+          "kind": "function",
+          "path": "apps/nanocore/src/internal-agents/redaction.ts",
+          "line": 39
+        }
+      ]
+    },
+    {
+      "id": "N4",
+      "name": "AppUpdateAndProviderIntegration",
+      "purpose": "Application update, external provider, and local AI integration services.",
+      "pathGlobs": [
+        "apps/nanocore/src/app-update/**/*.ts",
+        "apps/nanocore/src/providers/**/*.ts",
+        "apps/nanocore/src/local-ai/**/*.ts"
+      ],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "sha256Hex",
+          "kind": "function",
+          "path": "apps/nanocore/src/local-ai/catalog.ts",
+          "line": 229
+        }
+      ]
+    },
+    {
+      "id": "N5",
+      "name": "ChannelAndNotificationIntegration",
+      "purpose": "External channel and notification product integrations.",
+      "pathGlobs": [
+        "apps/nanocore/src/channels/**/*.ts",
+        "apps/nanocore/src/notifications/**/*.ts"
+      ],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "AttentionError",
+          "kind": "class",
+          "path": "apps/nanocore/src/notifications/attention-error.ts",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "id": "N6",
+      "name": "ConfigurationAndContext",
+      "purpose": "Runtime configuration and conversation context product services.",
+      "pathGlobs": ["apps/nanocore/src/config/**/*.ts", "apps/nanocore/src/context/**/*.ts"],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "canonicalJson",
+          "kind": "function",
+          "path": "apps/nanocore/src/context/worker-context-package.ts",
+          "line": 2900
+        }
+      ]
+    },
+    {
+      "id": "N7",
+      "name": "GenerativeProductSurface",
+      "purpose": "Generative kernel and generative UI product surfaces.",
+      "pathGlobs": [
+        "apps/nanocore/src/generative-kernel/**/*.ts",
+        "apps/nanocore/src/generative-ui/**/*.ts"
+      ],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "KernelCommandError",
+          "kind": "class",
+          "path": "apps/nanocore/src/generative-kernel/errors.ts",
+          "line": 15
+        }
+      ]
+    },
+    {
+      "id": "N8",
+      "name": "KnowledgeAndRetrieval",
+      "purpose": "Knowledge, memory, source, and retrieval services.",
+      "pathGlobs": ["apps/nanocore/src/knowledge/**/*.ts"],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "NotebookError",
+          "kind": "class",
+          "path": "apps/nanocore/src/knowledge/notebook-error.ts",
+          "line": 9
+        }
+      ]
+    },
+    {
+      "id": "N9",
+      "name": "LlmGateway",
+      "purpose": "LLM gateway, provider account, and model routing services.",
+      "pathGlobs": ["apps/nanocore/src/llm/**/*.ts"],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "ProviderSubscriptionAccountManager",
+          "kind": "class",
+          "path": "apps/nanocore/src/llm/provider-subscription-accounts.ts",
+          "line": 470
+        }
+      ]
+    },
+    {
+      "id": "N10",
+      "name": "PolicyAndCapability",
+      "purpose": "Policy administration and capability accounting services.",
+      "pathGlobs": ["apps/nanocore/src/policy/**/*.ts", "apps/nanocore/src/capability/**/*.ts"],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "readAuditEventRowV1",
+          "kind": "function",
+          "path": "apps/nanocore/src/policy/retained-records-v1.ts",
+          "line": 190
+        }
+      ]
+    },
+    {
+      "id": "N11",
+      "name": "BootAndDiagnosticsProductShell",
+      "purpose": "Product boot configuration and diagnostic operator surfaces.",
+      "pathGlobs": ["apps/nanocore/src/boot/**/*.ts", "apps/nanocore/src/diagnostics/**/*.ts"],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "readReleaseIdentity",
+          "kind": "function",
+          "path": "apps/nanocore/src/diagnostics/release-identity.ts",
+          "line": 29
+        }
+      ]
+    },
+    {
+      "id": "N12",
+      "name": "SharedProductUtilities",
+      "purpose": "Shared product utilities outside the convergence kernel modules.",
+      "pathGlobs": ["apps/nanocore/src/lib/**/*.ts"],
+      "ownedObjects": [],
+      "publicEntryPoints": [
+        {
+          "name": "FsStore",
+          "kind": "class",
+          "path": "apps/nanocore/src/lib/store.ts",
+          "line": 1195
+        }
+      ]
     }
   ],
   "allowedDependencies": [
@@ -823,6 +1090,482 @@
     {
       "from": "M9",
       "to": "M8"
+    },
+    {
+      "from": "N1",
+      "to": "M1"
+    },
+    {
+      "from": "N1",
+      "to": "M2"
+    },
+    {
+      "from": "N1",
+      "to": "M3"
+    },
+    {
+      "from": "N1",
+      "to": "M4"
+    },
+    {
+      "from": "N1",
+      "to": "M5"
+    },
+    {
+      "from": "N1",
+      "to": "M6"
+    },
+    {
+      "from": "N1",
+      "to": "M7"
+    },
+    {
+      "from": "N1",
+      "to": "M8"
+    },
+    {
+      "from": "N2",
+      "to": "M1"
+    },
+    {
+      "from": "N2",
+      "to": "M2"
+    },
+    {
+      "from": "N2",
+      "to": "M3"
+    },
+    {
+      "from": "N2",
+      "to": "M4"
+    },
+    {
+      "from": "N2",
+      "to": "M5"
+    },
+    {
+      "from": "N2",
+      "to": "M6"
+    },
+    {
+      "from": "N2",
+      "to": "M7"
+    },
+    {
+      "from": "N2",
+      "to": "M8"
+    },
+    {
+      "from": "N3",
+      "to": "M1"
+    },
+    {
+      "from": "N3",
+      "to": "M2"
+    },
+    {
+      "from": "N3",
+      "to": "M3"
+    },
+    {
+      "from": "N3",
+      "to": "M4"
+    },
+    {
+      "from": "N3",
+      "to": "M5"
+    },
+    {
+      "from": "N3",
+      "to": "M6"
+    },
+    {
+      "from": "N3",
+      "to": "M7"
+    },
+    {
+      "from": "N3",
+      "to": "M8"
+    },
+    {
+      "from": "N4",
+      "to": "M1"
+    },
+    {
+      "from": "N4",
+      "to": "M2"
+    },
+    {
+      "from": "N4",
+      "to": "M3"
+    },
+    {
+      "from": "N4",
+      "to": "M4"
+    },
+    {
+      "from": "N4",
+      "to": "M5"
+    },
+    {
+      "from": "N4",
+      "to": "M6"
+    },
+    {
+      "from": "N4",
+      "to": "M7"
+    },
+    {
+      "from": "N4",
+      "to": "M8"
+    },
+    {
+      "from": "N5",
+      "to": "M1"
+    },
+    {
+      "from": "N5",
+      "to": "M2"
+    },
+    {
+      "from": "N5",
+      "to": "M3"
+    },
+    {
+      "from": "N5",
+      "to": "M4"
+    },
+    {
+      "from": "N5",
+      "to": "M5"
+    },
+    {
+      "from": "N5",
+      "to": "M6"
+    },
+    {
+      "from": "N5",
+      "to": "M7"
+    },
+    {
+      "from": "N5",
+      "to": "M8"
+    },
+    {
+      "from": "N6",
+      "to": "M1"
+    },
+    {
+      "from": "N6",
+      "to": "M2"
+    },
+    {
+      "from": "N6",
+      "to": "M3"
+    },
+    {
+      "from": "N6",
+      "to": "M4"
+    },
+    {
+      "from": "N6",
+      "to": "M5"
+    },
+    {
+      "from": "N6",
+      "to": "M6"
+    },
+    {
+      "from": "N6",
+      "to": "M7"
+    },
+    {
+      "from": "N6",
+      "to": "M8"
+    },
+    {
+      "from": "N7",
+      "to": "M1"
+    },
+    {
+      "from": "N7",
+      "to": "M2"
+    },
+    {
+      "from": "N7",
+      "to": "M3"
+    },
+    {
+      "from": "N7",
+      "to": "M4"
+    },
+    {
+      "from": "N7",
+      "to": "M5"
+    },
+    {
+      "from": "N7",
+      "to": "M6"
+    },
+    {
+      "from": "N7",
+      "to": "M7"
+    },
+    {
+      "from": "N7",
+      "to": "M8"
+    },
+    {
+      "from": "N8",
+      "to": "M1"
+    },
+    {
+      "from": "N8",
+      "to": "M2"
+    },
+    {
+      "from": "N8",
+      "to": "M3"
+    },
+    {
+      "from": "N8",
+      "to": "M4"
+    },
+    {
+      "from": "N8",
+      "to": "M5"
+    },
+    {
+      "from": "N8",
+      "to": "M6"
+    },
+    {
+      "from": "N8",
+      "to": "M7"
+    },
+    {
+      "from": "N8",
+      "to": "M8"
+    },
+    {
+      "from": "N9",
+      "to": "M1"
+    },
+    {
+      "from": "N9",
+      "to": "M2"
+    },
+    {
+      "from": "N9",
+      "to": "M3"
+    },
+    {
+      "from": "N9",
+      "to": "M4"
+    },
+    {
+      "from": "N9",
+      "to": "M5"
+    },
+    {
+      "from": "N9",
+      "to": "M6"
+    },
+    {
+      "from": "N9",
+      "to": "M7"
+    },
+    {
+      "from": "N9",
+      "to": "M8"
+    },
+    {
+      "from": "N10",
+      "to": "M1"
+    },
+    {
+      "from": "N10",
+      "to": "M2"
+    },
+    {
+      "from": "N10",
+      "to": "M3"
+    },
+    {
+      "from": "N10",
+      "to": "M4"
+    },
+    {
+      "from": "N10",
+      "to": "M5"
+    },
+    {
+      "from": "N10",
+      "to": "M6"
+    },
+    {
+      "from": "N10",
+      "to": "M7"
+    },
+    {
+      "from": "N10",
+      "to": "M8"
+    },
+    {
+      "from": "N11",
+      "to": "M1"
+    },
+    {
+      "from": "N11",
+      "to": "M2"
+    },
+    {
+      "from": "N11",
+      "to": "M3"
+    },
+    {
+      "from": "N11",
+      "to": "M4"
+    },
+    {
+      "from": "N11",
+      "to": "M5"
+    },
+    {
+      "from": "N11",
+      "to": "M6"
+    },
+    {
+      "from": "N11",
+      "to": "M7"
+    },
+    {
+      "from": "N11",
+      "to": "M8"
+    },
+    {
+      "from": "N12",
+      "to": "M1"
+    },
+    {
+      "from": "N12",
+      "to": "M2"
+    },
+    {
+      "from": "N12",
+      "to": "M3"
+    },
+    {
+      "from": "N12",
+      "to": "M4"
+    },
+    {
+      "from": "N12",
+      "to": "M5"
+    },
+    {
+      "from": "N12",
+      "to": "M6"
+    },
+    {
+      "from": "N12",
+      "to": "M7"
+    },
+    {
+      "from": "N12",
+      "to": "M8"
+    },
+    {
+      "from": "M9",
+      "to": "N1"
+    },
+    {
+      "from": "N1",
+      "to": "N2"
+    },
+    {
+      "from": "M9",
+      "to": "N2"
+    },
+    {
+      "from": "N1",
+      "to": "N3"
+    },
+    {
+      "from": "M9",
+      "to": "N3"
+    },
+    {
+      "from": "N1",
+      "to": "N4"
+    },
+    {
+      "from": "M9",
+      "to": "N4"
+    },
+    {
+      "from": "N1",
+      "to": "N5"
+    },
+    {
+      "from": "M9",
+      "to": "N5"
+    },
+    {
+      "from": "N1",
+      "to": "N6"
+    },
+    {
+      "from": "M9",
+      "to": "N6"
+    },
+    {
+      "from": "N1",
+      "to": "N7"
+    },
+    {
+      "from": "M9",
+      "to": "N7"
+    },
+    {
+      "from": "N1",
+      "to": "N8"
+    },
+    {
+      "from": "M9",
+      "to": "N8"
+    },
+    {
+      "from": "N1",
+      "to": "N9"
+    },
+    {
+      "from": "M9",
+      "to": "N9"
+    },
+    {
+      "from": "N1",
+      "to": "N10"
+    },
+    {
+      "from": "M9",
+      "to": "N10"
+    },
+    {
+      "from": "N1",
+      "to": "N11"
+    },
+    {
+      "from": "M9",
+      "to": "N11"
+    },
+    {
+      "from": "N1",
+      "to": "N12"
+    },
+    {
+      "from": "M9",
+      "to": "N12"
     }
   ]
 }
