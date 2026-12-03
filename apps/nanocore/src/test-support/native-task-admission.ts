@@ -897,11 +897,14 @@ export async function createNativeTaskAdmissionFixture(
         turn.completion.resolve();
         await join();
       };
-      // Teardown owns the dispatch even if the case stops before receiving its launch handle.
+      // Teardown owns in-flight dispatch work even if the case stops before receiving its launch handle,
+      // without waiting on a launched Turn execution that a case leaves unsettled on purpose.
       const admissionSettled = Promise.withResolvers<void>();
-      const tracked = Promise.all([join(), admissionSettled.promise]).then(() => {
-        pendingAdmissions.delete(tracked);
-      });
+      const tracked = Promise.all([dispatch.catch(() => undefined), admissionSettled.promise]).then(
+        () => {
+          pendingAdmissions.delete(tracked);
+        }
+      );
       pendingAdmissions.set(tracked, (reason) => {
         turn.launched.reject(reason);
         turn.completion.resolve();
@@ -951,16 +954,20 @@ export async function createNativeTaskAdmissionFixture(
         admissionSettled.resolve();
       }
     },
-    /** Closes admission, drains entered dispatches, and joins the peer before writer shutdown. */
+    /** Closes admission, drains entered dispatches, releases owned gates, and joins the peer before writer shutdown. */
     restore() {
       restoration ??= (async () => {
+        const reason = new Error('Native peer is stopping.');
         if (pendingAdmissions.size) {
-          const reason = new Error('Native peer is stopping.');
           for (const release of pendingAdmissions.values()) release(reason);
-          // The peer still serves commands needed to finish already-entered work.
+          // The peer still serves commands needed to finish already-entered dispatches.
           await Promise.all(pendingAdmissions.keys());
         }
         stopped = true;
+        for (const turn of executions.values()) {
+          turn.launched.reject(reason);
+          turn.completion.resolve();
+        }
         available.resolve();
         restoreWakeObservations();
         startObservation.mockRestore();
