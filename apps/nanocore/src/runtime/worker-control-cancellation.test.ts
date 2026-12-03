@@ -1395,10 +1395,8 @@ describe('Core cancellation-only final admission', () => {
       const boot = bootRecovery(fixture, ports);
       if (contradiction === 'cleanup-pending' || contradiction === 'fenced') {
         if (!retained.deadline) throw new Error('Expected the original submitted deadline.');
-        const deadline = retained.deadline;
-        const maintenance =
-          contradiction === 'cleanup-pending' ? { ...boot.input, now: () => deadline } : boot.input;
-        expect(await maintenanceFailures(fixture, maintenance)).toEqual([
+        expect(Date.now()).toBeLessThan(Date.parse(retained.deadline));
+        expect(await maintenanceFailures(fixture, boot.input)).toEqual([
           contradiction === 'fenced'
             ? 'NanoHost recovery has no exact physical absence acknowledgement.'
             : 'NanoHost recovery has no exact physical cleanup acknowledgement.',
@@ -1442,6 +1440,64 @@ describe('Core cancellation-only final admission', () => {
         contradictoryFinalEvidenceTest,
         checkContradictoryFinalEvidence
       );
+    }
+  );
+
+  it.each(['expired', 'open'] as const)(
+    'uses the original cancellation final window on the same Epoch when the heartbeat window is %s',
+    async (window) => {
+      const fixture = await createFixture();
+      const ports = recoveryPorts();
+      try {
+        const backend = launchedBackend(fixture);
+        expect(backend).toMatchObject({ state: 'launching', workspaceHandoffState: 'complete' });
+        await fixture.gateway.recordHeartbeat({
+          authorization: `Bearer ${CONTROL_TOKEN}`,
+          lineage: fixture.lineage,
+          operation: 'heartbeat',
+          schemaVersion: 2,
+          sequence: 1,
+          body: { status: 'running' },
+        });
+        fixture.close();
+        const deadlines = nativeDeadlines(fixture);
+        if (!deadlines.deadline) throw new Error('Expected the original submitted deadline.');
+        if (window === 'expired') vi.setSystemTime(new Date(deadlines.heartbeatDeadline));
+        expect(Date.now()).toBeLessThan(Date.parse(deadlines.deadline));
+        await fixture.restartThroughStartup(ports.input);
+        await fixture.reconnectFreshTarget(backend.originPhysicalEpoch);
+        const boot = bootRecovery(fixture, ports);
+        if (window === 'expired') {
+          await expectAsyncRefusal(fixture, () =>
+            fixture.gateway.recordFinalStatus(finalInput(fixture))
+          );
+          // This fixture has no physical storage port. Reach the real cleanup owner, but do not
+          // manufacture a Delete result or treat the missing port as proof of physical absence.
+          expect(await maintenanceFailures(fixture, boot.input)).toEqual([
+            'NanoHost runtime storage is unavailable.',
+          ]);
+          expect(boot.cleanup).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              session: backend,
+              target: expect.objectContaining({ physicalEpoch: backend.originPhysicalEpoch }),
+            })
+          );
+          expect(boot.physical).toHaveBeenCalledTimes(1);
+          expect(physicalCleanupReceipt(fixture)).toBeNull();
+        } else {
+          expect(Date.now()).toBeLessThan(Date.parse(deadlines.heartbeatDeadline));
+          await runNanoHostAttemptRecoveryMaintenance(fixture.coreDb, boot.input);
+          expect(boot.cleanup).not.toHaveBeenCalled();
+          expect(boot.physical).not.toHaveBeenCalled();
+          expect(physicalCleanupReceipt(fixture)).toBeNull();
+          expect(await fixture.gateway.recordFinalStatus(finalInput(fixture))).toMatchObject({
+            accepted: true,
+          });
+        }
+        expect(nativeDeadlines(fixture)).toEqual(deadlines);
+      } finally {
+        fixture.dispose();
+      }
     }
   );
 

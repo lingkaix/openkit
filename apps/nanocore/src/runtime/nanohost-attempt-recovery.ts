@@ -411,12 +411,7 @@ export async function classifyNanoHostAttemptsAfterRestart(
       const { session, proof, attempt: native } = observation;
       assertSessionMatchesAttempt(session, native);
       // Restart must preserve the bounded cancellation final without arming ordinary reconnect.
-      if (
-        session.state === 'launching' &&
-        session.workspaceHandoffState === 'complete' &&
-        hasPendingWorkerCancellationFinal(native, timestamp)
-      )
-        continue;
+      if (hasOriginalCancellationWindow(native, session, timestamp)) continue;
       const cutoff = readWorkspaceObservationCutoff(coreDb.dataRoot, attempt);
       const eligible = !cutoff && isNanoHostAttemptReconnectEligible(native, session, timestamp);
       if (eligible) {
@@ -1342,8 +1337,8 @@ async function cleanupPhysicalSession(
     authority.closeClock < authority.closed.deadline &&
     target.physicalEpoch === originalSession.originPhysicalEpoch
   ) {
-    // The acknowledged close preserves cancellation eligibility. A final may have settled
-    // while the Workspace post ran after that ACK, so read its exact decision before holding.
+    // A final may have settled while the Workspace post ran after the close ACK.
+    // Reconcile that readback first; the Core cause and deadline alone do not keep the window open.
     const final = readRecovery(recovery, (sqlite) => {
       const readback = inspectAcceptedNanoHostFinalInDb(coreDb, sqlite, originalSession.attemptId);
       return readback.state === 'settled'
@@ -1359,7 +1354,17 @@ async function cleanupPhysicalSession(
       )) === 'closed'
     )
       return null;
-    throw new Error('NanoHost recovery retains the original cancellation final allowance.');
+    if (
+      final ||
+      readRecovery(recovery, (sqlite) => {
+        const { attempt, session } = readNanoHostRecoveryLease(
+          sqlite,
+          retainedLease(coreDb, originalSession.attemptId)
+        );
+        return hasOriginalCancellationWindow(attempt, session, authority.closeClock);
+      })
+    )
+      throw new Error('NanoHost recovery retains the original cancellation final allowance.');
   }
   if (target.physicalEpoch !== originalSession.originPhysicalEpoch) {
     // A successor Epoch is never a physical command target for this original attempt.
