@@ -24,11 +24,13 @@ import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js'
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { FsStore } from '../lib/store.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import {
   OperationError,
   WORKSPACE_ACCESS_DENIED,
   WorkspaceCaptureAdmissionError,
 } from '../operation-error.js';
+import { readEffectAuthority } from '../runtime/effect-read-decision.js';
 import {
   commandInputHash,
   IdempotencyKeyConflictError,
@@ -46,6 +48,7 @@ import {
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import {
+  isWorkerEnvironmentAuthorityRefusal,
   observeWorkerEnvironment,
   WorkerEnvironmentOperationError,
 } from './worker-environment-operations.js';
@@ -252,11 +255,11 @@ export function createWorkerEnvironmentActivation(
           if (!admitImageEnvironment)
             throw unavailable('Worker environment activation deciding storage is unavailable.');
           const inspection = await dependencies.runtimeEffects.inspectImage({
-            authorize: () => {
-              dependencies.requireCurrentAdministrator(context.actor);
-              requireCurrentCandidateAudiences(dependencies, context.actor, request);
-              return true;
-            },
+            authorize: () =>
+              readEffectAuthority(() => {
+                dependencies.requireCurrentAdministrator(context.actor);
+                requireCurrentCandidateAudiences(dependencies, context.actor, request, true);
+              }, isWorkerEnvironmentAuthorityRefusal),
             imageDigest: currentCandidate.resolved.image.digest,
             requestId: request.requestId,
           });
@@ -540,12 +543,13 @@ function deriveResidentGroup(
 function requireCurrentCandidateAudiences(
   dependencies: Pick<CreateWorkerEnvironmentActivationInput, 'coreDb' | 'store' | 'readNanoHost'>,
   actor: Actor,
-  request: ActivateWorkerEnvironmentRequest
+  request: ActivateWorkerEnvironmentRequest,
+  strict = false
 ): void {
   const replacement = request.replaceNow;
   if (!replacement) return;
-  requireWorkspaceAuthority(dependencies.coreDb, actor, replacement.workspaceId);
-  requireSourceThread(dependencies.store, replacement.workspaceId, replacement.threadId);
+  requireWorkspaceAuthority(dependencies.coreDb, actor, replacement.workspaceId, strict);
+  requireSourceThread(dependencies.store, replacement.workspaceId, replacement.threadId, strict);
   if (!request.affectedStorage.length) return;
   observeWorkerEnvironment(
     dependencies.coreDb,
@@ -563,7 +567,13 @@ function requireCurrentCandidateAudiences(
           binding.state === 'purged' ||
           binding.contributors.length === 0 ||
           !binding.contributors.every((contributor) =>
-            contributorIsAuthorized(dependencies.store, actor, replacement.workspaceId, contributor)
+            contributorIsAuthorized(
+              dependencies.store,
+              actor,
+              replacement.workspaceId,
+              contributor,
+              strict
+            )
           )
         ) {
           throw new WorkerEnvironmentOperationError(
@@ -578,11 +588,17 @@ function requireCurrentCandidateAudiences(
 }
 
 /** Requires current Workspace membership and policy for technical replacement. */
-function requireWorkspaceAuthority(coreDb: CoreDb, actor: Actor, workspaceId: string): void {
+function requireWorkspaceAuthority(
+  coreDb: CoreDb,
+  actor: Actor,
+  workspaceId: string,
+  strict = false
+): void {
   if (
     !isWorkspaceOperationAuthorized(coreDb, actor, workspaceId, {
       authentication: 'deployment-admin',
       mutating: true,
+      ...(strict ? { dependencyFailure: 'throw' } : {}),
       policyOperation: 'workspace.configure',
     })
   ) {
@@ -598,7 +614,8 @@ function contributorIsAuthorized(
   store: FsStore,
   actor: Actor,
   workspaceId: string,
-  contributor: WorkerStorageContributor
+  contributor: WorkerStorageContributor,
+  strict = false
 ): boolean {
   if (contributor.workspaceId !== workspaceId || contributor.responsibleUserId !== actor.userId) {
     return false;
@@ -607,17 +624,24 @@ function contributorIsAuthorized(
     return (
       workspaceIdForOwner(store.getThread(workspaceId, contributor.threadId).owner) === workspaceId
     );
-  } catch {
+  } catch (cause) {
+    if (strict && !(cause instanceof StoreRecordNotFoundError)) throw cause;
     return false;
   }
 }
 
 /** Requires one current source Thread without disclosing foreign lineage. */
-function requireSourceThread(store: FsStore, workspaceId: string, threadId: string): void {
+function requireSourceThread(
+  store: FsStore,
+  workspaceId: string,
+  threadId: string,
+  strict = false
+): void {
   try {
     if (workspaceIdForOwner(store.getThread(workspaceId, threadId).owner) !== workspaceId)
-      throw new Error();
-  } catch {
+      throw new StoreRecordNotFoundError('Source Thread changed.');
+  } catch (cause) {
+    if (strict && !(cause instanceof StoreRecordNotFoundError)) throw cause;
     throw new WorkerEnvironmentOperationError(
       'workspace_access_denied',
       'Workspace access denied.'

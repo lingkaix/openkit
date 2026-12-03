@@ -133,6 +133,11 @@ export function applyNanoHostTransportMutation(
     case 'abort':
       return { kind: 'abort', result: abortNanoHostTransportTokenRotation(sqlite, input) };
     case 'decommission': {
+      if (!isNanoHostTransportIdentityActive(sqlite, input.identityId, input.deploymentId)) {
+        throw new Error(
+          'NanoHost decommission requires the exact active identity and deployment pair.'
+        );
+      }
       const records = decommissionNanoHostTransportTokens(sqlite, input.identityId, input);
       decommissionNanoHostIntegrationIdentity(sqlite, input.identityId, input.deploymentId, input);
       return { kind: 'decommission', records };
@@ -198,6 +203,7 @@ function enrollNanoHostTransportIdentity(
 ): NanoHostTransportTokenRecord {
   return sqlite.transaction(() => {
     const now = (input.now ?? new Date()).toISOString();
+    // The current deployment profile admits one registration, not one row by format.
     const rows = sqlite
       .prepare(
         `SELECT identity_id, deployment_id, status
@@ -270,6 +276,7 @@ function enrollNanoHostTransportIdentity(
   })();
 }
 
+/** Checks the exact active registration and refuses a conflicting deployment binding. */
 function isNanoHostTransportIdentityActive(
   sqlite: Database.Database,
   identityId: string,
@@ -278,8 +285,13 @@ function isNanoHostTransportIdentityActive(
   return Boolean(
     sqlite
       .prepare(
-        `SELECT 1 FROM nanohost_integration_identities
-         WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`
+        `SELECT 1 FROM nanohost_integration_identities registration
+         WHERE registration.identity_id = ? AND registration.deployment_id = ?
+           AND registration.status = 'active' AND NOT EXISTS (
+             SELECT 1 FROM nanohost_integration_identities peer
+             WHERE peer.deployment_id = registration.deployment_id
+               AND peer.identity_id <> registration.identity_id
+           )`
       )
       .get(identityId, deploymentId)
   );

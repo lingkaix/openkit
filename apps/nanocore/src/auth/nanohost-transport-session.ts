@@ -19,7 +19,7 @@ export type NanoHostTransportSessionRole = 'authoritative' | 'candidate' | 'fenc
 
 /** One admitted NanoHost physical connection result. */
 export interface NanoHostTransportSessionAdmission {
-  /** Configured NanoHost identity id. */
+  /** Admitted Host identity. */
   readonly identityId: string;
   /** Authority-allocated connection generation. */
   readonly connectionGeneration: number;
@@ -96,10 +96,13 @@ export interface NanoHostTransportSessionAuthority {
    */
   connectionGeneration(physicalConnection: object): number | null;
 
+  /** Returns the original admitted Host for this exact connection, not current work permission. */
+  connectionIdentityId(physicalConnection: object): string | null;
+
   /**
    * Records that the predecessor generation is fenced for one identity.
    *
-   * @param identityId Configured NanoHost identity id.
+   * @param identityId Admitted Host identity.
    * @param predecessorGeneration Generation that must no longer carry work.
    */
   fencePredecessor(identityId: string, predecessorGeneration: number): void;
@@ -115,7 +118,7 @@ export interface NanoHostTransportSessionAuthority {
   /**
    * Returns the sole authoritative connection generation for an identity.
    *
-   * @param identityId Configured NanoHost identity id.
+   * @param identityId Admitted Host identity.
    * @returns Authoritative generation, or null when none is authoritative.
    */
   authoritativeGeneration(identityId: string): number | null;
@@ -126,9 +129,9 @@ export interface NanoHostTransportSessionAuthority {
    * Used by revocation, expiry, and decommission so live authoritative work is
    * denied immediately. Pending candidates are discarded.
    *
-   * @param identityId Configured NanoHost identity id.
+   * @param identityId Registered Host to fence; omitted for the whole configured listener.
    */
-  fenceAuthoritative(identityId: string): void;
+  fenceAuthoritative(identityId?: string): void;
 
   /**
    * Discards a pending non-authoritative successor candidate without fencing
@@ -136,7 +139,7 @@ export interface NanoHostTransportSessionAuthority {
    *
    * Used by rotation abort after the successor Token and slot are cleared.
    *
-   * @param identityId Configured NanoHost identity id.
+   * @param identityId Admitted Host identity.
    */
   discardPendingSuccessor(identityId: string): void;
 }
@@ -399,23 +402,33 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       return sessionsByConnection.get(physicalConnection)?.connectionGeneration ?? null;
     },
 
+    connectionIdentityId(physicalConnection) {
+      return sessionsByConnection.get(physicalConnection)?.identityId ?? null;
+    },
+
     fencePredecessor(identityId, predecessorGeneration) {
       fenceAndPromote(identityId, predecessorGeneration);
     },
 
     fenceAuthoritative(identityId) {
-      const authoritative = authoritativeByIdentity.get(identityId);
-      if (authoritative === undefined) {
-        pendingSuccessorByIdentity.delete(identityId);
-        return;
+      const identities =
+        identityId === undefined
+          ? new Set([...sessions.values()].map((record) => record.identityId))
+          : [identityId];
+      for (const identity of identities) {
+        const authoritative = authoritativeByIdentity.get(identity);
+        if (authoritative !== undefined) {
+          const record = sessions.get(sessionKey(identity, authoritative));
+          if (record !== undefined) record.role = 'fenced';
+        }
+        authoritativeByIdentity.delete(identity);
+        const pending = pendingSuccessorByIdentity.get(identity);
+        if (pending !== undefined) {
+          const record = sessions.get(sessionKey(identity, pending));
+          if (record !== undefined) record.role = 'rejected';
+        }
+        pendingSuccessorByIdentity.delete(identity);
       }
-
-      const record = sessions.get(sessionKey(identityId, authoritative));
-      if (record !== undefined) {
-        record.role = 'fenced';
-      }
-      authoritativeByIdentity.delete(identityId);
-      pendingSuccessorByIdentity.delete(identityId);
     },
 
     discardPendingSuccessor(identityId) {

@@ -1,6 +1,7 @@
 import { writeRetainedV1 } from '@openkit/protocol';
 import { sql } from 'drizzle-orm';
 import {
+  check,
   index,
   integer,
   primaryKey,
@@ -9,16 +10,46 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/sqlite-core';
 
-/** Private NanoHost Sandbox placement and cleanup projection. */
+/** Original NanoHost placement claim with separate carriage and health projections. */
 export const sandboxRuntimeRecords = sqliteTable(
   'sandbox_runtime_records',
   {
-    /** Stable private Sandbox runtime identity. */
+    /** Core-issued incarnation for one placement, retained after detach. */
     sandboxRuntimeId: text('sandbox_runtime_id').primaryKey().notNull(),
     /** Owning configured NanoHost RuntimeTarget. */
     runtimeTargetId: text('runtime_target_id').notNull(),
-    /** Immutable physical Epoch in which this Sandbox was created. */
-    originPhysicalEpoch: text('origin_physical_epoch').notNull(),
+    /** Immutable typed Host epoch of the original placement. */
+    originHostEpochId: text('origin_host_epoch_id').notNull(),
+    /** Original retained Volume association; the stable Sandbox is reached through this key. */
+    storageRef: text('storage_ref').notNull(),
+    /** Exact writer generation reserved with this incarnation. */
+    writerGeneration: integer('writer_generation').notNull(),
+    /** Closed original-claim format, emitted and read as version 1. */
+    schemaVersion: integer('schema_version').notNull(),
+    /** Effective original routed Gateway reference, not a default selector. */
+    providerGatewayRef: text('provider_gateway_ref').notNull(),
+    /** Actual original SDK Workspace selector. */
+    providerWorkspace: text('provider_workspace').notNull(),
+    /** Cached v1 adapter address for namespace exclusion, never authority. */
+    providerAddress: text('provider_address').notNull(),
+    /** Original adapter mapping, fixed at 1 for this format. */
+    providerMappingVersion: integer('provider_mapping_version').notNull(),
+    /** Owner-qualified Core attempt reference, not a cross-file foreign key. */
+    createAttemptId: text('create_attempt_id').notNull(),
+    /** Original sandbox.create operation, not the later scheduler submit. */
+    createOperationId: text('create_operation_id').notNull(),
+    /** Digest of the exact authorized create input, without private call material. */
+    createPayloadDigest: text('create_payload_digest').notNull(),
+    /** Original non-secret request principal reference. */
+    createPrincipalRef: text('create_principal_ref').notNull(),
+    /** Original deadline; read-back cannot renew it. */
+    createDeadline: text('create_deadline').notNull(),
+    /** Original nonzero SDK request UUID when one was actually carried. */
+    providerRequestUuid: text('provider_request_uuid'),
+    /** Provider object identity, bound once after exact original-object inspection. */
+    providerNativeId: text('provider_native_id'),
+    /** Qualified exact release evidence; null keeps every exclusion held. */
+    releaseProofRef: text('release_proof_ref'),
     /** Opaque NanoHost Sandbox binding. */
     sandboxBindingRef: text('sandbox_binding_ref').notNull(),
     /** Opaque private Sandbox Integration carriage binding. */
@@ -49,11 +80,20 @@ export const sandboxRuntimeRecords = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
+    uniqueIndex('sandbox_runtime_records_attempt_idx').on(table.createAttemptId),
+    uniqueIndex('sandbox_runtime_records_held_volume_idx')
+      .on(table.storageRef)
+      .where(sql`${table.releaseProofRef} IS NULL`),
+    uniqueIndex('sandbox_runtime_records_held_address_idx')
+      .on(table.providerGatewayRef, table.providerWorkspace, table.providerAddress)
+      .where(sql`${table.releaseProofRef} IS NULL`),
     uniqueIndex('sandbox_runtime_records_binding_idx').on(table.sandboxBindingRef),
     uniqueIndex('sandbox_runtime_records_integration_binding_idx').on(
       table.sandboxIntegrationBindingRef
     ),
     index('sandbox_runtime_records_target_idx').on(table.runtimeTargetId, table.lifecycleState),
+    check('sandbox_runtime_records_open_capacity_check', sql`${table.maxOpenSessions} >= 1`),
+    check('sandbox_runtime_records_harness_capacity_check', sql`${table.maxHarnesses} >= 1`),
   ]
 );
 
@@ -117,11 +157,15 @@ export const harnessInstanceRecords = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
-    uniqueIndex('harness_instance_records_compatibility_idx').on(
+    index('harness_instance_records_compatibility_idx').on(
       table.sandboxRuntimeId,
       table.harnessCompatibilityKey
     ),
     uniqueIndex('harness_instance_records_binding_idx').on(table.harnessBindingRef),
+    check(
+      'harness_instance_records_open_capacity_check',
+      sql`${table.maxOpenSessions} >= 1 AND ${table.openSessionCount} >= 0 AND ${table.openSessionCount} <= ${table.maxOpenSessions}`
+    ),
   ]
 );
 

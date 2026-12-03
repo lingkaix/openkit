@@ -74,9 +74,18 @@ import {
   hasQueuedNanoHostHarnessOperation,
   prepareNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
-import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
+import {
+  activateWorkerStorageAttachment,
+  getWorkerStorageBinding,
+  getWorkerStoragePlacement,
+  prepareWorkerStorageContributor,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementInput,
+  type WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-binding-records.js';
 import { recordWorkspaceBackendHandoff } from '../runtime/workspace-backend-handoff.js';
 import {
   buildWorkspaceInputSnapshots,
@@ -86,9 +95,13 @@ import {
   createSchedulerAdmissionEntry,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
+import { mutateAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { reserveTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
@@ -113,6 +126,7 @@ import {
   type ControlSqlStatement,
   type ControlWorkerRequest,
 } from './control-store-worker-protocol.js';
+import { readCoreImageEpochHolds } from './core-journal-native.js';
 import { createDataRootAdminOperationImplementations } from './data-root-admin-operations.js';
 import * as dataRootBackup from './data-root-backup.js';
 import {
@@ -144,6 +158,7 @@ import {
   prepareNanoHostRuntimeTargetTransition,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
+  readProvedNanoHostPredecessorEpoch,
 } from './nanohost-epoch-invalidation-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
@@ -684,6 +699,25 @@ it('keeps a signed DM read-only on replay after the Core FULL reservation ACK is
       .pluck()
       .get()
   ).toBe(0);
+});
+
+it('recovers an unreserved signed DM during account deletion through both native owners', async () => {
+  const { actor, externalAccountId, kernel, pair, reopen, root, writer } =
+    await signedCommunicationFixture();
+  vi.spyOn(kernel, 'reserveChannelInbound').mockRejectedValueOnce(
+    new Error('Interrupted before the Core reservation')
+  );
+  await expect(pair()).resolves.toMatchObject({
+    data: { content: expect.stringContaining('outcome is unknown') },
+  });
+  await writer.closeServerOwner(root, 'communication');
+  const reopened = requireChannelStorage(await reopen());
+  await expect(
+    reopened.owners.communication.runRetention(actor, randomUUID(), {
+      kind: 'delete-account',
+      externalAccountId,
+    })
+  ).resolves.toMatchObject({ state: 'ready', value: { redactedInbound: 1, heldInbound: 0 } });
 });
 
 it('joins the Communication producer before the common cut and refuses a closed Workspace', async () => {
@@ -1316,9 +1350,141 @@ const nanoHostReaders = {
   readNanoHostEpochInvalidation,
   inspectNanoHostRuntimeTargetTransition,
   readPendingNanoHostEpochRetirement,
+  readProvedNanoHostPredecessorEpoch,
+  readCoreImageEpochHolds,
 };
 
 /** Uses the shipped journals and intercepts only the NanoHost file's real FULL commit. */
+
+/** Closed Create handoff for the admitted target. The wire schema refuses a reservation without it. */
+function controlStoragePlacement(
+  target: {
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly connectionGeneration: number;
+    readonly physicalEpoch: string;
+  },
+  createAttemptId: string,
+  now: string,
+  projection: WorkerStoragePlacementInput['projection']
+): WorkerStoragePlacementInput {
+  return {
+    createAttemptId,
+    createOperationId: `create:${createAttemptId}`,
+    createPayloadDigest: `sha256:${sha256CanonicalJson(projection)}`,
+    createPrincipalRef: TEST_NANOHOST_PROVIDER_READINESS.createPrincipalRef,
+    createDeadline: new Date(Date.parse(now) + 60_000).toISOString(),
+    providerGatewayRef: TEST_NANOHOST_PROVIDER_READINESS.providerGatewayRef,
+    providerWorkspace: TEST_NANOHOST_PROVIDER_READINESS.providerWorkspace,
+    providerMappingVersion: 1,
+    providerRequestUuid: null,
+    target: {
+      identityId: target.identityId,
+      deploymentId: target.deploymentId,
+      connectionGeneration: target.connectionGeneration,
+      originHostEpochId: target.physicalEpoch,
+    },
+    projection,
+  };
+}
+
+/** Promotes a reserved original so Harness admission sees a ready Sandbox. */
+function admittingControlSandbox(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  connectionGeneration: number,
+  sandboxBindingRef: string,
+  now: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    kind: 'activate' as const,
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now,
+    createSuccess: {
+      original,
+      connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
+
+function admitControlHarnessSandbox(
+  root: string,
+  input: {
+    readonly imageDigest: string;
+    readonly now: string;
+    readonly runtimeTargetId: string;
+    readonly sandboxBindingRef: string;
+    readonly sandboxDigest: string;
+    readonly sandboxIntegrationBindingRef: string;
+  }
+) {
+  const core = openCoreDb(root);
+  try {
+    const sandboxCompatibilityKey = `sha256:${input.sandboxDigest}`;
+    const sandboxRuntimeId = mutateAdmittedTestNanoHost(core, (sqlite) => {
+      const target = getNanoHostRuntimeTarget({ sqlite }, input.runtimeTargetId);
+      if (!target?.physicalEpoch) throw new Error('Control fixture has no admitted RuntimeTarget.');
+      const placement = reserveTestNanoHostSandbox(sqlite, {
+        target,
+        attemptId: testEntityId('attempt', input.sandboxBindingRef),
+        workspaceId: testEntityId('ws', input.sandboxBindingRef),
+        threadId: testEntityId('th', input.sandboxBindingRef),
+        agentSessionId: testEntityId('as', input.sandboxBindingRef),
+        now: input.now,
+        projection: {
+          sandboxBindingRef: input.sandboxBindingRef,
+          sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
+          sandboxCompatibilityKey,
+          imageDigest: input.imageDigest,
+          environmentClass: 'fixture',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      });
+      const stored = getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef });
+      if (!stored) throw new Error('Control fixture reservation has no storage binding.');
+      activateWorkerStorageAttachment(
+        { sqlite },
+        admittingControlSandbox(
+          placement,
+          stored,
+          target.connectionGeneration,
+          input.sandboxBindingRef,
+          input.now
+        )
+      );
+      return placement.sandboxRuntimeId;
+    });
+    return { sandboxCompatibilityKey, sandboxRuntimeId };
+  } finally {
+    core.sqlite.close();
+  }
+}
+
 async function nanoHostWorkerFixture(
   serving: Parameters<ReturnType<typeof getControlStoreWorkerClient>['bindNanoHostOwner']>[2] = {
     enabled: () => true,
@@ -1421,7 +1587,7 @@ const nanoHostReady = {
   predecessorFenced: true,
   ready: true,
   freshEmpty: true,
-  physicalEpoch: 'a'.repeat(64),
+  physicalEpoch: testEntityId('hepoch', 'epoch-a'),
 } as const;
 const nanoHostPlacement = {
   deploymentId: nanoHostTarget.deploymentId,
@@ -1562,7 +1728,7 @@ describe('admitted NanoHost owner worker', () => {
           leaseId: allocateEntityId('attempt'),
           turnSequence: 0,
           runtimeTargetId: nanoHostTarget.targetId,
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: testEntityId('hepoch', 'login-observation'),
           connectionGeneration: 1,
         },
         referenceId: allocateEntityId('vault'),
@@ -1779,6 +1945,12 @@ describe('admitted NanoHost owner worker', () => {
         ).toEqual({ state: 'ready', value: [{ attempt_id: attempt.attemptId }] });
         const backend = { attemptId: attempt.attemptId, observedAt: when };
         if (!selfCheck) {
+          const admittedTarget = f.owner.read((sqlite) =>
+            getNanoHostRuntimeTarget({ sqlite }, nanoHostTarget.targetId)
+          );
+          if (admittedTarget.state !== 'ready' || !admittedTarget.value?.physicalEpoch) {
+            throw new Error('Expected the admitted RuntimeTarget.');
+          }
           const attachment = {
             kind: 'create-and-reserve' as const,
             workspaceId,
@@ -1786,9 +1958,9 @@ describe('admitted NanoHost owner worker', () => {
             agentSessionId,
             responsibleUserId: ownerUserId,
             purpose: 'work' as const,
-            storageRef: 'original-live-attachment',
+            storageRef: allocateEntityId('wst'),
             runtimeTargetId: nanoHostTarget.targetId,
-            deploymentId,
+            deploymentId: admittedTarget.value.deploymentId,
             layout: {
               family: 'openkit-worker',
               version: '1',
@@ -1800,6 +1972,26 @@ describe('admitted NanoHost owner worker', () => {
             },
             expectedRevision: 1,
             now: when,
+            placement: controlStoragePlacement(
+              {
+                identityId: admittedTarget.value.identityId,
+                deploymentId: admittedTarget.value.deploymentId,
+                connectionGeneration: admittedTarget.value.connectionGeneration,
+                physicalEpoch: admittedTarget.value.physicalEpoch,
+              },
+              attempt.attemptId,
+              when,
+              {
+                sandboxBindingRef,
+                sandboxIntegrationBindingRef: 'self-check-integration',
+                sandboxCompatibilityKey: `sha256:${'c'.repeat(64)}`,
+                imageDigest: `sha256:${'d'.repeat(64)}`,
+                environmentClass: 'fixture',
+                maxOpenSessions: 2,
+                maxHarnesses: 2,
+                maxActiveTurns: 1,
+              }
+            ),
           };
           const contributor = prepareWorkerStorageContributor(
             { storageRef: attachment.storageRef, workspaceId, contributors: [] },
@@ -1814,8 +2006,10 @@ describe('admitted NanoHost owner worker', () => {
             { ...attachment, authorizedContributorRefs: [contributor.contributorRef] },
             { attemptId: attempt.attemptId, verifyBeforePost: guard }
           );
+          // Surface a pre-post refusal instead of waiting for a writer hold that cannot occur.
+          const refusal = reserving.then(() => Promise.withResolvers<never>().promise);
           try {
-            await waitForHold(f.gate);
+            await Promise.race([waitForHold(f.gate), refusal]);
             expect(f.owner.readRuntimeTarget(nanoHostTarget.targetId)).toMatchObject({
               state: 'ready',
               value: { connectionGeneration: 1, ready: true, deploymentId },
@@ -2520,6 +2714,8 @@ describe('admitted NanoHost owner worker', () => {
     let enabled = true;
     let imageAuthorized = false;
     let workspace: ReturnType<typeof openWorkspaceDb> | undefined;
+    const admittedStorageRef = allocateEntityId('wst');
+    const placementAttemptId = allocateEntityId('attempt');
     const f = await nanoHostWorkerFixture(
       {
         enabled: () => enabled,
@@ -2527,9 +2723,10 @@ describe('admitted NanoHost owner worker', () => {
           imageAuthorized &&
           (isDeepStrictEqual(input, image) || isDeepStrictEqual(input, activation)),
         verifyStorageBinding: (input) =>
-          input.kind === 'create-and-reserve' &&
-          input.workspaceId === workspaceId &&
-          input.storageRef === 'storage-original',
+          (input.kind === 'create-and-reserve' &&
+            input.workspaceId === workspaceId &&
+            input.storageRef === admittedStorageRef) ||
+          (input.kind === 'activate' && input.storageRef === admittedStorageRef),
         verifyWorkspaceHandoff: (session) =>
           workspace !== undefined &&
           session.workspaceId === workspaceId &&
@@ -2655,6 +2852,84 @@ describe('admitted NanoHost owner worker', () => {
       release(f.gate);
     }
     await expect(activating).resolves.toBeUndefined();
+    const admittedTarget = f.owner.read((sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, nanoHostTarget.targetId)
+    );
+    if (admittedTarget.state !== 'ready' || !admittedTarget.value?.physicalEpoch) {
+      throw new Error('Expected the admitted RuntimeTarget.');
+    }
+    const sandboxCompatibilityKey = `sha256:${'c'.repeat(64)}`;
+    const storage = {
+      kind: 'create-and-reserve' as const,
+      now: nanoHostTarget.observedAt,
+      expectedRevision: 1,
+      layout: {
+        family: 'openkit-worker',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/tmp/openkit-bootstrap',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/workspace' }, { target: '/sandbox' }],
+      },
+      purpose: 'work' as const,
+      responsibleUserId: FIXTURE_LOCAL_USER_ID,
+      storageRef: admittedStorageRef,
+      threadId: 'thread-original',
+      workspaceId,
+      agentSessionId: 'session-original',
+      runtimeTargetId: nanoHostTarget.targetId,
+      deploymentId: admittedTarget.value.deploymentId,
+      placement: controlStoragePlacement(
+        {
+          identityId: admittedTarget.value.identityId,
+          deploymentId: admittedTarget.value.deploymentId,
+          connectionGeneration: admittedTarget.value.connectionGeneration,
+          physicalEpoch: admittedTarget.value.physicalEpoch,
+        },
+        placementAttemptId,
+        nanoHostTarget.observedAt,
+        {
+          sandboxBindingRef: 'sandbox-binding-original',
+          sandboxIntegrationBindingRef: 'sandbox-integration',
+          sandboxCompatibilityKey,
+          imageDigest: image.value.outcome.imageDigest,
+          environmentClass: 'fixture',
+          maxOpenSessions: 2,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        }
+      ),
+    };
+    await expect(
+      f.owner.workerStorageBinding({ ...storage, authorizedContributorRefs: [] })
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    const contributor = prepareWorkerStorageContributor(
+      { storageRef: storage.storageRef, workspaceId, contributors: [] },
+      storage,
+      storage.now,
+      1
+    );
+    const reserved = await f.owner.workerStorageBinding({
+      ...storage,
+      authorizedContributorRefs: [contributor.contributorRef],
+    });
+    expect(reserved).toMatchObject({ storageRef: admittedStorageRef, state: 'reserved' });
+    const placed = f.owner.read((sqlite) =>
+      getWorkerStoragePlacement({ sqlite }, { createAttemptId: placementAttemptId })
+    );
+    if (placed.state !== 'ready' || !placed.value) {
+      throw new Error('Expected the reserved original placement.');
+    }
+    await f.owner.workerStorageBinding(
+      admittingControlSandbox(
+        placed.value,
+        reserved,
+        admittedTarget.value.connectionGeneration,
+        'sandbox-binding-original',
+        nanoHostTarget.observedAt
+      )
+    );
     await expect(
       f.owner.harnessLifecycle({
         kind: 'runtime.create',
@@ -2667,9 +2942,9 @@ describe('admitted NanoHost owner worker', () => {
         originPhysicalEpoch: nanoHostReady.physicalEpoch,
         runtimeTargetId: nanoHostTarget.targetId,
         sandboxBindingRef: 'sandbox-binding-original',
-        sandboxCompatibilityKey: 'c'.repeat(64),
+        sandboxCompatibilityKey,
         sandboxIntegrationBindingRef: 'sandbox-integration',
-        sandboxRuntimeId: 'sandbox-original',
+        sandboxRuntimeId: placed.value.sandboxRuntimeId,
         timestamp: nanoHostTarget.observedAt,
       })
     ).resolves.toBeUndefined();
@@ -2727,44 +3002,6 @@ describe('admitted NanoHost owner worker', () => {
       attemptId: handoff.attemptId,
       workspaceHandoffState: 'complete',
     });
-
-    const storage = {
-      kind: 'create-and-reserve' as const,
-      now: nanoHostTarget.observedAt,
-      expectedRevision: 1,
-      layout: {
-        family: 'openkit-worker',
-        version: '1',
-        uid: 1000,
-        gid: 1000,
-        workingDirectory: '/tmp/openkit-bootstrap',
-        platform: { architecture: 'amd64', os: 'linux' },
-        targets: [{ target: '/workspace' }, { target: '/sandbox' }],
-      },
-      purpose: 'work' as const,
-      responsibleUserId: FIXTURE_LOCAL_USER_ID,
-      storageRef: 'storage-original',
-      threadId: 'thread-original',
-      workspaceId,
-      agentSessionId: 'session-original',
-      runtimeTargetId: nanoHostTarget.targetId,
-      deploymentId: nanoHostTarget.deploymentId,
-    };
-    await expect(
-      f.owner.workerStorageBinding({ ...storage, authorizedContributorRefs: [] })
-    ).rejects.toMatchObject({ code: 'authorization_denied' });
-    const contributor = prepareWorkerStorageContributor(
-      { storageRef: storage.storageRef, workspaceId, contributors: [] },
-      storage,
-      storage.now,
-      1
-    );
-    await expect(
-      f.owner.workerStorageBinding({
-        ...storage,
-        authorizedContributorRefs: [contributor.contributorRef],
-      })
-    ).resolves.toMatchObject({ storageRef: 'storage-original', state: 'reserved' });
 
     enabled = false;
     const query = vi.fn();
@@ -2908,7 +3145,7 @@ describe('admitted NanoHost owner worker', () => {
     const successorReady = await prepareNanoHostTarget(reopened.value, {
       ...nanoHostReady,
       connectionGeneration: 2,
-      physicalEpoch: 'c'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-c'),
     });
     await expect(
       reopened.value.transitionRuntimeTarget(kernel, successorReady)
@@ -2937,6 +3174,14 @@ describe('admitted NanoHost owner worker', () => {
       | ReturnType<typeof f.owner.afterWorkerControlAcknowledgement<ReturnType<typeof authority>>>
       | undefined;
     Atomics.store(f.gate, 0, 0);
+    const polledSandbox = admitControlHarnessSandbox(f.root, {
+      imageDigest: `sha256:${'c'.repeat(64)}`,
+      now: nanoHostTarget.observedAt,
+      runtimeTargetId: nanoHostTarget.targetId,
+      sandboxBindingRef: 'sandbox-binding',
+      sandboxDigest: 'd'.repeat(64),
+      sandboxIntegrationBindingRef: 'sandbox-integration',
+    });
     const writing = f.owner.harnessLifecycle({
       kind: 'runtime.create',
       adapterId: 'codex',
@@ -2948,9 +3193,9 @@ describe('admitted NanoHost owner worker', () => {
       originPhysicalEpoch: nanoHostReady.physicalEpoch,
       runtimeTargetId: nanoHostTarget.targetId,
       sandboxBindingRef: 'sandbox-binding',
-      sandboxCompatibilityKey: 'd'.repeat(64),
+      sandboxCompatibilityKey: polledSandbox.sandboxCompatibilityKey,
       sandboxIntegrationBindingRef: 'sandbox-integration',
-      sandboxRuntimeId: 'sandbox-original',
+      sandboxRuntimeId: polledSandbox.sandboxRuntimeId,
       timestamp: nanoHostTarget.observedAt,
     });
     try {
@@ -3019,6 +3264,14 @@ describe('admitted NanoHost owner worker', () => {
       const harnessBindingRef = 'idle-close-harness-binding';
       const harnessInstanceId = 'idle-close-harness';
       const sandboxIntegrationBindingRef = 'idle-close-integration';
+      const idleSandbox = admitControlHarnessSandbox(f.root, {
+        imageDigest: `sha256:${'c'.repeat(64)}`,
+        now: timestamp,
+        runtimeTargetId: nanoHostTarget.targetId,
+        sandboxBindingRef: 'idle-close-sandbox-binding',
+        sandboxDigest: 'd'.repeat(64),
+        sandboxIntegrationBindingRef,
+      });
       await owner.harnessLifecycle({
         kind: 'runtime.create',
         adapterId: 'codex',
@@ -3030,9 +3283,9 @@ describe('admitted NanoHost owner worker', () => {
         originPhysicalEpoch: nanoHostReady.physicalEpoch,
         runtimeTargetId: nanoHostTarget.targetId,
         sandboxBindingRef: 'idle-close-sandbox-binding',
-        sandboxCompatibilityKey: 'd'.repeat(64),
+        sandboxCompatibilityKey: idleSandbox.sandboxCompatibilityKey,
         sandboxIntegrationBindingRef,
-        sandboxRuntimeId: 'idle-close-sandbox',
+        sandboxRuntimeId: idleSandbox.sandboxRuntimeId,
         timestamp,
       });
       const consumer = {

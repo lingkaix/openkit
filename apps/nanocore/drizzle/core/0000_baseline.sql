@@ -42,7 +42,7 @@ CHECK (`resource_revision` IS NULL OR (typeof(`resource_revision`) = 'integer' A
 CREATE TABLE `control_execution_steps` (
   `execution_id` text NOT NULL REFERENCES `control_executions` (`id`),
   `step_id` text NOT NULL CHECK (length(`step_id`) > 0),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `ordinal` integer NOT NULL CHECK (typeof(`ordinal`) = 'integer' AND `ordinal` BETWEEN 1 AND 9007199254740991),
   `parent_step_id` text CHECK (`parent_step_id` IS NULL OR `parent_step_id` <> `step_id`),
   `state` text NOT NULL CHECK (`state` IN ('intent', 'completed', 'failed', 'unknown', 'cancelled')),
@@ -63,7 +63,7 @@ CREATE TABLE `control_execution_steps` (
 --> statement-breakpoint
 CREATE TABLE `control_executions` (
   `id` text PRIMARY KEY NOT NULL CHECK (length(`id`) > 0),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `owner_json` text NOT NULL CHECK (COALESCE(json_valid(`owner_json`) AND json_type(`owner_json`) = 'object' AND json_extract(`owner_json`, '$.kind') = 'server' AND json_type(`owner_json`, '$.workspaceId') IS NULL AND json_type(`owner_json`, '$.userId') IS NULL, 0)),
   `work_id` text NOT NULL CHECK (length(`work_id`) > 0),
   `definition_version` text NOT NULL CHECK (length(`definition_version`) > 0),
@@ -86,12 +86,7 @@ CREATE TABLE `idempotency_requests` (
   `response_json` text,
   `created_at` text NOT NULL,
   `expires_at` text,
-  `schema_version` integer DEFAULT 1 NOT NULL,
-  CHECK ((command_name = 'scheduler.external-trigger.admit' AND expires_at IS NULL)
-    OR (command_name IN ('channel.inbound', 'relay-pairing-audit') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
-    OR (command_name IN ('admit-thread', 'admit-turn', 'settle-turn', 'admit-call', 'settle-call', 'settle-usage') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
-    OR (command_name = 'fence-vault-epoch' AND response_kind = 'storage-receipt' AND expires_at IS NULL)
-    OR (command_name NOT IN ('scheduler.external-trigger.admit', 'channel.inbound', 'relay-pairing-audit', 'admit-thread', 'admit-turn', 'settle-turn', 'admit-call', 'settle-call', 'settle-usage', 'fence-vault-epoch') AND expires_at IS NOT NULL))
+  `schema_version` integer DEFAULT 1 NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE `openkit_access_tokens` (

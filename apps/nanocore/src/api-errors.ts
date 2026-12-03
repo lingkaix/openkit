@@ -149,5 +149,10 @@ export function asInvalidRequestError(error: unknown, code = 'invalid_request'):
 export function apiErrorPayload(
   input: Omit<z.input<typeof ApiErrorSchema>, 'protocolVersion'>
 ): z.output<typeof ApiErrorSchema> {
-  return ApiErrorSchema.parse({ protocolVersion: PROTOCOL_VERSION, ...input });
+  // Invalid exception text must not replace the original refusal with an encoding failure.
+  const message =
+    typeof input.message === 'string' && input.message.trim()
+      ? input.message
+      : 'The request failed.';
+  return ApiErrorSchema.parse({ protocolVersion: PROTOCOL_VERSION, ...input, message });
 }

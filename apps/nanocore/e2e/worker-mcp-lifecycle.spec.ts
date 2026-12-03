@@ -36,13 +36,20 @@ import {
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
 import {
+  canonicalJsonText,
   DeploymentIdSchema,
   ItemIdSchema,
   ThreadSchema,
   TurnReadProjectionSchema,
 } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { describe, it, onTestFailed, onTestFinished } from 'vitest';
 import transportRevision from '../dist/auth/nanohost-transport-revision.json' with { type: 'json' };
+import {
+  type WorkerStoragePlacementRecord,
+  WorkerStoragePlacementRecordSchema,
+  workerStorageProviderAddress,
+} from '../dist/runtime/worker-storage-binding-records.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
   completeServerBootstrap,
@@ -52,6 +59,7 @@ import {
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const smokeRequestId = '0190f4c8-0000-7000-8000-000000000601';
+const nanoHostTargetId = 'nanohost-worker-mcp-smoke';
 const integrationHeader = 'x-openkit-integration-binding';
 const artifactBytes = Buffer.from('L3 native artifact bytes');
 const smokeImageDigest = `sha256:${'a'.repeat(64)}`;
@@ -165,13 +173,24 @@ interface EffectCommand {
   imageReference: string;
   imageDigest: string;
   sandboxId: string;
+  placement?: WorkerStoragePlacementRecord;
+  leaseId: string;
   sandboxBindingRef: string;
   sandboxIntegrationBindingRef: string;
   mode: 'baseline' | 'capture';
   relativePath: string;
   presence: string;
   slot: string;
-  storage: { targets: Array<{ target: string; initialized?: boolean }>; [key: string]: unknown };
+  storageRef: string;
+  attachmentGeneration: number;
+  storage: {
+    attachmentGeneration: number;
+    storageRef: string;
+    scopeDigest: string;
+    layoutDigest: string;
+    targets: Array<{ target: string; volumeRef: string; initialized?: boolean }>;
+    [key: string]: unknown;
+  };
   body: {
     agentSessionId: string;
     workspaceId: string;
@@ -302,7 +321,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       callFile,
       'Public Worker MCP lifecycle'
     );
-    await publicOperation(
+    const registration = await publicOperation<{ identityId: string; deploymentId: string }>(
       app,
       'nanohost.enroll',
       {
@@ -316,9 +335,18 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const firstPeer = await connectWorkerPeer({
       port: nanoHostPort,
       secret: nanoHostSecret,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
     });
     h2 = resources.h2 = firstPeer.h2;
+    const initialTarget = NanoHostRuntimeTargetStatusResponseSchema.parse(
+      await publicOperation(app, 'nanohost.runtime-target', {})
+    );
+    assert.notEqual(registration.identityId, nanoHostTargetId);
+    assert.equal(initialTarget.identityId, registration.identityId);
+    assert.equal(initialTarget.identityId, firstPeer.identityId);
+    assert.equal(initialTarget.deploymentId, registration.deploymentId);
+    assert.equal(initialTarget.connectionGeneration, firstPeer.connectionGeneration);
+    assert.equal(initialTarget.physicalEpoch, 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa');
     ({ build: workerReleaseIdentity } = await publicOperation<{ build: unknown }>(
       app,
       'diagnostics.app',
@@ -330,7 +358,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     };
     const firstTurn = await runPublicWorkerMcpTurn({
       app,
-      h2,
+      peer: firstPeer,
       workspaceId,
       threadId,
       requestId: smokeRequestId,
@@ -346,12 +374,13 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const sibling = await createPublicWorkerThread(app, callFile, 'Public Worker MCP sibling');
     const siblingTurn = await runPublicWorkerMcpTurn({
       app,
-      h2,
+      peer: firstPeer,
       ...sibling,
       requestId: randomUUID(),
       callFile,
       expectedMcpCalls: 2,
       retiringSandboxId: firstTurn.sandboxId,
+      retiringStorage: firstTurn.retainedStorage,
       setMcpServerPid,
     });
     assert.notEqual(firstTurn.turnId, siblingTurn.turnId);
@@ -382,7 +411,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const secondPeer = await connectWorkerPeer({
       port: nanoHostPort,
       secret: nanoHostSecret,
-      physicalEpoch: 'b'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-8888-7abc-8123-bbbbbbbbbbbb',
       async pollDuringAdmission() {
         await waitForHeldWorkerAcknowledgement(fixtureRoot, 'restart-admit');
         const [samples, credentials, enrollment, diagnostics] = await Promise.all([
@@ -417,13 +446,14 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     h2 = resources.h2 = secondPeer.h2;
     const secondTurn = await runPublicWorkerMcpTurn({
       app: { baseUrl: harness.baseUrl, administratorToken },
-      h2,
+      peer: secondPeer,
       workspaceId,
       threadId,
       requestId: randomUUID(),
       callFile,
       expectedMcpCalls: 3,
       priorArtifact: { artifactId: firstTurn.artifactId, turnId: firstTurn.turnId },
+      retiringStorage: siblingTurn.retainedStorage,
       setMcpServerPid,
     });
     assert.notEqual(firstTurn.turnId, secondTurn.turnId);
@@ -526,15 +556,29 @@ async function connectWorkerPeer(input: {
       mayCarryWork: true,
       role: 'authoritative',
     });
-    const readiness = await requestHttp2(
+    const readiness = {
+      physicalEpoch: input.physicalEpoch,
+      providerGatewayRef: `sha256:${'a'.repeat(64)}`,
+      providerWorkspace: 'default',
+      providerMappingVersion: 1,
+      createPrincipalRef: `sha256:${'b'.repeat(64)}`,
+    };
+    const ready = await requestHttp2(
       h2,
       'POST',
       '/api/nanohost/transport/session/readiness',
-      JSON.stringify({ physicalEpoch: input.physicalEpoch }),
+      JSON.stringify(readiness),
       { 'content-type': 'application/json' }
     );
-    assert.equal(readiness.status, 204, responseFailure('NanoHost readiness', readiness));
-    return { h2, closed: h2Closed };
+    assert.equal(ready.status, 204, responseFailure('NanoHost readiness', ready));
+    const binding = pickJson(admission, ['identityId', 'connectionGeneration']);
+    return {
+      h2,
+      closed: h2Closed,
+      readiness,
+      identityId: binding.identityId,
+      connectionGeneration: binding.connectionGeneration,
+    };
   } catch (error) {
     h2.destroy();
     throw error;
@@ -552,10 +596,19 @@ async function stopWorkerPeer(harness: NanoCoreHarness, closed: Promise<void>): 
   ]);
 }
 
+/** Retained Volume metadata received and initialized by the external Host peer on Create. */
+interface LifecycleRetainedStorage {
+  storageRef: string;
+  attachmentGeneration: number;
+  scopeDigest: string;
+  layoutDigest: string;
+  targets: readonly { target: string; volumeRef: string; initialized: boolean }[];
+}
+
 /** Drives one real Turn to release using the already-authenticated fixture peer. */
 async function runPublicWorkerMcpTurn(input: {
   app: PublicApp;
-  h2: ClientHttp2Session;
+  peer: Awaited<ReturnType<typeof connectWorkerPeer>>;
   workspaceId: string;
   threadId: string;
   requestId: string;
@@ -567,10 +620,20 @@ async function runPublicWorkerMcpTurn(input: {
   };
   priorArtifact?: { artifactId: string; turnId: string };
   retiringSandboxId?: string;
+  retiringStorage?: LifecycleRetainedStorage;
   setMcpServerPid: (pid: number) => void;
 }) {
-  const { app, h2, workspaceId, threadId, requestId, callFile, expectedMcpCalls, setMcpServerPid } =
-    input;
+  const {
+    app,
+    peer,
+    workspaceId,
+    threadId,
+    requestId,
+    callFile,
+    expectedMcpCalls,
+    setMcpServerPid,
+  } = input;
+  const { h2, readiness } = peer;
   let taskFailure: unknown = null;
   const taskInput = {
     workspaceId,
@@ -613,6 +676,26 @@ async function runPublicWorkerMcpTurn(input: {
       });
     }
   }
+  if (input.retiringStorage) {
+    // Exact Delete above, or the fresh peer after restart, leaves the original bytes detached.
+    const { command } = await waitForEffect(h2, 'storage.inspect', () => taskFailure);
+    const retained = input.retiringStorage;
+    if (
+      command.storageRef !== retained.storageRef ||
+      command.attachmentGeneration !== retained.attachmentGeneration
+    )
+      throw new Error('Storage inspection does not name the original retained generation.');
+    await settleJsonEffect(h2, 'storage.inspect', {
+      requestId: command.requestId,
+      storageRef: retained.storageRef,
+      state: 'available',
+      attachment: null,
+      scopeDigest: retained.scopeDigest,
+      layoutDigest: retained.layoutDigest,
+      targets: retained.targets,
+      capacity: { availableBytes: 65_536, totalBytes: 131_072 },
+    });
+  }
   const image = await waitForEffect(h2, 'image.acquire', () => taskFailure);
   assert.equal(image.command.imageReference, smokeImageDigest);
   await settleJsonEffect(h2, 'image.acquire', {
@@ -636,21 +719,51 @@ async function runPublicWorkerMcpTurn(input: {
     },
   });
   const sandbox = await waitForEffect(h2, 'sandbox.create', () => taskFailure);
-  const sandboxId = requireString(sandbox.command.sandboxId, 'Sandbox id');
+  const { placement, requestId: createOperationId, ...createPayload } = sandbox.command;
+  const original = WorkerStoragePlacementRecordSchema.parse(placement);
+  const sandboxId = workerStorageProviderAddress(original.sandboxRuntimeId);
+  assert.equal(original.providerAddress, sandboxId, 'Sandbox Create provider address must match.');
+  assert.equal(original.runtimeTargetId, nanoHostTargetId);
+  assert.equal(original.providerNativeId, null);
+  assert.equal(original.releaseProofRef, null);
+  assert.equal(
+    original.createOperationId,
+    createOperationId,
+    'Sandbox Create operation must match.'
+  );
+  assert.equal(original.createAttemptId, createPayload.leaseId, 'Sandbox Create lease must match.');
+  assert.equal(
+    original.createPayloadDigest,
+    `sha256:${sha256Hex(canonicalJsonText(createPayload))}`,
+    'Sandbox Create payload digest must match.'
+  );
+  assert.ok(
+    Date.parse(original.createDeadline) > Date.now(),
+    'Sandbox Create deadline must be live.'
+  );
+  assert.equal(original.storageRef, createPayload.storage.storageRef);
+  assert.equal(original.writerGeneration, createPayload.storage.attachmentGeneration);
+  assert.equal(original.originHostEpochId, readiness.physicalEpoch);
+  assert.equal(original.providerGatewayRef, readiness.providerGatewayRef);
+  assert.equal(original.providerWorkspace, readiness.providerWorkspace);
+  assert.equal(original.providerMappingVersion, readiness.providerMappingVersion);
+  assert.equal(original.createPrincipalRef, readiness.createPrincipalRef);
+  const providerNativeId = `fixture-${sandboxId}`;
+  const retainedStorage: LifecycleRetainedStorage = {
+    ...sandbox.command.storage,
+    targets: sandbox.command.storage.targets.map((target) => ({ ...target, initialized: true })),
+  };
   await settleJsonEffect(h2, 'sandbox.create', {
     requestId: sandbox.command.requestId,
     sandboxId,
-    state: 'created',
-    storage: {
-      ...sandbox.command.storage,
-      targets: sandbox.command.storage.targets.map((target) => ({
-        ...target,
-        initialized: true,
-      })),
-    },
+    providerNativeId,
+    state: sandboxId,
+    storage: retainedStorage,
   });
 
   const bridge = await waitForEffect(h2, 'bridge.open', () => taskFailure);
+  assert.equal(bridge.command.placement?.providerAddress, sandboxId);
+  assert.equal(bridge.command.placement?.providerNativeId, providerNativeId);
   const integrationBindingRef = requireString(
     bridge.command.sandboxIntegrationBindingRef,
     'Sandbox Integration binding'
@@ -716,7 +829,7 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(imported.status, 204, responseFailure('reference.import poll', imported));
     const collection = await pollEffect(h2, 'workspace.collect');
     if (collection.status === 200) {
-      collections.push(await settleEmptyWorkspaceCollection(h2, collection));
+      collections.push(await settleEmptyWorkspaceCollection(h2, collection, sandboxId));
       continue;
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
@@ -863,7 +976,7 @@ async function runPublicWorkerMcpTurn(input: {
   await input.delayedAck?.wait(1);
   const artifact =
     expectedMcpCalls === 1
-      ? submitWorkerArtifact(h2, capabilityToken, lineage.agentSessionId)
+      ? submitWorkerArtifact(h2, capabilityToken, lineage.agentSessionId, sandboxId)
       : undefined;
   void artifact?.catch(() => undefined);
   const result = settleHarness(h2, integrationBindingRef, started, {
@@ -992,6 +1105,7 @@ async function runPublicWorkerMcpTurn(input: {
     const exported = await pollEffect(h2, 'file.export');
     if (exported.status === 200) {
       const command = parseJson(exported, 'file.export command');
+      assert.equal(command.sandboxId, sandboxId, 'Terminal export must name the original Sandbox.');
       exports.push({ presence: command.presence, relativePath: command.relativePath });
       if (command.relativePath.endsWith('/runtime/observations/5.jsonl')) {
         await settleFileExport(h2, command, observationSource);
@@ -1012,7 +1126,7 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(exported.status, 204, responseFailure('file.export poll', exported));
     const collection = await pollEffect(h2, 'workspace.collect');
     if (collection.status === 200) {
-      collections.push(await settleEmptyWorkspaceCollection(h2, collection));
+      collections.push(await settleEmptyWorkspaceCollection(h2, collection, sandboxId));
       continue;
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
@@ -1107,7 +1221,7 @@ async function runPublicWorkerMcpTurn(input: {
   await assertPublicDurableOutcome(app, workspaceId, threadId, task.turn.id);
   assert.deepEqual(collections, ['baseline', 'capture', 'capture']);
   assert.ok(importCount >= 1);
-  return { turnId: task.turn.id, sandboxId, artifactId };
+  return { turnId: task.turn.id, sandboxId, artifactId, retainedStorage };
 }
 
 const inferencePrompt = { role: 'user', content: 'Call echo, then answer with its result.' };
@@ -1335,7 +1449,8 @@ async function startInferenceProvider() {
 async function submitWorkerArtifact(
   h2: ClientHttp2Session,
   capabilityToken: string,
-  agentSessionId: string
+  agentSessionId: string,
+  sandboxId: string
 ): Promise<string> {
   const client = new Client({ name: 'openkit-public-work-l3', version: '1.0.0' });
   try {
@@ -1368,6 +1483,11 @@ async function submitWorkerArtifact(
       }
     );
     const exported = await waitForEffect(h2, 'file.export', () => failure);
+    assert.equal(
+      exported.command.sandboxId,
+      sandboxId,
+      'Live export must name the original Sandbox.'
+    );
     assert.equal(exported.command.slot, 'turn-output');
     assert.equal(exported.command.relativePath, `${agentSessionId}/outputs/golden-l3.txt`);
     await settleFileExport(h2, exported.command, artifactBytes);
@@ -1646,7 +1766,7 @@ async function writeFixtureConfiguration(
         },
       },
       deploymentId,
-      identityId: 'nanohost-worker-mcp-smoke',
+      identityId: nanoHostTargetId,
       rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
     },
     schemaVersion: 1,
@@ -1824,8 +1944,17 @@ async function waitForHarnessOperation(
 }
 
 /** Settles the explicitly empty synthetic Sandbox workspace through the native collection wire. */
-async function settleEmptyWorkspaceCollection(client: ClientHttp2Session, response: Http2Response) {
+async function settleEmptyWorkspaceCollection(
+  client: ClientHttp2Session,
+  response: Http2Response,
+  sandboxId: string
+) {
   const command = parseJson(response, 'workspace.collect command');
+  assert.equal(
+    command.sandboxId,
+    sandboxId,
+    'Workspace collection must name the original Sandbox.'
+  );
   assert.ok(['baseline', 'capture'].includes(command.mode));
   await settleJsonEffect(
     client,

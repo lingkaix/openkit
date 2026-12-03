@@ -340,6 +340,36 @@ describe('Workspace Material app API', () => {
         bindReceiptDb.sqlite.close();
       }
 
+      const peerResponse = await app.request(
+        ...operationRequest(
+          'material.create',
+          { workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ...createRequest, requestId: 'material-create-peer' }),
+          }
+        )
+      );
+      expect(peerResponse.status).toBe(201);
+      const peer = CreateWorkspaceMaterialResponseSchema.parse(await peerResponse.json());
+      const competingBind = await app.request(
+        ...operationRequest(
+          'material.bind',
+          {
+            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+            threadId: thread.id,
+            materialId: peer.materialId,
+          },
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ...bindRequest, requestId: 'material-bind-peer' }),
+          }
+        )
+      );
+      expect(competingBind.status).toBe(409);
+      await expect(competingBind.json()).resolves.toMatchObject({ code: 'conflict' });
       const exactBindReplay = await app.request(
         ...operationRequest(
           'material.bind',

@@ -16,7 +16,7 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { applyMigrations } from '../storage/migrate.js';
+import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -26,9 +26,16 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { closeTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
+import { stableNanoHostEffectJson } from './nanohost-effect-identity.js';
 import {
   createNanoHostSessionDispatch,
   registerNanoHostSessionEffectRoutes,
@@ -38,6 +45,12 @@ import {
   getWorkerBackendSession,
   recordWorkerBackendSessionMaterializing,
 } from './worker-backend-sessions.js';
+import {
+  getWorkerStoragePlacement,
+  prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+  type WorkerStoragePlacementRecord,
+} from './worker-storage-binding-records.js';
 
 const sandboxId = 'nh-1111111111111111';
 const backendSessionId = `${sandboxId}-2222222222222222`;
@@ -58,6 +71,119 @@ const requestId = createHash('sha256')
   )
   .digest('hex');
 const retainedResult = { requestId, sandboxId, state: 'deleted' };
+
+/** Holds one native placement on the backend session that later discard correlation reads. */
+async function holdDeletePlacement(
+  coreDb: ReturnType<typeof openCoreDb>,
+  nativeStorage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>,
+  dataRoot: string,
+  target: { deploymentId: string; identityId: string; targetId: string },
+  connectionGeneration: number,
+  correlation: {
+    agentSessionId: string;
+    attemptId: string;
+    threadId: string;
+    userId: string;
+    workspaceId: string;
+  }
+): Promise<WorkerStoragePlacementRecord> {
+  const workspace = createTestWorkspaceDb(dataRoot, correlation.workspaceId);
+  applyScopedMigrations(workspace);
+  closeTestCoreDb(workspace);
+  const now = new Date().toISOString();
+  const storageRef = testEntityId('wst', 'delete-discard-volume');
+  const layout = {
+    family: 'openkit-worker',
+    version: '1',
+    uid: 1000,
+    gid: 1000,
+    workingDirectory: '/workspace',
+    platform: { architecture: 'amd64' as const, os: 'linux' as const },
+    targets: [{ target: '/workspace' }],
+  };
+  const facts = {
+    kind: 'create-and-reserve' as const,
+    agentSessionId: correlation.agentSessionId,
+    deploymentId: target.deploymentId,
+    expectedRevision: 1,
+    runtimeTargetId: target.targetId,
+    storageRef,
+    workspaceId: correlation.workspaceId,
+    threadId: correlation.threadId,
+    responsibleUserId: correlation.userId,
+    purpose: 'work' as const,
+    now,
+    layout,
+  };
+  const storage = projectWorkerStorageReservation(
+    { storageRef, workspaceId: correlation.workspaceId, attachmentGeneration: 0, targets: [] },
+    layout
+  ).storage;
+  const createInput = {
+    backendSessionId,
+    credentialBindings: [],
+    environment: {},
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    leaseId: correlation.attemptId,
+    packageSnapshotId,
+    policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+    storage,
+  };
+  const contributor = prepareWorkerStorageContributor(
+    { storageRef, workspaceId: correlation.workspaceId, contributors: [] },
+    { ...facts, authorizeContributor: () => true },
+    now,
+    1
+  );
+  const command = {
+    ...facts,
+    authorizedContributorRefs: [contributor.contributorRef],
+    placement: {
+      target: {
+        identityId: target.identityId,
+        deploymentId: target.deploymentId,
+        connectionGeneration,
+        originHostEpochId: TEST_NANOHOST_PHYSICAL_EPOCH,
+      },
+      createAttemptId: correlation.attemptId,
+      createOperationId: 'a'.repeat(64),
+      createPayloadDigest: `sha256:${createHash('sha256').update(stableNanoHostEffectJson(createInput)).digest('hex')}`,
+      ...TEST_NANOHOST_PROVIDER_READINESS,
+      createDeadline: '2099-01-01T00:00:00.000Z',
+      providerRequestUuid: null,
+      projection: {
+        sandboxBindingRef: 'delete-discard-sandbox-binding',
+        sandboxIntegrationBindingRef: 'delete-discard-integration-binding',
+        sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
+        imageDigest: `sha256:${'c'.repeat(64)}`,
+        environmentClass: 'shared-worker',
+        maxOpenSessions: 64,
+        maxHarnesses: 8,
+        maxActiveTurns: 1,
+      },
+    },
+  };
+  const owner = {
+    attemptId: correlation.attemptId,
+    verifyBeforePost: () =>
+      requireSchedulerExecutionAttempt(coreDb, correlation.attemptId).phase === 'open',
+  };
+  await nativeStorage.value.owner.writeStorageReservation(command, owner);
+  const read = nativeStorage.value.owner.read((sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: correlation.attemptId })
+  );
+  if (read.state !== 'ready' || !read.value) throw new Error('Delete placement was not reserved.');
+  await nativeStorage.value.owner.writeStorageAttachment(
+    { kind: 'bind-placement-native-id', original: read.value, providerNativeId: 'native-id' },
+    owner
+  );
+  const bound = nativeStorage.value.owner.read((sqlite) =>
+    getWorkerStoragePlacement({ sqlite }, { createAttemptId: correlation.attemptId })
+  );
+  if (bound.state !== 'ready' || !bound.value)
+    throw new Error('Delete placement native identity was not bound.');
+  return bound.value;
+}
 
 /** Composes real private routes, native connection admission, and durable scheduler/backend stores. */
 async function createFixture() {
@@ -169,40 +295,54 @@ async function createFixture() {
     listener = getRequestListener(app.fetch);
     client = connectHttp2(origin);
     expect(
-      await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) })
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+      })
     ).toEqual({ status: 204, body: '' });
   };
   await boot();
+  const sessionWorkspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const sessionThreadId = testEntityId('th', 'thread_backend_session');
+  const sessionAgentId = 'as_00000000-0000-741c-b104-26abc3a228bc';
+  const sessionUserId = 'usr_00000000-0000-7000-8000-000000000001';
   const entry = createSchedulerAdmissionEntry(coreDb, {
     backendId: 'nanohost',
-    triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+    triggerActor: { kind: 'user', id: sessionUserId },
     profileRef: 'profile_worker',
     queueEntryId: 'queue_backend_session',
     requestedAgentId: 'agent_codex_host',
-    threadId: testEntityId('th', 'thread_backend_session'),
+    threadId: sessionThreadId,
     turnId: 'tu_00000000-0000-7a07-9f58-6d0e7a18a11c',
     inputRef: schedulerFixtureInput(
-      'ws_00000000-0000-7000-8000-000000000001',
+      sessionWorkspaceId,
       'tu_00000000-0000-7a07-9f58-6d0e7a18a11c',
       'Run worker'
     ),
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    workspaceId: sessionWorkspaceId,
     now: () => '2026-07-15T00:00:01.000Z',
   });
   recordTestExecutionAttempt(coreDb, {
     entry,
-    attemptId: testEntityId('attempt', 'lease_backend_session'),
-    agentSessionId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+    attemptId: leaseId,
+    agentSessionId: sessionAgentId,
     inputRef: 'aepsnap_backend_session',
     bindingRef: 'lease-binding:lease_backend_session',
     sessionCompatibilityKey: 'fixture-compatibility',
     now: () => '2026-07-15T00:00:02.000Z',
   });
+  const placement = await holdDeletePlacement(coreDb, nativeStorage, dataRoot, target, generation, {
+    agentSessionId: sessionAgentId,
+    attemptId: leaseId,
+    threadId: sessionThreadId,
+    userId: sessionUserId,
+    workspaceId: sessionWorkspaceId,
+  });
   await recordWorkerBackendSessionMaterializing(coreDb, {
     backendLineage: { kind: 'reference', imageRef: 'worker:test' },
     backendVersion: '0.0.99',
     identity: {
-      agentSessionId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+      agentSessionId: sessionAgentId,
       backendKind: 'openshell',
       backendSessionId,
       deploymentId: target.deploymentId,
@@ -212,9 +352,9 @@ async function createFixture() {
       transientProviderInstanceId: null,
     },
     lineage: {
-      threadId: testEntityId('th', 'thread_backend_session'),
+      threadId: sessionThreadId,
       turnId: 'tu_00000000-0000-7a07-9f58-6d0e7a18a11c',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: sessionWorkspaceId,
     },
     now: () => '2026-07-15T00:00:03.000Z',
     sandboxBindingRef: 'lease-binding:lease_backend_session',
@@ -241,9 +381,11 @@ async function createFixture() {
     queueDelete(originalRequestId = requestId) {
       const owner = physical!;
       return dispatch.effect({
-        beforeDelivery: () => () => expect(authority.mayCarryWork(owner)).toBe(true),
+        beforeDelivery: () => () => {
+          expect(authority.mayCarryWork(owner)).toBe(true);
+        },
         kind: 'sandbox.delete',
-        input: deleteInput,
+        input: { ...deleteInput, placement },
         requestId: originalRequestId,
       });
     },
@@ -254,7 +396,12 @@ async function createFixture() {
       physical = undefined;
       generation = await allocateGeneration();
       client = connectHttp2(origin);
-      expect(await post('/api/nanohost/transport/session/readiness', { physicalEpoch })).toEqual({
+      expect(
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch,
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+        })
+      ).toEqual({
         status: 204,
         body: '',
       });
@@ -278,6 +425,7 @@ async function createFixture() {
       return { closed, headers };
     },
     coreDb,
+    placement,
     target,
     post,
     transition,
@@ -319,7 +467,7 @@ describe('cleaned backend delete delivery discard', () => {
       const pending = fixture.queueDelete();
       expect(await fixture.post(deletePath, {})).toEqual({
         status: 200,
-        body: JSON.stringify({ ...deleteInput, requestId }),
+        body: JSON.stringify({ ...deleteInput, placement: fixture.placement, requestId }),
       });
       const lostAcknowledgement = fixture.sendDeleteWithLostAcknowledgement();
       await expect(pending).resolves.toEqual({ sandboxId, state: 'deleted' });
@@ -331,7 +479,11 @@ describe('cleaned backend delete delivery discard', () => {
       expect(lostAcknowledgement.headers).toEqual([]);
       const storedBefore = fixture.snapshot();
       expect(
-        await fixture.post(`${deletePath}/result`, { ...retainedResult, extra: true })
+        await fixture.post(`${deletePath}/result`, {
+          ...retainedResult,
+          extra: true,
+          sandboxId: fixture.placement.providerAddress,
+        })
       ).toEqual({
         status: 204,
         body: '',
@@ -368,14 +520,19 @@ describe('cleaned backend delete delivery discard', () => {
         });
         await rejected;
         await fixture.transition('cleanup-failed');
-        await fixture.successor('c'.repeat(64));
+        await fixture.successor('hepoch_019af584-8888-7abc-8123-cccccccccccc');
         await fixture.transition('cleanup-pending');
         await fixture.transition('physical-cleaned');
         await fixture.transition('cleaned');
         const before = fixture.snapshot();
-        expect((await fixture.post(`${deletePath}/result`, retainedResult)).status).toBe(
-          successStatus
-        );
+        expect(
+          (
+            await fixture.post(`${deletePath}/result`, {
+              ...retainedResult,
+              sandboxId: fixture.placement.providerAddress,
+            })
+          ).status
+        ).toBe(successStatus);
         expect(fixture.snapshot()).toEqual(before);
         // The original failure remains the completed outcome and keeps its existing successor duplicate rules.
         expect(await fixture.post(`${deletePath}/result`, failure)).toEqual({
@@ -395,7 +552,12 @@ describe('cleaned backend delete delivery discard', () => {
     try {
       await fixture.transition('physical-cleaned');
       await fixture.transition('cleaned');
-      expect(await fixture.post(`${deletePath}/result`, retainedResult)).toEqual({
+      expect(
+        await fixture.post(`${deletePath}/result`, {
+          ...retainedResult,
+          sandboxId: fixture.placement.providerAddress,
+        })
+      ).toEqual({
         status: 204,
         body: '',
       });
@@ -418,7 +580,12 @@ describe('cleaned backend delete delivery discard', () => {
       await fixture.transition('physical-cleaned');
       await fixture.boot();
       const before = fixture.snapshot();
-      expect(await fixture.post(`${deletePath}/result`, retainedResult)).toEqual({
+      expect(
+        await fixture.post(`${deletePath}/result`, {
+          ...retainedResult,
+          sandboxId: fixture.placement.providerAddress,
+        })
+      ).toEqual({
         status: 204,
         body: '',
       });
@@ -561,7 +728,7 @@ describe('cleaned backend delete delivery discard', () => {
     try {
       await fixture.transition('physical-cleaned');
       const pending = fixture.dispatch.expectResultOnly!([
-        { kind: 'sandbox.delete', originPhysicalEpoch: 'a'.repeat(64), requestId },
+        { kind: 'sandbox.delete', originPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH, requestId },
       ]);
       expect(
         await fixture.post(`${deletePath}/result`, { ...retainedResult, extra: true })

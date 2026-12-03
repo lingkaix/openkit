@@ -103,6 +103,12 @@ const packageFor = (
   }) as AgentEnvironmentPackage;
 
 describe('Sandbox compatibility with unprovable required inputs', () => {
+  it('derives the canonical placement compatibility value, not a raw digest', () => {
+    expect(nanoHostSandboxCompatibilityKey(packageFor('canonical'))).toMatch(
+      /^sha256:[0-9a-f]{64}$/
+    );
+  });
+
   it('refuses a missing isolation identity', () => {
     const pkg = packageFor('a');
     pkg.scope.agentSessionId = '';

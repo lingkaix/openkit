@@ -276,7 +276,6 @@ For the exact qualified pin, lose an intake ACK and its volatile inbox after adm
 
 - Durable per-input steer settlement - The exact same-Turn processing/read-back and retained input recovery rules await qualification - #947
 
-- The direct Task canonical hash uses logicalModelId - On main, the wire field and the hash use modelId - #745
 - Selected-Worker conversation submission uses the direct Task request shape - On main, that branch builds a different request - #745
 
 ## Decisions

@@ -104,7 +104,8 @@ pub(crate) async fn native_tls_peer(
     let mut peer = NativeTlsPeer { child, root };
     let stdout: std::os::fd::OwnedFd = peer.child.stdout.take().unwrap().into();
     let mut lines = BufReader::new(tokio::fs::File::from_std(stdout.into())).lines();
-    let line = tokio::time::timeout(Duration::from_secs(15), lines.next_line())
+    // Budget for the cold Node loader separately from the Host startup witness.
+    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
         .await
         .expect("native TLS fixture startup bound")
         .unwrap()
@@ -135,6 +136,7 @@ async fn assert_native_tls_ready(fragment: bool) {
     )
     .expect("exclusive fixture CA trust");
     let (mut context, mut presentation) = super::tests::test_outer_credentials();
+    context.identity_id = input["identityId"].as_str().unwrap().to_owned();
     context.deployment_id = input["deploymentId"].as_str().unwrap().to_owned();
     if let CredentialPresentationOutcome::Presented { secret, .. } = &mut presentation {
         *secret = input["secret"].as_str().unwrap().to_owned();
@@ -191,7 +193,13 @@ async fn assert_native_tls_ready(fragment: bool) {
             &context,
             &presentation,
             None,
-            (&"a".repeat(64), startup_deadline, None, || Ok(None)),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                "hepoch_019af584-8888-7abc-8123-456789abcdef",
+                startup_deadline,
+                None,
+                || Ok(None),
+            ),
             |generation, _| async move {
                 assert!(generation > 0, "dispatch requires authenticated readiness");
                 Ok(())
@@ -302,7 +310,13 @@ async fn assert_silent_startup<IO: AsyncRead + AsyncWrite + Unpin + Send + 'stat
             &context,
             &presentation,
             reconnect_after,
-            (&"a".repeat(64), startup_deadline, None, || Ok(None)),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                "hepoch_019af584-8888-7abc-8123-456789abcdef",
+                startup_deadline,
+                None,
+                || Ok(None),
+            ),
             |_, _| async { panic!("silent peer cannot reach readiness") },
         ),
     )
@@ -373,7 +387,13 @@ async fn ready_session_outlives_startup_deadline() {
         &context,
         &presentation,
         None,
-        (&"a".repeat(64), startup_deadline, None, || Ok(None)),
+        (
+            crate::nanocore_session::fixture_provider_readiness(),
+            "hepoch_019af584-8888-7abc-8123-456789abcdef",
+            startup_deadline,
+            None,
+            || Ok(None),
+        ),
         |_, _| async {
             tokio::time::sleep(Duration::from_secs(121)).await;
             Ok(())
@@ -425,6 +445,7 @@ async fn assert_native_tls_verification_rejected(
     let origin = format!("https://{host}:{}", input["port"].as_u64().unwrap());
     let transport = prepare_verified_session_transport(&origin, &trust).unwrap();
     let (mut context, mut presentation) = super::tests::test_outer_credentials();
+    context.identity_id = input["identityId"].as_str().unwrap().to_owned();
     context.deployment_id = input["deploymentId"].as_str().unwrap().to_owned();
     if let CredentialPresentationOutcome::Presented { secret, .. } = &mut presentation {
         *secret = input["secret"].as_str().unwrap().to_owned();
@@ -447,7 +468,13 @@ async fn assert_native_tls_verification_rejected(
             &context,
             &presentation,
             None,
-            (&"a".repeat(64), startup_deadline, None, || Ok(None)),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                &"a".repeat(64),
+                startup_deadline,
+                None,
+                || Ok(None),
+            ),
             |_, _| async { panic!("invalid certificate cannot grant readiness") },
         )
         .await

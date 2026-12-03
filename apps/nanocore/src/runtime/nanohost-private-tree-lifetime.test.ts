@@ -11,11 +11,35 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { applyScopedMigrations } from '../storage/migrate.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
-import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
+import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import {
+  closeTestCoreDb,
+  createTestCoreDb,
+  createTestWorkspaceDb,
+  disposeTestStore,
+} from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import {
+  createSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttempt,
+} from './execution-attempt-records.js';
+import { stableNanoHostEffectJson } from './nanohost-effect-identity.js';
 import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
 import { removeNanoHostStagedExport } from './worker-governance-backend.js';
+import {
+  getWorkerStoragePlacement,
+  prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+} from './worker-storage-binding-records.js';
 
 it('propagates completed export cleanup failure, preserves sibling bytes and permits removal retry', async () => {
   const root = await mkdtemp(join(tmpdir(), 'openkit-export-lifetime-'));
@@ -45,7 +69,7 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
       nativeStorage: nativeStorage.value,
       targetId: 'export-lifetime',
     };
-    await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+    const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
       deploymentId: target.deploymentId,
       identityId: target.identityId,
       targetId: target.targetId,
@@ -68,9 +92,131 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
     });
     await dispatch.readiness!(
       physical,
-      Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+      Buffer.from(
+        JSON.stringify({
+          physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+          ...TEST_NANOHOST_PROVIDER_READINESS,
+        })
+      ),
       target
     );
+    const workspaceId = testEntityId('ws', 'export-lifetime-workspace');
+    const userId = ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
+    const workspace = createTestWorkspaceDb(root, workspaceId);
+    applyScopedMigrations(workspace);
+    closeTestCoreDb(workspace);
+    const entry = await createTestQueueEntry(coreDb, {
+      workspaceId,
+      threadId: testEntityId('th', 'export-lifetime-thread'),
+      backendId: 'nanohost',
+      queueEntryId: 'queue-export-lifetime',
+      requestedAgentId: 'agent_worker',
+      text: 'Admit the original export placement.',
+      triggerActor: { kind: 'user', id: userId },
+      turnId: testEntityId('tu', 'export-lifetime-turn'),
+    });
+    const attempt = createSchedulerExecutionAttempt(coreDb, {
+      entry,
+      preparationInput: { admission: entry },
+    });
+    const now = new Date().toISOString();
+    const storageRef = testEntityId('wst', 'export-lifetime-volume');
+    const layout = {
+      family: 'openkit-worker',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { architecture: 'amd64' as const, os: 'linux' as const },
+      targets: [{ target: '/workspace' }],
+    };
+    const facts = {
+      kind: 'create-and-reserve' as const,
+      agentSessionId: testEntityId('as', 'export-lifetime-session'),
+      deploymentId: target.deploymentId,
+      expectedRevision: 1,
+      runtimeTargetId: target.targetId,
+      storageRef,
+      workspaceId,
+      threadId: entry.threadId,
+      responsibleUserId: userId,
+      purpose: 'work' as const,
+      now,
+      layout,
+    };
+    const reservedStorage = projectWorkerStorageReservation(
+      { storageRef, workspaceId, attachmentGeneration: 0, targets: [] },
+      layout
+    ).storage;
+    const createInput = {
+      backendSessionId: 'backend-lifetime',
+      credentialBindings: [],
+      environment: {},
+      imageDigest: `sha256:${'c'.repeat(64)}`,
+      leaseId: attempt.attemptId,
+      packageSnapshotId: 'package-lifetime',
+      policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+      storage: reservedStorage,
+    };
+    const contributor = prepareWorkerStorageContributor(
+      { storageRef, workspaceId, contributors: [] },
+      { ...facts, authorizeContributor: () => true },
+      now,
+      1
+    );
+    const reservation = {
+      ...facts,
+      authorizedContributorRefs: [contributor.contributorRef],
+      placement: {
+        target: {
+          identityId: target.identityId,
+          deploymentId: target.deploymentId,
+          connectionGeneration: allocated.connectionGeneration,
+          originHostEpochId: TEST_NANOHOST_PHYSICAL_EPOCH,
+        },
+        createAttemptId: attempt.attemptId,
+        createOperationId: 'a'.repeat(64),
+        createPayloadDigest: `sha256:${createHash('sha256').update(stableNanoHostEffectJson(createInput)).digest('hex')}`,
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        createDeadline: '2099-01-01T00:00:00.000Z',
+        providerRequestUuid: null,
+        projection: {
+          sandboxBindingRef: 'export-lifetime-sandbox-binding',
+          sandboxIntegrationBindingRef: 'export-lifetime-integration-binding',
+          sandboxCompatibilityKey: `sha256:${'d'.repeat(64)}`,
+          imageDigest: `sha256:${'c'.repeat(64)}`,
+          environmentClass: 'shared-worker',
+          maxOpenSessions: 64,
+          maxHarnesses: 8,
+          maxActiveTurns: 1,
+        },
+      },
+    };
+    const owner = {
+      attemptId: attempt.attemptId,
+      verifyBeforePost: () =>
+        requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
+    };
+    await nativeStorage.value.owner.writeStorageReservation(reservation, owner);
+    const readPlacement = nativeStorage.value.owner.read((sqlite) =>
+      getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+    );
+    if (readPlacement.state !== 'ready' || !readPlacement.value)
+      throw new Error('Export placement was not reserved.');
+    await nativeStorage.value.owner.writeStorageAttachment(
+      {
+        kind: 'bind-placement-native-id',
+        original: readPlacement.value,
+        providerNativeId: 'native-id',
+      },
+      owner
+    );
+    const boundPlacement = nativeStorage.value.owner.read((sqlite) =>
+      getWorkerStoragePlacement({ sqlite }, { createAttemptId: attempt.attemptId })
+    );
+    if (boundPlacement.state !== 'ready' || !boundPlacement.value)
+      throw new Error('Export placement native identity was not bound.');
     const bytes = Buffer.from([0, 255, 128, 13, 10, 42]);
     const requestId = 'b'.repeat(64);
     const input = {
@@ -81,7 +227,7 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
       packageSnapshotId: 'package-lifetime',
       leaseId: 'lease-lifetime',
       backendSessionId: 'backend-lifetime',
-      sandboxId: 'sandbox-lifetime',
+      sandboxId: boundPlacement.value.providerAddress,
       maxByteLength: bytes.length,
       presence: 'optional',
       slot: 'turn-output',

@@ -26,7 +26,10 @@ tokio-stream = "0.1"
 tonic = { version = "0.14", features = ["tls-native-roots"] }
 tower = { version = "0.5", features = ["util"] }
 webpki-roots = "1"
+uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
 tokio = { version = "1", features = ["test-util"] }
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12"] }

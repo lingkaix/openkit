@@ -312,6 +312,8 @@ Item types may include:
 - `artifact-reference`
 - `status`
 
+A `user-message` Item preserves the exact submitted text, including the empty string for an admitted attachment-only submission. Artifact references remain separate Items on the same Turn, and original file inputs remain owned by that Turn. Submission admission rejects empty or whitespace-only text when neither attachment kind is present; Item decoding does not repeat that cross-record check.
+
 Items MAY carry the closed `ingress` fact: `api`, `remote-mcp`, `channel`, `provider`, `tool`, `import` or `core`. Only Core at the receiving boundary writes it. It identifies where bytes entered, never authorship or trust. Authorization MUST NOT read it except to establish external influence. Remote MCP, Tool, import, absent or mixed ingress, non-owner channel input, and output from an influenced context MUST set that context's sticky influence bit. Reading influenced Knowledge or Memory also sets it. Owner API or own-channel input is intent; pasted content remains a stated limit ([Security](security.md)).
 
 Items MAY carry `parentItemId` when an item is structurally nested under or derived from another item.

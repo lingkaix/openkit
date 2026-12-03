@@ -1107,6 +1107,97 @@ describe('app api openapi projection', () => {
     });
   });
 
+  it('keeps system-prompt digest parity between live validation and the exported schema', () => {
+    const document = createAppOpenApiDocument();
+    const ajv = new Ajv2020({ allErrors: true, strict: false });
+    ajv.addFormat('uuid', /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu);
+    const validateCapabilityUsage = ajv.compile(document.components.schemas['usage.read.output']);
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const baseUsage = CapabilityUsageResponseSchema.parse({
+      capabilityCalls: [
+        {
+          agentSessionId: null,
+          capabilityId: 'llm.chat_completions',
+          completedAt: '2026-07-05T00:00:02.000Z',
+          errorCode: null,
+          family: 'llm',
+          id: 'cap_00000000-0000-7afc-8ec6-deb0b2cc5976',
+          operation: 'chat_completions',
+          redactionClass: 'metadata-only',
+          startedAt: '2026-07-05T00:00:01.000Z',
+          status: 'succeeded',
+          summary: null,
+          threadId: null,
+          turnId: null,
+          owner: { kind: 'workspace', workspaceId },
+        },
+      ],
+      usageRecords: [],
+      workspaceId,
+    });
+    const systemPromptDigest = `sha256:${'a'.repeat(64)}`;
+    const baseCall = baseUsage.capabilityCalls[0]!;
+    const usageWithCall = (capabilityCall: unknown) => ({
+      ...baseUsage,
+      capabilityCalls: [capabilityCall],
+    });
+    const samples: ReadonlyArray<{ input: unknown; name: string; valid: boolean }> = [
+      {
+        input: usageWithCall({
+          ...baseCall,
+          capabilityId: 'inference.local.quick_chat',
+          operation: 'quick_chat',
+        }),
+        name: 'a non-gateway call without a digest',
+        valid: true,
+      },
+      {
+        input: usageWithCall({ ...baseCall, systemPromptDigest }),
+        name: 'a chat-completions gateway digest',
+        valid: true,
+      },
+      {
+        input: usageWithCall({
+          ...baseCall,
+          capabilityId: 'llm.responses',
+          operation: 'responses.create',
+          systemPromptDigest,
+        }),
+        name: 'a responses gateway digest',
+        valid: true,
+      },
+      {
+        input: usageWithCall({
+          ...baseCall,
+          capabilityId: 'mcp.call-tool',
+          family: 'mcp',
+          operation: 'call_tool',
+          systemPromptDigest,
+        }),
+        name: 'an mcp digest',
+        valid: false,
+      },
+      {
+        input: usageWithCall({
+          ...baseCall,
+          capabilityId: 'inference.local.quick_chat',
+          operation: 'quick_chat',
+          systemPromptDigest,
+        }),
+        name: 'a non-gateway family llm digest',
+        valid: false,
+      },
+    ];
+
+    for (const sample of samples) {
+      expect(
+        CapabilityUsageResponseSchema.safeParse(sample.input).success,
+        `${sample.name} live`
+      ).toBe(sample.valid);
+      expect(validateCapabilityUsage(sample.input), `${sample.name} exported`).toBe(sample.valid);
+    }
+  });
+
   it('preserves the shared opaque import request identity in the OpenAPI header', () => {
     const upload = createAppOpenApiDocument().paths['/api/app/operations/artifact.import']!.post;
     const requestId = upload.parameters!.find(

@@ -20,6 +20,7 @@ import { createOperationEngine } from '../operation-invocation.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import * as harnessOwner from '../runtime/nanohost-harness.js';
+import type { NanoHostSessionEffectRequest } from '../runtime/nanohost-session-dispatch.js';
 import { taskSteerInputItemId } from '../runtime/task-steer.js';
 import { readTaskSteerState } from '../runtime/task-steer-receipt.js';
 import {
@@ -27,7 +28,10 @@ import {
   QUALIFIED_STEER_PINS,
 } from '../runtime/turn-executor-factory.js';
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-records.js';
-import { readAdmittedTestNanoHostSettled } from '../test-support/admitted-nanohost.js';
+import {
+  currentAdmittedTestNanoHostOwner,
+  readAdmittedTestNanoHostSettled,
+} from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -35,6 +39,7 @@ import {
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from '../test-support/nanohost-provider-readiness.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import {
   createNativeCommandTurn,
@@ -91,6 +96,65 @@ async function fixture(
   const native = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => configuration,
   });
+  const nanoHostOwner = currentAdmittedTestNanoHostOwner(coreDb);
+  if (!nanoHostOwner) throw new Error('Steer fixture has no admitted NanoHost owner.');
+  native.sessionDispatch.readAcceptedProviderReadiness = (target) => {
+    const selected = { ...target };
+    const assertCurrent = () => {
+      const current = nanoHostOwner.readRuntimeTarget(selected.targetId);
+      if (current.state !== 'ready')
+        throw Object.assign(new Error('NanoHost provider readiness is unavailable.'), {
+          status: 503,
+        });
+      const record = current.value;
+      if (
+        !record?.ready ||
+        record.identityId !== selected.identityId ||
+        record.deploymentId !== selected.deploymentId ||
+        record.targetId !== selected.targetId ||
+        record.connectionGeneration !== selected.connectionGeneration ||
+        record.physicalEpoch !== selected.physicalEpoch
+      )
+        throw Object.assign(new Error('NanoHost provider readiness authority changed.'), {
+          status: 409,
+        });
+    };
+    assertCurrent();
+    return Object.freeze({
+      ...TEST_NANOHOST_PROVIDER_READINESS,
+      assertCurrent,
+    });
+  };
+  const peerEffect = native.sessionDispatch.effect;
+  native.sessionDispatch.effect = async (requestOrConnection, carried) => {
+    const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+    if (request.kind !== 'sandbox.create') return peerEffect(requestOrConnection, carried);
+    const placement = request.input.placement as
+      | {
+          readonly providerAddress: string;
+          readonly runtimeTargetId: string;
+          readonly sandboxRuntimeId: string;
+        }
+      | undefined;
+    if (!placement) return peerEffect(requestOrConnection, carried);
+    const storage = request.input.storage as { targets: object[] };
+    const result = {
+      sandboxId: placement.providerAddress,
+      state: placement.providerAddress,
+      providerNativeId: `native-${placement.sandboxRuntimeId}`,
+      storage: {
+        ...storage,
+        targets: storage.targets.map((target) => ({ ...target, initialized: true })),
+      },
+    };
+    const runtimeTarget = nanoHostOwner.readRuntimeTarget(placement.runtimeTargetId);
+    if (runtimeTarget.state !== 'ready' || !runtimeTarget.value?.ready)
+      throw new Error('Steer fixture Sandbox Create has no ready RuntimeTarget.');
+    await request.consumeResult?.(result, {
+      connectionGeneration: runtimeTarget.value.connectionGeneration,
+    });
+    return result;
+  };
   const handles: ReturnType<typeof openWorkspaceDb>[] = [];
   let cleanupTurn: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
   cleanups.push(async () => {

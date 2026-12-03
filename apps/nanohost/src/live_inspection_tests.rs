@@ -27,7 +27,7 @@ use crate::nanocore_session::{
 };
 
 const NONCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const EPOCH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const EPOCH: &str = "hepoch_019af584-8888-7abc-8123-456789abcdef";
 const MACHINE_DIGEST: &str = "6ed6653dba3d6aee8110c6e23de37f15c609b8a6e29aa164d1acace604e5cb7e";
 const UNIT_DIGEST: &str = "e428c3859b06b474a99bd455572a79e9743048737898747bfb059463775f57f7";
 // Independent SHA-256 of the sorted property map, with no ExecStop command.
@@ -94,7 +94,16 @@ fn native_session(
                         response.send_data(bytes::Bytes::from(admission.to_string()), true).unwrap();
                     }
                     "/api/nanohost/transport/session/readiness" => {
-                        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"physicalEpoch":EPOCH}));
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&bytes).unwrap(),
+                            json!({
+                                "physicalEpoch": EPOCH,
+                                "providerGatewayRef": format!("sha256:{}", "a".repeat(64)),
+                                "providerWorkspace": "fixture-workspace",
+                                "providerMappingVersion": 1,
+                                "createPrincipalRef": format!("sha256:{}", "b".repeat(64)),
+                            })
+                        );
                         let mut response = respond.send_response(http::Response::builder().status(204).body(()).unwrap(), false).unwrap();
                         readiness_sent.unwrap().send(()).unwrap();
                         if ack_finished.unwrap().await.is_ok() {
@@ -127,6 +136,7 @@ fn native_session(
             &presentation,
             predecessor,
             (
+                crate::nanocore_session::fixture_provider_readiness(),
                 EPOCH,
                 tokio::time::Instant::now() + Duration::from_secs(20),
                 Some(state),
@@ -369,7 +379,8 @@ fn uid() -> u32 {
 }
 
 /// Builds the complete accepted property set without importing producer constants.
-fn unit_properties(pid: u32) -> String {
+/// Builds the test unit observation with its actual coordinator process binding.
+pub(crate) fn unit_properties(pid: u32) -> String {
     let names = "Type ExecStart ExecStop ExecStopPost User Group SupplementaryGroups DynamicUser NoNewPrivileges PrivateMounts PrivateTmp ProtectSystem ProtectHome InaccessiblePaths ReadOnlyPaths ReadWritePaths BindPaths BindReadOnlyPaths RootDirectory RootImage WorkingDirectory EnvironmentFiles LoadCredential LoadCredentialEncrypted PassEnvironment UnsetEnvironment Slice KillMode Restart RestartUSec RestartPreventExitStatus TimeoutStopUSec CapabilityBoundingSet AmbientCapabilities RestrictNamespaces RestrictAddressFamilies SystemCallFilter DevicePolicy DeviceAllow DropInPaths";
     let mut fields: BTreeMap<&str, String> = names
         .split_whitespace()
@@ -929,6 +940,50 @@ async fn live_inspection_bounds_partial_requests() {
         "partial request cannot have a nonce-bound result"
     );
     assert!(started.elapsed() < Duration::from_secs(7));
+}
+
+/// Valid observations retain their typed epoch; changing only its grammar fails both readers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_inspection_rejects_old_and_wrong_kind_epochs_at_both_boundaries() {
+    let host = LocalHost::new();
+    let server = InspectionServer::start_fixture(host.state(), host.fixture()).unwrap();
+    let observed = inspect_at(NONCE, &host.endpoint, uid()).await.unwrap();
+    assert_eq!(observed["physicalEpoch"], EPOCH);
+    drop(server);
+    for (epoch, accepted) in [
+        (EPOCH, true),
+        (
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            false,
+        ),
+        ("sbxi_019af584-8888-7abc-8123-456789abcdef", false),
+    ] {
+        assert_eq!(
+            InspectionState::new(epoch.into(), host.gateway.id()).is_ok(),
+            accepted
+        );
+        let mut reply = observed.clone();
+        reply["physicalEpoch"] = json!(epoch);
+        let reply = reply.to_string();
+        let listener =
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(&host.endpoint).unwrap())
+                .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let result = inspect_at(NONCE, &host.endpoint, uid()).await;
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "inspection epoch grammar must be enforced"
+        );
+        peer.await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

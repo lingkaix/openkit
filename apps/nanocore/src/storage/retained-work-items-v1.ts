@@ -93,12 +93,12 @@ const BaseItemSchema = z.object({
 });
 
 /**
- * User message item.
+ * Exact user text, including empty text when the admitted Turn has attachments.
  */
 const UserMessageItemSchema = BaseItemSchema.extend({
   type: z.literal('user-message'),
   actor: RetainedActorRefSchema,
-  text: z.string().min(1),
+  text: z.string(),
 });
 
 /**

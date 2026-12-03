@@ -1944,6 +1944,33 @@ class MigrationJournalTests(unittest.TestCase):
             self.assertCountEqual(set(journal_scopes(effects)), {"app", "core", "user", "workspace"})
             self.assertNotIn("fresh Data Root", json.dumps(prepared))
 
+    def test_service_only_changes_keep_the_four_admission_journals(self) -> None:
+        module = load_helper()
+        for service in ("server-work", "communication", "security-trigger"):
+            with self.subTest(service=service), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                effects = RecordingEffects()
+                effects.candidate_journal_entries[service] = ["0000_setup", "0001_append"]
+                source = pin_series(effects, "v0.2.0-rc.1", "v0.2.0")
+                _, effects, _, prepared = _prepare(module, root, source=source, effects=effects)
+                self.assertEqual(prepared.get("stage"), "prepared", prepared)
+                self.assertCountEqual(set(journal_scopes(effects)), {"app", "core", "user", "workspace"})
+                assert_no_replacement(self, effects)
+
+    def test_app_and_user_journal_changes_refuse_before_replacement(self) -> None:
+        module = load_helper()
+        for scope in ("app", "user"):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                effects = RecordingEffects()
+                effects.candidate_journal_entries[scope] = ["0000_setup", "0001_append"]
+                source = pin_series(effects, "v0.2.0", "v0.2.1")
+                _, effects, _, result = _prepare(module, root, source=source, effects=effects)
+                self.assertEqual((result.get("error") or {}).get("code"), "app_update_invalid_request", result)
+                self.assertIn(f"{scope} migration journal", result["error"]["message"])
+                self.assertEqual(list((root / "receipts").glob("*.json")), [])
+                assert_no_replacement(self, effects)
+
     def test_prepare_refuses_configured_forward_migration_without_app_effect(self) -> None:
         module = load_helper()
         with tempfile.TemporaryDirectory() as tmp:

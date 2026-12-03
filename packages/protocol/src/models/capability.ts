@@ -32,6 +32,8 @@ export const CapabilityCallStatusSchema = z.enum([
  */
 export const SystemPromptDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 
+const gatewayEntryLlmCapabilityIds = ['llm.chat_completions', 'llm.responses'] as const;
+
 /**
  * Returns whether a CapabilityCall capability id identifies an LLM Gateway entry opened above the provider split.
  *
@@ -39,7 +41,9 @@ export const SystemPromptDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/
  * @returns True for public Gateway and worker-inference chat_completions and responses calls.
  */
 export function isGatewayEntryLlmCapabilityId(capabilityId: string): boolean {
-  return capabilityId === 'llm.chat_completions' || capabilityId === 'llm.responses';
+  return gatewayEntryLlmCapabilityIds.some(
+    (gatewayCapabilityId) => gatewayCapabilityId === capabilityId
+  );
 }
 
 const capabilityCallLifecycleProjection = {
@@ -76,6 +80,23 @@ const capabilityCallLifecycleProjection = {
   ],
   description:
     'Capability call timestamp nullability is determined by status. Parsed-instant ordering of terminal timestamps is enforced by the canonical Zod schema because JSON Schema cannot compare sibling date-time values.',
+};
+
+const capabilityCallSystemPromptDigestProjection = {
+  anyOf: [
+    { not: { required: ['systemPromptDigest'] } },
+    {
+      properties: {
+        capabilityId: { enum: [...gatewayEntryLlmCapabilityIds] },
+      },
+      required: ['capabilityId'],
+    },
+  ],
+};
+
+const capabilityCallProjection = {
+  ...capabilityCallLifecycleProjection,
+  allOf: [...capabilityCallLifecycleProjection.allOf, capabilityCallSystemPromptDigestProjection],
 };
 
 /** Closed Gateway failure kinds retained as descriptive evidence, never replay authority. */
@@ -246,7 +267,7 @@ function validateCapabilityCallLifecycle(
 /** Product-visible owner-qualified capability call with the shared lifecycle constraints. */
 export const CapabilityCallSchema = capabilityCallFieldsSchema
   .superRefine(validateCapabilityCallLifecycle)
-  .meta(capabilityCallLifecycleProjection);
+  .meta(capabilityCallProjection);
 
 /**
  * Product-visible capability call attribution and summary.

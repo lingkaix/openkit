@@ -24,6 +24,10 @@ import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-r
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import { requireNanoHostLoginRemoval } from '../runtime/nanohost-harness-records.js';
 import {
+  isNanoHostPhysicalEpoch,
+  matchesNanoHostPhysicalEpoch,
+} from '../runtime/nanohost-physical-epoch.js';
+import {
   assertCurrentWorkerCredentialAuthority,
   readVaultRequesterAuthority,
 } from '../runtime/worker-credential-authority.js';
@@ -33,6 +37,7 @@ import {
   insertNanoHostEpochFenceReservation,
   inspectNanoHostEpochFenceReceipt,
   readNanoHostEpochFenceRecord,
+  readPriorVaultEpochRestriction,
   recordControlCommandRequestRecordInDb,
   vaultEpochFenceOccurrence,
   vaultEpochMayAuthorizeWriter,
@@ -881,6 +886,7 @@ function settleVaultCredentialWriter(
 
 /** A scoped epoch census includes reservations that have not written a delivery receipt yet. */
 function vaultEpochHolders(db: CoreDb, placement: VaultEpochPlacement) {
+  if (!isNanoHostPhysicalEpoch(placement.physicalEpoch)) return null;
   const rows = db.sqlite
     .prepare(`SELECT reference_id AS referenceId, credential_writer_json AS writer
     FROM vault_references WHERE credential_writer_json IS NOT NULL`)
@@ -899,9 +905,14 @@ function vaultEpochHolders(db: CoreDb, placement: VaultEpochPlacement) {
     }
     if (
       writer.placement.deploymentId !== placement.deploymentId ||
-      writer.placement.runtimeTargetId !== placement.runtimeTargetId ||
-      writer.placement.physicalEpoch !== placement.physicalEpoch
+      writer.placement.runtimeTargetId !== placement.runtimeTargetId
     )
+      continue;
+    if (!isNanoHostPhysicalEpoch(writer.placement.physicalEpoch)) {
+      if (writer.state !== 'fenced') return null;
+      continue;
+    }
+    if (!matchesNanoHostPhysicalEpoch(writer.placement.physicalEpoch, placement.physicalEpoch))
       continue;
     if (writer.placement.generation !== placement.generation) {
       if (writer.state !== 'fenced') return null;
@@ -922,7 +933,10 @@ export function reserveVaultEpochFenceInDb(
   verifyRetiringPlacement: (original: VaultEpochPlacement) => boolean
 ): StorageDecision<NanoHostEpochInvalidation> {
   assertControlProductWriter(db.sqlite);
-  if (readDataRootLayoutMarker(db.dataRoot).deploymentId !== placement.deploymentId)
+  if (
+    readDataRootLayoutMarker(db.dataRoot).deploymentId !== placement.deploymentId ||
+    !isNanoHostPhysicalEpoch(placement.physicalEpoch)
+  )
     return { state: 'conflict' };
   if (!verifyRetiringPlacement(placement)) return { state: 'unknown' };
   const occurrence = vaultEpochFenceOccurrence(placement);
@@ -937,8 +951,15 @@ export function reserveVaultEpochFenceInDb(
   } catch {
     return { state: 'unknown' };
   }
-  if (!holders || holders.length > 4096 || !vaultEpochMayAuthorizeWriter(db, placement))
-    return { state: 'unknown' };
+  if (!holders || holders.length > 4096) return { state: 'unknown' };
+  // A restriction cannot require the authority that it removes. A previously applied
+  // physical fence can cover a later transport generation only if no new holder exists.
+  const prior = readPriorVaultEpochRestriction(db, placement);
+  if (prior.state === 'unknown') return { state: 'unknown' };
+  if (prior.state === 'settled')
+    return holders.length === 0
+      ? { state: 'settled', receipt: prior.receipt.intent }
+      : { state: 'unknown' };
   const target = {
     runtimeTargetId: placement.runtimeTargetId,
     physicalEpoch: placement.physicalEpoch,

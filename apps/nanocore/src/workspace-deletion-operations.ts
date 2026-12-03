@@ -11,7 +11,7 @@ import {
   rmSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { getSystemErrorMap, isDeepStrictEqual } from 'node:util';
 import {
   RecoverDeletedWorkspaceResponseSchema,
   WorkspaceDeletionResponseSchema,
@@ -41,6 +41,8 @@ import {
   getControlStoreWorkerClient,
   type WorkspaceFrozenAdmission,
 } from './storage/control-store-worker-client.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
+import { CONTROL_WORKER_FAILURE_CODES } from './storage/control-store-worker-protocol.js';
 import { workspaceRecoveryCandidateDigest } from './storage/data-root-backup.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
@@ -81,6 +83,7 @@ import {
   isTerminalWorkspaceDeletionRequest,
   listWorkspaceDeletionRequests,
   readWorkspaceDeletionRequest,
+  toBlockedWorkspaceDeletionRequest,
   type WorkspaceDeletionRequestRecord,
   workspaceDeletionStagingRelativePath,
   writeWorkspaceDeletionRequest,
@@ -128,6 +131,7 @@ export function createWorkspaceDeletionOperationImplementations(
         );
       if (context.kind !== 'public')
         throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+      let loggedAdvanceFailure: { cause: unknown } | undefined;
       try {
         const deletionInput = {
           actorId: context.actor.userId,
@@ -147,6 +151,11 @@ export function createWorkspaceDeletionOperationImplementations(
           workspaceId: value.workspaceId,
         };
         const existing = selectDeletionRequest(deletionInput, false);
+        const client = getControlStoreWorkerClient();
+        const origin = {
+          deletionRequestId: value.requestId,
+          revision: value.expectedRegistryRevision,
+        };
         let freeze: WorkspaceFrozenAdmission | undefined;
         if (!existing || !['blocked', 'cleaned'].includes(existing.phase)) {
           let storageRefused = false;
@@ -186,27 +195,9 @@ export function createWorkspaceDeletionOperationImplementations(
               ...(existing ? { deletionRequest: existing } : {}),
             });
           };
-          const admitted =
-            existing &&
-            getControlStoreWorkerClient().isWorkspaceMutationClosed(
-              dataRoot,
-              value.workspaceId,
-              'capture'
-            )
-              ? getControlStoreWorkerClient().tryResumeWorkspaceRecovery(
-                  dataRoot,
-                  value.workspaceId,
-                  {
-                    deletionRequestId: existing.requestId,
-                    revision: existing.expectedRegistryRevision,
-                  },
-                  inspect
-                )
-              : getControlStoreWorkerClient().tryFreezeWorkspace(
-                  dataRoot,
-                  value.workspaceId,
-                  inspect
-                );
+          const admitted = client.isWorkspaceMutationClosed(dataRoot, value.workspaceId, 'capture')
+            ? client.tryResumeWorkspaceRecovery(dataRoot, value.workspaceId, origin, inspect)
+            : client.tryFreezeWorkspace(dataRoot, value.workspaceId, inspect);
           if (admitted.status !== 'frozen') {
             if (storageRefused) refuseWorkerStorageDeletion(deletionInput, existing);
             throw new OperationError(
@@ -243,28 +234,49 @@ export function createWorkspaceDeletionOperationImplementations(
           });
           context.observeSuccessStatus?.(result.status);
           return result.body;
+        } catch (error) {
+          // Record the primary failure before a cleanup failure can replace it.
+          if (!(error instanceof OperationError)) {
+            logWorkspaceDeletionCause('workspace.delete', value, error);
+            loggedAdvanceFailure = { cause: error };
+          }
+          throw error;
         } finally {
-          if (
-            freeze &&
-            getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, value.workspaceId, freeze)
-          ) {
-            const retained = listWorkspaceDeletionRequests(dataRoot, value.workspaceId).find(
-              (r) => r.requestId === value.requestId
-            );
-            if (retained && retained.phase !== 'blocked')
-              getControlStoreWorkerClient().restoreWorkspaceRecoveryClosed(
-                dataRoot,
-                value.workspaceId,
-                {
-                  deletionRequestId: retained.requestId,
-                  revision: retained.expectedRegistryRevision,
+          if (freeze) {
+            try {
+              if (client.ownsWorkspaceFreeze(dataRoot, value.workspaceId, freeze)) {
+                // An unreadable request may already own a durable cut. Keep only the exact retry
+                // exclusion, even if the fault preceded request creation.
+                let recoveryOrigin: typeof origin | undefined = origin;
+                try {
+                  const retained = listWorkspaceDeletionRequests(dataRoot, value.workspaceId).find(
+                    (r) => r.requestId === value.requestId
+                  );
+                  recoveryOrigin =
+                    retained && retained.phase !== 'blocked'
+                      ? {
+                          deletionRequestId: retained.requestId,
+                          revision: retained.expectedRegistryRevision,
+                        }
+                      : undefined;
+                } finally {
+                  if (recoveryOrigin)
+                    client.restoreWorkspaceRecoveryClosed(
+                      dataRoot,
+                      value.workspaceId,
+                      recoveryOrigin
+                    );
                 }
-              );
-            freeze.release();
+              }
+            } finally {
+              freeze.release();
+            }
           }
         }
       } catch (error) {
         if (error instanceof OperationError) throw error;
+        if (!loggedAdvanceFailure || !Object.is(loggedAdvanceFailure.cause, error))
+          logWorkspaceDeletionCause('workspace.delete', value, error);
         throw recoveryRequired();
       }
     },
@@ -296,6 +308,7 @@ export function createWorkspaceDeletionOperationImplementations(
         });
       } catch (error) {
         if (error instanceof OperationError) throw error;
+        logWorkspaceDeletionCause('workspace.deleted-recover', value, error);
         throw new OperationError(
           'recovery_required',
           'Deleted Workspace recovery requires operator inspection.',
@@ -576,6 +589,14 @@ async function advanceWorkspaceDeletion(input: {
   let request = selectDeletionRequest(input)!;
   if (request.phase === 'blocked') {
     requireActiveBlockedRegistry(input.coreDb, request);
+    getControlStoreWorkerClient().reopenBlockedWorkspaceDeletion(
+      input.dataRoot,
+      request.workspaceId,
+      {
+        deletionRequestId: request.requestId,
+        revision: request.expectedRegistryRevision,
+      }
+    );
     return { body: deletionResponse(request), status: 200 };
   }
   if (request.phase === 'cleaned') {
@@ -644,11 +665,10 @@ async function advanceWorkspaceDeletion(input: {
     throw recoveryRequired();
   if (!isCanonicalUserActive(input.coreDb, request.originalOwnerUserId)) {
     if (['requested', 'fenced'].includes(request.phase)) {
-      request = persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        // The existing blocked shape retains the backup ID, but cannot carry a final-cut digest.
-        recoveryBackupManifestDigest: null,
-      });
+      request = writeWorkspaceDeletionRequest(
+        input.dataRoot,
+        toBlockedWorkspaceDeletionRequest(request)
+      );
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         input.workspaceId,
@@ -693,11 +713,7 @@ async function advanceWorkspaceDeletion(input: {
   if (request.phase === 'fenced') {
     const holdRecordIds = deletionHoldRecordIds(input.repositoryWorkspaceDb, input.workspaceId);
     if (holdRecordIds.length > 0) {
-      persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        // The existing blocked shape retains the backup ID, but cannot carry a final-cut digest.
-        recoveryBackupManifestDigest: null,
-      });
+      writeWorkspaceDeletionRequest(input.dataRoot, toBlockedWorkspaceDeletionRequest(request));
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         input.workspaceId,
@@ -796,10 +812,10 @@ async function advanceWorkspaceDeletion(input: {
       throw recoveryRequired();
     const holds = deletionHoldRecordIds(input.repositoryWorkspaceDb, input.workspaceId);
     if (holds.length || !isCanonicalUserActive(input.coreDb, request.originalOwnerUserId)) {
-      request = persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        recoveryBackupManifestDigest: null,
-      });
+      request = writeWorkspaceDeletionRequest(
+        input.dataRoot,
+        toBlockedWorkspaceDeletionRequest(request)
+      );
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         input.workspaceId,
@@ -993,12 +1009,7 @@ function selectDeletionRequest(
   },
   create = true
 ): WorkspaceDeletionRequestRecord | undefined {
-  let records: WorkspaceDeletionRequestRecord[];
-  try {
-    records = listWorkspaceDeletionRequests(input.dataRoot, input.workspaceId);
-  } catch {
-    throw recoveryRequired();
-  }
+  const records = listWorkspaceDeletionRequests(input.dataRoot, input.workspaceId);
   const nonterminal = records.filter((record) => !isTerminalWorkspaceDeletionRequest(record));
   if (nonterminal.length > 1) {
     throw recoveryRequired();
@@ -1352,11 +1363,7 @@ function refuseWorkerStorageDeletion(
       registry.ownerUserId === request.originalOwnerUserId &&
       registry.registryRevision === request.expectedRegistryRevision
     ) {
-      persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        // The existing blocked shape retains the backup ID, but cannot carry a final-cut digest.
-        recoveryBackupManifestDigest: null,
-      });
+      writeWorkspaceDeletionRequest(input.dataRoot, toBlockedWorkspaceDeletionRequest(request));
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         input.workspaceId,
@@ -1386,6 +1393,53 @@ function requireWorkerStorageAbsence(
 ): void {
   if (!workerStorageAbsenceProved(input.coreDb, input.workspaceId))
     refuseWorkerStorageDeletion(input, request);
+}
+
+/** Emits operator diagnostics without changing an operation's existing recovery refusal. */
+function logWorkspaceDeletionCause(
+  operation: 'workspace.delete' | 'workspace.deleted-recover',
+  { workspaceId, requestId }: { workspaceId: string; requestId: string },
+  error: unknown
+): void {
+  try {
+    console.error(`${operation}.recovery_required`, {
+      workspaceId,
+      requestId,
+      ...workspaceDeletionCause(error),
+    });
+  } catch {
+    // Process diagnostics must not change the recovery refusal.
+  }
+}
+
+/** Projects bounded diagnostic text without copying exception names, messages, paths or causes. */
+function workspaceDeletionCause(error: unknown) {
+  if (error instanceof ControlStoreWorkerError) {
+    const errorCode = error.code;
+    if (CONTROL_WORKER_FAILURE_CODES.includes(errorCode)) {
+      return {
+        errorClass: 'ControlStoreWorkerError',
+        errorCode,
+        message: 'Control database writer failed.',
+      };
+    }
+  }
+  if (error instanceof Error) {
+    const { code, errno } = error as NodeJS.ErrnoException;
+    const system = typeof errno === 'number' ? getSystemErrorMap().get(errno) : undefined;
+    if (system && system[0] === code) {
+      return { errorClass: 'SystemError', errorCode: system[0], message: system[1] };
+    }
+  }
+  const errorClass =
+    error instanceof TypeError
+      ? 'TypeError'
+      : error instanceof RangeError
+        ? 'RangeError'
+        : error instanceof Error
+          ? 'Error'
+          : 'NonError';
+  return { errorClass, message: 'Exception message withheld.' };
 }
 
 function recoveryRequired(): OperationError {

@@ -175,6 +175,7 @@ export function assertCredentialGrantMatchesDeclaration(
  * @param environmentPackage Actual admitted consumer, never reconstructed material.
  * @param now Current clock at this effect boundary.
  * @param originalDeclaration Exact original declaration when checking a retained binding.
+ * @param dependencyFailure Preserves a failed Workspace read for first-write classification.
  * @returns The canonical grant and reference for a selected original declaration.
  * @throws When revoked, expired or changed authority cannot authorize this use or receipt.
  */
@@ -182,7 +183,8 @@ export function assertCurrentWorkerCredentialAuthority(
   coreDb: CoreDb,
   environmentPackage: WorkerCredentialConsumer,
   now: () => string,
-  originalDeclaration: AgentEnvironmentCredentialDeclaration
+  originalDeclaration: AgentEnvironmentCredentialDeclaration,
+  dependencyFailure?: 'throw'
 ): { grant: VaultGrantRecord; reference: VaultReferenceRecord };
 
 export function assertCurrentWorkerCredentialAuthority(
@@ -196,7 +198,8 @@ export function assertCurrentWorkerCredentialAuthority(
   environmentPackage: WorkerCredentialConsumer &
     Partial<Pick<AgentEnvironmentPackage, 'credentials'>>,
   now: () => string = () => new Date().toISOString(),
-  originalDeclaration?: AgentEnvironmentCredentialDeclaration
+  originalDeclaration?: AgentEnvironmentCredentialDeclaration,
+  dependencyFailure?: 'throw'
 ): { grant: VaultGrantRecord; reference: VaultReferenceRecord } | undefined {
   for (const declaration of originalDeclaration
     ? [originalDeclaration]
@@ -236,7 +239,8 @@ export function assertCurrentWorkerCredentialAuthority(
         coreDb,
         { ...scope, packageSnapshotId: environmentPackage.snapshotId },
         'vault.use',
-        effectAuthority
+        effectAuthority,
+        dependencyFailure === 'throw' ? { dependencyFailure } : undefined
       )
     ) {
       throw new TurnStartValidationError(

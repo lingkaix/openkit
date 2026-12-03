@@ -1,12 +1,12 @@
 //! Typed OpenShell SDK lifecycle owner.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,8 @@ use openshell_sdk::{
     SandboxPhase, SandboxRef, SandboxSpec, ServiceStatus,
 };
 use prost_types::{ListValue, Struct, Value as ProstValue, value::Kind};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -33,14 +35,16 @@ use tower::service_fn;
 
 use crate::environment_provider::{
     AbsenceProof, Absent, EnvironmentProvider, KeepAbsent, KeepPresent, LifecycleEffectError,
-    Present, ProviderInventory,
+    Present, ProviderInventory, ProviderReadiness,
 };
 use crate::epoch_coordinator::{
-    CreateCertaintyLossPoint, CreateUncertainty, EpochFault, MemberFailureSubject, WatchedTask,
-    record_task_abort, record_task_return,
+    CreateCertaintyLossPoint, CreateUncertainty, EpochFault, EpochPlan, EpochProcessRole,
+    MemberFailureSubject, WatchedTask, record_task_abort, record_task_return,
 };
 use crate::nanocore_session::OuterRouteProjection;
-use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
+use crate::openshell_address::{
+    AddressError, BoundAddress, IncarnationRow, OriginalPlacement, ProviderScope,
+};
 use crate::openshell_release;
 use crate::persistent_volume::{PERSISTENT_VOLUME_ROOT, StorageMount};
 use crate::sandbox_bridge::{
@@ -73,6 +77,16 @@ enum ReadinessFailure {
     Uncertain(CreateCertaintyLossPoint),
     /// An observed identity differed from the accepted create identity.
     IdentityMismatch,
+}
+
+/// Identifies the Gateway statuses that refuse Create before accepting a Sandbox identity.
+fn create_refused_before_identity(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::InvalidArgument
+            | tonic::Code::FailedPrecondition
+            | tonic::Code::ResourceExhausted
+    )
 }
 
 /// Classifies one typed Ready observation without retaining SDK diagnostics.
@@ -427,12 +441,111 @@ pub struct WorkerBootstrapCompletion {
     pub exit_status: i32,
 }
 
+/// Captures one admitted native Create for the existing client Epoch, not durable authority.
+struct IncarnationCreateAdmission {
+    operation_id: String,
+    attachment_generation: u64,
+    request: CreateSandboxRequest,
+    deadline: tokio::time::Instant,
+    native_id: Option<String>,
+}
+
+impl IncarnationCreateAdmission {
+    /// Refuses empty evidence or a replacement for this dispatch's first matched native ID.
+    fn check_native_id(&self, native_id: &str) -> Result<(), AddressError> {
+        if native_id.is_empty()
+            || self
+                .native_id
+                .as_deref()
+                .is_some_and(|first| first != native_id)
+        {
+            return Err(AddressError::Conflict);
+        }
+        Ok(())
+    }
+}
+
+/// Shares only the original stopped lineage's local result, never physical release authority.
+struct IncarnationDeleteAdmission {
+    incarnation: String,
+    host_epoch: String,
+    native_id: String,
+    attachment_generation: u64,
+    deadline: tokio::time::Instant,
+    outcome: tokio::sync::watch::Receiver<Option<Result<Absent, AddressError>>>,
+}
+
+/// Public bootstrap material pinned before connection; private keys never enter the readiness value.
+// C1 step 1 API; remove non-test allowances here and below after A2 step 2 adds the paired call sites.
+#[cfg_attr(not(test), allow(dead_code))]
+struct ProviderBootstrap {
+    readiness: ProviderReadiness,
+    ca_pem: Vec<u8>,
+    client_pem: Vec<u8>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ProviderBootstrap {
+    /// Reads the selected public certificates; the managed installation owner supplies their provenance.
+    fn from_public_material(
+        ca_pem: Vec<u8>,
+        client_pem: Vec<u8>,
+        workspace: &str,
+    ) -> Result<Self, EpochFault> {
+        if workspace.is_empty() || workspace.len() > 512 || workspace.chars().any(char::is_control)
+        {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        let anchors = CertificateDer::pem_slice_iter(&ca_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        // A dedicated installed anchor is not a general-purpose trust store or a CA-selection policy.
+        if anchors.len() != 1 {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        let anchor = rustls::server::ParsedCertificate::try_from(&anchors[0])
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        let chain = CertificateDer::pem_slice_iter(&client_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        let leaf = chain.first().ok_or(EpochFault::IdentityMismatch)?;
+        rustls::server::ParsedCertificate::try_from(leaf)
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        let fingerprint = |bytes: &[u8]| format!("sha256:{:x}", Sha256::digest(bytes));
+        let readiness = ProviderReadiness::bound_client(
+            fingerprint(anchor.subject_public_key_info().as_ref()),
+            workspace.to_owned(),
+            fingerprint(leaf.as_ref()),
+        );
+        Ok(Self {
+            readiness,
+            ca_pem,
+            client_pem,
+        })
+    }
+}
+
 /// Owns one supported-release SDK connection and its fail-stop lifecycle mapping.
 pub struct NanoHostOpenShellClient {
     endpoint: String,
     auth_path: PathBuf,
     network_namespace: Option<Arc<OwnedFd>>,
     client: Option<OpenShellClient>,
+    /// Identity of the resolved original Gateway; never inferred from a workspace or label.
+    /// Original-claim route expectation; the actual managed bootstrap must match it before connection.
+    provider_gateway_ref: Option<String>,
+    /// Bound only from the managed Gateway installation, never a readiness/caller label.
+    provider_bootstrap: Option<ProviderBootstrap>,
+    /// Only the production mTLS constructor can set this; installing a fixture SDK is not authentication.
+    provider_authenticated: bool,
+    #[cfg(test)]
+    fixture_dial_address: Option<std::net::SocketAddr>,
+    /// Admission is retained for this client Epoch even when Start loses its reply.
+    worker_bootstrap_started: Mutex<HashSet<(String, String)>>,
+    /// Original dispatch snapshots survive caller loss; duplicates inspect, never resend.
+    incarnation_creates: Mutex<HashMap<(String, String), IncarnationCreateAdmission>>,
+    /// Duplicate stops join the original RPC; caller loss leaves its outcome unknown.
+    incarnation_deletes: Mutex<HashMap<(String, String), IncarnationDeleteAdmission>>,
     ready_timeout: Duration,
     #[cfg(test)]
     fixture_accepted_create: Option<mpsc::UnboundedSender<(String, String)>>,
@@ -511,6 +624,14 @@ impl NanoHostOpenShellClient {
             auth_path,
             network_namespace: None,
             client: None,
+            provider_gateway_ref: None,
+            provider_bootstrap: None,
+            provider_authenticated: false,
+            #[cfg(test)]
+            fixture_dial_address: None,
+            worker_bootstrap_started: Mutex::new(HashSet::new()),
+            incarnation_creates: Mutex::new(HashMap::new()),
+            incarnation_deletes: Mutex::new(HashMap::new()),
             ready_timeout: READY_POLL_TIMEOUT,
             #[cfg(test)]
             fixture_accepted_create: None,
@@ -526,13 +647,78 @@ impl NanoHostOpenShellClient {
         &mut self,
         namespace_descriptor: Arc<OwnedFd>,
     ) -> Result<(), EpochFault> {
-        if self
-            .network_namespace
-            .replace(namespace_descriptor)
-            .is_some()
+        if self.network_namespace.is_some() {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        self.network_namespace = Some(namespace_descriptor);
+        Ok(())
+    }
+
+    /// Binds public identities from the actual managed Gateway installation before any connection. EpochPlan owns its sole Gateway, dedicated bundle and mandatory mTLS configuration. The caller supplies the concrete SDK selector, not an omitted/default-on-delivery selector.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an unbound namespace, another installation, changed binding or unavailable public material.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bind_managed_gateway(
+        &mut self,
+        plan: &EpochPlan,
+        workspace: &str,
+    ) -> Result<(), EpochFault> {
+        if self.network_namespace.is_none()
+            || self.endpoint != plan.gateway_endpoint()
+            || self.auth_path != plan.gateway_auth_path()
+            || plan
+                .members()
+                .iter()
+                .filter(|member| member.role() == EpochProcessRole::OpenShellGateway)
+                .count()
+                != 1
+            || self.client.is_some()
         {
             return Err(EpochFault::IdentityMismatch);
         }
+        if let Some(bound) = &self.provider_bootstrap {
+            return if bound.readiness.provider_workspace() == workspace {
+                Ok(())
+            } else {
+                Err(EpochFault::IdentityMismatch)
+            };
+        }
+        self.bind_installed_provider(workspace)
+    }
+
+    /// Pins the public material read from this route's installed bundle, not a caller-provided CA.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn bind_installed_provider(&mut self, workspace: &str) -> Result<(), EpochFault> {
+        let ca = fs::read(self.auth_path.join("ca.crt")).map_err(|_| EpochFault::PartialStart)?;
+        let client = fs::read(self.auth_path.join("client/tls.crt"))
+            .map_err(|_| EpochFault::PartialStart)?;
+        self.install_provider_bootstrap(ProviderBootstrap::from_public_material(
+            ca, client, workspace,
+        )?)
+    }
+
+    /// Installs one immutable public identity snapshot; this alone never permits advertisement.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn install_provider_bootstrap(
+        &mut self,
+        bootstrap: ProviderBootstrap,
+    ) -> Result<(), EpochFault> {
+        if self.client.is_some()
+            || self.provider_bootstrap.is_some()
+            || self
+                .provider_gateway_ref
+                .as_deref()
+                .is_some_and(|expected| expected != bootstrap.readiness.provider_gateway_ref())
+        {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        if self.provider_gateway_ref.is_none() {
+            self.bind_provider_gateway(bootstrap.readiness.provider_gateway_ref())
+                .map_err(|_| EpochFault::IdentityMismatch)?;
+        }
+        self.provider_bootstrap = Some(bootstrap);
         Ok(())
     }
 
@@ -542,20 +728,37 @@ impl NanoHostOpenShellClient {
     ///
     /// Returns [`EpochFault::PartialStart`] when the CA or channel is unavailable.
     pub async fn connect(&mut self) -> Result<(), EpochFault> {
-        let namespace_descriptor = Arc::clone(
-            self.network_namespace
-                .as_ref()
-                .ok_or(EpochFault::PartialStart)?,
-        );
-        let ca = fs::read(self.auth_path.join("ca.crt")).map_err(|_| EpochFault::PartialStart)?;
-        let cert = fs::read(self.auth_path.join("client/tls.crt"))
-            .map_err(|_| EpochFault::PartialStart)?;
+        if self.client.is_some() {
+            return if self.provider_authenticated {
+                Ok(())
+            } else {
+                Err(EpochFault::IdentityMismatch)
+            };
+        }
+        if self.network_namespace.is_none() || self.provider_bootstrap.is_none() {
+            return Err(EpochFault::PartialStart);
+        }
         let key = fs::read(self.auth_path.join("client/tls.key"))
             .map_err(|_| EpochFault::PartialStart)?;
+        self.connect_with_private_key(key).await
+    }
+
+    /// Uses the exact frozen public identity on the existing Tonic mTLS constructor and sole connector.
+    async fn connect_with_private_key(&mut self, key: Vec<u8>) -> Result<(), EpochFault> {
+        let bootstrap = self
+            .provider_bootstrap
+            .as_ref()
+            .ok_or(EpochFault::PartialStart)?;
+        if self.client.is_some() {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        let namespace_descriptor = self.network_namespace.clone();
+        #[cfg(test)]
+        let fixture_address = self.fixture_dial_address;
         let tls = ClientTlsConfig::new()
             .domain_name("127.0.0.1")
-            .ca_certificate(Certificate::from_pem(ca))
-            .identity(Identity::from_pem(cert, key));
+            .ca_certificate(Certificate::from_pem(bootstrap.ca_pem.clone()))
+            .identity(Identity::from_pem(bootstrap.client_pem.clone(), key));
         let endpoint = Endpoint::from_shared(self.endpoint.clone())
             .map_err(|_| EpochFault::PartialStart)?
             .tls_config(tls)
@@ -563,7 +766,7 @@ impl NanoHostOpenShellClient {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120));
         let connector = service_fn(move |uri: http::Uri| {
-            let namespace_descriptor = Arc::clone(&namespace_descriptor);
+            let namespace_descriptor = namespace_descriptor.clone();
             async move {
                 let host = uri
                     .host()
@@ -574,11 +777,23 @@ impl NanoHostOpenShellClient {
                     .port_u16()
                     .filter(|port| *port == 17670)
                     .ok_or_else(|| io::Error::other("Gateway connector port rejected"))?;
+                // The TLS fixture changes only namespace entry/destination, not the sole socket constructor.
+                #[cfg(test)]
+                let (host, port) = fixture_address.map_or((host, port), |address| {
+                    (address.ip().to_string(), address.port())
+                });
                 let worker = thread::spawn(move || {
-                    // SAFETY: this dedicated connector thread changes only its
-                    // own namespace and terminates after producing one socket.
-                    if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0 {
-                        return Err(io::Error::last_os_error());
+                    #[cfg(test)]
+                    let enter_namespace = fixture_address.is_none();
+                    #[cfg(not(test))]
+                    let enter_namespace = true;
+                    if enter_namespace {
+                        let namespace_descriptor = namespace_descriptor
+                            .ok_or_else(|| io::Error::other("Gateway namespace is unbound"))?;
+                        // SAFETY: this dedicated connector thread changes only its own namespace and terminates after producing one socket.
+                        if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
                     }
                     let stream = TcpStream::connect((host.as_str(), port))?;
                     stream.set_nonblocking(true)?;
@@ -598,7 +813,26 @@ impl NanoHostOpenShellClient {
             channel,
             EdgeAuthInterceptor::noop(),
         ));
+        self.provider_authenticated = true;
         Ok(())
+    }
+
+    /// Returns immutable non-secret facts only after this same managed mTLS client passes health. This is a readiness attestation, not a reservation, replay permission or lifecycle order.
+    ///
+    /// # Errors
+    ///
+    /// Refuses missing bootstrap/authentication, unavailable health or a mismatched stock release.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn provider_readiness(&self) -> Result<ProviderReadiness, EpochFault> {
+        if !self.provider_authenticated || self.client.is_none() {
+            return Err(EpochFault::PartialStart);
+        }
+        let bootstrap = self
+            .provider_bootstrap
+            .as_ref()
+            .ok_or(EpochFault::PartialStart)?;
+        self.health().await?;
+        Ok(bootstrap.readiness.clone())
     }
 
     /// Proves the connected Gateway is healthy and matches the supported release.
@@ -632,6 +866,19 @@ impl NanoHostOpenShellClient {
             PolicySource,
         };
         let unproved = ProviderRefusal::NativeUnproved;
+        let workspace = binding
+            .provider_workspace
+            .as_deref()
+            .filter(|workspace| {
+                valid_provider_workspace(workspace) && *workspace == sandbox.workspace
+            })
+            .ok_or(unproved)?;
+        if prior
+            .iter()
+            .any(|binding| binding.provider_workspace.as_deref() != Some(workspace))
+        {
+            return Err(unproved);
+        }
         let client = self.connected().map_err(|_| unproved)?;
         let openshell_release = observed_release_identity(client)
             .await
@@ -640,7 +887,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 ..Default::default()
             })
             .await
@@ -674,7 +921,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .list_sandbox_providers(ListSandboxProvidersRequest {
                     sandbox: sandbox.name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(workspace)),
                     ..Default::default()
                 })
                 .await
@@ -703,7 +950,13 @@ impl NanoHostOpenShellClient {
                 return Err(ProviderRefusal::InvalidProjection);
             }
         } else {
-            dormant_provider_import(client, &binding.deployment, binding.profile.clone()).await?;
+            dormant_provider_import(
+                client,
+                workspace,
+                &binding.deployment,
+                binding.profile.clone(),
+            )
+            .await?;
             let projection = ProviderProjection {
                 profile: binding.profile.clone(),
             };
@@ -719,13 +972,13 @@ impl NanoHostOpenShellClient {
                 material.clone(),
                 binding.expires_at_ms,
             )?;
-            dormant_provider_create(client, &binding.deployment, provider).await?;
+            dormant_provider_create(client, workspace, &binding.deployment, provider).await?;
             client
                 .raw_grpc()
                 .attach_sandbox_provider(AttachSandboxProviderRequest {
                     sandbox: sandbox.name.clone(),
                     provider: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(workspace)),
                     ..Default::default()
                 })
                 .await
@@ -741,7 +994,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .list_sandbox_providers(ListSandboxProvidersRequest {
                 sandbox: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 ..Default::default()
             })
             .await
@@ -776,7 +1029,7 @@ impl NanoHostOpenShellClient {
             .raw_grpc()
             .get_sandbox_config(GetSandboxConfigRequest {
                 name: sandbox.name.clone(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 ..Default::default()
             })
             .await
@@ -804,6 +1057,7 @@ impl NanoHostOpenShellClient {
         let completion = self
             .exec_sandbox_interactive(
                 &sandbox.name,
+                workspace,
                 &["/usr/bin/printenv".into(), key.into()],
                 &mut io::empty(),
                 0,
@@ -838,11 +1092,16 @@ impl NanoHostOpenShellClient {
     ) -> Result<(), EpochFault> {
         let client = self.connected()?;
         for binding in bindings {
+            let workspace = binding
+                .provider_workspace
+                .as_deref()
+                .filter(|workspace| valid_provider_workspace(workspace))
+                .ok_or(EpochFault::DeleteOutcomeUncertain)?;
             match client
                 .raw_grpc()
                 .delete_provider(openshell_sdk::raw::proto::DeleteProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(workspace)),
                     ..Default::default()
                 })
                 .await
@@ -855,7 +1114,7 @@ impl NanoHostOpenShellClient {
                 .raw_grpc()
                 .get_provider(openshell_sdk::raw::proto::GetProviderRequest {
                     name: binding.provider_name.clone(),
-                    workspace_scope: Some(workspace_selector("default")),
+                    workspace_scope: Some(workspace_selector(workspace)),
                 })
                 .await
             {
@@ -910,17 +1169,12 @@ impl NanoHostOpenShellClient {
             Ok(response) => response,
             // These statuses reject the request before an accepted identity. A status
             // alone never proves absence; exact deletion below must also settle.
-            Err(status)
-                if matches!(
-                    status.code(),
-                    tonic::Code::InvalidArgument
-                        | tonic::Code::FailedPrecondition
-                        | tonic::Code::ResourceExhausted
-                ) =>
-            {
+            Err(status) if create_refused_before_identity(status.code()) => {
                 return Err(self
                     .failed_create_after_absence(
+                        "default",
                         &expected_name,
+                        tokio::time::Instant::now() + READY_POLL_TIMEOUT,
                         uncertain(CreateCertaintyLossPoint::CreateRequestUnproved),
                     )
                     .await);
@@ -979,20 +1233,27 @@ impl NanoHostOpenShellClient {
         }
     }
 
-    /// Bounds the complete exact-name delete and native absence proof after failed creation.
+    /// Bounds the exact scoped delete and separate native absence observation after a pre-identity refusal.
     async fn failed_create_after_absence(
         &self,
+        workspace: &str,
         name: &str,
+        deadline: tokio::time::Instant,
         unproved: EpochFault,
     ) -> LifecycleEffectError {
-        let deadline = tokio::time::Instant::now() + READY_POLL_TIMEOUT;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return unproved.into();
+        }
         match tokio::time::timeout_at(
             deadline,
-            self.delete_sandbox(name, None, READY_POLL_TIMEOUT),
+            self.delete_sandbox(workspace, name, None, remaining),
         )
         .await
         {
-            Ok(Ok(())) => LifecycleEffectError::CreateCleanupProved,
+            Ok(Ok(())) if tokio::time::Instant::now() < deadline => {
+                LifecycleEffectError::CreateCleanupProved
+            }
             // Keep the original create lineage, loss point, and elapsed evidence
             // when compensating cleanup cannot prove the request has no effects.
             _ => unproved.into(),
@@ -1078,15 +1339,16 @@ impl NanoHostOpenShellClient {
     /// is followed by a separate terminal-absence proof through the typed SDK.
     pub async fn delete_sandbox(
         &self,
+        workspace: &str,
         name: &str,
         expected_native_id: Option<&str>,
         timeout: Duration,
     ) -> Result<(), EpochFault> {
-        match self
-            .connected()?
-            .delete_sandbox(name, DeleteOptions::default())
-            .await
-        {
+        if !valid_provider_workspace(workspace) {
+            return Err(EpochFault::DeleteOutcomeUncertain);
+        }
+        let scoped = self.connected()?.workspace(workspace);
+        match scoped.delete_sandbox(name, DeleteOptions::default()).await {
             Ok(result)
                 if matches!(
                     result.outcome,
@@ -1107,22 +1369,13 @@ impl NanoHostOpenShellClient {
         }
         // A missing delete target is not enough: a separate exact-name observation
         // must still prove native NotFound before any owner releases resources.
-        self.wait_deleted(name, timeout).await
-    }
-
-    /// Waits until the typed SDK proves terminal sandbox absence.
-    ///
-    /// # Errors
-    ///
-    /// Returns delete uncertainty when terminal absence is not proved.
-    pub async fn wait_deleted(&self, name: &str, timeout: Duration) -> Result<(), EpochFault> {
-        self.connected()?
+        scoped
             .wait_deleted(name, timeout, None)
             .await
             .map_err(|_| EpochFault::DeleteOutcomeUncertain)
     }
 
-    /// Opens the one stock forward pair for a sandbox's fixed Integration target.
+    /// Opens the one stock forward pair in the supplied explicit workspace for the Sandbox's fixed Integration target.
     ///
     /// The same connected SDK client first issues short-lived target authorization,
     /// then opens exactly one `ForwardTcp` stream. No target input is accepted.
@@ -1138,13 +1391,14 @@ impl NanoHostOpenShellClient {
         sandbox_integration_binding_ref: String,
         sandbox_binding_ref: String,
         route_projection: OuterRouteProjection,
+        workspace: &str,
     ) -> Result<(OpenSandboxBridge, WatchedTask<Result<(), h2::Error>>), EpochFault> {
         let client = self.connected()?;
         let mut grpc = client.raw_grpc();
         let session = grpc
             .create_ssh_session(CreateSshSessionRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
             })
             .await
             .map_err(|_| EpochFault::MemberExited(None))?
@@ -1167,7 +1421,7 @@ impl NanoHostOpenShellClient {
                 .send(TcpForwardFrame {
                     payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
                         sandbox: sandbox_name.to_string(),
-                        workspace: "default".into(),
+                        workspace: workspace.to_owned(),
                         service_id: "openkit-sandbox-integration".to_string(),
                         target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
                             host: host.to_string(),
@@ -1416,7 +1670,12 @@ impl NanoHostOpenShellClient {
                 match self
                     .keep_present(
                         request.request_id(),
-                        KeepPresent::Carry((request.sandbox_id().to_owned(), bootstrap, routes)),
+                        KeepPresent::Carry((
+                            request.sandbox_id().to_owned(),
+                            bootstrap,
+                            routes,
+                            "default".to_owned(),
+                        )),
                     )
                     .await
                 {
@@ -1448,9 +1707,11 @@ impl NanoHostOpenShellClient {
     /// terminal event, a missing or duplicate exit status, an exit other than
     /// the file-helper success statuses zero and two, or an unclean RPC end.
     /// The caller interprets status two only for an optional export.
+    #[allow(clippy::too_many_arguments)] // Keep the exact original target and bounded stream shape explicit at the wire boundary.
     pub async fn exec_sandbox_interactive(
         &self,
         sandbox_name: &str,
+        workspace: &str,
         command: &[String],
         stdin: &mut dyn Read,
         stdin_length: usize,
@@ -1458,6 +1719,9 @@ impl NanoHostOpenShellClient {
         output_limit: usize,
     ) -> Result<ExecSandboxInteractiveResult, EpochFault> {
         if sandbox_name.is_empty()
+            || workspace.is_empty()
+            || workspace.len() > 512
+            || workspace.chars().any(char::is_control)
             || command.is_empty()
             || stdin_length > FILE_EFFECT_MAX_BYTES
             || output_limit > FILE_EFFECT_MAX_BYTES
@@ -1471,7 +1735,7 @@ impl NanoHostOpenShellClient {
         let start = ExecSandboxInput {
             payload: Some(exec_sandbox_input::Payload::Start(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 command: command.to_vec(),
                 workdir: String::new(),
                 environment: Default::default(),
@@ -1573,7 +1837,7 @@ impl NanoHostOpenShellClient {
         }
     }
 
-    /// Starts the timeout-zero Harness, accepts its exact entry marker, and retains its monitor.
+    /// Starts the timeout-zero Harness in the supplied explicit workspace, accepts its exact entry marker, and retains its monitor.
     ///
     /// # Errors
     ///
@@ -1583,21 +1847,33 @@ impl NanoHostOpenShellClient {
         &self,
         request: WorkerBootstrapRequest,
         sandbox_name: &str,
+        workspace: &str,
     ) -> Result<WorkerBootstrapMonitor, EpochFault> {
         request.validate()?;
         let WorkerBootstrapRequest {
-            sandbox_id: _,
+            sandbox_id,
             request_id,
             sandbox_integration_binding_ref: _,
             sandbox_binding_ref: _,
         } = request;
         let _request_id = request_id;
-        let events = self
-            .connected()?
+        let client = self.connected()?;
+        // Physical native-ID admission is monotone for the Epoch. A reused name
+        // is a different object only with a new native ID; caller loss, monitor
+        // cleanup, and deletion never reset the old object's Start admission.
+        if !self
+            .worker_bootstrap_started
+            .lock()
+            .map_err(|_| EpochFault::IdentityMismatch)?
+            .insert((workspace.to_owned(), sandbox_id))
+        {
+            return Err(EpochFault::IdentityMismatch);
+        }
+        let events = client
             .raw_grpc()
             .exec_sandbox(ExecSandboxRequest {
                 sandbox: sandbox_name.to_string(),
-                workspace_scope: Some(workspace_selector("default")),
+                workspace_scope: Some(workspace_selector(workspace)),
                 command: vec!["/usr/local/bin/openkit-worker-shim".to_string()],
                 workdir: "/workspace".to_string(),
                 environment: HashMap::new(),
@@ -1704,6 +1980,11 @@ where
     })
 }
 
+/// Validates the exact named workspace before a workspace-scoped Provider call.
+fn valid_provider_workspace(workspace: &str) -> bool {
+    !workspace.is_empty() && workspace.len() <= 512 && !workspace.chars().any(char::is_control)
+}
+
 // #604 Slice 4 is dormant. These stock-SDK adapters have no production caller.
 // Core authority, exact effective-policy acceptance and canonical receipts must
 // be integrated before any dispatcher can reach them. Never log SDK payloads.
@@ -1712,12 +1993,14 @@ where
 #[allow(dead_code)]
 pub(crate) async fn dormant_provider_import(
     client: &OpenShellClient,
+    workspace: &str,
     deployment: &str,
     profile: openshell_sdk::raw::proto::ProviderProfile,
 ) -> Result<(), crate::openshell_provider::ProviderRefusal> {
     use crate::openshell_provider::ProviderRefusal::NativeUnproved;
     use openshell_sdk::raw::proto::{ImportProviderProfilesRequest, ProviderProfileImportItem};
-    if !crate::openshell_provider::identity_part(deployment)
+    if !valid_provider_workspace(workspace)
+        || !crate::openshell_provider::identity_part(deployment)
         || !profile.id.starts_with(&format!("okp-{deployment}-"))
     {
         return Err(NativeUnproved);
@@ -1725,6 +2008,7 @@ pub(crate) async fn dormant_provider_import(
     let response = client
         .raw_grpc()
         .import_provider_profiles(ImportProviderProfilesRequest {
+            workspace_scope: Some(workspace_selector(workspace)),
             profiles: vec![ProviderProfileImportItem {
                 profile: Some(profile.clone()),
                 source: String::new(),
@@ -1753,6 +2037,7 @@ pub(crate) async fn dormant_provider_import(
 #[allow(dead_code)]
 pub(crate) async fn dormant_provider_create(
     client: &OpenShellClient,
+    workspace: &str,
     deployment: &str,
     provider: openshell_sdk::raw::proto::Provider,
 ) -> Result<serde_json::Value, crate::openshell_provider::ProviderRefusal> {
@@ -1764,7 +2049,8 @@ pub(crate) async fn dormant_provider_create(
         .name
         .clone();
     let expected_type = provider.r#type.clone();
-    if !crate::openshell_provider::identity_part(deployment)
+    if !valid_provider_workspace(workspace)
+        || !crate::openshell_provider::identity_part(deployment)
         || !expected_name.starts_with(&format!("oki-{deployment}-"))
         || !expected_type.starts_with(&format!("okp-{deployment}-"))
     {
@@ -1774,7 +2060,7 @@ pub(crate) async fn dormant_provider_create(
         .raw_grpc()
         .create_provider(openshell_sdk::raw::proto::CreateProviderRequest {
             provider: Some(provider),
-            workspace_scope: Some(workspace_selector("default")),
+            workspace_scope: Some(workspace_selector(workspace)),
             ..Default::default()
         })
         .await
@@ -1867,12 +2153,85 @@ pub(crate) async fn dormant_provider_refresh_status(
 // The current Host session has no admitted v1 incarnation-row projection.
 #[allow(dead_code)]
 impl NanoHostOpenShellClient {
+    /// Binds the expected Gateway identity before opening the sole SDK connection. Production bootstrap derives it from the dedicated installed anchor; a retained claim must match that actual route. A connected or already-bound route cannot be relabelled to match another claim.
+    pub(crate) fn bind_provider_gateway(&mut self, gateway_ref: &str) -> Result<(), AddressError> {
+        if gateway_ref.is_empty()
+            || gateway_ref.chars().any(char::is_control)
+            || self.client.is_some()
+            || self.provider_gateway_ref.is_some()
+        {
+            return Err(AddressError::Conflict);
+        }
+        self.provider_gateway_ref = Some(gateway_ref.to_owned());
+        Ok(())
+    }
+
+    /// Refuses an original-claim operation on an unbound or different Gateway route.
+    fn incarnation_client(
+        &self,
+        scope: ProviderScope<'_>,
+    ) -> Result<&OpenShellClient, AddressError> {
+        if self.provider_gateway_ref.as_deref() != Some(scope.gateway) {
+            return Err(AddressError::Conflict);
+        }
+        self.connected().map_err(|_| AddressError::Unknown)
+    }
+
+    /// Carries only the checked original placement through exact inspection, one fixed Start and its bridge. The caller retains operation/stop authority; this method never selects a current/default Sandbox or creates a claim.
+    pub(crate) async fn carry_incarnation(
+        &self,
+        original: &OriginalPlacement<'_>,
+        worker_bootstrap: WorkerBootstrapRequest,
+        route_projection: OuterRouteProjection,
+    ) -> Result<Present<SandboxRef, OpenSandboxBridge, WorkerBootstrapMonitor>, LifecycleEffectError>
+    {
+        worker_bootstrap.validate()?;
+        let native_id = original
+            .native_id
+            .filter(|id| !id.is_empty())
+            .ok_or(EpochFault::IdentityMismatch)?;
+        if original.release_proof_ref.is_some() || worker_bootstrap.sandbox_id != native_id {
+            return Err(EpochFault::IdentityMismatch.into());
+        }
+        let mut rows = [original.incarnation_row(false)];
+        let bound = BoundAddress::from_rows(original.scope, &mut rows, original.incarnation)
+            .map_err(|_| EpochFault::IdentityMismatch)?;
+        if bound.name() != original.address {
+            return Err(EpochFault::IdentityMismatch.into());
+        }
+        let observed = self
+            .inspect_incarnation(&bound)
+            .await
+            .map_err(|error| {
+                if error == AddressError::Conflict {
+                    EpochFault::IdentityMismatch
+                } else {
+                    EpochFault::MemberExited(None)
+                }
+            })?
+            .ok_or(EpochFault::IdentityMismatch)?;
+        if observed.phase != SandboxPhase::Ready {
+            return Err(EpochFault::MemberExited(None).into());
+        }
+        let operation_id = worker_bootstrap.request_id.clone();
+        self.keep_present(
+            &operation_id,
+            KeepPresent::Carry((
+                bound.name().to_owned(),
+                worker_bootstrap,
+                route_projection,
+                original.scope.workspace.to_owned(),
+            )),
+        )
+        .await
+    }
+
     /// Reads the original operation address only. A miss leaves delivery unknown.
     pub(crate) async fn inspect_incarnation(
         &self,
         bound: &BoundAddress<'_, '_>,
     ) -> Result<Option<SandboxRef>, AddressError> {
-        let client = self.connected().map_err(|_| AddressError::Unknown)?;
+        let client = self.incarnation_client(bound.scope())?;
         let observed = match client
             .workspace(bound.scope().workspace)
             .get_sandbox(bound.name())
@@ -1888,10 +2247,20 @@ impl NanoHostOpenShellClient {
             &observed.id,
             &observed.labels,
         )?;
+        self.remember_incarnation_native_id(
+            &(bound.scope().workspace.to_owned(), bound.name().to_owned()),
+            &observed.id,
+        )?;
         Ok(Some(observed))
     }
 
-    /// Submits the already-authorized original create once. Recovery calls inspect.
+    /// Submits the already-authorized original Create once with its exact nullable SDK UUID.
+    ///
+    /// # Errors
+    ///
+    /// A pre-identity refusal permits local cleanup only after scoped absence within the original deadline.
+    /// Redelivery only inspects the original address. Late or unproved outcomes retain the admission.
+    #[allow(clippy::too_many_arguments)] // Keep original UUID explicit without a second request/envelope owner.
     pub(crate) async fn create_incarnation(
         &self,
         bound: &BoundAddress<'_, '_>,
@@ -1900,58 +2269,193 @@ impl NanoHostOpenShellClient {
         policy: SandboxPolicy,
         mounts: &[StorageMount],
         deadline: tokio::time::Instant,
-    ) -> Result<SandboxRef, AddressError> {
-        bound.create_labels(original_intent, &mut spec.labels)?;
-        if spec.name.is_some() {
-            return Err(AddressError::Conflict);
+        original_request_uuid: Option<&str>,
+    ) -> Result<SandboxRef, LifecycleEffectError> {
+        let started = Instant::now();
+        let uncertain = |point| {
+            EpochFault::CreateOutcomeUncertain(CreateUncertainty::new(
+                point,
+                bound.name(),
+                original_intent,
+                started.elapsed(),
+            ))
+        };
+        let address_fault = |error, point| match error {
+            AddressError::Conflict => EpochFault::IdentityMismatch,
+            AddressError::Unknown => uncertain(point),
+        };
+        let request_fault =
+            |error| address_fault(error, CreateCertaintyLossPoint::CreateRequestUnproved);
+        let observation_fault =
+            |error| address_fault(error, CreateCertaintyLossPoint::ReadyObservationUnproved);
+        if !crate::openshell_address::valid_provider_request_uuid(original_request_uuid) {
+            return Err(EpochFault::IdentityMismatch.into());
         }
-        let client = self.connected().map_err(|_| AddressError::Unknown)?;
-        let request = Self::sandbox_create_request(
+        bound
+            .create_labels(original_intent, &mut spec.labels)
+            .map_err(request_fault)?;
+        if spec.name.is_some() {
+            return Err(EpochFault::IdentityMismatch.into());
+        }
+        let client = self
+            .incarnation_client(bound.scope())
+            .map_err(request_fault)?;
+        let mut request = Self::sandbox_create_request(
             spec,
             policy,
             mounts,
             bound.name().to_owned(),
             bound.scope().workspace,
         )
-        .map_err(|_| AddressError::Conflict)?;
-        tokio::time::timeout_at(deadline, async {
+        .map_err(|_| EpochFault::IdentityMismatch)?;
+        // This is the original SDK UUID, not the Core operation's correlation hash.
+        request.request_id = original_request_uuid.unwrap_or_default().to_owned();
+        let key = (bound.scope().workspace.to_owned(), bound.name().to_owned());
+        let (redelivery, deadline) = {
+            let mut admitted = self
+                .incarnation_creates
+                .lock()
+                .map_err(|_| uncertain(CreateCertaintyLossPoint::CreateRequestUnproved))?;
+            if let Some(original) = admitted.get(&key) {
+                if original.operation_id != original_intent
+                    || original.attachment_generation != bound.attachment_generation()
+                    || original.request != request
+                    // Two known expectations must agree before even a read; a miss cannot hide conflict.
+                    || original.native_id.as_deref().zip(bound.native_id())
+                        .is_some_and(|(known, expected)| known != expected)
+                {
+                    return Err(EpochFault::IdentityMismatch.into());
+                }
+                (true, original.deadline.min(deadline))
+            } else {
+                // A bound row may recover a recognized request, never authorize a fresh Create.
+                if bound.native_id().is_some() {
+                    return Err(EpochFault::IdentityMismatch.into());
+                }
+                // Retain an expired first deadline too; redelivery cannot reopen its mutation window.
+                admitted.insert(
+                    key.clone(),
+                    IncarnationCreateAdmission {
+                        operation_id: original_intent.to_owned(),
+                        attachment_generation: bound.attachment_generation(),
+                        request: request.clone(),
+                        deadline,
+                        native_id: None,
+                    },
+                );
+                (false, deadline)
+            }
+        };
+        let mut deadline_loss = CreateCertaintyLossPoint::CreateRequestUnproved;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(uncertain(deadline_loss).into());
+        }
+        let result = tokio::time::timeout_at(deadline, async {
+            if redelivery {
+                deadline_loss = CreateCertaintyLossPoint::ReadyTimeout;
+                let observed = self
+                    .inspect_incarnation(bound)
+                    .await
+                    .map_err(observation_fault)?
+                    .ok_or_else(|| uncertain(CreateCertaintyLossPoint::ReadyObservationUnproved))?;
+                return match observed.phase {
+                    SandboxPhase::Ready => Ok(observed),
+                    SandboxPhase::Error => {
+                        Err(uncertain(CreateCertaintyLossPoint::ReadyErrorPhase).into())
+                    }
+                    _ => Err(uncertain(CreateCertaintyLossPoint::ReadyObservationUnproved).into()),
+                };
+            }
             let accepted_id = match client.raw_grpc().create_sandbox(request).await {
                 Ok(response) => {
                     let meta = response
                         .into_inner()
                         .sandbox
                         .and_then(|item| item.metadata)
-                        .ok_or(AddressError::Unknown)?;
-                    bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
+                        .ok_or_else(|| {
+                            uncertain(CreateCertaintyLossPoint::CreateResponseInvalid)
+                        })?;
+                    bound
+                        .observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)
+                        .map_err(request_fault)?;
                     meta.id
                 }
                 Err(status) if status.code() == tonic::Code::AlreadyExists => {
                     self.inspect_incarnation(bound)
-                        .await?
-                        .ok_or(AddressError::Conflict)?
+                        .await
+                        .map_err(request_fault)?
+                        .ok_or(EpochFault::IdentityMismatch)?
                         .id
                 }
-                Err(_) => return Err(AddressError::Unknown),
+                Err(status) if create_refused_before_identity(status.code()) => {
+                    // The refusal grants no native identity. Treat any occupant or
+                    // unavailable observation as uncertain to protect foreign data.
+                    let observed = client
+                        .workspace(bound.scope().workspace)
+                        .get_sandbox(bound.name())
+                        .await;
+                    if matches!(observed, Err(openshell_sdk::SdkError::NotFound { .. })) {
+                        return Err(LifecycleEffectError::CreateCleanupProved);
+                    }
+                    return Err(uncertain(CreateCertaintyLossPoint::CreateRequestUnproved).into());
+                }
+                Err(_) => {
+                    return Err(uncertain(CreateCertaintyLossPoint::CreateRequestUnproved).into());
+                }
             };
+            self.remember_incarnation_native_id(&key, &accepted_id)
+                .map_err(request_fault)?;
+            deadline_loss = CreateCertaintyLossPoint::ReadyTimeout;
             loop {
                 let observed = self
                     .inspect_incarnation(bound)
-                    .await?
-                    .ok_or(AddressError::Unknown)?;
+                    .await
+                    .map_err(observation_fault)?
+                    .ok_or_else(|| uncertain(CreateCertaintyLossPoint::ReadyObservationUnproved))?;
                 if observed.id != accepted_id {
-                    return Err(AddressError::Conflict);
+                    return Err(EpochFault::IdentityMismatch.into());
                 }
                 match observed.phase {
                     SandboxPhase::Ready => return Ok(observed),
-                    SandboxPhase::Error | SandboxPhase::Deleting => {
-                        return Err(AddressError::Unknown);
+                    SandboxPhase::Error => {
+                        return Err(uncertain(CreateCertaintyLossPoint::ReadyErrorPhase).into());
+                    }
+                    SandboxPhase::Deleting => {
+                        return Err(
+                            uncertain(CreateCertaintyLossPoint::ReadyObservationUnproved).into(),
+                        );
                     }
                     _ => tokio::time::sleep(READY_POLL_INITIAL_DELAY).await,
                 }
             }
         })
-        .await
-        .map_err(|_| AddressError::Unknown)?
+        .await;
+        // Ready or cleanup I/O can win timeout_at polling after expiry.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(uncertain(deadline_loss).into());
+        }
+        result.map_err(|_| uncertain(deadline_loss))?
+    }
+
+    /// Keeps first matched native evidence for this dispatch; the Native owner still binds it durably.
+    fn remember_incarnation_native_id(
+        &self,
+        key: &(String, String),
+        native_id: &str,
+    ) -> Result<(), AddressError> {
+        let mut admitted = self
+            .incarnation_creates
+            .lock()
+            .map_err(|_| AddressError::Unknown)?;
+        let Some(original) = admitted.get_mut(key) else {
+            // Read-only recovery without a local Create has only the original Native view.
+            return Ok(());
+        };
+        original.check_native_id(native_id)?;
+        original
+            .native_id
+            .get_or_insert_with(|| native_id.to_owned());
+        Ok(())
     }
 
     /// Validates complete stock inventory against the admitted incarnation map.
@@ -1961,7 +2465,7 @@ impl NanoHostOpenShellClient {
         rows: &[IncarnationRow<'_>],
         page_size: i32,
     ) -> Result<ProviderInventory<SandboxRef>, AddressError> {
-        let client = self.connected().map_err(|_| AddressError::Unknown)?;
+        let client = self.incarnation_client(scope)?;
         let observed = client
             .workspace(scope.workspace)
             .list_all_sandboxes(ListOptions {
@@ -1972,10 +2476,27 @@ impl NanoHostOpenShellClient {
             .map_err(|_| AddressError::Unknown)?;
         let mut names = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
+        let mut admitted = self
+            .incarnation_creates
+            .lock()
+            .map_err(|_| AddressError::Unknown)?;
+        // Validate the whole batch and all first-ID constraints under one lock before latching evidence.
         for sandbox in &observed {
             BoundAddress::observe_inventory(scope, rows, sandbox)?;
             if !names.insert(&sandbox.name) || !ids.insert(&sandbox.id) {
                 return Err(AddressError::Conflict);
+            }
+            if let Some(original) =
+                admitted.get(&(scope.workspace.to_owned(), sandbox.name.clone()))
+            {
+                original.check_native_id(&sandbox.id)?;
+            }
+        }
+        for sandbox in &observed {
+            if let Some(original) =
+                admitted.get_mut(&(scope.workspace.to_owned(), sandbox.name.clone()))
+            {
+                original.native_id.get_or_insert_with(|| sandbox.id.clone());
             }
         }
         Ok(ProviderInventory {
@@ -1994,8 +2515,66 @@ impl NanoHostOpenShellClient {
         deadline: tokio::time::Instant,
     ) -> Result<Absent, AddressError> {
         bound.check_delete(original_native_id, original_attachment_generation)?;
-        let client = self.connected().map_err(|_| AddressError::Unknown)?;
-        tokio::time::timeout_at(deadline, async {
+        let client = self.incarnation_client(bound.scope())?;
+        let key = (bound.scope().workspace.to_owned(), bound.name().to_owned());
+        let (completion, mut outcome, deadline) = {
+            let mut admitted = self
+                .incarnation_deletes
+                .lock()
+                .map_err(|_| AddressError::Unknown)?;
+            if let Some(original) = admitted.get(&key) {
+                if original.incarnation != bound.incarnation()
+                    || original.host_epoch != bound.scope().host_epoch
+                    || original.native_id != original_native_id
+                    || original.attachment_generation != original_attachment_generation
+                {
+                    return Err(AddressError::Conflict);
+                }
+                (
+                    None,
+                    original.outcome.clone(),
+                    original.deadline.min(deadline),
+                )
+            } else {
+                // Retain an expired first deadline too; redelivery cannot reopen its mutation window.
+                let (completion, outcome) = tokio::sync::watch::channel(None);
+                admitted.insert(
+                    key,
+                    IncarnationDeleteAdmission {
+                        incarnation: bound.incarnation().to_owned(),
+                        host_epoch: bound.scope().host_epoch.to_owned(),
+                        native_id: original_native_id.to_owned(),
+                        attachment_generation: original_attachment_generation,
+                        deadline,
+                        outcome: outcome.clone(),
+                    },
+                );
+                (Some(completion), outcome, deadline)
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AddressError::Unknown);
+        }
+        let Some(completion) = completion else {
+            let result = tokio::time::timeout_at(deadline, async {
+                loop {
+                    let observed = *outcome.borrow();
+                    if let Some(result) = observed {
+                        return result;
+                    }
+                    outcome.changed().await.map_err(|_| AddressError::Unknown)?;
+                }
+            })
+            .await
+            .unwrap_or(Err(AddressError::Unknown));
+            // A ready watch value can win over an elapsed timeout when this waiter resumes.
+            return if tokio::time::Instant::now() >= deadline {
+                Err(AddressError::Unknown)
+            } else {
+                result
+            };
+        };
+        let result = tokio::time::timeout_at(deadline, async {
             if self.inspect_incarnation(bound).await?.is_none() {
                 return Ok(Absent::AwaitingPhysicalProof);
             }
@@ -2019,7 +2598,15 @@ impl NanoHostOpenShellClient {
             Ok(Absent::AwaitingPhysicalProof)
         })
         .await
-        .map_err(|_| AddressError::Unknown)?
+        .unwrap_or(Err(AddressError::Unknown));
+        // Ready SDK I/O can win timeout_at's poll order after the original window has closed.
+        let result = if tokio::time::Instant::now() >= deadline {
+            Err(AddressError::Unknown)
+        } else {
+            result
+        };
+        let _ = completion.send_replace(Some(result));
+        result
     }
 }
 
@@ -2027,7 +2614,8 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
     type Template = SandboxSpec;
     type Envelope = SandboxPolicy;
     type Attachment = Vec<StorageMount>;
-    type CarrierOrder = (String, WorkerBootstrapRequest, OuterRouteProjection);
+    /// Private execution order carries an explicit namespace; checked Carry obtains it only from OriginalPlacement.
+    type CarrierOrder = (String, WorkerBootstrapRequest, OuterRouteProjection, String);
     type Sandbox = SandboxRef;
     type Bridge = OpenSandboxBridge;
     type Monitor = WorkerBootstrapMonitor;
@@ -2046,13 +2634,13 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
                 .create_sandbox(template, envelope, operation_id, &attachment)
                 .await
                 .map(Present::Provisioned),
-            KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection)) => {
+            KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection, workspace)) => {
                 let sandbox_id = worker_bootstrap.sandbox_id.clone();
                 let sandbox_integration_binding_ref =
                     worker_bootstrap.sandbox_integration_binding_ref.clone();
                 let sandbox_binding_ref = worker_bootstrap.sandbox_binding_ref.clone();
                 let mut exec_monitor = self
-                    .exec_sandbox_worker_bootstrap(worker_bootstrap, &sandbox_name)
+                    .exec_sandbox_worker_bootstrap(worker_bootstrap, &sandbox_name, &workspace)
                     .await?;
                 let (bridge, route_monitor) = tokio::select! {
                     bridge = self.open_sandbox_bridge(
@@ -2061,6 +2649,7 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
                         sandbox_integration_binding_ref,
                         sandbox_binding_ref,
                         route_projection,
+                        &workspace,
                     ) => match bridge {
                         Ok(bridge) => bridge,
                         Err(fault) => {
@@ -2095,7 +2684,7 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
                 expected_native_id,
                 timeout,
             } => {
-                self.delete_sandbox(name, Some(expected_native_id), timeout)
+                self.delete_sandbox("default", name, Some(expected_native_id), timeout)
                     .await?;
                 Ok(Absent::AwaitingPhysicalProof)
             }
@@ -2132,14 +2721,18 @@ impl NanoHostOpenShellClient {
         receiver
     }
 
-    /// Shortens only the test caller's accepted-Create readiness deadline.
-    pub(crate) fn fixture_create_ready_timeout(&mut self, timeout: Duration) {
-        self.ready_timeout = timeout;
+    /// Prepares a fixture-owned Gateway's public identities; only the real mTLS constructor authenticates them.
+    pub(crate) fn fixture_bind_installed_provider(
+        &mut self,
+        workspace: &str,
+    ) -> Result<(), EpochFault> {
+        self.bind_installed_provider(workspace)
     }
 
     /// Installs a fixture-owned channel at the external Gateway boundary.
     pub(crate) fn fixture_client(&mut self, client: OpenShellClient) {
         self.client = Some(client);
+        self.provider_authenticated = false;
     }
 }
 
@@ -2159,24 +2752,31 @@ impl WorkerBootstrapMonitor {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
 
-    use openshell_sdk::SandboxPhase;
     use openshell_sdk::raw::proto::{
         ExecSandboxEvent, ExecSandboxExit, ExecSandboxStderr, ExecSandboxStdout, FilesystemPolicy,
         LandlockPolicy, ProcessPolicy, SandboxPolicy, exec_sandbox_event,
     };
+    use openshell_sdk::{EdgeAuthInterceptor, OpenShellClient, SandboxPhase};
+    use sha2::{Digest, Sha256};
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::{Duration, timeout};
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::Status;
+    use tonic::transport::Endpoint;
 
     use super::{
         AbortOnDropJoin, CompiledOpenShellClient, LifecycleEffectKind, LifecycleEffectRequest,
-        ReadinessFailure, TypedOpenShellLifecycleClient, WorkerBootstrapMonitor,
-        classify_ready_observation, monitor_worker_bootstrap, storage_driver_config,
+        NanoHostOpenShellClient, ProviderBootstrap, ReadinessFailure,
+        TypedOpenShellLifecycleClient, WorkerBootstrapMonitor, classify_ready_observation,
+        monitor_worker_bootstrap, storage_driver_config,
     };
-    use crate::epoch_coordinator::CreateCertaintyLossPoint;
+    use crate::environment_provider::{LifecycleEffectError, Present};
+    use crate::epoch_coordinator::{CreateCertaintyLossPoint, EpochFault, EpochPlan};
+    use crate::openshell_release;
     use crate::persistent_volume::StorageMount;
 
     /// Exact fixed worker-entry vocabulary accepted from stdout.
@@ -2198,10 +2798,437 @@ pub(crate) mod tests {
     /// Shares RPC observations between the fixture peer and its assertions.
     type GatewayCalls = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
 
+    /// Controlled external read-back while the first native mutation reply remains held.
+    #[derive(Clone, Copy)]
+    pub(crate) enum GatewayObservation {
+        Missing = 0,
+        Original = 1,
+        ForeignEpoch = 2,
+        ForeignNative = 3,
+        /// Changes only the full incarnation label on the observed original object.
+        ForeignIncarnation = 4,
+    }
+
+    /// Readiness is published only after the sole managed mTLS client receives its own healthy reply.
+    #[tokio::test]
+    async fn provider_bootstrap_same_mtls_client_controls_readiness() {
+        let tls = ProviderTlsFixture::new();
+        let mut provider = tls.provider("default");
+        let receiver = tls.receiver("provider-bootstrap", None).await;
+        assert!(
+            provider.provider_readiness().await.is_err(),
+            "a public snapshot is not authenticated readiness"
+        );
+        assert!(receiver.calls.lock().unwrap().is_empty());
+        assert!(
+            provider
+                .bind_managed_gateway(&tls.plan, "changed-workspace")
+                .is_err()
+        );
+        // Later public-file rotation must not change this client's captured authority or selected leaf.
+        let replacement = ProviderTlsFixture::new();
+        replacement.write_public_material(tls.plan.gateway_auth_path());
+        tls.connect(&mut provider, &receiver).await.unwrap();
+        assert!(
+            receiver.calls.lock().unwrap().is_empty(),
+            "TLS bootstrap must not issue a lifecycle or identity RPC"
+        );
+        receiver.hold_readback();
+        let mut delivery = Box::pin(provider.provider_readiness());
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut delivery => panic!("readiness must await the same-client healthy reply: {result:?}"),
+                () = async {
+                    while receiver.calls.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+                } => {}
+            }
+        }).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), &mut delivery)
+                .await
+                .is_err(),
+            "held health cannot publish readiness"
+        );
+        receiver.release_readback();
+        let readiness = timeout(Duration::from_secs(2), &mut delivery)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(delivery);
+        assert_eq!(readiness.provider_gateway_ref(), tls.gateway_ref);
+        assert_eq!(readiness.provider_workspace(), "default");
+        assert_eq!(readiness.provider_mapping_version(), 1);
+        assert_eq!(
+            readiness.create_principal_ref(),
+            tls.principal_ref,
+            "principal must fingerprint the selected public leaf DER"
+        );
+        assert_eq!(
+            receiver.peer_client_principal.lock().unwrap().as_deref(),
+            Some(readiness.create_principal_ref()),
+            "principal must name the leaf actually seen on this connection"
+        );
+        assert_eq!(
+            serde_json::to_value(&readiness).unwrap(),
+            serde_json::json!({
+                "providerGatewayRef": tls.gateway_ref, "providerWorkspace": "default", "providerMappingVersion": 1, "createPrincipalRef": tls.principal_ref,
+            }),
+            "only the four bounded non-secret producer fields cross to A2"
+        );
+        assert_eq!(
+            receiver
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>(),
+            ["Health"]
+        );
+        assert!(
+            provider
+                .bind_managed_gateway(&tls.plan, "changed-workspace")
+                .is_err()
+        );
+        assert!(provider.bind_provider_gateway("caller-relabel").is_err());
+        // Installing a test SDK cannot inherit the managed constructor's authentication marker.
+        let (sdk, plain) = create_gateway_fixture("create-right").await;
+        provider.fixture_client(sdk);
+        assert!(provider.provider_readiness().await.is_err());
+        assert!(plain.calls.lock().unwrap().is_empty());
+        plain.peer.abort();
+        receiver.peer.abort();
+    }
+
+    /// Unmanaged scope, bad client authentication and non-stock health cannot produce first-admission facts.
+    #[tokio::test]
+    async fn provider_bootstrap_rejects_unmanaged_or_unhealthy_identity() {
+        let tls = ProviderTlsFixture::new();
+        let mut unbound = NanoHostOpenShellClient::new(
+            tls.plan.gateway_endpoint(),
+            tls.plan.gateway_auth_path().to_owned(),
+        );
+        assert!(
+            unbound.bind_managed_gateway(&tls.plan, "default").is_err(),
+            "namespace binding must precede public identity binding"
+        );
+        assert!(unbound.connect().await.is_err());
+        unbound
+            .bind_network_namespace(Arc::new(
+                fs::File::open("/proc/self/ns/net").unwrap().into(),
+            ))
+            .unwrap();
+        let another = ProviderTlsFixture::new();
+        assert!(
+            unbound
+                .bind_managed_gateway(&another.plan, "default")
+                .is_err(),
+            "a trust-store CA or another installation is not this managed Gateway"
+        );
+        unbound
+            .bind_provider_gateway("opaque-caller-label")
+            .unwrap();
+        assert!(
+            unbound.bind_managed_gateway(&tls.plan, "default").is_err(),
+            "a caller label cannot stand in for the installed authority"
+        );
+        assert!(unbound.provider_readiness().await.is_err());
+        for case in [
+            "provider-bootstrap-unhealthy",
+            "provider-bootstrap-wrong-version",
+            "provider-bootstrap",
+        ] {
+            let mut provider = tls.provider("default");
+            let receiver = tls.receiver(case, None).await;
+            tls.connect(&mut provider, &receiver).await.unwrap();
+            let result = provider.provider_readiness().await;
+            assert_eq!(
+                result.is_ok(),
+                case == "provider-bootstrap",
+                "only the supported healthy same-client response qualifies readiness"
+            );
+            assert_eq!(
+                receiver.peer_client_principal.lock().unwrap().as_deref(),
+                Some(tls.principal_ref.as_str())
+            );
+            assert_eq!(
+                receiver
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(method, _)| method.as_str())
+                    .collect::<Vec<_>>(),
+                ["Health"]
+            );
+            receiver.peer.abort();
+        }
+        let mut provider = tls.provider("default");
+        let receiver = tls.receiver("provider-bootstrap", None).await;
+        provider.fixture_dial_address = Some(receiver.address);
+        let wrong_key = rcgen::KeyPair::generate().unwrap();
+        assert!(
+            provider
+                .connect_with_private_key(wrong_key.serialize_pem().into_bytes())
+                .await
+                .is_err(),
+            "a leaf without its authentication key cannot become readiness"
+        );
+        assert!(provider.provider_readiness().await.is_err());
+        assert!(receiver.calls.lock().unwrap().is_empty());
+        receiver.peer.abort();
+    }
+
+    /// Gateway identity follows the dedicated authority key, not its certificate spelling, epoch or workspace.
+    #[test]
+    fn provider_bootstrap_gateway_reference_follows_anchor_key() {
+        let tls = ProviderTlsFixture::new();
+        let snapshot = |ca: Vec<u8>, workspace: &str| {
+            ProviderBootstrap::from_public_material(ca, tls.client.pem().into_bytes(), workspace)
+        };
+        let original = snapshot(tls.ca.pem().into_bytes(), "original-workspace").unwrap();
+        let mut reissue_params = tls.ca_params.clone();
+        reissue_params.serial_number = Some(2u64.into());
+        let reissue = reissue_params.self_signed(&tls.ca_key).unwrap();
+        assert_ne!(tls.ca.der(), reissue.der());
+        let next = snapshot(reissue.pem().into_bytes(), "changed-default").unwrap();
+        assert_eq!(
+            original.readiness.provider_gateway_ref(),
+            tls.gateway_ref,
+            "Gateway reference must fingerprint the installed anchor SPKI"
+        );
+        assert_eq!(
+            original.readiness.provider_gateway_ref(),
+            next.readiness.provider_gateway_ref(),
+            "Gateway identity must survive a same-key anchor reissue"
+        );
+        assert_ne!(
+            original.readiness.provider_workspace(),
+            next.readiness.provider_workspace()
+        );
+        assert_eq!(
+            original.readiness.create_principal_ref(),
+            next.readiness.create_principal_ref()
+        );
+        let rotated = ProviderTlsFixture::new();
+        assert_ne!(
+            original.readiness.provider_gateway_ref(),
+            rotated.gateway_ref
+        );
+        assert!(
+            snapshot(
+                [tls.ca.pem(), rotated.ca.pem()].concat().into_bytes(),
+                "default"
+            )
+            .is_err(),
+            "a multi-authority trust store cannot establish one dedicated Gateway"
+        );
+        assert!(snapshot(b"not a certificate".to_vec(), "default").is_err());
+        assert!(snapshot(tls.ca.pem().into_bytes(), "").is_err());
+        assert!(
+            ProviderBootstrap::from_public_material(
+                tls.ca.pem().into_bytes(),
+                Vec::new(),
+                "default"
+            )
+            .is_err()
+        );
+    }
+
+    /// Owns fresh in-memory signing keys and writes only public fixture certificates. The existing SDK/H2 peer remains the receiver; no identity RPC or private-key file is used.
+    pub(crate) struct ProviderTlsFixture {
+        root: PathBuf,
+        plan: EpochPlan,
+        ca: rcgen::Certificate,
+        ca_params: rcgen::CertificateParams,
+        ca_key: rcgen::KeyPair,
+        client: rcgen::Certificate,
+        client_key: rcgen::KeyPair,
+        server: Arc<rustls::ServerConfig>,
+        pub gateway_ref: String,
+        pub principal_ref: String,
+    }
+
+    impl ProviderTlsFixture {
+        /// Creates one dedicated test Gateway authority, server and required client identity in memory.
+        pub(crate) fn new() -> Self {
+            use rcgen::{
+                BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer,
+                KeyPair, KeyUsagePurpose, PublicKeyData,
+            };
+            let ca_key = KeyPair::generate().unwrap();
+            let mut ca_params = CertificateParams::default();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let ca = ca_params.self_signed(&ca_key).unwrap();
+            let issuer = Issuer::from_params(&ca_params, &ca_key);
+            let server_key = KeyPair::generate().unwrap();
+            let mut server_params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+            server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+            let client_key = KeyPair::generate().unwrap();
+            let mut client_params = CertificateParams::default();
+            client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            let client = client_params.signed_by(&client_key, &issuer).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca.der().clone()).unwrap();
+            let crypto = Arc::new(rustls::crypto::ring::default_provider());
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                crypto.clone(),
+            )
+            .build()
+            .unwrap();
+            let mut server = rustls::ServerConfig::builder_with_provider(crypto)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![server_cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
+                )
+                .unwrap();
+            server.alpn_protocols = vec![b"h2".to_vec()];
+            let root = std::env::temp_dir().join(format!(
+                "nanohost-provider-public-{}-{}",
+                std::process::id(),
+                uuid::Uuid::now_v7()
+            ));
+            fs::create_dir(&root).unwrap();
+            let plan = EpochPlan::fresh(
+                &root.join("state"),
+                &root.join("run"),
+                std::path::Path::new("/fixture-only/openshell"),
+                &[],
+            )
+            .unwrap();
+            let fixture = Self {
+                gateway_ref: format!(
+                    "sha256:{:x}",
+                    Sha256::digest(ca_key.subject_public_key_info())
+                ),
+                principal_ref: format!("sha256:{:x}", Sha256::digest(client.der().as_ref())),
+                root,
+                plan,
+                ca,
+                ca_params,
+                ca_key,
+                client,
+                client_key,
+                server: Arc::new(server),
+            };
+            fixture.write_public_material(fixture.plan.gateway_auth_path());
+            fixture.write_public_material(&fixture.lab_root().join("auth"));
+            fixture
+        }
+
+        /// Writes public CA and leaf certificates only; private keys remain in this fixture's memory.
+        fn write_public_material(&self, path: &std::path::Path) {
+            fs::create_dir_all(path.join("client")).unwrap();
+            fs::write(path.join("ca.crt"), self.ca.pem()).unwrap();
+            fs::write(path.join("client/tls.crt"), self.client.pem()).unwrap();
+        }
+
+        /// Returns the fixture-owned public bundle used by the stock consumer's configuration owner.
+        pub(crate) fn lab_root(&self) -> PathBuf {
+            self.root.join("stock")
+        }
+
+        /// Calls the real plan-bound producer; only namespace TCP entry is outside this TLS witness.
+        pub(crate) fn provider(&self, workspace: &str) -> NanoHostOpenShellClient {
+            let mut provider = NanoHostOpenShellClient::new(
+                self.plan.gateway_endpoint(),
+                self.plan.gateway_auth_path().to_owned(),
+            );
+            provider
+                .bind_network_namespace(Arc::new(
+                    fs::File::open("/proc/self/ns/net").unwrap().into(),
+                ))
+                .unwrap();
+            provider
+                .bind_managed_gateway(&self.plan, workspace)
+                .unwrap();
+            provider
+        }
+
+        /// Starts the same receiver with mandatory client authentication and no extra SDK/channel.
+        pub(crate) async fn receiver(
+            &self,
+            case: &'static str,
+            original: Option<serde_json::Value>,
+        ) -> CreateGatewayFixture {
+            spawn_gateway_fixture(case, original, Some(self.server.clone())).await
+        }
+
+        /// Runs the production Tonic constructor with an ephemeral key; no key is persisted or logged.
+        pub(crate) async fn connect(
+            &self,
+            provider: &mut NanoHostOpenShellClient,
+            receiver: &CreateGatewayFixture,
+        ) -> Result<(), EpochFault> {
+            provider.fixture_dial_address = Some(receiver.address);
+            provider
+                .connect_with_private_key(self.client_key.serialize_pem().into_bytes())
+                .await
+        }
+    }
+
+    impl Drop for ProviderTlsFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
     /// Records only fixture-owned RPC methods and request bytes for exact-name cleanup checks.
     pub(crate) struct CreateGatewayFixture {
         pub peer: tokio::task::JoinHandle<()>,
         pub calls: GatewayCalls,
+        pub address: std::net::SocketAddr,
+        /// Fingerprint observed by the real required-client-auth TLS server; never certificate or key bytes.
+        pub peer_client_principal: Arc<Mutex<Option<String>>>,
+        delete_arrivals: Arc<std::sync::atomic::AtomicUsize>,
+        observation: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        delete_reply: std::sync::Arc<tokio::sync::Notify>,
+        readback: std::sync::Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
+        exec_receipt: Arc<(Mutex<Vec<u8>>, tokio::sync::Notify)>,
+    }
+
+    impl CreateGatewayFixture {
+        /// Releases the held terminal receipt of one interactive helper call: this stdout, Exit zero and a clean end.
+        /// The fixture admits that call and then holds its receipt until this release or until the peer is aborted.
+        pub(crate) fn release_exec_receipt(&self, stdout: &[u8]) {
+            *self.exec_receipt.0.lock().unwrap() = stdout.to_vec();
+            self.exec_receipt.1.notify_one();
+        }
+
+        /// Counts all Delete RPC arrivals, including requests the fixture rejects before recording their payload.
+        pub(crate) fn delete_arrivals(&self) -> usize {
+            self.delete_arrivals
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Releases the first accepted Delete response independently of object read-back.
+        pub(crate) fn release_delete(&self) {
+            self.delete_reply.notify_one();
+        }
+
+        /// Holds the next exact Get or bootstrap Health in the controlled Create or Delete case, independently of its deadline.
+        pub(crate) fn hold_readback(&self) {
+            self.readback
+                .0
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Releases that exact Get; other Gets remain available as live-route controls.
+        pub(crate) fn release_readback(&self) {
+            self.readback.1.notify_one();
+        }
+
+        /// Advances only external object visibility, not the held mutation response.
+        pub(crate) fn observe(&self, state: GatewayObservation) {
+            self.observation
+                .store(state as u8, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Encodes one pinned SandboxResponse without introducing another protobuf dependency.
@@ -2219,19 +3246,318 @@ pub(crate) mod tests {
         )
     }
 
+    /// Encodes a length-delimited protobuf field, including full typed reverse labels.
+    fn fixture_proto_field(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut encoded = vec![tag];
+        let mut length = value.len();
+        while length >= 128 {
+            encoded.push((length as u8 & 0x7f) | 0x80);
+            length >>= 7;
+        }
+        encoded.push(length as u8);
+        encoded.extend_from_slice(value);
+        encoded
+    }
+
+    /// Reads length-delimited fields from fixture-owned protobuf requests, without SDK mapping code.
+    fn fixture_proto_values(mut input: &[u8], tag: u8) -> Vec<&[u8]> {
+        let mut values = Vec::new();
+        while !input.is_empty() {
+            let actual = input[0];
+            assert_eq!(
+                actual & 7,
+                2,
+                "fixture request must use length-delimited fields"
+            );
+            input = &input[1..];
+            let mut length = 0;
+            let mut shift = 0;
+            loop {
+                let byte = input[0];
+                input = &input[1..];
+                length |= usize::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            let (value, rest) = input.split_at(length);
+            if actual == tag {
+                values.push(value);
+            }
+            input = rest;
+        }
+        values
+    }
+
+    /// Supplies authenticated native metadata at the existing external SDK fixture seam.
+    fn incarnation_response(case: &str, original: Option<&serde_json::Value>) -> Vec<u8> {
+        let epoch = if case == "incarnation-foreign-epoch" {
+            "hepoch_019af584-1234-7abc-8123-456789abcdee"
+        } else {
+            original
+                .and_then(|claim| claim["originHostEpochId"].as_str())
+                .unwrap_or("hepoch_019af584-1234-7abc-8123-456789abcdef")
+        };
+        let native_id = if case == "incarnation-foreign-native" {
+            "foreign-id"
+        } else {
+            original
+                .and_then(|claim| claim["providerNativeId"].as_str())
+                .unwrap_or("native-id")
+        };
+        let name = original
+            .and_then(|claim| claim["providerAddress"].as_str())
+            .unwrap_or("nh-keplbp5c6sa3ohuf");
+        let workspace = original
+            .and_then(|claim| claim["providerWorkspace"].as_str())
+            .unwrap_or("original-workspace");
+        let original_incarnation = original
+            .and_then(|claim| claim["sandboxRuntimeId"].as_str())
+            .unwrap_or("sbxi_019af584-1234-7abc-8123-456789abcdef");
+        let incarnation = match (case, original_incarnation) {
+            ("incarnation-foreign-incarnation", "sbxi_019af584-1234-7abc-8123-456789abcdee") => {
+                "sbxi_019af584-1234-7abc-8123-456789abcdef"
+            }
+            ("incarnation-foreign-incarnation", _) => "sbxi_019af584-1234-7abc-8123-456789abcdee",
+            _ => original_incarnation,
+        };
+        let label = |key: &str, value: &str| {
+            fixture_proto_field(
+                0x22,
+                &[
+                    fixture_proto_field(0x0a, key.as_bytes()),
+                    fixture_proto_field(0x12, value.as_bytes()),
+                ]
+                .concat(),
+            )
+        };
+        let metadata = [
+            fixture_proto_field(0x0a, native_id.as_bytes()),
+            fixture_proto_field(0x12, name.as_bytes()),
+            label("openkit.dev/sbxi", incarnation),
+            label("openkit.dev/hepoch", epoch),
+            fixture_proto_field(0x3a, workspace.as_bytes()),
+        ]
+        .concat();
+        fixture_proto_field(
+            0x0a,
+            &[
+                fixture_proto_field(0x0a, &metadata),
+                fixture_proto_field(0x1a, &[0x30, 2]),
+            ]
+            .concat(),
+        )
+    }
+
     /// Runs only the external gRPC peer; the production SDK and lifecycle mapping stay intact.
     pub(crate) async fn create_gateway_fixture(
         case: &'static str,
     ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
+        // Fixed incarnation vectors use the same explicit lookup scope as admitted claims.
+        let original = case.starts_with("incarnation-").then(|| {
+            serde_json::json!({
+                "providerAddress": "nh-keplbp5c6sa3ohuf",
+                "providerWorkspace": "original-workspace",
+            })
+        });
+        gateway_fixture(case, original).await
+    }
+
+    /// Supplies the actual admitted Native claim projection to the existing external SDK peer.
+    pub(crate) async fn incarnation_gateway_fixture(
+        case: &'static str,
+        original: &serde_json::Value,
+    ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
+        gateway_fixture(case, Some(original.clone())).await
+    }
+
+    /// Keeps one real SDK transport fixture for fixed vectors and fresh Native claims.
+    async fn gateway_fixture(
+        case: &'static str,
+        original: Option<serde_json::Value>,
+    ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
+        let receiver = spawn_gateway_fixture(case, original, None).await;
+        let channel = Endpoint::from_shared(format!("http://{}", receiver.address))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        (
+            OpenShellClient::from_parts(channel, EdgeAuthInterceptor::noop()),
+            receiver,
+        )
+    }
+
+    /// Uses the existing forward byte-stream and outer projection owners to complete a real nested poll through this SDK receiver.
+    async fn fixture_forward_carrier(
+        mut body: h2::RecvStream,
+        mut respond: h2::server::SendResponse<bytes::Bytes>,
+        calls: GatewayCalls,
+        original: serde_json::Value,
+    ) {
+        use openshell_sdk::raw::proto::{TcpForwardFrame, tcp_forward_frame};
+        let mut buffered = Vec::new();
+        let init_length = loop {
+            let chunk = body.data().await.unwrap().unwrap();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            buffered.extend_from_slice(&chunk);
+            if buffered.len() >= 5 {
+                let length = u32::from_be_bytes(buffered[1..5].try_into().unwrap()) as usize + 5;
+                if buffered.len() >= length {
+                    break length;
+                }
+            }
+        };
+        let init_bytes = buffered.drain(..init_length).collect::<Vec<_>>();
+        let init = fixture_proto_values(&init_bytes[5..], 0x0a)[0];
+        assert_eq!(
+            fixture_proto_values(init, 0x0a),
+            [original["providerAddress"].as_str().unwrap().as_bytes()],
+            "Forward must retain the original name"
+        );
+        assert_eq!(
+            fixture_proto_values(init, 0x1a),
+            [original["providerWorkspace"].as_str().unwrap().as_bytes()],
+            "Forward must retain the original explicit workspace"
+        );
+        calls
+            .lock()
+            .unwrap()
+            .push(("ForwardTcp".into(), init_bytes));
+        let mut response = respond
+            .send_response(
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+        let (inbound, incoming) = mpsc::channel(16);
+        let (outbound, mut outgoing) = mpsc::channel::<TcpForwardFrame>(16);
+        let stream = crate::sandbox_bridge::TcpForwardByteStream::new(incoming, outbound);
+        let receive = async move {
+            loop {
+                while buffered.len() >= 5 {
+                    let length =
+                        u32::from_be_bytes(buffered[1..5].try_into().unwrap()) as usize + 5;
+                    if buffered.len() < length {
+                        break;
+                    }
+                    for data in fixture_proto_values(&buffered[5..length], 0x12) {
+                        if inbound
+                            .send(Ok(TcpForwardFrame {
+                                payload: Some(tcp_forward_frame::Payload::Data(data.to_vec())),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    buffered.drain(..length);
+                }
+                let Some(Ok(chunk)) = body.data().await else {
+                    return;
+                };
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+                buffered.extend_from_slice(&chunk);
+            }
+        };
+        let send = async move {
+            while let Some(frame) = outgoing.recv().await {
+                let Some(tcp_forward_frame::Payload::Data(data)) = frame.payload else {
+                    panic!("nested fixture sends DATA only")
+                };
+                let payload = fixture_proto_field(0x12, &data);
+                let mut bytes = vec![0];
+                bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                bytes.extend(payload);
+                if response
+                    .send_data(bytes::Bytes::from(bytes), false)
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        };
+        let poll = async move {
+            let (mut sender, connection) = h2::client::handshake(stream).await.unwrap();
+            let _driver = AbortOnDropJoin::new(tokio::spawn(connection));
+            let request = http::Request::builder()
+                .method("POST")
+                .uri("http://sandbox-integration:80/worker-control/harness/poll")
+                .body(())
+                .unwrap();
+            let (reply, mut body) = sender.send_request(request, false).unwrap();
+            body.send_data(bytes::Bytes::from_static(br#"{"schemaVersion":2}"#), true)
+                .unwrap();
+            assert_eq!(reply.await.unwrap().status(), 204);
+            std::future::pending::<()>().await;
+        };
+        tokio::join!(receive, send, poll);
+    }
+
+    /// Allows the same H2 receiver to consume plain or real mTLS fixture streams.
+    trait FixtureGatewayIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+    impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> FixtureGatewayIo for T {}
+
+    /// Starts the existing peer without manufacturing another SDK client for bootstrap tests.
+    async fn spawn_gateway_fixture(
+        case: &'static str,
+        original: Option<serde_json::Value>,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> CreateGatewayFixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = calls.clone();
+        let observation = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            if case == "incarnation-delete-held" {
+                GatewayObservation::Original as u8
+            } else {
+                GatewayObservation::Missing as u8
+            },
+        ));
+        let visible = observation.clone();
+        let delete_reply = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_deletion = delete_reply.clone();
+        let readback = std::sync::Arc::new((
+            std::sync::atomic::AtomicBool::new(false),
+            tokio::sync::Notify::new(),
+        ));
+        let held_readback = readback.clone();
+        let peer_client_principal = Arc::new(Mutex::new(None));
+        let selected_principal = peer_client_principal.clone();
+        let delete_arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let arriving_deletes = delete_arrivals.clone();
+        let exec_receipt = Arc::new((Mutex::new(Vec::new()), tokio::sync::Notify::new()));
+        let held_exec_receipt = exec_receipt.clone();
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
+            let socket: Box<dyn FixtureGatewayIo> = if let Some(config) = tls {
+                let Ok(stream) = tokio_rustls::TlsAcceptor::from(config).accept(socket).await
+                else {
+                    return;
+                };
+                let leaf = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|chain| chain.first())
+                    .expect("managed fixture requires client authentication");
+                *selected_principal.lock().unwrap() =
+                    Some(format!("sha256:{:x}", Sha256::digest(leaf.as_ref())));
+                Box::new(stream)
+            } else {
+                Box::new(socket)
+            };
             let mut connection = h2::server::handshake(socket).await.unwrap();
             let mut handlers = tokio::task::JoinSet::new();
             let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let physical_creates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             loop {
                 tokio::select! {
                     completion = handlers.join_next(), if !handlers.is_empty() => {
@@ -2241,35 +3567,223 @@ pub(crate) mod tests {
                         let Some(stream) = stream else { break };
                         let (request, mut respond) = stream.expect("Gateway H2 stream");
                         let method = request.uri().path().rsplit('/').next().unwrap().to_string();
+                        // A bad selector can fail payload validation, but it cannot hide an arriving Delete.
+                        if method == "DeleteSandbox" {
+                            arriving_deletes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                         let observed = observed.clone();
                         let deleted = deleted.clone();
+                        let physical_creates = physical_creates.clone();
+                        let original = original.clone();
+                        let observation = visible.clone();
+                        let delete_reply = release_deletion.clone();
+                        let readback = held_readback.clone();
+                        let exec_receipt = held_exec_receipt.clone();
                         handlers.spawn(async move {
                             let mut body = request.into_body();
+                            if method == "ExecSandboxInteractive" {
+                                // The client keeps its request stream open through settlement, so read only the Start frame.
+                                let mut bytes = Vec::new();
+                                while bytes.len() < 5 || bytes.len() < 5 + u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize {
+                                    let chunk = body.data().await.unwrap().unwrap();
+                                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                                    bytes.extend_from_slice(&chunk);
+                                }
+                                let mut stream = respond.send_response(http::Response::builder().status(200)
+                                    .header("content-type", "application/grpc").body(()).unwrap(), false).unwrap();
+                                // Record the admitted call, then hold its terminal receipt.
+                                observed.lock().unwrap().push((method, bytes));
+                                exec_receipt.1.notified().await;
+                                let stdout = exec_receipt.0.lock().unwrap().clone();
+                                // Pinned ExecSandboxEvent.stdout(1).data(1), then ExecSandboxEvent.exit(3) with the default exit_code zero.
+                                for payload in [fixture_proto_field(0x0a, &fixture_proto_field(0x0a, &stdout)), vec![0x1a, 0]] {
+                                    let mut frame = vec![0];
+                                    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                    frame.extend(payload);
+                                    stream.send_data(bytes::Bytes::from(frame), false).unwrap();
+                                }
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                stream.send_trailers(trailers).unwrap();
+                                // The client ends its request stream only after it has settled the response.
+                                while let Some(Ok(chunk)) = body.data().await {
+                                    let _ = body.flow_control().release_capacity(chunk.len());
+                                }
+                                return;
+                            }
+                            if method == "ForwardTcp" && case.starts_with("incarnation-carry") {
+                                fixture_forward_carrier(body, respond, observed, original.unwrap()).await;
+                                return;
+                            }
                             let mut bytes = Vec::new();
                             while let Some(chunk) = body.data().await {
                                 let chunk = chunk.unwrap();
                                 body.flow_control().release_capacity(chunk.len()).unwrap();
                                 bytes.extend_from_slice(&chunk);
                             }
-                            if matches!(method.as_str(), "GetSandbox" | "DeleteSandbox") {
-                                // Name is the pinned native lookup key for both deletion and NotFound proof.
-                                let name = b"sandbox-one";
-                                let mut expected = vec![0, 0, 0, 0, (name.len() + 13) as u8, 0x0a, name.len() as u8];
-                                expected.extend_from_slice(name);
-                                expected.extend_from_slice(b"\x12\x09\x0a\x07default");
-                                assert_eq!(bytes, expected, "native cleanup must address the exact expected name in the default workspace");
+                            let incarnation = case.starts_with("incarnation-");
+                            let rejected_inventory = case.starts_with("incarnation-rejected-inventory-");
+                            let name = original.as_ref().and_then(|claim| claim["providerAddress"].as_str()).unwrap_or("nh-keplbp5c6sa3ohuf");
+                            let workspace = original.as_ref().and_then(|claim| claim["providerWorkspace"].as_str()).unwrap_or("original-workspace");
+                            let incarnation_id = original.as_ref().and_then(|claim| claim["sandboxRuntimeId"].as_str()).unwrap_or("sbxi_019af584-1234-7abc-8123-456789abcdef");
+                            let epoch_id = original.as_ref().and_then(|claim| claim["originHostEpochId"].as_str()).unwrap_or("hepoch_019af584-1234-7abc-8123-456789abcdef");
+                            let placement_response = |native_id: &str, wrong_name: Option<&str>, phase: u8| {
+                                if original.is_none() {
+                                    return sandbox_response(native_id, wrong_name.unwrap_or("sandbox-one"), phase);
+                                }
+                                let object_name = wrong_name.unwrap_or(name);
+                                let label = |key: &str, value: &str| fixture_proto_field(0x22, &[
+                                    fixture_proto_field(0x0a, key.as_bytes()),
+                                    fixture_proto_field(0x12, value.as_bytes()),
+                                ].concat());
+                                let metadata = [
+                                    fixture_proto_field(0x0a, native_id.as_bytes()),
+                                    fixture_proto_field(0x12, object_name.as_bytes()),
+                                    label("openkit.dev/sbxi", incarnation_id),
+                                    label("openkit.dev/hepoch", epoch_id),
+                                    fixture_proto_field(0x3a, workspace.as_bytes()),
+                                ].concat();
+                                fixture_proto_field(0x0a, &[
+                                    fixture_proto_field(0x0a, &metadata),
+                                    fixture_proto_field(0x1a, &[0x30, phase]),
+                                ].concat())
+                            };
+                            if matches!(method.as_str(), "GetSandbox" | "DeleteSandbox" | "CreateSshSession") {
+                                // Check the original native lookup key independently of the adapter.
+                                let (name, workspace): (&[u8], &[u8]) = if original.is_some() {
+                                    (name.as_bytes(), workspace.as_bytes())
+                                } else {
+                                    (b"sandbox-one", b"default")
+                                };
+                                let payload = [
+                                    fixture_proto_field(0x0a, name),
+                                    fixture_proto_field(if method == "CreateSshSession" { 0x1a } else { 0x12 }, &fixture_proto_field(0x0a, workspace)),
+                                ].concat();
+                                let mut expected = vec![0];
+                                expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                expected.extend_from_slice(&payload);
+                                assert_eq!(bytes, expected, "native cleanup must address the original name and workspace");
+                            }
+                            if incarnation && method == "CreateSandbox" {
+                                let payload = &bytes[5..];
+                                assert_eq!(fixture_proto_values(payload, 0x12), [name.as_bytes()]);
+                                assert_eq!(fixture_proto_values(payload, 0x3a), [fixture_proto_field(0x0a, workspace.as_bytes()).as_slice()], "Create must use the original workspace, not the current default");
+                                let labels = fixture_proto_values(payload, 0x1a);
+                                assert_eq!(labels.len(), 2);
+                                let labels: std::collections::HashMap<_, _> = labels.into_iter().map(|label| {
+                                    let key = fixture_proto_values(label, 0x0a)[0];
+                                    let value = fixture_proto_values(label, 0x12)[0];
+                                    (key, value)
+                                }).collect();
+                                assert_eq!(labels.get(b"openkit.dev/sbxi".as_slice()).copied(), Some(incarnation_id.as_bytes()));
+                                assert_eq!(labels.get(b"openkit.dev/hepoch".as_slice()).copied(), Some(epoch_id.as_bytes()));
+                            }
+                            if incarnation && method == "ListSandboxes" {
+                                let mut payload = vec![0x08, 1];
+                                if bytes.windows(9).any(|window| window == b"next-page") {
+                                    payload.extend(fixture_proto_field(0x12, b"next-page"));
+                                }
+                                payload.extend(fixture_proto_field(0x22, &fixture_proto_field(0x0a, workspace.as_bytes())));
+                                let mut expected = vec![0];
+                                expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                expected.extend_from_slice(&payload);
+                                assert_eq!(bytes, expected, "inventory must keep the original workspace on every page");
+                            }
+                            let next_page = bytes.windows(9).any(|window| window == b"next-page");
+                            if case == "same-name-recreate" && method == "ExecSandbox" {
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x0a), [b"sandbox-one".as_slice()]);
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x62), [fixture_proto_field(0x0a, b"default").as_slice()]);
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x12), [b"/usr/local/bin/openkit-worker-shim".as_slice()]);
+                            }
+                            if case.starts_with("incarnation-carry") && method == "ExecSandbox" {
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x0a), [name.as_bytes()], "Start must use the original mapped name");
+                                assert_eq!(fixture_proto_values(&bytes[5..], 0x62), [fixture_proto_field(0x0a, workspace.as_bytes()).as_slice()], "Start must use the original explicit workspace");
                             }
                             observed.lock().unwrap().push((method.clone(), bytes));
+                            if case == "incarnation-carry-start-held" && method == "ExecSandbox" { std::future::pending::<()>().await; }
+                            if (case == "same-name-recreate" || case.starts_with("incarnation-carry")) && method == "ExecSandbox"
+                                && case != "incarnation-carry-start-unavailable" {
+                                assert!(!deleted.load(std::sync::atomic::Ordering::SeqCst), "Start must target a present physical object");
+                                let mut stream = respond.send_response(http::Response::builder().status(200)
+                                    .header("content-type", "application/grpc").body(()).unwrap(), false).unwrap();
+                                // Pinned ExecSandboxEvent.stdout(1).data(1); retain the live monitor stream.
+                                let payload = fixture_proto_field(0x0a, &fixture_proto_field(0x0a, WORKER_ENTRY_MARKER));
+                                let mut frame = vec![0];
+                                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                                frame.extend(payload);
+                                stream.send_data(bytes::Bytes::from(frame), false).unwrap();
+                                std::future::pending::<()>().await;
+                                drop(stream);
+                                return;
+                            }
+                            let duplicate_delete = case == "incarnation-delete-held" && method == "DeleteSandbox"
+                                && observed.lock().unwrap().iter().filter(|(method, _)| method == "DeleteSandbox").count() > 1;
+                            if case == "incarnation-delete-held" && method == "DeleteSandbox" && !duplicate_delete {
+                                delete_reply.notified().await;
+                            }
                             let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
-                            if (method == "DeleteSandbox" && case == "delete-stalled")
+                            let controlled_readback = (method == "GetSandbox" && (case == "incarnation-create-deadline"
+                                || (case == "incarnation-delete-held" && absent))) || method == "Health";
+                            if controlled_readback && readback.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                readback.1.notified().await;
+                            }
+                            let materialization = observation.load(std::sync::atomic::Ordering::SeqCst);
+                            let response_case = if matches!(case, "incarnation-create-held" | "incarnation-delete-held") || rejected_inventory || case.starts_with("incarnation-carry") {
+                                match materialization {
+                                    2 => "incarnation-foreign-epoch",
+                                    3 => "incarnation-foreign-native",
+                                    value if value == GatewayObservation::ForeignIncarnation as u8 => "incarnation-foreign-incarnation",
+                                    _ => case,
+                                }
+                            } else { case };
+                            if (method == "CreateSandbox" && (case == "incarnation-create-held" || rejected_inventory))
+                                || (method == "ExecSandbox" && case == "incarnation-shim-start-held")
+                                || (method == "DeleteSandbox" && case == "delete-stalled")
                                 || (method == "GetSandbox" && absent && case == "absence-stalled")
                                 || (method == "GetSandbox" && !absent && case == "ready-stalled") {
                                 std::future::pending::<()>().await;
                             }
+                            let current_physical_id = if physical_creates.load(std::sync::atomic::Ordering::SeqCst) == 1 { "native-a" } else { "native-b" };
                             let (code, payload) = match method.as_str() {
+                                "CreateSshSession" if case.starts_with("incarnation-carry") => ("0", [fixture_proto_field(0x0a, if case == "incarnation-carry-session-conflict" { b"foreign-native-id" } else { b"native-id" }), fixture_proto_field(0x12, b"fixture-forward-token")].concat()),
+                                "RevokeSshSession" if case.starts_with("incarnation-carry") => ("0", Vec::new()),
+                                "Health" => {
+                                    let status = if case == "provider-bootstrap-unhealthy" { 3 } else { 1 };
+                                    let version = if case == "provider-bootstrap-wrong-version" { "unsupported".to_owned() } else { openshell_release::version().unwrap() };
+                                    ("0", [vec![0x08, status], fixture_proto_field(0x12, version.as_bytes())].concat())
+                                },
+                                "CreateSandbox" if case == "same-name-recreate" => {
+                                    let count = physical_creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                    assert!(count <= 2);
+                                    deleted.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    ("0", sandbox_response(if count == 1 { "native-a" } else { "native-b" }, "sandbox-one", 2))
+                                },
+                                "GetSandbox" if case == "same-name-recreate" && absent => ("5", Vec::new()),
+                                "GetSandbox" if case == "same-name-recreate" => ("0", sandbox_response(current_physical_id, "sandbox-one", 2)),
+                                "DeleteSandbox" if case == "same-name-recreate" => {
+                                    deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    ("0", [vec![0x10, 1], fixture_proto_field(0x1a, current_physical_id.as_bytes())].concat())
+                                },
+                                "ListSandboxes" if rejected_inventory && materialization == GatewayObservation::Missing as u8 => {
+                                    let foreign = next_page != case.ends_with("foreign-first");
+                                    let mut payload = incarnation_response(if foreign { "incarnation-foreign-native" } else { "incarnation-owned" }, original.as_ref());
+                                    if !next_page { payload.extend(fixture_proto_field(0x12, b"next-page")); }
+                                    ("0", payload)
+                                },
+                                "ListSandboxes" if case == "incarnation-create-held" && materialization == 0 => ("0", Vec::new()),
+                                "ListSandboxes" if incarnation && !next_page => ("0", fixture_proto_field(0x12, b"next-page")),
+                                "ListSandboxes" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
+                                "GetSandbox" if (case == "incarnation-create-held" && materialization == 0) || (case == "incarnation-delete-held" && materialization == GatewayObservation::Missing as u8) || (incarnation && absent) => ("5", Vec::new()),
+                                "GetSandbox" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
+                                "CreateSandbox" if incarnation => ("0", incarnation_response(response_case, original.as_ref())),
+                                // Fail only the scoped Start stream so subsequent compensation, if any, remains observable.
+                                "ExecSandbox" if matches!(case, "start-unavailable" | "incarnation-carry-start-unavailable") => ("14", Vec::new()),
                                 "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
                                 "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
                                 "CreateSandbox" => match case {
+                                    "refused-create-invalid-argument" | "refused-create-observation-unavailable" => ("3", Vec::new()),
+                                    "refused-create-failed-precondition" | "refused-create-foreign-occupant" => ("9", Vec::new()),
+                                    "refused-create-resource-exhausted" => ("8", Vec::new()),
                                     "invalid-argument" | "invalid-argument-delete-not-found"
                                         | "delete-not-found-unproved" | "delete-unproved" | "absence-error"
                                         | "absence-unproved" | "delete-stalled" | "absence-stalled" => ("3", Vec::new()),
@@ -2280,20 +3794,25 @@ pub(crate) mod tests {
                                     "aborted" => ("10", Vec::new()),
                                     "already-exists" => ("6", Vec::new()),
                                     "invalid-response" => ("0", Vec::new()),
-                                    "wrong-name" => ("0", sandbox_response("native-id", "other-name", 1)),
-                                    _ => ("0", sandbox_response("native-id", "sandbox-one", 1)),
+                                    "wrong-name" => ("0", placement_response("native-id", Some("other-name"), 1)),
+                                    _ => ("0", placement_response("native-id", None, 1)),
                                 },
+                                "GetSandbox" if case == "refused-create-foreign-occupant" && !absent =>
+                                    ("0", incarnation_response("incarnation-foreign-incarnation", original.as_ref())),
+                                "GetSandbox" if case == "refused-create-observation-unavailable" => ("14", Vec::new()),
+                                "GetSandbox" if case.starts_with("refused-create-") => ("5", Vec::new()),
                                 "GetSandbox" if absent && matches!(case, "absence-error" | "delete-not-found-unproved") => ("14", Vec::new()),
                                 "GetSandbox" if absent && case != "absence-unproved" => ("5", Vec::new()),
                                 "GetSandbox" => match case {
                                     "observation-unproved" => ("14", Vec::new()),
-                                    "wrong-id" => ("0", sandbox_response("other-id", "sandbox-one", 2)),
-                                    "wrong-error-id" => ("0", sandbox_response("other-id", "sandbox-one", 3)),
-                                    "wrong-pending-name" => ("0", sandbox_response("native-id", "other-name", 1)),
-                                    "timeout" => ("0", sandbox_response("native-id", "sandbox-one", 1)),
-                                    "foreign-delete-completed" | "foreign-delete-accepted" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
-                                    _ => ("0", sandbox_response("native-id", "sandbox-one", 3)),
+                                    "wrong-id" => ("0", placement_response("other-id", None, 2)),
+                                    "wrong-error-id" => ("0", placement_response("other-id", None, 3)),
+                                    "wrong-pending-name" => ("0", placement_response("native-id", Some("other-name"), 1)),
+                                    "timeout" => ("0", placement_response("native-id", None, 1)),
+                                    "foreign-delete-completed" | "foreign-delete-accepted" | "start-unavailable" => ("0", placement_response("native-id", None, 2)),
+                                    _ => ("0", placement_response("native-id", None, 3)),
                                 },
+                                "DeleteSandbox" if duplicate_delete => ("9", Vec::new()),
                                 "DeleteSandbox" => {
                                     deleted.store(true, std::sync::atomic::Ordering::SeqCst);
                                     (match case {
@@ -2301,8 +3820,8 @@ pub(crate) mod tests {
                                         "invalid-argument-delete-not-found" | "delete-not-found-unproved" => "5",
                                         _ => "0",
                                     }, match case {
-                                        "foreign-delete-completed" => b"\x10\x01\x1a\x08other-id".to_vec(),
-                                        "foreign-delete-accepted" => b"\x10\x02\x1a\x08other-id".to_vec(),
+                                        "refused-create-foreign-occupant" | "foreign-delete-completed" | "incarnation-foreign-delete-completed" => b"\x10\x01\x1a\x08other-id".to_vec(),
+                                        "foreign-delete-accepted" | "incarnation-foreign-delete-accepted" => b"\x10\x02\x1a\x08other-id".to_vec(),
                                         _ => b"\x10\x01\x1a\x09native-id".to_vec(),
                                     })
                                 }
@@ -2331,18 +3850,1203 @@ pub(crate) mod tests {
                 completion.expect("Gateway handler assertions");
             }
         });
-        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-            .unwrap()
-            .connect()
-            .await
+        CreateGatewayFixture {
+            peer,
+            calls,
+            address,
+            peer_client_principal,
+            delete_arrivals,
+            observation,
+            delete_reply,
+            readback,
+            exec_receipt,
+        }
+    }
+
+    /// Borrows an original claim at the SDK boundary; this is not a durable reservation fixture.
+    fn incarnation_rows(stopped: bool) -> [crate::openshell_address::IncarnationRow<'static>; 1] {
+        [crate::openshell_address::IncarnationRow {
+            scope: crate::openshell_address::ProviderScope {
+                gateway: "original-gateway",
+                workspace: "original-workspace",
+                host_epoch: "hepoch_019af584-1234-7abc-8123-456789abcdef",
+            },
+            incarnation: "sbxi_019af584-1234-7abc-8123-456789abcdef",
+            mapping_version: 1,
+            create_intent: "original-create",
+            native_id: stopped.then_some("native-id"),
+            attachment_generation: 7,
+            stopped,
+        }]
+    }
+
+    /// Reuses the existing decoder vector shape; this is not a reservation or a canonical Native write.
+    fn carry_original_record(tls: &ProviderTlsFixture) -> serde_json::Value {
+        serde_json::json!({
+            "schemaVersion":1, "sandboxRuntimeId":"sbxi_019af584-1234-7abc-8123-456789abcdef",
+            "runtimeTargetId":"original-target", "originHostEpochId":"hepoch_019af584-1234-7abc-8123-456789abcdef",
+            "storageRef":"wst_019af584-1111-7abc-8123-456789abcdef", "writerGeneration":7,
+            "providerGatewayRef":tls.gateway_ref, "providerWorkspace":"original-workspace",
+            "providerAddress":"nh-keplbp5c6sa3ohuf", "providerMappingVersion":1,
+            "createAttemptId":"attempt_019af584-2222-7abc-8123-456789abcdef", "createOperationId":"original-create",
+            "createPayloadDigest":format!("sha256:{}", "a".repeat(64)), "createPrincipalRef":tls.principal_ref,
+            "createDeadline":"2026-11-16T14:30:00Z", "providerRequestUuid":null, "providerNativeId":"native-id", "releaseProofRef":null,
+        })
+    }
+
+    /// The public Carry API checks the original then uses that namespace through Start, authorization and the live bridge.
+    #[test]
+    fn incarnation_carry_preserves_original_scope_and_native_identity() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let tls = ProviderTlsFixture::new();
+                    let record = carry_original_record(&tls);
+                    let original =
+                        crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+                    let receiver = tls
+                        .receiver("incarnation-carry", Some(record.clone()))
+                        .await;
+                    let mut client = tls.provider("changed-current-workspace");
+                    tls.connect(&mut client, &receiver).await.unwrap();
+                    assert_eq!(
+                        client
+                            .provider_readiness()
+                            .await
+                            .unwrap()
+                            .provider_workspace(),
+                        "changed-current-workspace"
+                    );
+                    let bootstrap = || super::WorkerBootstrapRequest {
+                        sandbox_id: "native-id".into(),
+                        request_id: "current-open-not-create".into(),
+                        sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                        sandbox_binding_ref: "fixture-sandbox-binding".into(),
+                    };
+                    let (outer, core) = tokio::io::duplex(64 * 1024);
+                    let core_peer = tokio::spawn(async move {
+                        let mut connection = h2::server::handshake(core).await.unwrap();
+                        let mut handlers = tokio::task::JoinSet::new();
+                        while let Some(Ok((request, mut respond))) = connection.accept().await {
+                            handlers.spawn(async move {
+                                assert_eq!(request.uri().path(), "/worker-control/harness/poll");
+                                assert_eq!(
+                                    request.headers()["x-openkit-sandbox-binding"],
+                                    "fixture-sandbox-binding"
+                                );
+                                let mut body = request.into_body();
+                                let mut bytes = Vec::new();
+                                while let Some(Ok(chunk)) = body.data().await {
+                                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                                    bytes.extend_from_slice(&chunk);
+                                }
+                                assert_eq!(
+                                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                                    serde_json::json!({"schemaVersion":2})
+                                );
+                                respond
+                                    .send_response(
+                                        http::Response::builder().status(204).body(()).unwrap(),
+                                        true,
+                                    )
+                                    .unwrap();
+                            });
+                        }
+                        while let Some(done) = handlers.join_next().await {
+                            done.unwrap();
+                        }
+                    });
+                    let (sender, connection) = h2::client::handshake(outer).await.unwrap();
+                    let outer_peer = tokio::spawn(connection);
+                    let projection = crate::nanocore_session::OuterRouteProjection::new();
+                    projection.bind("http://fixture-core", sender).await;
+                    let carried = timeout(
+                        Duration::from_secs(5),
+                        client.carry_incarnation(&original, bootstrap(), projection.clone()),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "checked Carry must complete; receiver methods: {:?}",
+                            receiver
+                                .calls
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(method, _)| method.clone())
+                                .collect::<Vec<_>>()
+                        )
+                    })
+                    .unwrap();
+                    let Present::Carried { bridge, monitor } = carried else {
+                        panic!("checked Carry must return a live carrier")
+                    };
+                    assert!(bridge.harness_ready() && monitor.is_live());
+                    assert_eq!(
+                        receiver
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(method, _)| method.as_str())
+                            .collect::<Vec<_>>(),
+                        [
+                            "Health",
+                            "GetSandbox",
+                            "ExecSandbox",
+                            "CreateSshSession",
+                            "ForwardTcp"
+                        ]
+                    );
+                    assert!(
+                        matches!(
+                            client
+                                .carry_incarnation(&original, bootstrap(), projection.clone())
+                                .await,
+                            Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                        ),
+                        "a repeated checked Carry cannot Start twice"
+                    );
+                    client.close_sandbox_bridge(bridge).await.unwrap();
+                    drop(monitor);
+                    assert!(
+                        matches!(
+                            client
+                                .carry_incarnation(&original, bootstrap(), projection)
+                                .await,
+                            Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                        ),
+                        "carrier close cannot reset physical Start admission"
+                    );
+                    assert_eq!(
+                        receiver
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(method, _)| method == "ExecSandbox")
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        receiver
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(method, _)| method == "ForwardTcp")
+                            .count(),
+                        1
+                    );
+                    receiver.peer.abort();
+                    core_peer.abort();
+                    outer_peer.abort();
+                })
+        });
+    }
+
+    /// Original native/epoch/Gateway identity is required before Start; a contradictory session receipt never opens ForwardTcp.
+    #[test]
+    fn incarnation_carry_refuses_foreign_or_missing_original_identity() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let tls = ProviderTlsFixture::new();
+                    for fault in [
+                        "foreign-native",
+                        "foreign-epoch",
+                        "unbound",
+                        "released",
+                        "bootstrap-id",
+                        "gateway",
+                        "session-native",
+                    ] {
+                        let mut record = carry_original_record(&tls);
+                        if fault == "unbound" {
+                            record["providerNativeId"] = serde_json::Value::Null;
+                        }
+                        if fault == "released" {
+                            record["releaseProofRef"] = "released-original".into();
+                        }
+                        if fault == "gateway" {
+                            record["providerGatewayRef"] = "another-gateway".into();
+                        }
+                        let original =
+                            crate::openshell_address::OriginalPlacement::from_record(&record)
+                                .unwrap();
+                        let case = if fault == "session-native" {
+                            "incarnation-carry-session-conflict"
+                        } else {
+                            "incarnation-carry"
+                        };
+                        let receiver = tls.receiver(case, Some(record.clone())).await;
+                        if fault == "foreign-native" {
+                            receiver.observe(GatewayObservation::ForeignNative);
+                        }
+                        if fault == "foreign-epoch" {
+                            receiver.observe(GatewayObservation::ForeignEpoch);
+                        }
+                        let mut client = tls.provider("changed-current-workspace");
+                        tls.connect(&mut client, &receiver).await.unwrap();
+                        let bootstrap = || super::WorkerBootstrapRequest {
+                            sandbox_id: if fault == "bootstrap-id" {
+                                "successor-native-id"
+                            } else {
+                                "native-id"
+                            }
+                            .into(),
+                            request_id: "current-open-not-create".into(),
+                            sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                            sandbox_binding_ref: "fixture-sandbox-binding".into(),
+                        };
+                        assert!(
+                            matches!(
+                                client
+                                    .carry_incarnation(
+                                        &original,
+                                        bootstrap(),
+                                        crate::nanocore_session::OuterRouteProjection::new()
+                                    )
+                                    .await,
+                                Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                            ),
+                            "{fault} must refuse rather than adopt a current/default object"
+                        );
+                        let expected = match fault {
+                            "foreign-native" | "foreign-epoch" => vec!["GetSandbox"],
+                            "session-native" => {
+                                vec!["GetSandbox", "ExecSandbox", "CreateSshSession"]
+                            }
+                            _ => vec![],
+                        };
+                        assert_eq!(
+                            receiver
+                                .calls
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(method, _)| method.clone())
+                                .collect::<Vec<_>>(),
+                            expected,
+                            "{fault}: refused scope must not dispatch later stages"
+                        );
+                        if fault == "session-native" {
+                            assert!(
+                                client
+                                    .carry_incarnation(
+                                        &original,
+                                        bootstrap(),
+                                        crate::nanocore_session::OuterRouteProjection::new()
+                                    )
+                                    .await
+                                    .is_err()
+                            );
+                            assert_eq!(
+                                receiver
+                                    .calls
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|(method, _)| method == "ExecSandbox")
+                                    .count(),
+                                1,
+                                "failed bridge establishment cannot reset physical Start admission"
+                            );
+                        }
+                        receiver.peer.abort();
+                    }
+                })
+        });
+    }
+
+    /// Losing the public Carry caller while Start is held cannot create another Start or bridge.
+    #[test]
+    fn incarnation_carry_caller_loss_keeps_original_start_admission() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let tls = ProviderTlsFixture::new();
+            let record = carry_original_record(&tls);
+            let original = crate::openshell_address::OriginalPlacement::from_record(&record).unwrap();
+            let receiver = tls.receiver("incarnation-carry-start-held", Some(record.clone())).await;
+            let mut client = tls.provider("changed-current-workspace");
+            tls.connect(&mut client, &receiver).await.unwrap();
+            let bootstrap = || super::WorkerBootstrapRequest { sandbox_id:"native-id".into(), request_id:"current-open".into(), sandbox_integration_binding_ref:"fixture-integration-binding".into(), sandbox_binding_ref:"fixture-sandbox-binding".into() };
+            let mut first = Box::pin(client.carry_incarnation(&original, bootstrap(), crate::nanocore_session::OuterRouteProjection::new()));
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! { result = &mut first => panic!("held Start must not complete: {:?}", result.err()), () = tokio::task::yield_now() => {} }
+                    if receiver.calls.lock().unwrap().iter().any(|(method, _)| method == "ExecSandbox") { break; }
+                }
+            }).await.unwrap();
+            drop(first);
+            assert!(matches!(client.carry_incarnation(&original, bootstrap(), crate::nanocore_session::OuterRouteProjection::new()).await, Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))));
+            assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect::<Vec<_>>(), ["GetSandbox", "ExecSandbox", "GetSandbox"]);
+            receiver.peer.abort();
+        })
+        });
+    }
+
+    /// The public recipient preserves null/nonzero UUIDs and rejects changed or invalid original UUIDs before contact.
+    #[tokio::test]
+    async fn incarnation_create_preserves_original_nullable_request_uuid() {
+        for original_uuid in [None, Some("12345678-1234-4234-ABCD-123456789ABC")] {
+            let (sdk, receiver) = create_gateway_fixture("incarnation-owned").await;
+            let mut client = NanoHostOpenShellClient::new("original-route".into(), PathBuf::new());
+            client.bind_provider_gateway("original-gateway").unwrap();
+            client.fixture_client(sdk);
+            let mut rows = incarnation_rows(false);
+            let bound = crate::openshell_address::BoundAddress::from_rows(
+                rows[0].scope,
+                &mut rows,
+                "sbxi_019af584-1234-7abc-8123-456789abcdef",
+            )
             .unwrap();
-        (
-            openshell_sdk::OpenShellClient::from_parts(
-                channel,
-                openshell_sdk::EdgeAuthInterceptor::noop(),
-            ),
-            CreateGatewayFixture { peer, calls },
-        )
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let create = |uuid: Option<&'static str>| {
+                client.create_incarnation(
+                    &bound,
+                    "original-create",
+                    openshell_sdk::SandboxSpec {
+                        image: Some("fixture-image".into()),
+                        ..Default::default()
+                    },
+                    SandboxPolicy::default(),
+                    &[],
+                    deadline,
+                    uuid,
+                )
+            };
+            assert_eq!(create(original_uuid).await.unwrap().id, "native-id");
+            {
+                let calls = receiver.calls.lock().unwrap();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .map(|(method, _)| method.as_str())
+                        .collect::<Vec<_>>(),
+                    ["CreateSandbox", "GetSandbox"]
+                );
+                let seen = fixture_proto_values(&calls[0].1[5..], 0x42);
+                assert_eq!(
+                    seen,
+                    original_uuid
+                        .map(|uuid| vec![uuid.as_bytes()])
+                        .unwrap_or_default(),
+                    "the SDK must receive the exact original nullable UUID, not an operation-derived value"
+                );
+            }
+            create(original_uuid).await.unwrap();
+            let before = receiver.calls.lock().unwrap().len();
+            let replacement = if original_uuid.is_some() {
+                None
+            } else {
+                Some("12345678-1234-4234-abcd-123456789abc")
+            };
+            assert_eq!(
+                create(replacement).await.map(|sandbox| sandbox.id),
+                Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch)),
+                "redelivery cannot replace the first nullable UUID"
+            );
+            for invalid in [
+                "",
+                "00000000-0000-0000-0000-000000000000",
+                "not-a-uuid",
+                "1234567812344234abcd123456789abc",
+            ] {
+                assert_eq!(
+                    create(Some(invalid)).await.map(|sandbox| sandbox.id),
+                    Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                );
+            }
+            assert_eq!(
+                receiver.calls.lock().unwrap().len(),
+                before,
+                "changed/invalid UUIDs must not reach Get or Create"
+            );
+            assert_eq!(
+                receiver
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(method, _)| method == "CreateSandbox")
+                    .count(),
+                1
+            );
+            receiver.peer.abort();
+        }
+    }
+
+    /// Create must retain the original physical mapping, full labels, and actual workspace selector.
+    #[test]
+    fn incarnation_create_sends_original_scope_mapping_and_full_labels() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (sdk, receiver) = create_gateway_fixture("incarnation-owned").await;
+                    let mut client = super::NanoHostOpenShellClient::new(
+                        "original-route".into(),
+                        PathBuf::new(),
+                    );
+                    client.bind_provider_gateway("original-gateway").unwrap();
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(false);
+                    let bound = crate::openshell_address::BoundAddress::from_rows(
+                        rows[0].scope,
+                        &mut rows,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    let result = client
+                        .create_incarnation(
+                            &bound,
+                            "original-create",
+                            openshell_sdk::SandboxSpec {
+                                image: Some("fixture-image".into()),
+                                ..Default::default()
+                            },
+                            SandboxPolicy::default(),
+                            &[],
+                            tokio::time::Instant::now() + Duration::from_secs(5),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(result.id, "native-id");
+                    assert_eq!(result.workspace, "original-workspace");
+                    assert_eq!(result.name, "nh-keplbp5c6sa3ohuf");
+                    {
+                        let calls = receiver.calls.lock().unwrap();
+                        assert_eq!(
+                            calls
+                                .iter()
+                                .map(|(method, _)| method.as_str())
+                                .collect::<Vec<_>>(),
+                            ["CreateSandbox", "GetSandbox"]
+                        );
+                        let create = &calls[0].1[5..];
+                        assert_eq!(
+                            fixture_proto_values(create, 0x3a),
+                            [fixture_proto_field(0x0a, b"original-workspace").as_slice()]
+                        );
+                    }
+                    receiver.peer.abort();
+                    let _ = receiver.peer.await;
+                });
+        });
+    }
+
+    /// A rejected complete inventory cannot latch a page's native ID and change the next exact read.
+    #[test]
+    fn incarnation_rejected_inventory_keeps_native_evidence_order_independent() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                for case in ["incarnation-rejected-inventory-original-first", "incarnation-rejected-inventory-foreign-first"] {
+                    let (sdk, receiver) = create_gateway_fixture(case).await;
+                    let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.bind_provider_gateway("original-gateway").unwrap();
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(false);
+                    let scope = rows[0].scope;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                    let spec = || openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() };
+                    {
+                        let bound = crate::openshell_address::BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                        let mut first = Box::pin(client.create_incarnation(&bound, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None));
+                        timeout(Duration::from_secs(5), async {
+                            loop {
+                                tokio::select! { _ = &mut first => panic!("Create reply must remain held"), () = tokio::task::yield_now() => {} }
+                                if !receiver.calls.lock().unwrap().is_empty() { break; }
+                            }
+                        }).await.unwrap();
+                    }
+                    assert_eq!(client.inventory_incarnations(scope, &rows, 1).await.map(|inventory| inventory.observed.len()), Err(crate::openshell_address::AddressError::Conflict));
+                    assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["CreateSandbox", "ListSandboxes", "ListSandboxes"], "both rejected pages must reach the real SDK before validation");
+                    {
+                        let bound = crate::openshell_address::BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                        let observed = client.inspect_incarnation(&bound).await;
+                        assert_eq!(observed.map(|item| item.map(|sandbox| sandbox.id)), Ok(Some("native-id".into())), "{case}: rejected page order must not poison the subsequent original exact Get");
+                        assert_eq!(client.create_incarnation(&bound, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.unwrap().id, "native-id");
+                    }
+                    receiver.observe(GatewayObservation::Original);
+                    let valid = client.inventory_incarnations(scope, &rows, 1).await.unwrap();
+                    assert_eq!(valid.observed.len(), 1, "complete valid inventory must still work on the same SDK route");
+                    assert!(matches!(valid.absence, crate::environment_provider::AbsenceProof::EpochRenewalOnly));
+                    assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "ListSandboxes").count(), 4);
+                    receiver.observe(GatewayObservation::ForeignNative);
+                    assert_eq!(client.inventory_incarnations(scope, &rows, 1).await.map(|inventory| inventory.observed.len()), Err(crate::openshell_address::AddressError::Conflict), "complete inventory must still reject a replacement for already matched first-ID evidence on an unbound row");
+                    receiver.observe(GatewayObservation::Original);
+                    let bound = crate::openshell_address::BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                    assert_eq!(client.inspect_incarnation(&bound).await.unwrap().unwrap().id, "native-id");
+                    assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "CreateSandbox").count(), 1);
+                    assert!(!receiver.calls.lock().unwrap().iter().any(|(method, _)| method == "DeleteSandbox"));
+                    receiver.peer.abort(); let _ = receiver.peer.await;
+                }
+            });
+        });
+    }
+
+    /// Two known unequal native IDs conflict locally, even when the original Gateway reports a miss.
+    #[test]
+    fn incarnation_create_known_native_id_conflict_precedes_gateway_contact() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let (sdk, receiver) = create_gateway_fixture("incarnation-create-held").await;
+                let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                client.bind_provider_gateway("original-gateway").unwrap();
+                client.fixture_client(sdk);
+                let mut rows = incarnation_rows(false);
+                let unbound = crate::openshell_address::BoundAddress::from_rows(rows[0].scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                let spec = || openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() };
+                let mut first = Box::pin(client.create_incarnation(&unbound, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None));
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! { _ = &mut first => panic!("Create reply must remain held"), () = tokio::task::yield_now() => {} }
+                        if !receiver.calls.lock().unwrap().is_empty() { break; }
+                    }
+                }).await.unwrap();
+                drop(first);
+                receiver.observe(GatewayObservation::Original);
+                assert_eq!(client.inspect_incarnation(&unbound).await.unwrap().unwrap().id, "native-id", "the client must first remember matched SDK evidence, not a test-injected cache entry");
+                let mut known_rows = incarnation_rows(false);
+                known_rows[0].native_id = Some("native-id");
+                let known = crate::openshell_address::BoundAddress::from_rows(known_rows[0].scope, &mut known_rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                assert_eq!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.unwrap().id, "native-id");
+                assert_eq!(client.create_incarnation(&unbound, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.unwrap().id, "native-id", "an unbound original view is not a known contradictory ID");
+                receiver.observe(GatewayObservation::Missing);
+                let before_miss = receiver.calls.lock().unwrap().len();
+                assert!(matches!(client.create_incarnation(&known, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await, Err(LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_)))));
+                assert_eq!(receiver.calls.lock().unwrap().len(), before_miss + 1, "a non-conflicting miss must still perform its exact read");
+                let mut foreign_rows = incarnation_rows(false);
+                foreign_rows[0].native_id = Some("foreign-id");
+                let foreign = crate::openshell_address::BoundAddress::from_rows(foreign_rows[0].scope, &mut foreign_rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                for visibility in [GatewayObservation::Missing, GatewayObservation::Original] {
+                    receiver.observe(visibility);
+                    let before = receiver.calls.lock().unwrap().len();
+                    assert_eq!(client.create_incarnation(&foreign, "original-create", spec(), SandboxPolicy::default(), &[], deadline, None).await.map(|observed| observed.id), Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch)), "two known unequal IDs must not be masked by a miss");
+                    assert_eq!(receiver.calls.lock().unwrap().len(), before, "a known native-ID contradiction must refuse before any SDK contact");
+                }
+                assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "CreateSandbox").count(), 1);
+                receiver.peer.abort(); let _ = receiver.peer.await;
+            });
+        });
+    }
+
+    /// An expired first Create call cannot acquire a new dispatch window on redelivery.
+    #[test]
+    fn incarnation_preexpired_create_cannot_renew_on_redelivery() {
+        check_preexpired_mutation_deadline(false);
+    }
+
+    /// An expired first Delete call cannot acquire a new dispatch window on redelivery.
+    #[test]
+    fn incarnation_preexpired_delete_cannot_renew_on_redelivery() {
+        check_preexpired_mutation_deadline(true);
+    }
+
+    /// Checks the admitted SDK boundary with a separate in-time transport control for each mutation.
+    fn check_preexpired_mutation_deadline(delete: bool) {
+        on_create_fixture_stack(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                for expired in [true, false] {
+                    let (sdk, receiver) = create_gateway_fixture("incarnation-owned").await;
+                    let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.bind_provider_gateway("original-gateway").unwrap();
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(delete);
+                    let bound = crate::openshell_address::BoundAddress::from_rows(rows[0].scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                    let mutate = async |deadline| {
+                        if delete {
+                            client.delete_incarnation(&bound, "native-id", 7, deadline).await.map(|proof| {
+                                assert_eq!(proof, crate::environment_provider::Absent::AwaitingPhysicalProof);
+                            }).map_err(|error| assert_eq!(error, crate::openshell_address::AddressError::Unknown))
+                        } else {
+                            client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], deadline, None).await.map(|observed| { assert_eq!(observed.id, "native-id"); }).map_err(|error| {
+                                assert!(matches!(error, LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_))));
+                            })
+                        }
+                    };
+                    let now = tokio::time::Instant::now();
+                    let result = mutate(if expired { now } else { now + Duration::from_secs(120) }).await;
+                    if expired {
+                        assert_eq!(result, Err(()));
+                        assert!(receiver.calls.lock().unwrap().is_empty(), "a pre-expired first call must send no SDK RPC");
+                        assert_eq!(mutate(tokio::time::Instant::now() + Duration::from_secs(120)).await, Err(()), "delete={delete}: a later deadline cannot reopen the first expired window");
+                        assert!(receiver.calls.lock().unwrap().is_empty(), "expired redelivery must send neither mutation nor inspection");
+                    } else {
+                        assert_eq!(result, Ok(()), "the same SDK route and original tuple must work within their first window");
+                        let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+                        assert_eq!(methods, if delete { vec!["GetSandbox", "DeleteSandbox", "GetSandbox"] } else { vec!["CreateSandbox", "GetSandbox"] });
+                    }
+                    receiver.peer.abort(); let _ = receiver.peer.await;
+                }
+            });
+        });
+    }
+
+    /// Initial Create readiness cannot be published after its accepted deadline.
+    #[test]
+    fn incarnation_create_deadline_initial_publication() {
+        check_create_result_deadline(false);
+    }
+
+    /// Read-only redelivery cannot publish late readiness or renew the first deadline.
+    #[test]
+    fn incarnation_create_deadline_redelivery_publication() {
+        check_create_result_deadline(true);
+    }
+
+    /// Parks only the subject future while the real SDK receives Ready and the original timer expires.
+    fn check_create_result_deadline(redelivery: bool) {
+        on_create_fixture_stack(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                for late in [false, true] {
+                    let (sdk, receiver) = create_gateway_fixture("incarnation-create-deadline").await;
+                    let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.bind_provider_gateway("original-gateway").unwrap();
+                    client.fixture_client(sdk);
+                    // This borrows the SDK-boundary claim vector, not a durable Native reservation.
+                    let mut rows = incarnation_rows(false);
+                    let bound = crate::openshell_address::BoundAddress::from_rows(rows[0].scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                    let create = |limit| client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec { image: Some("fixture-image".into()), ..Default::default() }, SandboxPolicy::default(), &[], limit, None);
+                    if redelivery { assert_eq!(create(deadline).await.unwrap().id, "native-id"); }
+                    receiver.hold_readback();
+                    // A duplicate's later requested limit must still be capped by the first admission.
+                    let mut publication = Box::pin(create(if redelivery { deadline + Duration::from_secs(600) } else { deadline }));
+                    timeout(Duration::from_secs(5), async {
+                        loop {
+                            tokio::select! {
+                                _ = &mut publication => panic!("the exact Ready Get must remain held"),
+                                () = tokio::task::yield_now() => {}
+                            }
+                            if receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "GetSandbox").count() == if redelivery { 2 } else { 1 } { break; }
+                        }
+                    }).await.unwrap();
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(if late { 121 } else { 1 })).await;
+                    receiver.release_readback();
+                    // Drain the same live H2 route without polling publication. Yield keeps paused time
+                    // from auto-advancing while I/O arrives in the in-time control.
+                    let mut live = Box::pin(client.inspect_incarnation(&bound));
+                    let control = loop {
+                        tokio::select! {
+                            result = &mut live => break result.unwrap().unwrap(),
+                            () = tokio::task::yield_now() => {}
+                        }
+                    };
+                    assert_eq!(control.phase, SandboxPhase::Ready);
+                    assert_eq!(tokio::time::Instant::now() >= deadline, late);
+                    let result = publication.await.map(|observed| observed.id);
+                    if late {
+                        assert!(matches!(result, Err(LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_)))), "redelivery={redelivery}: late Ready must leave Create uncertain");
+                    } else {
+                        assert_eq!(result, Ok("native-id".into()), "redelivery={redelivery}: in-time Ready must settle Create");
+                    }
+                    let before_retry = receiver.calls.lock().unwrap().len();
+                    tokio::time::advance(Duration::from_secs(121)).await;
+                    assert!(matches!(create(tokio::time::Instant::now() + Duration::from_secs(120)).await, Err(LifecycleEffectError::Epoch(EpochFault::CreateOutcomeUncertain(_)))));
+                    assert_eq!(receiver.calls.lock().unwrap().len(), before_retry, "Unknown must retain the original admission, not renew its deadline or resend Create");
+                    let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+                    let expected = if redelivery { vec!["CreateSandbox", "GetSandbox", "GetSandbox", "GetSandbox"] } else { vec!["CreateSandbox", "GetSandbox", "GetSandbox"] };
+                    assert_eq!(methods, expected, "one original Create, exact Gets only, and no compensating Delete");
+                    tokio::time::resume();
+                    receiver.peer.abort(); let _ = receiver.peer.await;
+                }
+            });
+        });
+    }
+
+    /// Generic Delete must prove absence in the workspace used for the mutation.
+    #[test]
+    fn generic_delete_rechecks_absence_in_original_workspace() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (sdk, receiver) =
+                        create_gateway_fixture("incarnation-generic-delete").await;
+                    let mut client =
+                        super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.fixture_client(sdk);
+                    let name = "nh-keplbp5c6sa3ohuf";
+                    let timeout = Duration::from_secs(5);
+                    assert_eq!(
+                        client
+                            .delete_sandbox("original-workspace", name, Some("native-id"), timeout)
+                            .await,
+                        Ok(())
+                    );
+                    {
+                        let calls = receiver.calls.lock().unwrap();
+                        let methods: Vec<_> =
+                            calls.iter().map(|(method, _)| method.as_str()).collect();
+                        assert_eq!(methods, ["DeleteSandbox", "GetSandbox"]);
+                    }
+                    assert_eq!(
+                        client
+                            .delete_sandbox("", name, Some("native-id"), timeout)
+                            .await,
+                        Err(EpochFault::DeleteOutcomeUncertain)
+                    );
+                    receiver.peer.abort();
+                    let _ = receiver.peer.await;
+                });
+        });
+    }
+
+    /// A reused address is not physical identity; each SDK native ID gets exactly one Start.
+    #[test]
+    fn carrier_reused_name_starts_each_physical_sandbox_once() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let (sdk, receiver) = create_gateway_fixture("same-name-recreate").await;
+                let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                client.fixture_client(sdk);
+                let spec = || openshell_sdk::SandboxSpec { name: Some("sandbox-one".into()), image: Some("fixture-image".into()), ..Default::default() };
+                let bootstrap = |id: &str, request: &str| super::WorkerBootstrapRequest {
+                    sandbox_id: id.into(), request_id: request.into(),
+                    sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                    sandbox_binding_ref: "fixture-sandbox-binding".into(),
+                };
+                let first = client.create_sandbox(spec(), SandboxPolicy::default(), "first-create", &[]).await.unwrap();
+                let first_monitor = client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "first-start"), &first.name, "default").await.unwrap();
+                assert!(first_monitor.is_live());
+                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "duplicate-start"), &first.name, "default").await, Err(EpochFault::IdentityMismatch)));
+                client.delete_sandbox("default", &first.name, Some(&first.id), Duration::from_secs(5)).await.unwrap();
+                assert_eq!(receiver.calls.lock().unwrap().iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["CreateSandbox", "GetSandbox", "ExecSandbox", "DeleteSandbox", "GetSandbox"], "Delete acknowledgement must be followed by the independent exact Get");
+                first_monitor.discard_after_sandbox_deletion();
+                let before_old = receiver.calls.lock().unwrap().len();
+                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&first.id, "old-object-after-delete"), &first.name, "default").await, Err(EpochFault::IdentityMismatch)), "deletion or monitor cleanup cannot reset the old object's Start admission");
+                assert_eq!(receiver.calls.lock().unwrap().len(), before_old);
+                let second = client.create_sandbox(spec(), SandboxPolicy::default(), "second-create", &[]).await.unwrap();
+                assert_eq!(second.name, first.name);
+                assert_ne!(second.id, first.id);
+                let second_monitor = client.exec_sandbox_worker_bootstrap(bootstrap(&second.id, "second-start"), &second.name, "default").await;
+                assert!(second_monitor.is_ok(), "a new physical Sandbox must get its first Start even when its name is reused");
+                let second_monitor = second_monitor.unwrap();
+                assert!(second_monitor.is_live());
+                assert!(matches!(client.exec_sandbox_worker_bootstrap(bootstrap(&second.id, "second-duplicate"), &second.name, "default").await, Err(EpochFault::IdentityMismatch)));
+                let methods: Vec<_> = receiver.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+                assert_eq!(methods, ["CreateSandbox", "GetSandbox", "ExecSandbox", "DeleteSandbox", "GetSandbox", "CreateSandbox", "GetSandbox", "ExecSandbox"]);
+                drop(second_monitor);
+                receiver.peer.abort(); let _ = receiver.peer.await;
+            });
+        });
+    }
+
+    /// A received but unconfirmed fixed Start is never a new Start grant on duplicate delivery.
+    #[test]
+    fn incarnation_duplicate_carrier_open_starts_shim_once_while_reply_is_held() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                use crate::environment_provider::{EnvironmentProvider, KeepPresent, LifecycleEffectError};
+                let (sdk, receiver) = create_gateway_fixture("incarnation-shim-start-held").await;
+                let mut client = super::NanoHostOpenShellClient::new("original-route".into(), PathBuf::new());
+                client.bind_provider_gateway("original-gateway").unwrap();
+                client.fixture_client(sdk);
+                let order = || KeepPresent::Carry((
+                    "nh-keplbp5c6sa3ohuf".to_owned(),
+                    super::WorkerBootstrapRequest {
+                        sandbox_id: "sbxi_019af584-1234-7abc-8123-456789abcdef".into(),
+                        request_id: "original-open".into(),
+                        sandbox_integration_binding_ref: "fixture-integration-binding".into(),
+                        sandbox_binding_ref: "fixture-sandbox-binding".into(),
+                    },
+                    crate::nanocore_session::OuterRouteProjection::new(),
+                    "default".to_owned(),
+                ));
+                let mut first = Box::pin(client.keep_present("original-open", order()));
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! {
+                            _ = &mut first => panic!("the receiver must hold the first Start reply"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                        if !receiver.calls.lock().unwrap().is_empty() { break; }
+                    }
+                }).await.expect("first fixed Start must reach the actual SDK receiver");
+                let mut duplicate = Box::pin(client.keep_present("original-open", order()));
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! {
+                            result = &mut duplicate => {
+                                assert!(matches!(result, Err(LifecycleEffectError::Epoch(super::EpochFault::IdentityMismatch))));
+                                break;
+                            },
+                            () = tokio::task::yield_now() => {}
+                        }
+                        assert_eq!(receiver.calls.lock().unwrap().iter().filter(|(method, _)| method == "ExecSandbox").count(), 1, "received-but-unconfirmed Start must not be sent twice");
+                    }
+                }).await.expect("duplicate Start must refuse without waiting for the original reply");
+                drop(first);
+                // Losing the caller's original future cannot turn unknown into new Start authority.
+                assert!(matches!(client.keep_present("original-open", order()).await, Err(LifecycleEffectError::Epoch(super::EpochFault::IdentityMismatch))));
+                {
+                    let calls = receiver.calls.lock().unwrap();
+                    assert_eq!(calls.iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["ExecSandbox"]);
+                    let command = fixture_proto_values(&calls[0].1[5..], 0x12);
+                    assert_eq!(command, [b"/usr/local/bin/openkit-worker-shim".as_slice()]);
+                }
+                receiver.peer.abort();
+                let _ = receiver.peer.await;
+            });
+        });
+    }
+
+    /// A connected default route is not authority to inspect an original Gateway claim.
+    #[test]
+    fn incarnation_unbound_gateway_refuses_original_claim_before_contact() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::openshell_address::{AddressError, BoundAddress};
+                    let (sdk, fixture) = create_gateway_fixture("incarnation-owned").await;
+                    let mut client = super::NanoHostOpenShellClient::new(
+                        "changed-default-gateway".into(),
+                        PathBuf::new(),
+                    );
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(true);
+                    let bound = BoundAddress::from_rows(
+                        rows[0].scope,
+                        &mut rows,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        client.inspect_incarnation(&bound).await,
+                        Err(AddressError::Conflict)
+                    ));
+                    assert!(fixture.calls.lock().unwrap().is_empty());
+                    fixture.peer.abort();
+                    let _ = fixture.peer.await;
+                });
+        });
+    }
+
+    /// Every incarnation operation uses its bound original Gateway, never a changed default.
+    #[test]
+    fn incarnation_changed_gateway_refuses_all_operations_without_contact() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::openshell_address::{AddressError, BoundAddress};
+                    let (default_sdk, default_receiver) =
+                        create_gateway_fixture("incarnation-owned").await;
+                    let (original_sdk, original_receiver) =
+                        create_gateway_fixture("incarnation-owned").await;
+                    let mut changed = super::NanoHostOpenShellClient::new(
+                        "changed-default-route".into(),
+                        PathBuf::new(),
+                    );
+                    changed
+                        .bind_provider_gateway("changed-default-gateway")
+                        .unwrap();
+                    assert_eq!(
+                        changed.bind_provider_gateway("original-gateway"),
+                        Err(AddressError::Conflict)
+                    );
+                    changed.fixture_client(default_sdk);
+                    assert_eq!(
+                        changed.bind_provider_gateway("original-gateway"),
+                        Err(AddressError::Conflict)
+                    );
+                    let mut original = super::NanoHostOpenShellClient::new(
+                        "original-route".into(),
+                        PathBuf::new(),
+                    );
+                    original.bind_provider_gateway("original-gateway").unwrap();
+                    original.fixture_client(original_sdk);
+                    let mut held = incarnation_rows(true);
+                    let scope = held[0].scope;
+                    let bound = BoundAddress::from_rows(
+                        scope,
+                        &mut held,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        changed.inspect_incarnation(&bound).await,
+                        Err(AddressError::Conflict)
+                    ));
+                    let inventory_rows = incarnation_rows(true);
+                    assert!(matches!(
+                        changed
+                            .inventory_incarnations(scope, &inventory_rows, 1)
+                            .await,
+                        Err(AddressError::Conflict)
+                    ));
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    assert_eq!(
+                        changed
+                            .delete_incarnation(&bound, "native-id", 7, deadline)
+                            .await,
+                        Err(AddressError::Conflict)
+                    );
+                    let mut pending = incarnation_rows(false);
+                    let create = BoundAddress::from_rows(
+                        scope,
+                        &mut pending,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        changed
+                            .create_incarnation(
+                                &create,
+                                "original-create",
+                                openshell_sdk::SandboxSpec {
+                                    image: Some("fixture-image".into()),
+                                    ..Default::default()
+                                },
+                                SandboxPolicy::default(),
+                                &[],
+                                deadline,
+                                None
+                            )
+                            .await,
+                        Err(LifecycleEffectError::Epoch(EpochFault::IdentityMismatch))
+                    ));
+                    assert!(default_receiver.calls.lock().unwrap().is_empty());
+                    let observed = original.inspect_incarnation(&bound).await.unwrap().unwrap();
+                    assert_eq!(observed.id, "native-id");
+                    assert_eq!(
+                        original_receiver
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(method, _)| method.as_str())
+                            .collect::<Vec<_>>(),
+                        ["GetSandbox"]
+                    );
+                    default_receiver.peer.abort();
+                    original_receiver.peer.abort();
+                    let _ = default_receiver.peer.await;
+                    let _ = original_receiver.peer.await;
+                });
+        });
+    }
+
+    /// Exact cleanup must use the original scope and refuse foreign authenticated observations.
+    #[test]
+    fn incarnation_cleanup_uses_original_scope_and_refuses_foreign_lineage() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::environment_provider::Absent;
+                    use crate::openshell_address::{AddressError, BoundAddress};
+                    for case in [
+                        "incarnation-owned",
+                        "incarnation-foreign-epoch",
+                        "incarnation-foreign-native",
+                    ] {
+                        let (sdk, fixture) = create_gateway_fixture(case).await;
+                        let mut client =
+                            super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                        client.bind_provider_gateway("original-gateway").unwrap();
+                        client.fixture_client(sdk);
+                        let mut rows = incarnation_rows(true);
+                        let bound = BoundAddress::from_rows(
+                            rows[0].scope,
+                            &mut rows,
+                            "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                        )
+                        .unwrap();
+                        let result = client
+                            .delete_incarnation(
+                                &bound,
+                                "native-id",
+                                7,
+                                tokio::time::Instant::now() + Duration::from_secs(5),
+                            )
+                            .await;
+                        let methods: Vec<_> = fixture
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(method, _)| method.clone())
+                            .collect();
+                        if case == "incarnation-owned" {
+                            assert_eq!(result, Ok(Absent::AwaitingPhysicalProof));
+                            assert_eq!(methods, ["GetSandbox", "DeleteSandbox", "GetSandbox"]);
+                        } else {
+                            assert_eq!(result, Err(AddressError::Conflict), "{case}");
+                            assert_eq!(
+                                methods,
+                                ["GetSandbox"],
+                                "foreign lineage must never reach Delete"
+                            );
+                        }
+                        fixture.peer.abort();
+                        let _ = fixture.peer.await;
+                    }
+                });
+        });
+    }
+
+    /// A stale original generation must not contact the live native receiver.
+    #[test]
+    fn incarnation_cleanup_rejects_stale_generation_before_provider_contact() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::environment_provider::Absent;
+                    use crate::openshell_address::{AddressError, BoundAddress};
+                    let (sdk, fixture) = create_gateway_fixture("incarnation-owned").await;
+                    let mut client =
+                        super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                    client.bind_provider_gateway("original-gateway").unwrap();
+                    client.fixture_client(sdk);
+                    let mut rows = incarnation_rows(true);
+                    let bound = BoundAddress::from_rows(
+                        rows[0].scope,
+                        &mut rows,
+                        "sbxi_019af584-1234-7abc-8123-456789abcdef",
+                    )
+                    .unwrap();
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    assert_eq!(
+                        client
+                            .delete_incarnation(&bound, "native-id", 6, deadline)
+                            .await,
+                        Err(AddressError::Conflict)
+                    );
+                    assert!(fixture.calls.lock().unwrap().is_empty());
+                    // The same receiver must accept the exact original generation, not always refuse.
+                    assert_eq!(
+                        client
+                            .delete_incarnation(&bound, "native-id", 7, deadline)
+                            .await,
+                        Ok(Absent::AwaitingPhysicalProof)
+                    );
+                    assert_eq!(
+                        fixture
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(method, _)| method == "DeleteSandbox")
+                            .count(),
+                        1
+                    );
+                    fixture.peer.abort();
+                    let _ = fixture.peer.await;
+                });
+        });
+    }
+
+    /// Complete inventory must inspect later pages and validate the original reverse labels.
+    #[test]
+    fn incarnation_inventory_validates_later_pages_in_original_workspace() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::environment_provider::AbsenceProof;
+                    use crate::openshell_address::AddressError;
+                    for case in ["incarnation-owned", "incarnation-foreign-epoch"] {
+                        let (sdk, fixture) = create_gateway_fixture(case).await;
+                        let mut client =
+                            super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                        client.bind_provider_gateway("original-gateway").unwrap();
+                        client.fixture_client(sdk);
+                        let rows = incarnation_rows(true);
+                        let result = client.inventory_incarnations(rows[0].scope, &rows, 1).await;
+                        if case == "incarnation-owned" {
+                            let inventory = result.unwrap();
+                            assert_eq!(inventory.absence, AbsenceProof::EpochRenewalOnly);
+                            assert_eq!(inventory.observed.len(), 1);
+                            assert_eq!(inventory.observed[0].id, "native-id");
+                        } else {
+                            assert!(matches!(result, Err(AddressError::Conflict)));
+                        }
+                        let methods: Vec<_> = fixture
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(method, _)| method.clone())
+                            .collect();
+                        assert_eq!(methods, ["ListSandboxes", "ListSandboxes"]);
+                        fixture.peer.abort();
+                        let _ = fixture.peer.await;
+                    }
+                });
+        });
+    }
+
+    /// An unjoined accepted create can coexist with empty Get/List; neither proves absence.
+    #[test]
+    fn incarnation_empty_inventory_during_accepted_create_keeps_renewal_only() {
+        on_create_fixture_stack(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                use crate::environment_provider::AbsenceProof;
+                use crate::openshell_address::BoundAddress;
+                let (sdk, fixture) = create_gateway_fixture("incarnation-create-held").await;
+                let mut client = super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
+                client.bind_provider_gateway("original-gateway").unwrap();
+                client.fixture_client(sdk);
+                let mut rows = incarnation_rows(false);
+                let scope = rows[0].scope;
+                let bound = BoundAddress::from_rows(scope, &mut rows, "sbxi_019af584-1234-7abc-8123-456789abcdef").unwrap();
+                let create = client.create_incarnation(&bound, "original-create", openshell_sdk::SandboxSpec {
+                    image: Some("fixture-image".into()),
+                    ..Default::default()
+                }, SandboxPolicy::default(), &[], tokio::time::Instant::now() + Duration::from_secs(30), None);
+                tokio::pin!(create);
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! {
+                            result = &mut create => panic!("create must remain accepted and unjoined: {result:?}"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                        if fixture.calls.lock().unwrap().iter().any(|(method, _)| method == "CreateSandbox") {
+                            break;
+                        }
+                    }
+                }).await.expect("the actual Create RPC must reach the held receiver");
+                assert!(client.inspect_incarnation(&bound).await.unwrap().is_none());
+                // The owner view is borrowed by BoundAddress, not re-created as release authority.
+                let inventory_rows = incarnation_rows(false);
+                let inventory = client.inventory_incarnations(scope, &inventory_rows, 1).await.unwrap();
+                assert!(inventory.observed.is_empty());
+                assert_eq!(inventory.absence, AbsenceProof::EpochRenewalOnly);
+                let methods: Vec<_> = fixture.calls.lock().unwrap().iter().map(|(method, _)| method.clone()).collect();
+                assert_eq!(methods, ["CreateSandbox", "GetSandbox", "ListSandboxes"]);
+                fixture.peer.abort();
+                let _ = fixture.peer.await;
+            });
+        });
     }
 
     /// Both the ready deadline and failed absence proof use the production bounded cleanup path.
@@ -2524,6 +5228,7 @@ pub(crate) mod tests {
             source: PathBuf::from("/var/lib/openkit/nanohost-work/association/volumes/volume"),
             target: "/workspace".into(),
             credential: None,
+            verified_volume: None,
         }])
         .unwrap()
         .unwrap();
@@ -3331,7 +6036,7 @@ pub(crate) mod tests {
         assert!(!handler.contains("exec_sandbox_interactive_worker_bootstrap("));
         let open_bridge = handler
             .split_once(
-                "KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection)) => {",
+                "KeepPresent::Carry((sandbox_name, worker_bootstrap, route_projection, workspace)) => {",
             )
             .expect("closed carrier branch")
             .1

@@ -36,6 +36,7 @@ import {
   readExecutionJournalRoot,
 } from './runtime/execution-journal.js';
 import type { ExecutionStepRef } from './runtime/execution-step-journal.js';
+import { isNanoHostPhysicalEpoch } from './runtime/nanohost-physical-epoch.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import type { CoreDb } from './storage/db.js';
 import {
@@ -462,7 +463,7 @@ function readRefusalJournalFence(
     target.allocationRef !== bindingRef ||
     fence.control.physicalFenceRefs.length !== 1 ||
     !epoch ||
-    !/^[a-f0-9]{64}$/u.test(epoch) ||
+    !isNanoHostPhysicalEpoch(epoch) ||
     fence.control.authorityRefs.length !== 1 ||
     !sandboxRuntimeId ||
     sandboxRuntimeId.length > 512 ||

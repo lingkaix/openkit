@@ -103,6 +103,51 @@ it('joins current Core administrator authority to the redacted Native Token life
     kind: 'record',
     record: { tokenId: first, status: 'active' },
   });
+  const peerIdentity = 'transport-admin-peer';
+  const peerToken = testEntityId('nhtok', 'transport-admin-peer');
+  const registrations = () =>
+    owner.sqlite
+      .prepare(`SELECT identity_id, status FROM nanohost_integration_identities
+        WHERE deployment_id = ? ORDER BY identity_id`)
+      .all(deploymentId);
+  const before = registrations();
+  await expect(
+    publish({
+      kind: 'enroll',
+      actor,
+      record: { ...issuance(peerToken, 'e'), ownerNanoHostIdentityId: peerIdentity },
+    })
+  ).rejects.toThrow(
+    'NanoHost enrollment conflicts with an existing identity or deployment binding.'
+  );
+  expect(registrations()).toEqual(before);
+  expect(getNanoHostTransportTokenRecord(owner, peerToken)).toBeNull();
+
+  // The fresh schema can store both identities, but neither is authoritative in this profile.
+  owner.setup((sqlite) => {
+    sqlite
+      .prepare(`INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
+        VALUES (?, ?, 'active', ?)`)
+      .run(peerIdentity, deploymentId, now.toISOString());
+  });
+  expect(registrations()).toHaveLength(2);
+  expect(isNanoHostTransportIdentityActive(owner, identityId, deploymentId)).toBe(false);
+  expect(isNanoHostTransportIdentityActive(owner, peerIdentity, deploymentId)).toBe(false);
+  await expect(publish({ kind: 'issue', actor, record: issuance(issued, 'b') })).rejects.toThrow(
+    'exact active identity'
+  );
+  await expect(
+    publish({ kind: 'decommission', actor, identityId, deploymentId, now })
+  ).rejects.toThrow('exact active identity');
+  expect(getNanoHostTransportTokenRecord(owner, issued)).toBeNull();
+  expect(getNanoHostTransportTokenRecord(owner, first)).toMatchObject({ status: 'active' });
+  owner.setup((sqlite) => {
+    sqlite
+      .prepare('DELETE FROM nanohost_integration_identities WHERE identity_id = ?')
+      .run(peerIdentity);
+  });
+  expect(registrations()).toEqual(before);
+
   await expect(
     publish({
       kind: 'issue',

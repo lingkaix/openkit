@@ -9,6 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,7 @@ pub(crate) const IMAGE_SEED_COPY_FAILED: &str = "private Docker seed copy failed
 pub(crate) const IMAGE_SEED_EXTRACTION_FAILED: &str = "private Docker seed extraction failed";
 
 const METADATA_NAME: &str = "identity.json";
+const IDENTITY_UNAVAILABLE: &str = "persistent storage association identity unavailable";
 const MAX_TARGETS: usize = 32;
 const MAX_SEED_ENTRIES: u64 = 1_000_000;
 const MAX_SEED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -144,6 +146,56 @@ pub struct StorageMount {
     pub target: String,
     /// Closed memory-backed source proof; absent for retained volumes.
     pub credential: Option<crate::credential_carrier::CredentialMount>,
+    /// Process-local retained identity; absent only for separate credential mounts or readonly fixtures.
+    pub(crate) verified_volume: Option<VerifiedVolume>,
+}
+
+/// Live descriptors prevent inode reuse while local writers consume an attachment.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedVolume {
+    root: Arc<File>,
+    directory: Arc<File>,
+    identity: (u64, u64, u64, u64),
+}
+
+impl PartialEq for VerifiedVolume {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+impl Eq for VerifiedVolume {}
+
+impl VerifiedVolume {
+    /// Retains the checked attachment handles; never reconstructs them from a later pathname.
+    fn capture(root: Arc<File>, directory: File) -> io::Result<Self> {
+        let owner = root.metadata()?;
+        let target = directory.metadata()?;
+        Ok(Self {
+            root,
+            directory: Arc::new(directory),
+            identity: (owner.dev(), owner.ino(), target.dev(), target.ino()),
+        })
+    }
+
+    /// Checks the actual opened writer directory, then returns that same descriptor for all writes.
+    fn open_for_write(&self, source: &Path, owner: &File) -> io::Result<File> {
+        let expected_owner = self.root.metadata()?;
+        let actual_owner = owner.metadata()?;
+        if (expected_owner.dev(), expected_owner.ino()) != (actual_owner.dev(), actual_owner.ino())
+        {
+            return Err(io::Error::other("retained store identity mismatch"));
+        }
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(source)?;
+        let expected = self.directory.metadata()?;
+        let actual = directory.metadata()?;
+        if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+            return Err(io::Error::other("retained target identity mismatch"));
+        }
+        Ok(directory)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,11 +251,121 @@ pub fn valid_collection_identity(storage_ref: &str, scope_digest: &str, sandbox_
         && !sandbox_id.chars().any(char::is_control)
 }
 
+/// Authority established by the caller's C1 first-delivery and original-epoch checks.
+///
+/// An uncertain duplicate must use ExistingOnly; generation or request equality is not authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageAttachAdmission {
+    ExistingOnly,
+    AuthorizedFirstCreate,
+}
+
+/// Bounded pre-mutation refusals; these contain no paths or request material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageAttachRefusal {
+    Busy,
+    LookupUnavailable,
+    PurgePending,
+    OriginalAssociationMissing,
+    ExistingIdentityUnavailable,
+}
+
+/// Separates pre-mutation refusal from a bounded failure in admitted storage work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageAttachError {
+    Refused(StorageAttachRefusal),
+    Storage(&'static str),
+}
+
+impl StorageAttachError {
+    /// Returns only a fixed diagnostic; the request-local wire failure remains A2-owned.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Refused(StorageAttachRefusal::Busy) => "persistent storage busy",
+            Self::Refused(StorageAttachRefusal::LookupUnavailable) => {
+                "persistent storage lookup unavailable"
+            }
+            Self::Refused(StorageAttachRefusal::PurgePending) => {
+                "persistent storage purge outcome unknown"
+            }
+            Self::Refused(StorageAttachRefusal::OriginalAssociationMissing) => {
+                "persistent storage original association missing"
+            }
+            Self::Refused(StorageAttachRefusal::ExistingIdentityUnavailable) => {
+                "persistent storage existing identity unavailable"
+            }
+            Self::Storage(message) => message,
+        }
+    }
+}
+
+impl From<&'static str> for StorageAttachError {
+    fn from(message: &'static str) -> Self {
+        Self::Storage(message)
+    }
+}
+
+/// The two fixed leaves consulted before attachment can mutate retained storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachLookup {
+    PurgeMarker,
+    Association,
+}
+
+/// Test-only barriers for replacing the public store path during an attachment.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachSwapPoint {
+    AfterLookups,
+    AssociationCreated,
+    SeedStaged,
+    BeforeMountReturn,
+    CollectionPurge,
+    ReleaseBeforeWrite,
+    PurgeBeforeRename,
+    PurgeBeforeRemove,
+}
+
+/// Test-only receiver faults and effect counts; no retained state or production authority.
+#[cfg(test)]
+#[derive(Default)]
+struct AttachFixture {
+    association_creates: std::sync::atomic::AtomicUsize,
+    seeds: std::sync::atomic::AtomicUsize,
+    seed_archive: Option<Vec<u8>>,
+    lookup_error: Option<(AttachLookup, i32)>,
+    metadata_read_error_after_successes: std::sync::Mutex<Option<usize>>,
+    metadata_write_error_after_successes: std::sync::Mutex<Option<usize>>,
+    release_directory_sync_error: std::sync::atomic::AtomicBool,
+    root_swap: Option<(AttachSwapPoint, PathBuf, PathBuf)>,
+    leaf_swap: Option<(AttachSwapPoint, PathBuf, PathBuf, PathBuf)>,
+    tomb_collision: Option<PathBuf>,
+    swapped: std::sync::atomic::AtomicBool,
+    initialization_error: bool,
+    seed_spawn_error: bool,
+}
+
+/// Disk facts that decide whether one opened association can be released.
+enum AssociationInspection {
+    Record(StorageMetadata),
+    Unpublished,
+    VolumesMissing(StorageMetadata),
+}
+
 /// Host-local retained-volume owner bound to one private Docker epoch socket.
 pub struct PersistentVolumeStore {
     root: PathBuf,
     docker_socket: PathBuf,
     owner_uid: u32,
+    /// The original store for this owner; a later pathname replacement cannot redefine it.
+    verified_root: Arc<File>,
+    /// Live leaf identities, keyed by the canonical ref hash, retained until purge or owner drop.
+    verified_associations: BTreeMap<String, Arc<File>>,
+    #[cfg(test)]
+    attach_fixture: AttachFixture,
+    /// Runs in a fixture at the last point before a retained write of this owner.
+    #[cfg(test)]
+    pub(crate) fixture_before_write: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl PersistentVolumeStore {
@@ -217,22 +379,78 @@ impl PersistentVolumeStore {
         docker_socket: PathBuf,
         owner_uid: u32,
     ) -> Result<Self, &'static str> {
-        if !root.exists() {
+        let _bootstrap_lock = if !root.exists() {
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(&root)
                 .map_err(|_| "persistent volume root unavailable")?;
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            let directory = lock_root_directory(&root).map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    "persistent storage busy"
+                } else {
+                    "persistent volume root unavailable"
+                }
+            })?;
+            if directory
+                .metadata()
+                .map_err(|_| "persistent volume root unavailable")?
+                .uid()
+                != owner_uid
+            {
+                return Err("persistent volume root identity invalid");
+            }
+            directory
+                .set_permissions(fs::Permissions::from_mode(0o700))
                 .map_err(|_| "persistent volume root unavailable")?;
-        }
-        verify_private_directory(&root, owner_uid)
-            .map_err(|_| "persistent volume root identity invalid")?;
+            Some(directory)
+        } else {
+            None
+        };
+        let verified_root = Arc::new(
+            Self::open_root_path(&root, owner_uid)
+                .map_err(|_| "persistent volume root identity invalid")?,
+        );
         Ok(Self {
             root,
             docker_socket,
             owner_uid,
+            verified_root,
+            verified_associations: BTreeMap::new(),
+            #[cfg(test)]
+            attach_fixture: AttachFixture::default(),
+            #[cfg(test)]
+            fixture_before_write: None,
         })
+    }
+
+    /// Supplies real handle identity to preexisting manual test fixtures, never production admission.
+    #[cfg(test)]
+    pub(crate) fn fixture_retained_mount(&self, source: &Path, target: &str) -> StorageMount {
+        let _root = self.open_attachment_root().expect("fixture original store");
+        assert!(source.starts_with(&self.root));
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(source)
+            .expect("fixture volume directory");
+        StorageMount {
+            source: source.to_path_buf(),
+            target: target.into(),
+            credential: None,
+            verified_volume: Some(
+                VerifiedVolume::capture(Arc::clone(&self.verified_root), directory)
+                    .expect("fixture directory identity"),
+            ),
+        }
+    }
+
+    /// Lets a fixture pause or observe at the last point before a retained write.
+    #[cfg(test)]
+    fn fixture_write_boundary(&self) {
+        if let Some(hook) = &self.fixture_before_write {
+            hook();
+        }
     }
 
     /// Resolves only the currently admitted association; never discovers or repairs storage.
@@ -271,19 +489,14 @@ impl PersistentVolumeStore {
             }
             Ok(())
         };
-        let path = CString::new(self.root.as_os_str().as_bytes()).map_err(|_| invalid)?;
-        let raw = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(invalid);
-        }
-        let root = unsafe { OwnedFd::from_raw_fd(raw) };
+        let root: OwnedFd = self.open_attachment_root().map_err(|_| invalid)?.into();
         private(&root)?;
-        if path_exists_nofollow(&self.purging_path(&command.storage_ref)) {
+        #[cfg(test)]
+        self.swap_attachment_root(AttachSwapPoint::CollectionPurge)?;
+        if self
+            .lookup_attachment_leaf(&root, &command.storage_ref, AttachLookup::PurgeMarker)
+            .map_err(|_| invalid)?
+        {
             return Err(invalid);
         }
         let association = open(
@@ -367,20 +580,67 @@ impl PersistentVolumeStore {
         sandbox_id: &str,
         request: &StorageAttachmentRequest,
         layout: &ImageStorageLayout,
-    ) -> Result<Vec<StorageMount>, &'static str> {
+        admission: StorageAttachAdmission,
+    ) -> Result<Vec<StorageMount>, StorageAttachError> {
         validate_attachment_request(sandbox_id, request, layout)?;
-        let association = self.association_path(&request.storage_ref);
-        if path_exists_nofollow(&self.purging_path(&request.storage_ref)) {
-            return Err("persistent storage purge outcome unknown");
-        }
-        let (mut metadata, existing_association) = if path_exists_nofollow(&association) {
-            (self.read_metadata(&association)?, true)
-        } else {
-            (
-                self.create_association(&association, request, layout)?,
-                false,
-            )
+        // This spelling is only an export/seed-name identity, never the work-path authority.
+        let public_association = self.association_path(&request.storage_ref);
+        // An open, verified parent makes ENOENT a missing leaf, not a missing store.
+        let root = self.lock_attachment_root().map_err(|error| {
+            StorageAttachError::Refused(if error.kind() == io::ErrorKind::WouldBlock {
+                StorageAttachRefusal::Busy
+            } else {
+                StorageAttachRefusal::LookupUnavailable
+            })
+        })?;
+        let lookup = |site| {
+            self.lookup_attachment_leaf(&root, &request.storage_ref, site)
+                .map_err(|_| StorageAttachError::Refused(StorageAttachRefusal::LookupUnavailable))
         };
+        if lookup(AttachLookup::PurgeMarker)? {
+            return Err(StorageAttachError::Refused(
+                StorageAttachRefusal::PurgePending,
+            ));
+        }
+        let association_exists = lookup(AttachLookup::Association)?;
+        #[cfg(test)]
+        self.swap_attachment_root(AttachSwapPoint::AfterLookups)?;
+        self.ensure_attachment_store(&root)?;
+        let root_path = Self::attachment_root_path(&root);
+        let key = component_key(&request.storage_ref);
+        let association = root_path.join(&key);
+        self.forget_unlinked_association(&key);
+        let (mut metadata, existing_association, approved) = if association_exists {
+            let (approved, metadata) =
+                self.remember_association(&key, &association).map_err(|_| {
+                    StorageAttachError::Refused(StorageAttachRefusal::ExistingIdentityUnavailable)
+                })?;
+            (metadata, true, approved)
+        } else {
+            if admission != StorageAttachAdmission::AuthorizedFirstCreate
+                || request.attachment_generation != 1
+            {
+                return Err(StorageAttachError::Refused(
+                    StorageAttachRefusal::OriginalAssociationMissing,
+                ));
+            }
+            if self.verified_associations.contains_key(&key) {
+                return Err(StorageAttachError::Refused(
+                    StorageAttachRefusal::OriginalAssociationMissing,
+                ));
+            }
+            let (metadata, approved) = self.create_association(&root, request, layout)?;
+            self.verified_associations
+                .insert(key.clone(), Arc::clone(&approved));
+            (metadata, false, approved)
+        };
+        // The trailing dot makes private-directory checks inspect the held directory, not the procfs link.
+        let association = Self::attachment_root_path(&approved).join(".");
+        if existing_association {
+            self.ensure_attachment_store(&root)?;
+        } else {
+            self.ensure_attachment_store_after_mutation(&root)?;
+        }
         if metadata.storage_ref != request.storage_ref
             || metadata.scope_digest != request.scope_digest
             || metadata.uid != layout.uid
@@ -399,16 +659,16 @@ impl PersistentVolumeStore {
                     || metadata.layout_digest != request.layout_digest
             })
         {
-            return Err("persistent storage identity conflict");
+            return Err("persistent storage identity conflict".into());
         }
-        let (available_bytes, _) = filesystem_capacity(&self.root)
+        let (available_bytes, _) = filesystem_capacity(&root_path)
             .map_err(|_| "persistent storage capacity unavailable")?;
         if available_bytes == 0 {
-            return Err("persistent storage capacity unavailable");
+            return Err("persistent storage capacity unavailable".into());
         }
         for target in &metadata.targets {
             if !target.initialized {
-                return Err("persistent storage initialization incomplete");
+                return Err("persistent storage initialization incomplete".into());
             }
             verify_volume_directory(
                 &self.volume_path(&association, &target.volume_ref),
@@ -424,7 +684,7 @@ impl PersistentVolumeStore {
                 .find(|stored| stored.target == binding.target)
             {
                 if stored.volume_ref != binding.volume_ref || !stored.initialized {
-                    return Err("persistent storage target identity conflict");
+                    return Err("persistent storage target identity conflict".into());
                 }
                 continue;
             }
@@ -433,7 +693,7 @@ impl PersistentVolumeStore {
                 .iter()
                 .any(|stored| stored.volume_ref == binding.volume_ref)
             {
-                return Err("persistent storage target identity conflict");
+                return Err("persistent storage target identity conflict".into());
             }
             metadata.state = "initializing".to_string();
             metadata.targets.push(StoredTarget {
@@ -446,8 +706,10 @@ impl PersistentVolumeStore {
                 .targets
                 .sort_by(|left, right| left.target.cmp(&right.target));
             self.write_metadata(&association, &metadata)?;
+            self.ensure_attachment_store_after_mutation(&root)?;
             self.seed_target(
                 &association,
+                &public_association,
                 &layout.digest,
                 binding,
                 layout.uid,
@@ -471,7 +733,7 @@ impl PersistentVolumeStore {
             .iter()
             .any(|target| !requested_targets.contains(target.as_str()))
         {
-            return Err("persistent storage required target missing");
+            return Err("persistent storage required target missing".into());
         }
         metadata.layout_digest = request.layout_digest.clone();
         metadata.attachment_generation = request.attachment_generation;
@@ -486,21 +748,51 @@ impl PersistentVolumeStore {
             generation: request.attachment_generation,
             sandbox_id: sandbox_id.to_string(),
         });
+        // Metadata publication can fail after its rename; release retries reread this fact.
         self.write_metadata(&association, &metadata)?;
-        request
+        #[cfg(test)]
+        self.swap_attachment_root(AttachSwapPoint::BeforeMountReturn)?;
+        self.ensure_attachment_store_after_mutation(&root)?;
+        let mounts = request
             .targets
             .iter()
             .map(|binding| {
-                let source = self.volume_path(&association, &binding.volume_ref);
-                verify_volume_directory(&source, layout.uid, layout.gid)
+                let pinned_source = self.volume_path(&association, &binding.volume_ref);
+                verify_volume_directory(&pinned_source, layout.uid, layout.gid)
                     .map_err(|_| "persistent storage target unavailable")?;
+                let source = self.volume_path(&public_association, &binding.volume_ref);
+                let directory = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&pinned_source)
+                    .map_err(|_| "persistent storage target unavailable")?;
+                let expected = directory
+                    .metadata()
+                    .map_err(|_| "persistent storage target unavailable")?;
+                if expected.uid() != layout.uid || expected.gid() != layout.gid {
+                    return Err("persistent storage target unavailable".into());
+                }
+                let exported = fs::symlink_metadata(&source).map_err(|_| {
+                    StorageAttachError::Storage("persistent storage lookup unavailable")
+                })?;
+                if (expected.dev(), expected.ino()) != (exported.dev(), exported.ino()) {
+                    return Err(StorageAttachError::Storage(
+                        "persistent storage lookup unavailable",
+                    ));
+                }
                 Ok(StorageMount {
                     source,
                     target: binding.target.clone(),
                     credential: None,
+                    verified_volume: Some(
+                        VerifiedVolume::capture(Arc::clone(&self.verified_root), directory)
+                            .map_err(|_| "persistent storage target unavailable")?,
+                    ),
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, StorageAttachError>>()?;
+        self.ensure_attachment_store_after_mutation(&root)?;
+        Ok(mounts)
     }
 
     /// Creates only empty single-file mount points after image seeding.
@@ -513,6 +805,16 @@ impl PersistentVolumeStore {
         gid: u32,
     ) -> Result<Vec<File>, &'static str> {
         let invalid = "credential mount target unavailable";
+        if bindings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = self.lock_attachment_root().map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                "persistent storage busy"
+            } else {
+                invalid
+            }
+        })?;
         let mut files = Vec::new();
         for binding in bindings {
             crate::credential_carrier::validate_target(&binding.target_path)?;
@@ -524,10 +826,14 @@ impl PersistentVolumeStore {
             let relative = Path::new(&binding.target_path)
                 .strip_prefix(&mount.target)
                 .map_err(|_| invalid)?;
-            let mut directory = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&mount.source)
+            if !mount.source.starts_with(&self.root) {
+                return Err(invalid);
+            }
+            let mut directory = mount
+                .verified_volume
+                .as_ref()
+                .ok_or(invalid)?
+                .open_for_write(&mount.source, &root)
                 .map_err(|_| invalid)?;
             let components = relative
                 .components()
@@ -537,6 +843,8 @@ impl PersistentVolumeStore {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let (leaf, parents) = components.split_last().ok_or(invalid)?;
+            #[cfg(test)]
+            self.fixture_write_boundary();
             for parent in parents {
                 let created =
                     unsafe { libc::mkdirat(directory.as_raw_fd(), parent.as_ptr(), 0o700) } == 0;
@@ -594,41 +902,136 @@ impl PersistentVolumeStore {
         Ok(files)
     }
 
-    /// The only writer release transition. Evaluate proof against retained attachments.
+    /// The only writer release transition. Decide attachment state from disk under the root lock.
     pub(crate) fn release_writer(
         &mut self,
         proof: &crate::epoch_coordinator::WriterAbsenceProof<'_>,
     ) -> Result<(), &'static str> {
-        let entries = fs::read_dir(&self.root).map_err(|_| "persistent storage root unreadable")?;
-        let mut matches = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|_| "persistent storage root unreadable")?;
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if name.starts_with('.') {
-                continue;
+        let root = self.lock_attachment_root().map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                "persistent storage busy"
+            } else {
+                "persistent storage root unreadable"
             }
-            let path = entry.path();
-            let Ok(metadata) = self.read_metadata(&path) else {
-                continue;
-            };
-            if metadata
+        })?;
+        let root_path = Self::attachment_root_path(&root);
+        for (key, pin) in self.verified_associations.clone() {
+            if pin.metadata().map_err(|_| IDENTITY_UNAVAILABLE)?.nlink() == 0 {
+                self.verified_associations.remove(&key);
+            }
+        }
+        let mut unseen = self.verified_associations.clone();
+        let entries = fs::read_dir(root_path)
+            .map_err(|_| "persistent storage root unreadable")?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "persistent storage root unreadable")?;
+        let covered = |metadata: &StorageMetadata| {
+            metadata
                 .attachment
                 .as_ref()
                 .is_some_and(|writer| proof.covers(&writer.sandbox_id))
-            {
-                matches.push((path, metadata));
+        };
+        let mut exact_match = None;
+        for entry in entries {
+            let entry_name = entry.file_name();
+            let tomb_key = canonical_purge_tomb_key(&entry_name);
+            if entry_name.as_bytes().starts_with(b".") && tomb_key.is_none() {
+                continue;
+            }
+            if tomb_key.is_some() {
+                let tomb_path = Self::attachment_root_path(&root).join(&entry_name);
+                let tomb_metadata =
+                    fs::symlink_metadata(tomb_path).map_err(|_| IDENTITY_UNAVAILABLE)?;
+                if tomb_metadata.is_dir()
+                    && tomb_metadata.uid() == self.owner_uid
+                    && tomb_metadata.mode() & 0o777 != 0o700
+                {
+                    return Err(IDENTITY_UNAVAILABLE);
+                }
+            }
+            let Some((directory, inspection)) = self
+                .inspect_entry(&root, &entry, tomb_key.is_none())
+                .map_err(|_| IDENTITY_UNAVAILABLE)?
+            else {
+                continue;
+            };
+            self.sync_release_directory(&directory)
+                .map_err(|_| IDENTITY_UNAVAILABLE)?;
+            if tomb_key.is_some() {
+                let metadata = match inspection {
+                    AssociationInspection::Record(metadata)
+                    | AssociationInspection::VolumesMissing(metadata) => metadata,
+                    AssociationInspection::Unpublished => continue,
+                };
+                if covered(&metadata) {
+                    return Err(IDENTITY_UNAVAILABLE);
+                }
+                continue;
+            }
+            let metadata = match inspection {
+                AssociationInspection::Record(metadata) => metadata,
+                AssociationInspection::Unpublished => continue,
+                AssociationInspection::VolumesMissing(_) => return Err(IDENTITY_UNAVAILABLE),
+            };
+            let covered = covered(&metadata);
+            let Some(name) = entry_name
+                .to_str()
+                .filter(|name| component_key(&metadata.storage_ref) == *name)
+            else {
+                if covered {
+                    return Err(IDENTITY_UNAVAILABLE);
+                }
+                continue;
+            };
+            if let Some(pin) = self.verified_associations.get(name) {
+                if !Self::same_file_identity(&directory, pin).map_err(|_| IDENTITY_UNAVAILABLE)? {
+                    if covered {
+                        return Err(IDENTITY_UNAVAILABLE);
+                    }
+                    continue;
+                }
+                unseen.remove(name);
+            }
+            if !covered {
+                continue;
+            }
+            if proof.is_renewal() {
+                self.write_detached_association(&root, name, &directory, metadata)?;
+            } else if exact_match.is_some() {
+                return Err("persistent storage attachment duplicated");
+            } else {
+                exact_match = Some((name.to_string(), directory, metadata));
             }
         }
-        if !proof.is_renewal() && matches.len() > 1 {
-            return Err("persistent storage attachment duplicated");
+        for (key, pin) in unseen {
+            let inspection = self
+                .inspect_association_directory(&pin, false)
+                .map_err(|_| IDENTITY_UNAVAILABLE)?;
+            let metadata = match inspection {
+                AssociationInspection::Record(metadata)
+                | AssociationInspection::VolumesMissing(metadata) => metadata,
+                AssociationInspection::Unpublished => {
+                    if !self
+                        .purge_tomb_matches(&root, &key, &pin)
+                        .map_err(|_| IDENTITY_UNAVAILABLE)?
+                    {
+                        return Err(IDENTITY_UNAVAILABLE);
+                    }
+                    self.sync_release_directory(&pin)
+                        .map_err(|_| IDENTITY_UNAVAILABLE)?;
+                    continue;
+                }
+            };
+            self.sync_release_directory(&pin)
+                .map_err(|_| IDENTITY_UNAVAILABLE)?;
+            if covered(&metadata) {
+                return Err(IDENTITY_UNAVAILABLE);
+            }
         }
-        for (path, mut metadata) in matches {
-            metadata.attachment = None;
-            metadata.state = "available".to_string();
-            self.write_metadata(&path, &metadata)?;
+        if let Some((key, directory, metadata)) = exact_match {
+            self.write_detached_association(&root, &key, &directory, metadata)?;
         }
+        root.sync_all().map_err(|_| IDENTITY_UNAVAILABLE)?;
         Ok(())
     }
 
@@ -637,12 +1040,19 @@ impl PersistentVolumeStore {
         if validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
             return self.inspect_result(storage_ref, "conflicted", None);
         }
-        if path_exists_nofollow(&self.purging_path(storage_ref)) {
-            return self.inspect_result(storage_ref, "unknown", None);
+        let root = match self.open_attachment_root() {
+            Ok(root) => root,
+            Err(_) => return self.inspect_result(storage_ref, "unknown", None),
+        };
+        match self.lookup_attachment_leaf(&root, storage_ref, AttachLookup::PurgeMarker) {
+            Ok(false) => {}
+            _ => return self.inspect_result(storage_ref, "unknown", None),
         }
-        let association = self.association_path(storage_ref);
-        if !path_exists_nofollow(&association) {
-            return self.inspect_result(storage_ref, "missing", None);
+        let association = Self::attachment_root_path(&root).join(component_key(storage_ref));
+        match self.lookup_attachment_leaf(&root, storage_ref, AttachLookup::Association) {
+            Ok(true) => {}
+            Ok(false) => return self.inspect_result(storage_ref, "missing", None),
+            Err(_) => return self.inspect_result(storage_ref, "unknown", None),
         }
         let metadata = match self.read_metadata(&association) {
             Ok(metadata) => metadata,
@@ -685,48 +1095,106 @@ impl PersistentVolumeStore {
         if validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
             return json!({"storageRef": storage_ref, "state": "retained"});
         }
-        let association = self.association_path(storage_ref);
-        let tomb = self.purging_path(storage_ref);
-        if path_exists_nofollow(&tomb) {
-            let metadata = match self.read_metadata(&tomb) {
-                Ok(metadata) => metadata,
+        // Busy remains unknown on the existing wire surface; it never proves purge completion.
+        let root = match self.lock_attachment_root() {
+            Ok(root) => root,
+            Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
+        };
+        let root_path = Self::attachment_root_path(&root);
+        let key = component_key(storage_ref);
+        self.forget_unlinked_association(&key);
+        let association = root_path.join(&key);
+        let tomb = root_path.join(format!(".purging-{key}"));
+        let purging =
+            match self.lookup_attachment_leaf(&root, storage_ref, AttachLookup::PurgeMarker) {
+                Ok(present) => present,
                 Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
             };
-            if metadata.storage_ref != storage_ref
-                || metadata.attachment_generation != expected_generation
-                || metadata.attachment.is_some()
-            {
-                return json!({"storageRef": storage_ref, "state": "unknown"});
-            }
+        let approved;
+        if purging {
+            approved = match self.remember_association(&key, &tomb) {
+                Ok((approved, metadata)) => {
+                    if metadata.storage_ref != storage_ref
+                        || metadata.attachment_generation != expected_generation
+                        || metadata.attachment.is_some()
+                    {
+                        return json!({"storageRef": storage_ref, "state": "unknown"});
+                    }
+                    approved
+                }
+                Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
+            };
         } else {
-            if !path_exists_nofollow(&association) {
-                return json!({"storageRef": storage_ref, "state": "purged"});
+            match self.lookup_attachment_leaf(&root, storage_ref, AttachLookup::Association) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return json!({"storageRef": storage_ref, "state": if self.verified_associations.contains_key(&key) { "unknown" } else { "purged" }});
+                }
+                Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
             }
-            let metadata = match self.read_metadata(&association) {
-                Ok(metadata) => metadata,
+            approved = match self.remember_association(&key, &association) {
+                Ok((approved, metadata)) => {
+                    if metadata.storage_ref != storage_ref
+                        || metadata.attachment_generation != expected_generation
+                        || metadata.attachment.is_some()
+                    {
+                        return json!({"storageRef": storage_ref, "state": "retained"});
+                    }
+                    approved
+                }
                 Err(_) => return json!({"storageRef": storage_ref, "state": "retained"}),
             };
-            if metadata.storage_ref != storage_ref
-                || metadata.attachment_generation != expected_generation
-                || metadata.attachment.is_some()
-            {
-                return json!({"storageRef": storage_ref, "state": "retained"});
-            }
-            if fs::rename(&association, &tomb).is_err() {
-                return json!({"storageRef": storage_ref, "state": "retained"});
-            }
-            if File::open(&self.root)
-                .and_then(|directory| directory.sync_all())
+            #[cfg(test)]
+            if self
+                .swap_attachment_root(AttachSwapPoint::PurgeBeforeRename)
+                .and_then(|()| self.swap_attachment_leaf(AttachSwapPoint::PurgeBeforeRename))
                 .is_err()
             {
                 return json!({"storageRef": storage_ref, "state": "unknown"});
             }
+            #[cfg(test)]
+            if let Some(collision) = &self.attach_fixture.tomb_collision {
+                fs::rename(collision, &tomb).unwrap();
+            }
+            let _directory = match self.check_association(&association, &approved) {
+                Ok(directory) => directory,
+                Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
+            };
+            let source_name = CString::new(key.as_bytes()).expect("hex ref hash");
+            let tomb_name = CString::new(format!(".purging-{key}")).expect("hex ref hash");
+            #[cfg(test)]
+            self.fixture_write_boundary();
+            // The root lock excludes every Host entry writer until the last unlink and sync.
+            if unsafe {
+                libc::renameat2(
+                    root.as_raw_fd(),
+                    source_name.as_ptr(),
+                    root.as_raw_fd(),
+                    tomb_name.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            } != 0
+            {
+                return json!({"storageRef": storage_ref, "state": "retained"});
+            }
+            if root.sync_all().is_err() {
+                return json!({"storageRef": storage_ref, "state": "unknown"});
+            }
         }
-        let state = if fs::remove_dir_all(&tomb).is_ok()
-            && File::open(&self.root)
-                .and_then(|directory| directory.sync_all())
-                .is_ok()
+        #[cfg(test)]
+        if self
+            .swap_attachment_root(AttachSwapPoint::PurgeBeforeRemove)
+            .and_then(|()| self.swap_attachment_leaf(AttachSwapPoint::PurgeBeforeRemove))
+            .is_err()
         {
+            return json!({"storageRef": storage_ref, "state": "unknown"});
+        }
+        #[cfg(test)]
+        self.fixture_write_boundary();
+        let state = if self.remove_association(&root, &tomb, &approved).is_ok()
+            && root.sync_all().is_ok()
+        {
+            self.verified_associations.remove(&key);
             "purged"
         } else {
             "unknown"
@@ -734,23 +1202,409 @@ impl PersistentVolumeStore {
         json!({"storageRef": storage_ref, "state": state})
     }
 
+    /// Replaces only disposable fixture directories at an exact mutation barrier.
+    #[cfg(test)]
+    fn swap_attachment_root(&self, point: AttachSwapPoint) -> Result<(), &'static str> {
+        if let Some((configured, replacement, preserved)) = &self.attach_fixture.root_swap
+            && *configured == point
+            && !self
+                .attach_fixture
+                .swapped
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            fs::rename(&self.root, preserved).map_err(|_| "fixture store preservation failed")?;
+            fs::rename(replacement, &self.root).map_err(|_| "fixture store replacement failed")?;
+        }
+        Ok(())
+    }
+
+    /// Replaces one leaf synchronously at an existing decision barrier, without replacing its root.
+    #[cfg(test)]
+    fn swap_attachment_leaf(&self, point: AttachSwapPoint) -> Result<(), &'static str> {
+        if let Some((expected, source, replacement, preserved)) = &self.attach_fixture.leaf_swap
+            && *expected == point
+            && !self
+                .attach_fixture
+                .swapped
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            fs::rename(source, preserved).map_err(|_| "fixture leaf preservation failed")?;
+            fs::rename(replacement, source).map_err(|_| "fixture leaf replacement failed")?;
+        }
+        Ok(())
+    }
+
+    /// Opens a private root without following its final component.
+    fn open_root_path(path: &Path, owner_uid: u32) -> io::Result<File> {
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = root.metadata()?;
+        if !private_directory_shape(&metadata, owner_uid) {
+            return Err(io::Error::other("private directory identity invalid"));
+        }
+        Ok(root)
+    }
+
+    /// A later operation cannot adopt a replacement store at the same configured path.
+    fn open_attachment_root(&self) -> io::Result<File> {
+        let root = Self::open_root_path(&self.root, self.owner_uid)?;
+        let expected = self.verified_root.metadata()?;
+        let actual = root.metadata()?;
+        if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+            return Err(io::Error::other("retained store identity mismatch"));
+        }
+        Ok(root)
+    }
+
+    /// Holds the shared native writer lock through the caller's final entry change.
+    fn lock_attachment_root(&self) -> io::Result<File> {
+        let root = lock_root_directory(&self.root)?;
+        let expected = self.verified_root.metadata()?;
+        let actual = root.metadata()?;
+        if actual.uid() != self.owner_uid
+            || actual.mode() & 0o777 != 0o700
+            || (expected.dev(), expected.ino()) != (actual.dev(), actual.ino())
+        {
+            return Err(io::Error::other("retained store identity mismatch"));
+        }
+        Ok(root)
+    }
+
+    /// Under the root writer lock, a zero-link pinned object was already detached by purge.
+    fn association_unlinked(approved: &File) -> bool {
+        approved
+            .metadata()
+            .is_ok_and(|metadata| metadata.nlink() == 0)
+    }
+
+    /// Drops a dead identity pin for a key while the caller holds the root writer lock.
+    fn forget_unlinked_association(&mut self, key: &str) {
+        if self
+            .verified_associations
+            .get(key)
+            .is_some_and(|association| Self::association_unlinked(association))
+        {
+            self.verified_associations.remove(key);
+        }
+    }
+
+    /// Records only validated canonical metadata and never substitutes a later directory.
+    fn remember_association(
+        &mut self,
+        key: &str,
+        path: &Path,
+    ) -> io::Result<(Arc<File>, StorageMetadata)> {
+        if let Some(pin) = self.verified_associations.get(key) {
+            let approved = Arc::clone(pin);
+            self.check_association(path, &approved)?;
+            let metadata = self
+                .read_metadata(&Self::attachment_root_path(&approved).join("."))
+                .map_err(io::Error::other)?;
+            if component_key(&metadata.storage_ref) != key {
+                return Err(io::Error::other("association ref key mismatch"));
+            }
+            return Ok((approved, metadata));
+        }
+        let approved = Arc::new(Self::open_root_path(path, self.owner_uid)?);
+        let metadata = self
+            .read_metadata(&Self::attachment_root_path(&approved).join("."))
+            .map_err(io::Error::other)?;
+        if component_key(&metadata.storage_ref) != key {
+            return Err(io::Error::other("association ref key mismatch"));
+        }
+        self.verified_associations
+            .insert(key.into(), Arc::clone(&approved));
+        Ok((approved, metadata))
+    }
+
+    /// Checks the actual no-follow directory against the live approved object, not only its parent.
+    fn check_association(&self, path: &Path, approved: &File) -> io::Result<File> {
+        let directory = Self::open_root_path(path, self.owner_uid)?;
+        let expected = approved.metadata()?;
+        let actual = directory.metadata()?;
+        if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+            return Err(io::Error::other(IDENTITY_UNAVAILABLE));
+        }
+        Ok(directory)
+    }
+
+    /// Consumes one configured metadata-read fault in tests.
+    #[cfg(test)]
+    fn metadata_read_faulted(&self) -> bool {
+        let mut failure = self
+            .attach_fixture
+            .metadata_read_error_after_successes
+            .lock()
+            .unwrap();
+        if let Some(remaining) = *failure {
+            if remaining == 0 {
+                *failure = None;
+                return true;
+            }
+            *failure = Some(remaining - 1);
+        }
+        false
+    }
+
+    /// Classifies one opened association without using any cross-call evidence.
+    fn inspect_association_directory(
+        &self,
+        directory: &File,
+        require_empty_unpublished: bool,
+    ) -> io::Result<AssociationInspection> {
+        let directory_shape_valid = private_directory_shape(&directory.metadata()?, self.owner_uid);
+        let association = Self::attachment_root_path(directory).join(".");
+        let identity_path = association.join(METADATA_NAME);
+        let identity_metadata = match fs::symlink_metadata(&identity_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !require_empty_unpublished {
+                    return Ok(AssociationInspection::Unpublished);
+                }
+                let mut entries = fs::read_dir(&association)?;
+                if entries.next().is_none() {
+                    return Ok(AssociationInspection::Unpublished);
+                }
+                return Err(io::Error::other("association identity undecidable"));
+            }
+            Err(error) => return Err(error),
+        };
+        if !directory_shape_valid || !identity_file_shape(&identity_metadata, self.owner_uid) {
+            return Err(io::Error::other("association identity undecidable"));
+        }
+        #[cfg(test)]
+        if self.metadata_read_faulted() {
+            return Err(io::Error::other("injected metadata read failure"));
+        }
+        let mut bytes = Vec::with_capacity(identity_metadata.len() as usize);
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&identity_path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))?;
+        let metadata = match decode_metadata(&bytes) {
+            Ok(metadata) => metadata,
+            Err(_) => return Err(io::Error::other("association identity undecidable")),
+        };
+        let volumes_metadata = match fs::symlink_metadata(association.join("volumes")) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(AssociationInspection::VolumesMissing(metadata));
+            }
+            Err(error) => return Err(error),
+        };
+        if !private_directory_shape(&volumes_metadata, self.owner_uid) {
+            return Err(io::Error::other("association identity undecidable"));
+        }
+        Ok(AssociationInspection::Record(metadata))
+    }
+
+    /// Opens and classifies one enumerated root entry without retaining foreign objects.
+    fn inspect_entry(
+        &self,
+        root: &File,
+        entry: &fs::DirEntry,
+        require_empty_unpublished: bool,
+    ) -> io::Result<Option<(File, AssociationInspection)>> {
+        let name = entry.file_name();
+        let path = Self::attachment_root_path(root).join(&name);
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_dir() || metadata.uid() != self.owner_uid {
+            return Ok(None);
+        }
+        let directory = open_directory_at(root, &name)?;
+        let inspection =
+            self.inspect_association_directory(&directory, require_empty_unpublished)?;
+        Ok(Some((directory, inspection)))
+    }
+
+    /// Returns whether two open descriptors denote one unchanged object.
+    fn same_file_identity(left: &File, right: &File) -> io::Result<bool> {
+        let left = left.metadata()?;
+        let right = right.metadata()?;
+        Ok((left.dev(), left.ino()) == (right.dev(), right.ino()))
+    }
+
+    /// Confirms that a pinned partial-purge shape is the exact tomb for its canonical key.
+    fn purge_tomb_matches(&self, root: &File, key: &str, pin: &File) -> io::Result<bool> {
+        let tomb = match open_directory_at(root, OsStr::new(&format!(".purging-{key}"))) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !private_directory_shape(&tomb.metadata()?, self.owner_uid) {
+            return Ok(false);
+        }
+        Self::same_file_identity(&tomb, pin)
+    }
+
+    /// Publishes detach through the currently verified leaf object.
+    fn write_detached_association(
+        &self,
+        root: &File,
+        key: &str,
+        approved: &File,
+        mut metadata: StorageMetadata,
+    ) -> Result<(), &'static str> {
+        #[cfg(test)]
+        {
+            self.swap_attachment_root(AttachSwapPoint::ReleaseBeforeWrite)?;
+            self.swap_attachment_leaf(AttachSwapPoint::ReleaseBeforeWrite)?;
+        }
+        let directory = self
+            .check_association(&Self::attachment_root_path(root).join(key), approved)
+            .map_err(|_| IDENTITY_UNAVAILABLE)?;
+        metadata.attachment = None;
+        metadata.state = "available".to_string();
+        self.write_metadata(&Self::attachment_root_path(&directory).join("."), &metadata)
+    }
+
+    /// Syncs one directory whose already visible metadata fact contributes to release success.
+    fn sync_release_directory(&self, directory: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .attach_fixture
+            .release_directory_sync_error
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(io::Error::other("injected release directory sync failure"));
+        }
+        directory.sync_all()
+    }
+
+    /// Removes contents through the checked leaf descriptor; a changed parent entry is retained.
+    fn remove_association(&self, root: &File, path: &Path, approved: &File) -> io::Result<()> {
+        let directory = self.check_association(path, approved)?;
+        remove_checked_directory(
+            root,
+            path.file_name()
+                .ok_or_else(|| io::Error::other("missing association name"))?,
+            &directory,
+        )
+    }
+
+    /// Only ENOENT for a leaf under this verified descriptor is absence; never follow a leaf symlink.
+    fn lookup_attachment_leaf(
+        &self,
+        root: &impl AsRawFd,
+        storage_ref: &str,
+        site: AttachLookup,
+    ) -> io::Result<bool> {
+        #[cfg(test)]
+        if let Some((fault_site, errno)) = self.attach_fixture.lookup_error
+            && fault_site == site
+        {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        let key = component_key(storage_ref);
+        let leaf = CString::new(match site {
+            AttachLookup::PurgeMarker => format!(".purging-{key}"),
+            AttachLookup::Association => key,
+        })
+        .map_err(|_| io::Error::other("invalid storage leaf"))?;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                root.as_raw_fd(),
+                leaf.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+
+    /// Resolves attachment work paths through the still-open checked directory, never self.root.
+    fn attachment_root_path(root: &File) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd()))
+    }
+
+    /// A post-publication identity loss makes the attachment outcome unknown, never a pre-mutation refusal.
+    fn ensure_attachment_store_after_mutation(
+        &self,
+        root: &File,
+    ) -> Result<(), StorageAttachError> {
+        self.ensure_attachment_store(root)
+            .map_err(|error| match error {
+                StorageAttachError::Refused(StorageAttachRefusal::LookupUnavailable) => {
+                    StorageAttachError::Storage("persistent storage lookup unavailable")
+                }
+                other => other,
+            })
+    }
+
+    /// Refuses fixed-path delivery once it no longer denotes the checked store.
+    fn ensure_attachment_store(&self, root: &File) -> Result<(), StorageAttachError> {
+        let current = self
+            .open_attachment_root()
+            .and_then(|file| file.metadata())
+            .map_err(|_| StorageAttachError::Refused(StorageAttachRefusal::LookupUnavailable))?;
+        let expected = root
+            .metadata()
+            .map_err(|_| StorageAttachError::Refused(StorageAttachRefusal::LookupUnavailable))?;
+        if (expected.dev(), expected.ino()) != (current.dev(), current.ino()) {
+            return Err(StorageAttachError::Refused(
+                StorageAttachRefusal::LookupUnavailable,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Creates exclusively in the checked store; all failure cleanup uses that same descriptor.
+    /// Creates and initializes one new object under the caller's root lock, returning its live handle.
     fn create_association(
         &self,
-        association: &Path,
+        root: &File,
         request: &StorageAttachmentRequest,
         layout: &ImageStorageLayout,
-    ) -> Result<StorageMetadata, &'static str> {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(association)
+    ) -> Result<(StorageMetadata, Arc<File>), &'static str> {
+        #[cfg(test)]
+        self.attach_fixture
+            .association_creates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = component_key(&request.storage_ref);
+        let leaf = CString::new(key.as_bytes())
             .map_err(|_| "persistent storage association unavailable")?;
+        if unsafe { libc::mkdirat(root.as_raw_fd(), leaf.as_ptr(), 0o700) } != 0 {
+            return Err("persistent storage association unavailable");
+        }
+        let directory = open_directory_at(root, OsStr::new(&key))
+            .map_err(|_| "persistent storage association unavailable")?;
+        let association = Self::attachment_root_path(&directory).join(".");
         let created = (|| {
-            fs::set_permissions(association, fs::Permissions::from_mode(0o700))
+            if directory
+                .metadata()
+                .map_err(|_| "persistent storage association unavailable")?
+                .uid()
+                != self.owner_uid
+            {
+                return Err("persistent storage association unavailable");
+            }
+            directory
+                .set_permissions(fs::Permissions::from_mode(0o700))
                 .map_err(|_| "persistent storage association unavailable")?;
             DirBuilder::new()
                 .mode(0o700)
                 .create(association.join("volumes"))
                 .map_err(|_| "persistent storage association unavailable")?;
+            #[cfg(test)]
+            {
+                self.swap_attachment_root(AttachSwapPoint::AssociationCreated)?;
+                self.swap_attachment_leaf(AttachSwapPoint::AssociationCreated)?;
+                if self.attach_fixture.initialization_error {
+                    return Err("fixture identity initialization failed");
+                }
+            }
             let metadata = StorageMetadata {
                 extensions: serde_json::Map::new(),
                 storage_ref: request.storage_ref.clone(),
@@ -767,23 +1621,32 @@ impl PersistentVolumeStore {
                 attachment: None,
                 targets: Vec::new(),
             };
-            self.write_metadata(association, &metadata)?;
+            self.write_metadata(&association, &metadata)?;
             Ok(metadata)
         })();
-        if created.is_err() {
-            let _ = fs::remove_dir_all(association);
+        match created {
+            Ok(metadata) => Ok((metadata, Arc::new(directory))),
+            Err(error) => {
+                let _ = remove_checked_directory(root, OsStr::new(&key), &directory);
+                Err(error)
+            }
         }
-        created
     }
 
+    /// Retains staging through extraction, finalization and cleanup; publication uses locked parents.
     fn seed_target(
         &self,
         association: &Path,
+        public_association: &Path,
         image_digest: &str,
         binding: &StorageTargetBinding,
         uid: u32,
         gid: u32,
     ) -> Result<(), &'static str> {
+        #[cfg(test)]
+        self.attach_fixture
+            .seeds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let key = component_key(&binding.volume_ref);
         let staging = association.join(format!(".seed-{key}"));
         if path_exists_nofollow(&staging) {
@@ -793,7 +1656,28 @@ impl PersistentVolumeStore {
             .mode(0o700)
             .create(&staging)
             .map_err(|_| "persistent storage staging unavailable")?;
-        let seed_identity = format!("{}:{}", association.display(), binding.volume_ref);
+        let parent = Self::open_root_path(association, self.owner_uid)
+            .map_err(|_| "persistent storage staging unavailable")?;
+        let staging_name = format!(".seed-{key}");
+        let staging_directory = open_directory_at(&parent, OsStr::new(&staging_name))
+            .map_err(|_| "persistent storage staging unavailable")?;
+        if staging_directory
+            .metadata()
+            .map_err(|_| "persistent storage staging unavailable")?
+            .uid()
+            != self.owner_uid
+        {
+            return Err("persistent storage staging unavailable");
+        }
+        let checked_staging = Self::attachment_root_path(&staging_directory).join(".");
+        let cleanup =
+            || remove_checked_directory(&parent, OsStr::new(&staging_name), &staging_directory);
+        #[cfg(test)]
+        self.swap_attachment_root(AttachSwapPoint::SeedStaged)?;
+        #[cfg(test)]
+        self.swap_attachment_leaf(AttachSwapPoint::SeedStaged)?;
+        // Keep the prior seed-container name; this path is only a label, not a filesystem input.
+        let seed_identity = format!("{}:{}", public_association.display(), binding.volume_ref);
         let container = format!("openkit-seed-{}", &component_key(&seed_identity)[..24]);
         if self
             .docker_status(&[
@@ -807,24 +1691,40 @@ impl PersistentVolumeStore {
             ])
             .is_err()
         {
-            let _ = fs::remove_dir_all(&staging);
+            let _ = cleanup();
             return Err("persistent storage seed container failed");
         }
-        let copied = self.docker_extract_seed(&container, &binding.target, &staging);
+        let copied = self.docker_extract_seed(&container, &binding.target, &checked_staging);
         let removed = self.docker_status(&["rm", "--volumes", &container]);
-        let root_mode = settle_seed_copy(copied, removed, &staging)?;
-        if validate_seed_tree(&staging).is_err() {
-            let _ = fs::remove_dir_all(&staging);
+        let root_mode = settle_seed_copy(copied, removed, cleanup)?;
+        if validate_seed_tree(&checked_staging).is_err() {
+            let _ = cleanup();
             return Err("persistent storage seed rejected");
         }
-        if finalize_seed_root(&staging, uid, gid, root_mode).is_err() {
-            let _ = fs::remove_dir_all(&staging);
+        if finalize_seed_root(&staging_directory, uid, gid, root_mode).is_err() {
+            let _ = cleanup();
             return Err("persistent storage finalization failed");
         }
-        let volume = association.join("volumes").join(key);
-        fs::rename(&staging, &volume).map_err(|_| "persistent storage publication failed")?;
-        File::open(association.join("volumes"))
-            .and_then(|directory| directory.sync_all())
+        checked_directory_entry(&parent, OsStr::new(&staging_name), &staging_directory)
+            .map_err(|_| "persistent storage publication failed")?;
+        let volumes = open_directory_at(&parent, OsStr::new("volumes"))
+            .map_err(|_| "persistent storage publication failed")?;
+        let source = CString::new(staging_name).expect("hex ref hash");
+        let target = CString::new(key).expect("hex ref hash");
+        if unsafe {
+            libc::renameat2(
+                parent.as_raw_fd(),
+                source.as_ptr(),
+                volumes.as_raw_fd(),
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err("persistent storage publication failed");
+        }
+        volumes
+            .sync_all()
             .map_err(|_| "persistent storage publication failed")?;
         Ok(())
     }
@@ -833,6 +1733,8 @@ impl PersistentVolumeStore {
         self.root.join(component_key(storage_ref))
     }
 
+    /// Constructs test interruption markers; production purge uses its live root descriptor.
+    #[cfg(test)]
     fn purging_path(&self, storage_ref: &str) -> PathBuf {
         self.root
             .join(format!(".purging-{}", component_key(storage_ref)))
@@ -843,28 +1745,17 @@ impl PersistentVolumeStore {
     }
 
     fn read_metadata(&self, association: &Path) -> Result<StorageMetadata, &'static str> {
-        verify_private_directory(association, self.owner_uid)
+        let directory = Self::open_root_path(association, self.owner_uid)
             .map_err(|_| "persistent storage association identity invalid")?;
-        verify_private_directory(&association.join("volumes"), self.owner_uid)
-            .map_err(|_| "persistent storage volume parent identity invalid")?;
-        let path = association.join(METADATA_NAME);
-        let metadata =
-            fs::symlink_metadata(&path).map_err(|_| "persistent storage metadata unavailable")?;
-        if !metadata.file_type().is_file()
-            || metadata.uid() != self.owner_uid
-            || metadata.mode() & 0o777 != 0o600
-            || metadata.len() > 512 * 1024
+        match self
+            .inspect_association_directory(&directory, true)
+            .map_err(|_| "persistent storage metadata unavailable")?
         {
-            return Err("persistent storage metadata identity invalid");
+            AssociationInspection::Record(metadata) => Ok(metadata),
+            AssociationInspection::Unpublished | AssociationInspection::VolumesMissing(_) => {
+                Err("persistent storage metadata unavailable")
+            }
         }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .and_then(|mut file| file.read_to_end(&mut bytes))
-            .map_err(|_| "persistent storage metadata unavailable")?;
-        decode_metadata(&bytes)
     }
 
     fn write_metadata(
@@ -875,6 +1766,23 @@ impl PersistentVolumeStore {
         verify_private_directory(association, self.owner_uid)
             .map_err(|_| "persistent storage association identity invalid")?;
         let bytes = encode_metadata(metadata)?;
+        #[cfg(test)]
+        {
+            let mut failure = self
+                .attach_fixture
+                .metadata_write_error_after_successes
+                .lock()
+                .unwrap();
+            if let Some(remaining) = *failure {
+                if remaining == 0 {
+                    *failure = None;
+                    return Err("persistent storage metadata unavailable");
+                }
+                *failure = Some(remaining - 1);
+            }
+        }
+        #[cfg(test)]
+        self.fixture_write_boundary();
         let temporary = association.join(".identity.tmp");
         if temporary.exists() {
             let stale = fs::symlink_metadata(&temporary)
@@ -907,7 +1815,10 @@ impl PersistentVolumeStore {
         state: &str,
         metadata: Option<&StorageMetadata>,
     ) -> Value {
-        let (state, available_bytes, total_bytes) = match filesystem_capacity(&self.root) {
+        let capacity = self
+            .open_attachment_root()
+            .and_then(|root| filesystem_capacity(&Self::attachment_root_path(&root)));
+        let (state, available_bytes, total_bytes) = match capacity {
             Ok((available, total)) => (state, available, total),
             Err(_) => ("unknown", 0, 0),
         };
@@ -930,6 +1841,16 @@ impl PersistentVolumeStore {
     }
 
     fn docker_status(&self, arguments: &[&str]) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if self.attach_fixture.seed_spawn_error && arguments.first().copied() == Some("create") {
+            return Err("fixture seed container refused");
+        }
+        #[cfg(test)]
+        if self.attach_fixture.seed_archive.is_some()
+            && matches!(arguments.first().copied(), Some("create" | "rm"))
+        {
+            return Ok(());
+        }
         let mut child = self
             .docker_command()
             .args(arguments)
@@ -971,6 +1892,11 @@ impl PersistentVolumeStore {
         target: &str,
         staging: &Path,
     ) -> Result<u32, SeedCopyFailure> {
+        #[cfg(test)]
+        if let Some(archive) = &self.attach_fixture.seed_archive {
+            return extract_seed_archive(std::io::Cursor::new(archive), staging)
+                .map_err(|_| SeedCopyFailure::ArchiveRefused);
+        }
         let source = format!("{container}:{target}/.");
         let mut command = self.docker_command();
         command.args(["cp", "--archive", &source, "-"]);
@@ -1006,6 +1932,68 @@ fn extract_seed_from_command(
 }
 
 /// Keeps a normal archive refusal distinct from backend failure and an unwound extractor.
+/// Uses the Image Store's native directory lock protocol; every mutating caller retains the File.
+fn lock_root_directory(path: &Path) -> io::Result<File> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    if !root.metadata()?.is_dir() {
+        return Err(io::Error::other("store root is not a directory"));
+    }
+    root.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+        fs::TryLockError::Error(error) => error,
+    })?;
+    Ok(root)
+}
+
+/// Opens one internal directory entry relative to its already checked parent.
+fn open_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    let name = CString::new(name.as_bytes())?;
+    let raw = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(raw) })
+}
+
+/// A live File prevents inode reuse while a locked parent entry is compared against it.
+fn checked_directory_entry(parent: &File, name: &OsStr, approved: &File) -> io::Result<File> {
+    let directory = open_directory_at(parent, name)?;
+    let expected = approved.metadata()?;
+    let actual = directory.metadata()?;
+    if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(io::Error::other("directory entry identity changed"));
+    }
+    Ok(directory)
+}
+
+/// Cleans through the checked object and unlinks only its stable name under the caller's root lock.
+fn remove_checked_directory(parent: &File, name: &OsStr, approved: &File) -> io::Result<()> {
+    let directory = checked_directory_entry(parent, name, approved)?;
+    for entry in fs::read_dir(PersistentVolumeStore::attachment_root_path(&directory).join("."))? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    let _entry = checked_directory_entry(parent, name, &directory)?;
+    let name = CString::new(name.as_bytes())?;
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SeedCopyFailure {
     /// The bounded extractor returned a refusal after a successful Docker copy.
@@ -1034,12 +2022,12 @@ fn finish_seed_extraction(
 fn settle_seed_copy(
     copied: Result<u32, SeedCopyFailure>,
     removed: Result<(), &'static str>,
-    staging: &Path,
+    cleanup: impl FnOnce() -> io::Result<()>,
 ) -> Result<u32, &'static str> {
     match (copied, removed) {
         (Ok(root_mode), Ok(())) => Ok(root_mode),
         (Err(cause), Ok(())) => {
-            fs::remove_dir_all(staging).map_err(|_| "persistent storage seed cleanup uncertain")?;
+            cleanup().map_err(|_| "persistent storage seed cleanup uncertain")?;
             Err(match cause {
                 SeedCopyFailure::ArchiveRefused => IMAGE_SEED_REJECTED,
                 SeedCopyFailure::CopyFailed => IMAGE_SEED_COPY_FAILED,
@@ -1047,7 +2035,7 @@ fn settle_seed_copy(
             })
         }
         (_, Err(_)) => {
-            let _ = fs::remove_dir_all(staging);
+            let _ = cleanup();
             Err("persistent storage seed cleanup uncertain")
         }
     }
@@ -1343,13 +2331,37 @@ fn component_key(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
+fn canonical_purge_tomb_key(name: &OsStr) -> Option<&str> {
+    let key = name.to_str()?.strip_prefix(".purging-")?;
+    if key.len() == 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        Some(key)
+    } else {
+        None
+    }
+}
+
 fn path_exists_nofollow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+fn private_directory_shape(metadata: &fs::Metadata, uid: u32) -> bool {
+    metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o777 == 0o700
+}
+
+fn identity_file_shape(metadata: &fs::Metadata, uid: u32) -> bool {
+    metadata.file_type().is_file()
+        && metadata.uid() == uid
+        && metadata.mode() & 0o777 == 0o600
+        && metadata.len() <= 512 * 1024
+}
+
 fn verify_private_directory(path: &Path, uid: u32) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_dir() || metadata.uid() != uid || metadata.mode() & 0o777 != 0o700 {
+    if !private_directory_shape(&metadata, uid) {
         return Err(io::Error::other("private directory identity invalid"));
     }
     Ok(())
@@ -1439,8 +2451,7 @@ fn extract_seed_archive(mut reader: impl Read, root: &Path) -> io::Result<u32> {
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(&destination)?;
                 copy_exact(&mut reader, &mut file, size)?;
-                set_seed_owner(&destination, uid, gid)?;
-                fs::set_permissions(&destination, fs::Permissions::from_mode(mode))?;
+                set_seed_file_metadata(&file, uid, gid, mode)?;
                 file.sync_all()?;
                 discard_tar_padding(&mut reader, size)?;
             }
@@ -1497,9 +2508,12 @@ fn extract_seed_archive(mut reader: impl Read, root: &Path) -> io::Result<u32> {
     }
     directories.sort_by_key(|entry| std::cmp::Reverse(entry.path.components().count()));
     for directory in directories {
-        set_seed_owner(&directory.path, directory.uid, directory.gid)?;
-        fs::set_permissions(&directory.path, fs::Permissions::from_mode(directory.mode))?;
-        File::open(&directory.path)?.sync_all()?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&directory.path)?;
+        set_seed_file_metadata(&file, directory.uid, directory.gid, directory.mode)?;
+        file.sync_all()?;
     }
     validate_seed_tree(root)?;
     File::open(root)?.sync_all()?;
@@ -1693,10 +2707,21 @@ fn set_seed_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn finalize_seed_root(path: &Path, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
-    set_seed_owner(path, uid, gid)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    File::open(path)?.sync_all()
+/// Applies ownership before mode through the same opened object, never its mutable name.
+fn set_seed_file_metadata(file: &File, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Finalizes the retained staging object before its locked namespace publication.
+fn finalize_seed_root(directory: &File, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    set_seed_file_metadata(directory, uid, gid, mode)?;
+    directory.sync_all()
 }
 
 /// Refuses all visible Linux xattrs, reporting bounded names and the seed-relative path.
@@ -2195,8 +3220,9 @@ pub(crate) mod tests {
             }],
         };
         let association = store.association_path(storage_ref);
-        let mut metadata = store
-            .create_association(&association, &request, &layout)
+        let root_file = store.lock_attachment_root().unwrap();
+        let (mut metadata, _approved) = store
+            .create_association(&root_file, &request, &layout)
             .unwrap();
         let volume = store.volume_path(&association, &request.targets[0].volume_ref);
         DirBuilder::new().mode(0o700).create(&volume).unwrap();
@@ -2215,6 +3241,25 @@ pub(crate) mod tests {
         });
         store.write_metadata(&association, &metadata).unwrap();
         (association, volume)
+    }
+
+    /// Serves first-Create seeding from a one-file image archive instead of the private Docker daemon,
+    /// as `attach_guard_fixture` does; admission, association and metadata stay with the real owner.
+    pub(crate) fn serve_seed_from_fixture_archive(store: &mut PersistentVolumeStore) {
+        let layout = stored_layout();
+        let mut archive = Vec::new();
+        append_tar_entry(
+            &mut archive,
+            &tar_header("./", b'5', 0, 0o700, layout.uid, layout.gid, None),
+            &[],
+        );
+        append_tar_entry(
+            &mut archive,
+            &tar_header("image.txt", b'0', 10, 0o600, layout.uid, layout.gid, None),
+            b"image seed",
+        );
+        archive.extend_from_slice(&[0; TAR_BLOCK_BYTES * 2]);
+        store.attach_fixture.seed_archive = Some(archive);
     }
 
     fn tar_header(
@@ -2782,7 +3827,7 @@ pub(crate) mod tests {
         archive.extend_from_slice(&[0_u8; TAR_BLOCK_BYTES * 2]);
 
         let root_mode = extract_seed_archive(Cursor::new(archive), &root).unwrap();
-        finalize_seed_root(&root, uid, gid, root_mode).unwrap();
+        finalize_seed_root(&File::open(&root).unwrap(), uid, gid, root_mode).unwrap();
 
         assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o755);
         assert_eq!(
@@ -2818,7 +3863,9 @@ pub(crate) mod tests {
                 Err("docker rm failed")
             };
             assert_eq!(
-                settle_seed_copy(Err(SeedCopyFailure::ArchiveRefused), removed, &root),
+                settle_seed_copy(Err(SeedCopyFailure::ArchiveRefused), removed, || {
+                    fs::remove_dir_all(&root)
+                }),
                 Err(if container_removed {
                     IMAGE_SEED_REJECTED
                 } else {
@@ -2829,7 +3876,9 @@ pub(crate) mod tests {
         }
         let missing_staging = temporary_root();
         assert_eq!(
-            settle_seed_copy(Err(SeedCopyFailure::CopyFailed), Ok(()), &missing_staging),
+            settle_seed_copy(Err(SeedCopyFailure::CopyFailed), Ok(()), || {
+                fs::remove_dir_all(&missing_staging)
+            }),
             Err("persistent storage seed cleanup uncertain"),
         );
     }
@@ -2847,7 +3896,7 @@ pub(crate) mod tests {
                 Duration::from_secs(1),
             );
             assert_eq!(copied, Err(SeedCopyFailure::CopyFailed));
-            let outcome = settle_seed_copy(copied, removed, &root);
+            let outcome = settle_seed_copy(copied, removed, || fs::remove_dir_all(&root));
             assert_eq!(
                 outcome,
                 Err(if removed.is_ok() {
@@ -2879,7 +3928,9 @@ pub(crate) mod tests {
             "copy child is reaped before cleanup"
         );
         assert_eq!(
-            settle_seed_copy(copied, Err("injected container removal failure"), &root),
+            settle_seed_copy(copied, Err("injected container removal failure"), || {
+                fs::remove_dir_all(&root)
+            }),
             Err("persistent storage seed cleanup uncertain")
         );
         assert!(!root.exists(), "unpublished staging is still removed");
@@ -2947,7 +3998,7 @@ pub(crate) mod tests {
                 })
             );
             assert_eq!(
-                settle_seed_copy(copied, Ok(()), &root),
+                settle_seed_copy(copied, Ok(()), || fs::remove_dir_all(&root)),
                 Err(match case {
                     "archive-refusal" => IMAGE_SEED_REJECTED,
                     "panic" => "private Docker seed extraction failed",
@@ -3169,7 +4220,14 @@ pub(crate) mod tests {
                 volume_ref: read.targets[0].volume_ref.clone(),
             }],
         };
-        let mounts = reopened.attach("sandbox-one", &request, &layout).unwrap();
+        let mounts = reopened
+            .attach(
+                "sandbox-one",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].target, "/workspace");
         assert_eq!(mounts[0].source, volume);
@@ -3210,6 +4268,2276 @@ pub(crate) mod tests {
         );
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir(root).unwrap();
+    }
+
+    /// Supplies a real seed archive at the Docker receiver without requiring a Docker runtime.
+    fn attach_guard_fixture() -> (
+        PersistentVolumeStore,
+        ImageStorageLayout,
+        StorageAttachmentRequest,
+    ) {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let layout = stored_layout();
+        let mut archive = Vec::new();
+        append_tar_entry(
+            &mut archive,
+            &tar_header("./", b'5', 0, 0o700, layout.uid, layout.gid, None),
+            &[],
+        );
+        append_tar_entry(
+            &mut archive,
+            &tar_header("image.txt", b'0', 10, 0o600, layout.uid, layout.gid, None),
+            b"image seed",
+        );
+        archive.extend_from_slice(&[0; TAR_BLOCK_BYTES * 2]);
+        store.attach_fixture.seed_archive = Some(archive);
+        let request = StorageAttachmentRequest {
+            storage_ref: "storage-guard".into(),
+            scope_digest: digest('b'),
+            attachment_generation: 1,
+            layout_digest: layout.layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: "storage-guard-volume".into(),
+            }],
+        };
+        (store, layout, request)
+    }
+
+    /// Arms a replacement store with a purge marker for the same exact ref.
+    fn arm_store_replacement(
+        store: &mut PersistentVolumeStore,
+        request: &StorageAttachmentRequest,
+        point: AttachSwapPoint,
+    ) -> PathBuf {
+        let replacement = temporary_root();
+        let preserved = temporary_root();
+        DirBuilder::new().mode(0o700).create(&replacement).unwrap();
+        fs::write(
+            replacement.join(format!(".purging-{}", component_key(&request.storage_ref))),
+            b"replacement purge remains held",
+        )
+        .unwrap();
+        store.attach_fixture.root_swap = Some((point, replacement, preserved.clone()));
+        preserved
+    }
+
+    #[test]
+    fn attach_guard_replaced_store_with_purge_marker_has_no_creation_seed_or_mount() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        let preserved = arm_store_replacement(&mut store, &request, AttachSwapPoint::AfterLookups);
+        let outcome = store.attach(
+            "sandbox-first",
+            &request,
+            &layout,
+            StorageAttachAdmission::AuthorizedFirstCreate,
+        );
+        assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+        assert!(
+            !store.association_path(&request.storage_ref).exists(),
+            "unchecked replacement store must not receive an association"
+        );
+        assert_eq!(
+            store
+                .attach_fixture
+                .association_creates
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            outcome,
+            Err(StorageAttachError::Refused(
+                StorageAttachRefusal::LookupUnavailable
+            ))
+        );
+        assert_eq!(
+            fs::read(store.purging_path(&request.storage_ref)).unwrap(),
+            b"replacement purge remains held"
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+        fs::remove_dir_all(preserved).unwrap();
+    }
+
+    #[test]
+    fn attach_guard_initialization_cleanup_stays_with_checked_store() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        let preserved =
+            arm_store_replacement(&mut store, &request, AttachSwapPoint::AssociationCreated);
+        let replacement = store.attach_fixture.root_swap.as_ref().unwrap().1.clone();
+        let other_association = replacement.join(component_key(&request.storage_ref));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&other_association)
+            .unwrap();
+        fs::write(
+            other_association.join("do-not-delete.txt"),
+            b"replacement association",
+        )
+        .unwrap();
+        store.attach_fixture.initialization_error = true;
+        let outcome = store.attach(
+            "sandbox-first",
+            &request,
+            &layout,
+            StorageAttachAdmission::AuthorizedFirstCreate,
+        );
+        assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+        assert!(
+            fs::read(
+                store
+                    .association_path(&request.storage_ref)
+                    .join("do-not-delete.txt")
+            )
+            .is_ok_and(|bytes| bytes == b"replacement association"),
+            "initialization cleanup must preserve the replacement store association"
+        );
+        assert!(!preserved.join(component_key(&request.storage_ref)).exists());
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            outcome,
+            Err(StorageAttachError::Storage(
+                "fixture identity initialization failed"
+            ))
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+        fs::remove_dir_all(preserved).unwrap();
+    }
+
+    #[test]
+    fn attach_guard_seed_cleanup_stays_with_checked_store() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        let preserved = arm_store_replacement(&mut store, &request, AttachSwapPoint::SeedStaged);
+        let replacement = store.attach_fixture.root_swap.as_ref().unwrap().1.clone();
+        let stage_relative = PathBuf::from(component_key(&request.storage_ref))
+            .join(format!(".seed-{}", component_key("storage-guard-volume")));
+        fs::create_dir_all(replacement.join(&stage_relative)).unwrap();
+        fs::write(
+            replacement.join(&stage_relative).join("do-not-delete.txt"),
+            b"replacement staging",
+        )
+        .unwrap();
+        store.attach_fixture.seed_spawn_error = true;
+        let outcome = store.attach(
+            "sandbox-first",
+            &request,
+            &layout,
+            StorageAttachAdmission::AuthorizedFirstCreate,
+        );
+        assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+        assert!(
+            fs::read(store.root.join(&stage_relative).join("do-not-delete.txt"))
+                .is_ok_and(|bytes| bytes == b"replacement staging"),
+            "seed cleanup must preserve the replacement store staging"
+        );
+        assert!(!preserved.join(&stage_relative).exists());
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            outcome,
+            Err(StorageAttachError::Storage(
+                "persistent storage seed container failed"
+            ))
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+        fs::remove_dir_all(preserved).unwrap();
+    }
+
+    #[test]
+    fn attach_guard_replaced_store_never_exports_another_store_mount() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        let original = store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        fs::write(
+            original[0].source.join("worker.txt"),
+            b"original store work",
+        )
+        .unwrap();
+        let preserved =
+            arm_store_replacement(&mut store, &request, AttachSwapPoint::BeforeMountReturn);
+        let replacement = store.attach_fixture.root_swap.as_ref().unwrap().1.clone();
+        let other = test_store(&replacement);
+        let (_, other_volume) = stored_association(&other, "storage-guard", "sandbox-first", 1);
+        fs::write(other_volume.join("worker.txt"), b"replacement store work").unwrap();
+        drop(other);
+        let outcome = store.attach(
+            "sandbox-first",
+            &request,
+            &layout,
+            StorageAttachAdmission::ExistingOnly,
+        );
+        assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+        assert_eq!(
+            outcome,
+            Err(StorageAttachError::Storage(
+                "persistent storage lookup unavailable"
+            ))
+        );
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fs::read(
+                store
+                    .volume_path(
+                        &store.association_path("storage-guard"),
+                        "storage-guard-volume"
+                    )
+                    .join("worker.txt")
+            )
+            .unwrap(),
+            b"replacement store work"
+        );
+        assert_eq!(
+            fs::read(
+                preserved
+                    .join(component_key("storage-guard"))
+                    .join("volumes")
+                    .join(component_key("storage-guard-volume"))
+                    .join("worker.txt")
+            )
+            .unwrap(),
+            b"original store work"
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+        fs::remove_dir_all(preserved).unwrap();
+    }
+
+    #[test]
+    fn attach_guard_collection_purge_probe_uses_its_checked_store() {
+        let (mut store, _, request) = attach_guard_fixture();
+        let (_, volume) = stored_association(&store, "storage-guard", "sandbox-first", 1);
+        fs::create_dir_all(volume.join("worktrees/slotA")).unwrap();
+        let input = json!({
+            "requestId": "ab".repeat(32), "mode": "baseline",
+            "storageRef": "storage-guard", "scopeDigest": digest('b'),
+            "attachmentGeneration": 1, "sandboxId": "sandbox-first",
+            "workSlot": "slotA", "collectionId": "collection",
+            "acceptedBase": null, "previousHead": null,
+            "checkValues": {"runtimeEnv": [], "loopbackDigests": ["c".repeat(64), "d".repeat(64)]}
+        });
+        let command = crate::workspace_collect::validate_collect_command(
+            &serde_json::to_vec(&input).unwrap(),
+        )
+        .unwrap();
+        assert!(store.resolve_collection(&command).is_ok());
+        fs::write(
+            store.purging_path(&request.storage_ref),
+            b"checked store purging",
+        )
+        .unwrap();
+        let preserved =
+            arm_store_replacement(&mut store, &request, AttachSwapPoint::CollectionPurge);
+        let replacement = store.attach_fixture.root_swap.as_ref().unwrap().1.clone();
+        fs::remove_file(
+            replacement.join(format!(".purging-{}", component_key(&request.storage_ref))),
+        )
+        .unwrap();
+        let outcome = store.resolve_collection(&command);
+        assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+        assert!(
+            outcome.is_err(),
+            "an unmarked replacement store cannot authorize collection from the purging checked store"
+        );
+        assert!(
+            preserved
+                .join(format!(".purging-{}", component_key(&request.storage_ref)))
+                .exists()
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+        fs::remove_dir_all(preserved).unwrap();
+    }
+
+    /// Exercises each public mutator against an independent opener's native directory lock.
+    fn assert_mutation_refuses_busy_root(operation: &str) {
+        let (mut first, layout, request) = attach_guard_fixture();
+        let (association, _) = stored_association(&first, "storage-guard", "sandbox-first", 1);
+        let mut mounts = first
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
+        mounts[0].target = "/sandbox".into();
+        let bindings = [crate::credential_carrier::CredentialBinding {
+            declaration_id: "fixture".into(),
+            plan_id: "fixture".into(),
+            receipt_id: "fixture".into(),
+            target_path: "/sandbox/lock-probe/empty".into(),
+        }];
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-first"));
+        let source = if matches!(operation, "purge" | "tomb") {
+            first.release_writer(&proof).unwrap();
+            if operation == "tomb" {
+                let tomb = first.purging_path("storage-guard");
+                fs::rename(&association, &tomb).unwrap();
+                tomb
+            } else {
+                association
+            }
+        } else {
+            association
+        };
+        let expected = fs::read(source.join(METADATA_NAME)).unwrap();
+        let mut second = test_store(&first.root);
+        first.verified_root.try_lock().unwrap();
+        match operation {
+            "attach" => assert_eq!(
+                second
+                    .attach(
+                        "sandbox-first",
+                        &request,
+                        &layout,
+                        StorageAttachAdmission::ExistingOnly
+                    )
+                    .unwrap_err()
+                    .message(),
+                "persistent storage busy"
+            ),
+            "credentials" => assert_eq!(
+                second
+                    .prepare_credential_targets(&mounts, &bindings, layout.uid, layout.gid)
+                    .unwrap_err(),
+                "persistent storage busy"
+            ),
+            "release" => assert_eq!(
+                second.release_writer(&proof),
+                Err("persistent storage busy")
+            ),
+            "purge" | "tomb" => assert_eq!(second.purge("storage-guard", 1)["state"], "unknown"),
+            _ => unreachable!(),
+        }
+        assert_eq!(fs::read(source.join(METADATA_NAME)).unwrap(), expected);
+        assert!(!mounts[0].source.join("lock-probe").exists());
+        File::unlock(&first.verified_root).unwrap();
+        match operation {
+            "attach" => {
+                second
+                    .attach(
+                        "sandbox-first",
+                        &request,
+                        &layout,
+                        StorageAttachAdmission::ExistingOnly,
+                    )
+                    .unwrap();
+            }
+            "credentials" => {
+                assert_eq!(
+                    second
+                        .prepare_credential_targets(&mounts, &bindings, layout.uid, layout.gid)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+            "release" => {
+                second.release_writer(&proof).unwrap();
+                assert_eq!(second.inspect("storage-guard", 1)["state"], "available");
+            }
+            "purge" | "tomb" => assert_eq!(second.purge("storage-guard", 1)["state"], "purged"),
+            _ => unreachable!(),
+        }
+        fs::remove_dir_all(&first.root).unwrap();
+    }
+
+    /// Attachment refuses contention before it can touch existing metadata.
+    #[test]
+    fn root_lock_attach_busy() {
+        assert_mutation_refuses_busy_root("attach");
+    }
+
+    /// Credential directory creation participates in the same writer exclusion.
+    #[test]
+    fn root_lock_credentials_busy() {
+        assert_mutation_refuses_busy_root("credentials");
+    }
+
+    /// Writer release cannot publish while another opener owns the root.
+    #[test]
+    fn root_lock_release_busy() {
+        assert_mutation_refuses_busy_root("release");
+    }
+
+    /// Association rename and purge share one root lock.
+    #[test]
+    fn root_lock_purge_busy() {
+        assert_mutation_refuses_busy_root("purge");
+    }
+
+    /// Recovery cleanup takes the lock even when the tomb already exists.
+    #[test]
+    fn root_lock_tomb_busy() {
+        assert_mutation_refuses_busy_root("tomb");
+    }
+
+    /// First-create never initializes or cleans another leaf and never recreates a retained key.
+    #[test]
+    fn r4_create_keeps_new_handle_and_refuses_retained_missing_key() {
+        for initialization_error in [false, true] {
+            let (mut store, layout, request) = attach_guard_fixture();
+            let (other, volume) = stored_association(&store, "storage-other", "sandbox-other", 1);
+            fs::write(volume.join("keep.txt"), b"other original bytes").unwrap();
+            let metadata = fs::read(other.join(METADATA_NAME)).unwrap();
+            let witness = volume.strip_prefix(&other).unwrap().join("keep.txt");
+            let source = store.association_path("storage-guard");
+            store.attach_fixture.leaf_swap = Some((
+                AttachSwapPoint::AssociationCreated,
+                source.clone(),
+                other,
+                store.root.join(".created-original"),
+            ));
+            store.attach_fixture.initialization_error = initialization_error;
+            let outcome = store.attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            );
+            assert!(
+                fs::read(source.join(METADATA_NAME)).is_ok_and(|bytes| bytes == metadata),
+                "first-create changed another directory's metadata or deleted it"
+            );
+            assert_eq!(
+                fs::read(source.join(witness)).unwrap(),
+                b"other original bytes"
+            );
+            assert!(outcome.is_err());
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+        let (mut store, layout, request) = attach_guard_fixture();
+        let (original, _) = stored_association(&store, "storage-guard", "sandbox-first", 1);
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
+        let preserved = store.root.join(".retained-original");
+        fs::rename(&original, &preserved).unwrap();
+        assert!(
+            store
+                .attach(
+                    "sandbox-first",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::AuthorizedFirstCreate
+                )
+                .is_err()
+        );
+        assert!(
+            !original.exists(),
+            "a retained key was recreated before refusal"
+        );
+        assert_eq!(store.purge("storage-guard", 1)["state"], "unknown");
+        fs::rename(preserved, original).unwrap();
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// Invalid first observations do not pin an object that blocks restoration without restart.
+    #[test]
+    fn r4_invalid_first_observation_allows_original_restoration() {
+        for broken in [false, true] {
+            for operation in ["attach", "release", "purge"] {
+                let (mut store, layout, request) = attach_guard_fixture();
+                let (original, _) = stored_association(&store, "storage-guard", "sandbox-first", 1);
+                let proof =
+                    crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-first"));
+                if operation == "purge" {
+                    store.release_writer(&proof).unwrap();
+                }
+                let (other, _) = stored_association(&store, "storage-other", "sandbox-other", 1);
+                if broken {
+                    fs::write(other.join(METADATA_NAME), b"{}").unwrap();
+                }
+                let preserved = store.root.join(".original");
+                fs::rename(&original, &preserved).unwrap();
+                fs::rename(&other, &original).unwrap();
+                let mut reopened = test_store(&store.root);
+                match operation {
+                    "attach" => {
+                        let _ = reopened.attach(
+                            "sandbox-first",
+                            &request,
+                            &layout,
+                            StorageAttachAdmission::ExistingOnly,
+                        );
+                    }
+                    "release" => {
+                        let _ = reopened.release_writer(&proof);
+                    }
+                    "purge" => {
+                        let _ = reopened.purge("storage-guard", 1);
+                    }
+                    _ => unreachable!(),
+                }
+                if broken {
+                    fs::rename(&original, store.root.join(".invalid-observation")).unwrap();
+                } else {
+                    fs::rename(&original, &other).unwrap();
+                }
+                fs::rename(preserved, &original).unwrap();
+                match operation {
+                    "attach" => assert!(
+                        reopened
+                            .attach(
+                                "sandbox-first",
+                                &request,
+                                &layout,
+                                StorageAttachAdmission::ExistingOnly
+                            )
+                            .is_ok(),
+                        "invalid observation pinned the wrong directory"
+                    ),
+                    "release" => {
+                        assert!(
+                            reopened.release_writer(&proof).is_ok(),
+                            "invalid observation blocked release after restoration"
+                        );
+                        assert_eq!(reopened.inspect("storage-guard", 1)["state"], "available");
+                    }
+                    "purge" => assert_eq!(reopened.purge("storage-guard", 1)["state"], "purged"),
+                    _ => unreachable!(),
+                }
+                fs::remove_dir_all(&store.root).unwrap();
+            }
+        }
+    }
+
+    /// An unexpected tomb is not overwritten, even if it appears after the initial lookup.
+    #[test]
+    fn r4_purge_rename_preserves_existing_tomb() {
+        let (mut store, _, _) = attach_guard_fixture();
+        let (original, _) = stored_association(&store, "storage-guard", "sandbox-first", 1);
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-first"),
+            ))
+            .unwrap();
+        let expected = fs::read(original.join(METADATA_NAME)).unwrap();
+        let collision = store.root.join(".collision");
+        fs::create_dir(&collision).unwrap();
+        let held = File::open(&collision).unwrap();
+        store.attach_fixture.tomb_collision = Some(collision);
+        let result = store.purge("storage-guard", 1);
+        assert!(
+            fs::read(original.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected),
+            "purge replaced an existing tomb and moved the association"
+        );
+        let actual = fs::metadata(store.purging_path("storage-guard")).unwrap();
+        assert_eq!(
+            (actual.dev(), actual.ino()),
+            (
+                held.metadata().unwrap().dev(),
+                held.metadata().unwrap().ino()
+            )
+        );
+        assert_eq!(result["state"], "retained");
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// Extraction and publication cannot adopt a changed staging name.
+    #[test]
+    fn r4_seed_staging_keeps_checked_directory() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        let (other, volume) = stored_association(&store, "storage-other", "sandbox-other", 1);
+        fs::write(volume.join("keep.txt"), b"other original bytes").unwrap();
+        let expected = fs::read(other.join(METADATA_NAME)).unwrap();
+        let source = store
+            .association_path("storage-guard")
+            .join(format!(".seed-{}", component_key("storage-guard-volume")));
+        store.attach_fixture.leaf_swap = Some((
+            AttachSwapPoint::SeedStaged,
+            source.clone(),
+            other,
+            store.root.join(".staging-original"),
+        ));
+        let outcome = store.attach(
+            "sandbox-first",
+            &request,
+            &layout,
+            StorageAttachAdmission::AuthorizedFirstCreate,
+        );
+        assert!(
+            !source.join("image.txt").exists(),
+            "extraction wrote into the replacement staging directory"
+        );
+        assert!(
+            fs::read(source.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected),
+            "staging publication or cleanup moved/deleted the replacement"
+        );
+        assert!(outcome.is_err());
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// An opened archive file, not its changed name, receives ownership and mode updates.
+    #[test]
+    fn r4_seed_file_metadata_uses_open_file() {
+        /// Changes the file name after extraction opens it but before it applies metadata.
+        struct SwapReader {
+            input: std::io::Cursor<Vec<u8>>,
+            root: PathBuf,
+            other: PathBuf,
+            swapped: bool,
+        }
+        impl Read for SwapReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let count = self.input.read(buffer)?;
+                if !self.swapped && self.input.position() == (TAR_BLOCK_BYTES * 2 + 10) as u64 {
+                    fs::rename(self.root.join("image.txt"), self.root.join(".held-file"))?;
+                    std::os::unix::fs::symlink(&self.other, self.root.join("image.txt"))?;
+                    self.swapped = true;
+                }
+                Ok(count)
+            }
+        }
+        let (store, layout, _) = attach_guard_fixture();
+        let staging = store.root.join("staging");
+        fs::create_dir(&staging).unwrap();
+        let other = store.root.join("other.txt");
+        fs::write(&other, b"other original bytes").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut archive = Vec::new();
+        append_tar_entry(
+            &mut archive,
+            &tar_header("./", b'5', 0, 0o700, layout.uid, layout.gid, None),
+            &[],
+        );
+        append_tar_entry(
+            &mut archive,
+            &tar_header("image.txt", b'0', 10, 0o640, layout.uid, layout.gid, None),
+            b"image seed",
+        );
+        archive.extend_from_slice(&[0; TAR_BLOCK_BYTES * 2]);
+        let input = SwapReader {
+            input: std::io::Cursor::new(archive),
+            root: staging.clone(),
+            other: other.clone(),
+            swapped: false,
+        };
+        let _ = extract_seed_archive(input, &staging);
+        assert_eq!(
+            fs::metadata(&other).unwrap().mode() & 0o7777,
+            0o644,
+            "seed chmod followed the replacement path"
+        );
+        assert_eq!(
+            fs::metadata(staging.join(".held-file")).unwrap().mode() & 0o7777,
+            0o640
+        );
+        assert_eq!(fs::read(other).unwrap(), b"other original bytes");
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// Remembers a detached association on the original owner before another owner purges it.
+    fn detached_association_fixture() -> (
+        PersistentVolumeStore,
+        ImageStorageLayout,
+        StorageAttachmentRequest,
+    ) {
+        let (mut store, layout, request) = attach_guard_fixture();
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-first"),
+            ))
+            .unwrap();
+        (store, layout, request)
+    }
+
+    /// A live writer at a reused key must be found after the original object was unlinked.
+    #[test]
+    fn release_observes_recreated_association_after_another_store_purges_it() {
+        let (mut store, layout, request) = detached_association_fixture();
+        {
+            let mut other = test_store(&store.root);
+            other.attach_fixture.seed_archive = store.attach_fixture.seed_archive.clone();
+            assert_eq!(other.purge(&request.storage_ref, 1)["state"], "purged");
+            other
+                .attach(
+                    "sandbox-next",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::AuthorizedFirstCreate,
+                )
+                .unwrap();
+        }
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-next"),
+            ))
+            .unwrap();
+        assert_eq!(
+            store.inspect(&request.storage_ref, 1)["state"],
+            "available",
+            "release must not report success while the recreated association stays attached"
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// Recreated-key reads fail closed on every retry, without cross-call uncertainty state.
+    #[test]
+    fn release_refuses_repeated_transient_reads_for_recreated_hot_and_cold_stores() {
+        for warm in [true, false] {
+            let (store, layout, request) = detached_association_fixture();
+            let root = store.root.clone();
+            {
+                let mut other = test_store(&root);
+                other.attach_fixture.seed_archive = store.attach_fixture.seed_archive.clone();
+                assert_eq!(other.purge(&request.storage_ref, 1)["state"], "purged");
+                other
+                    .attach(
+                        "sandbox-next",
+                        &request,
+                        &layout,
+                        StorageAttachAdmission::AuthorizedFirstCreate,
+                    )
+                    .unwrap();
+            }
+            let volume = store.volume_path(
+                &store.association_path(&request.storage_ref),
+                &request.targets[0].volume_ref,
+            );
+            fs::write(volume.join("writer.txt"), b"recreated writer bytes").unwrap();
+            let mut subject = if warm { store } else { test_store(&root) };
+            let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-next"));
+            for _ in 0..2 {
+                *subject
+                    .attach_fixture
+                    .metadata_read_error_after_successes
+                    .lock()
+                    .unwrap() = Some(0);
+
+                let outcome = subject.release_writer(&proof);
+
+                assert!(
+                    outcome.is_err(),
+                    "a transient read error establishes release on a {} store",
+                    if warm { "warm" } else { "cold" }
+                );
+                assert_eq!(
+                    subject.inspect(&request.storage_ref, 1)["state"],
+                    "attached"
+                );
+            }
+            subject.release_writer(&proof).unwrap();
+            assert_eq!(
+                subject.inspect(&request.storage_ref, 1)["state"],
+                "available"
+            );
+            assert_eq!(
+                fs::read(volume.join("writer.txt")).unwrap(),
+                b"recreated writer bytes"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// A covered current inode must not be skipped behind a different still-linked pin.
+    #[test]
+    fn release_refuses_covered_replacement_behind_linked_uncovered_pin() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        store
+            .attach(
+                "sandbox-old",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-old"),
+            ))
+            .unwrap();
+        let original = store.association_path(&request.storage_ref);
+        let preserved = store.root.join(".preserved-linked-old");
+        fs::rename(&original, &preserved).unwrap();
+        let (_, volume) = stored_association(&store, &request.storage_ref, "sandbox-next", 1);
+        fs::write(volume.join("current.txt"), b"covered replacement bytes").unwrap();
+
+        for proof in [
+            crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-next")),
+            crate::epoch_coordinator::WriterAbsenceProof::fixture(None),
+        ] {
+            let outcome = store.release_writer(&proof);
+            assert!(
+                outcome.is_err(),
+                "a covered replacement behind a linked pin establishes release"
+            );
+        }
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+        assert_eq!(
+            fs::read(volume.join("current.txt")).unwrap(),
+            b"covered replacement bytes"
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// A covered moved pin must not be hidden by a different uncovered current inode.
+    #[test]
+    fn release_refuses_covered_linked_pin_behind_uncovered_replacement() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        store
+            .attach(
+                "sandbox-old",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        let original = store.association_path(&request.storage_ref);
+        let preserved = store.root.join(".preserved-covered-pin");
+        fs::rename(&original, &preserved).unwrap();
+        let (_, volume) = stored_association(&store, &request.storage_ref, "sandbox-next", 1);
+        fs::write(volume.join("current.txt"), b"uncovered replacement bytes").unwrap();
+
+        let outcome = store.release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+            Some("sandbox-old"),
+        ));
+
+        assert!(
+            outcome.is_err(),
+            "a covered linked pin behind an uncovered replacement establishes release"
+        );
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+        assert_eq!(
+            fs::read(volume.join("current.txt")).unwrap(),
+            b"uncovered replacement bytes"
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// Cold scans refuse published but undecidable entries and admit proved empty creation remnants.
+    #[test]
+    fn release_refuses_undecidable_published_entry_and_recovers_after_repair() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-one", "sandbox-one", 1);
+        fs::write(volume.join("retained.txt"), b"cold scan bytes").unwrap();
+        let empty = root.join(component_key("storage-empty"));
+        DirBuilder::new().mode(0o700).create(&empty).unwrap();
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-one"));
+        let identity = association.join(METADATA_NAME);
+        let original_metadata = fs::read(&identity).unwrap();
+        let volumes = association.join("volumes");
+        let moved_volumes = association.join(".volumes-away");
+        fs::rename(&volumes, &moved_volumes).unwrap();
+        assert!(
+            store.release_writer(&proof).is_err(),
+            "a published identity contradicting its directory structure establishes release"
+        );
+        fs::rename(&moved_volumes, &volumes).unwrap();
+        fs::write(&identity, b"{}").unwrap();
+        assert!(
+            store.release_writer(&proof).is_err(),
+            "an undecodable published identity establishes release"
+        );
+        fs::write(&identity, original_metadata).unwrap();
+
+        store.release_writer(&proof).unwrap();
+
+        assert_eq!(store.inspect("storage-one", 1)["state"], "available");
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"cold scan bytes"
+        );
+        assert!(empty.is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must inspect canonical purge tombs before accepting release coverage.
+    #[test]
+    fn cold_release_refuses_covered_record_in_canonical_purge_tomb() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-tomb", "sandbox-tomb", 1);
+        fs::write(volume.join("retained.txt"), b"tomb writer bytes").unwrap();
+        let volume_name = volume.file_name().unwrap().to_os_string();
+        let tomb = store.purging_path("storage-tomb");
+        fs::rename(&association, &tomb).unwrap();
+        let tomb_volume = tomb.join("volumes").join(volume_name);
+        drop(store);
+        let mut cold = test_store(&root);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-tomb"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a cold scan skips a covered record in the canonical purge tomb"
+        );
+        assert_eq!(cold.inspect("storage-tomb", 1)["state"], "unknown");
+        assert_eq!(
+            fs::read(tomb_volume.join("retained.txt")).unwrap(),
+            b"tomb writer bytes"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must propagate a real read error from the canonical purge tomb.
+    #[test]
+    fn cold_release_refuses_read_error_in_canonical_purge_tomb() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, _) = stored_association(&store, "storage-tomb", "sandbox-tomb", 1);
+        fs::rename(&association, store.purging_path("storage-tomb")).unwrap();
+        drop(store);
+        let mut cold = test_store(&root);
+        *cold
+            .attach_fixture
+            .metadata_read_error_after_successes
+            .lock()
+            .unwrap() = Some(0);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-tomb"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a cold scan never reads the canonical purge tomb"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must not treat a published association with a missing identity as empty.
+    #[test]
+    fn cold_release_refuses_published_association_missing_identity() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-one", "sandbox-one", 1);
+        fs::write(volume.join("retained.txt"), b"published bytes").unwrap();
+        let identity = association.join(METADATA_NAME);
+        let moved_identity = association.join(".identity-away");
+        fs::rename(&identity, &moved_identity).unwrap();
+        drop(store);
+        let mut cold = test_store(&root);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-one"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a published association without identity establishes cold release"
+        );
+        fs::rename(&moved_identity, &identity).unwrap();
+        cold.release_writer(&proof).unwrap();
+        assert_eq!(cold.inspect("storage-one", 1)["state"], "available");
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"published bytes"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must refuse an owner-owned canonical directory whose mode is contradictory.
+    #[test]
+    fn cold_release_refuses_wrong_mode_directory_with_covered_record() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-one", "sandbox-one", 1);
+        fs::write(volume.join("retained.txt"), b"wrong mode bytes").unwrap();
+        fs::set_permissions(&association, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(store);
+        let mut cold = test_store(&root);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-one"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a wrong-mode canonical directory establishes cold release"
+        );
+        fs::set_permissions(&association, fs::Permissions::from_mode(0o700)).unwrap();
+        cold.release_writer(&proof).unwrap();
+        assert_eq!(cold.inspect("storage-one", 1)["state"], "available");
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"wrong mode bytes"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold store must inspect non-UTF-8 entries far enough to find covered evidence.
+    #[test]
+    fn cold_release_refuses_non_utf8_entry_with_covered_record() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-one", "sandbox-one", 1);
+        fs::write(volume.join("retained.txt"), b"non-utf8 bytes").unwrap();
+        let hidden_name = OsString::from_vec(b"non-utf8-\xff".to_vec());
+        let hidden = root.join(&hidden_name);
+        fs::rename(&association, &hidden).unwrap();
+        drop(store);
+        let mut cold = test_store(&root);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-one"));
+
+        let outcome = cold.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "a non-UTF-8 entry with a covered record establishes cold release"
+        );
+        fs::rename(&hidden, &association).unwrap();
+        cold.release_writer(&proof).unwrap();
+        assert_eq!(cold.inspect("storage-one", 1)["state"], "available");
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"non-utf8 bytes"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Only an actually interrupted detached purge tomb is skipped; evidence and I/O errors refuse.
+    #[test]
+    fn release_tomb_skip_is_limited_to_normal_interrupted_purge() {
+        for case in ["partial", "covered", "read-error"] {
+            let (mut store, layout, mut request) = detached_association_fixture();
+            let original = store.association_path(&request.storage_ref);
+            let tomb = store.purging_path(&request.storage_ref);
+            let mut tomb_metadata = store.read_metadata(&original).unwrap();
+            {
+                let _root = store.lock_attachment_root().unwrap();
+                fs::rename(&original, &tomb).unwrap();
+                match case {
+                    "partial" => fs::remove_file(tomb.join(METADATA_NAME)).unwrap(),
+                    "covered" => {
+                        tomb_metadata.state = "attached".into();
+                        tomb_metadata.attachment = Some(StoredAttachment {
+                            extensions: serde_json::Map::new(),
+                            generation: 1,
+                            sandbox_id: "sandbox-next".into(),
+                        });
+                        store.write_metadata(&tomb, &tomb_metadata).unwrap();
+                        fs::remove_dir_all(tomb.join("volumes")).unwrap();
+                    }
+                    "read-error" => {
+                        *store
+                            .attach_fixture
+                            .metadata_read_error_after_successes
+                            .lock()
+                            .unwrap() = Some(1);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            request.storage_ref = "storage-next".into();
+            store
+                .attach(
+                    "sandbox-next",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::AuthorizedFirstCreate,
+                )
+                .unwrap();
+            let outcome = store.release_writer(
+                &crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-next")),
+            );
+            if case == "partial" {
+                assert_eq!(
+                    (
+                        outcome,
+                        store.inspect(&request.storage_ref, 1)["state"].clone()
+                    ),
+                    (Ok(()), json!("available")),
+                    "a normal interrupted purge tomb blocks an unrelated release"
+                );
+                assert!(tomb.exists());
+            } else {
+                assert!(
+                    outcome.is_err(),
+                    "a tomb with contrary evidence or an I/O error establishes release"
+                );
+                assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+            }
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
+    /// A retry that already observes detached metadata still syncs that directory entry before Ok.
+    #[test]
+    fn release_syncs_visible_detached_entries_before_success() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        let association = store.association_path(&request.storage_ref);
+        let volume = store.volume_path(&association, &request.targets[0].volume_ref);
+        fs::write(volume.join("retained.txt"), b"detach durability bytes").unwrap();
+        let mut detached = store.read_metadata(&association).unwrap();
+        detached.attachment = None;
+        detached.state = "available".into();
+        store.write_metadata(&association, &detached).unwrap();
+        let root = store.root.clone();
+        drop(store);
+        let mut reopened = test_store(&root);
+        reopened
+            .attach_fixture
+            .release_directory_sync_error
+            .store(true, Ordering::Relaxed);
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-first"));
+
+        let outcome = reopened.release_writer(&proof);
+
+        assert!(
+            outcome.is_err(),
+            "release succeeds without syncing the visible detached directory entry"
+        );
+        assert_eq!(
+            reopened.inspect(&request.storage_ref, 1)["state"],
+            "available"
+        );
+        reopened
+            .attach_fixture
+            .release_directory_sync_error
+            .store(false, Ordering::Relaxed);
+        reopened.release_writer(&proof).unwrap();
+        assert_eq!(
+            reopened.inspect(&request.storage_ref, 1)["state"],
+            "available"
+        );
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"detach durability bytes"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Exact duplicates write nothing; renewal leaves retryable progress without byte loss.
+    #[test]
+    fn release_duplicate_exact_proof_writes_zero_and_renewal_retries_progress() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let mut fixtures = Vec::new();
+        for storage_ref in ["storage-first", "storage-second"] {
+            let (association, volume) =
+                stored_association(&store, storage_ref, "sandbox-shared", 1);
+            fs::write(volume.join("bytes.txt"), storage_ref.as_bytes()).unwrap();
+            fixtures.push((association, volume, storage_ref));
+        }
+        let exact = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-shared"));
+
+        let outcome = store.release_writer(&exact);
+
+        assert!(
+            outcome.is_err(),
+            "an exact proof with two matching attachments establishes release"
+        );
+        for (_, volume, storage_ref) in &fixtures {
+            assert_eq!(store.inspect(storage_ref, 1)["state"], "attached");
+            assert_eq!(
+                fs::read(volume.join("bytes.txt")).unwrap(),
+                storage_ref.as_bytes()
+            );
+        }
+        *store
+            .attach_fixture
+            .metadata_write_error_after_successes
+            .lock()
+            .unwrap() = Some(1);
+        let renewal = crate::epoch_coordinator::WriterAbsenceProof::fixture(None);
+        let outcome = store.release_writer(&renewal);
+        assert!(
+            outcome.is_err(),
+            "an injected renewal write failure is hidden as release success"
+        );
+        let states = fixtures
+            .iter()
+            .map(|(_, _, storage_ref)| store.inspect(storage_ref, 1)["state"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states
+                .iter()
+                .filter(|state| **state == json!("available"))
+                .count(),
+            1,
+            "the injected renewal failure did not leave exactly one durable progress record: {states:?}"
+        );
+        store.release_writer(&renewal).unwrap();
+        for (_, volume, storage_ref) in &fixtures {
+            assert_eq!(store.inspect(storage_ref, 1)["state"], "available");
+            assert_eq!(
+                fs::read(volume.join("bytes.txt")).unwrap(),
+                storage_ref.as_bytes()
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A fresh scan uses bounded short-lived descriptors even when entries exceed the fd budget.
+    #[test]
+    fn release_scan_stays_within_file_descriptor_budget() {
+        const CHILD_ENV: &str = "OPENKIT_VOLUME_FD_BUDGET_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            use std::os::unix::process::CommandExt;
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("release_scan_stays_within_file_descriptor_budget")
+                .arg("--test-threads=1")
+                .env(CHILD_ENV, "1");
+            unsafe {
+                command.pre_exec(|| {
+                    let limit = libc::rlimit {
+                        rlim_cur: 48,
+                        rlim_max: 48,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "fd-budget child failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let mut records = Vec::new();
+        for index in 0..72 {
+            let storage_ref = format!("storage-fd-{index}");
+            let writer = format!("sandbox-fd-{index}");
+            let (_, volume) = stored_association(&store, &storage_ref, &writer, 1);
+            fs::write(volume.join("bytes.txt"), writer.as_bytes()).unwrap();
+            records.push((storage_ref, writer, volume));
+        }
+        let exact = store.release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+            Some("sandbox-fd-7"),
+        ));
+        assert!(
+            exact.is_ok(),
+            "exact release exceeds the scan fd budget: {exact:?}"
+        );
+        assert_eq!(store.inspect("storage-fd-7", 1)["state"], "available");
+        let renewal =
+            store.release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(None));
+        assert!(
+            renewal.is_ok(),
+            "renewal release exceeds the scan fd budget: {renewal:?}"
+        );
+        for (storage_ref, writer, volume) in records {
+            assert_eq!(store.inspect(&storage_ref, 1)["state"], "available");
+            assert_eq!(
+                fs::read(volume.join("bytes.txt")).unwrap(),
+                writer.as_bytes()
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The original owner does not need a release scan before using a key purged by another owner.
+    #[test]
+    fn attach_and_purge_forget_unlinked_association_on_the_touched_key() {
+        for attach in [false, true] {
+            let (mut store, layout, request) = detached_association_fixture();
+            assert_eq!(
+                test_store(&store.root).purge(&request.storage_ref, 1)["state"],
+                "purged"
+            );
+            if attach {
+                let result = store.attach(
+                    "sandbox-next",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::AuthorizedFirstCreate,
+                );
+                assert!(
+                    result.is_ok(),
+                    "dead handle blocks authorized first-create: {result:?}"
+                );
+                assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+            } else {
+                assert_eq!(
+                    store.purge(&request.storage_ref, 1)["state"],
+                    "purged",
+                    "dead handle blocks idempotent purge"
+                );
+            }
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
+    /// An exact interrupted purge tomb is detached and does not obstruct another writer's release.
+    #[test]
+    fn release_passes_unrelated_partial_purge_tomb() {
+        let (mut store, layout, mut request) = detached_association_fixture();
+        let original = store.association_path(&request.storage_ref);
+        let tomb = store.purging_path(&request.storage_ref);
+        {
+            let mut other = test_store(&store.root);
+            {
+                let _root = other.lock_attachment_root().unwrap();
+                // Model interruption after purge renamed the detached directory and removed metadata.
+                fs::rename(original, &tomb).unwrap();
+                fs::remove_file(tomb.join(METADATA_NAME)).unwrap();
+            }
+            assert_eq!(other.purge(&request.storage_ref, 1)["state"], "unknown");
+        }
+        request.storage_ref = "storage-next".into();
+        store
+            .attach(
+                "sandbox-next",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-next"),
+            ))
+            .unwrap();
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "available");
+        assert!(tomb.exists());
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// A different opener's completed purge cannot block an exact release on this owner.
+    #[test]
+    fn release_after_another_store_purges_unrelated_association() {
+        let (mut store, layout, mut request) = attach_guard_fixture();
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-first"),
+            ))
+            .unwrap();
+        {
+            let mut other = test_store(&store.root);
+            assert_eq!(other.purge(&request.storage_ref, 1)["state"], "purged");
+        }
+        request.storage_ref = "storage-next".into();
+        store
+            .attach(
+                "sandbox-next",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+        let outcome = store.release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+            Some("sandbox-next"),
+        ));
+        assert_eq!(
+            (
+                outcome,
+                store.inspect(&request.storage_ref, 1)["state"].clone()
+            ),
+            (Ok(()), json!("available"))
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// Absence of the covered name does not release a writer in a still-linked directory.
+    #[test]
+    fn release_refuses_missing_covered_association() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-first"));
+        let source = store.association_path(&request.storage_ref);
+        let expected = fs::read(source.join(METADATA_NAME)).unwrap();
+        let preserved = store.root.join(".preserved-covered");
+        fs::rename(&source, &preserved).unwrap();
+        let outcome = store.release_writer(&proof);
+        assert_eq!(fs::read(preserved.join(METADATA_NAME)).unwrap(), expected);
+        assert!(
+            outcome.is_err(),
+            "a missing covered name does not establish writer release"
+        );
+        fs::rename(preserved, &source).unwrap();
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "attached");
+        let metadata = source.join(METADATA_NAME);
+        let saved_metadata = source.join(".preserved-metadata");
+        fs::rename(&metadata, &saved_metadata).unwrap();
+        assert!(
+            store.release_writer(&proof).is_err(),
+            "a linked association with unreadable metadata must fail closed"
+        );
+        fs::rename(saved_metadata, metadata).unwrap();
+        store.release_writer(&proof).unwrap();
+        assert_eq!(store.inspect(&request.storage_ref, 1)["state"], "available");
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// A replaced unrelated association cannot block one exact Sandbox's valid release.
+    #[test]
+    fn r4_release_ignores_unrelated_replaced_entry() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        let (original, _) = stored_association(&store, "storage-guard", "sandbox-first", 1);
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
+        let (other, _) = stored_association(&store, "storage-other", "sandbox-other", 1);
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-none"),
+            ))
+            .unwrap();
+        fs::rename(&other, store.root.join(".other-original")).unwrap();
+        stored_association(&store, "storage-other", "sandbox-other", 1);
+        assert!(
+            store
+                .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                    Some("sandbox-first")
+                ))
+                .is_ok()
+        );
+        assert!(store.read_metadata(&original).unwrap().attachment.is_none());
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    /// Attaches A through the owner, then stages a distinct private leaf B under the same root.
+    fn leaf_identity_fixture(
+        point: AttachSwapPoint,
+        before_open: bool,
+    ) -> (PersistentVolumeStore, PathBuf, Vec<u8>, PathBuf) {
+        let (mut store, layout, request) = attach_guard_fixture();
+        let (original, _) = stored_association(&store, "storage-guard", "sandbox-first", 1);
+        store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
+        if point != AttachSwapPoint::ReleaseBeforeWrite {
+            store
+                .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                    Some("sandbox-first"),
+                ))
+                .unwrap();
+        }
+        let (replacement, volume) = stored_association(&store, "storage-other", "sandbox-other", 1);
+        fs::write(volume.join("keep.txt"), b"other association original bytes").unwrap();
+        let witness = volume.strip_prefix(&replacement).unwrap().join("keep.txt");
+        if before_open {
+            // Identical retained fields cannot replace the live directory identity recorded by attach.
+            fs::copy(
+                original.join(METADATA_NAME),
+                replacement.join(METADATA_NAME),
+            )
+            .unwrap();
+        }
+        let expected = fs::read(replacement.join(METADATA_NAME)).unwrap();
+        let source = if point == AttachSwapPoint::PurgeBeforeRemove {
+            let tomb = store.purging_path("storage-guard");
+            fs::rename(&original, &tomb).unwrap();
+            tomb
+        } else {
+            original
+        };
+        let preserved = store.root.join(".leaf-original");
+        store.attach_fixture.leaf_swap = Some((point, source.clone(), replacement, preserved));
+        if before_open {
+            store.swap_attachment_leaf(point).unwrap();
+        }
+        (store, source, expected, witness)
+    }
+
+    /// Restores the exact original object and isolates the unchanged other object for readback.
+    fn restore_leaf_identity_fixture(store: &PersistentVolumeStore, source: &Path) -> PathBuf {
+        let (_, _, _, preserved) = store.attach_fixture.leaf_swap.as_ref().unwrap();
+        let other = store.root.join(".leaf-other");
+        fs::rename(source, &other).unwrap();
+        fs::rename(preserved, source).unwrap();
+        other
+    }
+
+    /// An old writer's proof must not release a same-name replacement leaf, even with copied fields.
+    #[test]
+    fn leaf_identity_release_preserves_replacement_writer_and_bytes() {
+        for before_open in [false, true] {
+            let (mut store, source, expected, witness) =
+                leaf_identity_fixture(AttachSwapPoint::ReleaseBeforeWrite, before_open);
+            let outcome = store.release_writer(
+                &crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-first")),
+            );
+            assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+            assert!(
+                fs::read(source.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected),
+                "release changed the replacement's writer or metadata bytes"
+            );
+            assert_eq!(
+                fs::read(source.join(&witness)).unwrap(),
+                b"other association original bytes"
+            );
+            assert!(
+                outcome.is_err(),
+                "replacement identity must retain the old release hold"
+            );
+            let other = restore_leaf_identity_fixture(&store, &source);
+            store
+                .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                    Some("sandbox-first"),
+                ))
+                .unwrap();
+            assert_eq!(store.inspect("storage-guard", 1)["state"], "available");
+            assert!(fs::read(other.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected));
+            assert_eq!(
+                fs::read(other.join(witness)).unwrap(),
+                b"other association original bytes"
+            );
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
+    /// Checked association A must not authorize renaming replacement B into the purge tomb.
+    #[test]
+    fn leaf_identity_purge_rename_preserves_replacement_writer_and_bytes() {
+        for before_open in [false, true] {
+            let (mut store, source, expected, witness) =
+                leaf_identity_fixture(AttachSwapPoint::PurgeBeforeRename, before_open);
+            let outcome = store.purge("storage-guard", 1);
+            assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+            assert!(
+                fs::read(source.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected),
+                "purge renamed or modified the replacement association"
+            );
+            assert_eq!(
+                fs::read(source.join(&witness)).unwrap(),
+                b"other association original bytes"
+            );
+            assert!(matches!(
+                outcome["state"].as_str(),
+                Some("retained" | "unknown")
+            ));
+            let other = restore_leaf_identity_fixture(&store, &source);
+            assert_eq!(store.purge("storage-guard", 1)["state"], "purged");
+            assert!(fs::read(other.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected));
+            assert_eq!(
+                fs::read(other.join(witness)).unwrap(),
+                b"other association original bytes"
+            );
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
+    /// An interrupted tomb's pathname cannot authorize cleanup of its replacement object.
+    #[test]
+    fn leaf_identity_purge_cleanup_preserves_replacement_writer_and_bytes() {
+        for before_open in [false, true] {
+            let (mut store, source, expected, witness) =
+                leaf_identity_fixture(AttachSwapPoint::PurgeBeforeRemove, before_open);
+            let outcome = store.purge("storage-guard", 1);
+            assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+            assert!(
+                fs::read(source.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected),
+                "purge removed or modified the replacement tomb"
+            );
+            assert_eq!(
+                fs::read(source.join(&witness)).unwrap(),
+                b"other association original bytes"
+            );
+            assert_eq!(outcome["state"], "unknown");
+            let other = restore_leaf_identity_fixture(&store, &source);
+            assert_eq!(store.purge("storage-guard", 1)["state"], "purged");
+            assert!(fs::read(other.join(METADATA_NAME)).is_ok_and(|bytes| bytes == expected));
+            assert_eq!(
+                fs::read(other.join(witness)).unwrap(),
+                b"other association original bytes"
+            );
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
+    /// Exercises the same owner calls used by prepare_storage then prepare_credentials.
+    #[test]
+    fn post_attach_credential_targets_refuse_store_and_target_substitution() {
+        for replace_store in [false, true] {
+            let (mut store, mut layout, mut request) = attach_guard_fixture();
+            let (association, _) = stored_association(&store, "storage-guard", "sandbox-first", 1);
+            // Runtime-file targets use the admitted native home, not a worktree destination.
+            layout.targets = vec!["/sandbox".into()];
+            request.targets[0].target = "/sandbox".into();
+            request.layout_digest = layout.layout_digest();
+            let mut metadata = store.read_metadata(&association).unwrap();
+            metadata.layout_digest = request.layout_digest.clone();
+            metadata.targets[0].target = "/sandbox".into();
+            store.write_metadata(&association, &metadata).unwrap();
+            let mounts = store
+                .attach(
+                    "sandbox-first",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::ExistingOnly,
+                )
+                .unwrap();
+            let binding = |path: &str| crate::credential_carrier::CredentialBinding {
+                declaration_id: "fixture-file".into(),
+                plan_id: "fixture-plan".into(),
+                receipt_id: "fixture-receipt".into(),
+                target_path: path.into(),
+            };
+            let normal = store
+                .prepare_credential_targets(
+                    &mounts,
+                    &[binding("/sandbox/normal/fixture-mount")],
+                    layout.uid,
+                    layout.gid,
+                )
+                .unwrap();
+            let normal_metadata = normal[0].metadata().unwrap();
+            assert!(normal_metadata.is_file());
+            assert_eq!(normal_metadata.len(), 0);
+            let created =
+                fs::symlink_metadata(mounts[0].source.join("normal/fixture-mount")).unwrap();
+            assert_eq!(
+                (created.dev(), created.ino()),
+                (normal_metadata.dev(), normal_metadata.ino())
+            );
+            drop(normal);
+            let (preserved, substitute) = if replace_store {
+                let preserved =
+                    arm_store_replacement(&mut store, &request, AttachSwapPoint::AfterLookups);
+                let replacement = store.attach_fixture.root_swap.as_ref().unwrap().1.clone();
+                let other = test_store(&replacement);
+                stored_association(&other, "storage-guard", "sandbox-first", 1);
+                drop(other);
+                store
+                    .swap_attachment_root(AttachSwapPoint::AfterLookups)
+                    .unwrap();
+                (
+                    preserved,
+                    store.volume_path(
+                        &store.association_path("storage-guard"),
+                        "storage-guard-volume",
+                    ),
+                )
+            } else {
+                let preserved = temporary_root();
+                fs::rename(&mounts[0].source, &preserved).unwrap();
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&mounts[0].source)
+                    .unwrap();
+                (preserved, mounts[0].source.clone())
+            };
+            fs::write(substitute.join("keep.txt"), b"substitute unchanged").unwrap();
+            let outcome = store.prepare_credential_targets(
+                &mounts,
+                &[binding("/sandbox/substitute/fixture-mount")],
+                layout.uid,
+                layout.gid,
+            );
+            let mut contents = fs::read_dir(&substitute)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<Vec<_>>();
+            contents.sort();
+            assert_eq!(
+                contents,
+                vec![OsString::from("keep.txt")],
+                "substitute Volume must receive zero directories or files"
+            );
+            assert_eq!(
+                fs::read(substitute.join("keep.txt")).unwrap(),
+                b"substitute unchanged"
+            );
+            assert!(outcome.is_err());
+            fs::remove_dir_all(&store.root).unwrap();
+            fs::remove_dir_all(preserved).unwrap();
+        }
+    }
+
+    /// A reopened path with a different root identity is never accepted as this store.
+    #[test]
+    fn release_refuses_replaced_root_identity_without_pins() {
+        let root = temporary_root();
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut store = test_store(&root);
+        let replacement = temporary_root();
+        DirBuilder::new().mode(0o700).create(&replacement).unwrap();
+        let preserved = temporary_root();
+        fs::rename(&root, &preserved).unwrap();
+        fs::rename(&replacement, &root).unwrap();
+
+        let outcome =
+            store.release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(None));
+
+        assert!(
+            outcome.is_err(),
+            "release accepts a replaced store root identity"
+        );
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(preserved).unwrap();
+    }
+
+    /// Covers replacement before opening and between metadata admission and publication.
+    #[test]
+    fn post_attach_writer_release_never_changes_a_substitute_store() {
+        for before_open in [false, true] {
+            let (mut store, layout, request) = attach_guard_fixture();
+            stored_association(&store, "storage-guard", "sandbox-first", 1);
+            store
+                .attach(
+                    "sandbox-first",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::ExistingOnly,
+                )
+                .unwrap();
+            let preserved =
+                arm_store_replacement(&mut store, &request, AttachSwapPoint::ReleaseBeforeWrite);
+            let replacement = store.attach_fixture.root_swap.as_ref().unwrap().1.clone();
+            let other = test_store(&replacement);
+            let (other_association, _) =
+                stored_association(&other, "storage-guard", "sandbox-first", 1);
+            let expected = fs::read(other_association.join(METADATA_NAME)).unwrap();
+            drop(other);
+            if before_open {
+                store
+                    .swap_attachment_root(AttachSwapPoint::ReleaseBeforeWrite)
+                    .unwrap();
+            }
+            let outcome = store.release_writer(
+                &crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-first")),
+            );
+            assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+            assert!(
+                fs::read(store.association_path("storage-guard").join(METADATA_NAME))
+                    .is_ok_and(|bytes| bytes == expected),
+                "release must not mutate substitute metadata"
+            );
+            assert_eq!(outcome.is_err(), before_open);
+            let original: Value = serde_json::from_slice(
+                &fs::read(
+                    preserved
+                        .join(component_key("storage-guard"))
+                        .join(METADATA_NAME),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                original["state"],
+                if before_open { "attached" } else { "available" }
+            );
+            assert_eq!(original["attachment"].is_null(), !before_open);
+            fs::remove_dir_all(&store.root).unwrap();
+            fs::remove_dir_all(preserved).unwrap();
+        }
+    }
+
+    /// Covers unopened stores, association rename, and interrupted tomb cleanup separately.
+    #[test]
+    fn post_attach_purge_never_renames_or_removes_a_substitute_store() {
+        for point in [
+            AttachSwapPoint::PurgeBeforeRemove,
+            AttachSwapPoint::PurgeBeforeRename,
+            AttachSwapPoint::AfterLookups,
+        ] {
+            let (mut store, layout, request) = attach_guard_fixture();
+            stored_association(&store, "storage-guard", "sandbox-first", 1);
+            store
+                .attach(
+                    "sandbox-first",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::ExistingOnly,
+                )
+                .unwrap();
+            store
+                .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                    Some("sandbox-first"),
+                ))
+                .unwrap();
+            let original_volume = store.volume_path(
+                &store.association_path("storage-guard"),
+                "storage-guard-volume",
+            );
+            fs::write(original_volume.join("keep.txt"), b"original purge bytes").unwrap();
+            let preserved = arm_store_replacement(&mut store, &request, point);
+            let replacement = store.attach_fixture.root_swap.as_ref().unwrap().1.clone();
+            let mut other = test_store(&replacement);
+            let (other_association, other_volume) =
+                stored_association(&other, "storage-guard", "sandbox-first", 1);
+            other
+                .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                    Some("sandbox-first"),
+                ))
+                .unwrap();
+            fs::write(other_volume.join("keep.txt"), b"substitute purge bytes").unwrap();
+            fs::remove_file(other.purging_path("storage-guard")).unwrap();
+            let tomb = point == AttachSwapPoint::PurgeBeforeRemove;
+            if tomb {
+                fs::rename(
+                    store.association_path("storage-guard"),
+                    store.purging_path("storage-guard"),
+                )
+                .unwrap();
+                fs::rename(&other_association, other.purging_path("storage-guard")).unwrap();
+            }
+            let relative = if tomb {
+                format!(".purging-{}", component_key("storage-guard"))
+            } else {
+                component_key("storage-guard")
+            };
+            let witness = PathBuf::from(relative)
+                .join("volumes")
+                .join(component_key("storage-guard-volume"))
+                .join("keep.txt");
+            drop(other);
+            if point == AttachSwapPoint::AfterLookups {
+                store.swap_attachment_root(point).unwrap();
+            }
+            let outcome = store.purge("storage-guard", 1);
+            assert!(store.attach_fixture.swapped.load(Ordering::Relaxed));
+            assert!(
+                fs::read(store.root.join(&witness))
+                    .is_ok_and(|bytes| bytes == b"substitute purge bytes"),
+                "purge must preserve every substitute association/tomb byte"
+            );
+            assert_eq!(
+                outcome["state"],
+                if point == AttachSwapPoint::AfterLookups {
+                    "unknown"
+                } else {
+                    "purged"
+                }
+            );
+            assert_eq!(
+                preserved.join(witness).try_exists().unwrap(),
+                point == AttachSwapPoint::AfterLookups
+            );
+            fs::remove_dir_all(&store.root).unwrap();
+            fs::remove_dir_all(preserved).unwrap();
+        }
+    }
+
+    #[test]
+    fn attach_guard_missing_selected_association_has_zero_creation_and_seed() {
+        let (mut store, layout, mut request) = attach_guard_fixture();
+        request.attachment_generation = 2;
+        let outcome = store.attach(
+            "sandbox-selected",
+            &request,
+            &layout,
+            StorageAttachAdmission::ExistingOnly,
+        );
+        assert_eq!(
+            store
+                .attach_fixture
+                .association_creates
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 0);
+        assert!(!store.association_path(&request.storage_ref).exists());
+        assert_eq!(
+            outcome,
+            Err(StorageAttachError::Refused(
+                StorageAttachRefusal::OriginalAssociationMissing
+            ))
+        );
+        let wrong_first = store.attach(
+            "sandbox-selected",
+            &request,
+            &layout,
+            StorageAttachAdmission::AuthorizedFirstCreate,
+        );
+        assert_eq!(
+            wrong_first,
+            Err(StorageAttachError::Refused(
+                StorageAttachRefusal::OriginalAssociationMissing
+            ))
+        );
+        assert_eq!(
+            store
+                .attach_fixture
+                .association_creates
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 0);
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    #[test]
+    fn attach_guard_first_create_seeds_once_but_uncertain_missing_retry_holds() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        let mounts = store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read(mounts[0].source.join("image.txt")).unwrap(),
+            b"image seed"
+        );
+        assert_eq!(
+            store
+                .attach_fixture
+                .association_creates
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 1);
+        let association = store.association_path(&request.storage_ref);
+        let preserved = store.root.join("preserved-original");
+        fs::rename(&association, &preserved).unwrap();
+        // Same ref, generation and request facts cannot prove that no first delivery occurred.
+        let retry = store.attach(
+            "sandbox-first",
+            &request,
+            &layout,
+            StorageAttachAdmission::ExistingOnly,
+        );
+        assert_eq!(
+            store
+                .attach_fixture
+                .association_creates
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 1);
+        assert!(!association.exists());
+        assert_eq!(
+            retry,
+            Err(StorageAttachError::Refused(
+                StorageAttachRefusal::OriginalAssociationMissing
+            ))
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    #[test]
+    fn attach_guard_lookup_errors_refuse_before_creation_even_for_fresh_authority() {
+        for site in [AttachLookup::PurgeMarker, AttachLookup::Association] {
+            for errno in [libc::EACCES, libc::EIO] {
+                let (mut store, layout, request) = attach_guard_fixture();
+                store.attach_fixture.lookup_error = Some((site, errno));
+                let outcome = store.attach(
+                    "sandbox-first",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::AuthorizedFirstCreate,
+                );
+                assert_eq!(
+                    store
+                        .attach_fixture
+                        .association_creates
+                        .load(Ordering::Relaxed),
+                    0
+                );
+                assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    outcome,
+                    Err(StorageAttachError::Refused(
+                        StorageAttachRefusal::LookupUnavailable
+                    ))
+                );
+                assert!(!store.association_path(&request.storage_ref).exists());
+                store.attach_fixture.lookup_error = None;
+                let mounts = store
+                    .attach(
+                        "sandbox-first",
+                        &request,
+                        &layout,
+                        StorageAttachAdmission::AuthorizedFirstCreate,
+                    )
+                    .unwrap();
+                assert_eq!(mounts.len(), 1);
+                assert_eq!(
+                    store
+                        .attach_fixture
+                        .association_creates
+                        .load(Ordering::Relaxed),
+                    1
+                );
+                assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 1);
+                fs::remove_dir_all(&store.root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn attach_guard_unreadable_parent_never_attempts_exclusive_creation() {
+        let (mut store, layout, request) = attach_guard_fixture();
+        fs::set_permissions(&store.root, fs::Permissions::from_mode(0o0)).unwrap();
+        let outcome = store.attach(
+            "sandbox-first",
+            &request,
+            &layout,
+            StorageAttachAdmission::AuthorizedFirstCreate,
+        );
+        // Restore only fixture access before checking effects or removing its files.
+        fs::set_permissions(&store.root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            store
+                .attach_fixture
+                .association_creates
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            outcome,
+            Err(StorageAttachError::Refused(
+                StorageAttachRefusal::LookupUnavailable
+            ))
+        );
+        assert!(!store.association_path(&request.storage_ref).exists());
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    #[test]
+    fn attach_guard_purge_marker_including_dangling_symlink_prevents_creation() {
+        for dangling_symlink in [false, true] {
+            let (mut store, layout, request) = attach_guard_fixture();
+            let marker = store.purging_path(&request.storage_ref);
+            if dangling_symlink {
+                symlink(store.root.join("absent-purge-target"), &marker).unwrap();
+            } else {
+                fs::write(&marker, b"purge unresolved").unwrap();
+            }
+            let outcome = store.attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            );
+            assert_eq!(
+                store
+                    .attach_fixture
+                    .association_creates
+                    .load(Ordering::Relaxed),
+                0
+            );
+            assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                outcome,
+                Err(StorageAttachError::Refused(
+                    StorageAttachRefusal::PurgePending
+                ))
+            );
+            assert!(!store.association_path(&request.storage_ref).exists());
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn attach_guard_generation_two_reuses_worker_bytes_and_never_substitutes_a_missing_store() {
+        let (mut store, layout, mut request) = attach_guard_fixture();
+        let mounts = store
+            .attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::AuthorizedFirstCreate,
+            )
+            .unwrap();
+        fs::write(
+            mounts[0].source.join("worker.txt"),
+            b"worker edits absent from image",
+        )
+        .unwrap();
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-first"),
+            ))
+            .unwrap();
+        request.attachment_generation = 2;
+        let reused = store
+            .attach(
+                "sandbox-next",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
+        assert_eq!(reused[0].source, mounts[0].source);
+        assert_eq!(
+            fs::read(reused[0].source.join("worker.txt")).unwrap(),
+            b"worker edits absent from image"
+        );
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 1);
+        let association = store.association_path(&request.storage_ref);
+        let preserved = store.root.join("preserved-original");
+        fs::rename(&association, &preserved).unwrap();
+        let retry = store.attach(
+            "sandbox-next",
+            &request,
+            &layout,
+            StorageAttachAdmission::ExistingOnly,
+        );
+        assert_eq!(
+            store
+                .attach_fixture
+                .association_creates
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            retry,
+            Err(StorageAttachError::Refused(
+                StorageAttachRefusal::OriginalAssociationMissing
+            ))
+        );
+        assert!(!association.exists());
+        assert_eq!(
+            fs::read(
+                preserved
+                    .join("volumes")
+                    .join(component_key("storage-guard-volume"))
+                    .join("worker.txt")
+            )
+            .unwrap(),
+            b"worker edits absent from image"
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    #[test]
+    fn attach_guard_unreadable_or_invalid_existing_identity_is_not_reinitialized() {
+        for unreadable in [false, true] {
+            let (mut store, layout, request) = attach_guard_fixture();
+            store
+                .attach(
+                    "sandbox-first",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::AuthorizedFirstCreate,
+                )
+                .unwrap();
+            let identity = store
+                .association_path(&request.storage_ref)
+                .join(METADATA_NAME);
+            if unreadable {
+                fs::set_permissions(&identity, fs::Permissions::from_mode(0o0)).unwrap();
+            } else {
+                fs::write(&identity, b"not an identity").unwrap();
+            }
+            let outcome = store.attach(
+                "sandbox-first",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            );
+            assert_eq!(
+                store
+                    .attach_fixture
+                    .association_creates
+                    .load(Ordering::Relaxed),
+                1
+            );
+            assert_eq!(store.attach_fixture.seeds.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                outcome,
+                Err(StorageAttachError::Refused(
+                    StorageAttachRefusal::ExistingIdentityUnavailable
+                ))
+            );
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+    }
+
+    /// Local reopen proves retained attachment identity, not transport or Worker admission.
+    #[test]
+    fn same_holder_reopen_preserves_writer_generation_layout_and_slot_bytes() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        let (_, volume) = stored_association(&store, "storage-one", "sandbox-one", 3);
+        let slot = volume.join("worktrees/thread-one");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("retained.txt"), b"original slot work").unwrap();
+        let before = store.inspect("storage-one", 3);
+        drop(store);
+
+        let layout = stored_layout();
+        let request = StorageAttachmentRequest {
+            storage_ref: "storage-one".into(),
+            scope_digest: digest('b'),
+            attachment_generation: 3,
+            layout_digest: layout.layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: "storage-one-volume".into(),
+            }],
+        };
+        // No Docker is available: reseeding an initialized target would fail this admission.
+        for _ in 0..2 {
+            let mut reopened = test_store(&root);
+            let mounts = reopened
+                .attach(
+                    "sandbox-one",
+                    &request,
+                    &layout,
+                    StorageAttachAdmission::ExistingOnly,
+                )
+                .unwrap();
+            assert_eq!(mounts.len(), 1);
+            assert_eq!(mounts[0].source, volume);
+            assert_eq!(mounts[0].target, "/workspace");
+            let after = reopened.inspect("storage-one", 3);
+            assert_eq!(after["attachment"], before["attachment"]);
+            assert_eq!(after["state"], "attached");
+            assert_eq!(after["layoutDigest"], before["layoutDigest"]);
+            assert_eq!(after["scopeDigest"], before["scopeDigest"]);
+            assert_eq!(after["targets"], before["targets"]);
+            assert_eq!(
+                fs::read(slot.join("retained.txt")).unwrap(),
+                b"original slot work"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn assert_reconnect_refuses_layout_change(change_target: bool) {
@@ -3254,7 +6582,14 @@ pub(crate) mod tests {
                 volume_ref: "storage-one-volume".into(),
             }],
         };
-        let mounts = reopened.attach("sandbox-one", &request, &layout).unwrap();
+        let mounts = reopened
+            .attach(
+                "sandbox-one",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
         assert_eq!(mounts[0].source, volume);
 
         let mut changed_layout = layout;
@@ -3269,7 +6604,14 @@ pub(crate) mod tests {
         };
         changed_request.layout_digest = changed_layout.layout_digest();
         assert_eq!(
-            reopened.attach("sandbox-one", &changed_request, &changed_layout),
+            reopened
+                .attach(
+                    "sandbox-one",
+                    &changed_request,
+                    &changed_layout,
+                    StorageAttachAdmission::ExistingOnly
+                )
+                .map_err(StorageAttachError::message),
             Err("persistent storage identity conflict")
         );
         assert_eq!(fs::read(&path).unwrap(), original_metadata);
@@ -3280,7 +6622,12 @@ pub(crate) mod tests {
             ))
             .unwrap();
         changed_request.attachment_generation = 4;
-        let successor = reopened.attach("sandbox-next", &changed_request, &changed_layout);
+        let successor = reopened.attach(
+            "sandbox-next",
+            &changed_request,
+            &changed_layout,
+            StorageAttachAdmission::ExistingOnly,
+        );
         assert_eq!(&successor.unwrap()[0].source, expected_volume);
         assert_eq!(
             fs::read(volume.join("retained.txt")).unwrap(),
@@ -3404,7 +6751,12 @@ pub(crate) mod tests {
             }],
         };
         let mounts = reopened
-            .attach("sandbox-next", &request, &layout)
+            .attach(
+                "sandbox-next",
+                &request,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
             .expect("the freshly admitted successor must reuse the retained initialized volume");
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].target, "/workspace");
@@ -3420,6 +6772,77 @@ pub(crate) mod tests {
         assert_eq!(
             fs::read(volume.join("retained.txt")).unwrap(),
             b"retained worker bytes"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A late exact predecessor proof cannot detach a different retained holder.
+    #[test]
+    fn predecessor_attach_and_late_release_preserve_successor_writer_and_bytes() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let (_, volume) = stored_association(&store, "storage-one", "sandbox-old", 3);
+        fs::write(volume.join("retained.txt"), b"original writer work").unwrap();
+        let layout = stored_layout();
+        let predecessor = StorageAttachmentRequest {
+            storage_ref: "storage-one".into(),
+            scope_digest: digest('b'),
+            attachment_generation: 3,
+            layout_digest: layout.layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: "storage-one-volume".into(),
+            }],
+        };
+        // Fixture proof exercises only the Host transition, not production absence qualification.
+        let old_proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(Some("sandbox-old"));
+        store.release_writer(&old_proof).unwrap();
+        let successor = StorageAttachmentRequest {
+            attachment_generation: 4,
+            ..predecessor.clone()
+        };
+        let mounts = store
+            .attach(
+                "sandbox-next",
+                &successor,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .unwrap();
+        assert_eq!(mounts[0].source, volume);
+        fs::write(volume.join("successor.txt"), b"successor writer work").unwrap();
+        let admitted = store.inspect("storage-one", 4);
+        assert_eq!(admitted["state"], "attached");
+        assert_eq!(
+            admitted["attachment"],
+            json!({"generation": 4, "sandboxId": "sandbox-next"})
+        );
+        drop(store);
+
+        let mut reopened = test_store(&root);
+        let stale_attach = reopened
+            .attach(
+                "sandbox-old",
+                &predecessor,
+                &layout,
+                StorageAttachAdmission::ExistingOnly,
+            )
+            .map_err(StorageAttachError::message);
+        assert_eq!(stale_attach, Err("persistent storage identity conflict"));
+        reopened.release_writer(&old_proof).unwrap();
+        drop(reopened);
+        let observed = test_store(&root).inspect("storage-one", 4);
+        assert_eq!(observed["attachment"], admitted["attachment"]);
+        assert_eq!(observed["state"], "attached");
+        assert_eq!(observed["layoutDigest"], admitted["layoutDigest"]);
+        assert_eq!(observed["targets"], admitted["targets"]);
+        assert_eq!(
+            fs::read(volume.join("retained.txt")).unwrap(),
+            b"original writer work"
+        );
+        assert_eq!(
+            fs::read(volume.join("successor.txt")).unwrap(),
+            b"successor writer work"
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -3452,6 +6875,10 @@ pub(crate) mod tests {
             root: root.clone(),
             docker_socket: PathBuf::from("/missing"),
             owner_uid: foreign_uid,
+            verified_root: Arc::new(File::open(&root).unwrap()),
+            verified_associations: BTreeMap::new(),
+            attach_fixture: AttachFixture::default(),
+            fixture_before_write: None,
         };
         let layout = ImageStorageLayout {
             release_identity: Value::Null,
@@ -3474,10 +6901,12 @@ pub(crate) mod tests {
             targets: Vec::new(),
         };
         let association = store.association_path(&request.storage_ref);
+        // Preserve the original child-identity failure; do not fail earlier on the test's foreign uid.
+        let root_file = File::open(&root).unwrap();
 
         assert!(
             store
-                .create_association(&association, &request, &layout)
+                .create_association(&root_file, &request, &layout)
                 .is_err()
         );
         assert!(!path_exists_nofollow(&association));

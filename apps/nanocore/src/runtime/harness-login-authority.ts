@@ -253,7 +253,7 @@ function readHarnessLoginBinding(
   h.lifecycle_state AS harnessState, h.drain_state AS harnessDrain,
   h.operation_state AS operationState, h.operation, h.command_body_json AS command,
   s.sandbox_integration_binding_ref AS integrationRef,
-  s.runtime_target_id AS targetId, s.origin_physical_epoch AS physicalEpoch,
+  s.runtime_target_id AS targetId, s.origin_host_epoch_id AS physicalEpoch,
   s.lifecycle_state AS sandboxState, s.health_state AS sandboxHealth,
   s.drain_state AS sandboxDrain, s.cleanup_state AS sandboxCleanup
   FROM agent_session_runtime_bindings b

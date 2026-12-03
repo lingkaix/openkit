@@ -214,6 +214,32 @@ describe('Workspace Material authority', () => {
         first.materialId
       );
 
+      workspaceDb.sqlite.transaction(() => {
+        workspaceDb.sqlite
+          .prepare(`INSERT INTO thread_material_bindings (
+            workspace_id, thread_id, material_id, binding_state, inclusion_state,
+            last_mutation_request_id, created_at, updated_at
+          ) VALUES (?, 'thread_one', ?, 'bound', 'included', 'format_witness', ?, ?)`)
+          .run(workspaceDb.workspaceId, second.materialId, firstCreatedAt, firstCreatedAt);
+        expect(
+          workspaceDb.sqlite
+            .prepare(`SELECT material_id FROM thread_material_bindings
+              WHERE workspace_id = ? AND thread_id = 'thread_one' AND binding_state = 'bound'
+              ORDER BY material_id`)
+            .all(workspaceDb.workspaceId)
+        ).toEqual([first.materialId, second.materialId].sort().map((id) => ({ material_id: id })));
+        for (const read of [getThreadMaterial, selectQueuedThreadMaterialRevision]) {
+          expect(() => read(workspaceDb, 'thread_one')).toThrowError(
+            expect.objectContaining({ code: 'recovery_required' })
+          );
+        }
+      })();
+      workspaceDb.sqlite
+        .prepare(`DELETE FROM thread_material_bindings
+          WHERE workspace_id = ? AND thread_id = 'thread_one' AND material_id = ?`)
+        .run(workspaceDb.workspaceId, second.materialId);
+      expect(materialAuthoritySnapshot(workspaceDb)).toEqual(beforeCompetingBind);
+
       workspaceDb.sqlite
         .prepare(
           'UPDATE thread_material_bindings SET latest_queued_revision_id = ? WHERE workspace_id = ? AND thread_id = ? AND material_id = ?'

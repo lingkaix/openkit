@@ -1,4 +1,10 @@
+import { entityIdPattern } from '@openkit/protocol';
 import { z } from 'zod';
+import {
+  type WorkerStorageCreateSuccess,
+  WorkerStoragePlacementInputSchema,
+  WorkerStoragePlacementRecordSchema,
+} from '../runtime/worker-storage-binding-records.js';
 
 const identity = z.string().min(1);
 const revision = z.number().int().nonnegative().safe();
@@ -32,21 +38,19 @@ const contributor = z
   })
   .strict();
 /** Complete existing private binding result; unknown authority-bearing fields never cross the peer. */
-export const ControlWorkerStorageResultSchema = z
+const workerStorageBindingSchema = z
   .object({
     attachmentGeneration: revision,
     contributors: z.array(contributor),
     createdAt: identity,
-    currentAgentSessionId: z.string().nullable(),
     currentSandboxBindingRef: z.string().nullable(),
-    currentThreadId: z.string().nullable(),
-    currentWorkSlotRef: z.string().nullable(),
     deploymentId: identity,
     layout,
     layoutDigest: identity,
     purgedAt: z.string().nullable(),
     revision,
     runtimeTargetId: identity,
+    sandboxId: z.string().regex(entityIdPattern('sbx')),
     scopeDigest: identity,
     state: z.enum(['idle', 'reserved', 'attached', 'unknown', 'purge-pending', 'purged']),
     storageRef: identity,
@@ -55,6 +59,11 @@ export const ControlWorkerStorageResultSchema = z
     workspaceId: identity,
   })
   .strict();
+/** Closed ephemeral Native ACK; missing or unknown provenance never becomes affirmative. */
+export const ControlWorkerStorageResultSchema = z
+  .object({ binding: workerStorageBindingSchema, firstCommit: z.boolean() })
+  .strict();
+const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const clock = { now: z.string().optional() };
 const selected = {
   ...clock,
@@ -81,6 +90,29 @@ const exact = {
   expectedRevision: revision,
   attachmentGeneration: revision,
 };
+/** Result from A2's admitted Create consumer, paired with its original placement and authenticated connection. */
+const originalCreateSuccess = z
+  .object({
+    original: WorkerStoragePlacementRecordSchema.strict(),
+    connectionGeneration: revision.positive(),
+    result: z
+      .object({
+        sandboxId: identity,
+        state: identity,
+        providerNativeId: identity.refine((value) => !/[\r\n\0]/.test(value)),
+        storage: z
+          .object({
+            storageRef: identity,
+            attachmentGeneration: revision.positive(),
+            scopeDigest: digest,
+            layoutDigest: digest,
+            targets: z.array(target.omit({ active: true })),
+          })
+          .strict(),
+      })
+      .strict(),
+  })
+  .strict() satisfies z.ZodType<WorkerStorageCreateSuccess>;
 /** One closed binding lifecycle family; current callbacks are evaluated on Main after native open. */
 export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
   z
@@ -88,15 +120,32 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...selected,
       ...reservation,
       kind: z.literal('create-and-reserve'),
+      placement: WorkerStoragePlacementInputSchema,
       deploymentId: identity,
     })
     .strict(),
-  z.object({ ...selected, ...reservation, kind: z.literal('reserve-existing') }).strict(),
+  z
+    .object({
+      ...selected,
+      ...reservation,
+      kind: z.literal('reserve-existing'),
+      placement: WorkerStoragePlacementInputSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('bind-placement-native-id'),
+      original: WorkerStoragePlacementRecordSchema.strict(),
+      providerNativeId: identity,
+    })
+    .strict(),
   z
     .object({
       ...selected,
       reuseWorkSlotRef: identity.optional(),
       kind: z.literal('admit-contributor'),
+      agentSessionId: identity,
+      admissionAttemptId: z.string().regex(entityIdPattern('attempt')),
     })
     .strict(),
   z
@@ -105,6 +154,7 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('activate'),
       sandboxBindingRef: identity,
       targets: z.array(target),
+      createSuccess: originalCreateSuccess.optional(),
     })
     .strict(),
   z

@@ -5,11 +5,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
+import { persistLlmCapabilityCallSystemPromptDigestInDb } from '../capability/usage-ledger-native.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import type { ControlStoreProductReadHandle } from './control-store-product-records.js';
-import { type CoreDb, openCoreReadDb, openWorkspaceReadDb, type WorkspaceDb } from './db.js';
+import {
+  bindWorkspaceSqlite,
+  type CoreDb,
+  openCoreReadDb,
+  openWorkspaceReadDb,
+  type WorkspaceDb,
+} from './db.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { SECURITY_TRIGGER_OWNER } from './security-trigger-port.js';
 
@@ -62,8 +69,10 @@ const k8Tables = {
     'worker_control_rejected_evidence',
     'worker_control_sequence_fingerprints',
     'worker_image_settlements',
+    'worker_start_bindings',
     'worker_storage_bindings',
     'worker_storage_contributors',
+    'worker_storage_participants',
   ],
 } as const;
 
@@ -194,6 +203,108 @@ describe('K8 exact Core and NanoHost schema', () => {
 });
 
 describe('fresh Core and Workspace setup', () => {
+  it('stores a permanent receipt for a new service verb on the single Core baseline', () => {
+    const sqlite = new Database(':memory:');
+    try {
+      applyNativeScopeMigrations(sqlite, 'core');
+      sqlite
+        .prepare(`INSERT INTO idempotency_requests
+          (request_key, command_name, request_id, scope_json, input_hash, response_kind,
+           response_id, response_json, created_at, expires_at)
+          VALUES (?, ?, ?, '{"coreId":"server"}', ?, 'storage-receipt', ?, '{}', ?, NULL)`)
+        .run(
+          'request-1',
+          'record-service-effect',
+          'request-1',
+          'input-hash',
+          'effect-1',
+          '2026-12-03T00:00:00.000Z'
+        );
+      expect(
+        sqlite.prepare('SELECT command_name, expires_at FROM idempotency_requests').get()
+      ).toEqual({ command_name: 'record-service-effect', expires_at: null });
+      expect(sqlite.prepare('SELECT count(*) FROM __drizzle_migrations').pluck().get()).toBe(1);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('checks Workspace prompt digests by family and validates the retained writer format', () => {
+    const sqlite = new Database(':memory:');
+    try {
+      applyNativeScopeMigrations(sqlite, 'workspace');
+      const workspaceDb = bindWorkspaceSqlite(
+        sqlite,
+        '',
+        'ws_00000000-0000-7000-8000-000000000001'
+      );
+      const insert = sqlite.prepare(`INSERT INTO capability_calls
+        (call_id, workspace_id, capability_id, family, operation, status, redaction_class)
+        VALUES (?, ?, ?, ?, ?, 'running', 'metadata-only')`);
+      insert.run(
+        'cap_00000000-0000-7000-8000-000000000001',
+        workspaceDb.workspaceId,
+        'llm.next-gateway-entry',
+        'llm',
+        'next-gateway-entry'
+      );
+      insert.run(
+        'cap_00000000-0000-7000-8000-000000000002',
+        workspaceDb.workspaceId,
+        'mcp.call-tool',
+        'mcp',
+        'call-tool'
+      );
+      const systemPromptDigest = `sha256:${createHash('sha256').update('prompt').digest('hex')}`;
+      const update = sqlite.prepare(
+        'UPDATE capability_calls SET system_prompt_digest = ? WHERE call_id = ?'
+      );
+      expect(
+        update.run(systemPromptDigest, 'cap_00000000-0000-7000-8000-000000000001').changes
+      ).toBe(1);
+      expect(() =>
+        update.run(systemPromptDigest, 'cap_00000000-0000-7000-8000-000000000002')
+      ).toThrow('CHECK constraint failed: capability_calls_system_prompt_digest_check');
+      expect(
+        sqlite
+          .prepare('SELECT call_id, system_prompt_digest FROM capability_calls ORDER BY call_id')
+          .all()
+      ).toEqual([
+        {
+          call_id: 'cap_00000000-0000-7000-8000-000000000001',
+          system_prompt_digest: systemPromptDigest,
+        },
+        { call_id: 'cap_00000000-0000-7000-8000-000000000002', system_prompt_digest: null },
+      ]);
+      insert.run(
+        'cap_00000000-0000-7000-8000-000000000003',
+        workspaceDb.workspaceId,
+        'llm.responses',
+        'llm',
+        'responses'
+      );
+      // RAW-SQL(corruption): retained format version 2; the owner writes version 1 only.
+      sqlite
+        .prepare('UPDATE capability_calls SET schema_version = 2 WHERE call_id = ?')
+        .run('cap_00000000-0000-7000-8000-000000000003');
+      expect(() =>
+        persistLlmCapabilityCallSystemPromptDigestInDb({
+          workspaceDb,
+          callId: 'cap_00000000-0000-7000-8000-000000000003',
+          systemPromptDigest,
+        })
+      ).toThrow('Unsupported retained record format.');
+      const baseline = readFileSync(
+        new URL('../../drizzle/workspace/0000_baseline.sql', import.meta.url)
+      );
+      expect(sqlite.prepare('SELECT created_at,hash FROM __drizzle_migrations').all()).toEqual([
+        { created_at: 1794664200000, hash: createHash('sha256').update(baseline).digest('hex') },
+      ]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it.each(['core', 'workspace', 'user', 'app', 'extensions/nanohost'] as const)(
     'packages the complete native journal and SQL for %s',
     (scope) => {

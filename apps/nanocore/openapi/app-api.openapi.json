@@ -53208,8 +53208,7 @@
                                         ]
                                       },
                                       "text": {
-                                        "type": "string",
-                                        "minLength": 1
+                                        "type": "string"
                                       }
                                     },
                                     "required": [
@@ -56548,8 +56547,7 @@
                                           ]
                                         },
                                         "text": {
-                                          "type": "string",
-                                          "minLength": 1
+                                          "type": "string"
                                         }
                                       },
                                       "required": [
@@ -60424,8 +60422,7 @@
                                   ]
                                 },
                                 "text": {
-                                  "type": "string",
-                                  "minLength": 1
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -63798,8 +63795,7 @@
                                           ]
                                         },
                                         "text": {
-                                          "type": "string",
-                                          "minLength": 1
+                                          "type": "string"
                                         }
                                       },
                                       "required": [
@@ -67330,8 +67326,7 @@
                     ]
                   },
                   "text": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -70366,8 +70361,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -73868,8 +73862,7 @@
                                     ]
                                   },
                                   "text": {
-                                    "type": "string",
-                                    "minLength": 1
+                                    "type": "string"
                                   }
                                 },
                                 "required": [
@@ -78350,8 +78343,7 @@
                             ]
                           },
                           "text": {
-                            "type": "string",
-                            "minLength": 1
+                            "type": "string"
                           }
                         },
                         "required": [
@@ -82588,8 +82580,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -86360,8 +86351,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -90347,8 +90337,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -119831,8 +119820,7 @@
                           ]
                         },
                         "text": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -123435,8 +123423,7 @@
                     ]
                   },
                   "text": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -126420,7 +126407,7 @@
             "type": "string",
             "minLength": 1
           },
-          "modelId": {
+          "logicalModelId": {
             "type": "string",
             "minLength": 1
           },
@@ -126855,8 +126842,7 @@
                           ]
                         },
                         "text": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -139129,8 +139115,7 @@
                             ]
                           },
                           "text": {
-                            "type": "string",
-                            "minLength": 1
+                            "type": "string"
                           }
                         },
                         "required": [
@@ -146991,6 +146976,51 @@
                           "type": "string"
                         }
                       }
+                    }
+                  ]
+                },
+                {
+                  "anyOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "systemPromptDigest"
+                        ]
+                      }
+                    },
+                    {
+                      "properties": {
+                        "capabilityId": {
+                          "enum": [
+                            "llm.chat_completions",
+                            "llm.responses"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "capabilityId"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "anyOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "systemPromptDigest"
+                        ]
+                      }
+                    },
+                    {
+                      "properties": {
+                        "family": {
+                          "const": "llm"
+                        }
+                      },
+                      "required": [
+                        "family"
+                      ]
                     }
                   ]
                 }
@@ -163119,8 +163149,7 @@
                           ]
                         },
                         "text": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -166723,8 +166752,7 @@
                     ]
                   },
                   "text": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -175583,7 +175611,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^[a-f0-9]{64}$"
+                "pattern": "^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
               {
                 "type": "null"
@@ -175615,7 +175643,31 @@
           "freshEmpty",
           "observedAt"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ready": {
+                "const": true
+              },
+              "physicalEpoch": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ready": {
+                "const": false
+              },
+              "physicalEpoch": {
+                "type": "null"
+              }
+            }
+          }
+        ]
       },
       "nanohost.token-issue.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -184236,5 +184288,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:594069a350049b56cb335cae0f120544ce85f1551ea1ee5552daec7e85c144d5"
+  "x-openkit-source-digest": "sha256:fcd92f6c1d32ccfdede8fc5d959fe0143fb73639363d564db09785b2a710fc53"
 }

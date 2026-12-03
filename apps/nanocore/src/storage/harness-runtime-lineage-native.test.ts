@@ -9,8 +9,18 @@ import {
   initializeNanoHostRuntimeCheckVersions,
   openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  activateWorkerStorageAttachment,
+  getWorkerStorageBinding,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-binding-records.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import {
+  openNanoHostTestOwner,
+  reserveTestNanoHostSandbox,
+} from '../test-support/nanohost-owner.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultInjectionPlan } from '../vault-injection-plans.js';
@@ -37,6 +47,46 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+/** Promotes a reserved original so Harness admission sees a ready Sandbox. */
+function admittingSandboxActivation(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  connectionGeneration: number,
+  sandboxBindingRef: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now: timestamp,
+    createSuccess: {
+      original,
+      connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
+
 /** Creates valid owner records without claiming material resolution or physical injection. */
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'harness-runtime-lineage-'));
@@ -61,7 +111,7 @@ async function fixture() {
     freshEmpty: true,
     predecessorFenced: true,
     ready: true,
-    physicalEpoch: 'e'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-e'),
     observedAt: timestamp,
   });
   const reference = await createVaultReference(db, {
@@ -105,6 +155,46 @@ async function fixture() {
     backendCapabilityRequirement: 'runtime-env',
     now: () => timestamp,
   });
+  const workspaceId = testEntityId('ws', 'runtime-lineage-workspace');
+  const threadId = testEntityId('th', 'runtime-lineage-thread');
+  const sandboxBindingRef = 'lineage-sandbox-binding';
+  const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
+  const imageDigest = `sha256:${'f'.repeat(64)}`;
+  let sandboxRuntimeId = '';
+  nanoHost.setup((sqlite) => {
+    const admitted = getNanoHostRuntimeTarget({ sqlite }, target!.targetId);
+    if (!admitted?.physicalEpoch) throw new Error('Lineage fixture has no admitted RuntimeTarget.');
+    const placement = reserveTestNanoHostSandbox(sqlite, {
+      target: admitted,
+      attemptId: testEntityId('attempt', 'runtime-lineage-attempt'),
+      workspaceId,
+      threadId,
+      agentSessionId: identity.agentSessionId,
+      now: timestamp,
+      projection: {
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef: 'lineage-integration',
+        sandboxCompatibilityKey,
+        imageDigest,
+        environmentClass: 'fixture',
+        maxOpenSessions: 2,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    });
+    const binding = getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef });
+    if (!binding) throw new Error('Lineage fixture reservation has no storage binding.');
+    activateWorkerStorageAttachment(
+      { sqlite },
+      admittingSandboxActivation(
+        placement,
+        binding,
+        admitted.connectionGeneration,
+        sandboxBindingRef
+      )
+    );
+    sandboxRuntimeId = placement.sandboxRuntimeId;
+  });
   await createNanoHostHarnessRuntime(nanoHost.storage.owner, {
     maxActiveTurns: 1,
     adapterId: 'codex',
@@ -112,12 +202,12 @@ async function fixture() {
     harnessBindingRef: 'lineage-harness-binding',
     harnessCompatibilityKey: 'd'.repeat(64),
     harnessInstanceId: identity.harnessInstanceId,
-    imageDigest: `sha256:${'f'.repeat(64)}`,
-    originPhysicalEpoch: 'e'.repeat(64),
-    sandboxBindingRef: 'lineage-sandbox-binding',
-    sandboxCompatibilityKey: 'a'.repeat(64),
+    imageDigest,
+    originPhysicalEpoch: testEntityId('hepoch', 'epoch-e'),
+    sandboxBindingRef,
+    sandboxCompatibilityKey,
     sandboxIntegrationBindingRef: 'lineage-integration',
-    sandboxRuntimeId: 'lineage-sandbox',
+    sandboxRuntimeId,
     runtimeTargetId: target!.targetId,
     timestamp,
   });
@@ -125,8 +215,8 @@ async function fixture() {
     ...identity,
     agentSessionCompatibilityKey: 'b'.repeat(64),
     effectiveSetupGeneration: 1,
-    threadId: testEntityId('th', 'runtime-lineage-thread'),
-    workspaceId: testEntityId('ws', 'runtime-lineage-workspace'),
+    threadId,
+    workspaceId,
     timestamp,
   });
   const file: Version = {

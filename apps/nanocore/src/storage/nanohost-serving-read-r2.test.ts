@@ -8,14 +8,25 @@ import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import type { WorkerGovernanceTurnExecutor } from '../runtime/worker-governance-turn-executor.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  activateWorkerStorageAttachment,
+  getWorkerStorageBinding,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-binding-records.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { reserveTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -24,6 +35,47 @@ import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
+
+/** Promotes a reserved original so Harness admission sees a ready Sandbox. */
+function admittingSandboxActivation(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  connectionGeneration: number,
+  sandboxBindingRef: string,
+  now: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now,
+    createSuccess: {
+      original,
+      connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
 
 it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget as available capacity', async () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-k7-native-observation-'));
@@ -93,7 +145,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
       ...placement,
       kind: 'ready',
       connectionGeneration: 1,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
       ready: true,
       freshEmpty: true,
       predecessorFenced: true,
@@ -130,18 +182,57 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
     )
   ).rejects.toMatchObject({ code: 'operation_storage_unavailable', status: 503 });
 
+  const sandboxBindingRef = 'idle-sandbox-binding';
+  const sandboxCompatibilityKey = `sha256:${'b'.repeat(64)}`;
+  const imageDigest = `sha256:${'d'.repeat(64)}`;
+  const sandboxRuntimeId = mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const admitted = getNanoHostRuntimeTarget({ sqlite }, placement.targetId);
+    if (!admitted?.physicalEpoch)
+      throw new Error('Serving read fixture has no admitted RuntimeTarget.');
+    const reserved = reserveTestNanoHostSandbox(sqlite, {
+      target: admitted,
+      attemptId: testEntityId('attempt', 'idle-serving'),
+      workspaceId: continuity.workspaceId,
+      threadId: continuity.threadId,
+      agentSessionId: continuity.agentSessionId,
+      now: placement.observedAt,
+      projection: {
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef: 'idle-sandbox-integration',
+        sandboxCompatibilityKey,
+        imageDigest,
+        environmentClass: 'fixture',
+        maxOpenSessions: 2,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+      },
+    });
+    const stored = getWorkerStorageBinding({ sqlite }, { storageRef: reserved.storageRef });
+    if (!stored) throw new Error('Serving read fixture reservation has no storage binding.');
+    activateWorkerStorageAttachment(
+      { sqlite },
+      admittingSandboxActivation(
+        reserved,
+        stored,
+        admitted.connectionGeneration,
+        sandboxBindingRef,
+        placement.observedAt
+      )
+    );
+    return reserved.sandboxRuntimeId;
+  });
   await createNanoHostHarnessRuntime(native.value.owner, {
     adapterId: 'codex',
     adapterVersion: '0.153.4',
     harnessBindingRef: 'idle-harness-binding',
     harnessCompatibilityKey: 'c'.repeat(64),
     harnessInstanceId: 'idle-harness',
-    imageDigest: `sha256:${'d'.repeat(64)}`,
-    originPhysicalEpoch: 'a'.repeat(64),
-    sandboxBindingRef: 'idle-sandbox-binding',
-    sandboxCompatibilityKey: 'b'.repeat(64),
+    imageDigest,
+    originPhysicalEpoch: testEntityId('hepoch', 'epoch-a'),
+    sandboxBindingRef,
+    sandboxCompatibilityKey,
     sandboxIntegrationBindingRef: 'idle-sandbox-integration',
-    sandboxRuntimeId: 'idle-sandbox',
+    sandboxRuntimeId,
     runtimeTargetId: placement.targetId,
     timestamp: placement.observedAt,
   });
@@ -206,7 +297,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
             leaseId: 'original-lease',
             turnSequence: 1,
             runtimeTargetId: placement.targetId,
-            physicalEpoch: 'a'.repeat(64),
+            physicalEpoch: testEntityId('hepoch', 'epoch-a'),
             connectionGeneration: 1,
           },
           nativeResume: {

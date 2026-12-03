@@ -1,7 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  type NanoHostOwnerBinding,
+} from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
@@ -13,10 +16,17 @@ import {
 import {
   type AuthorizeWorkerStorageContributor,
   getWorkerStorageBinding,
+  getWorkerStoragePlacement,
   prepareWorkerStorageContributor,
+  projectWorkerStorageReservation,
+  projectWorkerStorageResult,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageContributor,
+  type WorkerStoragePlacementInput,
+  type WorkerStoragePlacementRecord,
+  type WorkerStorageReservationAcknowledgement,
+  type WorkerStorageReservationProjection,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
   workerStorageSchedulerRows,
@@ -24,7 +34,14 @@ import {
 
 type WorkerStorageAttachmentCommand = Extract<
   Parameters<ReturnType<typeof getControlStoreWorkerClient>['workerStorageBinding']>[1],
-  { kind: 'create-and-reserve' | 'reserve-existing' | 'admit-contributor' | 'activate' }
+  {
+    kind:
+      | 'create-and-reserve'
+      | 'reserve-existing'
+      | 'admit-contributor'
+      | 'activate'
+      | 'bind-placement-native-id';
+  }
 >;
 
 /** The owner evaluates the local guard just before posting the closed Native CAS command. */
@@ -42,15 +59,26 @@ export interface AdmittedWorkerStorageAttachment {
   readonly target: NanoHostRuntimeTargetRecord;
   readonly read: AdmittedNanoHostTransportStorage['owner']['read'];
   readonly write: WriteNanoHostStorageAttachment;
+  /** Native per-call provenance is required for C1; metadata-only recovery does not need this port. */
+  readonly writeReservation?: NanoHostOwnerBinding['writeStorageReservation'];
+  /** Gives this preparation the exact Native first-commit acknowledgement, never a read-back. */
+  readonly acceptFirstReservation?: (receipt: WorkerStorageReservationAcknowledgement) => void;
   readonly authorizeContributor: AuthorizeWorkerStorageContributor;
+  /** Original resolved create facts supplied by the placement owner; absence refuses v1 reservation. */
+  readonly placement?: Omit<WorkerStoragePlacementInput, 'createAttemptId' | 'target'>;
   isCurrentAttempt(): boolean;
 }
 
 export {
   type AuthorizeWorkerStorageContributor,
   authorizeAttachedWorkerStorageReplacement,
+  getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  getWorkerStorageParticipant,
+  getWorkerStoragePlacement,
+  hasOtherHeldWorkerStorageParticipants,
+  listHeldWorkerStoragePlacements,
   listWorkerStorageBindings,
   resolveWorkerStorageWorkSlotRef,
   selectWorkerStorageBinding,
@@ -58,10 +86,14 @@ export {
   WorkerStorageBindingError,
   type WorkerStorageContributor,
   type WorkerStorageLayout,
+  type WorkerStorageParticipant,
+  type WorkerStoragePlacementInput,
+  type WorkerStoragePlacementRecord,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
   workerStorageDefaultWorkSlotRef,
   workerStorageLayoutDigest,
+  workerStorageProviderAddress,
   workerStorageScopeDigest,
 } from './worker-storage-binding-records.js';
 
@@ -119,31 +151,45 @@ function admittedSelection<
   };
 }
 
-/** Uses the existing pre-post authority boundary. The Native transaction still decides the CAS. */
+/** Uses the existing pre-post guard; only a Native first-commit acknowledgement grants C1 success. */
 async function prepareAttachmentPublisher(
   coreDb: CoreDb,
   admitted: AdmittedWorkerStorageAttachment | undefined,
-  authorizeContributor: AuthorizeWorkerStorageContributor | undefined
+  authorizeContributor: AuthorizeWorkerStorageContributor | undefined,
+  requireFirstCommit = false
 ) {
   if (!admitted) {
+    if (requireFirstCommit)
+      throw new WorkerStorageBindingError(
+        'authorization_denied',
+        'Original Create requires its admitted Native reservation writer.'
+      );
     const { client, database } = await bindingWriter(coreDb);
     return (input: WorkerStorageAttachmentCommand) => client.workerStorageBinding(database, input);
   }
   const { target, attemptId } = admitted;
   const authorize = authorizeContributor ?? admitted.authorizeContributor;
   return async (
-    input: WorkerStorageAttachmentCommand,
+    input: Exclude<WorkerStorageAttachmentCommand, { kind: 'bind-placement-native-id' }>,
     prior?: WorkerStorageBinding | null,
     contributors: readonly WorkerStorageContributor[] = []
   ) => {
     let authorityRefused = false;
     try {
-      return await admitted.write(input, {
+      const authority = {
         attemptId,
-        verifyBeforePost: (sqlite) =>
+        verifyBeforePost: (sqlite: Database.Database) =>
           sqlite
             .transaction(() => {
               const owner = { sqlite };
+              // Recovery is an original-key decision. A changed prior or connection cannot prove an earlier post failed.
+              if (
+                (input.kind === 'create-and-reserve' || input.kind === 'reserve-existing') &&
+                getWorkerStoragePlacement(owner, {
+                  createAttemptId: input.placement.createAttemptId,
+                })
+              )
+                return true;
               const current = getNanoHostRuntimeTarget(owner, target.targetId);
               if (
                 !current?.ready ||
@@ -163,13 +209,32 @@ async function prepareAttachmentPublisher(
               )
                 return false;
               authorityRefused =
-                (input.kind !== 'activate' &&
+                ('authorizedContributorRefs' in input &&
                   input.authorizedContributorRefs.length !== contributors.length) ||
                 !contributors.every(authorize);
               return !authorityRefused;
             })
             .deferred(),
-      });
+      };
+      if (requireFirstCommit) {
+        if (
+          !admitted.writeReservation ||
+          (input.kind !== 'create-and-reserve' && input.kind !== 'reserve-existing')
+        )
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'Original Create requires its Native first-commit acknowledgement.'
+          );
+        const acknowledged = await admitted.writeReservation(input, authority);
+        if (acknowledged?.firstCommit !== true)
+          throw new WorkerStorageBindingError(
+            'storage_fenced',
+            'Original Create reservation is historical or lacks first-commit provenance.'
+          );
+        admitted.acceptFirstReservation?.(acknowledged);
+        return acknowledged.binding;
+      }
+      return await admitted.write(input, authority);
     } catch (error) {
       if (authorityRefused)
         throw new WorkerStorageBindingError(
@@ -209,7 +274,94 @@ function readAttachmentBinding(
   return binding;
 }
 
-/** Creates and reserves the first attachment as one atomic native tuple; no idle partial association is published. */
+/** Keeps a retained origin distinct from the current admission target when recovering the original attempt. */
+function originalPlacement(
+  coreDb: CoreDb,
+  owner: AdmittedWorkerStorageAttachment | undefined
+): WorkerStoragePlacementInput {
+  if (!owner?.placement || !owner.target.physicalEpoch)
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage original create handoff is required.'
+    );
+  const original = requireNanoHostObservation(
+    coreDb,
+    (sqlite) => getWorkerStoragePlacement({ sqlite }, { createAttemptId: owner.attemptId }),
+    owner.read
+  );
+  return {
+    ...structuredClone(owner.placement),
+    createAttemptId: owner.attemptId,
+    target: {
+      identityId: owner.target.identityId,
+      deploymentId: owner.target.deploymentId,
+      connectionGeneration: owner.target.connectionGeneration,
+      originHostEpochId: original?.originHostEpochId ?? owner.target.physicalEpoch,
+    },
+  };
+}
+
+/** Reads one original attempt and its exact held binding in the caller's admitted Native snapshot; metadata grants no first delivery or retry. */
+export function readOriginalWorkerStorageAttachment(
+  owner: Parameters<typeof getWorkerStoragePlacement>[0],
+  createAttemptId: string
+) {
+  const placement = getWorkerStoragePlacement(owner, { createAttemptId });
+  if (!placement) return null;
+  const binding = getWorkerStorageBinding(owner, { storageRef: placement.storageRef });
+  if (!binding || placement.releaseProofRef !== null)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage original claim is missing or released.'
+    );
+  return { placement, binding, storage: projectWorkerStorageResult(binding) };
+}
+
+/** Binds inspected original-object evidence after FULL acknowledgement; read-back grants no provider effect. */
+export async function bindWorkerStoragePlacementNativeId(
+  coreDb: CoreDb,
+  input: { readonly original: WorkerStoragePlacementRecord; readonly providerNativeId: string },
+  owner: AdmittedWorkerStorageAttachment
+): Promise<WorkerStoragePlacementRecord> {
+  const snapshot = structuredClone(input);
+  if (owner.attemptId !== snapshot.original.createAttemptId)
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage original attempt does not match.'
+    );
+  await owner.write(
+    { kind: 'bind-placement-native-id', ...snapshot },
+    {
+      attemptId: snapshot.original.createAttemptId,
+      verifyBeforePost: (sqlite) =>
+        getWorkerStoragePlacement(
+          { sqlite },
+          {
+            sandboxRuntimeId: snapshot.original.sandboxRuntimeId,
+          }
+        ) !== null,
+    }
+  );
+  const record = requireNanoHostObservation(
+    coreDb,
+    (sqlite) =>
+      getWorkerStoragePlacement(
+        { sqlite },
+        {
+          sandboxRuntimeId: snapshot.original.sandboxRuntimeId,
+        }
+      ),
+    owner.read
+  );
+  if (!record)
+    throw new WorkerStorageBindingError(
+      'not_found',
+      'Worker storage original placement was not found.'
+    );
+  return record;
+}
+
+/** Prepares Create before Native FULL; C1 returns only for this call's first commit, while frozen metadata callers retain original-key recovery. */
 export async function createAndReserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: Omit<
@@ -218,10 +370,34 @@ export async function createAndReserveWorkerStorageAttachment(
   > & { readonly deploymentId: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributor, ...facts } = input;
+  const { authorizeContributor, prepareCreate, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
-  const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
-  const storageRef = allocateEntityId('wst');
+  const original = owner
+    ? requireNanoHostObservation(
+        coreDb,
+        (sqlite) => readOriginalWorkerStorageAttachment({ sqlite }, owner.attemptId),
+        owner.read
+      )
+    : null;
+  if (original && prepareCreate)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Original Create reservation requires inspection before any new preparation.'
+    );
+  const publish = await prepareAttachmentPublisher(
+    coreDb,
+    owner,
+    authorizeContributor,
+    prepareCreate !== undefined
+  );
+  // Already frozen callers recover through A4's original-intent comparator, without another identity or preview.
+  const storageRef = original?.placement.storageRef ?? allocateEntityId('wst');
+  prepareCreate?.(
+    projectWorkerStorageReservation(
+      { storageRef, workspaceId: snapshot.workspaceId, attachmentGeneration: 0, targets: [] },
+      snapshot.layout
+    ).storage
+  );
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = admittedSelection(
     { storageRef, workspaceId: snapshot.workspaceId, contributors: [], attachmentGeneration: 0 },
@@ -235,13 +411,14 @@ export async function createAndReserveWorkerStorageAttachment(
       storageRef,
       expectedRevision: 1,
       kind: 'create-and-reserve',
+      placement: originalPlacement(coreDb, owner),
     },
     null,
     admitted.contributors
   );
 }
 
-/** Publishes the existing exact reserveWorkerStorageAttachment transition after its covering FULL acknowledgement. */
+/** Prepares from the selected binding; only an affirmative call-local Native commit permits C1 success, never a historical readback. */
 export async function reserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: WorkerStorageSelectionInput & {
@@ -249,31 +426,67 @@ export async function reserveWorkerStorageAttachment(
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
     readonly runtimeTargetId: string;
+    /** Synchronous Core preparation only; resolved placement facts remain mandatory at the Native boundary. */
+    readonly prepareCreate?: (storage: WorkerStorageReservationProjection) => void;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributor, ...facts } = input;
+  const { authorizeContributor, prepareCreate, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
-  const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
+  const original = owner
+    ? requireNanoHostObservation(
+        coreDb,
+        (sqlite) => readOriginalWorkerStorageAttachment({ sqlite }, owner.attemptId),
+        owner.read
+      )
+    : null;
+  if (original && prepareCreate)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Original Create reservation requires inspection before any new preparation.'
+    );
+  const publish = await prepareAttachmentPublisher(
+    coreDb,
+    owner,
+    authorizeContributor,
+    prepareCreate !== undefined
+  );
   const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+  prepareCreate?.(projectWorkerStorageReservation(binding, snapshot.layout).storage);
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration + 1);
-  return publish({ ...admitted.input, kind: 'reserve-existing' }, binding, admitted.contributors);
+  return publish(
+    { ...admitted.input, kind: 'reserve-existing', placement: originalPlacement(coreDb, owner) },
+    binding,
+    admitted.contributors
+  );
 }
 
 /** Publishes the existing exact admitWorkerStorageContributor transition after its covering FULL acknowledgement. */
 export async function admitWorkerStorageContributor(
   coreDb: CoreDb,
-  input: WorkerStorageSelectionInput & { readonly reuseWorkSlotRef?: string },
+  input: WorkerStorageSelectionInput & {
+    readonly agentSessionId: string;
+    readonly reuseWorkSlotRef?: string;
+  },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
+  if (!owner)
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Worker storage participant admission requires the admitted owner.'
+    );
   const { authorizeContributor, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
   const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
   const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
   const now = new Date().toISOString();
   const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
-  return publish({ ...admitted.input, kind: 'admit-contributor' }, binding, admitted.contributors);
+  return publish(
+    { ...admitted.input, kind: 'admit-contributor', admissionAttemptId: owner.attemptId },
+    binding,
+    admitted.contributors
+  );
 }
 
 /** Publishes the existing exact activateWorkerStorageAttachment transition after its covering FULL acknowledgement. */
@@ -281,6 +494,10 @@ export async function activateWorkerStorageAttachment(
   coreDb: CoreDb,
   input: {
     readonly attachmentGeneration: number;
+    /** Only the original Create consumer supplies this evidence; Native decides whether to promote. */
+    readonly createSuccess?: NonNullable<
+      Extract<WorkerStorageAttachmentCommand, { kind: 'activate' }>['createSuccess']
+    >;
     readonly expectedRevision: number;
     readonly now?: string;
     readonly sandboxBindingRef: string;
@@ -292,6 +509,24 @@ export async function activateWorkerStorageAttachment(
   const snapshot = structuredClone(input);
   const publish = await prepareAttachmentPublisher(coreDb, owner, undefined);
   const prior = owner ? readAttachmentBinding(coreDb, snapshot.storageRef, owner) : undefined;
+  if (owner) {
+    const original = requireNanoHostObservation(
+      coreDb,
+      (sqlite) => getWorkerStoragePlacement({ sqlite }, { createAttemptId: owner.attemptId }),
+      owner.read
+    );
+    if (
+      !original ||
+      original.releaseProofRef !== null ||
+      original.storageRef !== snapshot.storageRef ||
+      original.writerGeneration !== snapshot.attachmentGeneration
+    ) {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Worker storage activation does not match its original attempt.'
+      );
+    }
+  }
   return publish(
     {
       ...snapshot,
@@ -303,7 +538,7 @@ export async function activateWorkerStorageAttachment(
   );
 }
 
-/** Existing Native release CAS after the owning caller establishes Sandbox cleanup. */
+/** Existing Native release entry; ordinary cleanup alone does not establish qualified retirement. */
 export type WriteNanoHostStorageRelease = (
   input: Extract<
     Parameters<ReturnType<typeof getControlStoreWorkerClient>['workerStorageBinding']>[1],
@@ -331,7 +566,7 @@ export type WriteNanoHostStoragePurge = (
   authorizePurge: () => boolean
 ) => Promise<WorkerStorageBinding>;
 
-/** Publishes the existing exact releaseWorkerStorageAttachment transition after its covering FULL acknowledgement. */
+/** Sends legacy cleanup to the Native guard; positive release requires the qualified retirement handoff. */
 export async function releaseWorkerStorageAttachment(
   coreDb: CoreDb,
   input: {

@@ -232,7 +232,7 @@ it.each([
         ...target,
         freshEmpty: true,
         observedAt: timestamp,
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: testEntityId('hepoch', 'epoch-b'),
         predecessorFenced: true,
         ready: true,
       });

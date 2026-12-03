@@ -6,6 +6,7 @@ import {
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { type FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { evaluatePolicyKernel, selectThreadBoundaries } from '../policy/workspace-access.js';
 import type { CoreDb } from '../storage/db.js';
 import { resolvePersonalWorkspaceIdInDb } from '../storage/workspace-owner-records.js';
@@ -85,7 +86,8 @@ export function isThreadVisible(
   userId: string | undefined,
   administratorEligible = false,
   operation: string = 'thread.read',
-  policyActor?: ThreadPolicyActor
+  policyActor?: ThreadPolicyActor,
+  dependencyFailure?: 'throw'
 ): boolean {
   if (!userId) return false;
   try {
@@ -112,7 +114,8 @@ export function isThreadVisible(
         })
       ).effect === 'allow'
     );
-  } catch {
+  } catch (cause) {
+    if (dependencyFailure === 'throw' && !(cause instanceof StoreRecordNotFoundError)) throw cause;
     return false;
   }
 }
@@ -136,7 +139,8 @@ export function isThreadIdVisible(
   userId: string | undefined,
   administratorEligible = false,
   operation: string = 'thread.read',
-  policyActor?: ThreadPolicyActor
+  policyActor?: ThreadPolicyActor,
+  dependencyFailure?: 'throw'
 ): boolean {
   try {
     return isThreadVisible(
@@ -145,9 +149,11 @@ export function isThreadIdVisible(
       userId,
       administratorEligible,
       operation,
-      policyActor
+      policyActor,
+      dependencyFailure
     );
-  } catch {
+  } catch (cause) {
+    if (dependencyFailure === 'throw' && !(cause instanceof StoreRecordNotFoundError)) throw cause;
     return false;
   }
 }

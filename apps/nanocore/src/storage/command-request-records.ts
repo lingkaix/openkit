@@ -21,6 +21,10 @@ import type {
   CommandRequestResponseKind,
   CommandRequestScope,
 } from '../lib/store.js';
+import {
+  isNanoHostPhysicalEpoch,
+  matchesNanoHostPhysicalEpoch,
+} from '../runtime/nanohost-physical-epoch.js';
 import type { AppDb } from './app-db.js';
 import { lightAppDbPath, openExistingAppDb } from './app-db.js';
 import {
@@ -219,19 +223,25 @@ export function vaultEpochMayAuthorizeWriter(db: CoreDb, placement?: VaultEpochP
         .get() === undefined
     );
   }
+  if (!isNanoHostPhysicalEpoch(placement.physicalEpoch)) return false;
   const key = storageRequestId(vaultEpochFenceOccurrence(placement));
   if (readKernelRequestRow(db, key)) return false;
-  return (
-    db.sqlite
-      .prepare(`SELECT 1 FROM idempotency_requests
-    WHERE command_name='fence-vault-epoch' AND response_id=?
-      AND (schema_version<>1 OR response_kind<>'storage-receipt' OR response_json IS NULL
-        OR json_extract(response_json, '$.intent.target.physicalEpoch') IS NULL
-        OR (json_extract(response_json, '$.intent.deploymentId')=?
-          AND json_extract(response_json, '$.intent.target.physicalEpoch')=?))
-    LIMIT 1`)
-      .get(placement.runtimeTargetId, placement.deploymentId, placement.physicalEpoch) === undefined
-  );
+  const rows = db.sqlite
+    .prepare(`SELECT request_key AS requestKey
+      FROM idempotency_requests
+      WHERE command_name='fence-vault-epoch' AND (response_id=? OR response_id IS NULL)`)
+    .all(placement.runtimeTargetId) as { requestKey: string }[];
+  for (const row of rows) {
+    const record = readNanoHostEpochFenceRecord(db, row.requestKey);
+    if (record.state !== 'reserved' && record.state !== 'settled') return false;
+    const intent = record.state === 'settled' ? record.receipt.intent : record.intent;
+    if (
+      intent.deploymentId === placement.deploymentId &&
+      matchesNanoHostPhysicalEpoch(intent.target.physicalEpoch, placement.physicalEpoch)
+    )
+      return false;
+  }
+  return true;
 }
 
 const retainedEpochReceiptSchema = z.strictObject({
@@ -253,17 +263,17 @@ function parseEpochFenceIntent(input: unknown): NanoHostEpochInvalidation | null
   const parsed = NanoHostEpochInvalidationSchema.safeParse(input);
   if (!parsed.success) return null;
   const candidate = parsed.data;
+  if (!isNanoHostPhysicalEpoch(candidate.target.physicalEpoch)) return null;
   const expected = vaultEpochFenceOccurrence({
     deploymentId: candidate.deploymentId,
     generation: candidate.expectedGeneration,
     runtimeTargetId: candidate.target.runtimeTargetId,
     physicalEpoch: candidate.target.physicalEpoch,
   });
-  const digest = sha256CanonicalJson(candidate.target);
   if (
     expected.occurrenceKey !== candidate.occurrenceKey ||
     candidate.requestId !== storageRequestId(expected) ||
-    (candidate.inputDigest !== digest && candidate.inputDigest !== `sha256:${digest}`) ||
+    candidate.inputDigest !== sha256CanonicalJson(candidate.target) ||
     canonicalIdentifierName(candidate.target.holderReceiptIds) !==
       canonicalIdentifierName([...new Set(candidate.target.holderReceiptIds)].sort())
   )
@@ -302,6 +312,74 @@ export function readNanoHostEpochFenceRecord(
   } catch {
     return { state: 'unknown' };
   }
+}
+
+/** Finds the last applied restriction for this physical Epoch, without consulting writer eligibility. */
+export function readPriorVaultEpochRestriction(
+  db: CoreDb,
+  placement: VaultEpochPlacement
+):
+  | { readonly state: 'absent' | 'unknown' }
+  | { readonly state: 'settled'; readonly receipt: NanoHostEpochReceipt } {
+  const rows = db.sqlite
+    .prepare(`SELECT request_key AS requestKey FROM idempotency_requests
+      WHERE command_name='fence-vault-epoch' AND (response_id=? OR response_id IS NULL)`)
+    .all(placement.runtimeTargetId) as { requestKey: string }[];
+  let latest: { generation: number; receipt: NanoHostEpochReceipt } | undefined;
+  for (const { requestKey } of rows) {
+    const record = readNanoHostEpochFenceRecord(db, requestKey);
+    if (record.state !== 'settled' && record.state !== 'reserved') return { state: 'unknown' };
+    const intent = record.state === 'settled' ? record.receipt.intent : record.intent;
+    if (
+      intent.deploymentId !== placement.deploymentId ||
+      intent.target.runtimeTargetId !== placement.runtimeTargetId ||
+      intent.target.physicalEpoch !== placement.physicalEpoch
+    )
+      continue;
+    const generation = Number(intent.expectedGeneration);
+    const requested = Number(placement.generation);
+    if (
+      record.state !== 'settled' ||
+      !Number.isSafeInteger(generation) ||
+      generation < 1 ||
+      !Number.isSafeInteger(requested) ||
+      generation >= requested
+    )
+      return { state: 'unknown' };
+    if (!latest || generation > latest.generation) latest = { generation, receipt: record.receipt };
+  }
+  return latest ? { state: 'settled', receipt: latest.receipt } : { state: 'absent' };
+}
+
+/** Reads an exact physical Epoch's settled Core fence before a later admitted generation. */
+export function hasSettledNanoHostEpochFenceBefore(
+  db: CoreDb,
+  scope: {
+    readonly deploymentId: string;
+    readonly runtimeTargetId: string;
+    readonly physicalEpoch: string;
+    readonly generation: number;
+  }
+): boolean {
+  const rows = db.sqlite
+    .prepare(`SELECT request_key AS requestKey FROM idempotency_requests
+      WHERE command_name='fence-vault-epoch' AND response_id=?`)
+    .all(scope.runtimeTargetId) as { requestKey: string }[];
+  let found = false;
+  for (const { requestKey } of rows) {
+    const record = readNanoHostEpochFenceRecord(db, requestKey);
+    if (record.state === 'unknown' || record.state === 'absent') return false;
+    if (record.state !== 'settled') continue;
+    const { intent } = record.receipt;
+    if (
+      intent.deploymentId === scope.deploymentId &&
+      intent.target.runtimeTargetId === scope.runtimeTargetId &&
+      intent.target.physicalEpoch === scope.physicalEpoch &&
+      Number(intent.expectedGeneration) < scope.generation
+    )
+      found = true;
+  }
+  return found;
 }
 
 export function inspectNanoHostEpochFenceReceipt(
@@ -345,10 +423,12 @@ export function writeNanoHostEpochFenceReceipt(
   db: CoreDb,
   intent: NanoHostEpochInvalidation
 ): NanoHostEpochReceipt {
+  const valid = parseEpochFenceIntent(intent);
+  if (!valid) throw new Error('NanoHost Epoch census is outside its original occurrence.');
   const receipt = retainedEpochReceiptSchema.parse(
-    storageReceipt(intent, {
+    storageReceipt(valid, {
       disposition: 'applied',
-      result: { fencedHolderReceiptIds: intent.target.holderReceiptIds },
+      result: { fencedHolderReceiptIds: valid.target.holderReceiptIds },
     })
   );
   assertControlProductWriter(db.sqlite);

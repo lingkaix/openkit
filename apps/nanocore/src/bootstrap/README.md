@@ -9,12 +9,15 @@ This directory owns NanoCore process startup and shutdown checks around the data
 - `../index.ts` composes the process lifecycle and starts the server after required phases succeed.
 - Restart checks the RuntimeTarget set while the instance lock is held and transport admission is closed. An empty set needs no native publication; every retained target still requires the native restart fence and its FULL acknowledgement before recovery proceeds.
 - Preserve each phase's critical or non-critical failure semantics and fail closed before unsafe mutation or network exposure.
+- When phases share a subsystem, Diagnostics lists each phase's reasons in boot order and reports the highest severity. For example, unavailable Server work and Communication stores each supply their own storage reason to `diagnostics.app`.
 - Server-authority SQLite integrity failure stays critical: do not replace the database, initialize local identity, issue bootstrap credentials or bind the listener. Workspace authority failure instead records a process-local quarantine in `readiness.ts`; storage opens and recovery consumers share that admission result. Keep the original bytes in place and serve healthy siblings. User-private failure blocks only its dependents. Local boot invokes the shared Personal provisioner, which skips a quarantined current home and can provision a fresh successor only after terminal retirement; a quarantined Personal Workspace retains its diagnosis and bytes without preventing healthy scopes from serving.
 - The migrations phase rebuilds a Workspace derived index set only when that set is missing or invalid. A completed rebuild records `storage.index-rebuilt` with no blocks on ready storage and does not degrade readiness. An isolated rebuild failure records scoped index unavailability without refusing healthy authority. File-backed authority validates before any rebuild or recovery mutation.
 - After the fixed critical boot phases, the composition root probes the supervised retrieval service without source access. An unavailable child is contained and dependent retrieval requests fail explicitly; it does not create another critical startup phase. Shutdown closes owned retrieval children under the existing process deadline.
 - Product request handling and the one-time server owner credential flow belong outside this directory.
 
 ## Verification
+
+The claimed NanoHost cleanup continuation validates its current live Host Epoch with the existing canonical Protocol identity rule, not a 64-hex digest. Its exact target snapshot, original generation, Core submission proof and sole live continuation checks remain independent. The stored-only `pre-witness` marker gives no dispatch authority. A canonical-value repair does not qualify the producer-dependent first-dispatch path; its regression must use a lawful original submission rather than a directly seeded healthy Sandbox or receipt.
 
 Run the focused phase-order, lock, policy, Vault, readiness, shutdown, and audit tests affected by the change, followed by the package gates in the [NanoCore source guide](../README.md).
 

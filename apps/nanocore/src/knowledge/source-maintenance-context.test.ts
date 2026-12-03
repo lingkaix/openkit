@@ -270,6 +270,7 @@ describe('canonical Source inputs to bounded maintenance', () => {
     );
   });
 
+  // Real notebook publication + Source reread; main 63 s / spine 34 s, same box.
   it('awaits native Server Turn admission then delivers an existing Source only during execution', async () => {
     const f = await fixture('server');
     const writer = { ...f.dependencies, actor: f.actor };
@@ -334,5 +335,5 @@ describe('canonical Source inputs to bounded maintenance', () => {
     expect(f.notebook.readSourcePointers(result.notebookRevision)[source.sourceId]).toBe(
       source.content
     );
-  });
+  }, 90_000);
 });

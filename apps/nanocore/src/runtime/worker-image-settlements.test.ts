@@ -12,6 +12,7 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import { readNanoHostEpochFenceRecord } from '../storage/command-request-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { readCoreImageAcquisitionRef } from '../storage/core-journal-native.js';
 import { openCoreDb, serverStoragePath } from '../storage/db.js';
@@ -24,6 +25,10 @@ import {
 } from '../test-support/admitted-nanohost.js';
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+  TEST_NANOHOST_PROVIDER_READINESS,
+} from '../test-support/nanohost-provider-readiness.js';
 import {
   recordTestNativeRuntimeTarget,
   transitionTestNativeRuntimeTargetFields,
@@ -46,6 +51,7 @@ import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runt
 import {
   readAdmittedWorkerImageEnvironment,
   readWorkerImageSettlement,
+  WorkerImageSettlementConflict,
   type writeWorkerImageSettlement,
 } from './worker-image-settlements.js';
 
@@ -57,6 +63,9 @@ vi.mock('node:worker_threads', async (load) => {
 });
 
 const imageDigest = `sha256:${'d'.repeat(64)}`;
+
+/** Authorizes the same initiating Turn before and after the fixture journal wait. */
+const allowPreparation = () => ({ kind: 'valid' as const, value: undefined });
 const environment = {
   imageDigest,
   defaultsDigest: 'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
@@ -242,9 +251,11 @@ async function preparationFixture() {
   let db = openCoreDb(root);
   const authority = createNanoHostTransportSessionAuthority();
   let accept!: (physical: object) => void;
-  const connected = new Promise<object>((resolve) => {
-    accept = resolve;
-  });
+  const nextConnection = () =>
+    new Promise<object>((resolve) => {
+      accept = resolve;
+    });
+  const connected = nextConnection();
   const server = createHttp2Server((request, response) => {
     const physical = readNanoHostPhysicalConnectionContext(request);
     if (physical) accept(physical);
@@ -320,21 +331,31 @@ async function preparationFixture() {
   client = connectHttp2(`http://127.0.0.1:${address.port}`);
   client.request({ ':method': 'POST', ':path': '/' }).end();
   const physical = await connected;
+  let activePhysical = physical;
   authority.admit({
     connectionGeneration: 1,
     identityId: target.identityId,
     physicalConnection: physical,
   });
-  await dispatch.readiness!(
-    physical,
-    Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
-    { coreDb: db, ...target, nativeStorage: storage.value }
-  );
+  const physicalEpoch = TEST_NANOHOST_PHYSICAL_EPOCH;
+  let activeEpoch = physicalEpoch;
+  const readiness = (epoch: string) =>
+    Buffer.from(
+      JSON.stringify({
+        physicalEpoch: epoch,
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+      })
+    );
+  await dispatch.readiness!(physical, readiness(physicalEpoch), {
+    coreDb: db,
+    ...target,
+    nativeStorage: storage.value,
+  });
   return {
     root,
     physical,
     settlePreparedImage,
-    target: { ...target, connectionGeneration: 1, physicalEpoch: 'a'.repeat(64) },
+    target: { ...target, connectionGeneration: 1, physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH },
     get db() {
       return db;
     },
@@ -355,11 +376,36 @@ async function preparationFixture() {
       db = openCoreDb(root);
       storage = await openAdmittedTestNanoHost(db);
       dispatch = composeDispatch();
-      await dispatch.readiness!(
-        physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
-        { coreDb: db, ...target, nativeStorage: storage.value }
-      );
+      await dispatch.readiness!(activePhysical, readiness(activeEpoch), {
+        coreDb: db,
+        ...target,
+        nativeStorage: storage.value,
+      });
+    },
+    async admitSuccessor(epoch: string) {
+      const original = await transitionTestNativeRuntimeTargetFields('allocate', db, {
+        ...target,
+        observedAt: new Date().toISOString(),
+      });
+      await authority.closePhysicalConnection(activePhysical);
+      const connected = nextConnection();
+      client?.destroy();
+      client = connectHttp2(`http://127.0.0.1:${address.port}`);
+      client.request({ ':method': 'POST', ':path': '/' }).end();
+      const successor = await connected;
+      activePhysical = successor;
+      activeEpoch = epoch;
+      authority.admit({
+        connectionGeneration: original.connectionGeneration,
+        identityId: target.identityId,
+        physicalConnection: successor,
+      });
+      await dispatch.readiness!(successor, readiness(epoch), {
+        coreDb: db,
+        ...target,
+        nativeStorage: storage.value,
+      });
+      return successor;
     },
   };
 }
@@ -392,7 +438,7 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     const input = {
       actor,
       workId: publicationTurn.id,
-      authorize: () => true,
+      authorize: allowPreparation,
       candidate: {
         artifactId: identity.authoredArtifactId,
         artifactVersion: 1 as const,
@@ -400,7 +446,12 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
       },
       image: { kind: 'reference' as const, pullPolicy: 'never' as const, ref: imageDigest },
     };
-    await expect(f.effects.prepareImage({ ...input, authorize: () => false })).rejects.toThrow();
+    await expect(
+      f.effects.prepareImage({
+        ...input,
+        authorize: () => ({ kind: 'invalid', error: new Error('Image preparation refused.') }),
+      })
+    ).rejects.toThrow('Image preparation refused.');
     await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
     expect(imageRows(f.db)).toEqual([]);
     // Core Storage: the native FULL acknowledgement precedes first effect delivery.
@@ -484,7 +535,7 @@ describe('ordinary preparation adapter controls before journal wiring', () => {
     // dependent inspection until the exact Native acknowledgement is observed.
     await expect(f.dispatch.poll(f.physical, 'image.inspect')).rejects.toMatchObject({
       status: 503,
-      message: 'NanoHost RuntimeTarget storage is unavailable.',
+      message: 'NanoHost effect first-write authority is unavailable.',
     });
     expect(receiptAck.completed()).toBe(false);
     expect(coreReceipt.completed()).toBe(false);
@@ -571,7 +622,7 @@ it('rolls back the entire image receipt and journal tuple after a real later jou
   const prepared = f.effects.prepareImage({
     actor,
     workId: turn.id,
-    authorize: () => true,
+    authorize: allowPreparation,
     candidate: {
       artifactId: identity.authoredArtifactId,
       artifactVersion: 1,
@@ -637,7 +688,7 @@ it('refuses image intent after its queued current Core Epoch loses authority', a
   const prepared = f.effects.prepareImage({
     actor,
     workId: turn.id,
-    authorize: () => true,
+    authorize: allowPreparation,
     candidate: {
       artifactId: identity.authoredArtifactId,
       artifactVersion: 1,
@@ -668,7 +719,19 @@ it('refuses image intent after its queued current Core Epoch loses authority', a
   expect(f.db.sqlite.prepare('SELECT * FROM control_execution_steps').all()).toEqual([]);
 });
 
-it('abandons a cold accepted image natively and preserves unknown bytes through late-result rollback and reopen', async () => {
+it.each(['success', 'failure'] as const)(
+  'reconciles a cold accepted image after a late %s without rewriting the unknown invocation',
+  reconcileColdAcceptedImage
+);
+
+type ColdImageCase = 'success' | 'failure' | 'missing' | 'cross-invocation' | 'epoch' | 'candidate';
+
+it.each(['missing', 'cross-invocation', 'epoch', 'candidate'] as const)(
+  'refuses a late image success with a %s mismatch without changing the journal or receipts',
+  reconcileColdAcceptedImage
+);
+
+async function reconcileColdAcceptedImage(outcome: ColdImageCase) {
   const f = await preparationFixture();
   const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
   const store = await createTestServerWorkStore(f.db);
@@ -679,13 +742,17 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
   const lateSettlement = {
     ...settlement,
     inputDigest: commandInputHash({ kind: 'reference', pullPolicy: 'never', ref: imageDigest }),
+    outcome:
+      outcome === 'failure'
+        ? ({ kind: 'failure', failureCode: 'effect_failed' } as const)
+        : settlement.outcome,
   };
   const request = {
     kind: 'image.acquire' as const,
     requestId: settlement.requestId,
     input: { imageReference: imageDigest },
     imageSettlement: { ...identity, inputDigest: lateSettlement.inputDigest },
-    imageExecution: { actor, workId: turn.id, authorize: () => true },
+    imageExecution: { actor, workId: turn.id, authorize: allowPreparation },
     signal: abort.signal,
   };
   const delivered = f.dispatch.effect(request);
@@ -727,15 +794,90 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
   await f.reopen();
   expect(roots()).toStrictEqual(originalRoots);
   expect(steps()).toStrictEqual(originalSteps);
+  const ref = readCoreImageAcquisitionRef(f.db, request.requestId);
+  if (!ref || ref.execution.owner.kind !== 'server')
+    throw new Error('Late receipt requires its original Core acquisition.');
+  const originalResult = { settlement: lateSettlement, target: f.target, originalExecution: ref };
+  if (outcome !== 'success' && outcome !== 'failure') {
+    const otherRequestId = '6'.repeat(64);
+    let conflicting = originalResult;
+    if (outcome === 'missing' || outcome === 'cross-invocation') {
+      if (outcome === 'cross-invocation') {
+        const secondAbort = new AbortController();
+        onTestFinished(() => secondAbort.abort());
+        const second = f.dispatch.effect({
+          ...request,
+          requestId: otherRequestId,
+          signal: secondAbort.signal,
+        });
+        void second.catch(() => undefined);
+        await vi.waitFor(
+          async () => {
+            expect(await f.dispatch.poll(f.physical, 'image.acquire')).toMatchObject({
+              requestId: otherRequestId,
+            });
+          },
+          { timeout: 5000 }
+        );
+        secondAbort.abort();
+        await expect(second).rejects.toThrow('outcome requires inspection');
+        const other = readCoreImageAcquisitionRef(f.db, otherRequestId);
+        expect(other).not.toBeNull();
+        expect(other?.execution).not.toEqual(ref.execution);
+      } else {
+        expect(readCoreImageAcquisitionRef(f.db, otherRequestId)).toBeNull();
+      }
+      conflicting = {
+        ...originalResult,
+        settlement: { ...lateSettlement, requestId: otherRequestId },
+      };
+    } else if (outcome === 'candidate') {
+      conflicting = {
+        ...originalResult,
+        settlement: { ...lateSettlement, inputDigest: `sha256:${'9'.repeat(64)}` },
+      };
+    } else {
+      const observedAt = new Date().toISOString();
+      const allocated = await transitionTestNativeRuntimeTargetFields('allocate', f.db, {
+        ...f.target,
+        observedAt,
+      });
+      const physicalEpoch = 'hepoch_00000000-0000-7000-8000-000000000002';
+      const target = {
+        ...f.target,
+        connectionGeneration: allocated.connectionGeneration,
+        physicalEpoch,
+      };
+      const ready = await transitionTestNativeRuntimeTargetFields('ready', f.db, {
+        ...target,
+        observedAt,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+      });
+      expect(ready).toMatchObject({ ...target, ready: true, freshEmpty: true });
+      conflicting = { ...originalResult, target };
+    }
+    const heldRoots = roots();
+    const heldSteps = steps();
+    const beforeReceipts = imageRows(f.db);
+    expect(heldRoots).toContainEqual(originalRoots[0]);
+    expect(heldSteps).toContainEqual(originalSteps[0]);
+    f.db.sqlite.pragma('query_only = ON');
+    const refused = f.settlePreparedImage(conflicting);
+    await expect(refused).rejects.toBeInstanceOf(WorkerImageSettlementConflict);
+    await expect(refused).rejects.toHaveProperty('status', 409);
+    expect(imageRows(f.db)).toStrictEqual(beforeReceipts);
+    expect(roots()).toStrictEqual(heldRoots);
+    expect(steps()).toStrictEqual(heldSteps);
+    return;
+  }
   // Fail the last local step after the native receipt and consumption intent were attempted.
   f.db.sqlite.exec(`CREATE TRIGGER reject_late_image_consumption
     BEFORE UPDATE ON control_execution_steps
     WHEN json_extract(NEW.control_json, '$.kind') = 'consume-receipt'
     BEGIN SELECT RAISE(ABORT, 'injected late image consumption failure'); END`);
   f.db.sqlite.pragma('query_only = ON');
-  const ref = readCoreImageAcquisitionRef(f.db, request.requestId);
-  if (!ref || ref.execution.owner.kind !== 'server')
-    throw new Error('Late receipt requires its original Core acquisition.');
   await expect(
     publishCoreJournal(f.db, {
       kind: 'image-result',
@@ -759,16 +901,19 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
   expect(steps()).toStrictEqual(originalSteps);
   f.db.sqlite.exec('DROP TRIGGER reject_late_image_consumption');
   f.db.sqlite.pragma('query_only = ON');
-  const originalResult = { settlement: lateSettlement, target: f.target, originalExecution: ref };
   const heldLateReceipt = f.holdNextNativeReceipt();
   const lateResult = f.settlePreparedImage(originalResult);
   void lateResult.catch(() => undefined);
   const lateAck = await heldLateReceipt;
   expect(readSettlement(f.db, settlement.requestId)).toStrictEqual(lateSettlement);
   expect(steps()[0]).toStrictEqual(originalSteps[0]);
-  expect(roots()[0]).toMatchObject({ phase: 'closing', exclusion_refs_json: exclusion });
+  expect(roots()[0]).toMatchObject(
+    outcome === 'success'
+      ? { phase: 'closed', exclusion_refs_json: '[]' }
+      : { phase: 'closing', exclusion_refs_json: exclusion }
+  );
   expect(steps()).toHaveLength(2);
-  expect(steps()[1]).toMatchObject({ state: 'completed' });
+  expect(steps()[1]).toMatchObject({ state: outcome === 'success' ? 'completed' : 'failed' });
   expect(lateAck.completed()).toBe(false);
   releaseCommit();
   await lateResult;
@@ -780,7 +925,147 @@ it('abandons a cold accepted image natively and preserves unknown bytes through 
   expect(roots()).toStrictEqual(lateRoots);
   expect(steps()).toStrictEqual(lateSteps);
   await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
-});
+}
+
+it.each([
+  ['crashed intent', ['intent']],
+  ['unknown without result', ['unknown']],
+  ['interrupted settlement', ['unknown']],
+  ['same-Epoch reconnect', ['unknown']],
+  ['direct failure', ['failed']],
+  ['late failure', ['unknown', 'failed']],
+] as const)(
+  'settles the original image hold only after a fresh Epoch: %s',
+  async (heldState, states) => {
+    const f = await preparationFixture();
+    const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
+    const store = await createTestServerWorkStore(f.db);
+    const thread = await createTestServerThread(store, f.db, 'Image Epoch exit', 'conversation');
+    const turn = await store.createServerTurn(thread.id, 'Prepare the authored image.', actor);
+    const abort = new AbortController();
+    onTestFinished(() => abort.abort());
+    const request = {
+      kind: 'image.acquire' as const,
+      requestId: settlement.requestId,
+      input: { imageReference: imageDigest },
+      imageSettlement: identity,
+      imageExecution: { actor, workId: turn.id, authorize: allowPreparation },
+    };
+    const delivered = f.dispatch.effect({ ...request, signal: abort.signal });
+    void delivered.catch(() => undefined);
+    await vi.waitFor(
+      async () => {
+        expect(await f.dispatch.poll(f.physical, 'image.acquire')).toMatchObject({
+          requestId: request.requestId,
+        });
+      },
+      { timeout: 5000 }
+    );
+    abort.abort();
+    await expect(delivered).rejects.toThrow();
+    await f.reopen();
+    if (
+      heldState === 'unknown without result' ||
+      heldState === 'interrupted settlement' ||
+      heldState === 'same-Epoch reconnect' ||
+      heldState === 'late failure'
+    ) {
+      await expect(f.dispatch.effect(request)).rejects.toThrow(
+        'Image intent already exists; only result reconciliation is permitted.'
+      );
+    }
+    if (heldState === 'direct failure' || heldState === 'late failure') {
+      await f.settlePreparedImage({
+        target: f.target,
+        settlement: { ...settlement, outcome: { kind: 'failure', failureCode: 'effect_failed' } },
+      });
+    }
+    const root = () =>
+      f.db.sqlite.prepare('SELECT phase, exclusion_refs_json FROM control_executions').get();
+    const steps = () =>
+      f.db.sqlite.prepare('SELECT * FROM control_execution_steps ORDER BY ordinal').all() as {
+        state: string;
+      }[];
+    const original = root();
+    const originalSteps = steps();
+    expect(originalSteps.map(({ state }) => state)).toEqual(states);
+    expect(original).toMatchObject({ phase: heldState === 'crashed intent' ? 'open' : 'closing' });
+    expect(original).not.toMatchObject({ exclusion_refs_json: '[]' });
+    const originalReceipt = readSettlement(f.db, request.requestId);
+    if (heldState === 'same-Epoch reconnect') {
+      await f.admitSuccessor(f.target.physicalEpoch);
+      expect(root()).toStrictEqual(original);
+      expect(steps()).toStrictEqual(originalSteps);
+      return;
+    }
+
+    const epochB = 'hepoch_00000000-0000-7000-8000-000000000002';
+    let priorProof: { requestId: string; receiptDigest: string } | undefined;
+    const nativeTarget = () =>
+      inspectNativeImage(f.db, ({ sqlite }) =>
+        sqlite
+          .prepare(
+            'SELECT physical_epoch, ready, fresh_empty, vault_epoch_fence_json FROM nanohost_runtime_targets'
+          )
+          .get()
+      ) as {
+        physical_epoch: string;
+        ready: number;
+        fresh_empty: number;
+        vault_epoch_fence_json: string;
+      };
+    if (heldState === 'interrupted settlement') {
+      f.db.sqlite.exec(`CREATE TRIGGER refuse_epoch_inspection BEFORE INSERT ON control_execution_steps
+        WHEN json_extract(NEW.control_json,'$.kind')='inspect-cleanup'
+        BEGIN SELECT RAISE(ABORT,'injected Core inspection failure'); END`);
+      await expect(f.admitSuccessor(epochB)).rejects.toMatchObject({ commit: 'not-committed' });
+      const ready = nativeTarget();
+      expect(ready).toMatchObject({ physical_epoch: epochB, ready: 1, fresh_empty: 1 });
+      const fence = JSON.parse(ready.vault_epoch_fence_json);
+      expect(fence).toMatchObject({
+        receipt: { disposition: 'applied' },
+        placement: { physicalEpoch: f.target.physicalEpoch },
+      });
+      expect(root()).toStrictEqual(original);
+      expect(steps()).toStrictEqual(originalSteps);
+      priorProof = {
+        requestId: fence.receipt.intent.requestId,
+        receiptDigest: fence.receipt.receiptDigest,
+      };
+      f.db.sqlite.exec('DROP TRIGGER refuse_epoch_inspection');
+    }
+    const successor = await f.admitSuccessor(epochB);
+    if (priorProof) {
+      expect(JSON.parse(nativeTarget().vault_epoch_fence_json)).toMatchObject({
+        receipt: { disposition: 'applied' },
+        placement: { physicalEpoch: epochB },
+      });
+      await f.reopen();
+      expect(readNanoHostEpochFenceRecord(f.db, priorProof.requestId)).toMatchObject({
+        state: 'settled',
+        receipt: { receiptDigest: priorProof.receiptDigest },
+      });
+    }
+    expect(root()).toEqual({ phase: 'closed', exclusion_refs_json: '[]' });
+    if (heldState === 'crashed intent') expect(steps()[0]?.state).toBe('unknown');
+    else expect(steps().slice(0, originalSteps.length)).toStrictEqual(originalSteps);
+    expect(readSettlement(f.db, request.requestId)).toStrictEqual(originalReceipt);
+    const fencedSteps = steps();
+    expect(fencedSteps).toHaveLength(originalSteps.length + 1);
+    expect(fencedSteps.at(-1)).toMatchObject({ state: 'completed' });
+    if (priorProof) {
+      const inspection = fencedSteps.at(-1) as { control_json?: string } | undefined;
+      expect(JSON.parse(inspection?.control_json ?? 'null')).toMatchObject({
+        kind: 'inspect-cleanup',
+        outputRefs: [priorProof.receiptDigest],
+      });
+    }
+    await expect(f.dispatch.poll(successor, 'image.acquire')).resolves.toBeNull();
+    await f.reopen();
+    expect(root()).toEqual({ phase: 'closed', exclusion_refs_json: '[]' });
+    expect(steps()).toStrictEqual(fencedSteps);
+  }
+);
 
 it('fences undelivered image cancellation before its native FULL reply and reopens exact cancelled bytes', async () => {
   const f = await preparationFixture();
@@ -799,7 +1084,7 @@ it('fences undelivered image cancellation before its native FULL reply and reope
     requestId: '7'.repeat(64),
     input: { imageReference: imageDigest },
     imageSettlement: identity,
-    imageExecution: { actor, workId: turn.id, authorize: () => true },
+    imageExecution: { actor, workId: turn.id, authorize: allowPreparation },
     signal: abort.signal,
   });
   void pending.catch(() => undefined);
@@ -814,14 +1099,26 @@ it('fences undelivered image cancellation before its native FULL reply and reope
     abort.abort();
     return pending;
   });
-  // The deciding transaction is still uncommitted; no command may escape during that wait.
+  // The poll can join retirement. Prove that it sends no command while the deciding commit is held.
+  const pollEntered = vi.fn(() => undefined);
+  const write = vi.fn();
+  const send = vi.fn<NonNullable<Parameters<typeof f.dispatch.poll>[4]>>((_command, commit) =>
+    commit(write)
+  );
+  const poll = f.dispatch.poll(f.physical, 'image.acquire', undefined, pollEntered, send);
+  void poll.catch(() => undefined);
+  await vi.waitFor(() => expect(pollEntered).toHaveBeenCalled());
+  expect(send).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
   expect(f.db.sqlite.prepare('SELECT state FROM control_execution_steps').all()).toEqual([
     { state: 'intent' },
   ]);
-  await expect(f.dispatch.poll(f.physical, 'image.acquire')).resolves.toBeNull();
   expect(readSettlement(f.db, '7'.repeat(64))).toBeNull();
   expect(cancelledAck.completed()).toBe(false);
   releaseCommit();
+  await expect(poll).resolves.toBeNull();
+  expect(send).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
   await expect(cancelledAck.result).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
   await expect(cancelledAck.result).rejects.toMatchObject({
     operation: 'image.acquire',
@@ -867,7 +1164,7 @@ it('retains one result-only image waiter when two recoveries join native abandon
     requestId,
     input: { imageReference: imageDigest },
     imageSettlement: identity,
-    imageExecution: { actor, workId: turn.id, authorize: () => true },
+    imageExecution: { actor, workId: turn.id, authorize: allowPreparation },
     signal: abort.signal,
   });
   void original.catch(() => undefined);

@@ -30,7 +30,7 @@ CREATE TABLE `control_product_entries` (
   `sequence` integer NOT NULL CHECK (`sequence` > 0),
   `id` text NOT NULL,
   `revision` integer NOT NULL CHECK (`revision` > 0),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `content_json` text NOT NULL CHECK (json_valid(`content_json`)),
   `identity_json` text NOT NULL CHECK (json_valid(`identity_json`)), `read_metadata_json` text, `is_current` integer NOT NULL DEFAULT 0, `turn_admission_order` integer NOT NULL DEFAULT 0, `item_order` integer NOT NULL DEFAULT 0,
   PRIMARY KEY (`kind`, `turn_id`, `sequence`)
@@ -40,7 +40,7 @@ CREATE TABLE `control_threads` (
   `id` text PRIMARY KEY NOT NULL,
   `workspace_id` text CHECK (`workspace_id` IS NULL),
   `status` text NOT NULL CHECK (`status` IN ('active', 'archived')),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`))
 );
@@ -50,7 +50,7 @@ CREATE TABLE `control_turns` (
   `thread_id` text NOT NULL REFERENCES `control_threads` (`id`),
   `agent_session_id` text CHECK (`agent_session_id` IS NULL),
   `status` text NOT NULL CHECK (`status` IN ('pending', 'running', 'completed', 'interrupted', 'cancelled', 'failed')),
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`))
 , `admission_order` integer NOT NULL DEFAULT 0 CHECK (`admission_order` >= 0 AND `admission_order` <= 9007199254740991), `thread_read_order` integer NOT NULL DEFAULT 0);
@@ -59,7 +59,7 @@ CREATE TABLE `control_work_observations` (
   `turn_id` text NOT NULL REFERENCES `control_turns` (`id`),
   `sequence` integer NOT NULL CHECK (`sequence` > 0),
   `id` text NOT NULL,
-  `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+  `schema_version` integer NOT NULL CHECK (`schema_version` >= 1),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`)),
   PRIMARY KEY (`turn_id`, `sequence`),
   UNIQUE (`turn_id`, `id`)
@@ -173,7 +173,7 @@ END;
 --> statement-breakpoint
 CREATE TABLE server_work_intents (
   request_id TEXT PRIMARY KEY NOT NULL CHECK (length(request_id) > 0),
-  schema_version INTEGER NOT NULL CHECK (schema_version = 1),
+  schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
   intent_json TEXT NOT NULL CHECK (json_valid(intent_json) AND json_type(intent_json) = 'object'),
   payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
   receipt_json TEXT CHECK (receipt_json IS NULL OR (json_valid(receipt_json) AND json_type(receipt_json) = 'object')),

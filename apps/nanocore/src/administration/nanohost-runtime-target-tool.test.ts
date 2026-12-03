@@ -1,22 +1,110 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createOperationInvocation } from '../operation-composition.js';
+import { createNanoHostHarnessRuntime as createHarnessAtOwner } from '../runtime/nanohost-harness-records.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
+import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  enrollAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { disposeTestStore } from '../test-support/store.js';
 import { createAdministrationNanoHostRuntimeTargetTool } from './nanohost-runtime-target-tool.js';
 
+it('Harness creation accepts the canonical runtime epoch before SQL and rejects legacy or foreign epochs', () => {
+  const boundary = new Error('Original owner reached its first SQL boundary');
+  const prepare = vi.fn(() => {
+    throw boundary;
+  });
+  const owner = { sqlite: { prepare } } as unknown as Parameters<typeof createHarnessAtOwner>[0];
+  const input = {
+    runtimeTargetId: 'target',
+    sandboxRuntimeId: 'sandbox',
+    sandboxBindingRef: 'sandbox-binding',
+    sandboxIntegrationBindingRef: 'integration-binding',
+    sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
+    harnessInstanceId: 'harness',
+    harnessBindingRef: 'harness-binding',
+    harnessCompatibilityKey: 'b'.repeat(64),
+    adapterId: 'codex' as const,
+    adapterVersion: 'fixture',
+    imageDigest: `sha256:${'c'.repeat(64)}`,
+    originPhysicalEpoch: 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa',
+    timestamp: '2026-11-29T00:00:00.000Z',
+  };
+  expect(() => createHarnessAtOwner(owner, input)).toThrow(boundary);
+  expect(prepare).toHaveBeenCalledTimes(1);
+  for (const epoch of [
+    'a'.repeat(64),
+    input.originPhysicalEpoch.replace('hepoch_', 'host_'),
+    input.originPhysicalEpoch.replace('-7abc-', '-4abc-'),
+    input.originPhysicalEpoch.replace('-8123-', '-c123-'),
+    input.originPhysicalEpoch.toUpperCase(),
+  ]) {
+    prepare.mockClear();
+    expect(() => createHarnessAtOwner(owner, { ...input, originPhysicalEpoch: epoch })).toThrow(
+      'physical Epoch origin is invalid'
+    );
+    expect(prepare).not.toHaveBeenCalled();
+  }
+});
+
+it('runtime pairing fixture reads the saved epoch through the authenticated original App API route', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'runtime-pair-public-'));
+  const db = openCoreDb(root);
+  try {
+    applyMigrations(db);
+    const storage = await openAdmittedTestNanoHost(db);
+    const issued = await enrollAdmittedTestNanoHost(db, storage);
+    const identity = {
+      targetId: issued.identityId,
+      identityId: issued.identityId,
+      deploymentId: issued.deploymentId,
+    };
+    const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
+      kind: 'allocate',
+      ...identity,
+      observedAt: '2026-11-29T00:00:00.000Z',
+    });
+    if (allocated.state !== 'ready' || !allocated.value)
+      throw Error('Pair fixture allocation unavailable');
+    const epoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
+    const published = await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
+      kind: 'ready',
+      ...identity,
+      connectionGeneration: allocated.value.connectionGeneration,
+      ready: true,
+      freshEmpty: true,
+      predecessorFenced: true,
+      physicalEpoch: epoch,
+      observedAt: '2026-11-29T00:00:01.000Z',
+    });
+    expect(published.state).toBe('ready');
+    await expect(issued.readRuntimeTarget()).resolves.toMatchObject({
+      identityId: issued.identityId,
+      deploymentId: issued.deploymentId,
+      connectionGeneration: allocated.value.connectionGeneration,
+      ready: true,
+      physicalEpoch: epoch,
+    });
+  } finally {
+    await shutdownControlStoreWorkerClient();
+    db.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const identityId = 'integration_nanohost_primary';
 const deploymentId = testEntityId('dep', 'deploy_primary');
-const physicalEpoch = 'a'.repeat(64);
+const physicalEpoch = 'hepoch_019af584-8888-7abc-8123-aaaaaaaaaaaa';
 
 function toolFor(
   coreDb: ReturnType<typeof openCoreDb> | undefined,

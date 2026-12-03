@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel, Worker } from 'node:worker_threads';
+import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -13,6 +14,18 @@ import type {
   ControlNanoHostTransportInput,
   ControlNanoHostTransportResult,
 } from '../auth/nanohost-transport-codecs.js';
+import {
+  getNanoHostRuntimeTarget,
+  type NanoHostRuntimeTargetRecord,
+} from '../runtime/nanohost-runtime-target-records.js';
+import {
+  activateWorkerStorageAttachment,
+  getWorkerStorageBinding,
+  getWorkerStoragePlacement,
+  prepareWorkerStorageContributor,
+  reserveWorkerStoragePlacement,
+  type WorkerStoragePlacementInput,
+} from '../runtime/worker-storage-binding-records.js';
 import {
   type NanoHostRuntimeTargetEpochKernel,
   type NanoHostRuntimeTargetEpochStore,
@@ -60,6 +73,134 @@ interface NanoHostFixtureOwner {
   transition(input: ControlRuntimeTargetInput): Promise<ControlRuntimeTargetResult>;
   reopen(): Promise<void>;
   setup(write: (sqlite: Database.Database) => void): void;
+}
+
+/** Commits the Native reservation in a fixture owner's write transaction; supplies no serving or retirement proof. */
+export function reserveTestNanoHostSandbox(
+  sqlite: Database.Database,
+  input: {
+    readonly target: NanoHostRuntimeTargetRecord;
+    readonly attemptId: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly agentSessionId: string;
+    readonly now: string;
+    readonly projection: WorkerStoragePlacementInput['projection'];
+  }
+) {
+  const { target, attemptId, workspaceId, threadId, agentSessionId, now, projection } = input;
+  if (!sqlite.inTransaction || !target.physicalEpoch)
+    throw new Error(
+      'Sandbox reservation fixture requires a writer transaction and admitted Epoch.'
+    );
+  const owner = { sqlite };
+  const storageRef = allocateEntityId('wst');
+  const selection = {
+    storageRef,
+    expectedRevision: 1,
+    deploymentId: target.deploymentId,
+    workspaceId,
+    threadId,
+    agentSessionId,
+    runtimeTargetId: target.targetId,
+    responsibleUserId: allocateEntityId('usr'),
+    purpose: 'work' as const,
+    now,
+    layout: {
+      family: null,
+      version: null,
+      uid: 1000,
+      gid: 1000,
+      platform: { os: 'linux' as const, architecture: 'amd64' as const },
+      workingDirectory: '/workspace',
+      targets: [{ target: '/workspace' }],
+    },
+  };
+  const contributor = prepareWorkerStorageContributor(
+    { storageRef, workspaceId, contributors: [] },
+    {
+      ...selection,
+      authorizeContributor: (candidate) =>
+        candidate.workspaceId === workspaceId &&
+        candidate.threadId === threadId &&
+        candidate.responsibleUserId === selection.responsibleUserId,
+    },
+    now,
+    1
+  );
+  reserveWorkerStoragePlacement(owner, {
+    ...selection,
+    kind: 'create-and-reserve',
+    authorizedContributorRefs: [contributor.contributorRef],
+    placement: {
+      createAttemptId: attemptId,
+      createOperationId: `create:${attemptId}`,
+      createPayloadDigest: `sha256:${sha256CanonicalJson(projection)}`,
+      createPrincipalRef: 'fixture-principal',
+      createDeadline: new Date(Date.parse(now) + 60_000).toISOString(),
+      providerGatewayRef: 'fixture-gateway',
+      providerWorkspace: 'fixture-workspace',
+      providerMappingVersion: 1,
+      providerRequestUuid: null,
+      target: {
+        identityId: target.identityId,
+        deploymentId: target.deploymentId,
+        connectionGeneration: target.connectionGeneration,
+        originHostEpochId: target.physicalEpoch,
+      },
+      projection,
+    },
+  });
+  const retained = getWorkerStoragePlacement(owner, { createAttemptId: attemptId });
+  if (!retained) throw new Error('Sandbox reservation fixture has no retained original placement.');
+  return retained;
+}
+
+/** Admits and activates a Sandbox through Native writers using an exact fixture provider result. */
+export function admitTestNanoHostSandbox(
+  sqlite: Database.Database,
+  input: Omit<Parameters<typeof reserveTestNanoHostSandbox>[1], 'target'> & {
+    readonly runtimeTargetId: string;
+  }
+) {
+  const owner = { sqlite };
+  const target = getNanoHostRuntimeTarget(owner, input.runtimeTargetId);
+  if (!target) throw new Error('Sandbox activation fixture has no admitted RuntimeTarget.');
+  const placement = reserveTestNanoHostSandbox(sqlite, { ...input, target });
+  const reserved = getWorkerStorageBinding(owner, { storageRef: placement.storageRef });
+  if (!reserved) throw new Error('Sandbox activation fixture has no reserved storage.');
+  const targets = reserved.targets
+    .filter(({ active }) => active)
+    .map((candidate) => ({ ...candidate, initialized: true }));
+  const storage = activateWorkerStorageAttachment(owner, {
+    storageRef: reserved.storageRef,
+    expectedRevision: reserved.revision,
+    attachmentGeneration: reserved.attachmentGeneration,
+    sandboxBindingRef: input.projection.sandboxBindingRef,
+    now: input.now,
+    targets,
+    createSuccess: {
+      original: placement,
+      connectionGeneration: target.connectionGeneration,
+      result: {
+        sandboxId: placement.providerAddress,
+        state: placement.providerAddress,
+        providerNativeId: `native:${placement.sandboxRuntimeId}`,
+        storage: {
+          storageRef: reserved.storageRef,
+          attachmentGeneration: reserved.attachmentGeneration,
+          layoutDigest: reserved.layoutDigest,
+          scopeDigest: reserved.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  });
+  return { placement, storage };
 }
 
 /** Opens the real extension baseline with a query-only caller and a FULL native fixture worker. */
@@ -184,6 +325,19 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
   const receipts = new Map<string, NanoHostEpochReceipt>();
   const kernel: NanoHostRuntimeTargetEpochKernel = {
     async reserveHolderIntent(placement) {
+      // The fixture has no holders. Reuse an applied restriction only while Native still retains it.
+      for (const receipt of receipts.values()) {
+        const { intent } = receipt;
+        if (
+          receipt.disposition === 'applied' &&
+          intent.deploymentId === placement.deploymentId &&
+          intent.target.runtimeTargetId === placement.runtimeTargetId &&
+          intent.target.physicalEpoch === placement.physicalEpoch &&
+          Number(intent.expectedGeneration) < Number(placement.generation) &&
+          readNanoHostEpochInvalidation(reader, intent.requestId)
+        )
+          return ready(intent);
+      }
       const occurrence = vaultEpochFenceOccurrence(placement);
       const target = {
         runtimeTargetId: placement.runtimeTargetId,

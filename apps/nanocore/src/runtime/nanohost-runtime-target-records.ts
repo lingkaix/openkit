@@ -10,6 +10,13 @@ import {
   type ControlRuntimeTargetInput,
   RuntimeTargetRefusal,
 } from '../storage/runtime-target-codecs.js';
+import {
+  isNanoHostPhysicalEpoch,
+  isStoredNanoHostPhysicalEpoch,
+  matchesNanoHostPhysicalEpoch,
+} from './nanohost-physical-epoch.js';
+
+export { isNanoHostPhysicalEpoch, isStoredNanoHostPhysicalEpoch, matchesNanoHostPhysicalEpoch };
 
 /** Expected cleanup exclusion while the matching target lacks fresh replacement Epoch proof. */
 export class NanoHostCleanupFencePendingError extends Error {
@@ -127,12 +134,35 @@ interface NanoHostRuntimeTargetRow {
   readonly identity_id: string;
   readonly deployment_id: string;
   readonly connection_generation: number;
+  readonly closed_through_generation: number;
   readonly predecessor_fenced: 0 | 1;
   readonly ready: 0 | 1;
   readonly fresh_empty: 0 | 1;
   readonly physical_epoch: string | null;
   readonly observed_at: string;
   readonly slot_count: number;
+}
+
+/** Refuses invalid retained transport counters before using them as authority. */
+export function assertNanoHostGenerationBounds(highWater: number, closedThrough: number): void {
+  if (
+    !Number.isSafeInteger(highWater) ||
+    highWater < 1 ||
+    !Number.isSafeInteger(closedThrough) ||
+    closedThrough < 0 ||
+    closedThrough > highWater
+  ) {
+    throw new RuntimeTargetRefusal('NanoHost RuntimeTarget generation counters are invalid.');
+  }
+}
+
+/** Only the allocated current generation can publish readiness, and closure is terminal. */
+export function mayReadyNanoHostGeneration(
+  generation: number,
+  highWater: number,
+  closedThrough: number
+): boolean {
+  return generation === highWater && generation > closedThrough;
 }
 
 /** Applies one original target transition inside its owner's admitted transaction. */
@@ -181,9 +211,9 @@ export function allocateNanoHostRuntimeTargetConnectionGeneration(
       .prepare(
         `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
-             slot_count
-           ) VALUES (?, ?, ?, 1, 0, 0, 0, NULL, ?, 1)`
+             closed_through_generation, predecessor_fenced, ready, fresh_empty, physical_epoch,
+             observed_at, slot_count
+           ) VALUES (?, ?, ?, 1, 0, 0, 0, 0, NULL, ?, 1)`
       )
       .run(input.targetId, input.identityId, input.deploymentId, input.observedAt);
   } else {
@@ -258,7 +288,8 @@ export function recordNanoHostRuntimeTargetConnectionClose(
   const projected = owner.sqlite
     .prepare(
       `UPDATE nanohost_runtime_targets
-       SET predecessor_fenced = CASE
+       SET closed_through_generation = max(closed_through_generation, ?),
+           predecessor_fenced = CASE
              WHEN predecessor_fenced = 1 OR ? = 1 THEN 1
              ELSE 0
            END,
@@ -269,6 +300,7 @@ export function recordNanoHostRuntimeTargetConnectionClose(
        WHERE target_id = ? AND connection_generation = ?`
     )
     .run(
+      input.closedGeneration,
       provesPredecessorFenced ? 1 : 0,
       closesCurrentGeneration ? 1 : 0,
       closesCurrentGeneration ? 1 : 0,
@@ -335,11 +367,14 @@ export function upsertNanoHostRuntimeTarget(
   if (input.deploymentId !== existing.deployment_id) {
     throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness deployment does not match.');
   }
-  if (input.connectionGeneration !== existing.connection_generation) {
-    throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness generation is not current.');
-  }
-  if (input.observedAt < existing.observed_at) {
-    throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness observation is stale.');
+  if (
+    !mayReadyNanoHostGeneration(
+      input.connectionGeneration,
+      existing.connection_generation,
+      existing.closed_through_generation
+    )
+  ) {
+    throw new RuntimeTargetRefusal('The NanoHost RuntimeTarget generation cannot become ready.');
   }
   if (!isReadyObservation(input)) {
     throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness proof is incomplete.');
@@ -398,7 +433,7 @@ export function getNanoHostRuntimeTarget(
 /**
  * Reads the startup-configured NanoHost RuntimeTarget as the redacted readiness observation shared by the canonical JSON operation and internal administration Tool.
  *
- * @param input Startup mode, configured identity, and selected NanoHost reader.
+ * @param input Startup mode, configured target key and deployment, and selected NanoHost reader.
  * @returns Ready or unready status fields, or the configured observation's missing, configuration, storage or server-mode failure.
  */
 export function readConfiguredNanoHostRuntimeTargetStatus(input: {
@@ -438,7 +473,7 @@ export function readConfiguredNanoHostRuntimeTargetStatus(input: {
     : getNanoHostRuntimeTarget(input.coreDb!, input.nanoHostConfig.identityId);
   if (
     !target ||
-    target.identityId !== input.nanoHostConfig.identityId ||
+    target.targetId !== input.nanoHostConfig.identityId ||
     target.deploymentId !== input.nanoHostConfig.deploymentId
   ) {
     return {
@@ -474,15 +509,17 @@ function selectNanoHostRuntimeTarget(
   owner: NanoHostRuntimeTargetDb,
   targetId: string
 ): NanoHostRuntimeTargetRow | undefined {
-  return owner.sqlite
+  const row = owner.sqlite
     .prepare(
-      `SELECT target_id, identity_id, deployment_id, connection_generation,
+      `SELECT target_id, identity_id, deployment_id, connection_generation, closed_through_generation,
               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
               slot_count
        FROM nanohost_runtime_targets
        WHERE target_id = ?`
     )
     .get(targetId) as NanoHostRuntimeTargetRow | undefined;
+  if (row) assertNanoHostGenerationBounds(row.connection_generation, row.closed_through_generation);
+  return row;
 }
 
 /** Reads one configured target or throws. */
@@ -505,7 +542,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
     );
   }
   if (
-    (row.ready === 1 && (!row.physical_epoch || !/^[0-9a-f]{64}$/.test(row.physical_epoch))) ||
+    (row.ready === 1 && !isNanoHostPhysicalEpoch(row.physical_epoch)) ||
     (row.ready === 0 && row.physical_epoch !== null)
   ) {
     throw new RuntimeTargetRefusal(
@@ -528,14 +565,16 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
 
 /** Validates one live physical Epoch witness and rejects the reserved cutover marker. */
 export function requireNanoHostPhysicalEpoch(value: string): string {
-  if (!/^[0-9a-f]{64}$/.test(value)) {
+  if (!isNanoHostPhysicalEpoch(value)) {
     throw new RuntimeTargetRefusal('NanoHost physical Epoch witness is invalid.');
   }
   return value;
 }
 
-/** Validates one immutable live origin or the sole cold-cutover provenance marker. */
+/** Validates one immutable origin without promoting it to live evidence. */
 export function requireStoredNanoHostPhysicalEpoch(value: string): string {
-  if (value === 'pre-witness') return value;
-  return requireNanoHostPhysicalEpoch(value);
+  if (!isStoredNanoHostPhysicalEpoch(value)) {
+    throw new RuntimeTargetRefusal('NanoHost physical Epoch witness is invalid.');
+  }
+  return value;
 }

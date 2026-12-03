@@ -143,6 +143,8 @@ export async function prepareTestNanoHostHarnessSubmission(
     readonly attemptId: string;
     readonly target: NanoHostRuntimeTargetRecord;
     readonly imageDigest: string;
+    /** Logical Sandbox correlation for tests that also inspect the retained backend session. */
+    readonly backendSessionId?: string;
     readonly now: () => string;
   }
 ) {
@@ -160,7 +162,7 @@ export async function prepareTestNanoHostHarnessSubmission(
     identity: {
       agentSessionId,
       backendKind: 'openshell',
-      backendSessionId: `fixture-harness-${attemptId}`,
+      backendSessionId: input.backendSessionId ?? `fixture-harness-${attemptId}`,
       deploymentId: target.deploymentId,
       packageSnapshotId: inputRef,
       runtimeTargetId: target.targetId,
@@ -261,7 +263,7 @@ export function submitTestNanoHostWorkerLease(
 
   const deploymentId =
     readyTarget?.deploymentId ?? fixture.placementDeploymentId ?? 'test-worker-deployment';
-  const epoch = readyTarget?.physicalEpoch ?? 'a'.repeat(64);
+  const epoch = readyTarget?.physicalEpoch ?? testEntityId('hepoch', 'worker-lease');
   const generation = readyTarget?.connectionGeneration ?? 1;
   // The production submit digests its exact placement (core-journal-native.ts first submission).
   const placement = {

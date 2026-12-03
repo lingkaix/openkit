@@ -33,6 +33,11 @@ import {
   schedulerExecutionCorrelation,
 } from './runtime/execution-attempts.js';
 import { requireNanoHostExecutionAttempt } from './runtime/nanohost-attempt-records.js';
+import type {
+  NanoHostAcceptedProviderReadiness,
+  NanoHostProviderReadinessTarget,
+  NanoHostSessionEffectRequest,
+} from './runtime/nanohost-session-dispatch.js';
 import { raiseRecordedPendingRequest } from './runtime/pending-request-flow.js';
 import * as productTurnOwners from './runtime/product-turn-start.js';
 import { startSchedulerDispatchRetryService } from './runtime/scheduler-dispatch-service.js';
@@ -59,6 +64,7 @@ import {
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from './test-support/nanohost-provider-readiness.js';
 import { admitTestNativeEnvironmentForRoot } from './test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
@@ -438,6 +444,43 @@ async function createNativeTurnFixture(slug: string) {
   const native = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => config.current(),
   });
+  let connectionGeneration: number | undefined;
+  native.sessionDispatch.readAcceptedProviderReadiness = (target) => {
+    connectionGeneration = target.connectionGeneration;
+    return fixtureAcceptedProviderReadiness(target);
+  };
+  const peerEffect = native.sessionDispatch.effect.bind(native.sessionDispatch) as (
+    connectionOrRequest: object | NanoHostSessionEffectRequest,
+    carriedRequest?: NanoHostSessionEffectRequest
+  ) => Promise<unknown>;
+  native.sessionDispatch.effect = (async (
+    connectionOrRequest: object | NanoHostSessionEffectRequest,
+    carriedRequest?: NanoHostSessionEffectRequest
+  ) => {
+    const request = carriedRequest ?? (connectionOrRequest as NanoHostSessionEffectRequest);
+    const result = await peerEffect(connectionOrRequest, carriedRequest);
+    if (
+      request.kind === 'sandbox.create' &&
+      result &&
+      typeof result === 'object' &&
+      (result as { state?: unknown }).state === 'created'
+    ) {
+      const placement = request.input.placement as { providerAddress?: unknown } | undefined;
+      if (typeof placement?.providerAddress !== 'string')
+        throw new Error('Sandbox Create lacks its original placement carriage.');
+      const corrected = {
+        ...(result as Record<string, unknown>),
+        sandboxId: placement.providerAddress,
+        state: placement.providerAddress,
+        providerNativeId: `fixture-native-${request.requestId}`,
+      };
+      if (!connectionGeneration)
+        throw new Error('Sandbox Create has no accepted provider connection.');
+      await request.consumeResult?.(corrected, { connectionGeneration });
+      return corrected;
+    }
+    return result;
+  }) as typeof native.sessionDispatch.effect;
   const admissions = vi.spyOn(productTurnOwners, 'observeTurnAdmission');
   const submissions = vi.spyOn(native.executor.executionBackend!, 'submit');
   const app = createApp({
@@ -504,6 +547,21 @@ async function createNativeTurnFixture(slug: string) {
       expect.soft(failures, 'Native Turn fixture cleanup failures').toEqual([]);
     },
   };
+}
+
+/** Supplies fixed provider facts for the direct native-turn peer, which has no successor connection. */
+function fixtureAcceptedProviderReadiness(
+  target: NanoHostProviderReadinessTarget
+): NanoHostAcceptedProviderReadiness {
+  if (
+    !target.identityId ||
+    !target.deploymentId ||
+    !target.targetId ||
+    !target.physicalEpoch ||
+    !Number.isSafeInteger(target.connectionGeneration)
+  )
+    throw new Error('NanoHost provider readiness selection is invalid.');
+  return { ...TEST_NANOHOST_PROVIDER_READINESS, assertCurrent: () => {} };
 }
 
 /** Creates session authentication from one test-only user header. */

@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  isNanoHostPhysicalEpoch,
+  NanoHostPhysicalEpochSchema,
+} from '../runtime/nanohost-physical-epoch.js';
 
 const id = z.string();
 const observed = { observedAt: z.string() };
@@ -14,6 +18,7 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
       predecessorFenced: z.boolean(),
       ready: z.boolean(),
       freshEmpty: z.boolean(),
+      // Untrusted command carriage; the target owner validates it with its domain refusal.
       physicalEpoch: z.string(),
     })
     .strict(),
@@ -40,10 +45,13 @@ export const ControlRuntimeTargetResultSchema = z
     predecessorFenced: z.boolean(),
     ready: z.boolean(),
     freshEmpty: z.boolean(),
-    physicalEpoch: z.string().nullable(),
+    physicalEpoch: NanoHostPhysicalEpochSchema.nullable(),
     observedAt: z.string(),
     slotCount: z.literal(1),
   })
+  .refine((value) =>
+    value.ready ? isNanoHostPhysicalEpoch(value.physicalEpoch) : value.physicalEpoch === null
+  )
   .nullable();
 /** Original row after covering FULL acknowledgement. */
 export type ControlRuntimeTargetResult = z.infer<typeof ControlRuntimeTargetResultSchema>;

@@ -2,7 +2,7 @@
 
 This directory composes the existing App update, stopped NanoHost replacement and Worker environment operations for an administrator-run release update. [Release Management](../../docs/specs/20260829-release_management.md#bounded-test-deployment-update) owns the bounded deployment grant and component order. [Persistent Worker Volumes](../../docs/specs/20260910-persistent_worker_volumes.md#planned-environment-replacement) owns preparation, confirmation, drain, fencing, activation, retained bytes, and result-only recovery. [NanoHost Runtime And Transport](../../docs/specs/20260802-nanohost_runtime_and_transport.md) owns physical Epoch and authenticated readiness evidence. [Deployment Host Requirements](../../docs/specs/20260909-deployment_host_requirements.md) owns the machine identity digest.
 
-Worker preparation and activation remain in NanoCore. The concrete host observation uses the current NanoHost `inspect` producer and the public nullable `physicalEpoch` witness. It admits no older response, asserted success or alternate runtime host-control route. Real selected-host effects and release qualification require their own existing authorization.
+Worker preparation and activation remain in NanoCore. The concrete host observation brackets the current NanoHost `inspect` producer with two `nanohost.runtime-target` reads. Ready observations must agree on the original canonical `hepoch_` UUIDv7, Host, deployment, and connection generation; nonce, machine, and file digests keep their SHA-256 grammar. It admits no older response, asserted success or alternate runtime host-control route. Real selected-host effects and release qualification require their own existing authorization.
 
 ## External Operator Command
 

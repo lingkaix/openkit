@@ -60,6 +60,7 @@ import {
   type NanoHostExecutionAttemptRecord,
 } from './nanohost-attempt-records.js';
 import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
+import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -198,6 +199,49 @@ function retainedLease(coreDb: CoreDb, attemptId: string): NanoHostRecoveryLease
   const retained = readRetainedNanoHostSubmission(coreDb, attemptId);
   if (!retained) throw new Error('NanoHost recovery is missing its original submitted Core grant.');
   return retained.lease;
+}
+
+/** Resumes only the exact accepted final after its original close loses physical authority. */
+export async function finishStrandedNanoHostClose(
+  coreDb: CoreDb,
+  recovery: AdmittedNanoHostAttemptRecovery,
+  attemptId: string
+): Promise<boolean> {
+  const { attempt, session, proof } = observeAdmittedAttempt(coreDb, recovery, attemptId);
+  if (attempt.phase !== 'closing' || !recovery.settleClaimAbsence || proof.cleanupOccurrence)
+    return false;
+  const lease = retainedLease(coreDb, attemptId);
+  const target = requireRecoveryTarget(recovery, session);
+  if (!target || target.physicalEpoch === session.originPhysicalEpoch) return false;
+  const { requestId } = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attemptId);
+  const final = readRecovery(recovery, (sqlite) =>
+    getWorkerControlAcceptedFinalStatus(
+      { sqlite },
+      {
+        agentSessionId: session.agentSessionId,
+        packageSnapshotId: session.packageSnapshotId,
+        requestId,
+        workspaceId: session.workspaceId,
+        threadId: session.threadId,
+        turnId: session.turnId,
+      }
+    )
+  );
+  if (!final) return false;
+  let ready = session;
+  if (session.state !== 'physical-cleaned' && session.state !== 'cleaned') {
+    const result = await recovery.settleClaimAbsence({
+      lease,
+      session,
+      proof,
+      target,
+      identity: toRestartBackendIdentity(session),
+      now: () => new Date().toISOString(),
+    });
+    if (result.state !== 'ready' || result.value === 'delegated-final') return false;
+    ready = result.value.session;
+  }
+  return (await recovery.reconcileFinal(lease, ready, final)) === 'closed';
 }
 
 function observeAdmittedAttempt(
@@ -671,7 +715,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
             !target.ready ||
             !target.freshEmpty ||
             !target.physicalEpoch ||
-            !/^[0-9a-f]{64}$/.test(target.physicalEpoch) ||
+            !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
             target.physicalEpoch === session.originPhysicalEpoch
           )
             continue;

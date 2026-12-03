@@ -9,7 +9,7 @@ use crate::nanocore_session::{
     OuterSessionDisposition, TlsTrustMaterial, prepare_verified_session_transport,
 };
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Initial TLS rejection must export its creation-failure report before fencing the partial Epoch.
@@ -75,44 +75,56 @@ async fn initial_tls_rejection_exports_epoch_creation_failure() {
 }
 
 /// An accepted TCP connection that closes during ClientHello can precede the private listener.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn initial_tls_io_close_retries_until_authenticated_readiness() {
     let (peer, mut lines, input) =
         crate::nanocore_session::native_tls_tests::native_tls_peer(false).await;
     let private_port = input["port"].as_u64().unwrap() as u16;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (inputs, coordinator, reports) =
+    let (inputs, mut coordinator, reports) =
         startup_fixture(&peer, &input, listener.local_addr().unwrap().port());
-    let proxy = async {
+    let gateway = crate::tests::bind_session_fixture_provider(&mut coordinator).await;
+    let mut proxy = tokio::spawn(async move {
         let (mut early, _) = listener.accept().await.unwrap();
         let mut client_hello = [0; 1];
         early.read_exact(&mut client_hello).await.unwrap();
         assert_eq!(client_hello, [0x16], "initial TCP accept must reach TLS");
-        drop(early);
+        // Send EOF without resetting on unread ClientHello bytes. Keep the socket until reconnect.
+        early.shutdown().await.unwrap();
         let (mut client, _) = listener.accept().await.unwrap();
+        drop(early);
         let mut server = TcpStream::connect(("127.0.0.1", private_port))
             .await
             .unwrap();
         tokio::io::copy_bidirectional(&mut client, &mut server)
             .await
             .unwrap();
-    };
+    });
+    // This witness checks retry, not the startup deadline. Budget for both local TLS peers.
     let host = crate::run_sessions(
         inputs,
         coordinator,
         None,
-        tokio::time::Instant::now() + Duration::from_secs(5),
+        tokio::time::Instant::now() + Duration::from_secs(15),
     );
     tokio::select! {
         failure = host => panic!("NanoHost ended before authenticated readiness: {}", failure.unwrap_err()),
-        () = proxy => panic!("TLS proxy ended before authenticated readiness"),
-        ready = tokio::time::timeout(Duration::from_secs(6), lines.next_line()) => {
+        result = &mut proxy => {
+            result.unwrap();
+            panic!("TLS proxy ended before authenticated readiness");
+        },
+        ready = tokio::time::timeout(Duration::from_secs(16), lines.next_line()) => {
             let ready: serde_json::Value = serde_json::from_str(&ready.unwrap().unwrap().unwrap()).unwrap();
             assert_eq!(ready["ready"], true);
             assert_eq!(ready["generation"], 1);
         }
     }
     assert_eq!(std::fs::read_dir(reports).unwrap().count(), 0);
+    proxy.abort();
+    if let Err(error) = proxy.await {
+        assert!(error.is_cancelled(), "TLS proxy failed: {error}");
+    }
+    gateway.peer.abort();
 }
 
 /// Builds the same initial Epoch and credentials for both verified TLS outcomes.
@@ -135,14 +147,14 @@ fn startup_fixture(
         slot_b_companion: root.join("token-b-metadata"),
     };
     let selection_context = CredentialSelectionContext {
-        identity_id: "nanohost-a".into(),
+        identity_id: input["identityId"].as_str().unwrap().to_owned(),
         deployment_id: input["deploymentId"].as_str().unwrap().to_owned(),
     };
     write_credential_slot(
         &slot_paths,
         CredentialSlot::A,
         &SlotWriteMaterial {
-            token_id: "startup-tls-fixture".into(),
+            token_id: input["tokenId"].as_str().unwrap().to_owned(),
             issuance_generation: 1,
             identity_id: selection_context.identity_id.clone(),
             deployment_id: selection_context.deployment_id.clone(),

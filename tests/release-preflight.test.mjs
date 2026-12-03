@@ -387,6 +387,93 @@ test('release preflight rejects worker images without an explicit build target',
   );
 });
 
+test('service-only SQL changes preserve exactly four release admission journals', async (t) => {
+  const repoRoot = makeReleaseFixture();
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe' });
+  const commit = () => {
+    git('add', '.');
+    git(
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      'commit',
+      '-qm',
+      'fixture'
+    );
+  };
+  const drizzle = join(repoRoot, 'apps/nanocore/drizzle');
+  const admission = ['app', 'core', 'user', 'workspace'];
+  const services = ['server-work', 'communication', 'security-trigger'];
+  const original = { idx: 0, when: 1000, tag: '0000_setup' };
+  const appended = { idx: 1, when: 2000, tag: '0001_append' };
+  const journal = (scope, entries) =>
+    writeJson(join(drizzle, scope, 'meta/_journal.json'), { dialect: 'sqlite', entries });
+  git('init', '-q');
+  for (const scope of [...admission, ...services.map((service) => `services/${service}`)]) {
+    mkdirSync(join(drizzle, scope, 'meta'), { recursive: true });
+    journal(scope, [original]);
+    writeFileSync(join(drizzle, scope, '0000_setup.sql'), 'SELECT 1;');
+  }
+  const tag = 'v0.0.1-rc.1';
+  writeFileSync(
+    join(repoRoot, 'release-notes', `${tag}.md`),
+    readFileSync(join(process.cwd(), 'release-notes/v0.1.0-rc.11.md'))
+  );
+  commit();
+  const previousTag = 'v0.0.1-rc.0';
+  git('tag', previousTag);
+  const sourceCommit = git('rev-parse', 'HEAD').toString().trim();
+  const observations = {
+    predecessor: () => ({
+      tag: previousTag,
+      sourceCommit,
+      appImageId: `sha256:${'a'.repeat(64)}`,
+    }),
+  };
+  for (const service of services) {
+    journal(`services/${service}`, [original, appended]);
+    writeFileSync(join(drizzle, 'services', service, '0001_append.sql'), 'SELECT 2;');
+  }
+  commit();
+  const options = {
+    repoRoot,
+    tag,
+    requireReleaseManifestAssessment: true,
+    repository: 'lingkaix/openkit',
+  };
+  assert.equal(validateReleasePreflight(options, observations).version, '0.0.1-rc.1');
+  for (const scope of admission) {
+    await t.test(`${scope} additions still require the declared migration`, () => {
+      journal(scope, [original, appended]);
+      writeFileSync(join(drizzle, scope, '0001_append.sql'), 'SELECT 2;');
+      commit();
+      try {
+        assert.throws(
+          () => validateReleasePreflight(options, observations),
+          /migration ledger mismatch/
+        );
+      } finally {
+        journal(scope, [original]);
+        rmSync(join(drizzle, scope, '0001_append.sql'));
+      }
+    });
+    await t.test(`${scope} history must preserve its prefix`, () => {
+      journal(scope, [{ ...original, when: original.when + 1 }]);
+      commit();
+      try {
+        assert.throws(
+          () => validateReleasePreflight(options, observations),
+          /journal does not preserve its existing prefix/
+        );
+      } finally {
+        journal(scope, [original]);
+      }
+    });
+  }
+});
+
 test('release preflight requires descent from the previous stable release tag', (t) => {
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-release-lineage-'));
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));

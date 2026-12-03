@@ -11,6 +11,17 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const INCARNATION_LABEL: &str = "openkit.dev/sbxi";
 pub(crate) const EPOCH_LABEL: &str = "openkit.dev/hepoch";
+/// Frozen adapter mapping advertised by the actual provider bootstrap, never a negotiated version.
+pub(crate) const PROVIDER_MAPPING_VERSION: u8 = 1;
+
+/// Accepts the stock no-UUID path or an original nonzero hyphenated UUID without changing its spelling.
+pub(crate) fn valid_provider_request_uuid(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        uuid::Uuid::parse_str(value).is_ok_and(|uuid| {
+            !uuid.is_nil() && uuid.hyphenated().to_string().eq_ignore_ascii_case(value)
+        })
+    })
+}
 
 /// A physical locator is never authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +48,122 @@ pub(crate) struct IncarnationRow<'a> {
     pub native_id: Option<&'a str>,
     pub attachment_generation: u64,
     pub stopped: bool,
+}
+
+/// A borrowed recipient projection of A4's existing placement record, not a new record or grant.
+/// The source shape is WorkerStoragePlacementRecord in NanoCore's worker-storage-binding-records.ts.
+/// Transport authentication and lifecycle admission remain the carriage owner's responsibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // The product carriage remains staged until the paired A2 input is supplied.
+pub(crate) struct OriginalPlacement<'a> {
+    pub scope: ProviderScope<'a>,
+    pub incarnation: &'a str,
+    pub runtime_target: &'a str,
+    pub storage_ref: &'a str,
+    pub writer_generation: u64,
+    pub address: &'a str,
+    pub mapping_version: u8,
+    pub create_attempt: &'a str,
+    pub create_operation: &'a str,
+    pub payload_digest: &'a str,
+    pub principal_ref: &'a str,
+    pub deadline: &'a str,
+    pub request_uuid: Option<&'a str>,
+    pub native_id: Option<&'a str>,
+    pub release_proof_ref: Option<&'a str>,
+}
+
+#[allow(dead_code)] // Remove with the staged marker when the A2 product carriage calls this reader.
+impl<'a> OriginalPlacement<'a> {
+    /// Reads the existing Core record without choosing a transport field, route, default or current owner.
+    /// Unknown additive content is ignored; required core members and v1 address consistency fail closed.
+    /// This does not authenticate the payload/principal binding or qualify any receipt or release reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns Conflict for a missing, malformed or unsupported core member.
+    pub(crate) fn from_record(record: &'a serde_json::Value) -> Result<Self, AddressError> {
+        let text = |key: &str| -> Result<&'a str, AddressError> {
+            record
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or(AddressError::Conflict)
+        };
+        let nullable = |key: &str| -> Result<Option<&'a str>, AddressError> {
+            match record.get(key) {
+                Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(value)) if !value.is_empty() => Ok(Some(value)),
+                _ => Err(AddressError::Conflict),
+            }
+        };
+        let original = Self {
+            scope: ProviderScope {
+                gateway: text("providerGatewayRef")?,
+                workspace: text("providerWorkspace")?,
+                host_epoch: text("originHostEpochId")?,
+            },
+            incarnation: text("sandboxRuntimeId")?,
+            runtime_target: text("runtimeTargetId")?,
+            storage_ref: text("storageRef")?,
+            writer_generation: record
+                .get("writerGeneration")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|generation| (1..=9_007_199_254_740_991).contains(generation))
+                .ok_or(AddressError::Conflict)?,
+            address: text("providerAddress")?,
+            mapping_version: record
+                .get("providerMappingVersion")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|version| *version == 1)
+                .ok_or(AddressError::Conflict)? as u8,
+            create_attempt: text("createAttemptId")?,
+            create_operation: text("createOperationId")?,
+            payload_digest: text("createPayloadDigest")?,
+            principal_ref: text("createPrincipalRef")?,
+            deadline: text("createDeadline")?,
+            request_uuid: nullable("providerRequestUuid")?,
+            native_id: nullable("providerNativeId")?,
+            release_proof_ref: nullable("releaseProofRef")?,
+        };
+        if record
+            .get("schemaVersion")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+            || !canonical_v7(original.scope.host_epoch, "hepoch_")
+            || !canonical_v7(original.storage_ref, "wst_")
+            || !canonical_v7(original.create_attempt, "attempt_")
+            || sandbox_name(original.incarnation)? != original.address
+            || original
+                .payload_digest
+                .strip_prefix("sha256:")
+                .is_none_or(|digest| {
+                    digest.len() != 64
+                        || !digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+            || original.deadline.parse::<prost_types::Timestamp>().is_err()
+            || !valid_provider_request_uuid(original.request_uuid)
+        {
+            return Err(AddressError::Conflict);
+        }
+        Ok(original)
+    }
+
+    /// Projects only existing adapter facts; stopped must come explicitly from the admitted lifecycle owner.
+    /// This conversion does not authenticate the record or qualify release, receipts or provider contact.
+    pub(crate) fn incarnation_row(&self, stopped: bool) -> IncarnationRow<'a> {
+        IncarnationRow {
+            scope: self.scope,
+            incarnation: self.incarnation,
+            mapping_version: self.mapping_version,
+            create_intent: self.create_operation,
+            native_id: self.native_id,
+            attachment_generation: self.writer_generation,
+            stopped,
+        }
+    }
 }
 
 /// Borrows the owner's exclusive operation view for the whole provider call.
@@ -114,14 +241,28 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
         &self.name
     }
 
-    /// Project reserved labels only from the original admitted create.
+    /// Returns the original incarnation, not a name-addressed current occupant.
+    pub(crate) fn incarnation(&self) -> &str {
+        self.row.incarnation
+    }
+
+    /// Returns the original writer generation, never a current-occupant expectation.
+    pub(crate) fn attachment_generation(&self) -> u64 {
+        self.row.attachment_generation
+    }
+
+    /// Returns the original durable native binding, not a current SDK occupant.
+    pub(crate) fn native_id(&self) -> Option<&str> {
+        self.row.native_id
+    }
+
+    /// Projects the original request's labels; labels alone do not authorize a fresh mutation.
     pub(crate) fn create_labels(
         &self,
         intent: &str,
         labels: &mut HashMap<String, String>,
     ) -> Result<(), AddressError> {
         if self.row.stopped
-            || self.row.native_id.is_some()
             || self.row.create_intent != intent
             || labels.contains_key(INCARNATION_LABEL)
             || labels.contains_key(EPOCH_LABEL)
@@ -234,6 +375,148 @@ mod tests {
             native_id: None,
             attachment_generation: 7,
             stopped: false,
+        }
+    }
+
+    /// A decoder vector only; real admitted Native records are checked by app_replacement_tests.
+    fn original_record() -> serde_json::Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "sandboxRuntimeId": VECTOR,
+            "runtimeTargetId": "original-target",
+            "originHostEpochId": SCOPE.host_epoch,
+            "storageRef": "wst_019af584-1111-7abc-8123-456789abcdef",
+            "writerGeneration": 7,
+            "providerGatewayRef": "original-gateway",
+            "providerWorkspace": "original-workspace",
+            "providerAddress": "nh-keplbp5c6sa3ohuf",
+            "providerMappingVersion": 1,
+            "createAttemptId": "attempt_019af584-2222-7abc-8123-456789abcdef",
+            "createOperationId": "original-operation",
+            "createPayloadDigest": format!("sha256:{}", "a".repeat(64)),
+            "createPrincipalRef": "original-principal",
+            "createDeadline": "2026-11-16T14:30:00+05:30",
+            "providerRequestUuid": "12345678-1234-4234-ABCD-123456789ABC",
+            "providerNativeId": null,
+            "releaseProofRef": null,
+        })
+    }
+
+    /// Every retained fact survives projection; additive data cannot select a new scope or lifecycle.
+    #[test]
+    fn original_placement_preserves_complete_tuple_and_extensions() {
+        let record = original_record();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let original = OriginalPlacement::from_record(&record).unwrap();
+        assert_eq!(
+            original,
+            OriginalPlacement {
+                scope: ProviderScope {
+                    gateway: "original-gateway",
+                    workspace: "original-workspace",
+                    host_epoch: SCOPE.host_epoch
+                },
+                incarnation: VECTOR,
+                runtime_target: "original-target",
+                storage_ref: "wst_019af584-1111-7abc-8123-456789abcdef",
+                writer_generation: 7,
+                address: "nh-keplbp5c6sa3ohuf",
+                mapping_version: 1,
+                create_attempt: "attempt_019af584-2222-7abc-8123-456789abcdef",
+                create_operation: "original-operation",
+                payload_digest: &digest,
+                principal_ref: "original-principal",
+                deadline: "2026-11-16T14:30:00+05:30",
+                request_uuid: Some("12345678-1234-4234-ABCD-123456789ABC"),
+                native_id: None,
+                release_proof_ref: None,
+            }
+        );
+        let row = original.incarnation_row(true);
+        assert_eq!(row.scope, original.scope);
+        assert_eq!(row.incarnation, VECTOR);
+        assert_eq!(row.mapping_version, 1);
+        assert_eq!(row.create_intent, "original-operation");
+        assert_eq!(row.native_id, None);
+        assert_eq!(row.attachment_generation, 7);
+        assert!(row.stopped);
+        assert!(!original.incarnation_row(false).stopped);
+        let mut extended = record.clone();
+        extended["futureNote"] = serde_json::json!({"message":"non-authoritative extension"});
+        assert_eq!(OriginalPlacement::from_record(&extended).unwrap(), original);
+        let mut bound = record.clone();
+        bound["providerNativeId"] = serde_json::json!("original-native-id");
+        bound["providerRequestUuid"] = serde_json::Value::Null;
+        bound["releaseProofRef"] = serde_json::json!("original-retirement-reference");
+        let historical = OriginalPlacement::from_record(&bound).unwrap();
+        assert_eq!(historical.native_id, Some("original-native-id"));
+        assert_eq!(historical.request_uuid, None);
+        assert_eq!(
+            historical.release_proof_ref,
+            Some("original-retirement-reference")
+        );
+    }
+
+    /// Missing nullable members are not defaults; malformed or unknown required core facts fail closed.
+    #[test]
+    fn original_placement_refuses_missing_or_invalid_core_members() {
+        let original = original_record();
+        for key in original.as_object().unwrap().keys() {
+            let mut missing = original.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert_eq!(
+                OriginalPlacement::from_record(&missing),
+                Err(AddressError::Conflict),
+                "missing {key} must not acquire a default"
+            );
+        }
+        for (key, value) in [
+            ("schemaVersion", serde_json::json!(2)),
+            ("providerMappingVersion", serde_json::json!(2)),
+            ("writerGeneration", serde_json::json!(0)),
+            (
+                "writerGeneration",
+                serde_json::json!(9_007_199_254_740_992_u64),
+            ),
+            ("sandboxRuntimeId", serde_json::json!(VECTOR.to_uppercase())),
+            (
+                "originHostEpochId",
+                serde_json::json!("hepoch-not-canonical"),
+            ),
+            ("storageRef", serde_json::json!("wst-not-canonical")),
+            (
+                "createAttemptId",
+                serde_json::json!("attempt-not-canonical"),
+            ),
+            ("providerAddress", serde_json::json!("nh-aaaaaaaaaaaaaaaa")),
+            ("providerGatewayRef", serde_json::json!("")),
+            ("providerWorkspace", serde_json::json!("")),
+            ("runtimeTargetId", serde_json::json!("")),
+            ("createOperationId", serde_json::json!("")),
+            (
+                "createPayloadDigest",
+                serde_json::json!("sha256:not-a-digest"),
+            ),
+            ("createPrincipalRef", serde_json::json!("")),
+            ("createDeadline", serde_json::json!("not-a-deadline")),
+            (
+                "providerRequestUuid",
+                serde_json::json!("00000000-0000-0000-0000-000000000000"),
+            ),
+            (
+                "providerRequestUuid",
+                serde_json::json!("12345678123442348234123456789abc"),
+            ),
+            ("providerNativeId", serde_json::json!("")),
+            ("releaseProofRef", serde_json::json!(false)),
+        ] {
+            let mut invalid = original.clone();
+            invalid[key] = value;
+            assert_eq!(
+                OriginalPlacement::from_record(&invalid),
+                Err(AddressError::Conflict),
+                "invalid {key} must fail closed"
+            );
         }
     }
 

@@ -96,12 +96,13 @@ execFileSync(
 );
 const coreDb = openCoreDb(root);
 applyMigrations(coreDb);
-const identityId = 'nanohost-a';
+const identityId = allocateEntityId('host');
 const { deploymentId } = readDataRootLayoutMarker(root);
 const nanoHostConfig = { identityId, deploymentId };
 const now = new Date();
 const nativeStorage = await openAdmittedTestNanoHost(coreDb);
 const { readTarget } = createNanoHostCoreReads(nativeStorage.value.owner);
+const tokenId = allocateEntityId('nhtok');
 const token = await enrollNanoHostTransportIdentity(nativeStorage.value, {
   deploymentId,
   expiresAt: new Date(now.getTime() + 60_000).toISOString(),
@@ -109,7 +110,7 @@ const token = await enrollNanoHostTransportIdentity(nativeStorage.value, {
   ownerNanoHostIdentityId: identityId,
   responsibleServerAdminActorId: 'fixture-admin',
   secret: createOpenKitAccessTokenSecret(),
-  tokenId: allocateEntityId('nhtok'),
+  tokenId,
 });
 const authority = createNanoHostTransportSessionAuthority();
 const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
@@ -130,7 +131,7 @@ app.use('/api/nanohost/transport/session/readiness', async (context, next) => {
   assert(target);
   assert.equal(context.res.status, 204);
   assert.equal(target?.ready, true);
-  assert.equal(target?.physicalEpoch, 'a'.repeat(64));
+  assert.equal(target?.physicalEpoch, 'hepoch_019af584-8888-7abc-8123-456789abcdef');
   assert.equal(negotiatedProtocol, 'h2');
   assert(target.connectionGeneration > 0);
   process.stdout.write(
@@ -166,7 +167,7 @@ const address = server.address();
 assert(address && typeof address !== 'string');
 // Only the captured child pipe carries the attempt-local credential.
 process.stdout.write(
-  `${JSON.stringify({ port: address.port, deploymentId, secret: token.secret })}\n`
+  `${JSON.stringify({ port: address.port, deploymentId, identityId, tokenId, secret: token.secret })}\n`
 );
 // An explicit post-attempt query observes absence without a guessed wait or retained secrets.
 createInterface({ input: process.stdin }).on('line', (line) => {

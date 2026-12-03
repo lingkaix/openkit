@@ -64,8 +64,12 @@ import {
 } from './execution-step-journal.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostCleanupEffectInput,
 } from './nanohost-effect-identity.js';
+import {
+  type NanoHostPlacementRetirementReceipt,
+  NanoHostPlacementRetirementReceiptSchema,
+} from './nanohost-placement-retirement.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
@@ -104,7 +108,11 @@ export function listExecutionCandidates(
   db: CoreDb,
   after: string | null,
   nanoHost: Pick<NanoHostCoreReads, 'listDrainingResidents'>
-): { readonly candidates: readonly ExecutionCandidate[]; readonly next: string | null } {
+): {
+  readonly candidates: readonly ExecutionCandidate[];
+  readonly unmarked: readonly string[];
+  readonly next: string | null;
+} {
   const limit = 128;
   const page = nanoHost.listDrainingResidents(after, limit);
   if (
@@ -121,6 +129,7 @@ export function listExecutionCandidates(
       AND json_extract(s.invocation_json, '$.carriage.operation') IN ('bridge.close', 'sandbox.delete')
       AND json_extract(s.control_json, '$.kind') <> 'consume-receipt'
     ORDER BY s.execution_id, s.step_id`);
+  const unmarked: string[] = [];
   return {
     candidates: page.value.bindings.flatMap((binding) => {
       const candidates: ExecutionCandidate[] = (
@@ -145,30 +154,30 @@ export function listExecutionCandidates(
         .get(CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION, binding) as
         | { executionId: string; revision: number }
         | undefined;
-      return refusal
-        ? [
-            {
-              ref: {
-                execution: { owner: { kind: 'server' }, executionId: refusal.executionId },
-                stepId: 'fence',
-              },
-              revision: refusal.revision,
-            },
-          ]
-        : [];
+      if (!refusal) {
+        unmarked.push(binding);
+        return [];
+      }
+      return [
+        {
+          ref: {
+            execution: { owner: { kind: 'server' }, executionId: refusal.executionId },
+            stepId: 'fence',
+          },
+          revision: refusal.revision,
+        },
+      ];
     }),
+    unmarked,
     next: page.value.next,
   };
 }
 
 /** Exact ownership exclusion is independent of candidate pages, resident availability and root terminality. */
 export function hasIdleCleanupExecution(db: CoreDb, session: WorkerBackendSessionRecord): boolean {
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
+  const ordinary = nanoHostCleanupEffectInput(session, session.attemptId);
   for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
-    const request = createNanoHostEffectRequest(session, session.attemptId, operation, {
-      attemptId: session.attemptId,
-      sandboxId,
-    });
+    const request = createNanoHostEffectRequest(session, session.attemptId, operation, ordinary);
     const ref: ExecutionStepRef = {
       execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${request.requestId}` },
       stepId: `effect:${request.requestId}`,
@@ -458,6 +467,7 @@ const invocationSchema = z.object({
       .optional(),
     kernelInput: KernelInputStepSchema.optional(),
     kernelEvidence: KernelExecutionEvidenceSchema.optional(),
+    placementRetirement: NanoHostPlacementRetirementReceiptSchema.optional(),
   }),
   clock: z.object({ processWitness: text, admittedUnixNano: nano, admittedMonotonicNano: nano }),
 });
@@ -1163,15 +1173,62 @@ export function createExecutionStepJournalReader(
  * @returns Retained invocation; an identical repeat does not renew its clock or revision.
  * @throws For changed identity/input, closed authority, malformed values or absent transaction.
  */
+/** Private journal admission brand for the qualified Core placement owner. */
+export const verifiedCorePlacementClosure = Symbol('verified-core-placement-closure');
+
+/** Call-local authority from the original Core, Workspace and NanoHost transaction join. */
+export interface VerifiedCorePlacementClosure {
+  readonly [verifiedCorePlacementClosure]: true;
+  readonly core: CoreDb;
+  readonly workspace: WorkspaceDb;
+  readonly native: CoreDb['sqlite'];
+  readonly requestId: string;
+  readonly receipt: NanoHostPlacementRetirementReceipt;
+}
+
+/** Grants only the exact journal writer the marker that the Core reservation just qualified. */
+function readVerifiedCorePlacementClosure(
+  db: CoreDb | WorkspaceDb,
+  intent: ExecutionJournalIntent,
+  proof: VerifiedCorePlacementClosure
+): NanoHostPlacementRetirementReceipt {
+  if (
+    proof[verifiedCorePlacementClosure] !== true ||
+    proof.core !== db ||
+    !db.sqlite.inTransaction ||
+    !proof.native.inTransaction ||
+    !proof.workspace.sqlite.inTransaction ||
+    intent.execution.ref.owner.kind !== 'server' ||
+    intent.execution.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
+    intent.execution.ref.executionId !== `idle-cleanup:${proof.requestId}` ||
+    intent.stepId !== `effect:${proof.requestId}` ||
+    intent.carriage.requestId !== proof.requestId ||
+    !intent.control.authorityRefs.includes(proof.receipt.placementRef)
+  )
+    throw new Error('Placement retirement receipt requires verified Core ingress closure.');
+  return proof.receipt;
+}
+
 const verifiedKernelStep = Symbol('verified-kernel-step');
 
 export function writeExecutionJournalIntent(
   db: CoreDb | WorkspaceDb,
   input: ExecutionJournalIntent,
   producerProcessWitness?: string,
-  authority?: typeof verifiedKernelStep
+  authority?: typeof verifiedKernelStep | VerifiedCorePlacementClosure
 ): ExecutionInvocation {
   requireWriter(db, input.execution.ref);
+  if (input.carriage.placementRetirement !== undefined)
+    throw new Error('Placement retirement receipt requires verified Core ingress closure.');
+  if (authority !== undefined && authority !== verifiedKernelStep) {
+    input = {
+      ...input,
+      carriage: {
+        ...input.carriage,
+        placementRetirement: readVerifiedCorePlacementClosure(db, input, authority),
+      },
+    };
+  }
   const admission = input.execution;
   const control = controlSchema.parse(input.control);
   requireContainmentControl(control);
@@ -1489,9 +1546,53 @@ export function settleExecutionJournalStep(
         );
       });
     });
+  // Only the Core image result writer can admit this linked consumption after checking the
+  // original request, candidate and Host Epoch. It resolves one invocation, not a physical hold.
+  const qualifiedImageResult =
+    db.scope === 'core' &&
+    stored.root.definitionVersion === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION &&
+    stored.row.inspected_execution_id === input.ref.execution.executionId &&
+    inspectedRelease?.row.state === 'unknown' &&
+    inspectedRelease.control.kind === 'resolve-setup' &&
+    inspectedRelease.control.outputRefs.length === 0 &&
+    stored.control.kind === 'consume-receipt' &&
+    stored.control.invocationId === `${inspectedRelease.control.invocationId}:consume` &&
+    stored.invocation.carriage.operation === 'image.acquire' &&
+    isDeepStrictEqual(stored.invocation.carriage, inspectedRelease.invocation.carriage) &&
+    input.nextPhase === 'closed' &&
+    outcome === 'completed' &&
+    isDeepStrictEqual(outputRefs, [stored.control.fingerprint]) &&
+    db.sqlite
+      .prepare('SELECT count(*) FROM control_execution_steps WHERE execution_id = ?')
+      .pluck()
+      .get(input.ref.execution.executionId) === 2;
+  // The Core image owner writes this existing inspection kind only after joining the exact
+  // prior Epoch fence to fresh successor readiness. It does not claim a Host result.
+  const qualifiedImageEpochInspection =
+    db.scope === 'core' &&
+    stored.root.definitionVersion === CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION &&
+    stored.row.inspected_execution_id === input.ref.execution.executionId &&
+    inspectedRelease?.row.state === 'unknown' &&
+    inspectedRelease.control.kind === 'resolve-setup' &&
+    stored.control.kind === 'inspect-cleanup' &&
+    stored.control.invocationId === `${inspectedRelease.control.invocationId}:epoch-fence` &&
+    stored.invocation.carriage.operation === 'image.acquire' &&
+    isDeepStrictEqual(stored.invocation.carriage, inspectedRelease.invocation.carriage) &&
+    input.nextPhase === 'closed' &&
+    outcome === 'completed' &&
+    isDeepStrictEqual(outputRefs, stored.control.physicalFenceRefs) &&
+    outputRefs.length === 1 &&
+    db.sqlite
+      .prepare(
+        `SELECT count(*) FROM control_execution_steps WHERE execution_id = ? AND state = 'unknown'`
+      )
+      .pluck()
+      .get(input.ref.execution.executionId) === 1;
   if (
     hasUnknown &&
     !qualifiedRelease &&
+    !qualifiedImageResult &&
+    !qualifiedImageEpochInspection &&
     releaseAuthority !== verifiedKernelRelease &&
     (input.nextPhase === 'closed' ||
       stored.root.exclusionRefs.some((ref) => !exclusionRefs.includes(ref)))

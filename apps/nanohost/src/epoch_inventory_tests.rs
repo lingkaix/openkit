@@ -317,6 +317,18 @@ fn live_cgroup_identity(pid: u32) -> Value {
 }
 
 /// Reads the actual private report artifact after the monitor has exported it.
+/// Whether `reports` holds a published report. One `rename` publishes a whole report; a staged file has another extension and is not a report.
+fn report_published(reports: &Path) -> bool {
+    std::fs::read_dir(reports).unwrap().any(|entry| {
+        entry.is_ok_and(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "json")
+        })
+    })
+}
+
 fn read_report(root: &Path) -> Value {
     let paths: Vec<_> = std::fs::read_dir(root)
         .unwrap()
@@ -591,17 +603,7 @@ fn epoch_inventory_export_timeout_never_delays_the_fence() {
     );
     gate.release();
     wait_for("late incomplete report", || {
-        std::fs::read_dir(fixture.root.join("reports"))
-            .unwrap()
-            .any(|entry| {
-                let Ok(entry) = entry else {
-                    return false;
-                };
-                std::fs::read(entry.path())
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some()
-            })
+        report_published(&fixture.root.join("reports"))
     });
     let report = read_report(&fixture.root.join("reports"));
     assert_eq!(
@@ -648,17 +650,7 @@ fn epoch_inventory_startup_export_timeout_preserves_export_before_fence_order() 
     );
     gate.release();
     wait_for("late incomplete partial-start report", || {
-        std::fs::read_dir(fixture.root.join("reports"))
-            .unwrap()
-            .any(|entry| {
-                let Ok(entry) = entry else {
-                    return false;
-                };
-                std::fs::read(entry.path())
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some()
-            })
+        report_published(&fixture.root.join("reports"))
     });
     let report = read_report(&fixture.root.join("reports"));
     assert_eq!(report["trigger"], "epoch-creation-failure");

@@ -558,6 +558,30 @@
           }
         }
       ]
+    },
+    {
+      "anyOf": [
+        {
+          "not": {
+            "required": [
+              "systemPromptDigest"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "capabilityId": {
+              "enum": [
+                "llm.chat_completions",
+                "llm.responses"
+              ]
+            }
+          },
+          "required": [
+            "capabilityId"
+          ]
+        }
+      ]
     }
   ],
   "description": "Capability call timestamp nullability is determined by status. Parsed-instant ordering of terminal timestamps is enforced by the canonical Zod schema because JSON Schema cannot compare sibling date-time values."

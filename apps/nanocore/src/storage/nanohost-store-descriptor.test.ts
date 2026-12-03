@@ -60,7 +60,7 @@ describe('NanoHost extension baseline', () => {
           .pluck()
           .all();
         expect(tables).toEqual(nanoHostStoreDescriptor.requiredTables);
-        expect(tables).toHaveLength(14);
+        expect(tables).toHaveLength(16);
         const references = nanoHostStoreDescriptor.requiredTables
           .flatMap((table) => {
             const foreignKeys = reader.pragma(`foreign_key_list(${table})`) as Array<{
@@ -76,8 +76,12 @@ describe('NanoHost extension baseline', () => {
           'agent_session_runtime_bindings → harness_instance_records CASCADE',
           'harness_instance_records → sandbox_runtime_records CASCADE',
           'sandbox_runtime_records → nanohost_runtime_targets RESTRICT',
+          'sandbox_runtime_records → worker_storage_bindings RESTRICT',
+          'worker_start_bindings → sandbox_runtime_records RESTRICT',
           'worker_storage_bindings → nanohost_runtime_targets RESTRICT',
           'worker_storage_contributors → worker_storage_bindings CASCADE',
+          'worker_storage_participants → worker_storage_bindings RESTRICT',
+          'worker_storage_participants → worker_storage_contributors RESTRICT',
         ]);
         expect(reader.pragma('foreign_key_check')).toEqual([]);
         expect(reader.pragma('integrity_check', { simple: true })).toBe('ok');
@@ -91,7 +95,21 @@ describe('NanoHost extension baseline', () => {
         const indexes = reader
           .prepare("SELECT name, sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
           .all() as Array<{ name: string; sql: string }>;
-        expect(indexes).toHaveLength(27);
+        expect(indexes).toHaveLength(34);
+        expect(indexes).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              name: 'worker_storage_participants_attempt_idx',
+              sql: expect.stringMatching(/CREATE UNIQUE INDEX[\s\S]+\(`admission_attempt_id`\)$/),
+            }),
+            expect.objectContaining({
+              name: 'worker_storage_participants_held_slot_idx',
+              sql: expect.stringMatching(
+                /CREATE UNIQUE INDEX[\s\S]+\(`storage_ref`,`work_slot_ref`\) WHERE `release_proof_ref` IS NULL$/
+              ),
+            }),
+          ])
+        );
         expect(
           indexes.some(({ sql }) => /gateway_(?:name|endpoint)|cell_target_id/.test(sql))
         ).toBe(false);
@@ -108,6 +126,50 @@ describe('NanoHost extension baseline', () => {
       }
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
+    }
+  });
+
+  it('installs retained original-start keys with unique Worker identity and non-cascading placement history', () => {
+    const sqlite = new Database(':memory:');
+    try {
+      migrate(drizzle(sqlite), { migrationsFolder });
+      // V1-P8 / retained register 052: history is keyed by the original session.open, not the current slot.
+      const columns = sqlite.pragma('table_info(worker_start_bindings)') as Array<{
+        name: string;
+        pk: number;
+        notnull: number;
+      }>;
+      expect(columns.map(({ name }) => name).sort()).toEqual([
+        'agent_session_id',
+        'sandbox_runtime_id',
+        'schema_version',
+        'start_operation_id',
+        'work_slot_ref',
+        'worker_id',
+      ]);
+      expect(columns.filter(({ pk }) => pk === 1).map(({ name }) => name)).toEqual([
+        'start_operation_id',
+      ]);
+      expect(columns.every(({ notnull }) => notnull === 1)).toBe(true);
+      const indexes = sqlite.pragma('index_list(worker_start_bindings)') as Array<{
+        name: string;
+        unique: number;
+      }>;
+      expect(
+        indexes.some(({ name, unique }) => {
+          const indexed = sqlite.pragma(`index_info(${name})`) as Array<{ name: string }>;
+          return unique === 1 && indexed.length === 1 && indexed[0]?.name === 'worker_id';
+        })
+      ).toBe(true);
+      expect(sqlite.pragma('foreign_key_list(worker_start_bindings)')).toEqual([
+        expect.objectContaining({
+          table: 'sandbox_runtime_records',
+          from: 'sandbox_runtime_id',
+          on_delete: 'RESTRICT',
+        }),
+      ]);
+    } finally {
+      sqlite.close();
     }
   });
 
@@ -137,7 +199,7 @@ describe('NanoHost extension baseline', () => {
         connectionGeneration: allocated.connectionGeneration,
         freshEmpty: true,
         observedAt: '2026-11-20T00:00:01.000Z',
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-8888-7abc-8123-456789abcdef',
         predecessorFenced: true,
         ready: true,
       };

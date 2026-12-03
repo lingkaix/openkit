@@ -155,7 +155,7 @@ describe('ordinary Assistant fixed Tools', () => {
     const tool = run.tools.find((tool) => tool.name === 'task.start')!;
     const input = '  Can the worker answer this exact question?\nKeep its constraints.  ';
     const result = await tool.execute(
-      { input, agentId: 'selected-agent', modelId: 'logical-model' },
+      { input, agentId: 'selected-agent', logicalModelId: 'logical-model' },
       execution()
     );
     expect(result.isError).toBe(false);

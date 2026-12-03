@@ -1,5 +1,7 @@
 # Configuration
 
+Native environment observations read the Sandbox's original `origin_host_epoch_id` and compare it with the current target witness through `matchesNanoHostPhysicalEpoch` without replacing the original, so equal malformed or cold-provenance epochs report unknown. The existing `originEpoch` projection name is not a database column or a new identity encoding. `agent-native-environment.test.ts` and `../storage/current-runtime-epoch-readers.test.ts` exercise the public view against the real extension baseline.
+
 Workspace creation and name updates publish through `RuntimeConfigManager.publishWorkspaceConfiguration` and the existing snapshot/Policy handoff before the Store command returns. A new Workspace loads only its validated configuration; a name update changes only the loaded name. Saved Policy and preference edits, sibling configuration, catalogs and restart decisions retain their explicit reload lifecycle. Membership and deletion authority remain current native Core facts, independent of runtime snapshots.
 
 

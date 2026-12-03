@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   createSchedulerAdmissionEntry,
@@ -28,9 +29,10 @@ import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js
 import {
   acknowledgeTestExternalWorkspaceConsumer,
   dispatchNanoHostHarnessOperation as dispatchFixtureHarnessOperation,
-  queueNanoHostHarnessOperation,
+  queueNanoHostHarnessOperation as queueFixtureHarnessOperation,
   settleNanoHostHarnessOperation,
 } from '../test-support/nanohost-harness.js';
+import { reserveTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import {
   readTestNativeAttemptEvidence,
   retainPreparedTestNanoHostSubmission,
@@ -65,6 +67,11 @@ import { requireNanoHostLoginRemoval } from './nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
 import { writeWorkerControlAcceptedRecord } from './worker-control-records.js';
+import {
+  activateWorkerStorageAttachment,
+  admitWorkerStorageContributor,
+  getWorkerStorageBinding,
+} from './worker-storage-binding-records.js';
 
 const now = '2098-08-21T00:00:00.000Z';
 const submissionDeadline = new Date(Date.parse(now) + EXECUTION_ATTEMPT_BUDGET_MS).toISOString();
@@ -75,15 +82,43 @@ function dispatchNanoHostHarnessOperation(
 ) {
   return dispatchFixtureHarnessOperation(coreDb, { now: () => now, ...input });
 }
+
+async function queueNanoHostHarnessOperation(
+  coreDb: ReturnType<typeof openCoreDb>,
+  input: Parameters<typeof queueFixtureHarnessOperation>[1]
+) {
+  if (input.operation === 'session.open' && !input.workSlotRef && !input.prepared) {
+    const workSlotRef = await ensureFixtureWorkSlot(
+      coreDb,
+      input.harnessInstanceId,
+      input.body,
+      input.timestamp
+    );
+    return queueFixtureHarnessOperation(coreDb, { ...input, workSlotRef });
+  }
+  return queueFixtureHarnessOperation(coreDb, input);
+}
 /** Proves the private deciding reason and the public storage hold on the same command. */
 async function expectHarnessPreparationRefusal(
   coreDb: ReturnType<typeof openCoreDb>,
-  input: Parameters<typeof queueNanoHostHarnessOperation>[1],
+  input: Parameters<typeof queueFixtureHarnessOperation>[1],
   reason: string
 ) {
+  const withSlot =
+    input.operation === 'session.open' && !input.workSlotRef
+      ? {
+          ...input,
+          workSlotRef: await ensureFixtureWorkSlot(
+            coreDb,
+            input.harnessInstanceId,
+            input.body,
+            input.timestamp
+          ),
+        }
+      : input;
   expect(() =>
     readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
-      prepareNanoHostHarnessOperation(coreDb, input, { sqlite })
+      prepareNanoHostHarnessOperation(coreDb, withSlot, { sqlite })
     )
   ).toThrow(reason);
   await expect(queueNanoHostHarnessOperation(coreDb, input)).rejects.toMatchObject({
@@ -92,7 +127,7 @@ async function expectHarnessPreparationRefusal(
   });
 }
 
-const physicalEpoch = 'e'.repeat(64);
+const physicalEpoch = testEntityId('hepoch', 'nanohost-harness-records');
 afterEach(shutdownControlStoreWorkerClient);
 
 describe('Workspace invocation deadline and exclusion controls', () => {
@@ -302,6 +337,17 @@ describe('Workspace invocation deadline and exclusion controls', () => {
     const db = await openActiveTurnDb('openkit-harness-unknown-sibling-');
     onTestFinished(() => rmSync(db.dataRoot, { recursive: true, force: true }));
     try {
+      await seedAdmittedTestNanoHost(db, (sqlite) => {
+        sqlite
+          .prepare(
+            `INSERT INTO nanohost_runtime_targets (
+               target_id, identity_id, deployment_id, connection_generation,
+               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
+               slot_count
+             ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`
+          )
+          .run('nanohost-a2', 'nanohost-a2', 'deployment-a1', physicalEpoch, now);
+      });
       await queueNanoHostHarnessOperation(db, {
         body: { ...interruptBody(), purpose: 'interrupt' },
         harnessInstanceId: 'harness-1',
@@ -325,22 +371,6 @@ describe('Workspace invocation deadline and exclusion controls', () => {
           .all()
       );
       expect(before).toHaveLength(1);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(db), {
-        adapterId: 'codex',
-        adapterVersion: '0.153.4',
-        maxActiveTurns: 1,
-        harnessBindingRef: 'journal-sibling-harness-binding',
-        harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'journal-sibling-harness',
-        imageDigest: `sha256:${'f'.repeat(64)}`,
-        originPhysicalEpoch: physicalEpoch,
-        sandboxBindingRef: 'journal-sibling-sandbox-binding',
-        sandboxCompatibilityKey: 'a'.repeat(64),
-        sandboxIntegrationBindingRef: 'journal-sibling-integration',
-        sandboxRuntimeId: 'journal-sibling-sandbox',
-        runtimeTargetId: 'nanohost-a1',
-        timestamp: now,
-      });
       const sibling = {
         agentSessionCompatibilityKey: 'b'.repeat(64),
         agentSessionId: testEntityId('as', 'journal-sibling-session'),
@@ -351,6 +381,30 @@ describe('Workspace invocation deadline and exclusion controls', () => {
         timestamp: now,
         workspaceId: testEntityId('ws', 'journal-sibling-workspace'),
       };
+      await admitFixtureHarnessRuntime(
+        db,
+        {
+          adapterId: 'codex',
+          adapterVersion: '0.153.4',
+          maxActiveTurns: 1,
+          harnessBindingRef: 'journal-sibling-harness-binding',
+          harnessCompatibilityKey: 'd'.repeat(64),
+          harnessInstanceId: 'journal-sibling-harness',
+          imageDigest: `sha256:${'f'.repeat(64)}`,
+          originPhysicalEpoch: physicalEpoch,
+          sandboxBindingRef: 'journal-sibling-sandbox-binding',
+          sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
+          sandboxIntegrationBindingRef: 'journal-sibling-integration',
+          sandboxRuntimeId: 'journal-sibling-sandbox',
+          runtimeTargetId: 'nanohost-a2',
+          timestamp: now,
+        },
+        {
+          workspaceId: sibling.workspaceId,
+          threadId: sibling.threadId,
+          agentSessionId: sibling.agentSessionId,
+        }
+      );
       await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(db), sibling);
       await queueNanoHostHarnessOperation(db, {
         body: {
@@ -493,7 +547,7 @@ describe('private NanoHost Harness records', () => {
     const removalDb = await openOpeningBindingDb('openkit-harness-native-removal-');
     try {
       coreDb.sqlite.exec('PRAGMA query_only = ON');
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      const sandboxRuntimeId = await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-2',
@@ -504,7 +558,7 @@ describe('private NanoHost Harness records', () => {
         originPhysicalEpoch: physicalEpoch,
         runtimeTargetId: 'nanohost-a1',
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         timestamp: now,
@@ -543,9 +597,9 @@ describe('private NanoHost Harness records', () => {
             .prepare(
               `SELECT lifecycle_state AS lifecycleState, health_state AS healthState,
                     drain_state AS drainState, cleanup_state AS cleanupState
-             FROM sandbox_runtime_records WHERE sandbox_runtime_id = 'sandbox-runtime-1'`
+             FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
             )
-            .get()
+            .get(sandboxRuntimeId)
         )
       ).toEqual({
         cleanupState: 'unknown',
@@ -566,38 +620,42 @@ describe('private NanoHost Harness records', () => {
         { drainState: 'draining', harnessInstanceId: 'harness-1', lifecycleState: 'failed' },
         { drainState: 'draining', harnessInstanceId: 'harness-2', lifecycleState: 'failed' },
       ]);
-      await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-2');
+      await expect(
+        removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-2')
+      ).rejects.toThrow('Original Sandbox placement history requires qualified retirement.');
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 1 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 2 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM agent_session_runtime_bindings').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 2 });
 
       removalDb.sqlite.exec('PRAGMA query_only = ON');
-      await removeNanoHostSandboxRuntimeByBinding(
-        await fixtureHarnessWriter(removalDb),
-        'sandbox-binding-1'
-      );
+      await expect(
+        removeNanoHostSandboxRuntimeByBinding(
+          await fixtureHarnessWriter(removalDb),
+          'sandbox-binding-1'
+        )
+      ).rejects.toThrow('Original Sandbox placement history requires qualified retirement.');
       expect(
         readAdmittedTestNanoHost(removalDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 1 });
       expect(
         readAdmittedTestNanoHost(removalDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 1 });
     } finally {
       coreDb.sqlite.close();
       removalDb.sqlite.close();
@@ -926,6 +984,12 @@ describe('private NanoHost Harness records', () => {
       };
       const prepared = prepareNanoHostHarnessOperation(coreDb, {
         ...input,
+        workSlotRef: await ensureFixtureWorkSlot(
+          coreDb,
+          input.harnessInstanceId,
+          input.body,
+          input.timestamp
+        ),
         loopbackCredential: () => credentials.shift()!.toString('base64url'),
       });
       await queueNanoHostHarnessOperation(coreDb, { ...input, prepared });
@@ -1071,7 +1135,7 @@ describe('private NanoHost Harness records', () => {
       log.mockClear();
       clock.mockReturnValueOnce(0).mockReturnValueOnce(99.999);
       await expect(queueNanoHostHarnessOperation(coreDb, input)).rejects.toThrow(
-        'unsettled operation'
+        'NanoHost AgentSession already has an original Worker start.'
       );
       expect(log).not.toHaveBeenCalled();
 
@@ -1080,7 +1144,7 @@ describe('private NanoHost Harness records', () => {
         throw new Error('diagnostic-sink-canary');
       });
       await expect(queueNanoHostHarnessOperation(coreDb, input)).rejects.toThrow(
-        'unsettled operation'
+        'NanoHost AgentSession already has an original Worker start.'
       );
     } finally {
       clock.mockRestore();
@@ -1401,7 +1465,7 @@ describe('private NanoHost Harness records', () => {
   it('reserves the shared Sandbox bound while another runtime Harness start is still queued', async () => {
     const coreDb = await openActiveTurnDb('cross-harness-queued-capacity-', 2);
     try {
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         maxActiveTurns: 2,
         adapterId: 'pi',
         adapterVersion: '1.4.0',
@@ -1411,7 +1475,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest: `sha256:${'f'.repeat(64)}`,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
@@ -1580,7 +1644,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -1589,7 +1653,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest: `sha256:${'f'.repeat(64)}`,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
@@ -1697,12 +1761,13 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
+      let sharedSandboxRuntimeId = '';
       for (const [adapterId, adapterVersion, harnessInstanceId, compatibilityKey] of [
         ['codex', '0.153.4', 'harness-codex', 'b'.repeat(64)],
         ['opencode', '1.18.1', 'harness-opencode', 'c'.repeat(64)],
         ['pi', '0.85.1', 'harness-pi', 'd'.repeat(64)],
       ] as const) {
-        await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+        sharedSandboxRuntimeId = await admitFixtureHarnessRuntime(coreDb, {
           adapterId,
           adapterVersion,
           harnessBindingRef: `binding-${harnessInstanceId}`,
@@ -1711,7 +1776,7 @@ describe('private NanoHost Harness records', () => {
           imageDigest: `sha256:${'f'.repeat(64)}`,
           originPhysicalEpoch: physicalEpoch,
           sandboxBindingRef: 'sandbox-binding-shared',
-          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
           sandboxIntegrationBindingRef: 'integration-binding-shared',
           sandboxRuntimeId: 'sandbox-runtime-shared',
           runtimeTargetId: 'nanohost-a1',
@@ -1758,7 +1823,7 @@ describe('private NanoHost Harness records', () => {
           s.max_harnesses AS maxHarnesses FROM sandbox_runtime_records s
           JOIN harness_instance_records h ON h.sandbox_runtime_id = s.sandbox_runtime_id
           WHERE s.sandbox_runtime_id = ?`)
-            .get('sandbox-runtime-shared')
+            .get(sharedSandboxRuntimeId)
         )
       ).toEqual({ count: 3, maxHarnesses: 8 });
       const readyTarget = () =>
@@ -1786,7 +1851,7 @@ describe('private NanoHost Harness records', () => {
             .prepare(`SELECT lifecycle_state AS lifecycleState,
         health_state AS healthState, drain_state AS drainState, cleanup_state AS cleanupState
         FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
-            .get('sandbox-runtime-shared')
+            .get(sharedSandboxRuntimeId)
         )
       ).toEqual({
         lifecycleState: 'open',
@@ -1805,9 +1870,9 @@ describe('private NanoHost Harness records', () => {
           imageDigest: `sha256:${'f'.repeat(64)}`,
           originPhysicalEpoch: physicalEpoch,
           sandboxBindingRef: 'sandbox-binding-shared',
-          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
           sandboxIntegrationBindingRef: 'integration-binding-shared',
-          sandboxRuntimeId: 'sandbox-runtime-shared',
+          sandboxRuntimeId: sharedSandboxRuntimeId,
           runtimeTargetId: 'nanohost-a1',
           timestamp: now,
         })
@@ -1856,7 +1921,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-expiry',
@@ -1865,7 +1930,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest: `sha256:${'f'.repeat(64)}`,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-expiry',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-expiry',
         sandboxRuntimeId: 'sandbox-runtime-expiry',
         runtimeTargetId: 'nanohost-a1',
@@ -1914,7 +1979,11 @@ describe('private NanoHost Harness records', () => {
           .prepare(`UPDATE nanohost_runtime_targets
             SET connection_generation = connection_generation + 1, physical_epoch = ?, observed_at = ?
             WHERE target_id = ?`)
-          .run('f'.repeat(64), '2098-08-21T00:00:02.000Z', 'nanohost-a1');
+          .run(
+            testEntityId('hepoch', 'nanohost-harness-records-successor'),
+            '2098-08-21T00:00:02.000Z',
+            'nanohost-a1'
+          );
       });
       await expect(
         createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
@@ -1926,7 +1995,7 @@ describe('private NanoHost Harness records', () => {
           imageDigest: `sha256:${'f'.repeat(64)}`,
           originPhysicalEpoch: physicalEpoch,
           sandboxBindingRef: 'sandbox-binding-old-epoch',
-          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
           sandboxIntegrationBindingRef: 'integration-binding-old-epoch',
           sandboxRuntimeId: 'sandbox-runtime-old-epoch',
           runtimeTargetId: 'nanohost-a1',
@@ -1950,7 +2019,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -1959,7 +2028,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest: `sha256:${'f'.repeat(64)}`,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
@@ -2102,7 +2171,7 @@ describe('private NanoHost Harness records', () => {
       try {
         applyMigrations(coreDb);
         await seedRuntimeTarget(coreDb);
-        await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+        await admitFixtureHarnessRuntime(coreDb, {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
           harnessBindingRef: 'harness-binding-1',
@@ -2111,7 +2180,7 @@ describe('private NanoHost Harness records', () => {
           imageDigest: `sha256:${'f'.repeat(64)}`,
           originPhysicalEpoch: physicalEpoch,
           sandboxBindingRef: 'sandbox-binding-1',
-          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
           sandboxIntegrationBindingRef: 'integration-binding-1',
           sandboxRuntimeId: 'sandbox-runtime-1',
           runtimeTargetId: 'nanohost-a1',
@@ -2282,7 +2351,7 @@ describe('private NanoHost Harness records', () => {
       try {
         applyMigrations(coreDb);
         await seedRuntimeTarget(coreDb);
-        await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+        await admitFixtureHarnessRuntime(coreDb, {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
           harnessBindingRef: 'harness-binding-1',
@@ -2291,7 +2360,7 @@ describe('private NanoHost Harness records', () => {
           imageDigest: `sha256:${'f'.repeat(64)}`,
           originPhysicalEpoch: physicalEpoch,
           sandboxBindingRef: 'sandbox-binding-1',
-          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
           sandboxIntegrationBindingRef: 'integration-binding-1',
           sandboxRuntimeId: 'sandbox-runtime-1',
           runtimeTargetId: 'nanohost-a1',
@@ -2528,7 +2597,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -2537,7 +2606,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest: `sha256:${'f'.repeat(64)}`,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
@@ -3361,7 +3430,7 @@ describe('private NanoHost Harness records', () => {
       try {
         applyMigrations(coreDb);
         await seedRuntimeTarget(coreDb);
-        await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+        await admitFixtureHarnessRuntime(coreDb, {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
           harnessBindingRef: 'harness-binding-1',
@@ -3370,7 +3439,7 @@ describe('private NanoHost Harness records', () => {
           imageDigest: `sha256:${'f'.repeat(64)}`,
           originPhysicalEpoch: physicalEpoch,
           sandboxBindingRef: 'sandbox-binding-1',
-          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
           sandboxIntegrationBindingRef: 'integration-binding-1',
           sandboxRuntimeId: 'sandbox-runtime-1',
           runtimeTargetId: 'nanohost-a1',
@@ -3507,7 +3576,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -3516,7 +3585,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest: `sha256:${'f'.repeat(64)}`,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
@@ -3625,7 +3694,7 @@ describe('private NanoHost Harness records', () => {
       ) as { name: string; notnull: number }[];
       expect(sandboxColumns.map((column) => column.name)).not.toContain('pinned_goal_id');
 
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -3634,7 +3703,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest: `sha256:${'f'.repeat(64)}`,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
@@ -3661,11 +3730,13 @@ describe('private NanoHost Harness records', () => {
         threadId: testEntityId('th', 'thread-1'),
         workspaceId: testEntityId('ws', 'workspace-1'),
       };
+      const workSlotRef = await ensureFixtureWorkSlot(coreDb, 'harness-1', sessionOpenBody, now);
       const preparedOpen = prepareNanoHostHarnessOperation(coreDb, {
         body: sessionOpenBody,
         harnessInstanceId: 'harness-1',
         operation: 'session.open',
         timestamp: now,
+        workSlotRef,
       });
       await queueNanoHostHarnessOperation(coreDb, {
         prepared: preparedOpen,
@@ -3673,6 +3744,7 @@ describe('private NanoHost Harness records', () => {
         harnessInstanceId: 'harness-1',
         operation: 'session.open',
         timestamp: now,
+        workSlotRef,
       });
       const sessionOpenCommand = await dispatchNanoHostHarnessOperation(coreDb, {
         sandboxIntegrationBindingRef: 'integration-binding-1',
@@ -3759,11 +3831,14 @@ describe('private NanoHost Harness records', () => {
     try {
       // A repeated draw is redrawn so the two credentials always differ.
       const draws = [inference, inference, capability];
+      const openBody = sessionOpenBody();
+      const workSlotRef = await ensureFixtureWorkSlot(coreDb, 'harness-1', openBody, now);
       const operationInput = {
-        body: sessionOpenBody(),
+        body: openBody,
         harnessInstanceId: 'harness-1',
         operation: 'session.open',
         timestamp: now,
+        workSlotRef,
       } satisfies Parameters<typeof prepareNanoHostHarnessOperation>[1];
       const prepared = prepareNanoHostHarnessOperation(coreDb, {
         ...operationInput,
@@ -4035,7 +4110,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -4044,7 +4119,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
@@ -4069,12 +4144,14 @@ describe('private NanoHost Harness records', () => {
             .get('agent-session-binding-1')
         )
       ).toEqual({ imageDigest });
-      await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1');
+      await expect(
+        removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1')
+      ).rejects.toThrow('Original Sandbox placement history requires qualified retirement.');
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 1 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
@@ -4091,7 +4168,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -4100,7 +4177,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
@@ -4139,12 +4216,14 @@ describe('private NanoHost Harness records', () => {
         { bindingId: 'agent-session-binding-1', imageDigest },
         { bindingId: 'agent-session-binding-2', imageDigest },
       ]);
-      await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1');
+      await expect(
+        removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1')
+      ).rejects.toThrow('Original Sandbox placement history requires qualified retirement.');
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 1 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
@@ -4176,7 +4255,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -4185,7 +4264,7 @@ describe('private NanoHost Harness records', () => {
         imageDigest: digestA,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
@@ -4195,28 +4274,9 @@ describe('private NanoHost Harness records', () => {
         ...bindingInput,
         timestamp: now,
       });
-      await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1');
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
-        adapterId: 'codex',
-        adapterVersion: '0.153.4',
-        harnessBindingRef: 'harness-binding-1',
-        harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'harness-1',
-        imageDigest: digestB,
-        originPhysicalEpoch: physicalEpoch,
-        sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
-        sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
-        runtimeTargetId: 'nanohost-a1',
-        timestamp: '2098-08-21T00:00:01.000Z',
-      });
       await expect(
-        openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDb), {
-          ...bindingInput,
-          timestamp: '2098-08-21T00:00:01.000Z',
-        })
-      ).resolves.toBeUndefined();
+        removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1')
+      ).rejects.toThrow('Original Sandbox placement history requires qualified retirement.');
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
@@ -4229,36 +4289,38 @@ describe('private NanoHost Harness records', () => {
       ).toEqual({ count: 1 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite
-            .prepare(
-              'SELECT image_digest AS imageDigest FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id = ?'
-            )
-            .get('agent-session-binding-1')
-        )
-      ).toEqual({ imageDigest: digestB });
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
           readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
         )
-      ).toBe(digestB);
+      ).toBe(digestA);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           listNanoHostMeasuredHarnessIdentities({ sqlite }, 'agent-session-binding-1')
         )
-      ).toEqual([digestA, digestB]);
+      ).toEqual([digestA]);
+      // Cross-check digestB cannot overwrite the held binding's measured identity before qualified retirement.
+      await expect(
+        copyNanoHostMeasuredHarnessIdentity(await fixtureHarnessWriter(coreDb), {
+          agentSessionRuntimeBindingId: 'agent-session-binding-1',
+          imageDigest: digestB,
+          timestamp: '2098-08-21T00:00:01.000Z',
+        })
+      ).rejects.toThrow();
     } finally {
       coreDb.sqlite.close();
     }
   });
 
   it('does not collapse two binaries that share an author label into one measured identity', async () => {
-    const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-harness-measured-no-merge-')));
+    const coreDbA = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-harness-measured-no-merge-a-')));
+    const coreDbB = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-harness-measured-no-merge-b-')));
     const digestA = `sha256:${'a'.repeat(64)}`;
     const digestB = `sha256:${'b'.repeat(64)}`;
     try {
-      applyMigrations(coreDb);
-      await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      applyMigrations(coreDbA);
+      applyMigrations(coreDbB);
+      await seedRuntimeTarget(coreDbA);
+      await seedRuntimeTarget(coreDbB);
+      await admitFixtureHarnessRuntime(coreDbA, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -4267,13 +4329,13 @@ describe('private NanoHost Harness records', () => {
         imageDigest: digestA,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-1',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-1',
         sandboxRuntimeId: 'sandbox-runtime-1',
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await admitFixtureHarnessRuntime(coreDbB, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-2',
@@ -4282,13 +4344,13 @@ describe('private NanoHost Harness records', () => {
         imageDigest: digestB,
         originPhysicalEpoch: physicalEpoch,
         sandboxBindingRef: 'sandbox-binding-2',
-        sandboxCompatibilityKey: 'c'.repeat(64),
+        sandboxCompatibilityKey: `sha256:${'c'.repeat(64)}`,
         sandboxIntegrationBindingRef: 'integration-binding-2',
         sandboxRuntimeId: 'sandbox-runtime-2',
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
-      await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDb), {
+      await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDbA), {
         agentSessionCompatibilityKey: 'b'.repeat(64),
         agentSessionId: testEntityId('as', 'agent-session-1'),
         agentSessionRuntimeBindingId: 'agent-session-binding-1',
@@ -4298,7 +4360,7 @@ describe('private NanoHost Harness records', () => {
         timestamp: now,
         workspaceId: testEntityId('ws', 'workspace-1'),
       });
-      await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDb), {
+      await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDbB), {
         agentSessionCompatibilityKey: 'f'.repeat(64),
         agentSessionId: testEntityId('as', 'agent-session-2'),
         agentSessionRuntimeBindingId: 'agent-session-binding-2',
@@ -4308,27 +4370,18 @@ describe('private NanoHost Harness records', () => {
         timestamp: now,
         workspaceId: testEntityId('ws', 'workspace-1'),
       });
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
-        )
-      ).toBe(digestA);
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-2')
-        )
-      ).toBe(digestB);
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
-        )
-      ).not.toBe(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-2')
-        )
+      const measuredA = readAdmittedTestNanoHost(coreDbA, (sqlite) =>
+        readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-1')
       );
+      const measuredB = readAdmittedTestNanoHost(coreDbB, (sqlite) =>
+        readNanoHostMeasuredHarnessIdentity({ sqlite }, 'agent-session-binding-2')
+      );
+      expect(measuredA).toBe(digestA);
+      expect(measuredB).toBe(digestB);
+      expect(measuredA).not.toBe(measuredB);
     } finally {
-      coreDb.sqlite.close();
+      coreDbA.sqlite.close();
+      coreDbB.sqlite.close();
     }
   });
 });
@@ -4432,22 +4485,26 @@ async function openOpeningBindingDb(
   const coreDb = openCoreDb(root);
   applyMigrations(coreDb);
   await seedRuntimeTarget(coreDb);
-  await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
-    maxActiveTurns: 1,
-    adapterId: 'codex',
-    adapterVersion: '0.153.4',
-    harnessBindingRef: 'harness-binding-1',
-    harnessCompatibilityKey: 'd'.repeat(64),
-    harnessInstanceId: 'harness-1',
-    imageDigest: `sha256:${'f'.repeat(64)}`,
-    originPhysicalEpoch: physicalEpoch,
-    sandboxBindingRef: 'sandbox-binding-1',
-    sandboxCompatibilityKey: 'a'.repeat(64),
-    sandboxIntegrationBindingRef: 'integration-binding-1',
-    sandboxRuntimeId: 'sandbox-runtime-1',
-    runtimeTargetId: 'nanohost-a1',
-    timestamp: now,
-  });
+  await admitFixtureHarnessRuntime(
+    coreDb,
+    {
+      maxActiveTurns: 1,
+      adapterId: 'codex',
+      adapterVersion: '0.153.4',
+      harnessBindingRef: 'harness-binding-1',
+      harnessCompatibilityKey: 'd'.repeat(64),
+      harnessInstanceId: 'harness-1',
+      imageDigest: `sha256:${'f'.repeat(64)}`,
+      originPhysicalEpoch: physicalEpoch,
+      sandboxBindingRef: 'sandbox-binding-1',
+      sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
+      sandboxIntegrationBindingRef: 'integration-binding-1',
+      sandboxRuntimeId: 'sandbox-runtime-1',
+      runtimeTargetId: 'nanohost-a1',
+      timestamp: now,
+    },
+    identities
+  );
   await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDb), {
     nativeEnvironment,
     agentSessionCompatibilityKey: 'b'.repeat(64),
@@ -4470,7 +4527,7 @@ async function openActiveTurnDb(
   const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), prefix)));
   applyMigrations(coreDb);
   await seedRuntimeTarget(coreDb);
-  await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+  await admitFixtureHarnessRuntime(coreDb, {
     maxActiveTurns,
     adapterId: 'codex',
     adapterVersion: '0.153.4',
@@ -4480,7 +4537,7 @@ async function openActiveTurnDb(
     imageDigest: `sha256:${'f'.repeat(64)}`,
     originPhysicalEpoch: physicalEpoch,
     sandboxBindingRef: 'sandbox-binding-1',
-    sandboxCompatibilityKey: 'a'.repeat(64),
+    sandboxCompatibilityKey: `sha256:${'a'.repeat(64)}`,
     sandboxIntegrationBindingRef: 'integration-binding-1',
     sandboxRuntimeId: 'sandbox-runtime-1',
     runtimeTargetId: 'nanohost-a1',
@@ -4639,6 +4696,178 @@ function serializeFixtureAuthority(coreDb: ReturnType<typeof openCoreDb>): Buffe
 /** Returns the existing acknowledged Native writer for owner-local Harness operations. */
 async function fixtureHarnessWriter(coreDb: ReturnType<typeof openCoreDb>) {
   return (await openAdmittedTestNanoHost(coreDb)).value.owner;
+}
+
+/** Admits a real A4 Sandbox placement when absent, then registers the requested Harness on it. */
+/** Returns or admits the exact held participant workSlotRef for a session.open fixture body. */
+async function ensureFixtureWorkSlot(
+  coreDb: ReturnType<typeof openCoreDb>,
+  harnessInstanceId: string,
+  body: Readonly<Record<string, unknown>>,
+  timestamp: string
+): Promise<string | undefined> {
+  const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : undefined;
+  const threadId = typeof body.threadId === 'string' ? body.threadId : undefined;
+  const agentSessionId = typeof body.agentSessionId === 'string' ? body.agentSessionId : undefined;
+  if (!workspaceId || !threadId || !agentSessionId) return undefined;
+  try {
+    await openAdmittedTestNanoHost(coreDb);
+  } catch {
+    return undefined;
+  }
+  const existing = readAdmittedTestNanoHost(
+    coreDb,
+    (sqlite) =>
+      sqlite
+        .prepare(
+          `SELECT p.work_slot_ref
+           FROM harness_instance_records h
+           JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+           JOIN worker_storage_participants p ON p.storage_ref = s.storage_ref
+           WHERE h.harness_instance_id = ?
+             AND p.agent_session_id = ?
+             AND p.workspace_id = ?
+             AND p.thread_id = ?
+             AND p.release_proof_ref IS NULL`
+        )
+        .pluck()
+        .get(harnessInstanceId, agentSessionId, workspaceId, threadId) as string | undefined
+  );
+  if (existing) return existing;
+  return mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const row = sqlite
+      .prepare(
+        `SELECT s.storage_ref AS storageRef, b.workspace_id AS workspaceId
+         FROM harness_instance_records h
+         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+         JOIN worker_storage_bindings b ON b.storage_ref = s.storage_ref
+         WHERE h.harness_instance_id = ?`
+      )
+      .get(harnessInstanceId) as { storageRef: string; workspaceId: string } | undefined;
+    if (!row || row.workspaceId !== workspaceId) return undefined;
+    const binding = getWorkerStorageBinding({ sqlite }, { storageRef: row.storageRef });
+    if (!binding || binding.state !== 'attached') return undefined;
+    const updated = admitWorkerStorageContributor(
+      { sqlite },
+      {
+        storageRef: binding.storageRef,
+        expectedRevision: binding.revision,
+        runtimeTargetId: binding.runtimeTargetId,
+        workspaceId,
+        threadId,
+        agentSessionId,
+        admissionAttemptId: allocateEntityId('attempt'),
+        responsibleUserId: allocateEntityId('usr'),
+        purpose: 'work',
+        authorizeContributor: () => true,
+        now: timestamp,
+        layout: {
+          family: null,
+          version: null,
+          uid: 1000,
+          gid: 1000,
+          platform: { os: 'linux', architecture: 'amd64' },
+          workingDirectory: '/workspace',
+          targets: [{ target: '/workspace' }],
+        },
+      }
+    );
+    return sqlite
+      .prepare(
+        `SELECT work_slot_ref FROM worker_storage_participants
+         WHERE storage_ref = ? AND agent_session_id = ? AND workspace_id = ? AND thread_id = ? AND release_proof_ref IS NULL`
+      )
+      .pluck()
+      .get(updated.storageRef, agentSessionId, workspaceId, threadId) as string | undefined;
+  });
+}
+
+async function admitFixtureHarnessRuntime(
+  coreDb: ReturnType<typeof openCoreDb>,
+  input: Parameters<typeof createNanoHostHarnessRuntime>[1],
+  identities?: {
+    readonly workspaceId?: string;
+    readonly threadId?: string;
+    readonly agentSessionId?: string;
+  }
+): Promise<string> {
+  const existing = readAdmittedTestNanoHost(
+    coreDb,
+    (sqlite) =>
+      sqlite
+        .prepare(
+          'SELECT sandbox_runtime_id FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
+        )
+        .pluck()
+        .get(input.sandboxBindingRef) as string | undefined
+  );
+  let sandboxRuntimeId = existing;
+  if (!sandboxRuntimeId) {
+    sandboxRuntimeId = mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      const target = getNanoHostRuntimeTarget({ sqlite }, input.runtimeTargetId);
+      if (!target) throw new Error(`Missing fixture RuntimeTarget ${input.runtimeTargetId}.`);
+      const original = reserveTestNanoHostSandbox(sqlite, {
+        target,
+        attemptId: allocateEntityId('attempt'),
+        workspaceId: identities?.workspaceId ?? testEntityId('ws', 'workspace-1'),
+        threadId: identities?.threadId ?? testEntityId('th', 'thread-1'),
+        agentSessionId: identities?.agentSessionId ?? testEntityId('as', 'agent-session-1'),
+        now: input.timestamp,
+        projection: {
+          sandboxBindingRef: input.sandboxBindingRef,
+          sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
+          sandboxCompatibilityKey: input.sandboxCompatibilityKey,
+          imageDigest: input.imageDigest,
+          environmentClass: 'fixture',
+          maxOpenSessions: 8,
+          maxHarnesses: 8,
+          maxActiveTurns: input.maxActiveTurns ?? 1,
+        },
+      });
+      const binding = getWorkerStorageBinding({ sqlite }, { storageRef: original.storageRef });
+      if (!binding) throw new Error('Missing reserved fixture storage binding.');
+      const targets = binding.targets
+        .filter(({ active }) => active)
+        .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+      activateWorkerStorageAttachment(
+        { sqlite },
+        {
+          storageRef: binding.storageRef,
+          expectedRevision: binding.revision,
+          attachmentGeneration: binding.attachmentGeneration,
+          sandboxBindingRef: input.sandboxBindingRef,
+          targets,
+          now: input.timestamp,
+          createSuccess: {
+            original,
+            connectionGeneration: target.connectionGeneration,
+            result: {
+              sandboxId: original.providerAddress,
+              state: original.providerAddress,
+              providerNativeId: `native:${original.sandboxRuntimeId}`,
+              storage: {
+                storageRef: binding.storageRef,
+                attachmentGeneration: binding.attachmentGeneration,
+                layoutDigest: binding.layoutDigest,
+                scopeDigest: binding.scopeDigest,
+                targets: targets.map(({ target: mount, volumeRef, initialized }) => ({
+                  target: mount,
+                  volumeRef,
+                  initialized,
+                })),
+              },
+            },
+          },
+        }
+      );
+      return original.sandboxRuntimeId;
+    });
+  }
+  await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+    ...input,
+    sandboxRuntimeId,
+  });
+  return sandboxRuntimeId;
 }
 
 /** Seeds the configured RuntimeTarget that owns one private Sandbox projection. */

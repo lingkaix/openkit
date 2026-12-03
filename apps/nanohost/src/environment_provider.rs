@@ -23,6 +23,50 @@ impl From<EpochFault> for LifecycleEffectError {
     }
 }
 
+/// Non-secret facts from one successfully authenticated and healthy provider client. Core supplies physicalEpoch separately from its admitted connection; this value is not a placement or grant.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProviderReadiness {
+    provider_gateway_ref: String,
+    provider_workspace: String,
+    provider_mapping_version: u8,
+    create_principal_ref: String,
+}
+
+// C1 step 1 API; remove this non-test allowance after A2 step 2 adds its paired production consumers.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ProviderReadiness {
+    /// Captures only the actual bound client's public identities and concrete workspace selector.
+    pub(crate) fn bound_client(gateway: String, workspace: String, principal: String) -> Self {
+        Self {
+            provider_gateway_ref: gateway,
+            provider_workspace: workspace,
+            provider_mapping_version: crate::openshell_address::PROVIDER_MAPPING_VERSION,
+            create_principal_ref: principal,
+        }
+    }
+
+    /// Returns the dedicated installed Gateway authority's SPKI fingerprint, not a dial address.
+    pub(crate) fn provider_gateway_ref(&self) -> &str {
+        &self.provider_gateway_ref
+    }
+
+    /// Returns the explicit selector used for new admissions on this bound client.
+    pub(crate) fn provider_workspace(&self) -> &str {
+        &self.provider_workspace
+    }
+
+    /// Returns the adapter's frozen v1 mapping.
+    pub(crate) fn provider_mapping_version(&self) -> u8 {
+        self.provider_mapping_version
+    }
+
+    /// Returns the fingerprint of the public leaf actually selected for Gateway client authentication.
+    pub(crate) fn create_principal_ref(&self) -> &str {
+        &self.create_principal_ref
+    }
+}
+
 /// Keep present folds the template, envelope, Volume writer and carrier into
 /// one contract. The current wire stages these two parts of the same order.
 pub(crate) enum KeepPresent<T, E, A, C> {
@@ -52,9 +96,8 @@ pub(crate) enum KeepAbsent<'a, B> {
     },
 }
 
-/// The immediate outcome of a keep-absent order. Only the owner of the stop
-/// unit can settle physical absence and authorize release.
-#[derive(Debug, PartialEq, Eq)]
+/// The original keep-absent outcome. Duplicate callers may join it; only the stop unit can prove physical absence and authorize release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Absent {
     CarrierClosed,
     /// Gateway NotFound for the original address. Retain the claim until the

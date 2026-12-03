@@ -23,6 +23,6 @@ export const workspaceWorkInputs = sqliteTable(
       sql`length(${table.inputDigest}) = 64 AND ${table.inputDigest} NOT GLOB '*[^0-9a-f]*'`
     ),
     check('workspace_work_inputs_bytes_check', sql`typeof(${table.inputBytes}) = 'blob'`),
-    check('workspace_work_inputs_version_check', sql`${table.schemaVersion} = 1`),
+    check('workspace_work_inputs_version_check', sql`${table.schemaVersion} >= 1`),
   ]
 );

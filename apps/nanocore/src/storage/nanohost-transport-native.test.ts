@@ -29,6 +29,7 @@ import {
   completeNanoHostTransportTokenCutover,
   createNanoHostTransportTokenRecord,
   getNanoHostTransportTokenRecord,
+  type NanoHostTransportTokenRecord,
   prepareNanoHostTransportWriter,
   recordNanoHostTransportAudit,
   verifyNanoHostTransportTokenRecord,
@@ -41,6 +42,7 @@ import {
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -148,17 +150,40 @@ const fixtures: Array<{
   closeConnections(): Promise<void>;
   joinOperations(): Promise<void>;
   mainWrites(): number;
+  verifyRegistrationHistory(): void;
 }> = [];
-const identityId = 'integration_nanohost_native';
+const configuredHostName = 'integration_nanohost_native';
+let identityId = configuredHostName;
 const deploymentId = 'dep_00000000-0000-7bdd-bdc3-910a52eaec87';
 const administratorId = 'usr_00000000-0000-768a-8658-44c33d82c1f5';
 const clock = new Date('2026-08-08T00:00:00.000Z');
 const expiresAt = '2999-01-01T00:00:00.000Z';
 
-/** Real Core owner with retained synthetic setup before Main mutation denial. */
+/** Checks the actual setup row, not only the enrollment response or configured name. */
+function requireEnrolledFixtureHost(
+  sqlite: Database.Database,
+  deployment: string,
+  issuedIdentity: string
+): string {
+  const registration = sqlite
+    .prepare('SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ?')
+    .get(deployment) as { identity_id: string } | undefined;
+  if (
+    !registration ||
+    registration.identity_id !== issuedIdentity ||
+    !/^host_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/.test(
+      registration.identity_id
+    )
+  )
+    throw new Error('Fixture requires the exact Core-issued Host registration.');
+  return registration.identity_id;
+}
+
+/** Real Core-issued registration setup before Main mutation denial and stage interception. */
 async function fixture(
   options: { enrolled?: boolean; authority?: boolean; useLayoutDeployment?: boolean } = {}
 ) {
+  identityId = configuredHostName;
   const root = mkdtempSync(join(tmpdir(), 'nanohost-native-'));
   const db = openCoreDb(root);
   applyMigrations(db);
@@ -182,13 +207,6 @@ async function fixture(
   let storage = await openAdmittedTestNanoHost(db);
   const nativePath = serverStoragePath(root, 'nanohost');
   const raw = new Database(nativePath, { fileMustExist: true });
-  if (options.enrolled !== false)
-    raw
-      .prepare(
-        `INSERT INTO nanohost_integration_identities
-       (identity_id, deployment_id, status, created_at) VALUES (?, ?, 'active', ?)`
-      )
-      .run(identityId, fixtureDeploymentId, clock.toISOString());
   const actor: Actor = {
     kind: 'token',
     userId: administratorId,
@@ -202,7 +220,7 @@ async function fixture(
     B: { secretPath: join(root, 'B.token'), companionPath: join(root, 'B.meta') },
   };
   const config = {
-    identityId,
+    identityId: configuredHostName,
     deploymentId: fixtureDeploymentId,
     credentialRef: 'nanohost-transport:primary',
     credentialSlots: slots,
@@ -212,6 +230,7 @@ async function fixture(
   const client = getControlStoreWorkerClient();
   const scope = nativeProductScope(root, { kind: 'server' });
   const database = `core:${scope.path}`;
+  const enrollTransport = storage.value.enrollTransport;
   const implementations = {
     ...createCredentialOperationImplementations({
       coreDb: db,
@@ -259,7 +278,22 @@ async function fixture(
       readNanoHostTarget: storage.value.owner.readRuntimeTarget,
       afterNanoHostTransportAcknowledgement: (read, signal) =>
         storage.value.owner.afterNanoHostTransportAcknowledgement(read, signal),
-      nanoHostEnrollment: { storage, commitEnroll: storage.value.enrollTransport },
+      nanoHostEnrollment: {
+        storage,
+        async commitEnroll(input) {
+          try {
+            return await enrollTransport(input);
+          } finally {
+            // An unknown ACK can still leave a committed Host; a rollback cannot change the name.
+            const registration = raw
+              .prepare(
+                'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ?'
+              )
+              .get(fixtureDeploymentId) as { identity_id: string } | undefined;
+            if (registration) identityId = registration.identity_id;
+          }
+        },
+      },
       // As in App: Core decides Audit, the admitted Native owner decides Token stages.
       administratorTransport: {
         storage,
@@ -290,6 +324,43 @@ async function fixture(
     value: unknown,
     currentActor: Actor = actor
   ) => track(invoke(id, value, { kind: 'public', actor: currentActor }));
+  /** Reads immutable authorization facts and the complete registration Audit. */
+  const readRegistrationHistory = (tokenId: string) => ({
+    authorization: raw
+      .prepare(`SELECT token_id, owner_nanohost_identity_id, token_type, scope, deployment_id,
+        issued_at, predecessor_token_id, responsible_server_admin_actor_id
+        FROM nanohost_transport_tokens WHERE token_id = ?`)
+      .get(tokenId),
+    audit: db.sqlite
+      .prepare('SELECT * FROM audit_events WHERE action = ? AND resource = ?')
+      .get('nanohost.transport.enroll', `nanohost-transport-token:${tokenId}`),
+  });
+  const retainedRegistrations: Array<{
+    tokenId: string;
+    history: ReturnType<typeof readRegistrationHistory>;
+  }> = [];
+  /** Retains the original setup facts for the post-operation history check. */
+  function retainRegistration(record: NanoHostTransportTokenRecord): void {
+    const history = readRegistrationHistory(record.tokenId);
+    if (!history.authorization || !history.audit)
+      throw new Error('Fixture requires the original registration authorization and Audit.');
+    retainedRegistrations.push({ tokenId: record.tokenId, history });
+  }
+  if (options.enrolled !== false) {
+    try {
+      const enrolled = await op('nanohost.enroll', { targetSlot: 'A', expiresAt });
+      requireEnrolledFixtureHost(raw, fixtureDeploymentId, enrolled.identityId);
+      retainRegistration(enrolled.record);
+      // Instrument only the tested stage; the committed authorization, Audit and slot remain.
+      for (const index of [2, 5, 6]) Atomics.store(gate, index, 0);
+    } catch (error) {
+      await shutdownControlStoreWorkerClient();
+      raw.close();
+      db.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+      throw error;
+    }
+  }
   const connections: Array<{ client: ClientHttp2Session; server: Http2Server; physical: object }> =
     [];
   const originalPrepare = Database.prototype.prepare;
@@ -320,6 +391,14 @@ async function fixture(
   });
   fixtures.push({
     mainWrites: () => mainWrites,
+    /** Checks original records before fixture teardown can remove their private database. */
+    verifyRegistrationHistory() {
+      for (const original of retainedRegistrations) {
+        const current = readRegistrationHistory(original.tokenId);
+        expect(current.authorization).toEqual(original.history.authorization);
+        expect(current.audit).toEqual(original.history.audit);
+      }
+    },
     async joinOperations() {
       while (pendingOperations.size > 0) await Promise.all([...pendingOperations]);
     },
@@ -367,6 +446,7 @@ async function fixture(
     client,
     config,
     database,
+    retainRegistration,
     /** The latest admitted NanoHost storage of this root (replaced by `reopen`). */
     get storage() {
       return storage;
@@ -422,6 +502,7 @@ afterEach(async () => {
     try {
       for (const f of fixtures) await f.joinOperations();
       for (const f of fixtures) await f.closeConnections();
+      for (const f of fixtures) f.verifyRegistrationHistory();
     } finally {
       await shutdownControlStoreWorkerClient();
     }
@@ -497,6 +578,42 @@ function count(f: Fixture): number {
 function slotPresent(f: Fixture, slot: 'A' | 'B'): boolean {
   return existsSync(f.slots[slot].secretPath) && existsSync(f.slots[slot].companionPath);
 }
+/** Captures private fixture bytes in memory; assertion failures must never print them. */
+function slotSnapshot(f: Fixture, slot: 'A' | 'B') {
+  const paths = f.slots[slot];
+  return {
+    present: slotPresent(f, slot),
+    secret: existsSync(paths.secretPath) ? readFileSync(paths.secretPath) : null,
+    companion: existsSync(paths.companionPath) ? readFileSync(paths.companionPath) : null,
+  };
+}
+
+/** Compares presence and bytes through boolean results, not secret-bearing matcher values. */
+function expectSlotUnchanged(f: Fixture, slot: 'A' | 'B', before: ReturnType<typeof slotSnapshot>) {
+  expect(slotPresent(f, slot)).toBe(before.present);
+  for (const [path, original] of [
+    [f.slots[slot].secretPath, before.secret],
+    [f.slots[slot].companionPath, before.companion],
+  ] as const) {
+    expect(existsSync(path)).toBe(original !== null);
+    if (original) expect(readFileSync(path).equals(original)).toBe(true);
+  }
+}
+
+/** Reads only public record identifiers for command-specific before/after selection. */
+function tokenIds(f: Fixture): Set<string> {
+  return new Set(
+    f.nativeSql('SELECT token_id FROM nanohost_transport_tokens').pluck().all() as string[]
+  );
+}
+
+/** Requires one newly committed authorization instead of selecting the bootstrap row. */
+function addedTokenId(f: Fixture, before: ReadonlySet<string>): string {
+  const added = [...tokenIds(f)].filter((id) => !before.has(id));
+  expect(added.length).toBe(1);
+  return added[0]!;
+}
+
 function slotSecret(f: Fixture, slot: 'A' | 'B'): string {
   return readFileSync(f.slots[slot].secretPath, 'utf8');
 }
@@ -543,15 +660,45 @@ async function admitted(f: Fixture, secret: string, physical?: object) {
   return connection;
 }
 async function foreignAuthority(f: Fixture) {
-  const foreignIdentity = 'integration_nanohost_foreign';
-  f.nativeSql(`INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
-    VALUES (?, 'deploy_foreign', 'active', ?)`).run(foreignIdentity, clock.toISOString());
-  const token = await createNanoHostTransportTokenRecord(f.storage.value, {
-    deploymentId: 'deploy_foreign',
-    expiresAt,
-    ownerNanoHostIdentityId: foreignIdentity,
-    responsibleServerAdminActorId: administratorId,
+  const foreignDeployment = allocateEntityId('dep');
+  const foreignSlots = {
+    A: {
+      secretPath: join(f.root, 'foreign-A.token'),
+      companionPath: join(f.root, 'foreign-A.meta'),
+    },
+    B: {
+      secretPath: join(f.root, 'foreign-B.token'),
+      companionPath: join(f.root, 'foreign-B.meta'),
+    },
+  };
+  const operations = createNanoHostOperationImplementations({
+    coreDb: f.db,
+    mode: 'server',
+    nanoHostConfig: {
+      ...f.config,
+      identityId: 'integration_nanohost_foreign',
+      deploymentId: foreignDeployment,
+      credentialSlots: foreignSlots,
+    },
+    nanoHostEnrollment: { storage: f.storage, commitEnroll: f.storage.value.enrollTransport },
   });
+  const enroll = createOperationEngine(operations, { coreDb: f.db, dataRoot: f.root });
+  const enrolled = await enroll(
+    'nanohost.enroll',
+    { targetSlot: 'A', expiresAt },
+    { kind: 'public', actor: f.actor }
+  );
+  const foreignIdentity = requireEnrolledFixtureHost(
+    f.nativeDb.sqlite,
+    foreignDeployment,
+    enrolled.identityId
+  );
+  f.retainRegistration(enrolled.record);
+  const token = {
+    record: enrolled.record,
+    tokenId: enrolled.record.tokenId,
+    secret: readFileSync(foreignSlots.A.secretPath, 'utf8'),
+  };
   const physical = await f.physical();
   // Process-authority negative control: generation 1 is trusted synthetic input at this owner seam.
   // This does not admit a second configured RuntimeTarget or prove durable generation allocation.
@@ -644,13 +791,13 @@ describe('NanoHost native credential ownership', () => {
       predecessorFenced: true,
       ready: true,
       freshEmpty: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
       observedAt: new Date().toISOString(),
     });
     expect(ready).toMatchObject({
       connectionGeneration: 1,
       ready: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
     });
     expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toEqual(ready);
     expect(allocatePosts()).toBe(1);
@@ -725,7 +872,7 @@ describe('NanoHost native credential ownership', () => {
       predecessorFenced: true,
       ready: true,
       freshEmpty: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-a'),
       observedAt: new Date().toISOString(),
     });
     arm(f, 5);
@@ -783,6 +930,9 @@ describe('NanoHost native credential ownership', () => {
     // The Core opening and the admitted NanoHost owner opening each run their own control-store writer.
     expect(interception.workers).toHaveLength(2);
     const enrolled = await f.op('nanohost.enroll', { targetSlot: 'A', expiresAt });
+    f.retainRegistration(enrolled.record);
+    expect(f.config.identityId).toBe(configuredHostName);
+    expect(enrolled.identityId).not.toBe(f.config.identityId);
     expect(f.commits()).toBe(2);
     expect(Atomics.load(f.gate, 5)).toBe(2);
     expect(getNanoHostTransportTokenRecord(f.nativeDb, enrolled.record.tokenId)).toEqual(
@@ -824,7 +974,7 @@ describe('NanoHost native credential ownership', () => {
     );
     expect(slotPresent(f, 'A')).toBe(false);
     expect(slotPresent(f, 'B')).toBe(false);
-    expect(audits(f)).toBe(5);
+    expect(audits(f)).toBe(6);
     expect(JSON.stringify(enrolled).includes(oldSecret)).toBe(false);
     expect(f.db.sqlite.prepare('SELECT COUNT(*) FROM idempotency_requests').pluck().get()).toBe(0);
   });
@@ -927,6 +1077,7 @@ describe('NanoHost native credential ownership', () => {
                 : () => f.op('nanohost.decommission', {});
       }
       const beforeAudit = audits(f);
+      const beforeSlotA = kind === 'issue' ? slotSnapshot(f, 'A') : undefined;
       const discard = vi.spyOn(f.authority, 'discardPendingSuccessor');
       if (kind === 'decommission') {
         // Main row-6 owner remains separate. This real refusal occurs after process fencing.
@@ -942,7 +1093,7 @@ describe('NanoHost native credential ownership', () => {
         expect(count(f)).toBe(0);
         expect(slotPresent(f, 'A')).toBe(true);
       }
-      if (kind === 'issue') expect(slotPresent(f, 'A')).toBe(false);
+      if (kind === 'issue') expectSlotUnchanged(f, 'A', beforeSlotA!);
       if (kind === 'verify') expect(getNanoHostRuntimeTarget(f.nativeDb, identityId)).toBeNull();
       if (kind === 'rotate') expect(slotPresent(f, 'B')).toBe(false);
       if (kind === 'revoke' || kind === 'decommission')
@@ -982,6 +1133,7 @@ describe('NanoHost native credential ownership', () => {
   ] as const)('rechecks %s after the actual native wait', async (scenario) => {
     const f = await fixture();
     const transport = await issue(f);
+    const beforeCount = count(f);
     if (scenario === 'presented administrator' || scenario === 'derived disabled owner') {
       // The split owner drains Core before its administrator recheck. Park a real Core
       // Audit ACK, not the Native BEGIN (which occurs after this decision).
@@ -994,7 +1146,12 @@ describe('NanoHost native credential ownership', () => {
           actorUserId: administratorId,
         })
       );
-      const before = { tokens: tokens(f), audit: audits(f), posts: Atomics.load(f.gate, 6) };
+      const before = {
+        tokens: tokens(f),
+        audit: audits(f),
+        posts: Atomics.load(f.gate, 6),
+        slotA: slotSnapshot(f, 'A'),
+      };
       const joining = Promise.withResolvers<void>();
       const pause = f.client.pauseForDataRootBackup.bind(f.client);
       const coreHold = vi.spyOn(f.client, 'pauseForDataRootBackup').mockImplementation((db) => {
@@ -1029,7 +1186,7 @@ describe('NanoHost native credential ownership', () => {
       expect(tokens(f)).toEqual(before.tokens);
       expect(audits(f)).toBe(before.audit);
       expect(Atomics.load(f.gate, 6)).toBe(before.posts);
-      expect(slotPresent(f, 'A')).toBe(false);
+      expectSlotUnchanged(f, 'A', before.slotA);
       expect(slotPresent(f, 'B')).toBe(false);
       return;
     }
@@ -1103,7 +1260,7 @@ describe('NanoHost native credential ownership', () => {
             .pluck()
             .get(predecessor)
         ).toBe('revoked');
-      } else expect(count(f)).toBe(1);
+      } else expect(count(f)).toBe(beforeCount);
     }
   });
 
@@ -1269,7 +1426,12 @@ describe('NanoHost native credential ownership', () => {
     async (kind) => {
       const f = await fixture({ enrolled: kind !== 'enroll' });
       const first = kind === 'rotate' ? await issueSlot(f) : undefined;
-      const before = { audit: audits(f), count: count(f), commits: f.commits() };
+      const before = {
+        audit: audits(f),
+        count: count(f),
+        commits: f.commits(),
+        slotA: slotSnapshot(f, 'A'),
+      };
       arm(f, 2);
       const pending = await held(f, async () =>
         kind === 'rotate'
@@ -1285,7 +1447,8 @@ describe('NanoHost native credential ownership', () => {
       expect(f.commits()).toBe(before.commits + 1);
       expect(count(f)).toBe(before.count + 1);
       expect(audits(f)).toBe(before.audit);
-      expect(slotPresent(f, 'A')).toBe(kind !== 'issue');
+      if (kind === 'issue') expectSlotUnchanged(f, 'A', before.slotA);
+      else expect(slotPresent(f, 'A')).toBe(true);
       expect(slotPresent(f, 'B')).toBe(false);
       if (first)
         expect(getNanoHostTransportTokenRecord(f.nativeDb, first.record.tokenId)?.status).toBe(
@@ -1304,6 +1467,7 @@ describe('NanoHost native credential ownership', () => {
         live = await admitted(f, slotSecret(f, 'A'));
       }
       const beforeAudit = audits(f);
+      const beforeTokens = tokenIds(f);
       fault(f, 'audit_events', 'INSERT');
       await failed(
         kind === 'lifecycle'
@@ -1316,21 +1480,22 @@ describe('NanoHost native credential ownership', () => {
       ]);
       expect(slotPresent(f, 'A')).toBe(kind === 'lifecycle');
       if (kind === 'lifecycle')
-        expect(f.nativeSql('SELECT status FROM nanohost_transport_tokens').pluck().get()).toBe(
-          'active'
-        );
+        expect(
+          f
+            .nativeSql('SELECT status FROM nanohost_transport_tokens WHERE token_id = ?')
+            .pluck()
+            .get(addedTokenId(f, beforeTokens))
+        ).toBe('active');
       if (live) expect(f.authority.mayCarryWork(live)).toBe(false);
     }
   );
 
   it('returns the exact complete committed row when retained state changes before its ACK', async () => {
     const f = await fixture();
+    const beforeTokens = tokenIds(f);
     arm(f, 2);
     const pending = await held(f, () => issue(f));
-    const row = f
-      .nativeSql('SELECT token_id FROM nanohost_transport_tokens')
-      .pluck()
-      .get() as string;
+    const row = addedTokenId(f, beforeTokens);
     const committed = getNanoHostTransportTokenRecord(f.nativeDb, row)!;
     f.nativeSql(
       "UPDATE nanohost_transport_tokens SET status = 'revoked', last_used_source = 'later-observation' WHERE token_id = ?"
@@ -1343,7 +1508,7 @@ describe('NanoHost native credential ownership', () => {
   });
 
   it('refuses a malformed closed family shape before native mutation or Main fallback', async () => {
-    const f = await fixture();
+    const f = await fixture({ enrolled: false });
     const before = f.commits();
     // Deliberately cross the actual typed client's runtime boundary with invalid owned input.
     await failed(
@@ -1355,6 +1520,7 @@ describe('NanoHost native credential ownership', () => {
 
   it('clears only its enrollment slot after the admitted credential transaction rolls back', async () => {
     const f = await fixture({ enrolled: false });
+    const beforeName = f.config.identityId;
     fault(f, 'nanohost_transport_tokens', 'INSERT');
     // The owner is already open. Hold the original enrollment just before its SQL runs,
     // then refuse the later Token insert inside the real identity-and-Token transaction.
@@ -1369,6 +1535,7 @@ describe('NanoHost native credential ownership', () => {
       ok: false,
       error: { code: 'nanohost_enroll_failed', status: 400 },
     });
+    expect(f.config.identityId).toBe(beforeName);
     expect(count(f)).toBe(0);
     expect(identities(f)).toEqual([]);
     expect(audits(f)).toBe(0);
@@ -1477,12 +1644,18 @@ describe('NanoHost native credential ownership', () => {
       blockSlot(f, 'A');
       if (kind === 'refused')
         fault(f, 'nanohost_transport_tokens', 'UPDATE', "WHEN NEW.status = 'revoked'");
-      const before = f.commits();
-      arm(f, kind === 'refused' ? 3 : 2, before + 2);
+      const before = {
+        commits: f.commits(),
+        count: count(f),
+        audit: audits(f),
+        tokens: tokenIds(f),
+      };
+      arm(f, kind === 'refused' ? 3 : 2, before.commits + 2);
       const pending = await held(f, () =>
         f.op('nanohost.token-issue', { targetSlot: 'A', expiresAt })
       );
-      expect(count(f)).toBe(1);
+      expect(count(f)).toBe(before.count + 1);
+      const issuedTokenId = addedTokenId(f, before.tokens);
       // Original compensation must not acquire a new administrator gate.
       f.fixtureSql("UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?").run(
         f.admin.tokenId
@@ -1490,11 +1663,14 @@ describe('NanoHost native credential ownership', () => {
       if (kind === 'unknown') await loseReply();
       else release(f.gate);
       expect((await pending.result).ok).toBe(false);
-      expect(count(f)).toBe(1);
-      expect(f.nativeSql('SELECT status FROM nanohost_transport_tokens').pluck().get()).toBe(
-        kind === 'refused' ? 'active' : 'revoked'
-      );
-      expect(audits(f)).toBe(0);
+      expect(count(f)).toBe(before.count + 1);
+      expect(
+        f
+          .nativeSql('SELECT status FROM nanohost_transport_tokens WHERE token_id = ?')
+          .pluck()
+          .get(issuedTokenId)
+      ).toBe(kind === 'refused' ? 'active' : 'revoked');
+      expect(audits(f)).toBe(before.audit);
       expect(Atomics.load(f.gate, 6)).toBe(2);
       expect(f.authority.authoritativeGeneration(identityId)).toBeNull();
       expect(existsSync(f.slots.A.secretPath)).toBe(true);
@@ -1507,7 +1683,12 @@ describe('NanoHost native credential ownership', () => {
       const f = await fixture();
       const first = await issueSlot(f);
       const live = await admitted(f, slotSecret(f, 'A'));
-      const before = { audit: audits(f), commits: f.commits(), calls: Atomics.load(f.gate, 6) };
+      const before = {
+        audit: audits(f),
+        count: count(f),
+        commits: f.commits(),
+        calls: Atomics.load(f.gate, 6),
+      };
       const discard = vi.spyOn(f.authority, 'discardPendingSuccessor');
       blockSlot(f, 'B');
       if (kind === 'refused')
@@ -1521,7 +1702,7 @@ describe('NanoHost native credential ownership', () => {
       const pending = await held(f, () =>
         f.op('nanohost.token-rotate', { tokenId: first.record.tokenId, overlapSeconds: 3600 })
       );
-      expect(count(f)).toBe(2);
+      expect(count(f)).toBe(before.count + 1);
       expect(f.authority.mayCarryWork(live)).toBe(true);
       f.fixtureSql("UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?").run(
         f.admin.tokenId
@@ -1550,6 +1731,12 @@ describe('NanoHost native credential ownership', () => {
 
   it('keeps an explicitly revoked predecessor revoked when a late sink failure aborts rotation', async () => {
     const f = await fixture({ useLayoutDeployment: true });
+    const beforeActiveCount = f
+      .nativeSql(
+        "SELECT count(*) FROM nanohost_transport_tokens WHERE status IN ('active', 'rotated')"
+      )
+      .pluck()
+      .get() as number;
     const first = await issueSlot(f);
     const oldSecret = slotSecret(f, 'A');
     const live = await admitted(f, oldSecret);
@@ -1627,7 +1814,7 @@ describe('NanoHost native credential ownership', () => {
           )
           .pluck()
           .get()
-      ).toBe(0);
+      ).toBe(beforeActiveCount);
       expect(await verifyNanoHostTransportTokenRecord(f.storage.value, oldSecret)).toBeNull();
       expect(f.authority.mayCarryWork(live)).toBe(false);
       expect(f.authority.authoritativeGeneration(identityId)).toBeNull();
@@ -1677,6 +1864,12 @@ describe('NanoHost native credential ownership', () => {
     const original = await issueSlot(f);
     const live = await admitted(f, slotSecret(f, 'A'));
     const beforeAudit = audits(f);
+    const beforeEnrollAudits = f.db.sqlite
+      .prepare(
+        "SELECT count(*) FROM audit_events WHERE action = 'nanohost.transport.enroll' AND outcome = 'succeeded'"
+      )
+      .pluck()
+      .get() as number;
     expect(slotPresent(f, 'B')).toBe(false);
     expect(f.authority.mayCarryWork(live)).toBe(true);
     const finishing = Promise.withResolvers<void>();
@@ -1759,7 +1952,7 @@ describe('NanoHost native credential ownership', () => {
           )
           .pluck()
           .get()
-      ).toBe(1);
+      ).toBe(beforeEnrollAudits + 1);
       expect(audits(f)).toBe(beforeAudit + 1);
     } finally {
       finishing.resolve();
@@ -1770,11 +1963,16 @@ describe('NanoHost native credential ownership', () => {
     const f = await fixture({ authority: false });
     const first = await issueSlot(f);
     blockSlot(f, 'B');
-    const before = { commits: f.commits(), audit: audits(f), calls: Atomics.load(f.gate, 6) };
+    const before = {
+      commits: f.commits(),
+      count: count(f),
+      audit: audits(f),
+      calls: Atomics.load(f.gate, 6),
+    };
     await failed(
       f.op('nanohost.token-rotate', { tokenId: first.record.tokenId, overlapSeconds: 3600 })
     );
-    expect(count(f)).toBe(2);
+    expect(count(f)).toBe(before.count + 1);
     expect(getNanoHostTransportTokenRecord(f.nativeDb, first.record.tokenId)?.status).toBe(
       'rotated'
     );
@@ -2034,7 +2232,7 @@ it.each(['before close preparation', 'after close preparation'] as const)(
   async (successorAt) => {
     const { writer, f, admission, commands, releaseAllocation, waitForClose } =
       await disconnectedAllocation();
-    const physicalEpoch = 'b'.repeat(64);
+    const physicalEpoch = testEntityId('hepoch', 'epoch-b');
     const successor = {
       connectionGeneration: 2,
       ready: true,

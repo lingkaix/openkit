@@ -7,7 +7,11 @@ import type {
 } from '../channels/discord-owner.js';
 import { OperationError } from '../operation-error-core.js';
 import { readCommunicationDisclosure } from './communication-disclosure-native.js';
-import { admitDiscordOwners, requireChannelStorage } from './communication-inbound.js';
+import {
+  admitDiscordOwners,
+  interruptedChannelReservation,
+  requireChannelStorage,
+} from './communication-inbound.js';
 import {
   type ChannelOriginClaim,
   readChannelInboundProof,
@@ -17,12 +21,13 @@ import {
   readCommunicationBindingForAccount,
   readPairingChallengeUser,
 } from './communication-pairing-native.js';
-import type { CommunicationStore } from './communication-port.js';
+import type { ChannelInboundEnvelope, CommunicationStore } from './communication-port.js';
 import {
   type DiscordRetentionAck,
   type DiscordRetentionCommand,
+  DiscordRetentionCommandSchema,
   type DiscordRetentionSelection,
-  DiscordRetentionSelectionSchema,
+  readDiscordRetentionRecoveryCandidates,
 } from './communication-retention-native.js';
 import type { StorageResult, StorageStatus, StorageUnavailable } from './storage-owner.js';
 
@@ -214,16 +219,43 @@ export function createCommunicationDiscord(input: {
       const retention = input.retention;
       const admission = admitDiscordOwners(storage, input.kernel);
       if (admission.state !== 'ready') return admission;
-      const action = DiscordRetentionSelectionSchema.parse(selection);
+      const command = DiscordRetentionCommandSchema.parse({
+        requestId,
+        userId: actor.userId,
+        action: selection,
+      });
+      const { action } = command;
       if (!retention || (action.kind === 'expire' && retention.readExpiryAgeMs?.() === undefined))
         return { state: 'unavailable', owner: 'communication', reason: 'disabled' };
 
       return retention.withProducerDrain(async () => {
         const current = admitDiscordOwners(storage, input.kernel);
         if (current.state !== 'ready') return current;
-        return withAuthority({ userId: actor.userId, actor }, (authority) =>
-          writer.applyRetention({ requestId, userId: actor.userId, action }, authority)
+        const candidates = read((sqlite) =>
+          readDiscordRetentionRecoveryCandidates(sqlite, command, now(), retention.readExpiryAgeMs)
         );
+        if (candidates.state !== 'ready') return candidates;
+        const unreserved: ChannelInboundEnvelope[] = [];
+        // The drain ends the original postings. Inspect Core before the authority fence pauses it.
+        for (const envelope of candidates.value) {
+          const original = await current.value.kernel.inspectChannelInbound(envelope);
+          if (original.state !== 'ready') return original;
+          if (original.value.state === 'absent') unreserved.push(envelope);
+        }
+
+        return withAuthority({ userId: actor.userId, actor }, async (authority) => {
+          if (authority.administratorAtEvent) {
+            for (const envelope of unreserved) {
+              const refusal = await writer.settleRefusal({
+                envelope,
+                origin: null,
+                code: interruptedChannelReservation,
+              });
+              if (refusal.state !== 'ready') return refusal;
+            }
+          }
+          return writer.applyRetention(command, authority);
+        });
       });
     },
     unbindCredential: async ({ actor, bindingRevision }) => {

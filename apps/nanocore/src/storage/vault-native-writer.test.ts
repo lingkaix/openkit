@@ -7,7 +7,19 @@ import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  activateWorkerStorageAttachment,
+  getWorkerStorageBinding,
+  type WorkerStorageBinding,
+  type WorkerStoragePlacementRecord,
+} from '../runtime/worker-storage-binding-records.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import { reserveTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -24,6 +36,47 @@ import {
   type VaultEpochPlacement,
   vaultCredentialWriterOf,
 } from './vault-native-codecs.js';
+
+/** Promotes a reserved original so Harness admission sees a ready Sandbox. */
+function admittingSandboxActivation(
+  original: WorkerStoragePlacementRecord,
+  binding: WorkerStorageBinding,
+  connectionGeneration: number,
+  sandboxBindingRef: string,
+  now: string
+) {
+  const targets = binding.targets
+    .filter(({ active }) => active)
+    .map((storageTarget) => ({ ...storageTarget, initialized: true }));
+  return {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+    sandboxBindingRef,
+    targets,
+    now,
+    createSuccess: {
+      original,
+      connectionGeneration,
+      result: {
+        sandboxId: original.providerAddress,
+        state: original.providerAddress,
+        providerNativeId: `native:${original.sandboxRuntimeId}`,
+        storage: {
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          targets: targets.map(({ target, volumeRef, initialized }) => ({
+            target,
+            volumeRef,
+            initialized,
+          })),
+        },
+      },
+    },
+  };
+}
 
 let root: string;
 let db: CoreDb;
@@ -220,7 +273,7 @@ describe('Vault credential writer native transitions', () => {
       };
       const allocated = await transition({ kind: 'allocate', ...configured });
       expect(allocated).toMatchObject({ connectionGeneration: 1, ready: false });
-      const physicalEpoch = 'a'.repeat(64);
+      const physicalEpoch = testEntityId('hepoch', 'epoch-a');
       const target = await transition({
         kind: 'ready',
         ...configured,
@@ -231,6 +284,45 @@ describe('Vault credential writer native transitions', () => {
         freshEmpty: true,
       });
       if (!target?.ready) throw new Error('Expected the admitted RuntimeTarget.');
+      const sandboxBindingRef = 'writer-sandbox-binding';
+      const sandboxCompatibilityKey = `sha256:${'a'.repeat(64)}`;
+      const imageDigest = `sha256:${'f'.repeat(64)}`;
+      const sandboxRuntimeId = mutateAdmittedTestNanoHost(db, (sqlite) => {
+        const admittedTarget = getNanoHostRuntimeTarget({ sqlite }, target.targetId);
+        if (!admittedTarget?.physicalEpoch)
+          throw new Error('Writer fixture has no admitted RuntimeTarget.');
+        const placement = reserveTestNanoHostSandbox(sqlite, {
+          target: admittedTarget,
+          attemptId: allocateEntityId('attempt'),
+          workspaceId: allocateEntityId('ws'),
+          threadId: allocateEntityId('th'),
+          agentSessionId,
+          now: clock,
+          projection: {
+            sandboxBindingRef,
+            sandboxIntegrationBindingRef: 'writer-integration',
+            sandboxCompatibilityKey,
+            imageDigest,
+            environmentClass: 'fixture',
+            maxOpenSessions: 2,
+            maxHarnesses: 2,
+            maxActiveTurns: 1,
+          },
+        });
+        const stored = getWorkerStorageBinding({ sqlite }, { storageRef: placement.storageRef });
+        if (!stored) throw new Error('Writer fixture reservation has no storage binding.');
+        activateWorkerStorageAttachment(
+          { sqlite },
+          admittingSandboxActivation(
+            placement,
+            stored,
+            admittedTarget.connectionGeneration,
+            sandboxBindingRef,
+            clock
+          )
+        );
+        return placement.sandboxRuntimeId;
+      });
       await createNanoHostHarnessRuntime(admitted.owner, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
@@ -238,12 +330,12 @@ describe('Vault credential writer native transitions', () => {
         harnessBindingRef: 'writer-harness-binding',
         harnessCompatibilityKey: 'd'.repeat(64),
         harnessInstanceId: 'writer-harness',
-        imageDigest: `sha256:${'f'.repeat(64)}`,
+        imageDigest,
         originPhysicalEpoch: physicalEpoch,
-        sandboxBindingRef: 'writer-sandbox-binding',
-        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxBindingRef,
+        sandboxCompatibilityKey,
         sandboxIntegrationBindingRef: 'writer-integration',
-        sandboxRuntimeId: 'writer-sandbox',
+        sandboxRuntimeId,
         runtimeTargetId: target.targetId,
         timestamp: clock,
       });

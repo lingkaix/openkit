@@ -863,6 +863,9 @@ export function policyScopeContains(
   });
 }
 
+/** Proved refusal of a supplied agent declaration or its current domain. */
+export class PolicyAgentPrincipalRefusal extends Error {}
+
 /** Resolves the current accountable agent and its explicit domain through the existing Kernel. */
 export function readPolicyAgentPrincipal(input: {
   document: PolicyDocumentV1;
@@ -875,13 +878,14 @@ export function readPolicyAgentPrincipal(input: {
   now: number;
 }): PolicyAgentPrincipalV1 {
   const { participant, proposal } = input;
-  if (participant.kind !== 'agent') throw new Error('An agent declaration is required.');
+  if (participant.kind !== 'agent')
+    throw new PolicyAgentPrincipalRefusal('An agent declaration is required.');
   const agents = input.document.statements.filter(
     (s): s is PolicyAgentPrincipalV1 => s.kind === 'agent-principal'
   );
   const root = agents.find((s) => s.agentId === participant.id);
   if (!root || policyDigest(root) !== participant.version)
-    throw new Error('The pinned agent declaration is unavailable.');
+    throw new PolicyAgentPrincipalRefusal('The pinned agent declaration is unavailable.');
   const seen = new Set<string>();
   let current = root;
   for (;;) {
@@ -908,7 +912,7 @@ export function readPolicyAgentPrincipal(input: {
       ) ||
       !input.anchorCurrent(anchor)
     )
-      throw new Error('Current agent accountability is unavailable.');
+      throw new PolicyAgentPrincipalRefusal('Current agent accountability is unavailable.');
     seen.add(current.agentId);
     const decision = evaluatePolicyKernel({
       subject: { principal: { kind: 'agent', id: current.agentId }, process: null },
@@ -923,14 +927,14 @@ export function readPolicyAgentPrincipal(input: {
       },
     });
     if (decision.effect !== 'allow')
-      throw new Error('Current agent domain does not cover the proposal.');
+      throw new PolicyAgentPrincipalRefusal('Current agent domain does not cover the proposal.');
     if (current.responsibility.kind === 'human') {
       if (current.responsibility.id !== root.responsibleHumanId)
-        throw new Error('Agent terminal human differs.');
+        throw new PolicyAgentPrincipalRefusal('Agent terminal human differs.');
       return root;
     }
     const next = agents.find((s) => s.agentId === current.responsibility.id);
-    if (!next) throw new Error('Agent responsibility chain is unavailable.');
+    if (!next) throw new PolicyAgentPrincipalRefusal('Agent responsibility chain is unavailable.');
     current = next;
   }
 }

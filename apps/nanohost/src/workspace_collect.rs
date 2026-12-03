@@ -161,19 +161,36 @@ pub enum WorkspaceCollectDelivery {
 }
 
 /// Immutable staged candidate; production never accumulates the complete content in memory.
+///
+/// The body has no name in the scan store. Every reader uses the open descriptor, and the kernel frees the bytes when the last clone drops. Thus the drop of a delivered candidate, which can come after the Epoch has fenced, writes nothing to the store.
 #[derive(Clone)]
 pub struct CandidateBody(Arc<StagedCandidate>);
 
+/// Candidate bytes staged in the scan store.
+///
+/// `path` is the name of the staging file while the collection runs. The name keeps the bytes inside the store's capacity accounting. A collection that fails drops this value and thereby removes the name. A collection that succeeds removes the name through [`Self::into_body`] as its last store write, while the collection is still a registered Epoch write.
 struct StagedCandidate {
     file: File,
-    path: PathBuf,
+    path: Option<PathBuf>,
     len: u64,
     digest: String,
 }
 
 impl Drop for StagedCandidate {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl StagedCandidate {
+    /// Removes the staging name from the scan store and returns the body that reads only through the open descriptor.
+    fn into_body(mut self) -> std::io::Result<CandidateBody> {
+        if let Some(path) = self.path.take() {
+            fs::remove_file(path)?;
+        }
+        Ok(CandidateBody(Arc::new(self)))
     }
 }
 
@@ -225,12 +242,14 @@ impl CandidateBody {
             .open(&path)
             .unwrap();
         file.write_all(&bytes).unwrap();
-        Self(Arc::new(StagedCandidate {
+        StagedCandidate {
             file,
-            path,
+            path: Some(path),
             len: bytes.len() as u64,
             digest: format!("sha256:{:x}", Sha256::digest(&bytes)),
-        }))
+        }
+        .into_body()
+        .unwrap()
     }
 }
 
@@ -455,6 +474,10 @@ fn validate_collect_value(value: &serde_json::Value) -> Result<CollectCommand, &
 ///
 /// Failures, including a missing worktree or an unavailable Git binary, become
 /// the two-member `effect_failed` result. The scan does not start for an invalid command.
+///
+/// The scan store outlives the Epoch, so this collection is a registered Epoch write. After the Epoch has failed it writes nothing to the scan store. Its `effect_failed` value is then not a result: the caller's liveness checkpoint returns the member fault first.
+///
+/// No store write outlives the registration. A returned candidate has already lost its staging name, so the later drop of the delivery writes nothing to the store.
 pub fn execute_collect(
     coordinator: &crate::epoch_coordinator::EpochCoordinator,
     request_id: &str,
@@ -476,6 +499,10 @@ pub fn execute_collect(
     let git_bin = match pinned_git() {
         Ok(path) => path,
         Err(()) => return effect_failed(request_id),
+    };
+    // A successor Epoch reads this store's one protection ref, and this collection moves that ref and prunes every object that it does not protect. Register before the first write to the store. The registration covers the layout, the publications, the prune, the failure cleanup and the removal of the candidate's staging name.
+    let Ok(_write) = coordinator.member_failure_signal().register_write() else {
+        return effect_failed(request_id);
     };
     let store = store_directory(
         coordinator.collection_scan_root(),
@@ -766,16 +793,31 @@ struct CollectHooks {
     attempt_objects: Vec<(String, &'static str)>,
 }
 
+/// A boundary label and the pause that runs there.
+#[cfg(test)]
+type BoundaryPause = (&'static str, Box<dyn FnOnce()>);
+
 #[cfg(test)]
 thread_local! {
     static FS_FAIL: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static FS_CRASH: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static FS_PAUSE: std::cell::RefCell<Option<BoundaryPause>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `pause` once when a collection on this thread reaches the boundary `label`.
+#[cfg(test)]
+pub(crate) fn pause_at_boundary(label: &'static str, pause: Box<dyn FnOnce()>) {
+    FS_PAUSE.set(Some((label, pause)));
 }
 
 #[cfg(test)]
 fn test_boundary(label: &'static str) -> Result<(), ScanFault> {
     if FS_CRASH.get() == Some(label) {
         unsafe { libc::_exit(86) };
+    }
+    let pause = FS_PAUSE.with_borrow_mut(|pause| pause.take_if(|(at, _)| *at == label));
+    if let Some((_, pause)) = pause {
+        pause();
     }
     if FS_FAIL.get() == Some(label) {
         return Err(ScanFault::Failed);
@@ -1009,8 +1051,8 @@ impl WorkspaceCollector {
         {
             return Err(ScanFault::Failed);
         }
-        let body = self.candidate_body(&command.accepted_base, &second.pair)?;
-        if body.len() > COLLECT_CANDIDATE_MAX_BYTES {
+        let staged = self.staged_candidate(&command.accepted_base, &second.pair)?;
+        if staged.len > COLLECT_CANDIDATE_MAX_BYTES {
             return Err(ScanFault::Failed);
         }
         self.promote_loose()?;
@@ -1026,6 +1068,10 @@ impl WorkspaceCollector {
         }
         self.prune()?;
         let _ = self.record_context();
+        #[cfg(test)]
+        test_boundary("before-candidate-unlink")?;
+        // The delivery outlives this collection and its Epoch registration. Remove the staging name here, so that no store write is left for the drop of the delivery.
+        let body = staged.into_body().map_err(|_| ScanFault::CleanupFailed)?;
         if body.is_empty() {
             return Ok(empty_result(
                 &command.request_id,
@@ -1474,11 +1520,12 @@ impl WorkspaceCollector {
         Ok(checker.finish())
     }
 
-    fn candidate_body(
+    /// Stages the candidate bytes in the scan store. The returned value still owns its staging name.
+    fn staged_candidate(
         &self,
         base: &SnapshotPair,
         head: &SnapshotPair,
-    ) -> Result<CandidateBody, ScanFault> {
+    ) -> Result<StagedCandidate, ScanFault> {
         self.check_capacity(COLLECT_CANDIDATE_MAX_BYTES, 1)?;
         static NEXT_CANDIDATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.store.join(format!(
@@ -1494,7 +1541,7 @@ impl WorkspaceCollector {
             .open(&path)?;
         let mut staged = StagedCandidate {
             file,
-            path: path.clone(),
+            path: Some(path.clone()),
             len: 0,
             digest: String::new(),
         };
@@ -1559,7 +1606,7 @@ impl WorkspaceCollector {
         }
         staged.len = length;
         staged.digest = format!("sha256:{:x}", digest.finalize());
-        Ok(CandidateBody(Arc::new(staged)))
+        Ok(staged)
     }
 
     fn verify_named(&self, pair: &SnapshotPair, accepted: bool) -> Result<(), ScanFault> {

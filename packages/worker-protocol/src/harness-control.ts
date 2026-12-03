@@ -9,6 +9,7 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { NativeEnvironmentValuesSchema } from './native-environment.js';
 
@@ -590,6 +591,10 @@ const WorkerShimKeyedWorkSchema = WorkerShimOperationKeySchema.extend({
   inputRef: HarnessIdentitySchema,
 });
 
+const WorkerShimTurnInputSchema = WorkerShimKeyedWorkSchema.extend({
+  routeGrant: HarnessIdentitySchema,
+});
+
 const WorkerShimInterruptSchema = z
   .object({
     ...WorkerShimTurnShape,
@@ -604,7 +609,7 @@ export const WorkerShimDesiredSetSchema = z
     session: WorkerShimSessionSchema,
     revision: z.number().int().nonnegative(),
     workers: z.array(WorkerShimDesiredWorkerSchema),
-    inputs: z.array(WorkerShimKeyedWorkSchema.extend({ routeGrant: HarnessIdentitySchema })),
+    inputs: z.array(WorkerShimTurnInputSchema),
     steers: z.array(WorkerShimKeyedWorkSchema),
     interrupts: z.array(WorkerShimInterruptSchema),
     acknowledgedOperations: z.array(WorkerShimOperationKeySchema),
@@ -685,3 +690,190 @@ export const WorkerShimInventoryReaderSchema = WorkerShimInventorySchema.extend(
     WorkerShimInterruptReceiptSchema.extend(WorkerShimUnsupportedRequirements).strip()
   ),
 }).strip();
+
+const WorkerShimStartMaterialSchema = z
+  .object({
+    worker: WorkerShimStartSchema,
+    packageSnapshotId: HarnessIdentitySchema,
+    command: HarnessCommandEnvelopeSchema.extend({
+      operation: z.literal('session.open'),
+      body: HarnessSessionOpenBodySchema,
+    }),
+  })
+  .strict();
+
+const WorkerShimInputMaterialSchema = z
+  .object({
+    work: WorkerShimTurnInputSchema,
+    command: HarnessCommandEnvelopeSchema.extend({
+      operation: z.literal('turn.start'),
+      body: HarnessTurnStartBodySchema,
+    }),
+    // The original grant's combination is separate from the dispatch body that must match it.
+    routeBinding: z
+      .object({
+        routeGrant: HarnessIdentitySchema,
+        workerControlTokenHash: HarnessSha256HexSchema,
+        inferenceTokenHash: HarnessSha256HexSchema,
+        capabilityTokenHash: HarnessSha256HexSchema,
+      })
+      .strict(),
+  })
+  .strict();
+
+const WorkerShimSteerMaterialSchema = z
+  .object({
+    work: WorkerShimKeyedWorkSchema,
+    command: HarnessCommandEnvelopeSchema.extend({
+      operation: z.literal('turn.steer'),
+      body: HarnessTurnSteerBodySchema,
+    }),
+  })
+  .strict();
+
+/** Private result-consumption ACK; public acknowledgedOperations continues to confirm intake only. */
+export const WorkerShimResultAcknowledgementSchema = z
+  .object({
+    workerId: WorkerShimWorkerIdSchema,
+    harnessInstanceId: HarnessIdentitySchema,
+    operationId: HarnessSha256HexSchema,
+    sequence: z.number().int().nonnegative().safe(),
+    resultFingerprint: HarnessSha256HexSchema,
+  })
+  .strict();
+
+/** Private A/B/C downlink on the same poll, not an extension of the public desired set or ACK. */
+export const WorkerShimPollDesiredEnvelopeSchema = z
+  .object({
+    desired: WorkerShimDesiredSetSchema,
+    starts: z.array(WorkerShimStartMaterialSchema),
+    inputs: z.array(WorkerShimInputMaterialSchema),
+    steers: z.array(WorkerShimSteerMaterialSchema),
+    acknowledgedResults: z.array(WorkerShimResultAcknowledgementSchema),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const refuse = () =>
+      context.addIssue({
+        code: 'custom',
+        message: 'Worker Shim private material conflicts with its original desired work.',
+      });
+    const runs = value.desired.workers.flatMap((worker) =>
+      worker.state === 'run' ? [worker.worker] : []
+    );
+    if (
+      new Set(
+        value.desired.workers.map((worker) =>
+          worker.state === 'run' ? worker.worker.workerId : worker.workerId
+        )
+      ).size !== value.desired.workers.length ||
+      value.starts.length !== runs.length ||
+      new Set(value.starts.map(({ worker }) => worker.workerId)).size !== value.starts.length
+    )
+      refuse();
+    for (const { worker, command } of value.starts) {
+      const desired = runs.find(({ workerId }) => workerId === worker.workerId);
+      if (
+        !desired ||
+        sha256CanonicalJson(worker) !== sha256CanonicalJson(desired) ||
+        worker.agentSessionId !== command.body.agentSessionId ||
+        worker.adapterId !== command.body.adapterId ||
+        sha256CanonicalJson(worker.resume) !== sha256CanonicalJson(command.body.resume)
+      )
+        refuse();
+    }
+    for (const [materials, desired] of [
+      [value.inputs, value.desired.inputs],
+      [value.steers, value.desired.steers],
+    ] as const) {
+      if (
+        materials.length !== desired.length ||
+        new Set(materials.map(({ work }) => work.operationId)).size !== materials.length
+      )
+        refuse();
+      for (const { work, command } of materials) {
+        const original = desired.find(({ operationId }) => operationId === work.operationId);
+        const start = value.starts.find(({ worker }) => worker.workerId === work.workerId);
+        if (
+          !original ||
+          sha256CanonicalJson(work) !== sha256CanonicalJson(original) ||
+          command.operationId !== work.operationId ||
+          command.body.leaseId !== work.attemptId ||
+          command.body.turnId !== work.turnId ||
+          !start ||
+          command.harnessInstanceId !== start.command.harnessInstanceId ||
+          command.body.agentSessionId !== start.command.body.agentSessionId ||
+          command.body.agentSessionRuntimeBindingId !==
+            start.command.body.agentSessionRuntimeBindingId ||
+          command.body.workspaceId !== start.command.body.workspaceId ||
+          command.body.threadId !== start.command.body.threadId
+        )
+          refuse();
+      }
+    }
+    for (const { work, command, routeBinding } of value.inputs) {
+      if (
+        command.body.packageSnapshotId !== work.inputRef ||
+        work.routeGrant !== routeBinding.routeGrant ||
+        work.routeGrant !==
+          sha256CanonicalJson([
+            routeBinding.workerControlTokenHash,
+            routeBinding.inferenceTokenHash,
+            routeBinding.capabilityTokenHash,
+          ]) ||
+        // Core hashes the decoded 32-byte route tokens; session loopback credentials have a different boundary.
+        sha256Hex(Buffer.from(command.body.workerControlToken, 'base64url')) !==
+          routeBinding.workerControlTokenHash ||
+        sha256Hex(Buffer.from(command.body.inferenceToken, 'base64url')) !==
+          routeBinding.inferenceTokenHash ||
+        sha256Hex(Buffer.from(command.body.capabilityToken, 'base64url')) !==
+          routeBinding.capabilityTokenHash
+      )
+        refuse();
+    }
+    for (const { work, command } of value.steers) {
+      if (
+        work.inputRef !== command.body.inputItemId ||
+        work.payloadDigest !== command.body.inputDigest ||
+        sha256Hex(command.body.input) !== work.payloadDigest
+      )
+        refuse();
+    }
+  });
+
+/** Private original Harness evidence, independent of running inventory and native intake disposition. */
+export const WorkerShimPollInventoryEnvelopeSchema = z
+  .object({
+    inventory: WorkerShimInventorySchema,
+    results: z.array(
+      z
+        .object({
+          workerId: WorkerShimWorkerIdSchema,
+          operation: HarnessOperationSchema,
+          result: HarnessResultEnvelopeSchema,
+          resultFingerprint: HarnessSha256HexSchema,
+        })
+        .strict()
+    ),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    for (const { operation, result, resultFingerprint } of value.results) {
+      try {
+        parseHarnessResultBody(operation, result);
+        if (sha256CanonicalJson(result) !== resultFingerprint) throw new Error('fingerprint');
+      } catch {
+        context.addIssue({
+          code: 'custom',
+          message: 'Worker Shim original result body or fingerprint is invalid.',
+        });
+      }
+    }
+  });
+
+/** Parsed private downlink; the receiver still fences incarnation, generation and revision at effect entry. */
+export type WorkerShimPollDesiredEnvelope = z.infer<typeof WorkerShimPollDesiredEnvelopeSchema>;
+/** Parsed private uplink; Core still resolves original authority and commits the original consumer before ACK. */
+export type WorkerShimPollInventoryEnvelope = z.infer<typeof WorkerShimPollInventoryEnvelopeSchema>;
+/** Exact tuple that only the original consumer may acknowledge. */
+export type WorkerShimResultAcknowledgement = z.infer<typeof WorkerShimResultAcknowledgementSchema>;

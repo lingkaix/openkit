@@ -51,6 +51,7 @@ async fn member_failure_cancelled() {
     }
 }
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use h2::server::SendResponse;
@@ -539,13 +540,22 @@ pub fn effect_kind_for_cursor(cursor: usize) -> RuntimeEffectKind {
 ///
 /// Collection, inspection, and purge stay bound to the current correlation. A lost collection delivery is cleared so Core can issue a new request from its unchanged cursor. Export and the other retained effects keep their existing redelivery rule.
 pub fn clear_lost_effect_result(kind: RuntimeEffectKind) -> bool {
-    matches!(
-        kind,
+    match kind {
         RuntimeEffectKind::InspectImage
-            | RuntimeEffectKind::InspectStorage
-            | RuntimeEffectKind::PurgeStorage
-            | RuntimeEffectKind::CollectWorkspace
-    )
+        | RuntimeEffectKind::InspectStorage
+        | RuntimeEffectKind::PurgeStorage
+        | RuntimeEffectKind::CollectWorkspace => true,
+        // In particular, carrier-open delivery loss keeps the original result;
+        // it is not permission to repeat the image-owned Start (#951/A5).
+        RuntimeEffectKind::CreateSandbox
+        | RuntimeEffectKind::DeleteSandbox
+        | RuntimeEffectKind::OpenBridge
+        | RuntimeEffectKind::CloseBridge
+        | RuntimeEffectKind::AcquireImage
+        | RuntimeEffectKind::BuildImage
+        | RuntimeEffectKind::ExportFile
+        | RuntimeEffectKind::ImportReference => false,
+    }
 }
 
 /// Decision for NanoHost→NanoCore rendezvous transport security.
@@ -1442,11 +1452,14 @@ impl std::fmt::Display for OuterSessionFailure {
 }
 
 /// Returns whether one physical Epoch witness has the exact closed wire grammar.
-fn is_physical_epoch(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+pub(crate) fn is_physical_epoch(value: &str) -> bool {
+    value.strip_prefix("hepoch_").is_some_and(|suffix| {
+        uuid::Uuid::parse_str(suffix).is_ok_and(|id| {
+            id.get_version_num() == 7
+                && id.get_variant() == uuid::Variant::RFC4122
+                && id.hyphenated().to_string() == suffix
+        })
+    })
 }
 
 /// Classifies a TLS processing failure before H2 erases its typed I/O source.
@@ -1534,6 +1547,7 @@ fn format_h2_driver_close(result: &Result<(), h2::Error>) -> String {
 ///
 /// Invokes the caller-owned readiness gate after admission and immediately before publication.
 /// The caller's absolute startup deadline includes time already used by connection setup.
+/// Provider facts must come from the same client's successful managed bootstrap.
 /// Optional operator observation uses that exact admission only after the complete ACK;
 /// physical close, cancellation and return clear it without changing runtime authority.
 ///
@@ -1545,6 +1559,7 @@ pub async fn run_outer_session<IO, R, D, F>(
     presentation: &CredentialPresentationOutcome,
     reconnect_after: Option<u64>,
     readiness: (
+        crate::environment_provider::ProviderReadiness,
         &str,
         tokio::time::Instant,
         Option<Arc<crate::live_inspection::InspectionState>>,
@@ -1558,7 +1573,7 @@ where
     D: FnOnce(u64, h2::client::SendRequest<Bytes>) -> F,
     F: Future<Output = Result<(), OuterSessionFailure>>,
 {
-    let (physical_epoch, startup_deadline, inspection, readiness_gate) = readiness;
+    let (provider, physical_epoch, startup_deadline, inspection, readiness_gate) = readiness;
     let _inspection_lifetime = inspection
         .as_ref()
         .map(|state| crate::live_inspection::ConnectionObservation::new(Arc::clone(state)));
@@ -1571,7 +1586,16 @@ where
         )
         .with_reconnect_after(reconnect_after));
     }
-    let readiness_body = Bytes::from(format!(r#"{{"physicalEpoch":"{physical_epoch}"}}"#));
+    let readiness_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "physicalEpoch": physical_epoch,
+            "providerGatewayRef": provider.provider_gateway_ref(),
+            "providerWorkspace": provider.provider_workspace(),
+            "providerMappingVersion": provider.provider_mapping_version(),
+            "createPrincipalRef": provider.create_principal_ref(),
+        }))
+        .expect("bounded provider readiness JSON"),
+    );
     let authorization_secret = match presentation {
         CredentialPresentationOutcome::Presented { secret, .. } if secret.starts_with("okt_") => {
             secret
@@ -2092,6 +2116,12 @@ where
     }
 }
 
+/// Total recovery window for pre-delivery effect poll refusals, separate from reconnect pacing.
+const EFFECT_POLL_RETRY_WINDOW: Duration = Duration::from_secs(30);
+/// Start at the normal poll cadence and slow down while Core remains unavailable.
+const EFFECT_POLL_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
+const EFFECT_POLL_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+
 /// Polls the next fixed effect path in fair round-robin order.
 ///
 /// A fully accepted live bridge makes loss of a later `bridge.open` poll response ordinary physical-connection loss because NanoHost cannot accept a second bridge command in that state.
@@ -2116,9 +2146,10 @@ pub async fn poll_effect_command(
     let original_cursor = *cursor;
     // Reserve zero for the first poll so a completed cycle cannot reopen its terminal window.
     *cursor = index + 1;
-    // Keep retries on this generation inside one existing outer recovery interval.
-    // The window starts before the original request, and a retry keeps its first-poll fences.
-    let deadline = tokio::time::Instant::now() + crate::OUTER_SESSION_RECONNECT_DELAY;
+    // Keep the same generation and first-poll fences. Core owns the attempt deadline;
+    // the Host only bounds its poll recovery because no lease is known before delivery.
+    let deadline = tokio::time::Instant::now() + EFFECT_POLL_RETRY_WINDOW;
+    let mut retry_delay = EFFECT_POLL_RETRY_INITIAL_DELAY;
     let mut polled = poll_effect_command_once(
         authority,
         sender,
@@ -2137,7 +2168,8 @@ pub async fn poll_effect_command(
         {
             break;
         }
-        let retry_at = tokio::time::Instant::now() + crate::EFFECT_POLL_IDLE_DELAY;
+        let retry_at = tokio::time::Instant::now() + retry_delay;
+        retry_delay = (retry_delay * 2).min(EFFECT_POLL_RETRY_MAX_DELAY);
         if retry_at >= deadline {
             break;
         }
@@ -2279,18 +2311,20 @@ async fn poll_effect_command_once(
                 "leaseId",
                 "packageSnapshotId",
                 "policyIntent",
+                "placement",
                 "requestId",
-                "sandboxId",
                 "storage",
             ],
             RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => &[
                 "backendSessionId",
                 "leaseId",
                 "packageSnapshotId",
+                "placement",
                 "requestId",
                 "sandboxId",
             ],
             RuntimeEffectKind::OpenBridge => &[
+                "placement",
                 "requestId",
                 "sandboxBindingRef",
                 "sandboxIntegrationBindingRef",
@@ -2346,8 +2380,21 @@ async fn poll_effect_command_once(
         if object.keys().any(|key| !allowed.contains(&key.as_str())) {
             return Err(terminal("effect command contains forbidden field"));
         }
+        if matches!(
+            kind,
+            RuntimeEffectKind::CreateSandbox
+                | RuntimeEffectKind::DeleteSandbox
+                | RuntimeEffectKind::CloseBridge
+                | RuntimeEffectKind::OpenBridge
+        ) {
+            let record = object
+                .get("placement")
+                .ok_or_else(|| terminal("original placement missing"))?;
+            crate::openshell_address::OriginalPlacement::from_record(record)
+                .map_err(|_| terminal("original placement invalid"))?;
+        }
         if kind == RuntimeEffectKind::OpenBridge
-            && (object.len() != 3
+            && (object.len() != 4
                 || !object
                     .get("sandboxBindingRef")
                     .and_then(serde_json::Value::as_str)
@@ -3468,6 +3515,16 @@ mod nanocore_connection_tests;
 mod nanocore_tls_io_tests;
 
 #[cfg(test)]
+/// Explicit protocol-fixture facts; production always obtains these from managed mTLS bootstrap.
+pub(crate) fn fixture_provider_readiness() -> crate::environment_provider::ProviderReadiness {
+    crate::environment_provider::ProviderReadiness::bound_client(
+        format!("sha256:{}", "a".repeat(64)),
+        "fixture-workspace".to_string(),
+        format!("sha256:{}", "b".repeat(64)),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
 
@@ -3478,6 +3535,13 @@ mod tests {
         NANOHOST_CONTROL_IN_FLIGHT_BYTES, OUTER_MAX_CONCURRENT_STREAMS,
         PER_STREAM_RECEIVE_WINDOW_BYTES, WORKER_CONTROL_IN_FLIGHT_BYTES,
     };
+
+    /// Losing carrier-result delivery retains its original lineage, unlike a fresh read-only query.
+    #[test]
+    fn a5_carrier_result_delivery_loss_keeps_original_lineage() {
+        assert!(!clear_lost_effect_result(RuntimeEffectKind::OpenBridge));
+        assert!(clear_lost_effect_result(RuntimeEffectKind::InspectImage));
+    }
 
     /// Provider metadata framing must not become credential bytes or implicit native authority.
     #[tokio::test]
@@ -3618,6 +3682,21 @@ mod tests {
     async fn core_produced_fixed_commands_reject_unknown_top_level_fields() {
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
+        let mut c1_create = fixtures
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "sandbox.create")
+            .unwrap()["command"]
+            .clone();
+        c1_create.as_object_mut().unwrap().remove("sandboxId");
+        let c1_placement = crate::tests::c1_fixture_placement(
+            &c1_create,
+            "hepoch_019af584-1234-7abc-8123-456789abcdef",
+            "fixture-gateway",
+            "default",
+            "fixture-principal",
+        );
         for fixture in fixtures.as_array().unwrap() {
             let operation = fixture["kind"].as_str().unwrap();
             let (index, (_, _, kind)) = EFFECT_PATHS
@@ -3631,6 +3710,18 @@ mod tests {
                     continue;
                 }
                 let mut command = fixture["command"].clone();
+                if matches!(
+                    *kind,
+                    RuntimeEffectKind::CreateSandbox
+                        | RuntimeEffectKind::DeleteSandbox
+                        | RuntimeEffectKind::CloseBridge
+                        | RuntimeEffectKind::OpenBridge
+                ) {
+                    if *kind == RuntimeEffectKind::CreateSandbox {
+                        command.as_object_mut().unwrap().remove("sandboxId");
+                    }
+                    command["placement"] = c1_placement.clone();
+                }
                 let dockerfile = fixture["input"]["dockerfile"]
                     .as_str()
                     .unwrap_or_default()
@@ -3773,7 +3864,7 @@ mod tests {
                             crate::openshell_client::LifecycleEffectRequest::new(
                                 &command.request_id,
                                 text("leaseId"),
-                                text("sandboxId"),
+                                input["placement"]["providerAddress"].as_str().unwrap(),
                                 crate::openshell_client::LifecycleEffectKind::CreateSandbox,
                             )
                             .validate()
@@ -3795,12 +3886,7 @@ mod tests {
                         }
                         RuntimeEffectKind::OpenBridge => {
                             // Sandbox identity comes from the admitted create, never bridge carriage.
-                            let sandbox = fixtures
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .find(|item| item["kind"] == "sandbox.create")
-                                .unwrap()["command"]["sandboxId"]
+                            let sandbox = input["placement"]["providerAddress"]
                                 .as_str()
                                 .unwrap()
                                 .to_string();
@@ -5811,10 +5897,11 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     enum TestEffectResponse {
         NoContent,
         Rejected(StatusCode),
+        CommandAfter(serde_json::Value, std::time::Duration),
         PhysicalClose,
         OversizedBody,
     }
@@ -5827,8 +5914,7 @@ mod tests {
         NotRequested,
     }
 
-    const TEST_PHYSICAL_EPOCH: &str =
-        "1111111111111111111111111111111111111111111111111111111111111111";
+    const TEST_PHYSICAL_EPOCH: &str = "hepoch_019af584-8888-7abc-8123-456789abcdef";
 
     fn scripted_outer_server(
         generation: u64,
@@ -5878,8 +5964,14 @@ mod tests {
                     assert_eq!(request_bytes.as_ref(), b"{}");
                 } else {
                     assert_eq!(
-                        request_bytes.as_ref(),
-                        format!(r#"{{"physicalEpoch":"{TEST_PHYSICAL_EPOCH}"}}"#).as_bytes()
+                        serde_json::from_slice::<serde_json::Value>(&request_bytes).unwrap(),
+                        serde_json::json!({
+                            "physicalEpoch": TEST_PHYSICAL_EPOCH,
+                            "providerGatewayRef": format!("sha256:{}", "a".repeat(64)),
+                            "providerWorkspace": "fixture-workspace",
+                            "providerMappingVersion": 1,
+                            "createPrincipalRef": format!("sha256:{}", "b".repeat(64)),
+                        })
                     );
                 }
 
@@ -5978,6 +6070,17 @@ mod tests {
                             )
                             .unwrap();
                     }
+                    TestEffectResponse::CommandAfter(command, delay) => {
+                        tokio::time::sleep(delay).await;
+                        let mut body = respond
+                            .send_response(
+                                Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                                false,
+                            )
+                            .unwrap();
+                        body.send_data(Bytes::from(serde_json::to_vec(&command).unwrap()), true)
+                            .unwrap();
+                    }
                     TestEffectResponse::PhysicalClose => return,
                     TestEffectResponse::OversizedBody => {
                         let mut body = respond
@@ -6010,24 +6113,29 @@ mod tests {
         (client_io, server)
     }
 
+    /// Empty carriage ends recovery without ending the admitted session on either poll path.
     #[tokio::test(start_paused = true)]
-    async fn effect_poll_retry_survives_transient_503_on_json_and_raw_routes() {
+    async fn effect_poll_204_ends_retry_and_keeps_the_session_on_json_and_raw_routes() {
         let (context, presentation) = test_outer_credentials();
         for kind in [
             RuntimeEffectKind::InspectStorage,
             RuntimeEffectKind::ImportReference,
         ] {
-            let cursor = EFFECT_PATHS
+            let initial_cursor = EFFECT_PATHS
                 .iter()
                 .position(|(_, _, item)| *item == kind)
                 .unwrap();
-            let path = EFFECT_PATHS[cursor].0;
-            let next_path = EFFECT_PATHS[(cursor + 1) % EFFECT_PATHS.len()].0;
+            let path = EFFECT_PATHS[initial_cursor].0;
+            let next_path = EFFECT_PATHS[(initial_cursor + 1) % EFFECT_PATHS.len()].0;
             let (io, server) = scripted_outer_server(
                 8,
                 TestReadinessResponse::Status(StatusCode::NO_CONTENT),
                 None,
                 vec![
+                    (
+                        path,
+                        TestEffectResponse::Rejected(StatusCode::SERVICE_UNAVAILABLE),
+                    ),
                     (
                         path,
                         TestEffectResponse::Rejected(StatusCode::SERVICE_UNAVAILABLE),
@@ -6042,12 +6150,17 @@ mod tests {
                 &context,
                 &presentation,
                 Some(7),
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    TEST_PHYSICAL_EPOCH,
+                    test_startup_deadline(),
+                    None,
+                    || Ok(None),
+                ),
                 |_, mut sender| async move {
-                    let mut cursor = cursor;
-                    for _ in 0..2 {
+                    let mut cursor = initial_cursor;
+                    let started = tokio::time::Instant::now();
+                    for step in 0..2 {
                         assert!(
                             poll_effect_command(
                                 "http://nanocore.test",
@@ -6059,6 +6172,9 @@ mod tests {
                             .await?
                             .is_none()
                         );
+                        assert!((300..400).contains(&started.elapsed().as_millis()));
+                        let expected = (initial_cursor + step) % EFFECT_PATHS.len();
+                        assert_eq!(cursor, expected + 1);
                     }
                     Ok(())
                 },
@@ -6072,6 +6188,96 @@ mod tests {
         }
     }
 
+    /// Reproduces a delayed file export without executing or repolling the accepted command.
+    #[tokio::test(start_paused = true)]
+    async fn file_export_poll_recovers_after_two_503s_and_keeps_the_session() {
+        let (context, presentation) = test_outer_credentials();
+        let cursor = EFFECT_PATHS
+            .iter()
+            .position(|(_, _, item)| *item == RuntimeEffectKind::ExportFile)
+            .unwrap();
+        let path = EFFECT_PATHS[cursor].0;
+        let next_path = EFFECT_PATHS[cursor + 1].0;
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
+        let command = fixtures
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "file.export")
+            .unwrap()["command"]
+            .clone();
+        let (io, server) = scripted_outer_server(
+            8,
+            TestReadinessResponse::Status(StatusCode::NO_CONTENT),
+            None,
+            vec![
+                (
+                    path,
+                    TestEffectResponse::Rejected(StatusCode::SERVICE_UNAVAILABLE),
+                ),
+                (
+                    path,
+                    TestEffectResponse::Rejected(StatusCode::SERVICE_UNAVAILABLE),
+                ),
+                (
+                    path,
+                    TestEffectResponse::CommandAfter(
+                        command.clone(),
+                        std::time::Duration::from_millis(100),
+                    ),
+                ),
+                (next_path, TestEffectResponse::NoContent),
+            ],
+        );
+        let generation = run_outer_session(
+            io,
+            "http://nanocore.test",
+            &context,
+            &presentation,
+            Some(7),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
+            |_, mut sender| async move {
+                let mut cursor = cursor;
+                let staging = std::env::temp_dir();
+                let carried = poll_effect_command(
+                    "http://nanocore.test",
+                    &mut sender,
+                    &mut cursor,
+                    false,
+                    &staging,
+                )
+                .await?
+                .expect("503 must not consume file.export");
+                assert_eq!(carried.kind, RuntimeEffectKind::ExportFile);
+                assert_eq!(carried.request_id, command["requestId"].as_str().unwrap());
+                assert_eq!(carried.input, command);
+                assert!(
+                    poll_effect_command(
+                        "http://nanocore.test",
+                        &mut sender,
+                        &mut cursor,
+                        false,
+                        &staging,
+                    )
+                    .await?
+                    .is_none()
+                );
+                Ok(())
+            },
+        )
+        .await
+        .expect("the delayed file.export command must arrive on the admitted session");
+        assert_eq!(generation, 8);
+        server.await.expect("the same session served the next poll");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn effect_poll_retry_ends_session_on_exhaustion_or_terminal_refusal() {
         let (context, presentation) = test_outer_credentials();
@@ -6080,25 +6286,40 @@ mod tests {
             .position(|(_, _, item)| *item == RuntimeEffectKind::InspectStorage)
             .unwrap();
         let path = EFFECT_PATHS[cursor].0;
-        for (status, responses) in [
-            (StatusCode::SERVICE_UNAVAILABLE, 3),
-            (StatusCode::CONFLICT, 1),
+        use StatusCode as Status;
+        for (statuses, expected_elapsed_ms) in [
+            // 0, 100, 300, 700, 1500 ms, then once per second through 29.5 s.
+            (vec![Status::SERVICE_UNAVAILABLE; 33], 29_500..30_000),
+            (vec![Status::CONFLICT], 0..100),
+            (
+                vec![Status::SERVICE_UNAVAILABLE, Status::CONFLICT],
+                100..200,
+            ),
         ] {
+            let status = *statuses.last().unwrap();
             let (io, server) = scripted_outer_server(
                 8,
                 TestReadinessResponse::Status(StatusCode::NO_CONTENT),
                 None,
-                vec![(path, TestEffectResponse::Rejected(status)); responses],
+                statuses
+                    .into_iter()
+                    .map(|status| (path, TestEffectResponse::Rejected(status)))
+                    .collect(),
             );
+            let started = tokio::time::Instant::now();
             let failure = run_outer_session(
                 io,
                 "http://nanocore.test",
                 &context,
                 &presentation,
                 Some(7),
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    TEST_PHYSICAL_EPOCH,
+                    test_startup_deadline(),
+                    None,
+                    || Ok(None),
+                ),
                 |_, mut sender| async move {
                     let mut cursor = cursor;
                     poll_effect_command(
@@ -6119,6 +6340,8 @@ mod tests {
             assert_eq!(failure.operation, OuterSessionOperation::InspectStorage);
             assert_eq!(failure.status(), Some(status.as_u16()));
             assert_eq!(failure.reconnect_after(), Some(8));
+            assert_eq!(failure.reason(), "effect command poll rejected");
+            assert!(expected_elapsed_ms.contains(&started.elapsed().as_millis()));
             server.await.expect("only the allowed number of polls");
         }
     }
@@ -6141,9 +6364,13 @@ mod tests {
             &context,
             &presentation,
             None,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = 0;
                 poll_effect_command(
@@ -6274,10 +6501,16 @@ mod tests {
                 &context,
                 &presentation,
                 None,
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    gate_ran.set(true);
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    TEST_PHYSICAL_EPOCH,
+                    test_startup_deadline(),
+                    None,
+                    || {
+                        gate_ran.set(true);
+                        Ok(None)
+                    },
+                ),
                 |_, _| async {
                     dispatch_ran.set(true);
                     Ok(())
@@ -6389,10 +6622,16 @@ mod tests {
                     &context,
                     &presentation,
                     None,
-                    (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                        gate_ran.set(true);
-                        Ok(None)
-                    }),
+                    (
+                        crate::nanocore_session::fixture_provider_readiness(),
+                        TEST_PHYSICAL_EPOCH,
+                        test_startup_deadline(),
+                        None,
+                        || {
+                            gate_ran.set(true);
+                            Ok(None)
+                        },
+                    ),
                     |_, _| async {
                         dispatch_ran.set(true);
                         Ok(())
@@ -6430,6 +6669,13 @@ mod tests {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sbxi_019af584-8888-7abc-8123-456789abcdef",
+            "hepoch_019af584-8888-4abc-8123-456789abcdef",
+            "hepoch_019af584-8888-7abc-c123-456789abcdef",
+            "hepoch_019AF584-8888-7ABC-8123-456789ABCDEF",
+            "hepoch_019af58488887abc8123456789abcdef",
+            "hepoch_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ] {
             let (client_io, _server_io) = tokio::io::duplex(4096);
             let (context, presentation) = test_outer_credentials();
@@ -6444,10 +6690,16 @@ mod tests {
                 &context,
                 &presentation,
                 None,
-                (physical_epoch, test_startup_deadline(), None, move || {
-                    readiness_gate_observation.store(true, Ordering::Relaxed);
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    physical_epoch,
+                    test_startup_deadline(),
+                    None,
+                    move || {
+                        readiness_gate_observation.store(true, Ordering::Relaxed);
+                        Ok(None)
+                    },
+                ),
                 move |_, _| async move {
                     dispatch_observation.store(true, Ordering::Relaxed);
                     Ok(())
@@ -6476,9 +6728,13 @@ mod tests {
             &context,
             &presentation,
             None,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             move |_, _| async move {
                 first_dispatch.store(true, Ordering::Relaxed);
                 Ok(())
@@ -6504,9 +6760,13 @@ mod tests {
             &context,
             &presentation,
             Some(1),
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             move |_, _| async move {
                 successor_dispatch.store(true, Ordering::Relaxed);
                 Err(OuterSessionFailure::terminal(
@@ -6564,6 +6824,7 @@ mod tests {
             &presentation,
             None,
             (
+                crate::nanocore_session::fixture_provider_readiness(),
                 TEST_PHYSICAL_EPOCH,
                 test_startup_deadline(),
                 None,
@@ -6671,9 +6932,13 @@ mod tests {
             &context,
             &presentation,
             reconnect_after,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = effect_cursor_start(false);
                 poll_effect_command(
@@ -6744,9 +7009,13 @@ mod tests {
             &context,
             &presentation,
             Some(7),
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = effect_cursor_start(true);
                 submit_effect_result(
@@ -6797,9 +7066,13 @@ mod tests {
             &context,
             &presentation,
             Some(7),
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = effect_cursor_start(false);
                 assert!(
@@ -6876,9 +7149,13 @@ mod tests {
                 &context,
                 &presentation,
                 Some(7),
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    Ok(None)
-                }),
+                (
+                    crate::nanocore_session::fixture_provider_readiness(),
+                    TEST_PHYSICAL_EPOCH,
+                    test_startup_deadline(),
+                    None,
+                    || Ok(None),
+                ),
                 |_, mut sender| async move {
                     let mut cursor = effect_cursor_start(has_retained_result);
                     if has_retained_result {
@@ -6950,9 +7227,13 @@ mod tests {
             &context,
             &presentation,
             None,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                crate::nanocore_session::fixture_provider_readiness(),
+                TEST_PHYSICAL_EPOCH,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = 2;
                 poll_effect_command(

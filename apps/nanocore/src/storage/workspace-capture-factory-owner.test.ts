@@ -15,7 +15,10 @@ import { getWorkerBackendSession } from '../runtime/worker-backend-sessions.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { getWorkerStorageBinding } from '../runtime/worker-storage-bindings.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-records.js';
-import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  currentAdmittedTestNanoHostOwner,
+  readAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -23,7 +26,10 @@ import {
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
+import {
+  admitTestNativeEnvironmentForRoot,
+  recordTestNativeRuntimeTarget,
+} from '../test-support/native-environment.js';
 import {
   createNativeCommandTurn,
   createNativeTaskAdmissionFixture,
@@ -49,6 +55,22 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
   try {
     applyMigrations(coreDb);
     const userId = ensureLocalUser(coreDb);
+    const identityId = testEntityId('host', 'factory-idle-capture-rollback');
+    const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+    const owner = currentAdmittedTestNanoHostOwner(coreDb);
+    if (!owner) throw new Error('Capture fixture requires the admitted NanoHost writer.');
+    await owner.enrollTransport({
+      kind: 'enroll',
+      actor: { kind: 'local', userId },
+      record: {
+        tokenId: testEntityId('nhtok', 'factory-idle-capture-rollback'),
+        tokenHash: `sha256:${'e'.repeat(64)}`,
+        ownerNanoHostIdentityId: identityId,
+        deploymentId: target.deploymentId,
+        responsibleServerAdminActorId: userId,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+    });
     const manifest = createTestAgentSetup({
       imageRef: `sha256:${'a'.repeat(64)}`,
       requiredCapabilities: ['trusted-worker-inference-relay'],
@@ -63,7 +85,11 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
     await admitTestNativeEnvironmentForRoot(coreDb, manifest);
     const store = await createDemoStore({ dataRoot: root, knowledge: [] });
     await shutdownControlStoreWorkerClient();
-    recordWorkspaceOwnerMembership({ coreDb, workspaceId: DEMO_WORKSPACE_ID, ownerUserId: userId });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      workspaceId: DEMO_WORKSPACE_ID,
+      ownerUserId: userId,
+    });
     const configuration = createInMemoryRuntimeConfigSnapshot({
       ...loadRuntimeConfig(root),
       agentManifests: [manifest, successorManifest],
@@ -188,6 +214,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
     });
     await getControlStoreWorkerClient().close(`workspace:${nativeScope.path}`);
     db = databaseOwner.openWorkspaceDb(root, entry.workspaceId);
+    // RAW-SQL(corruption): refuse a recovery transaction after the receipt write; the product owner cannot create this partial state.
     db.sqlite.exec(`CREATE TRIGGER refuse_idle_capture_completion
       BEFORE UPDATE OF state_after ON workspace_reconciliation_records
       WHEN NEW.state_after = 'recovered'

@@ -3399,12 +3399,12 @@ describe('app api schemas', () => {
     ).toBe(false);
   });
 
-  it('preserves an optional exact Task Agent selector in the shared and operation schemas', () => {
+  it('preserves optional exact Task Agent and logical model selectors in the shared and operation schemas', () => {
     const request = {
       input: 'Implement the focused fix.',
       requestId: '0190f4c8-0000-7000-8000-000000000133',
     };
-    const selector = { agentId: 'agent_selected' };
+    const selector = { agentId: 'agent_selected', logicalModelId: 'openai/gpt-5.2' };
     const scope = {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -3425,6 +3425,26 @@ describe('app api schemas', () => {
       TASK_OPERATION_DEFINITIONS['task.start'].inputSchema.parse({ ...request, ...scope })
     ).toEqual({ ...request, ...scope });
   });
+
+  it.each([{}, { logicalModelId: 'openai/gpt-5.2' }])(
+    'rejects the retired modelId in direct Task input with selectors %j',
+    (selectors) => {
+      const request = {
+        input: 'Implement the focused fix.',
+        requestId: '0190f4c8-0000-7000-8000-000000000133',
+        modelId: 'retired-model',
+        ...selectors,
+      };
+      expect(StartTaskModeRequestSchema.safeParse(request).success).toBe(false);
+      expect(
+        TASK_OPERATION_DEFINITIONS['task.start'].inputSchema.safeParse({
+          ...request,
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          threadId: 'th_00000000-0000-7000-8000-000000000001',
+        }).success
+      ).toBe(false);
+    }
+  );
 
   it.each(['', null, 133])('rejects an invalid exact Task Agent selector %s', (agentId) => {
     const request = {

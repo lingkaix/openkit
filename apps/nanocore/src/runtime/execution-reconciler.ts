@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
 import type { CoreDb } from '../storage/db.js';
+import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
   hasCoreIdleCleanupConsumption,
   readSandboxReleaseRefusalFence,
@@ -15,14 +16,19 @@ import {
   listExecutionCandidates,
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
+  readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
 } from './execution-journal.js';
-import { commandInputHash } from './idempotent-command.js';
 import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostCleanupEffectInput,
 } from './nanohost-effect-identity.js';
+import {
+  matchConsumedNanoHostDelete,
+  readOriginalNanoHostDeleteAddress,
+} from './nanohost-harness-records.js';
+import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
@@ -40,13 +46,15 @@ export interface IdleCleanupSelection {
 /** Reads the positive delete from the exact idle journal and its original linked consumption. */
 export function readConsumedIdleDelete(
   db: CoreDb,
-  session: WorkerBackendSessionRecord
+  session: WorkerBackendSessionRecord,
+  native?: { readonly sqlite: CoreDb['sqlite'] }
 ): Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | null {
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
-  const { requestId } = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
-    attemptId: session.attemptId,
-    sandboxId,
-  });
+  const { requestId } = createNanoHostEffectRequest(
+    session,
+    session.attemptId,
+    'sandbox.delete',
+    nanoHostCleanupEffectInput(session, session.attemptId)
+  );
   const execution = {
     owner: { kind: 'server' as const },
     executionId: `idle-cleanup:${requestId}`,
@@ -74,10 +82,18 @@ export function readConsumedIdleDelete(
     original.control.target.allocationRef !== original.carriage.bindingRef ||
     !original.control.authorityRefs.includes(session.sandboxBindingRef) ||
     !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch) ||
-    !isDeepStrictEqual(original.control.outputRefs, [
-      commandInputHash({ sandboxId, state: 'deleted' }),
-    ]) ||
-    !hasCoreIdleCleanupConsumption(db, original)
+    !matchConsumedNanoHostDelete(
+      original,
+      readExecutionJournalLinkedInspections(db, original.ref),
+      session,
+      () => {
+        if (native) return readOriginalNanoHostDeleteAddress(native, session);
+        const read = readNanoHostObservation(db.dataRoot, (sqlite) =>
+          readOriginalNanoHostDeleteAddress({ sqlite }, session)
+        );
+        return read.state === 'ready' ? read.value : undefined;
+      }
+    )
   )
     return null;
   const ended = readExecutionJournalEndedStep(db, ref);
@@ -92,6 +108,7 @@ export function readConsumedIdleDelete(
 export class ExecutionReconciler {
   private active: Promise<void> | undefined;
   private invalidated = true;
+  private wakeRevision = 0;
   private stopped = false;
 
   /** Uses the owning connection and physical lifecycle; it creates no timer, transport or queue. */
@@ -100,14 +117,44 @@ export class ExecutionReconciler {
       readonly coreDb: CoreDb;
       readonly nanoHost?: NanoHostCoreReads;
       readonly advanceIdleCleanup: (selection: IdleCleanupSelection) => Promise<void>;
+      readonly advanceStrandedClose?: (binding: string, classifyOnly?: true) => Promise<boolean>;
     }
   ) {}
 
   /** Records a committed change without joining the physical result consumer that made it. */
   wake(): void {
     if (this.stopped) return;
+    this.wakeRevision += 1;
     this.invalidated = true;
     void this.runOnce().catch(() => logRecoveryMaintenanceFailure('native'));
+  }
+
+  /** Classifies held closes before admission. The next authenticated wake rereads the retained claims. */
+  async classifyStrandedClosesAtBoot(): Promise<readonly string[]> {
+    const { coreDb, nanoHost, advanceStrandedClose } = this.input;
+    if (!nanoHost || !advanceStrandedClose) return [];
+    let candidates: string[];
+    let revision: number;
+    do {
+      candidates = [];
+      revision = this.wakeRevision;
+      let cursor: string | null = null;
+      do {
+        const page: ReturnType<typeof listExecutionCandidates> = listExecutionCandidates(
+          coreDb,
+          cursor,
+          nanoHost
+        );
+        for (const binding of page.unmarked) {
+          if (this.stopped) return [];
+          if (await advanceStrandedClose(binding, true)) candidates.push(binding);
+        }
+        cursor = page.next;
+        if (cursor !== null) await scheduler.yield();
+      } while (cursor !== null && !this.stopped);
+    } while (revision !== this.wakeRevision && !this.stopped);
+    if (candidates.length > 0) this.invalidated = true;
+    return candidates;
   }
 
   /** Pages current residents; commits during the pass force rediscovery from its first key. */
@@ -127,6 +174,14 @@ export class ExecutionReconciler {
             try {
               const selected = await this.selectIdleCleanup(candidate, nanoHost);
               if (selected) await this.input.advanceIdleCleanup(selected);
+            } catch (error) {
+              errors.push(error);
+            }
+          }
+          for (const binding of page.unmarked) {
+            if (this.stopped) break;
+            try {
+              if (await this.input.advanceStrandedClose?.(binding)) this.invalidated = true;
             } catch (error) {
               errors.push(error);
             }
@@ -193,10 +248,12 @@ export class ExecutionReconciler {
     let deleted: Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | undefined;
     let residentBinding: string | undefined;
     for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
-      const request = createNanoHostEffectRequest(session, session.attemptId, operation, {
-        attemptId: session.attemptId,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-      });
+      const request = createNanoHostEffectRequest(
+        session,
+        session.attemptId,
+        operation,
+        nanoHostCleanupEffectInput(session, session.attemptId)
+      );
       const executionId = `idle-cleanup:${request.requestId}`;
       if (!db.sqlite.prepare('SELECT 1 FROM control_executions WHERE id = ?').get(executionId))
         continue;
@@ -231,7 +288,7 @@ export class ExecutionReconciler {
       target.ready &&
       target.freshEmpty &&
       target.physicalEpoch &&
-      /^[0-9a-f]{64}$/.test(target.physicalEpoch) &&
+      isNanoHostPhysicalEpoch(target.physicalEpoch) &&
       target.physicalEpoch !== session.originPhysicalEpoch;
     if (residentBinding !== undefined && (deleted || absent)) {
       const resident = nanoHost.readResident(residentBinding);
@@ -339,7 +396,7 @@ export class ExecutionReconciler {
       !target.freshEmpty ||
       target.deploymentId !== session.deploymentId ||
       !target.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(target.physicalEpoch)
+      !isNanoHostPhysicalEpoch(target.physicalEpoch)
     )
       throw new NanoHostCleanupFencePendingError();
     if (target.physicalEpoch !== session.originPhysicalEpoch)
@@ -348,10 +405,12 @@ export class ExecutionReconciler {
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {
       if (operation === 'sandbox.delete') return { ...selected, action: 'release' };
-      const next = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
-        attemptId: session.attemptId,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-      });
+      const next = createNanoHostEffectRequest(
+        session,
+        session.attemptId,
+        'sandbox.delete',
+        nanoHostCleanupEffectInput(session, session.attemptId)
+      );
       if (
         !db.sqlite
           .prepare('SELECT 1 FROM control_executions WHERE id = ?')

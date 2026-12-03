@@ -221,10 +221,14 @@ import type {
 } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostSandboxIdFromBackendSessionId,
+  nanoHostCleanupEffectInput,
 } from './nanohost-effect-identity.js';
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
-import { requireReleasedLoginPredecessor } from './nanohost-harness-records.js';
+import {
+  matchConsumedNanoHostDelete,
+  readOriginalNanoHostDeleteAddress,
+  requireReleasedLoginPredecessor,
+} from './nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import { selectThreadNativeResumeSource } from './native-resume-selection.js';
@@ -301,6 +305,7 @@ import {
 import { WorkerReleaseIncompatibleError } from './worker-release-identity.js';
 import { importWorkerRuntimeProvenance } from './worker-runtime-provenance.js';
 import {
+  getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
   resolveWorkerStorageWorkSlotRef,
@@ -1859,7 +1864,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           throw error;
         const failure = new TurnStartValidationError(
           'recovery_required',
-          'The AgentSession runtime binding changed after scheduler dispatch.',
+          'AgentSession continuity preparation failed after scheduler dispatch.',
           409
         );
         Object.defineProperty(failure, 'cause', {
@@ -3459,7 +3464,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         b.agent_session_id AS agentSessionId, b.current_turn_id AS currentTurnId,
         b.current_attempt_id AS currentAttemptId,
         h.harness_binding_ref AS harnessBindingRef, s.sandbox_binding_ref AS sandboxBindingRef,
-        s.origin_physical_epoch AS originPhysicalEpoch, s.runtime_target_id AS runtimeTargetId,
+        s.origin_host_epoch_id AS originPhysicalEpoch, s.runtime_target_id AS runtimeTargetId,
         b.workspace_id AS workspaceId, b.thread_id AS threadId
         FROM agent_session_runtime_bindings b JOIN harness_instance_records h
           ON h.harness_instance_id=b.harness_instance_id JOIN sandbox_runtime_records s
@@ -3698,7 +3703,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           (sqlite) =>
             sqlite
               .prepare(
-                'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_physical_epoch=?'
+                'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_host_epoch_id=?'
               )
               .get(sandboxBindingRef, anchor.originPhysicalEpoch),
           this.readNanoHostEnvironment
@@ -3771,7 +3776,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                   !hasCoreWorkerFinalIntake(coreDb, attempt.attemptId) &&
                   readNanoHostFinalCloseDecision(coreDb, sqlite, attempt.attemptId, placement)
                     .state === 'absent' &&
-                  this.hasConsumedGrantRemovalDelete(coreDb, placement)
+                  this.hasConsumedGrantRemovalDelete(coreDb, placement, { sqlite })
                 );
               },
               this.readNanoHostEnvironment
@@ -3797,14 +3802,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   /** Reads the matched delete already consumed by the Turn that grant removal joined. */
   private hasConsumedGrantRemovalDelete(
     coreDb: CoreDb,
-    placement: WorkerBackendSessionRecord
+    placement: WorkerBackendSessionRecord,
+    native: { readonly sqlite: CoreDb['sqlite'] }
   ): boolean {
     const { attemptId, turnId, workspaceId, sandboxBindingRef } = placement;
-    const sandboxId = nanoHostSandboxIdFromBackendSessionId(placement.backendSessionId);
-    const { requestId } = createNanoHostEffectRequest(placement, attemptId, 'sandbox.delete', {
+    const { requestId } = createNanoHostEffectRequest(
+      placement,
       attemptId,
-      sandboxId,
-    });
+      'sandbox.delete',
+      nanoHostCleanupEffectInput(placement, attemptId)
+    );
     const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId);
     try {
       return workspace.sqlite
@@ -3827,28 +3834,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             execution: { owner: { kind: 'workspace', workspaceId }, executionId },
             stepId,
           });
-          const result = commandInputHash({ sandboxId, state: 'deleted' });
           if (
             deletion.state !== 'completed' ||
             deletion.control.kind !== 'inspect-cleanup' ||
             deletion.control.operationId !== requestId ||
             deletion.carriage.bindingRef !== sandboxBindingRef ||
-            deletion.control.target?.targetId !== placement.runtimeTargetId ||
-            !isDeepStrictEqual(deletion.control.outputRefs, [result])
+            deletion.control.target?.targetId !== placement.runtimeTargetId
           )
             return false;
           return (
-            readExecutionJournalLinkedInspections(workspace, deletion.ref).filter(
-              ({ inspection }) =>
-                inspection.state === 'completed' &&
-                inspection.control.kind === 'consume-receipt' &&
-                inspection.control.attemptId === attemptId &&
-                inspection.control.operationId === requestId &&
-                inspection.control.fingerprint ===
-                  commandInputHash({ child: deletion.control.fingerprint, result }) &&
-                isDeepStrictEqual(inspection.control.inputRefs, [result]) &&
-                isDeepStrictEqual(inspection.control.outputRefs, [result])
-            ).length === 1
+            matchConsumedNanoHostDelete(
+              deletion,
+              readExecutionJournalLinkedInspections(workspace, deletion.ref),
+              placement,
+              () => readOriginalNanoHostDeleteAddress(native, placement)
+            ) !== null
           );
         })
         .deferred();
@@ -6416,12 +6416,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       original.packageSnapshotId !== packageSnapshotId
     )
       return false;
-    const evidence = read((sqlite) => ({
-      target: getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId),
-      hold: getWorkerStorageBindingForSandbox({ sqlite }, original),
-    }));
+    const evidence = read((sqlite) => {
+      const hold = getWorkerStorageBindingForSandbox({ sqlite }, original);
+      return {
+        target: getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId),
+        hold,
+        participant: getHeldWorkerStorageParticipant({ sqlite }, hold, {
+          agentSessionId: session.id,
+          workspaceId: session.workspaceId,
+          threadId: session.threadId,
+          workSlotRef: storage.workSlotRef,
+        }),
+      };
+    });
     if (evidence.state !== 'ready') return false;
-    const { target, hold } = evidence.value;
+    const { target, hold, participant } = evidence.value;
     return (
       target?.deploymentId === original.deploymentId &&
       target.physicalEpoch === original.originPhysicalEpoch &&
@@ -6432,9 +6441,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       hold.deploymentId === original.deploymentId &&
       hold.runtimeTargetId === original.runtimeTargetId &&
       hold.workspaceId === session.workspaceId &&
-      hold.currentThreadId === session.threadId &&
-      hold.currentAgentSessionId === session.id &&
-      hold.currentWorkSlotRef === storage.workSlotRef &&
+      participant !== null &&
       hold.storageRef === storage.storageRef &&
       hold.attachmentGeneration === storage.attachmentGeneration
     );

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { FsStore } from '../lib/store.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
@@ -15,6 +16,7 @@ import {
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
 } from '../runtime/nanohost-harness-records.js';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from '../runtime/worker-governance-backend.js';
@@ -24,6 +26,7 @@ import type { NanoHostOwnerBinding } from '../storage/control-store-worker-clien
 import { hashNanoHostRecoveryObservation } from '../storage/control-store-worker-protocol.js';
 import type { ControlNanoHostOrphanRetirementInput } from '../storage/core-journal-codecs.js';
 import {
+  hasAppliedOriginalEpochFence,
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostOrphanAudit,
   type NanoHostAcceptedFinalCommitment,
@@ -148,7 +151,8 @@ export async function cleanupNanoHostPreparation(
   now: () => string,
   finish = false,
   readyBinding?: true,
-  unenqueued?: NanoHostUnenqueuedTurnStart
+  unenqueued?: NanoHostUnenqueuedTurnStart,
+  store?: FsStore
 ): Promise<WorkerBackendSessionRecord> {
   const observe = () => {
     const read = owner.readWorkerCompletion((sqlite) => {
@@ -258,7 +262,14 @@ export async function cleanupNanoHostPreparation(
           attempt,
           initial.session,
           initial.target,
-          initial
+          initial,
+          () =>
+            hasAppliedOriginalEpochFence(
+              coreDb,
+              sqlite,
+              initial.target,
+              initial.session.originPhysicalEpoch
+            )
         )
       );
       if (preparation.state !== 'ready' || !preparation.value)
@@ -275,6 +286,52 @@ export async function cleanupNanoHostPreparation(
         );
     } finally {
       workspace.sqlite.close();
+    }
+    if (typeof occurrence === 'object') {
+      const { original, root, span } = occurrence;
+      if (!authorize() || !isDeepStrictEqual(observe(), initial))
+        throw new ControlProductPreconditionError();
+      if (original.state === 'intent') {
+        // An interrupted outcome write leaves the original intent, not a failed or consumed result.
+        await (
+          store ?? new FsStore({ dataRoot: coreDb.dataRoot })
+        ).settleWorkspaceExecutionJournalStep(attempt.workspaceId, {
+          ref: original.ref,
+          expectedExecutionRevision: root.revision,
+          state: 'unknown',
+          outputRefs: [],
+          span: {
+            ...span,
+            endTimeUnixNano: BigInt(Date.parse(observedAt)) * 1_000_000n,
+            status: { code: 'ERROR' },
+          },
+          nextPhase: root.phase,
+          terminalCause: root.terminalCause,
+          exclusionRefs: root.exclusionRefs,
+        });
+      }
+      // The deciding writer rechecks the same exact Epoch and occurrence; no Host command is due.
+      const acknowledged = await post(
+        initial,
+        {
+          kind: 'result',
+          result: {
+            kind: 'fenced-absence',
+            originPhysicalEpoch: initial.session.originPhysicalEpoch,
+          },
+        },
+        observedAt
+      );
+      const retained = observe();
+      if (
+        acknowledged.state !== 'ready' ||
+        retained.session.state !== 'physical-cleaned' ||
+        !isDeepStrictEqual(acknowledged.value, retained.session) ||
+        retained.proof?.occurrence !== null ||
+        retained.proof.physicalCleanup?.observedAt !== observedAt
+      )
+        throw new ControlProductPreconditionError();
+      return retained.session;
     }
     if (occurrence === 'image') {
       if (decision === 'unknown-hold') throw new NanoHostRecoveryRefusal('image-outcome-unknown');
@@ -376,7 +433,16 @@ function cleanupIdentity(
 
 /** Uses the same acknowledged owner that fenced the RuntimeTarget before serving. */
 export function bindBootNanoHostAttemptRecovery(
-  owner: NanoHostOwnerBinding,
+  owner: Pick<
+    NanoHostOwnerBinding,
+    | 'read'
+    | 'readWorkerCompletion'
+    | 'afterWorkerControlAcknowledgement'
+    | 'closeRecovery'
+    | 'classifyRecovery'
+    | 'recoverUndeliveredSuccessor'
+    | 'commitCleanupOnly'
+  >,
   closeout: BootNanoHostAcceptedFinalCloseout,
   cleanupOwners?: BootNanoHostCleanupOwners
 ): BootNanoHostRecovery {
@@ -796,7 +862,7 @@ export function bindBootNanoHostAttemptRecovery(
                 !target.freshEmpty ||
                 !target.predecessorFenced ||
                 !target.physicalEpoch ||
-                !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+                !isNanoHostPhysicalEpoch(target.physicalEpoch) ||
                 target.deploymentId !== session.deploymentId ||
                 Number(lease.grant.generation) > target.connectionGeneration ||
                 (Number(lease.grant.generation) === target.connectionGeneration &&

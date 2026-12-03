@@ -17,6 +17,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { FsStore } from '../lib/store.js';
+import { matchesNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
 import {
   type NanoHostEnvironmentRead,
   resolvePublicNativeEnvironment,
@@ -78,7 +79,7 @@ export function createAgentNativeEnvironmentService(input: {
         const desired = resolveFromSnapshot(sqlite, manifest);
         const defaults = readAdmittedWorkerImageEnvironment({ sqlite }, desired.imageDigest)!;
         const rows = sqlite
-          .prepare(`SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion, b.workspace_id AS workspaceId, b.thread_id AS threadId, b.lifecycle_state AS lifecycleState, b.cleanup_state AS cleanupState, h.lifecycle_state AS harnessState, s.lifecycle_state AS sandboxState, t.ready AS targetReady, t.physical_epoch AS physicalEpoch, s.origin_physical_epoch AS originEpoch,
+          .prepare(`SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion, b.workspace_id AS workspaceId, b.thread_id AS threadId, b.lifecycle_state AS lifecycleState, b.cleanup_state AS cleanupState, h.lifecycle_state AS harnessState, s.lifecycle_state AS sandboxState, t.ready AS targetReady, t.physical_epoch AS physicalEpoch, s.origin_host_epoch_id AS originEpoch,
         b.native_environment_json AS environment, b.native_environment_applied AS applied FROM agent_session_runtime_bindings b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id WHERE b.native_environment_json IS NOT NULL`)
           .all() as {
           schemaVersion: unknown;
@@ -121,8 +122,7 @@ export function createAgentNativeEnvironmentService(input: {
           row.harnessState !== 'open' ||
           row.sandboxState !== 'open' ||
           row.targetReady !== 1 ||
-          !row.originEpoch ||
-          row.physicalEpoch !== row.originEpoch
+          !matchesNanoHostPhysicalEpoch(row.physicalEpoch, row.originEpoch)
             ? ('unknown' as const)
             : row.applied === 1
               ? ('acknowledged' as const)

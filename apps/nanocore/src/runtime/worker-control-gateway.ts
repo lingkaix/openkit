@@ -12,8 +12,10 @@ import type {
   ControlWorkerOperationCommand,
   ControlWorkerOperationResult,
 } from '../storage/worker-control-record-codecs.js';
+import { hashWorkerRouteToken } from './worker-route-token-hash.js';
 
 export { WorkerControlGatewayError } from '../operation-error.js';
+export { hashWorkerRouteToken } from './worker-route-token-hash.js';
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
@@ -2257,16 +2259,6 @@ export class WorkerControlGateway {
  */
 function createRandomToken(): string {
   return randomBytes(32).toString('base64url');
-}
-
-/**
- * Hashes one raw worker route token for the scheduler-owned durable projection.
- *
- * @param token Raw unpadded base64url token.
- * @returns Lowercase hexadecimal SHA-256 digest of the decoded token bytes.
- */
-export function hashWorkerRouteToken(token: string): string {
-  return createHash('sha256').update(Buffer.from(token, 'base64url')).digest('hex');
 }
 
 /** Hashes a previously authenticated bearer in the exact durable Worker route-token format. */

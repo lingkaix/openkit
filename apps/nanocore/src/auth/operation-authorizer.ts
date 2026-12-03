@@ -179,6 +179,7 @@ export function isWorkspaceOperationAuthorized(
   workspaceId: string,
   access: Pick<PublicOperationAccess, 'mutating' | 'policyOperation'> & {
     readonly authentication?: PublicOperationAccess['authentication'];
+    readonly dependencyFailure?: 'throw';
   }
 ): boolean {
   return authorizeWorkspace(coreDb, actor, workspaceId, access) !== null;
@@ -1120,6 +1121,7 @@ export function authorizeWorkspace(
   workspaceId: string,
   access: Pick<PublicOperationAccess, 'mutating' | 'policyOperation'> & {
     readonly authentication?: PublicOperationAccess['authentication'];
+    readonly dependencyFailure?: 'throw';
   }
 ): AuthorizedWorkspace | null {
   const input = readProductAuthorizationInput(
@@ -1138,7 +1140,8 @@ export function authorizeWorkspace(
           isOwner: input.target.kind === 'workspace' && input.target.membership === 'owner',
         }
       : null;
-  } catch {
+  } catch (cause) {
+    if (access.dependencyFailure === 'throw') throw cause;
     return null;
   }
 }

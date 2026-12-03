@@ -1,11 +1,13 @@
 //! Bounded private evidence for Runtime Epoch invalidation and rebuild timing.
 
+use std::ffi::{CString, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
@@ -19,8 +21,14 @@ pub const REBUILD_FENCE_STARTED_PATH: &str = "/var/lib/openkit/nanohost/.rebuild
 /// Maximum encoded size of one report or disposition note.
 pub const MAX_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum time an export attempt may consume before it becomes incomplete.
+/// Budget from the first failure through completion of the staged write and sync.
+///
+/// Publication may finish after this budget and does not extend the fence.
+/// The publish rename has no time bound and can first become visible after the fence ends.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Name suffix of an artifact that is written but not published. A file with this suffix is not a report or a note.
+const STAGED_SUFFIX: &str = ".staged";
 
 /// Maximum combined number of reports and notes retained by NanoHost.
 pub const RETAINED_ARTIFACTS: usize = 20;
@@ -142,7 +150,9 @@ impl FromStr for AbsentEpochTrigger {
 pub struct EvidenceArtifact {
     /// Exact newly created artifact path inside the configured evidence root.
     pub path: PathBuf,
-    /// Whether export completed without reaching its size or time bound.
+    /// Whether the complete staged content was written and synced within the export bounds.
+    ///
+    /// Publication time has no effect on completeness.
     pub complete: bool,
 }
 
@@ -150,11 +160,18 @@ pub struct EvidenceArtifact {
 #[derive(Clone)]
 pub struct EpochEvidenceWriter {
     root: PathBuf,
+    /// Gives fixture writers the same final name to exercise publication collisions.
     #[cfg(test)]
-    before_export: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    artifact_name_override: Option<String>,
+    /// Holds a fixture's staged export before the final time check.
+    #[cfg(test)]
+    before_publish: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Pauses only a fixture's measurement between its initial and final image observations.
     #[cfg(test)]
     pub(crate) inventory_recheck: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Delays only a fixture's fence at a named scheduling point of the monitor or of its evidence worker.
+    #[cfg(test)]
+    pub(crate) schedule_point: Option<std::sync::Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 impl EpochEvidenceWriter {
@@ -172,21 +189,35 @@ impl EpochEvidenceWriter {
         Ok(Self {
             root,
             #[cfg(test)]
-            before_export: None,
+            artifact_name_override: None,
+            #[cfg(test)]
+            before_publish: None,
             #[cfg(test)]
             inventory_recheck: None,
+            #[cfg(test)]
+            schedule_point: None,
         })
     }
 
-    /// Holds only a fixture's evidence worker, so tests can observe the real fence deadline.
+    /// Runs a fixture's delay when the fence reaches the scheduling point `point`.
     #[cfg(test)]
-    pub(crate) fn before_export(&mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
-        self.before_export = Some(hook);
+    pub(crate) fn reach_schedule_point(&self, point: &'static str) {
+        if let Some(hook) = &self.schedule_point {
+            hook(point);
+        }
+    }
+
+    /// Holds only a fixture's evidence worker, so tests can observe the real fence deadline.
+    ///
+    /// The hook runs when the artifact is staged, immediately before the last read of the time bound. A hook that returns after the bound thus models an export whose I/O ended late.
+    #[cfg(test)]
+    pub(crate) fn before_publish(&mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.before_publish = Some(hook);
     }
 
     /// Appends one bounded redacted report for a live-NanoHost invalidation.
     ///
-    /// `started` is the instant at which the caller began the export attempt.
+    /// `started` is the first failure instant recorded by the caller.
     ///
     /// # Errors
     ///
@@ -208,7 +239,7 @@ impl EpochEvidenceWriter {
 
     /// Appends one bounded prior-epoch note from observable host state.
     ///
-    /// `started` is the instant at which the caller began the export attempt.
+    /// `started` is the export start for the caller's observation of a prior Epoch's absence.
     ///
     /// # Errors
     ///
@@ -228,7 +259,11 @@ impl EpochEvidenceWriter {
         )
     }
 
-    /// Encodes, appends, and prunes one owned evidence artifact.
+    /// Encodes, stages, publishes, and prunes one owned evidence artifact.
+    ///
+    /// The writer checks the time bound after it writes and syncs the staged artifact. If the write or sync runs past the bound, the writer truncates the artifact and marks it incomplete.
+    ///
+    /// One atomic rename publishes the staged bytes. A collision returns an error and preserves the existing artifact. The publish rename has no time bound and can first become visible after the fence ends.
     fn export(
         &mut self,
         kind: &str,
@@ -237,10 +272,6 @@ impl EpochEvidenceWriter {
         started: Instant,
         absent: bool,
     ) -> io::Result<EvidenceArtifact> {
-        #[cfg(test)]
-        if let Some(hook) = &self.before_export {
-            hook();
-        }
         let mut complete = started.elapsed() < EXPORT_TIMEOUT;
         let mut safe_fields = Map::new();
         if complete {
@@ -266,28 +297,52 @@ impl EpochEvidenceWriter {
         }))?;
         if payload.len() > MAX_ARTIFACT_BYTES || started.elapsed() >= EXPORT_TIMEOUT {
             complete = false;
-            payload = serde_json::to_vec(&json!({
-                "kind": kind,
-                "trigger": trigger,
-                "complete": false,
-                "fields": {},
-            }))?;
+            payload = truncated_payload(kind, trigger)?;
         }
 
-        let path = self.root.join(artifact_name(kind));
+        let name = artifact_name(kind);
+        #[cfg(test)]
+        let name = self.artifact_name_override.clone().unwrap_or(name);
+        let path = self.root.join(&name);
+        let staged = self.root.join(format!("{name}{STAGED_SUFFIX}"));
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(&path)?;
+            .open(&staged)?;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&payload)?;
         file.sync_all()?;
+        #[cfg(test)]
+        if let Some(hook) = &self.before_publish {
+            hook();
+        }
+        if complete && started.elapsed() >= EXPORT_TIMEOUT {
+            complete = false;
+            let truncated = truncated_payload(kind, trigger)?;
+            file.write_all_at(&truncated, 0)?;
+            file.set_len(truncated.len() as u64)?;
+            file.sync_all()?;
+        }
+        #[cfg(test)]
+        self.reach_schedule_point("before-evidence-publish");
+        if let Err(error) = publish_staged(&staged, &path) {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                match fs::remove_file(&staged) {
+                    Ok(()) => {}
+                    Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {}
+                    Err(remove_error) => return Err(remove_error),
+                }
+            }
+            return Err(error);
+        }
         self.prune()?;
         Ok(EvidenceArtifact { path, complete })
     }
 
     /// Removes only older owned report and note files beyond the shared bound.
+    ///
+    /// A staged file counts as its artifact. Thus the bound also removes a staged file that an ended process left. The staged file of an export in progress is among the newest and stays.
     fn prune(&self) -> io::Result<()> {
         let mut artifacts = Vec::new();
         for entry in fs::read_dir(&self.root)? {
@@ -303,6 +358,33 @@ impl EpochEvidenceWriter {
             fs::remove_file(entry.path())?;
         }
         Ok(())
+    }
+}
+
+/// Gives the staged file its final name atomically and returns an error if that name exists.
+///
+/// The evidence directory needs a filesystem with exclusive rename (Linux `RENAME_NOREPLACE`, macOS `RENAME_EXCL`); on other filesystems the export fails with the OS error and never replaces a file.
+fn publish_staged(staged: &Path, path: &Path) -> io::Result<()> {
+    let staged = CString::new(staged.as_os_str().as_encoded_bytes())?;
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: Both paths are NUL-terminated and remain live for the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            staged.as_ptr(),
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: Both paths are NUL-terminated and remain live for the call.
+    let result = unsafe { libc::renamex_np(staged.as_ptr(), path.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -330,7 +412,12 @@ impl RecoveryObservation {
     ///
     /// Returns an error for an unproved timestamp, changed root, mount cleanup failure,
     /// conflicting destination, or failed durable rename. The caller must keep the marker.
-    pub fn custody_prior_epoch_roots(&self, state_root: &Path, run_root: &Path) -> io::Result<()> {
+    pub fn custody_prior_epoch_roots(
+        &self,
+        marker: &RebuildMarker,
+        state_root: &Path,
+        run_root: &Path,
+    ) -> io::Result<()> {
         let started = self
             .fence_started
             .ok_or_else(|| io::Error::other("custody fence missing"))?;
@@ -345,10 +432,8 @@ impl RecoveryObservation {
             private_custody_directory(root)?;
             private_custody_directory(&root.join(&name))?;
         }
-        record_fence_started_at(
-            &state_custody.join(&name).join(".rebuild-fence-started"),
-            started,
-        )?;
+        let custody_marker = state_custody.join(&name).join(".rebuild-fence-started");
+        marker.copy_to_custody(&custody_marker, started)?;
         for epoch in &self.prior_epoch_names {
             let runtime_path = run_root.join(epoch);
             match fs::symlink_metadata(&runtime_path) {
@@ -496,9 +581,9 @@ fn prune_custody(root: &Path, current: &str) -> io::Result<()> {
 /// Returns an I/O or invalid-data error when observable recovery state cannot be read safely.
 pub(crate) fn observe_recovery_at(
     state_root: &Path,
-    fence_path: &Path,
+    marker: &RebuildMarker,
 ) -> io::Result<RecoveryObservation> {
-    let fence_started = read_fence_started(fence_path)?;
+    let fence_started = marker.observe()?;
     let mut prior_epochs = Vec::new();
     match fs::read_dir(state_root) {
         Ok(entries) => {
@@ -540,37 +625,299 @@ fn read_fence_started(path: &Path) -> io::Result<Option<SystemTime>> {
     }
 }
 
-/// Creates one marker atomically and preserves an existing first-fence timestamp.
-pub(crate) fn record_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Result<()> {
-    let nanos = u64::try_from(
-        fence_started
+/// Owns the rebuild marker shared by startup, readiness and the failure worker.
+///
+/// The lock orders disk access and tracks the exact value consumed in this process.
+/// A surviving marker is a budget candidate after the in-memory consumption proof is lost.
+pub(crate) struct RebuildMarker {
+    path: PathBuf,
+    consumed: Mutex<Option<SystemTime>>,
+}
+
+impl RebuildMarker {
+    /// Opens an owner for the given name without touching the filesystem.
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            consumed: Mutex::new(None),
+        }
+    }
+
+    /// Recovers the marker and cleans up abandoned stages after predecessor absence.
+    fn observe(&self) -> io::Result<Option<SystemTime>> {
+        let _guard = self.consumed.lock().unwrap();
+        let recovered = recover_fence_started(&self.path)?;
+        remove_stale_marker_stages(&self.path)?;
+        Ok(recovered)
+    }
+
+    /// Records an observed startup boundary when no prior marker survived.
+    pub(crate) fn record_observed_start_at(&self, started: SystemTime) -> io::Result<()> {
+        self.record_observed_start_with(started, || Ok(()))
+    }
+
+    /// Stages a first failure before the drain and publishes it afterwards.
+    ///
+    /// Startup can recover this worker's complete staged bytes if termination cuts
+    /// the worker off before publication.
+    pub(crate) fn record_fence_started_at(
+        &self,
+        started: SystemTime,
+        drain: impl FnOnce(),
+    ) -> io::Result<()> {
+        let mut consumed = self.consumed.lock().unwrap();
+        let staged = (|| {
+            let current = read_fence_started(&self.path)?;
+            let replace = current.is_some() && current == *consumed;
+            *consumed = None;
+            if current.is_some() && !replace {
+                return Ok(None);
+            }
+            let nanos = fence_nanos(started)?;
+            let staged = stage_private_file_with_id(
+                &self.path,
+                nanos.to_string().as_bytes(),
+                uuid::Uuid::from_u128(u128::from(nanos)),
+            )?;
+            sync_directory(marker_parent(&self.path))?;
+            #[cfg(test)]
+            if replace
+                && std::env::var_os("NANOHOST_FIXTURE_STOP_AFTER_REPLACEMENT_STAGE").is_some()
+            {
+                std::process::exit(81);
+            }
+            Ok::<_, io::Error>(Some((staged, replace)))
+        })();
+        // A marker I/O error does not change which writes the report must wait for.
+        drain();
+        if let Some((staged, replace)) = staged? {
+            publish_fence_stage(&self.path, &staged, replace)?;
+        }
+        Ok(())
+    }
+
+    /// Exposes the staged write boundary to the interruption witness.
+    fn record_observed_start_with(
+        &self,
+        started: SystemTime,
+        before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let _guard = self.consumed.lock().unwrap();
+        write_fence_started_at(&self.path, started, false, before_publish)
+    }
+
+    /// Commits consumption in memory while excluding a concurrent marker record.
+    ///
+    /// The decision callback runs under the separate failure gate and performs no I/O.
+    /// In the live Epoch, a competing marker record belongs to a monitor that has already failed.
+    pub(crate) fn commit_consumption(
+        &self,
+        started: Option<SystemTime>,
+        commit: impl FnOnce() -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        let mut consumed = self.consumed.try_lock().map_err(|_| ())?;
+        commit()?;
+        *consumed = started;
+        Ok(())
+    }
+
+    /// Removes the exact consumed value, preserving a failure recorded after the commit.
+    ///
+    /// When the worker holds the lock, it owns publication of the next timestamp. Leaving
+    /// the old value is conservative if that publication is interrupted.
+    ///
+    /// The unlink can remain unsynced. A restart that sees the consumed value uses
+    /// it as a conservative budget candidate, and the worker can stage without waiting for a sync.
+    pub(crate) fn remove_consumed(&self, started: SystemTime) -> io::Result<()> {
+        let mut consumed = match self.consumed.try_lock() {
+            Ok(consumed) => consumed,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(io::Error::other("rebuild marker lock poisoned"));
+            }
+        };
+        if *consumed == Some(started) && read_fence_started(&self.path)? == Some(started) {
+            fs::remove_file(&self.path)?;
+            *consumed = None;
+        }
+        Ok(())
+    }
+
+    /// Copies the old measurement into the proved recovery custody set.
+    fn copy_to_custody(&self, path: &Path, started: SystemTime) -> io::Result<()> {
+        let _guard = self.consumed.lock().unwrap();
+        remove_stale_marker_stages(path)?;
+        write_fence_started_at(path, started, false, || Ok(()))
+    }
+
+    /// Renews the expired interval after its timestamp and roots are in durable custody.
+    pub(crate) fn renew_expired_interval(
+        &self,
+        expired: SystemTime,
+        now: SystemTime,
+        before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let _guard = self.consumed.lock().unwrap();
+        if read_fence_started(&self.path)? != Some(expired) {
+            return Err(io::Error::other("expired rebuild marker changed"));
+        }
+        write_fence_started_at(&self.path, now, true, before_publish)
+    }
+}
+
+/// Publishes a complete marker under the owner's lock.
+fn write_fence_started_at(
+    path: &Path,
+    fence_started: SystemTime,
+    replace: bool,
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let nanos = fence_nanos(fence_started)?;
+    let staged = stage_private_file(path, nanos.to_string().as_bytes())?;
+    before_publish()?;
+    publish_fence_stage(path, &staged, replace)?;
+    sync_directory(marker_parent(path))
+}
+
+/// Encodes one marker timestamp in the existing unsigned nanosecond range.
+fn fence_nanos(started: SystemTime) -> io::Result<u64> {
+    u64::try_from(
+        started
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos(),
     )
-    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fence timestamp overflow"))?;
-    let mut file = match OpenOptions::new()
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fence timestamp overflow"))
+}
+
+/// Gives the synced stage its final name.
+fn publish_fence_stage(path: &Path, staged: &Path, replace: bool) -> io::Result<()> {
+    if replace {
+        fs::rename(staged, path)?;
+    } else {
+        match publish_staged(staged, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return fs::remove_file(staged);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Creates one complete private startup configuration file before any member can open it.
+pub(crate) fn write_private_epoch_file(
+    path: &Path,
+    contents: &str,
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let staged = stage_private_file(path, contents.as_bytes())?;
+    before_publish()?;
+    publish_staged(&staged, path)
+}
+
+/// Writes private bytes to a unique sibling and syncs them before publication.
+fn stage_private_file(path: &Path, contents: &[u8]) -> io::Result<PathBuf> {
+    stage_private_file_with_id(path, contents, uuid::Uuid::now_v7())
+}
+
+/// Stages bytes under the existing filename format with an explicit identifier.
+fn stage_private_file_with_id(path: &Path, contents: &[u8], id: uuid::Uuid) -> io::Result<PathBuf> {
+    let mut name = private_stage_prefix(path)?;
+    name.push(id.simple().to_string());
+    let staged = path.with_file_name(name);
+    let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(error),
-    };
+        .open(&staged)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    write!(file, "{nanos}")?;
-    file.sync_all()
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(staged)
 }
 
-/// Removes one consumed marker at an explicit path while preserving removal failures.
-pub(crate) fn clear_fence_started_at(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+/// Returns the temporary name prefix reserved for this final path.
+fn private_stage_prefix(path: &Path) -> io::Result<OsString> {
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing final filename"))?
+        .to_os_string();
+    name.push(".staged-");
+    Ok(name)
+}
+
+/// Returns the marker's containing directory, including for a bare filename.
+fn marker_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Lists owned marker stages after the predecessor failure group is absent.
+fn marker_stages(path: &Path) -> io::Result<Vec<(PathBuf, u128)>> {
+    let prefix = private_stage_prefix(path)?;
+    let entries = match fs::read_dir(marker_parent(path)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut stages = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let id = name
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_encoded_bytes())
+            .filter(|suffix| suffix.len() == 32)
+            .and_then(|suffix| std::str::from_utf8(suffix).ok())
+            .filter(|suffix| suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|suffix| u128::from_str_radix(suffix, 16).ok());
+        if let Some(id) = id
+            && entry.file_type()?.is_file()
+        {
+            stages.push((entry.path(), id));
+        }
     }
+    Ok(stages)
+}
+
+/// Recovers the minimum of the final marker and all complete first-failure stages.
+///
+/// The high half of a failure identifier is zero. Its low half gives the exact
+/// expected decimal bytes, so a torn decimal prefix and ordinary UUIDv7 stages
+/// cannot become markers.
+fn recover_fence_started(path: &Path) -> io::Result<Option<SystemTime>> {
+    let current = read_fence_started(path)?;
+    let mut stages = marker_stages(path)?;
+    stages.sort_unstable_by_key(|(_, id)| *id);
+    for (stage, id) in stages {
+        let Ok(nanos) = u64::try_from(id) else { break };
+        let started = UNIX_EPOCH + Duration::from_nanos(nanos);
+        if current.is_some_and(|current| current <= started) {
+            // The remaining stages are at least as recent.
+            break;
+        }
+        let expected = nanos.to_string();
+        if fs::metadata(&stage)?.len() == expected.len() as u64
+            && fs::read(&stage)? == expected.as_bytes()
+        {
+            fs::File::open(&stage)?.sync_all()?;
+            publish_fence_stage(path, &stage, current.is_some())?;
+            sync_directory(marker_parent(path))?;
+            return read_fence_started(path);
+        }
+    }
+    Ok(current)
+}
+
+/// Removes abandoned stages after recovery has selected the surviving marker.
+fn remove_stale_marker_stages(path: &Path) -> io::Result<()> {
+    for (stage, _) in marker_stages(path)? {
+        fs::remove_file(stage)?;
+    }
+    Ok(())
 }
 
 /// Result of one temporary fence-to-ready measurement.
@@ -663,6 +1010,16 @@ fn redact(value: &str) -> String {
     }
 }
 
+/// Encodes the artifact that replaces one that reached its size or time bound.
+fn truncated_payload(kind: &str, trigger: &str) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&json!({
+        "kind": kind,
+        "trigger": trigger,
+        "complete": false,
+        "fields": {},
+    }))?)
+}
+
 /// Generates one sortable collision-resistant filename without external state.
 fn artifact_name(kind: &str) -> String {
     let timestamp = SystemTime::now()
@@ -673,8 +1030,11 @@ fn artifact_name(kind: &str) -> String {
 }
 
 /// Returns the sortable sequence from an artifact format owned by this module.
+///
+/// A staged name has the sequence of its artifact.
 fn artifact_sequence(path: &Path) -> Option<&str> {
     let name = path.file_name().and_then(|name| name.to_str())?;
+    let name = name.strip_suffix(STAGED_SUFFIX).unwrap_or(name);
     let sequence = name
         .strip_prefix("epoch-invalidation-")
         .or_else(|| name.strip_prefix("prior-epoch-disposition-"))
@@ -695,16 +1055,193 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use super::{
         AbsentEpochTrigger, EVIDENCE_ROOT, EXPORT_TIMEOUT, EpochEvidenceWriter,
         EpochInvalidationTrigger, MAX_ARTIFACT_BYTES, REBUILD_HARD_LIMIT, REBUILD_TARGET,
-        RETAINED_ARTIFACTS, RebuildMeasurement, artifact_sequence, measure_fence_to_ready,
-        observe_recovery_at, record_fence_started_at,
+        RETAINED_ARTIFACTS, RebuildMarker, RebuildMeasurement, artifact_name, artifact_sequence,
+        measure_fence_to_ready, observe_recovery_at,
     };
 
     static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    /// Keeps the removal path responsive while the worker owns publication.
+    #[test]
+    fn marker_removal_does_not_wait_for_an_in_progress_record() {
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-marker-publish-hold-{}",
+            uuid::Uuid::now_v7()
+        ));
+        fs::create_dir(&root).unwrap();
+        let marker = Arc::new(RebuildMarker::new(root.join("fence-started")));
+        let first = UNIX_EPOCH + Duration::from_secs(11);
+        let later = first + Duration::from_secs(1);
+        marker.record_observed_start_at(first).unwrap();
+        marker.commit_consumption(Some(first), || Ok(())).unwrap();
+        let (staged_tx, staged_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_marker = Arc::clone(&marker);
+        let worker = std::thread::spawn(move || {
+            worker_marker.record_fence_started_at(later, || {
+                staged_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("removal must return before publication is released");
+            })
+        });
+        staged_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        marker.remove_consumed(first).unwrap();
+        release_tx
+            .send(())
+            .expect("removal must return before publication is released");
+        worker.join().unwrap().unwrap();
+        assert_eq!(
+            observe_recovery_at(&root, &marker).unwrap().fence_started,
+            Some(later)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_ignores_a_torn_decimal_prefix_and_selects_the_earliest_complete_failure_stage() {
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-torn-marker-stage-{}",
+            uuid::Uuid::now_v7()
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("fence-started");
+        for (nanos, bytes) in [(120_u64, b"12".as_slice()), (240, b"240"), (180, b"180")] {
+            super::stage_private_file_with_id(
+                &path,
+                bytes,
+                uuid::Uuid::from_u128(u128::from(nanos)),
+            )
+            .unwrap();
+        }
+        let observed = observe_recovery_at(&root, &RebuildMarker::new(path.clone()))
+            .unwrap()
+            .fence_started;
+        assert_eq!(observed, Some(UNIX_EPOCH + Duration::from_nanos(180)));
+        assert_eq!(fs::read(path).unwrap(), b"180");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_marker_publication_leaves_only_absence_or_the_prior_complete_marker() {
+        for existing in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "nanohost-interrupted-marker-{}",
+                uuid::Uuid::now_v7()
+            ));
+            fs::create_dir(&root).unwrap();
+            let marker = RebuildMarker::new(root.join("fence-started"));
+            let first = UNIX_EPOCH + Duration::from_secs(11);
+            if existing {
+                marker.record_observed_start_at(first).unwrap();
+            }
+            let result = marker.record_observed_start_with(first + Duration::from_secs(1), || {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            });
+            let observed = observe_recovery_at(&root, &marker);
+            let remaining = fs::read_dir(&root).unwrap().count();
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+            assert_eq!(
+                observed
+                    .expect("startup must be able to read the marker state")
+                    .fence_started,
+                existing.then_some(first),
+                "an interrupted writer exposed a new marker"
+            );
+            assert_eq!(
+                remaining,
+                usize::from(existing),
+                "startup left a stale marker staging file"
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_epoch_configuration_stays_outside_the_final_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-interrupted-config-{}",
+            uuid::Uuid::now_v7()
+        ));
+        fs::create_dir(&root).unwrap();
+        for name in ["gateway.toml", "resolv.conf"] {
+            let path = root.join(name);
+            let interrupted = super::write_private_epoch_file(&path, "complete bytes", || {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            });
+            assert_eq!(
+                interrupted.unwrap_err().kind(),
+                std::io::ErrorKind::Interrupted
+            );
+            assert!(!path.exists(), "{name} was visible before publication");
+            super::write_private_epoch_file(&path, "complete bytes", || Ok(())).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"complete bytes");
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn publication_collision_refuses_the_second_writer_and_preserves_first_bytes() {
+        for kind in ["epoch-invalidation", "prior-epoch-disposition"] {
+            let root = std::env::temp_dir().join(format!(
+                "openkit-evidence-collision-{}",
+                uuid::Uuid::now_v7()
+            ));
+            let name = artifact_name(kind);
+            let export = |generation| {
+                let mut writer = EpochEvidenceWriter::new(root.clone()).unwrap();
+                writer.artifact_name_override = Some(name.clone());
+                let fields = &[("generation", generation)];
+                if kind == "epoch-invalidation" {
+                    writer.export_invalidation(
+                        EpochInvalidationTrigger::MemberExit,
+                        fields,
+                        Instant::now(),
+                    )
+                } else {
+                    writer.export_absent_disposition(
+                        AbsentEpochTrigger::NanoHostCrash,
+                        fields,
+                        Instant::now(),
+                    )
+                }
+            };
+            let original = export("1").expect("first publication");
+            assert_eq!(original.path, root.join(&name));
+            let first_bytes = fs::read(&original.path).unwrap();
+            let second = export("2");
+            let published_bytes = fs::read(&original.path).unwrap();
+            let staged_left = fs::read_dir(&root).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".staged")
+            });
+            fs::remove_dir_all(root).unwrap();
+
+            assert!(!staged_left, "{kind}: collision left a staged file");
+            assert_eq!(
+                published_bytes, first_bytes,
+                "{kind}: replaced earlier evidence"
+            );
+            assert_eq!(
+                second.expect_err("the second publication must fail").kind(),
+                std::io::ErrorKind::AlreadyExists,
+            );
+        }
+    }
 
     #[test]
     fn preserves_first_fence_timestamp_across_repeated_failure() {
@@ -715,13 +1252,18 @@ mod tests {
         ));
         fs::create_dir(&root).expect("marker root");
         let marker = root.join("fence-started");
+        let owner = RebuildMarker::new(marker.clone());
         let first = UNIX_EPOCH + Duration::from_secs(1);
         let later = UNIX_EPOCH + Duration::from_secs(2);
 
-        record_fence_started_at(&marker, first).expect("first fence marker");
+        owner
+            .record_observed_start_at(first)
+            .expect("first fence marker");
         let first_bytes = fs::read(&marker).expect("first marker bytes");
         let first_metadata = fs::metadata(&marker).expect("first marker metadata");
-        record_fence_started_at(&marker, later).expect("repeated fence marker");
+        owner
+            .record_observed_start_at(later)
+            .expect("repeated fence marker");
         let final_metadata = fs::metadata(&marker).expect("final marker metadata");
 
         assert_eq!(fs::read(&marker).expect("final marker bytes"), first_bytes);
@@ -729,7 +1271,7 @@ mod tests {
         assert_eq!(final_metadata.mtime(), first_metadata.mtime());
         assert_eq!(final_metadata.mtime_nsec(), first_metadata.mtime_nsec());
         assert_eq!(
-            observe_recovery_at(&root.join("state"), &marker)
+            observe_recovery_at(&root.join("state"), &owner)
                 .expect("recovery observation")
                 .fence_started,
             Some(first)
@@ -747,8 +1289,9 @@ mod tests {
         fs::create_dir(&root).expect("recovery root");
         let state = root.join("state");
         fs::create_dir(&state).expect("state root");
-        let marker = root.join("fence-started");
-        record_fence_started_at(&marker, UNIX_EPOCH + Duration::from_secs(1))
+        let marker = RebuildMarker::new(root.join("fence-started"));
+        marker
+            .record_observed_start_at(UNIX_EPOCH + Duration::from_secs(1))
             .expect("fence marker");
 
         let recovery = observe_recovery_at(&state, &marker).expect("recovery observation");
@@ -811,6 +1354,118 @@ mod tests {
         }
     }
 
+    /// Every name in one evidence root, sorted.
+    fn names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(root)
+            .expect("evidence inventory")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn artifact_whose_export_ends_after_the_time_bound_is_published_incomplete() {
+        // One second of the time bound is left when each export starts. The hook holds the staged artifact.
+        for (held, complete) in [(Duration::ZERO, true), (Duration::from_millis(1200), false)] {
+            let root = std::env::temp_dir().join(format!(
+                "openkit-epoch-late-publication-{}-{}",
+                std::process::id(),
+                NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut writer = EpochEvidenceWriter::new(root.clone()).expect("private evidence root");
+            let staged = Arc::new(Mutex::new(Vec::new()));
+            let hold = {
+                let (root, staged) = (root.clone(), staged.clone());
+                Arc::new(move || {
+                    *staged.lock().unwrap() = names(&root);
+                    std::thread::sleep(held);
+                })
+            };
+            writer.before_publish(hold);
+
+            let artifact = writer
+                .export_invalidation(
+                    EpochInvalidationTrigger::MemberExit,
+                    &[("epoch", "epoch-one")],
+                    Instant::now() - (EXPORT_TIMEOUT - Duration::from_secs(1)),
+                )
+                .expect("published artifact");
+
+            let staged = staged.lock().unwrap().clone();
+            assert!(
+                staged.len() == 1 && staged[0].ends_with(".json.staged"),
+                "an artifact had a published name before the last read of the time bound: {staged:?}"
+            );
+            assert_eq!(
+                artifact.complete, complete,
+                "an export that was held for {held:?} returned the wrong completeness"
+            );
+            let published: serde_json::Value =
+                serde_json::from_slice(&fs::read(&artifact.path).expect("artifact"))
+                    .expect("one whole artifact");
+            assert_eq!(
+                published["complete"], complete,
+                "an artifact that was held for {held:?} made the wrong completeness claim"
+            );
+            assert_eq!(
+                published["fields"],
+                if complete {
+                    serde_json::json!({"epoch": "epoch-one"})
+                } else {
+                    serde_json::json!({})
+                }
+            );
+            assert_eq!(
+                names(&root),
+                [artifact.path.file_name().unwrap().to_str().unwrap()],
+                "the publication left its staged file"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn retention_bound_removes_a_staged_file_that_an_ended_process_left() {
+        const OLDEST: &str = "000000000000000000000000000000000000001-00000000000000000001";
+        let name = format!("epoch-invalidation-{OLDEST}.json.staged");
+        assert_eq!(
+            artifact_sequence(Path::new(&name)),
+            Some(OLDEST),
+            "a staged file does not have the sequence of its artifact"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "openkit-epoch-staged-retention-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut writer = EpochEvidenceWriter::new(root.clone()).expect("private evidence root");
+        let left = root.join(name);
+        fs::write(&left, b"{}").expect("staged file of an ended process");
+        let mut export = || {
+            writer
+                .export_invalidation(EpochInvalidationTrigger::MemberExit, &[], Instant::now())
+                .expect("retained artifact")
+        };
+        for _ in 1..RETAINED_ARTIFACTS {
+            export();
+        }
+        assert!(left.exists(), "the bound removed a file inside it");
+
+        export();
+
+        assert!(!left.exists(), "a staged file stayed outside the bound");
+        assert_eq!(names(&root).len(), RETAINED_ARTIFACTS);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn removes_only_observed_prior_epoch_roots_before_fresh_start() {
         let root = std::env::temp_dir().join(format!(
@@ -831,7 +1486,7 @@ mod tests {
         fs::create_dir_all(state_root.join("preserved")).expect("unrelated state root");
         fs::create_dir_all(run_root.join("preserved")).expect("unrelated run root");
 
-        let marker = root.join("fence-started");
+        let marker = RebuildMarker::new(root.join("fence-started"));
         let recovery = observe_recovery_at(&state_root, &marker).expect("prior epoch observation");
         assert_eq!(recovery.residual_roots, 1);
         recovery

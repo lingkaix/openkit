@@ -7,7 +7,7 @@ import {
   RotateNanoHostTransportTokenResponseSchema,
 } from '@openkit/app-api-schemas';
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import type { CoreMode } from '../config/mode.js';
 import {
   type AdmittedOperationContext,
@@ -322,15 +322,40 @@ export function createNanoHostOperationImplementations({
     return result.value;
   }
 
-  /** Returns the configured NanoHost deployment or a fail-closed response. */
-  function requireNanoHostConfig(): OpenKitNanoHostConfig {
+  /** Resolves lifecycle authority from the deployment enrollment. */
+  function readRegisteredNanoHostConfig(
+    storage: AdmittedNanoHostTransportStorage,
+    config: OpenKitNanoHostConfig
+  ): OpenKitNanoHostConfig | undefined {
+    const registrations = readTokenStore(
+      storage,
+      (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ? LIMIT 2'
+          )
+          .all(config.deploymentId) as { identity_id: string }[]
+    );
+    // The current profile accepts one registration. Storage does not select an authority.
+    const registration = registrations[0];
+    if (!registration) return undefined;
+    if (registrations.length > 1 || !isEntityId('host', registration.identity_id))
+      return failure('NanoHost registration binding conflicts.', 'nanohost_binding_conflict', 409);
+    return { ...config, identityId: registration.identity_id };
+  }
+
+  /** Reads configured sinks and resolves enrollment when the Token operation needs it. */
+  function requireNanoHostConfig(resolveRegistration = true): OpenKitNanoHostConfig {
     if (!nanoHostConfig?.credentialSlots)
       failure(
         'NanoHost deployment configuration is unavailable.',
         'nanohost_transport_config_unavailable',
         503
       );
-    return nanoHostConfig as OpenKitNanoHostConfig;
+    const config = nanoHostConfig as OpenKitNanoHostConfig;
+    const storage = administratorTransport?.storage ?? nanoHostEnrollment?.storage;
+    if (!resolveRegistration || storage?.state !== 'ready') return config;
+    return readRegisteredNanoHostConfig(storage.value, config) ?? config;
   }
 
   /** Returns the configured sink for one named slot. */
@@ -475,23 +500,63 @@ export function createNanoHostOperationImplementations({
         return unavailableNanoHostTransportStorage();
 
       const { storage, commitEnroll } = nanoHostEnrollment;
-      const config = requireNanoHostConfig();
+      const config = requireNanoHostConfig(false);
       const readExistingIdentity = () =>
-        storage.value.owner.read((sqlite) =>
-          isNanoHostTransportIdentityActive({ sqlite }, config.identityId, config.deploymentId)
-        );
+        storage.value.owner.read((sqlite) => {
+          const registrations = sqlite
+            .prepare(
+              `SELECT identity_id, deployment_id, status FROM nanohost_integration_identities
+               WHERE deployment_id = ? OR identity_id = ? LIMIT 2`
+            )
+            .all(config.deploymentId, config.identityId) as {
+            identity_id: string;
+            deployment_id: string;
+            status: string;
+          }[];
+          const history = sqlite
+            .prepare(
+              `SELECT COUNT(*) AS count FROM nanohost_transport_tokens
+               WHERE deployment_id = ? OR owner_nanohost_identity_id = ?`
+            )
+            .get(config.deploymentId, config.identityId) as { count: number };
+          return { registrations, retainedHistory: history.count > 0 };
+        });
       const existingIdentity = afterNanoHostTransportAcknowledgement
         ? await afterNanoHostTransportAcknowledgement(readExistingIdentity, context.signal)
         : readExistingIdentity();
       if (existingIdentity.state !== 'ready') return unavailableNanoHostTransportStorage();
-      if (existingIdentity.value)
+      const { registrations, retainedHistory } = existingIdentity.value;
+      if (registrations.length > 1)
+        return failure(
+          'NanoHost registration binding conflicts.',
+          'nanohost_binding_conflict',
+          409
+        );
+      const registration = registrations[0];
+      if (registration?.status === 'active')
         return failure(
           'Configured NanoHost identity is already enrolled.',
           'nanohost_already_enrolled',
           409
         );
 
+      if (
+        (!registration && retainedHistory) ||
+        (registration &&
+          (registration.deployment_id !== config.deploymentId ||
+            registration.status !== 'decommissioned' ||
+            !isEntityId('host', registration.identity_id)))
+      )
+        return failure(
+          'NanoHost registration binding conflicts.',
+          'nanohost_binding_conflict',
+          409
+        );
+
       try {
+        // Native enrollment arbitrates competing allocations by deployment and atomically
+        // commits the winning identity and first authorization. A retry never claims its secret.
+        const identityId = registration?.identity_id ?? allocateEntityId('host');
         const actorUserId = context.actorRef.id;
         const requestActor = nanoHostTransportAdminFacts(publicOperationActor(context));
         const tokenId = allocateEntityId('nhtok');
@@ -499,7 +564,7 @@ export function createNanoHostOperationImplementations({
         const sink = configuredSink(config, input.targetSlot);
         const slotResult = deliverNanoHostTransportTokenToNamedSlot({
           deploymentId: config.deploymentId,
-          identityId: config.identityId,
+          identityId,
           issuanceGeneration: 1,
           secret,
           sink,
@@ -525,7 +590,7 @@ export function createNanoHostOperationImplementations({
             {
               deploymentId: config.deploymentId,
               expiresAt: input.expiresAt,
-              ownerNanoHostIdentityId: config.identityId,
+              ownerNanoHostIdentityId: identityId,
               responsibleServerAdminActorId: actorUserId,
               secret,
               tokenId,
@@ -541,7 +606,7 @@ export function createNanoHostOperationImplementations({
         if (
           record.tokenId !== tokenId ||
           record.deploymentId !== config.deploymentId ||
-          record.ownerNanoHostIdentityId !== config.identityId ||
+          record.ownerNanoHostIdentityId !== identityId ||
           record.responsibleServerAdminActorId !== actorUserId ||
           record.expiresAt !== input.expiresAt ||
           record.predecessorTokenId !== null ||
@@ -559,7 +624,7 @@ export function createNanoHostOperationImplementations({
         return EnrollNanoHostResponseSchema.parse({
           credentialRef: config.credentialRef,
           deploymentId: config.deploymentId,
-          identityId: config.identityId,
+          identityId,
           record,
           slotResult,
           targetSlot: input.targetSlot,
@@ -801,7 +866,7 @@ export function createNanoHostOperationImplementations({
     'nanohost.decommission': async (_input, context) => {
       const actor = context.actorRef;
       const { storage, writer } = requireNanoHostEnvironment();
-      const config = requireNanoHostConfig();
+      const configured = requireNanoHostConfig(false);
       if (!sessionAuthority) {
         return failure(
           'NanoHost session authority is unavailable.',
@@ -809,6 +874,11 @@ export function createNanoHostOperationImplementations({
           503
         );
       }
+      const config = readRegisteredNanoHostConfig(storage, configured);
+      if (!config)
+        throw new Error(
+          'NanoHost decommission requires the exact active identity and deployment pair.'
+        );
       const snapshot = { deploymentId: config.deploymentId, identityId: config.identityId };
       const admin = { ...publicOperationActor(context) };
       const beforeSubmit = context.recheckAdmission;

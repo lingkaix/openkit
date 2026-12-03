@@ -15,6 +15,7 @@ import type {
 import { BackendSessionRefusal } from '../storage/worker-backend-session-codecs.js';
 import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
+import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,
   requireStoredNanoHostPhysicalEpoch,
@@ -311,7 +312,7 @@ export function recordWorkerBackendSessionMaterializing(
       runtimeTarget.ready !== 1 ||
       runtimeTarget.freshEmpty !== 1 ||
       !runtimeTarget.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(runtimeTarget.physicalEpoch)
+      !isNanoHostPhysicalEpoch(runtimeTarget.physicalEpoch)
     ) {
       throw new BackendSessionRefusal(
         'Worker backend materialization requires current physical Epoch authority.'
@@ -658,7 +659,8 @@ const workerRouteBindingV1 = z
 
 type WorkerRouteBinding = z.output<typeof workerRouteBindingV1>;
 
-function readRetainedRouteBinding(
+/** Reads the retained attempt route for lineage comparison, not as a grant of live authority. */
+export function readRetainedNanoHostWorkerRouteBinding(
   owner: WorkerBackendSessionDb,
   attemptId: string
 ): WorkerRouteBinding | null {
@@ -689,7 +691,7 @@ export function readNanoHostWorkerRouteBinding(
     session.sandboxBindingRef !== grant.bindingRef
   )
     return null;
-  const binding = readRetainedRouteBinding(owner, grant.attemptId);
+  const binding = readRetainedNanoHostWorkerRouteBinding(owner, grant.attemptId);
   return binding &&
     binding.operationId === grant.operationId &&
     binding.generation === grant.generation &&
@@ -776,7 +778,7 @@ export function bindNanoHostWorkerRoutes(
       AND h.operation_id = ? AND h.operation_sequence = ?
       AND b.workspace_id = ? AND b.thread_id = ? AND b.agent_session_id = ?
       AND b.schema_version = 1 AND b.lifecycle_state IN ('open', 'opening')
-      AND s.runtime_target_id = ? AND s.origin_physical_epoch = ?
+      AND s.runtime_target_id = ? AND s.origin_host_epoch_id = ?
       AND s.lifecycle_state = 'open' AND s.health_state = 'ready'
       AND s.drain_state = 'accepting' AND s.cleanup_state = 'clean'
   `)
@@ -824,7 +826,7 @@ export function bindNanoHostWorkerRoutes(
     harnessSequence: command.sequence,
   });
   const json = canonicalJsonText(binding);
-  const prior = readRetainedRouteBinding(owner, grant.attemptId);
+  const prior = readRetainedNanoHostWorkerRouteBinding(owner, grant.attemptId);
   if (prior) {
     if (canonicalJsonText(prior) !== json)
       throw new BackendSessionRefusal('Native Worker route binding conflicts with the original.');

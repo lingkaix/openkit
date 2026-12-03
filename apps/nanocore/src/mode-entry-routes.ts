@@ -3570,10 +3570,11 @@ export function createConversationService({
         inputFileOptions = fileOptions,
         agentId = QUICK_CHAT_AGENT_ID
       ) => {
+        // Keep the existing Thread preview unless the submission has non-whitespace text.
         const turn = await store.createTurn(
           workspaceId,
           threadId,
-          chatInput.input,
+          chatInput.input.trim() ? chatInput.input : store.getThread(workspaceId, threadId).preview,
           triggerActor,
           null,
           {
@@ -5890,7 +5891,9 @@ export function createTaskStartOperation({
     const requestInput = {
       input: taskInput.input,
       ...(taskInput.agentId === undefined ? {} : { agentId: taskInput.agentId }),
-      modelId: taskInput.modelId,
+      ...(taskInput.logicalModelId === undefined
+        ? {}
+        : { logicalModelId: taskInput.logicalModelId }),
       workerStorageChoice: taskInput.workerStorageChoice,
     };
     const requestInputHash = commandInputHash(requestInput);
@@ -6045,7 +6048,7 @@ export function createTaskStartOperation({
         threadId,
         prompt: taskInput.input,
         ...(taskInput.agentId === undefined ? {} : { agentId: taskInput.agentId }),
-        ...(taskInput.modelId === undefined ? {} : { modelId: taskInput.modelId }),
+        ...(taskInput.logicalModelId === undefined ? {} : { modelId: taskInput.logicalModelId }),
         workerCoordinatorCandidates,
       });
 
@@ -6132,7 +6135,7 @@ export function createTaskStartOperation({
                 workspaceId,
                 threadId,
                 prompt: serializeStructuredWorkerDelegationRequest(prepared.delegationRequest),
-                modelId: taskInput.modelId,
+                modelId: taskInput.logicalModelId,
                 requestId: taskInput.requestId,
                 requestedAgentId: taskDecision.worker.agentId,
                 reservedTurnId: turnId,

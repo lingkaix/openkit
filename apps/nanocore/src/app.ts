@@ -308,6 +308,7 @@ import {
   nanoHostTerminalReleaseWorkspaceStep,
   readContainmentEvidenceHandoff,
   readCoreImageAcquisitionRef,
+  readCoreImageEpochHolds,
 } from './storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
@@ -318,6 +319,7 @@ import {
   prepareNanoHostRuntimeTargetTransition,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
+  readProvedNanoHostPredecessorEpoch,
 } from './storage/nanohost-epoch-invalidation-native.js';
 import type { AdmittedNanoHostTransportStorage } from './storage/nanohost-transport-owner.js';
 import {
@@ -372,6 +374,7 @@ import {
 import {
   isTerminalWorkspaceDeletionRequest,
   listAllWorkspaceDeletionRequests,
+  toBlockedWorkspaceDeletionRequest,
   writeWorkspaceDeletionRequest,
 } from './workspace-deletion-request.js';
 import { getWorkspaceRegistryLifecycleFact } from './workspace-sharing.js';
@@ -895,6 +898,8 @@ export async function prepareNanoHostOwner(
       prepareNanoHostRuntimeTargetTransition,
       readNanoHostEpochInvalidation,
       readPendingNanoHostEpochRetirement,
+      readProvedNanoHostPredecessorEpoch,
+      readCoreImageEpochHolds,
     },
     {
       // Activation has already rechecked its Administrator and exact candidate audiences.
@@ -1450,16 +1455,29 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   const nanohostTransportSessionAuthority =
     options.nanohostTransportSessionAuthority ?? createNanoHostTransportSessionAuthority();
   const nanoHostRestartRequired = runtimeConfigManager.bindNanoHostTransportFence(async () => {
-    const identityId = startupOpenKitConfig.nanohost?.identityId;
-    if (!identityId) return;
-    if (nanoHostStorage.state === 'ready')
-      await fenceNanoHostTransportAuthority(
-        nanoHostStorage.value,
-        nanohostTransportSessionAuthority,
-        identityId,
-        new Date().toISOString()
-      );
-    else nanohostTransportSessionAuthority.fenceAuthoritative(identityId);
+    // Fence the listener before any fallible read; a configured name cannot select authority.
+    nanohostTransportSessionAuthority.fenceAuthoritative();
+    const deploymentId = startupOpenKitConfig.nanohost?.deploymentId;
+    if (!deploymentId || nanoHostStorage.state !== 'ready') return;
+    const registrations = nanoHostStorage.value.owner.read(
+      (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT identity_id FROM nanohost_integration_identities WHERE deployment_id = ? LIMIT 2'
+          )
+          .all(deploymentId) as { identity_id: string }[]
+    );
+    if (registrations.state !== 'ready')
+      throw new Error('NanoHost transport storage is unavailable.');
+    if (registrations.value.length > 1) throw new Error('NanoHost registration binding conflicts.');
+    const registration = registrations.value[0];
+    if (!registration) return;
+    await fenceNanoHostTransportAuthority(
+      nanoHostStorage.value,
+      nanohostTransportSessionAuthority,
+      registration.identity_id,
+      new Date().toISOString()
+    );
   });
   const admitNanoHostSession = nanohostTransportSessionAuthority.admit.bind(
     nanohostTransportSessionAuthority
@@ -1591,19 +1609,15 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         authorizePrivateHome: ({ actor, workspaceId, threadId, turnId }) => {
           if (workspaceId !== quickChatWorkspaceIdForUser(actor.userId, options.coreDb!.dataRoot))
             return false;
-          try {
-            const thread = sharedStore.getThread(workspaceId, threadId);
-            if (thread.entryPath !== 'administration') return false;
-            const turn = sharedStore
-              .listThreadTurns(workspaceId, threadId)
-              .find((candidate) => candidate.id === turnId);
-            // Preparation authorizes its private home before creating the direct Turn.
-            return (
-              !turn || (turn.triggerActor.kind === 'user' && turn.triggerActor.id === actor.userId)
-            );
-          } catch {
-            return false;
-          }
+          const thread = sharedStore.getThread(workspaceId, threadId);
+          if (thread.entryPath !== 'administration') return false;
+          const turn = sharedStore
+            .listThreadTurns(workspaceId, threadId)
+            .find((candidate) => candidate.id === turnId);
+          // Preparation authorizes its private home before creating the direct Turn.
+          return (
+            !turn || (turn.triggerActor.kind === 'user' && turn.triggerActor.id === actor.userId)
+          );
         },
         deriveAffectedStorage: createWorkerEnvironmentAffectedStorageDeriver({
           coreDb: options.coreDb,
@@ -2728,10 +2742,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
           storage: nanoHostStorage,
           commitEnroll: (input) => {
             const config = startupOpenKitConfig.nanohost;
-            if (
-              input.record.deploymentId !== config?.deploymentId ||
-              input.record.ownerNanoHostIdentityId !== config.identityId
-            )
+            // Enrollment issues the Host identity; configuration binds only its deployment.
+            if (input.record.deploymentId !== config?.deploymentId)
               throw new ControlStoreWorkerError('precondition', 'not-committed');
             return enrollmentWriter(input);
           },
@@ -3835,7 +3847,7 @@ export function restoreWorkspaceDeletionMutationAdmission(input: {
       registry.registryRevision === request.expectedRegistryRevision &&
       !isCanonicalUserActive(input.coreDb, request.originalOwnerUserId)
     ) {
-      writeWorkspaceDeletionRequest(input.dataRoot, { ...request, phase: 'blocked' });
+      writeWorkspaceDeletionRequest(input.dataRoot, toBlockedWorkspaceDeletionRequest(request));
       getControlStoreWorkerClient().reopenWorkspaceMutations(
         input.dataRoot,
         workspaceId,

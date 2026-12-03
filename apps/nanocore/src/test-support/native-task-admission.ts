@@ -32,6 +32,7 @@ import { configuredFileStorageAdmission } from '../storage/configured-file-admis
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { TEST_NANOHOST_PROVIDER_READINESS } from './nanohost-provider-readiness.js';
 import { recordTestNativeRuntimeTarget } from './native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
 
@@ -189,6 +190,35 @@ export async function createNativeTaskAdmissionFixture(
   const unsupported = () => Promise.reject(new Error('Native peer operation is not admitted.'));
   // Only placement effects are modeled. Supplied private routing and physical checks remain real.
   const peerDispatch: NanoHostSessionDispatch = {
+    readAcceptedProviderReadiness(target) {
+      if (stopped) throw Object.assign(new Error('Native peer is stopped.'), { status: 503 });
+      const selected = { ...target };
+      const assertCurrent = () => {
+        if (stopped) throw Object.assign(new Error('Native peer is stopped.'), { status: 503 });
+        const current = owner.readRuntimeTarget(selected.targetId);
+        if (current.state !== 'ready')
+          throw Object.assign(new Error('NanoHost provider readiness is unavailable.'), {
+            status: 503,
+          });
+        const record = current.value;
+        if (
+          !record?.ready ||
+          record.identityId !== selected.identityId ||
+          record.deploymentId !== selected.deploymentId ||
+          record.targetId !== selected.targetId ||
+          record.connectionGeneration !== selected.connectionGeneration ||
+          record.physicalEpoch !== selected.physicalEpoch
+        )
+          throw Object.assign(new Error('NanoHost provider readiness authority changed.'), {
+            status: 409,
+          });
+      };
+      assertCurrent();
+      return Object.freeze({
+        ...TEST_NANOHOST_PROVIDER_READINESS,
+        assertCurrent,
+      });
+    },
     async effect(requestOrConnection: object, carried?: NanoHostSessionEffectRequest) {
       if (stopped) throw new Error('Native peer is stopped.');
       const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
@@ -237,14 +267,31 @@ export async function createNativeTaskAdmissionFixture(
         };
       if (request.kind === 'sandbox.create') {
         const storage = request.input.storage as { targets: object[] };
-        return {
-          sandboxId: request.input.sandboxId,
-          state: 'created',
+        const placement = request.input.placement as
+          | {
+              readonly providerAddress: string;
+              readonly runtimeTargetId: string;
+              readonly sandboxRuntimeId: string;
+            }
+          | undefined;
+        const result = {
+          sandboxId: placement?.providerAddress ?? request.input.sandboxId,
+          state: placement ? placement.providerAddress : 'created',
+          providerNativeId: `native-${placement?.sandboxRuntimeId ?? request.requestId ?? 'sandbox'}`,
           storage: {
             ...storage,
             targets: storage.targets.map((target) => ({ ...target, initialized: true })),
           },
         };
+        if (placement && request.consumeResult) {
+          const target = owner.readRuntimeTarget(placement.runtimeTargetId);
+          if (target.state !== 'ready' || !target.value?.ready)
+            throw new Error('Native peer Sandbox create has no ready RuntimeTarget.');
+          await request.consumeResult(result, {
+            connectionGeneration: target.value.connectionGeneration,
+          });
+        }
+        return result;
       }
       if (request.kind === 'bridge.open') {
         const ref = request.input.sandboxIntegrationBindingRef;
@@ -892,6 +939,79 @@ export async function createNativeTaskAdmissionFixture(
       startup.restore();
       return peer;
     },
+  };
+}
+
+/** Models only external Volume inspection from actual Create and successful Delete effects. */
+export function modelNativeTaskVolumeInspection(
+  dispatch: NanoHostSessionDispatch,
+  connectionGeneration: number
+): NanoHostSessionDispatch['effect'] {
+  const volumes = new Map<
+    string,
+    {
+      attachment: { generation: number; sandboxId: string } | null;
+      generation: number;
+      scopeDigest: string;
+      layoutDigest: string;
+      targets: readonly object[];
+    }
+  >();
+  const effect = dispatch.effect.bind(dispatch);
+  return async (requestOrConnection: object, carried?: NanoHostSessionEffectRequest) => {
+    const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+    if (request.kind === 'storage.inspect') {
+      const storageRef = String(request.input.storageRef);
+      const volume = volumes.get(storageRef);
+      if (
+        !volume ||
+        volume.generation !== request.input.attachmentGeneration ||
+        !request.consumeResult
+      )
+        throw new Error('Host inspection does not name a modeled Create generation.');
+      const beforeWrite = await request.beforeDelivery?.();
+      const prove =
+        typeof beforeWrite === 'function'
+          ? beforeWrite
+          : beforeWrite?.kind === 'valid'
+            ? beforeWrite.value
+            : undefined;
+      if (prove?.()?.kind !== 'valid') throw new Error('Host inspection allowance changed.');
+      const { generation: _, ...retained } = volume;
+      const result = {
+        ...retained,
+        storageRef,
+        state: retained.attachment ? 'attached' : 'available',
+      };
+      await request.consumeResult(result, {
+        connectionGeneration,
+      });
+      return result;
+    }
+    const reply = await (carried ? effect(requestOrConnection, carried) : effect(request));
+    if (request.kind === 'sandbox.create') {
+      const { sandboxId, storage } = reply as {
+        sandboxId: string;
+        storage: {
+          storageRef: string;
+          attachmentGeneration: number;
+          scopeDigest: string;
+          layoutDigest: string;
+          targets: readonly object[];
+        };
+      };
+      volumes.set(storage.storageRef, {
+        generation: storage.attachmentGeneration,
+        scopeDigest: storage.scopeDigest,
+        layoutDigest: storage.layoutDigest,
+        targets: storage.targets,
+        attachment: { generation: storage.attachmentGeneration, sandboxId },
+      });
+    } else if (request.kind === 'sandbox.delete') {
+      for (const volume of volumes.values())
+        if (volume.attachment?.sandboxId === request.input.sandboxId) volume.attachment = null;
+    }
+    return reply;
   };
 }
 

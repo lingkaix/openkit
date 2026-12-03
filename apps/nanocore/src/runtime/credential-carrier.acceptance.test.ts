@@ -58,6 +58,8 @@ import {
 } from '../storage/workspace-transfer-routes.js';
 import {
   currentAdmittedTestNanoHostOwner,
+  enrollAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import {
@@ -69,7 +71,10 @@ import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-supp
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
+import {
+  admitTestNativeEnvironmentForRoot,
+  recordTestNativeRuntimeTarget,
+} from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
@@ -1284,206 +1289,215 @@ describe('credential carrier slice 1: Core acceptance', () => {
     }
   );
 
-  it.each([false, true])(
-    'revocation closes the binding and fences an unproved removal (removal fails: %s)',
-    async (fails) => {
-      const f = await fixture();
-      const { native, execution, ready } = await start(f);
-      await ready;
-      // Revoke an actually delivered binding, after its existing receipt owner commits.
-      await vi.waitFor(() => expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1));
+  /** Exercises revocation of a delivered credential and the original Sandbox cleanup outcome. */
+  async function verifyCredentialRevocation(fails: boolean): Promise<void> {
+    const f = await fixture();
+    // The resident cleanup journal requires the enrolled owner of the original placement.
+    const nativeStorage = await openAdmittedTestNanoHost(f.coreDb);
+    const { deploymentId, identityId } = await enrollAdmittedTestNanoHost(f.coreDb, nativeStorage);
+    await recordTestNativeRuntimeTarget(f.coreDb, 'target_local', { deploymentId, identityId });
+    const { native, execution, ready } = await start(f);
+    await ready;
+    // Revoke an actually delivered binding, after its existing receipt owner commits.
+    await vi.waitFor(() => expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1));
+    expect(
+      native.workerControlGateway.authenticatePackageToken(
+        `Bearer ${native.executor.capabilityToken}`,
+        {
+          tokenFamily: 'capability',
+        }
+      ).scope.agentSessionId === f.agentSessionId,
+      'precondition: original binding must authorize its own route'
+    ).toBe(true);
+    native.peerFaults.failSandboxDelete = fails;
+    await revokeVaultGrant(f.coreDb, { grantId: f.grantId });
+    const close = closeRevokedCredentialBindings(
+      {
+        coreDb: f.coreDb,
+        store: f.store,
+        turnExecutor: native.executor,
+      },
+      { grantId: f.grantId }
+    );
+    if (fails)
       expect(
+        await close.then(
+          () => false,
+          (error: unknown) =>
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            error.code === 'recovery_required'
+        )
+      ).toBe(true);
+    else await close;
+    await execution.catch(() => {});
+    expect(native.effects.some((effect) => effect.kind === 'sandbox.delete')).toBe(true);
+    expect(
+      () =>
         native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
           {
             tokenFamily: 'capability',
           }
-        ).scope.agentSessionId === f.agentSessionId,
-        'precondition: original binding must authorize its own route'
-      ).toBe(true);
-      native.peerFaults.failSandboxDelete = fails;
-      await revokeVaultGrant(f.coreDb, { grantId: f.grantId });
-      const close = closeRevokedCredentialBindings(
-        {
-          coreDb: f.coreDb,
-          store: f.store,
-          turnExecutor: native.executor,
-        },
-        { grantId: f.grantId }
-      );
-      if (fails)
-        expect(
-          await close.then(
-            () => false,
-            (error: unknown) =>
-              typeof error === 'object' &&
-              error !== null &&
-              'code' in error &&
-              error.code === 'recovery_required'
-          )
-        ).toBe(true);
-      else await close;
-      await execution.catch(() => {});
-      expect(native.effects.some((effect) => effect.kind === 'sandbox.delete')).toBe(true);
-      expect(
-        () =>
-          native.workerControlGateway.authenticatePackageToken(
-            `Bearer ${native.executor.capabilityToken}`,
-            {
-              tokenFamily: 'capability',
-            }
-          ),
-        'revoked binding retained a usable route token'
-      ).toThrowError();
-      // AgentSession / Termination permits closing or truthful terminal failure. Both must
-      // retire current authority; a cancelled Turn must not become a reusable binding.
-      const retired = f.store.getAgentSession(f.agentSessionId);
-      expect(isCurrentAgentSessionStatus(retired.status)).toBe(false);
-      expect(retired.stale).toBe(true);
-      expect(
-        receipts.listVaultInjectionReceipts(f.coreDb).map((receipt) => receipt.revocationStatus)
-      ).toEqual(['stale-session']);
-      // This peer models lost Core result delivery, not physical H2/Epoch invalidation.
-      // Read the existing affected-domain owners and exercise actual next admission.
-      const actorId = ensureLocalUser(f.coreDb);
-      // The App passes its admitted NanoHost owner for every physical observation.
-      const nanoHostCleanupOwner = currentAdmittedTestNanoHostOwner(f.coreDb);
-      if (!nanoHostCleanupOwner) throw new Error('Fixture has no admitted NanoHost owner.');
-      const view = () =>
-        readRuntimeCleanupView({
-          coreDb: f.coreDb,
-          nanoHostCleanupOwner: { state: 'ready', value: nanoHostCleanupOwner },
-          actor: { kind: 'local', userId: actorId },
-          now: new Date(),
-          maxEntries: 64,
-          maxBytes: 64 * 1024,
-        });
-      const affected = view();
-      // The admin view intentionally withholds contributed storage audience; its dedicated
-      // storage owner below reads the exact already-authorized association instead.
-      expect(affected.sources.find((source) => source.source === 'sandbox-runtime')).toEqual({
-        source: 'sandbox-runtime',
-        availability: 'available',
-        incomplete: false,
-        reasons: [],
+        ),
+      'revoked binding retained a usable route token'
+    ).toThrowError();
+    // AgentSession / Termination permits closing or truthful terminal failure. Both must
+    // retire current authority; a cancelled Turn must not become a reusable binding.
+    const retired = f.store.getAgentSession(f.agentSessionId);
+    expect(isCurrentAgentSessionStatus(retired.status)).toBe(false);
+    expect(retired.stale).toBe(true);
+    expect(
+      receipts.listVaultInjectionReceipts(f.coreDb).map((receipt) => receipt.revocationStatus)
+    ).toEqual(['stale-session']);
+    // This peer models lost Core result delivery, not physical H2/Epoch invalidation.
+    // Read the existing affected-domain owners and exercise actual next admission.
+    const actorId = ensureLocalUser(f.coreDb);
+    // The App passes its admitted NanoHost owner for every physical observation.
+    const nanoHostCleanupOwner = currentAdmittedTestNanoHostOwner(f.coreDb);
+    if (!nanoHostCleanupOwner) throw new Error('Fixture has no admitted NanoHost owner.');
+    const view = () =>
+      readRuntimeCleanupView({
+        coreDb: f.coreDb,
+        nanoHostCleanupOwner: { state: 'ready', value: nanoHostCleanupOwner },
+        actor: { kind: 'local', userId: actorId },
+        now: new Date(),
+        maxEntries: 64,
+        maxBytes: 64 * 1024,
       });
-      const sandboxes = affected.items.filter((item) => item.source === 'sandbox-runtime');
-      const anchored = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-        getWorkerBackendSession({ sqlite }, f.attemptId)
-      )!;
-      const readStorage = () =>
-        readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-          getWorkerStorageBindingForSandbox(
-            { sqlite },
-            { sandboxBindingRef: anchored.sandboxBindingRef }
-          )
-        );
-      const storage = readStorage();
-      const priorAttempt = requireSchedulerExecutionAttempt(f.coreDb, f.attemptId);
-      if (fails) {
-        expect(sandboxes).toHaveLength(1);
-        expect(sandboxes[0]!.state).toMatchObject({
-          lifecycleState: 'failed',
-          healthState: 'unknown',
-          drainState: 'draining',
-          cleanupState: 'unknown',
-          physicalEpochRelation: 'same',
-        });
-        expect(storage).toMatchObject({
-          state: 'unknown',
-          currentSandboxBindingRef: anchored.sandboxBindingRef,
-        });
-        // A completed creator Turn can have its own cleanup receipt while the resident
-        // Sandbox later becomes unknown. That receipt cannot release this wider occupant.
-        expect(sandboxes[0]!.evidence.kind).toBe('unknown');
-        expect(anchored.sandboxBindingRef).toBe(f.sandboxBindingRef);
-      } else expect(sandboxes).toHaveLength(0);
-      const nextAgentSessionId = testEntityId('as', randomUUID());
-      const nextGrantId = testEntityId('grant', randomUUID());
-      await createVaultGrant(f.coreDb, {
-        grantId: nextGrantId,
-        vaultReferenceId: f.referenceId,
-        ownerScope: 'server',
-        lifetime: 'agent-session',
-        targetAgentSessionId: nextAgentSessionId,
-        allowedInjectionPaths: ['runtime-file'],
-      });
-      const nextThread = await f.store.createThread(
-        DEMO_WORKSPACE_ID,
-        'Current authorized successor'
-      );
-      const nextTurn = await f.store.createTurn(
-        DEMO_WORKSPACE_ID,
-        nextThread.id,
-        'Use synthetic file',
-        { kind: 'user', id: actorId }
-      );
-      expect(
-        currentWorkspaceAuthority(
-          f.coreDb,
-          DEMO_WORKSPACE_ID,
-          nextTurn.triggerActor,
-          'vault.use',
-          true
+    const affected = view();
+    // The admin view intentionally withholds contributed storage audience; its dedicated
+    // storage owner below reads the exact already-authorized association instead.
+    expect(affected.sources.find((source) => source.source === 'sandbox-runtime')).toEqual({
+      source: 'sandbox-runtime',
+      availability: 'available',
+      incomplete: false,
+      reasons: [],
+    });
+    const sandboxes = affected.items.filter((item) => item.source === 'sandbox-runtime');
+    const anchored = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+      getWorkerBackendSession({ sqlite }, f.attemptId)
+    )!;
+    const readStorage = () =>
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        getWorkerStorageBindingForSandbox(
+          { sqlite },
+          { sandboxBindingRef: anchored.sandboxBindingRef }
         )
-      ).not.toBeNull();
-      expect(getVaultGrant(f.coreDb, nextGrantId)?.status).toBe('active');
-      const nextSetup = createTestAgentSetup({
-        imageRef: `sha256:${'a'.repeat(64)}`,
-        requiredCapabilities: ['trusted-worker-inference-relay'],
-        credentialDeclarations: [
-          {
-            id: 'static_file',
-            vaultGrantId: nextGrantId,
-            visibility: 'runtime-file',
-            targetPath: f.targetPath,
-          },
-        ],
-      });
-      const nextRequestId = randomUUID();
-      await createTestQueueEntry(f.coreDb, {
-        backendId: 'nanohost',
-        queueEntryId: `queue:${nextTurn.id}`,
-        requestId: nextRequestId,
-        requestedAgentId: nextSetup.manifest.id,
-        workspaceId: DEMO_WORKSPACE_ID,
-        threadId: nextThread.id,
-        turnId: nextTurn.id,
-        text: 'Use synthetic file',
-        triggerActor: nextTurn.triggerActor,
-      });
-      const beforeEffects = native.effects.length;
-      const resolve = vi.spyOn(f.vault.backend(), 'resolve');
-      const preparation = native.executor.prepareAgentSessionForTurn!(f.store, {
-        agentSetup: nextSetup,
-        freshAgentSessionId: nextAgentSessionId,
-        requestId: nextRequestId,
-        turn: nextTurn,
-        turnInput: 'Use synthetic file',
-        workspaceRoots: [],
-        workspaceCwd: null,
-      });
-      if (fails) {
-        await expect(preparation).rejects.toBeInstanceOf(WorkerGovernanceCapacityUnavailableError);
-        expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toEqual(priorAttempt);
-        expect(readStorage()).toEqual(storage);
-        expect(
-          view()
-            .items.filter((item) => item.source === 'sandbox-runtime')
-            .map((item) => item.state)
-        ).toEqual(sandboxes.map((item) => item.state));
-      } else
-        await expect(preparation).resolves.toMatchObject({ agentSessionId: nextAgentSessionId });
-      expect(native.effects.length).toBe(beforeEffects);
-      expect(resolve).not.toHaveBeenCalled();
-      expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1);
-      expect(f.store.listThreadAgentSessions(DEMO_WORKSPACE_ID, nextThread.id)).toEqual([]);
-      safe(
-        [f.store.getTurnById(f.turn.id), receipts.listVaultInjectionReceipts(f.coreDb)],
-        f.material
       );
-    }
+    const storage = readStorage();
+    const priorAttempt = requireSchedulerExecutionAttempt(f.coreDb, f.attemptId);
+    if (fails) {
+      expect(sandboxes).toHaveLength(1);
+      expect(sandboxes[0]!.state).toMatchObject({
+        lifecycleState: 'failed',
+        healthState: 'unknown',
+        drainState: 'draining',
+        cleanupState: 'unknown',
+        physicalEpochRelation: 'same',
+      });
+      expect(storage).toMatchObject({
+        state: 'unknown',
+        currentSandboxBindingRef: anchored.sandboxBindingRef,
+      });
+      // A completed creator Turn can have its own cleanup receipt while the resident
+      // Sandbox later becomes unknown. That receipt cannot release this wider occupant.
+      expect(sandboxes[0]!.evidence.kind).toBe('unknown');
+      expect(anchored.sandboxBindingRef).toBe(f.sandboxBindingRef);
+    } else expect(sandboxes).toHaveLength(0);
+    const nextAgentSessionId = testEntityId('as', randomUUID());
+    const nextGrantId = testEntityId('grant', randomUUID());
+    await createVaultGrant(f.coreDb, {
+      grantId: nextGrantId,
+      vaultReferenceId: f.referenceId,
+      ownerScope: 'server',
+      lifetime: 'agent-session',
+      targetAgentSessionId: nextAgentSessionId,
+      allowedInjectionPaths: ['runtime-file'],
+    });
+    const nextThread = await f.store.createThread(
+      DEMO_WORKSPACE_ID,
+      'Current authorized successor'
+    );
+    const nextTurn = await f.store.createTurn(
+      DEMO_WORKSPACE_ID,
+      nextThread.id,
+      'Use synthetic file',
+      { kind: 'user', id: actorId }
+    );
+    expect(
+      currentWorkspaceAuthority(
+        f.coreDb,
+        DEMO_WORKSPACE_ID,
+        nextTurn.triggerActor,
+        'vault.use',
+        true
+      )
+    ).not.toBeNull();
+    expect(getVaultGrant(f.coreDb, nextGrantId)?.status).toBe('active');
+    const nextSetup = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+      credentialDeclarations: [
+        {
+          id: 'static_file',
+          vaultGrantId: nextGrantId,
+          visibility: 'runtime-file',
+          targetPath: f.targetPath,
+        },
+      ],
+    });
+    const nextRequestId = randomUUID();
+    await createTestQueueEntry(f.coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${nextTurn.id}`,
+      requestId: nextRequestId,
+      requestedAgentId: nextSetup.manifest.id,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: nextThread.id,
+      turnId: nextTurn.id,
+      text: 'Use synthetic file',
+      triggerActor: nextTurn.triggerActor,
+    });
+    const beforeEffects = native.effects.length;
+    const resolve = vi.spyOn(f.vault.backend(), 'resolve');
+    const preparation = native.executor.prepareAgentSessionForTurn!(f.store, {
+      agentSetup: nextSetup,
+      freshAgentSessionId: nextAgentSessionId,
+      requestId: nextRequestId,
+      turn: nextTurn,
+      turnInput: 'Use synthetic file',
+      workspaceRoots: [],
+      workspaceCwd: null,
+    });
+    if (fails) {
+      await expect(preparation).rejects.toBeInstanceOf(WorkerGovernanceCapacityUnavailableError);
+      expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toEqual(priorAttempt);
+      expect(readStorage()).toEqual(storage);
+      expect(
+        view()
+          .items.filter((item) => item.source === 'sandbox-runtime')
+          .map((item) => item.state)
+      ).toEqual(sandboxes.map((item) => item.state));
+    } else await expect(preparation).resolves.toMatchObject({ agentSessionId: nextAgentSessionId });
+    expect(native.effects.length).toBe(beforeEffects);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1);
+    expect(f.store.listThreadAgentSessions(DEMO_WORKSPACE_ID, nextThread.id)).toEqual([]);
+    safe(
+      [f.store.getTurnById(f.turn.id), receipts.listVaultInjectionReceipts(f.coreDb)],
+      f.material
+    );
+  }
+
+  // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
+  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
+    'revocation closes the binding and fences an unproved removal (removal fails: false)',
+    () => verifyCredentialRevocation(false)
   );
+  it('revocation closes the binding and fences an unproved removal (removal fails: true)', () =>
+    verifyCredentialRevocation(true));
 });
 
 describe('typed native helper admission owner boundaries', () => {

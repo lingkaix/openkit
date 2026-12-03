@@ -168,6 +168,9 @@ pub struct CredentialMount {
     device: u64,
     inode: u64,
     namespace: Option<Arc<OwnedFd>>,
+    /// Test-only fixture exemption; production construction never sets it.
+    #[cfg(test)]
+    fixture_unverified: bool,
 }
 
 impl PartialEq for CredentialMount {
@@ -196,6 +199,17 @@ impl CredentialMount {
     fn verify_source(&self) -> Result<(), &'static str> {
         let file = open_file(&self.source, false)?;
         let metadata = file.metadata().map_err(|_| INVALID)?;
+        #[cfg(test)]
+        if self.fixture_unverified {
+            return if metadata.is_file()
+                && metadata.dev() == self.device
+                && metadata.ino() == self.inode
+            {
+                Ok(())
+            } else {
+                Err(INVALID)
+            };
+        }
         verify_memory_file(&file)?;
         if metadata.dev() != self.device || metadata.ino() != self.inode {
             return Err(INVALID);
@@ -307,6 +321,8 @@ impl CredentialCarrier {
                     device: metadata.dev(),
                     inode: metadata.ino(),
                     namespace: None,
+                    #[cfg(test)]
+                    fixture_unverified: false,
                 };
                 carrier.bindings.push((binding, mount, file, None));
             }
@@ -327,6 +343,7 @@ impl CredentialCarrier {
                 source: mount.source.clone(),
                 target: mount.target.clone(),
                 credential: Some(mount.clone()),
+                verified_volume: None,
             })
             .collect()
     }
@@ -507,6 +524,48 @@ impl CredentialCarrier {
         }
         self.mount_points.clear();
         fs::remove_dir(&self.root).map_err(|_| INVALID)
+    }
+}
+
+#[cfg(test)]
+impl CredentialCarrier {
+    /// Models one admitted credential mount without requiring a privileged tmpfs in unit tests.
+    pub(crate) fn fixture_unverified_mounted_for_observation(
+        run_root: &Path,
+        sandbox_id: &str,
+    ) -> Self {
+        fs::create_dir_all(run_root).unwrap();
+        let source = run_root.join("fixture-credential-source");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&source)
+            .unwrap();
+        let metadata = file.metadata().unwrap();
+        let binding = CredentialBinding {
+            declaration_id: "declaration-fixture".into(),
+            plan_id: "plan-fixture".into(),
+            receipt_id: "receipt-fixture".into(),
+            target_path: "/credential".into(),
+        };
+        let mount = CredentialMount {
+            source,
+            target: binding.target_path.clone(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            namespace: None,
+            fixture_unverified: true,
+        };
+        Self {
+            namespace: None,
+            root: run_root.join("unmounted-carrier-fixture"),
+            sandbox_id: sandbox_id.to_string(),
+            bindings: vec![(binding, mount, file, None)],
+            mount_points: Vec::new(),
+        }
     }
 }
 

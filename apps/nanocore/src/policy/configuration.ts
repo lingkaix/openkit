@@ -508,8 +508,15 @@ export function preparePolicyConfiguration(input: {
   };
 }
 
+/** Proved absence of an admitted change for the loaded Policy revision. */
+export class PolicyDocumentNotAdmitted extends Error {}
+
 /** Loaded bytes need their original human decision or an exact settled native restriction on that base. */
-export function readAdmittedPolicyDocument(coreDb: CoreDb, input: unknown): PolicyDocumentV1 {
+export function readAdmittedPolicyDocument(
+  coreDb: CoreDb,
+  input: unknown,
+  dependencyFailure?: 'throw'
+): PolicyDocumentV1 {
   const document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
   if (!document.statements.some((statement) => statement.state !== 'inactive')) return document;
   const decisions = listServerPermissionDecisions(coreDb);
@@ -545,7 +552,8 @@ export function readAdmittedPolicyDocument(coreDb: CoreDb, input: unknown): Poli
           execution: { owner: { kind: 'server' }, executionId: quarantine.id },
           stepId: 'quarantine',
         });
-      } catch {
+      } catch (cause) {
+        if (dependencyFailure === 'throw') throw cause;
         continue;
       }
       const before = {
@@ -575,7 +583,9 @@ export function readAdmittedPolicyDocument(coreDb: CoreDb, input: unknown): Poli
     if (!previous) break;
     current = previous;
   }
-  throw new Error('Loaded Policy revision has no admitted native Policy change.');
+  throw new PolicyDocumentNotAdmitted(
+    'Loaded Policy revision has no admitted native Policy change.'
+  );
 }
 
 /** Records the current human admission before the existing file writer can persist Policy. */

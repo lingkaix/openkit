@@ -35,7 +35,7 @@ export const controlExecutions = sqliteTable(
     index('control_executions_recovery_scope_idx')
       .on(table.workId, table.phase)
       .where(sql`${table.definitionVersion} = 'core-workspace-recovery/v1'`),
-    check('control_executions_version_check', sql`${table.schemaVersion} = 1`),
+    check('control_executions_version_check', sql`${table.schemaVersion} >= 1`),
     check('control_executions_phase_check', sql`${table.phase} IN ('open', 'closing', 'closed')`),
     check(
       'control_executions_revision_check',
@@ -125,7 +125,7 @@ export const controlExecutionSteps = sqliteTable(
       columns: [table.inspectedExecutionId, table.inspectedStepId],
       foreignColumns: [table.executionId, table.stepId],
     }),
-    check('control_execution_steps_version_check', sql`${table.schemaVersion} = 1`),
+    check('control_execution_steps_version_check', sql`${table.schemaVersion} >= 1`),
     check(
       'control_execution_steps_ordinal_check',
       sql`${table.ordinal} BETWEEN 1 AND 9007199254740991`

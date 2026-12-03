@@ -36,6 +36,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { admitTestNanoHostSandbox } from '../test-support/nanohost-owner.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { transitionBackendSessionThroughOwner } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -168,7 +169,7 @@ async function fixtureTarget(coreDb: CoreDb, input: ControlRuntimeTargetInput) {
 }
 
 /** Builds current identity, Token, Workspace and NanoHost authority through their real owners. */
-async function fixture() {
+async function fixture(runtimeTargetId = 'target_cleanup') {
   const dataRoot = mkdtempSync(join(tmpdir(), 'administrator-cleanup-'));
   const coreDb = openCoreDb(dataRoot);
   fixtures.push({ coreDb, dataRoot });
@@ -205,7 +206,7 @@ async function fixture() {
     kind: 'allocate',
     deploymentId: fixtureDeployment(coreDb),
     identityId: 'identity_cleanup',
-    targetId: 'target_cleanup',
+    targetId: runtimeTargetId,
     observedAt: CREATED,
   });
   await fixtureTarget(coreDb, {
@@ -217,29 +218,40 @@ async function fixture() {
     freshEmpty: true,
     predecessorFenced: true,
     ready: true,
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-a'),
     observedAt: CREATED,
   });
   return { coreDb, dataRoot, actor, token };
 }
 
-/** Creates one opaque native Sandbox record for a UTF-8 byte-budget proof. */
-async function sandbox(coreDb: CoreDb, sandboxId: string): Promise<void> {
-  await createNanoHostHarnessRuntime(nativeFixture(coreDb).storage.value.owner, {
-    adapterId: 'pi',
-    adapterVersion: '1',
-    harnessInstanceId: 'harness_cleanup',
-    harnessBindingRef: 'harness_binding_cleanup',
-    harnessCompatibilityKey: 'b'.repeat(64),
-    imageDigest: `sha256:${'c'.repeat(64)}`,
-    originPhysicalEpoch: 'a'.repeat(64),
-    sandboxBindingRef: 'sandbox_binding_cleanup',
-    sandboxCompatibilityKey: 'd'.repeat(64),
-    sandboxIntegrationBindingRef: 'integration_cleanup',
-    sandboxRuntimeId: sandboxId,
-    runtimeTargetId: 'target_cleanup',
-    timestamp: CREATED,
-  });
+const SANDBOX_KEY = `sha256:${'d'.repeat(64)}`;
+const SANDBOX_IMAGE = `sha256:${'c'.repeat(64)}`;
+
+/** Admits a complete Sandbox without adding an execution source to the cleanup view. */
+function sandbox(coreDb: CoreDb, runtimeTargetId: string) {
+  const { sqlite } = nativeFixture(coreDb);
+  return sqlite
+    .transaction(() =>
+      admitTestNanoHostSandbox(sqlite, {
+        attemptId: testEntityId('attempt', 'cleanup-byte-budget'),
+        workspaceId: 'ws_00000000-0000-740d-a2ee-b63efda55617',
+        threadId: testEntityId('th', 'cleanup-byte-budget'),
+        agentSessionId: testEntityId('as', 'cleanup-byte-budget'),
+        runtimeTargetId,
+        now: CREATED,
+        projection: {
+          sandboxBindingRef: 'sandbox_binding_cleanup',
+          sandboxIntegrationBindingRef: 'integration_cleanup',
+          sandboxCompatibilityKey: SANDBOX_KEY,
+          imageDigest: SANDBOX_IMAGE,
+          environmentClass: 'fixture',
+          maxOpenSessions: 8,
+          maxHarnesses: 2,
+          maxActiveTurns: 1,
+        },
+      })
+    )
+    .immediate();
 }
 
 /** Creates an exact prepared attempt without launching a Worker or opening Workspace content. */
@@ -272,7 +284,7 @@ function attempt(coreDb: CoreDb, label = 'attempt_001') {
 }
 
 /** Composes each actual Core record producer; physical effects are never requested. */
-async function populate(coreDb: CoreDb, sandboxId = 'sandbox_cleanup') {
+async function populate(coreDb: CoreDb) {
   const execution = attempt(coreDb);
   await recordWorkerBackendSessionMaterializing(coreDb, {
     identity: {
@@ -295,33 +307,9 @@ async function populate(coreDb: CoreDb, sandboxId = 'sandbox_cleanup') {
     sandboxBindingRef: execution.bindingRef!,
     now: () => CREATED,
   });
-  await createNanoHostHarnessRuntime(nativeFixture(coreDb).storage.value.owner, {
-    adapterId: 'pi',
-    adapterVersion: '1',
-    harnessInstanceId: 'harness_cleanup',
-    harnessBindingRef: 'harness_binding_cleanup',
-    harnessCompatibilityKey: 'b'.repeat(64),
-    imageDigest: `sha256:${'c'.repeat(64)}`,
-    originPhysicalEpoch: 'a'.repeat(64),
-    sandboxBindingRef: 'sandbox_binding_cleanup',
-    sandboxCompatibilityKey: 'd'.repeat(64),
-    sandboxIntegrationBindingRef: 'integration_cleanup',
-    sandboxRuntimeId: sandboxId,
-    runtimeTargetId: 'target_cleanup',
-    timestamp: CREATED,
-  });
-  await openNanoHostAgentSessionBinding(nativeFixture(coreDb).storage.value.owner, {
-    agentSessionCompatibilityKey: 'b'.repeat(64),
-    agentSessionId: execution.agentSessionId!,
-    agentSessionRuntimeBindingId: 'binding_cleanup',
-    effectiveSetupGeneration: 1,
-    harnessInstanceId: 'harness_cleanup',
-    threadId: execution.threadId,
-    workspaceId: execution.workspaceId,
-    timestamp: CREATED,
-  });
-  // Retained pre-admission idle records have no contributors; this isolated fixture has no live writer.
+  // Observe the independent idle association before the contributed placement that the reader must withhold.
   const storage = createWorkerStorageBinding(nativeFixture(coreDb), {
+    storageRef: 'wst_00000000-0000-7000-8000-000000000001',
     deploymentId: fixtureDeployment(coreDb),
     layout: {
       family: 'worker',
@@ -336,7 +324,56 @@ async function populate(coreDb: CoreDb, sandboxId = 'sandbox_cleanup') {
     runtimeTargetId: 'target_cleanup',
     workspaceId: 'ws_00000000-0000-740d-a2ee-b63efda55617',
   });
-  return { execution, storage };
+  const { sqlite } = nativeFixture(coreDb);
+  const projection = {
+    sandboxBindingRef: 'sandbox_binding_cleanup',
+    sandboxIntegrationBindingRef: 'integration_cleanup',
+    sandboxCompatibilityKey: SANDBOX_KEY,
+    imageDigest: SANDBOX_IMAGE,
+    environmentClass: 'fixture',
+    maxOpenSessions: 8,
+    maxHarnesses: 2,
+    maxActiveTurns: 1,
+  };
+  const { placement } = sqlite
+    .transaction(() =>
+      admitTestNanoHostSandbox(sqlite, {
+        attemptId: execution.attemptId,
+        workspaceId: execution.workspaceId,
+        threadId: execution.threadId,
+        agentSessionId: execution.agentSessionId!,
+        runtimeTargetId: 'target_cleanup',
+        now: CREATED,
+        projection,
+      })
+    )
+    .immediate();
+  await createNanoHostHarnessRuntime(nativeFixture(coreDb).storage.value.owner, {
+    adapterId: 'pi',
+    adapterVersion: '1',
+    harnessInstanceId: 'harness_cleanup',
+    harnessBindingRef: 'harness_binding_cleanup',
+    harnessCompatibilityKey: 'b'.repeat(64),
+    imageDigest: projection.imageDigest,
+    sandboxBindingRef: projection.sandboxBindingRef,
+    sandboxCompatibilityKey: projection.sandboxCompatibilityKey,
+    sandboxIntegrationBindingRef: projection.sandboxIntegrationBindingRef,
+    originPhysicalEpoch: placement.originHostEpochId,
+    sandboxRuntimeId: placement.sandboxRuntimeId,
+    runtimeTargetId: placement.runtimeTargetId,
+    timestamp: CREATED,
+  });
+  await openNanoHostAgentSessionBinding(nativeFixture(coreDb).storage.value.owner, {
+    agentSessionCompatibilityKey: 'b'.repeat(64),
+    agentSessionId: execution.agentSessionId!,
+    agentSessionRuntimeBindingId: 'binding_cleanup',
+    effectiveSetupGeneration: 1,
+    harnessInstanceId: 'harness_cleanup',
+    threadId: execution.threadId,
+    workspaceId: execution.workspaceId,
+    timestamp: CREATED,
+  });
+  return { execution, storage, sandboxRuntimeId: placement.sandboxRuntimeId };
 }
 
 /** Calls the runtime seam with trusted context and fixed public ceilings. */
@@ -434,7 +471,7 @@ describe('administrator runtime cleanup view', () => {
 
   it('projects all five actual producers with source identity, original timestamps and no private material', async () => {
     const input = await fixture();
-    const { execution, storage } = await populate(input.coreDb);
+    const { execution, storage, sandboxRuntimeId } = await populate(input.coreDb);
     const result = await read(input);
     expect(result.sources.map((source) => source.source)).toEqual(SOURCES);
     expect(result.items.map((item) => item.source)).toEqual(SOURCES);
@@ -455,7 +492,7 @@ describe('administrator runtime cleanup view', () => {
       agentSessionId: execution.agentSessionId,
     });
     expect(result.items[3]?.target).toMatchObject({
-      sandboxRuntimeId: 'sandbox_cleanup',
+      sandboxRuntimeId,
       runtimeTargetId: 'target_cleanup',
     });
     expect(result.items[4]?.target).toMatchObject({
@@ -490,7 +527,15 @@ describe('administrator runtime cleanup view', () => {
     expect(JSON.stringify(result)).not.toMatch(
       /(?:stagingDirectoryRef|preparationInputJson|backendSessionId|imageDigest|scopeDigest|targetsJson|nativeHandleDigest|terminalCause)/
     );
-    expect(result.incomplete).toBe(false);
+    expect(result.sources.filter((source) => source.incomplete)).toEqual([
+      {
+        source: 'worker-storage',
+        availability: 'unavailable',
+        incomplete: true,
+        reasons: ['source_unavailable'],
+      },
+    ]);
+    expect(result.incomplete).toBe(true);
   });
 
   it('does not substitute row timestamps or observation time for absent source cleanup proof', async () => {
@@ -505,7 +550,9 @@ describe('administrator runtime cleanup view', () => {
         target: item.target,
       });
     }
-    expect(result.incomplete).toBe(false);
+    expect(
+      result.sources.filter((source) => source.incomplete).map((source) => source.source)
+    ).toEqual(['worker-storage']);
   });
 
   it('records backend physical cleanup with its original proof timestamp and exact source target', async () => {
@@ -580,7 +627,9 @@ describe('administrator runtime cleanup view', () => {
       expect(item.state).toMatchObject({ physicalEpochRelation: 'unknown' });
       expect(item.evidence).toEqual({ kind: 'unknown', reason: 'stale' });
     }
-    expect(result.incomplete).toBe(false);
+    expect(
+      result.sources.filter((source) => source.incomplete).map((source) => source.source)
+    ).toEqual(['worker-storage']);
   });
 
   it('preserves a recorded historical backend cleanup receipt after current readiness is lost', async () => {
@@ -637,7 +686,7 @@ describe('administrator runtime cleanup view', () => {
       deploymentId: successor.deploymentId,
       identityId: successor.identityId,
       targetId: successor.targetId,
-      physicalEpoch: 'e'.repeat(64),
+      physicalEpoch: testEntityId('hepoch', 'epoch-e'),
       freshEmpty: true,
       predecessorFenced: true,
       ready: true,
@@ -1029,9 +1078,13 @@ describe('administrator runtime cleanup view', () => {
   });
 
   it('counts the complete UTF-8 fragment and coverage flags without cutting identity fields', async () => {
-    const input = await fixture();
-    await sandbox(input.coreDb, `sandbox_${'界'.repeat(150)}`);
+    const runtimeTargetId = `target_${'界'.repeat(150)}`;
+    const input = await fixture(runtimeTargetId);
+    const { placement } = sandbox(input.coreDb, runtimeTargetId);
     const complete = await read(input);
+    expect(complete.items.map((item) => item.target)).toEqual([
+      { kind: 'sandbox-runtime', sandboxRuntimeId: placement.sandboxRuntimeId, runtimeTargetId },
+    ]);
     const completeBytes = Buffer.byteLength(JSON.stringify(complete), 'utf8');
     expect(completeBytes).toBeGreaterThan(JSON.stringify(complete).length);
     expect(await read(input, 100, completeBytes)).toEqual(complete);

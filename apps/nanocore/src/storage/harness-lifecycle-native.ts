@@ -1,8 +1,8 @@
 import { readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import {
-  isSandboxReleaseRefusalFenced,
-  sandboxReleaseRefusalExecutionId,
+  isNanoHostSandboxIngressFenced,
+  readCorePlacementRetirement,
 } from '../runtime/core-journal-records.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import {
@@ -11,6 +11,7 @@ import {
 } from '../runtime/nanohost-capture-anchors.js';
 import type { NanoHostIdleSandboxAuthority } from '../runtime/nanohost-harness.js';
 import * as records from '../runtime/nanohost-harness-records.js';
+import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import { presentControlFacts } from './control-store-input.js';
@@ -100,14 +101,12 @@ export function applyControlHarnessLifecycle(
       case 'runtime.create':
         if (
           admitted &&
-          isSandboxReleaseRefusalFenced(
-            admitted.coreDb,
-            sandboxReleaseRefusalExecutionId(
-              input.runtimeTargetId,
-              input.originPhysicalEpoch,
-              input.sandboxBindingRef
-            )
-          )
+          isNanoHostSandboxIngressFenced(admitted.coreDb, {
+            targetId: input.runtimeTargetId,
+            physicalEpoch: input.originPhysicalEpoch,
+            bindingRef: input.sandboxBindingRef,
+            sandboxRuntimeId: input.sandboxRuntimeId,
+          })
         )
           throw new Error('NanoHost retained Sandbox is not admitting a new Harness.');
         records.createNanoHostHarnessRuntime(owner, presentControlFacts(input));
@@ -134,7 +133,7 @@ export function applyControlHarnessLifecycle(
       case 'session-binding.open':
         if (
           admitted &&
-          records.isHarnessReleaseRefusalFenced(admitted.coreDb, owner, input.harnessInstanceId)
+          records.isNanoHostHarnessIngressFenced(admitted.coreDb, owner, input.harnessInstanceId)
         )
           throw new Error('NanoHost Harness is not accepting new work.');
         records.openNanoHostAgentSessionBinding(owner, presentControlFacts(input));
@@ -208,7 +207,7 @@ function restoreSandboxAdmission(
 ): void {
   const sandbox = owner.sqlite
     .prepare(`SELECT sandbox_binding_ref AS binding, runtime_target_id AS targetId,
-      origin_physical_epoch AS epoch, drain_state AS drain, updated_at AS updatedAt
+      origin_host_epoch_id AS epoch, drain_state AS drain, updated_at AS updatedAt
       FROM sandbox_runtime_records WHERE sandbox_runtime_id=?`)
     .get(sandboxRuntimeId) as
     | { binding: string; targetId: string; epoch: string; drain: string; updatedAt: string }
@@ -223,6 +222,8 @@ function restoreSandboxAdmission(
         sandbox.drain !== 'draining'))
   )
     return;
+  // An optional drain can reverse only before the Core writer permanently closes ingress.
+  if (readCorePlacementRetirement(coreDb, sandbox.binding, sandboxRuntimeId)) return;
   const anchors = readNanoHostWorkspaceCaptureAnchors(owner, sandbox.binding);
   const attempts = new Set(anchors.map((anchor) => anchor.attemptId));
   // Capture dispositions are observations, never Workspace writes or a retained Main authorization boolean.
@@ -286,8 +287,8 @@ function claimIdleSandboxDrain(
   }
   const targets = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id, sandbox_binding_ref AS binding,
-    sandbox_compatibility_key AS compatibility, origin_physical_epoch AS epoch
-    FROM sandbox_runtime_records WHERE runtime_target_id=?`)
+    sandbox_compatibility_key AS compatibility, origin_host_epoch_id AS epoch
+    FROM sandbox_runtime_records WHERE runtime_target_id=? AND release_proof_ref IS NULL`)
     .all(input.runtimeTargetId) as Array<{
     id: string;
     binding: string;
@@ -313,7 +314,7 @@ function claimIdleSandboxDrain(
     target.ready !== 1 ||
     target.fresh !== 1 ||
     !target.epoch ||
-    !/^[0-9a-f]{64}$/.test(target.epoch) ||
+    !isNanoHostPhysicalEpoch(target.epoch) ||
     (target.epoch !== sandbox.epoch) !== input.physicalAbsent
   )
     refuse();
@@ -480,7 +481,7 @@ function claimIdleCaptureDrain(
       AND b.agent_session_runtime_binding_id=? AND b.agent_session_id=?
       AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL)
     AND sandbox_runtime_id IN (SELECT sandbox_runtime_id FROM sandbox_runtime_records
-    WHERE sandbox_binding_ref=? AND origin_physical_epoch=? AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
+    WHERE sandbox_binding_ref=? AND origin_host_epoch_id=? AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
         .run(
           input.harnessBindingRef,
           input.harnessInstanceId,

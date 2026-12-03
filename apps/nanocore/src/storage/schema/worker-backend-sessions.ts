@@ -1,6 +1,6 @@
 import { writeRetainedV1 } from '@openkit/protocol';
 import { sql } from 'drizzle-orm';
-import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { check, index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 /** Durable lifecycle states for one physical worker backend session. */
 export type WorkerBackendSessionState =
@@ -44,14 +44,8 @@ export const workerBackendSessions = sqliteTable(
     backendVersion: text('backend_version'),
     /** Immutable worker image reference captured from the package. */
     workerImage: text('worker_image'),
-    /** Stable non-secret binding for the exact runtime target. */
-    cellTargetId: text('cell_target_id'),
     /** Local or remote backend placement. */
     placement: text('placement').$type<WorkerBackendSessionPlacement>(),
-    /** Exact gateway name used for physical effects. */
-    gatewayName: text('gateway_name'),
-    /** Exact direct gateway endpoint, when configured. */
-    gatewayEndpoint: text('gateway_endpoint'),
     /** Backend-native physical session id. */
     backendSessionId: text('backend_session_id').notNull(),
     /** Data-root-relative directory containing backend-private staging files. */
@@ -76,8 +70,12 @@ export const workerBackendSessions = sqliteTable(
     originPhysicalEpoch: text('origin_physical_epoch').notNull(),
     /** Exact reference-or-build-result lineage written by the final cutover. */
     backendLineageJson: text('backend_lineage_json'),
-    /** Durable scheduler-owned sandbox binding written by the final cutover. */
+    /** Durable scheduler-owned Sandbox binding for the original attempt. */
     sandboxBindingRef: text('sandbox_binding_ref'),
+    /** Original worker route binding, encoded by the Native v1 owner. */
+    workerRouteBindingJson: text('worker_route_binding_json'),
+    /** Original worker recovery record, encoded by the Native v1 owner. */
+    workerRecoveryJson: text('worker_recovery_json'),
   },
   (table) => [
     index('worker_backend_sessions_lineage_idx').on(
@@ -97,21 +95,13 @@ export const workerBackendSessions = sqliteTable(
     uniqueIndex('worker_backend_sessions_transient_provider_idx')
       .on(table.transientProviderInstanceId)
       .where(sql`${table.transientProviderInstanceId} IS NOT NULL`),
-    uniqueIndex('worker_backend_sessions_named_target_idx')
-      .on(table.backendKind, table.gatewayName, table.backendSessionId)
-      .where(sql`${table.gatewayEndpoint} IS NULL`),
-    uniqueIndex('worker_backend_sessions_endpoint_target_idx')
-      .on(table.backendKind, table.gatewayEndpoint, table.backendSessionId)
-      .where(sql`${table.gatewayEndpoint} IS NOT NULL`),
-    uniqueIndex('worker_backend_sessions_named_provider_idx')
-      .on(table.backendKind, table.gatewayName, table.transientProviderInstanceId)
-      .where(
-        sql`${table.gatewayEndpoint} IS NULL AND ${table.transientProviderInstanceId} IS NOT NULL`
-      ),
-    uniqueIndex('worker_backend_sessions_endpoint_provider_idx')
-      .on(table.backendKind, table.gatewayEndpoint, table.transientProviderInstanceId)
-      .where(
-        sql`${table.gatewayEndpoint} IS NOT NULL AND ${table.transientProviderInstanceId} IS NOT NULL`
-      ),
+    check(
+      'worker_backend_sessions_recovery_v1_check',
+      sql`${table.workerRecoveryJson} IS NULL OR (json_valid(${table.workerRecoveryJson}) AND json_extract(${table.workerRecoveryJson}, '$.version') IS 1)`
+    ),
+    check(
+      'worker_backend_sessions_route_binding_v1_check',
+      sql`${table.workerRouteBindingJson} IS NULL OR (json_valid(${table.workerRouteBindingJson}) AND json_extract(${table.workerRouteBindingJson}, '$.version') IS 1)`
+    ),
   ]
 );

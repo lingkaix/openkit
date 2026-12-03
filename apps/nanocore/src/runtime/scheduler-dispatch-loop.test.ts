@@ -57,7 +57,10 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
-import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
+import {
+  createNativeTaskAdmissionFixture,
+  modelNativeTaskVolumeInspection,
+} from '../test-support/native-task-admission.js';
 import { resolveAgentSessionCompatibilityKey } from '../test-support/prepared-agent-environment.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
@@ -1753,6 +1756,23 @@ describe('scheduler dispatch loop', () => {
       imageRef: `sha256:${'a'.repeat(64)}`,
       requiredCapabilities: ['trusted-worker-inference-relay'],
     }).manifest;
+    const identityId = testEntityId('host', 'scheduler-image-fifo');
+    const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+    const {
+      value: { owner },
+    } = await openAdmittedTestNanoHost(coreDb);
+    await owner.enrollTransport({
+      kind: 'enroll',
+      actor: { kind: 'local', userId: FIXTURE_LOCAL_USER_ID },
+      record: {
+        tokenId: testEntityId('nhtok', 'scheduler-image-fifo'),
+        tokenHash: `sha256:${'e'.repeat(64)}`,
+        ownerNanoHostIdentityId: identityId,
+        deploymentId: target.deploymentId,
+        responsibleServerAdminActorId: FIXTURE_LOCAL_USER_ID,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+    });
     await admitTestNativeEnvironmentForRoot(coreDb, manifest);
     const configuration = createInMemoryRuntimeConfigSnapshot({
       dataRoot: coreDb.dataRoot,
@@ -1797,7 +1817,10 @@ describe('scheduler dispatch loop', () => {
     const releaseImage = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<string>();
     let held = false;
-    const effect = native.sessionDispatch.effect.bind(native.sessionDispatch);
+    const effect = modelNativeTaskVolumeInspection(
+      native.sessionDispatch,
+      target.connectionGeneration
+    );
     const image = vi
       .spyOn(native.sessionDispatch, 'effect')
       .mockImplementation(
@@ -1862,7 +1885,10 @@ describe('scheduler dispatch loop', () => {
         attemptRecords.requireSchedulerExecutionAttempt(coreDb, admitted.attempt.attemptId).phase
       ).toBe('closed');
       second = await admit(secondEntry, 'second');
-      expect(second.attempt).toMatchObject({ turnId: secondEntry.turnId, disposition: 'accepted' });
+      expect(second.attempt).toMatchObject({
+        turnId: secondEntry.turnId,
+        disposition: 'accepted',
+      });
       expect(prepare.mock.calls.map(([, input]) => input.turn.id)).toEqual([
         firstEntry.turnId,
         secondEntry.turnId,

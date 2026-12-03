@@ -14,10 +14,12 @@ import {
   NANOHOST_TABLES,
   OWNERS,
   RETIRED_TABLES,
+  SCOPED_OWNERS,
   SECURITY_TRIGGER_TABLES,
   SERVER_WORK_TABLES,
   supportTableName,
 } from './lib/storage-fitness-oracles.mjs';
+import { countTestSqlWrites } from './validate-test-sql-writes.mjs';
 
 const partitionScript = fileURLToPath(
   new URL('./storage-table-partition-oracle.mjs', import.meta.url)
@@ -25,6 +27,45 @@ const partitionScript = fileURLToPath(
 const lookupScript = fileURLToPath(new URL('./storage-removed-lookup-oracle.mjs', import.meta.url));
 
 const JOURNAL = Object.fromEntries(OWNERS.map((owner) => [owner.id, owner.journal]));
+
+test('counts literal writes to owned tables and ignores labeled corruption', () => {
+  withRoot((root) => {
+    writeJournal(root, 'apps/nanocore/drizzle/workspace', ['work_records']);
+    writeSource(
+      root,
+      'storage/write.test.ts',
+      [
+        'db.exec("INSERT OR REPLACE INTO main.[work_records] VALUES (1)");',
+        'expect(label).toMatch(/from [\x27"]name/);',
+        'db.prepare("INSERT INTO work_records VALUES (?)").run(2);',
+        'db["exec"]("REPLACE INTO work_records VALUES (3)");',
+        `db.run(\`INSERT INTO work_records VALUES (\${value}) ON CONFLICT (id) DO UPDATE SET id = excluded.id\`);`,
+        'db.exec(`UPDATE "work_records"',
+        '  SET value = 1; DELETE FROM work_records WHERE value = 2`);',
+        'db.pragma("foreign_keys = OFF");',
+        '// RAW-SQL(corruption): damaged work record; no product writer creates damage',
+        'db.exec("DELETE FROM work_records");',
+        '// RAW-SQL(corruption): damaged work record; no product writer creates damage',
+        'db.exec(',
+        '  "DELETE FROM work_records"',
+        ');',
+        '// db.exec("INSERT INTO work_records VALUES (2)");',
+        'db.exec("INSERT INTO helper_table VALUES (3)");',
+        'db.exec("SELECT \x27DELETE FROM work_records\x27");',
+        'fixture.fixtureSql(flag ? "UPDATE work_records SET id = 1" : "DELETE FROM work_records");',
+        'expect(text).toBe("INSERT INTO work_records VALUES (4)");',
+        'db.prepare("SELECT ?").run("DELETE FROM work_records");',
+      ].join('\n')
+    );
+    const e2e = join(root, 'apps/nanocore/e2e');
+    mkdirSync(e2e);
+    writeFileSync(join(e2e, 'write.spec.ts'), 'db.exec("DELETE FROM work_records");');
+    assert.deepEqual(countTestSqlWrites(root), {
+      'apps/nanocore/e2e/write.spec.ts': 1,
+      'apps/nanocore/src/storage/write.test.ts': 9,
+    });
+  });
+});
 
 function withRoot(run) {
   const root = mkdtempSync(join(tmpdir(), 'storage-fitness-'));
@@ -53,7 +94,7 @@ function writeJournal(root, relativeDir, tables, extra = '') {
 }
 
 function writeSignedJournals(root, overrides = {}) {
-  for (const owner of OWNERS) {
+  for (const owner of [...OWNERS, ...SCOPED_OWNERS]) {
     writeJournal(
       root,
       owner.journal,
@@ -69,7 +110,7 @@ function writeSource(root, relativePath, text) {
   writeFileSync(absolute, text);
 }
 
-test('signed partition names the 56 live tables and 2 retired tables', () => {
+test('signed partition names the 58 live tables and 2 retired tables', () => {
   const live = [
     ...KERNEL_TABLES,
     ...SERVER_WORK_TABLES,
@@ -81,9 +122,32 @@ test('signed partition names the 56 live tables and 2 retired tables', () => {
   assert.equal(SERVER_WORK_TABLES.length, 7);
   assert.equal(COMMUNICATION_TABLES.length, 5);
   assert.equal(SECURITY_TRIGGER_TABLES.length, 6);
-  assert.equal(NANOHOST_TABLES.length, 14);
+  assert.equal(NANOHOST_TABLES.length, 16);
   assert.equal(RETIRED_TABLES.length, 2);
-  assert.equal(new Set([...live, ...RETIRED_TABLES]).size, 58);
+  assert.equal(new Set([...live, ...RETIRED_TABLES]).size, 60);
+});
+
+test('partition oracle assigns the approved original-start relation to NanoHost, not Kernel', () => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const nanoHost = evaluatePartition(root).owners.find((owner) => owner.id === 'nanohost');
+  assert.deepEqual(nanoHost.extra, [], 'register 052 worker_start_bindings must not be extra');
+  assert.deepEqual(nanoHost.missing, []);
+  assert.deepEqual(nanoHost.applyErrors, []);
+  assert.equal(nanoHost.expectedMoved, 16);
+  assert.equal(nanoHost.verdict, 'PASS');
+
+  withRoot((fixtureRoot) => {
+    writeSignedJournals(fixtureRoot, {
+      kernel: [...KERNEL_TABLES, 'worker_start_bindings'],
+    });
+    const kernel = evaluatePartition(fixtureRoot).owners.find((owner) => owner.id === 'kernel');
+    assert.equal(kernel.verdict, 'FAIL');
+    assert.ok(
+      kernel.misplaced.some(
+        (row) => row.table === 'worker_start_bindings' && row.owner === 'nanohost'
+      )
+    );
+  });
 });
 
 test('partition oracle passes a signed fixture and fails a misplaced table', () => {
@@ -122,9 +186,30 @@ test('partition oracle passes a signed fixture and fails a misplaced table', () 
     const ran = spawnSync(process.execPath, [partitionScript, '--root', root], {
       encoding: 'utf8',
     });
-    assert.equal(ran.status, 0);
+    assert.equal(ran.status, 1);
     assert.match(ran.stdout, /table-partition-oracle: FAIL/);
     assert.match(ran.stdout, /control_threads -> server-work/);
+  });
+});
+
+test('partition gate refuses a kernel table in the App journal', () => {
+  withRoot((root) => {
+    writeSignedJournals(root);
+    const clean = spawnSync(process.execPath, [partitionScript, '--root', root], {
+      encoding: 'utf8',
+    });
+    assert.equal(clean.status, 0, clean.stdout);
+    assert.match(clean.stdout, /app: PASS journal=applied/);
+
+    writeSignedJournals(root, {
+      app: ['app_metadata', 'audit_events', 'idempotency_requests', 'server_settings'],
+    });
+    const failed = spawnSync(process.execPath, [partitionScript, '--root', root], {
+      encoding: 'utf8',
+    });
+    assert.equal(failed.status, 1, failed.stdout);
+    assert.match(failed.stdout, /app: FAIL journal=applied/);
+    assert.match(failed.stdout, /server_settings -> kernel/);
   });
 });
 

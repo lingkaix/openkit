@@ -103,6 +103,7 @@ import {
 } from '../runtime/goal-codecs.js';
 import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
 import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
+import { NanoHostPhysicalEpochSchema } from '../runtime/nanohost-physical-epoch.js';
 import { ControlPendingCommandResultSchema } from '../runtime/pending-request-codecs.js';
 import type { ControlPendingCommandResult } from '../runtime/pending-requests.js';
 import {
@@ -812,7 +813,7 @@ export interface ServerOwnerDescriptor<
 const nanoHostEpochPlacement = z.strictObject({
   deploymentId: z.string().min(1),
   runtimeTargetId: z.string().min(1),
-  physicalEpoch: z.string().regex(/^[a-f0-9]{64}$/u),
+  physicalEpoch: NanoHostPhysicalEpochSchema,
   generation: z.string().regex(/^[1-9][0-9]*$/u),
 }) satisfies z.ZodType<NanoHostEpochPlacement>;
 
@@ -902,7 +903,7 @@ const nanoHostRecoveryClassification = z.discriminatedUnion('kind', [
         }),
         z.strictObject({
           kind: z.literal('fenced-absence'),
-          originPhysicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
+          originPhysicalEpoch: NanoHostPhysicalEpochSchema,
         }),
         NanoHostWorkspaceCleanupProofSchema,
         NanoHostHarnessCloseProofSchema,
@@ -981,7 +982,7 @@ const cleanupOnlyClassification = z.strictObject({
         }),
         z.strictObject({
           kind: z.literal('fenced-absence'),
-          originPhysicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
+          originPhysicalEpoch: NanoHostPhysicalEpochSchema,
         }),
       ]),
     }),
@@ -1037,6 +1038,43 @@ const nanoHostIdleSandboxAuthority = z.strictObject({
     })
     .optional(),
 });
+
+const releaseIdentity = z.string().min(1);
+const releasePositiveCounter = z.number().int().positive().safe();
+/** Process-local release post. Only the unactivated Epoch arm does not use a storage inspection. */
+export const ControlWorkerStorageReleaseSchema = z.strictObject({
+  attemptId: releaseIdentity,
+  sandboxBindingRef: releaseIdentity,
+  proofRef: releaseIdentity,
+  expectedRevision: releasePositiveCounter,
+  attachmentGeneration: releasePositiveCounter,
+  storageRef: releaseIdentity,
+  target: z.strictObject({
+    identityId: releaseIdentity,
+    physicalEpoch: releaseIdentity,
+    connectionGeneration: releasePositiveCounter,
+  }),
+  inspection: z
+    .strictObject({
+      requestId: releaseIdentity,
+      storageRef: releaseIdentity,
+      state: z.literal('available'),
+      attachment: z.null(),
+      scopeDigest: releaseIdentity,
+      layoutDigest: releaseIdentity,
+      targets: z
+        .array(
+          z.strictObject({
+            initialized: z.literal(true),
+            target: releaseIdentity,
+            volumeRef: releaseIdentity,
+          })
+        )
+        .nonempty(),
+    })
+    .nullable(),
+});
+export type ControlWorkerStorageRelease = z.infer<typeof ControlWorkerStorageReleaseSchema>;
 
 const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('transport'), input: ControlNanoHostTransportInputSchema }),
@@ -1123,6 +1161,11 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
     input: ControlWorkerStorageInputSchema.refine((input) => input.kind === 'purge-pending'),
     coreIdentity: z.string().regex(/^\d+:\d+$/),
   }),
+  z.strictObject({
+    kind: z.literal('worker-storage-release'),
+    input: ControlWorkerStorageReleaseSchema,
+    coreIdentity: z.string().regex(/^\d+:\d+$/),
+  }),
 ]);
 
 /** Original local tuples posted only on a specific acknowledged NanoHost opening. */
@@ -1190,6 +1233,11 @@ export type NanoHostOwnerMutation =
     }
   | { readonly kind: 'worker-storage-binding'; readonly input: NanoHostLocalWorkerStorageInput }
   | {
+      readonly kind: 'worker-storage-release';
+      readonly input: ControlWorkerStorageRelease;
+      readonly coreIdentity: string;
+    }
+  | {
       readonly kind: 'worker-storage-purge';
       readonly input: Extract<ControlWorkerStorageInput, { kind: 'purge-pending' }>;
       readonly coreIdentity: string;
@@ -1250,21 +1298,29 @@ const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
     kind: z.literal('worker-storage-purge'),
     value: ControlWorkerStorageResultSchema,
   }),
+  z.strictObject({
+    kind: z.literal('worker-storage-release'),
+    value: ControlWorkerStorageResultSchema,
+  }),
 ]);
 
 /** Correlates the original tuple's local result with the covering FULL acknowledgement. */
 export type NanoHostOwnerMutationResult =
   | Exclude<
       z.infer<typeof nanoHostOwnerResultSchema>,
-      { kind: 'worker-storage-binding' | 'worker-storage-purge' }
+      { kind: 'worker-storage-binding' | 'worker-storage-purge' | 'worker-storage-release' }
     >
   | {
       readonly kind: 'worker-storage-binding';
-      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageBinding;
+      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageReservationAcknowledgement;
     }
   | {
       readonly kind: 'worker-storage-purge';
-      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageBinding;
+      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageReservationAcknowledgement;
+    }
+  | {
+      readonly kind: 'worker-storage-release';
+      readonly value: import('../runtime/worker-storage-binding-records.js').WorkerStorageReservationAcknowledgement;
     };
 
 /** An execution close may carry one exact observation from the admitted Native file. */
@@ -2450,7 +2506,7 @@ export type ControlWorkerReply = {
   | {
       readonly status: 'ok';
       readonly operation: 'worker-storage-binding';
-      readonly result: import('../runtime/worker-storage-binding-records.js').WorkerStorageBinding;
+      readonly result: import('../runtime/worker-storage-binding-records.js').WorkerStorageReservationAcknowledgement;
     }
   | {
       readonly status: 'ok';

@@ -6,6 +6,7 @@ import { Hono } from 'hono';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import {
+  asApiError,
   asCommandError,
   asInvalidRequestError,
   asOperationError,
@@ -80,6 +81,18 @@ it('keeps each caller fallback for non-Error values', () => {
     'The record could not be processed.'
   );
 });
+
+it.each(['', ' \t', undefined, 42])(
+  'encodes an invalid message %j without losing its refusal code',
+  async (message) => {
+    const response = asApiError(message as string, 'close_unavailable', 409);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: 'close_unavailable',
+      message: 'The request failed.',
+    });
+  }
+);
 
 it('preserves authored errors and route-specific code and status', async () => {
   const error = new StoreRecordNotFoundError(

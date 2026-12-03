@@ -126,6 +126,7 @@ import {
   inspectNanoHostIdleCloseConsumption,
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
+  readOriginalNanoHostPlacementForAttempt,
   removeNanoHostSandboxRuntimeByBinding,
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -341,12 +342,14 @@ import {
   decideUndeliveredRefusalSuccessorInDb,
   detachSandboxReleaseRefusalInDb,
   handoffSandboxReleaseRefusalInDb,
+  hasAppliedOriginalEpochFence,
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostOrphanAudit,
   observeAcceptedNanoHostFinalInDb,
   readNanoHostFinalCloseDecision,
   refuseOrdinaryLinkedBackendFinish,
   releaseCoreNanoHostTerminalInDb,
+  reserveCoreIdleCleanupInDb,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
 import { workspaceRecoveryCandidateDigest } from './data-root-backup.js';
@@ -1055,7 +1058,8 @@ function domainRefusal(
           ? 'worker-image'
           : request.mutation.kind === 'harness-turn-lifecycle'
             ? 'harness-lifecycle'
-            : request.mutation.kind === 'worker-storage-purge'
+            : request.mutation.kind === 'worker-storage-purge' ||
+                request.mutation.kind === 'worker-storage-release'
               ? 'worker-storage-binding'
               : request.mutation.kind;
     if (
@@ -2186,7 +2190,7 @@ function applySandboxReleaseRefusalDrain(
       const parent = owner.sqlite.prepare(`SELECT lifecycle_state AS lifecycle,
       health_state AS health, drain_state AS drain, cleanup_state AS cleanup
       FROM sandbox_runtime_records WHERE sandbox_runtime_id=? AND sandbox_binding_ref=?
-        AND runtime_target_id=? AND origin_physical_epoch=?`);
+        AND runtime_target_id=? AND origin_host_epoch_id=?`);
       const read = () =>
         parent.get(order.runtimeId, order.bindingRef, order.targetId, order.physicalEpoch) as
           | { lifecycle: string; health: string; drain: string; cleanup: string }
@@ -2418,6 +2422,19 @@ function applyNanoHostOwnerMutation(
                     proof.cleanupUnknownAt
                   )
                 : null;
+            // A covered attempt can settle without detaching its still-held physical placement.
+            // The covering placement writer remains the sole owner of that later mutation.
+            const covered =
+              close?.absence &&
+              classification.kind === 'transition' &&
+              readOriginalNanoHostPlacementForAttempt({ sqlite }, session, 'held')
+                ?.sandboxBindingRef === session.sandboxBindingRef &&
+              hasAppliedOriginalEpochFence(
+                core,
+                sqlite,
+                classification.target,
+                session.originPhysicalEpoch
+              );
             const value = applyNanoHostRecoveryMutation(
               sqlite,
               { ...classification, ...expected },
@@ -2428,19 +2445,20 @@ function applyNanoHostOwnerMutation(
                   close.operationId === closeResult?.operationId &&
                   close.sequence === closeResult.sequence &&
                   (!close.absence ||
+                    covered ||
                     !getWorkerStorageBindingForSandbox(
                       { sqlite },
                       {
                         sandboxBindingRef: session.sandboxBindingRef,
                       }
                     )),
-                readIdleDelete: (session) => readConsumedIdleDelete(core, session),
+                readIdleDelete: (session) => readConsumedIdleDelete(core, session, { sqlite }),
                 verifyWorkspaceCleanup: (proof, exactSession) =>
                   workspace !== undefined &&
                   matchesNanoHostCleanupInspection(workspace, proof, exactSession, 'completed'),
               }
             );
-            if (close?.absence)
+            if (close?.absence && !covered)
               removeNanoHostSandboxRuntimeByBinding({ sqlite }, session.sandboxBindingRef);
             return value;
           };
@@ -2557,6 +2575,7 @@ function applyNanoHostOwnerMutation(
                     throw new ControlProductPreconditionError();
                   }
                 }
+                let fencedUnactivated = false;
                 if (
                   !readyBindingProof &&
                   attempt.operationId !== null &&
@@ -2570,6 +2589,13 @@ function applyNanoHostOwnerMutation(
                     session,
                     input.target,
                     coordinates,
+                    () =>
+                      hasAppliedOriginalEpochFence(
+                        core,
+                        sqlite,
+                        input.target,
+                        session.originPhysicalEpoch
+                      ),
                     revokedBeforeSubmit ? 'revoked-before-submit' : 'current'
                   );
                   if (
@@ -2587,6 +2613,17 @@ function applyNanoHostOwnerMutation(
                         : input.classification.kind !== 'finish' ||
                           !coordinates.proof?.imageDecision
                       : input.classification.kind === 'image')
+                  )
+                    throw new ControlProductPreconditionError();
+                  fencedUnactivated =
+                    typeof occurrence === 'object' && occurrence.original.state !== 'intent';
+                  if (typeof occurrence === 'object' && !fencedUnactivated)
+                    throw new ControlProductPreconditionError();
+                  if (
+                    fencedUnactivated &&
+                    input.classification.kind !== 'finish' &&
+                    (input.classification.kind !== 'result' ||
+                      input.classification.result.kind !== 'fenced-absence')
                   )
                     throw new ControlProductPreconditionError();
                 }
@@ -2612,7 +2649,8 @@ function applyNanoHostOwnerMutation(
                     input.target,
                     input.observedAt,
                     readyBindingProof,
-                    revokedBeforeSubmit
+                    revokedBeforeSubmit,
+                    fencedUnactivated
                   ),
                 };
               })
@@ -2625,6 +2663,15 @@ function applyNanoHostOwnerMutation(
         kind: mutation.kind,
         value: applyControlWorkerStorageBinding({ sqlite }, mutation.input),
       };
+    case 'worker-storage-release':
+      return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
+        kind: mutation.kind,
+        value: applyControlWorkerStorageBinding(
+          { sqlite },
+          { kind: 'covering-release', original: mutation.input },
+          { coreDb }
+        ),
+      }));
     case 'worker-storage-purge':
       // The Scheduler census is rechecked on the pinned Core peer inside this deciding commit.
       return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
@@ -4316,9 +4363,32 @@ function flush(owner: OwnedDatabase): void {
                         }
                       );
                     }
+                    if (input.kind === 'idle-intent' && request.workspaceOwnerIdentity) {
+                      const workspaceId = input.package.workspaceId;
+                      return withCurrentPeerRead(
+                        workspaceDbPath(db.dataRoot, workspaceId),
+                        request.workspaceOwnerIdentity,
+                        (workspace) =>
+                          sqlite
+                            .transaction(() =>
+                              workspace
+                                .transaction(() =>
+                                  reserveCoreIdleCleanupInDb(
+                                    db,
+                                    input,
+                                    sqlite,
+                                    bindWorkspaceSqlite(workspace, db.dataRoot, workspaceId)
+                                  )
+                                )
+                                .deferred()
+                            )
+                            .deferred()
+                      );
+                    }
                     if (
                       request.input.kind === 'idle-intent' ||
-                      request.input.kind === 'sandbox-release-refusal'
+                      request.input.kind === 'sandbox-release-refusal' ||
+                      request.input.kind === 'image-abandon'
                     ) {
                       return sqlite
                         .transaction(() =>
@@ -4983,8 +5053,14 @@ function flush(owner: OwnedDatabase): void {
                     : releaseCoreNanoHostTerminalInDb(core, request.input, {
                         native,
                         workspace,
-                        verifyDrainAndRevocation: (lease) =>
-                          verifyNanoHostTerminalDrainAndRevocation(native, lease),
+                        verifyDrainAndRevocation: (lease, coveredByOriginalEpoch) =>
+                          verifyNanoHostTerminalDrainAndRevocation(
+                            native,
+                            lease,
+                            undefined,
+                            undefined,
+                            coveredByOriginalEpoch
+                          ),
                       })
               ),
             };

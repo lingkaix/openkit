@@ -13,7 +13,12 @@ import { SecurityTriggerStore } from '../security/trigger.js';
 import { createTestCoreDb } from '../test-support/store.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { SECURITY_CONTAINMENT_LIMITS } from './core-journal-codecs.js';
-import { SecurityTriggerRefusal } from './security-trigger-codecs.js';
+import {
+  SecurityAuditAssessmentSchema,
+  SecurityExpectedAlarmCountSchema,
+  SecurityStopAlarmRuleSchema,
+  SecurityTriggerRefusal,
+} from './security-trigger-codecs.js';
 import {
   applySecurityTriggerInDb,
   enqueueE12NoticeInDb,
@@ -23,6 +28,19 @@ import {
 import { SECURITY_TRIGGER_OWNER } from './security-trigger-port.js';
 
 const TABLES = SECURITY_TRIGGER_OWNER.requiredTables;
+const assessment = {
+  auditEventId: allocateEntityId('aud'),
+  createdAt: '2026-11-21T00:00:00.000Z',
+  enableGeneration: 1,
+  action: 'auth.token.issue',
+  actor: null,
+  targetUserId: null,
+  status: 'detected',
+  rule: 'R1',
+  notify: 'daily',
+  missingFields: [],
+  recipientCount: 1,
+};
 
 describe('security trigger service journal and off gate', () => {
   it('installs six tables, a command receipt, and an off seed', () => {
@@ -79,6 +97,81 @@ describe('security trigger service journal and off gate', () => {
     } finally {
       sqlite.close();
     }
+  });
+
+  it.each([
+    [
+      'stop alarm rule',
+      `INSERT INTO security_trigger_alarms
+       (id, enable_generation, rule, recipient_count, created_at)
+       VALUES ('alarm', 1, 'future-rule', 1, '2026-11-21T00:00:00.000Z') RETURNING rule AS value`,
+      (value: unknown) => SecurityStopAlarmRuleSchema.safeParse(value).success,
+      'R8',
+    ],
+    [
+      'audit assessment rule',
+      `INSERT INTO security_trigger_audit_assessments
+       (audit_event_id, source_rowid, created_at, enable_generation, action, outcome,
+        responsible_user_id, status, rule, notify, missing_fields_json, recipient_count)
+       VALUES ('event', 1, '2026-11-21T00:00:00.000Z', 1, 'auth.token.issue', 'succeeded',
+        'user', 'detected', 'future-rule', 'daily', '[]', 1) RETURNING rule AS value`,
+      (rule: unknown) => SecurityAuditAssessmentSchema.safeParse({ ...assessment, rule }).success,
+      assessment.rule,
+    ],
+    [
+      'expected alarm count',
+      'UPDATE security_trigger_state SET expected_alarm_count = 3 WHERE singleton = 1 RETURNING expected_alarm_count AS value',
+      (value: unknown) => SecurityExpectedAlarmCountSchema.safeParse(value).success,
+      2,
+    ],
+  ] as const)(
+    'leaves the %s policy to code rather than the retained SQL format',
+    (_policy, write, admits, supported) => {
+      const sqlite = new Database(':memory:');
+      try {
+        sqlite.pragma('foreign_keys = ON');
+        const baseline = new URL(
+          '../../drizzle/services/security-trigger/0000_baseline.sql',
+          import.meta.url
+        );
+        sqlite.exec(readFileSync(baseline, 'utf8'));
+        const stored = sqlite.prepare(write).get() as { value: unknown };
+        assert.equal(admits(stored.value), false);
+        assert.equal(admits(supported), true);
+        assert.throws(
+          () => sqlite.exec('UPDATE security_trigger_state SET expected_alarm_count = -1'),
+          { code: 'SQLITE_CONSTRAINT_CHECK' }
+        );
+        assert.throws(
+          () =>
+            sqlite.exec(`UPDATE security_trigger_state SET state = 'stopping',
+          enable_generation = 1, enabling_user_id = 'user', expected_alarm_count = 0`),
+          { code: 'SQLITE_CONSTRAINT_CHECK' }
+        );
+      } finally {
+        sqlite.close();
+      }
+    }
+  );
+
+  it('decodes only matching Security assessment rules and recipient counts', () => {
+    for (const [rule, recipientCount, accepted] of [
+      ['R1', 0, false],
+      ['R1', 1, true],
+      ['R1d', 0, false],
+      ['R1d', 1, true],
+      ['R1d', 2, false],
+      ['E12', 0, true],
+    ] as const) {
+      assert.equal(
+        SecurityAuditAssessmentSchema.safeParse({ ...assessment, rule, recipientCount }).success,
+        accepted
+      );
+    }
+    assert.equal(
+      SecurityAuditAssessmentSchema.safeParse({ ...assessment, unexpected: true }).success,
+      false
+    );
   });
 
   it('refuses while the trigger tables and the service file are absent', async () => {

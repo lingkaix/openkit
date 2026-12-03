@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it, vi } from 'vitest';
+import { testEntityId } from '../test-support/entity-ids.js';
 import type { ControlKernelStore } from './control-kernel-port.js';
 import {
   fenceNanoHostEpochBeforeSuccessor,
@@ -21,11 +22,12 @@ import type {
   NanoHostEpochReceipt,
   NanoHostStore,
 } from './nanohost-port.js';
+import { NanoHostWorkerRecoveryState } from './nanohost-recovery-native.js';
 import { type StorageResult, storageRequestId } from './storage-owner.js';
 
 const target = {
   runtimeTargetId: 'fixture-target',
-  physicalEpoch: 'b'.repeat(64),
+  physicalEpoch: testEntityId('hepoch', 'epoch-b'),
   holderReceiptIds: ['holder-a', 'holder-b'],
 };
 const generation = '8';
@@ -51,6 +53,58 @@ const receipt: NanoHostEpochReceipt = {
 };
 const committed = { state: 'ready', value: { state: 'settled', receipt } } as const;
 const absent = { state: 'ready', value: { state: 'absent' } } as const;
+
+it('decodes original typed cleanup epochs while retaining request digests and recovery clocks', () => {
+  const physicalEpoch = testEntityId('hepoch', 'original-cleanup-epoch');
+  const retained = {
+    version: 1,
+    sessionCompatibilityKey: null,
+    startupDeadline: '2026-07-05T00:00:30.000Z',
+    heartbeatTimeoutMs: 30_000,
+    heartbeatDeadline: '2026-07-05T00:01:00.000Z',
+    lastAcceptedHeartbeatAt: null,
+    lastWorkerSequence: null,
+    workerProcessKeyHash: null,
+    recoveryState: 'needs-evidence',
+    recoveryDeadline: '2026-07-05T00:02:00.000Z',
+    cleanupUnknownAt: '2026-07-05T00:00:10.000Z',
+    cleanupOccurrence: {
+      targetId: 'runtime-target-test',
+      identityId: 'identity-test',
+      deploymentId: testEntityId('dep', 'original-cleanup-deployment'),
+      connectionGeneration: 1,
+      physicalEpoch,
+      firstOperation: 'bridge.close',
+      firstRequestId: 'a'.repeat(64),
+      deleteRequestId: 'b'.repeat(64),
+    },
+    physicalCleanup: {
+      connectionGeneration: 1,
+      physicalEpoch,
+      observedAt: '2026-07-05T00:00:20.000Z',
+    },
+  };
+  // Exercise the retained consumer, not a second epoch decoder or a simulated release owner.
+  expect(NanoHostWorkerRecoveryState.parse(JSON.parse(JSON.stringify(retained)))).toEqual(retained);
+  for (const invalidEpoch of [
+    'a'.repeat(64),
+    testEntityId('host', 'wrong-cleanup-identity-kind'),
+    `${physicalEpoch}\n`,
+  ]) {
+    expect(
+      NanoHostWorkerRecoveryState.safeParse({
+        ...retained,
+        cleanupOccurrence: { ...retained.cleanupOccurrence, physicalEpoch: invalidEpoch },
+      }).success
+    ).toBe(false);
+    expect(
+      NanoHostWorkerRecoveryState.safeParse({
+        ...retained,
+        physicalCleanup: { ...retained.physicalCleanup, physicalEpoch: invalidEpoch },
+      }).success
+    ).toBe(false);
+  }
+});
 
 describe('NanoHost original epoch invalidation relay', () => {
   it('closes native readiness before Core reserves holders and reuses the staged intent', async () => {
@@ -351,7 +405,7 @@ describe('native no-Turn epoch fence', () => {
           const transition = original => transitionNanoHostRuntimeTarget(store, kernel, original);
           const makeReady = generation => ({
             ...allocation, kind: 'ready', connectionGeneration: generation, predecessorFenced: true,
-            ready: true, freshEmpty: true, physicalEpoch: 'e'.repeat(64),
+            ready: true, freshEmpty: true, physicalEpoch: workerData.successorPhysicalEpoch,
           });
           const reopen = () => {
             db.close();
@@ -575,6 +629,7 @@ describe('native no-Turn epoch fence', () => {
             placement,
             intent,
             receipt,
+            successorPhysicalEpoch: testEntityId('hepoch', 'epoch-e'),
             sqlite: require.resolve('better-sqlite3'),
             fenceModule: new URL(
               '../../dist/storage/nanohost-epoch-invalidation-native.js',

@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+import { WorkerStoragePlacementInputSchema } from './worker-storage-binding-records.js';
 
 /** Native identity projection; optional historical backend metadata is read after capture presence. */
 type NanoHostCaptureAnchorHint = Pick<
@@ -43,9 +44,9 @@ export function readNanoHostWorkspaceCaptureAnchors(
   const residents = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id,
       sandbox_binding_ref AS binding, runtime_target_id AS target,
-      origin_physical_epoch AS epoch, sandbox_compatibility_key AS compatibility
+      origin_host_epoch_id AS epoch, sandbox_compatibility_key AS compatibility
       FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
-        OR (runtime_target_id=? AND origin_physical_epoch=?)`)
+        OR (runtime_target_id=? AND origin_host_epoch_id=?)`)
     .all(
       sandboxBindingRef,
       original?.runtimeTargetId ?? null,
@@ -57,13 +58,15 @@ export function readNanoHostWorkspaceCaptureAnchors(
     epoch: string;
     compatibility: string;
   }>;
-  const resident = residents.find(
-    (row) =>
-      row.binding === sandboxBindingRef ||
-      (original &&
-        nanoHostSandboxId(row.compatibility) ===
-          nanoHostSandboxIdFromBackendSessionId(original.backendSessionId))
-  );
+  // An exact binding is authoritative; the attempt's compatibility correlation is not.
+  let resident = residents.find((row) => row.binding === sandboxBindingRef);
+  if (!resident && original) {
+    const sandboxId = nanoHostSandboxIdFromBackendSessionId(original.backendSessionId);
+    const matches = residents.filter((row) => nanoHostSandboxId(row.compatibility) === sandboxId);
+    if (matches.length > 1)
+      throw new Error('Workspace capture matches more than one compatible Sandbox.');
+    resident = matches[0];
+  }
   if (!resident && !original) return [];
   const target = resident?.target ?? original!.runtimeTargetId;
   const epoch = resident?.epoch ?? original!.originPhysicalEpoch;
@@ -92,7 +95,18 @@ export function readNanoHostWorkspaceCaptureAnchors(
   );
 }
 
-/** Derives the existing physical Sandbox identity from its reuse key. */
+/** Returns the Core correlation for a valid A4 key; invalid candidates grant no selection. */
+export function readNanoHostSandboxCorrelationId(sandboxCompatibilityKey: unknown): string | null {
+  const key =
+    WorkerStoragePlacementInputSchema.shape.projection.shape.sandboxCompatibilityKey.safeParse(
+      sandboxCompatibilityKey
+    );
+  return key.success ? `nh-${key.data.slice('sha256:'.length, 'sha256:'.length + 16)}` : null;
+}
+
+/** Derives the required Core correlation ID, not a provider address. */
 export function nanoHostSandboxId(sandboxCompatibilityKey: string): string {
-  return `nh-${sandboxCompatibilityKey.slice(0, 16)}`;
+  const sandboxId = readNanoHostSandboxCorrelationId(sandboxCompatibilityKey);
+  if (!sandboxId) throw new Error('NanoHost Sandbox compatibility key is invalid.');
+  return sandboxId;
 }

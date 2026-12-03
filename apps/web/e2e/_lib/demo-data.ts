@@ -7,6 +7,7 @@ import {
 } from '../../../../tests/support/demo-data.mjs';
 import type { CoreDb } from '../../../nanocore/dist/storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../../../nanocore/dist/storage/nanohost-transport-owner.js';
+import { testEntityId } from '../../../nanocore/dist/test-support/entity-ids.js';
 import { seedSimulatorInferenceConfig } from './simulator-inference.js';
 
 /**
@@ -135,6 +136,11 @@ export async function readFixtureNanoHost<Value>(
   });
 }
 
+/** Allocates one canonical fixture Epoch for each generation in an isolated root. */
+export function syntheticLocalSchedulerEpoch(dataRoot: string, generation: number): string {
+  return testEntityId('hepoch', `web-simulator:${dataRoot}:${generation}`);
+}
+
 /**
  * Installs the synthetic self-check scheduler RuntimeTarget on the admitted fixture owner.
  * Call after Core startup, which invalidates the previous physical generation.
@@ -171,11 +177,7 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
       targetId,
       freshEmpty: true,
       observedAt,
-      // A restarted simulator represents a new empty process after the old Epoch is fenced.
-      physicalEpoch:
-        connectionGeneration === 1
-          ? 'a'.repeat(64)
-          : connectionGeneration.toString(16).padStart(64, '0'),
+      physicalEpoch: syntheticLocalSchedulerEpoch(dataRoot, connectionGeneration),
       predecessorFenced: true,
       ready: true,
     });

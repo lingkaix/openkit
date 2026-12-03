@@ -668,15 +668,12 @@ function readWorkspaceBlockerFacts(
         );
     }
     for (const binding of native.storage)
-      add(
-        {
-          kind: 'worker-residency',
-          reason: 'cleanup-unproved',
-          reference: { storageRef: binding.storageRef },
-          actions: [{ operationId: 'administration.cleanup-read', input: {} }],
-        },
-        binding.currentThreadId ?? undefined
-      );
+      add({
+        kind: 'worker-residency',
+        reason: 'cleanup-unproved',
+        reference: { storageRef: binding.storageRef },
+        actions: [{ operationId: 'administration.cleanup-read', input: {} }],
+      });
     for (const row of native.bindings) {
       add(
         {

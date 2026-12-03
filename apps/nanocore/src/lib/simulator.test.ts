@@ -61,6 +61,7 @@ import {
 } from '../test-support/agent-environment.js';
 import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
 import { createDemoStore } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
   admitTestNativeEnvironmentForRoot,
@@ -119,7 +120,7 @@ async function configureNativeRuntimeTarget(coreDb: CoreDb): Promise<void> {
     identityId: 'identity_local',
     allocationAt: '2026-07-05T00:00:00.000Z',
     readyAt: '2026-07-05T00:00:01.000Z',
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: testEntityId('hepoch', 'epoch-a'),
   });
   // Confirmed image defaults of the default fixture Agent live in the same admitted NanoHost file.
   await admitTestNativeEnvironmentForRoot(coreDb, createTestAgentSetup().manifest);

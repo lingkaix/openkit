@@ -278,6 +278,7 @@ async function fixture(
     modelId,
     ...(targetWorkspaceId ? { targetWorkspaceId } : {}),
   };
+  const { modelId: logicalModelId, ...toolProposal } = proposed;
   const requests: OpenAICompatibleResponsesRequest[] = [];
   const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
   const executor = new SimulatedTurnExecutor({ coreDb, fileAdmission });
@@ -303,7 +304,7 @@ async function fixture(
                 type: 'function_call',
                 name: 'task_start',
                 call_id: 'semantic-task-proposal',
-                arguments: JSON.stringify(proposed),
+                arguments: JSON.stringify({ ...toolProposal, logicalModelId }),
               },
             ],
           }
@@ -722,7 +723,8 @@ describe('Assistant semantic Task handoff', () => {
       const task = tools.find((tool) => tool.name === 'task_start')!;
       expect(task.parameters.properties).toHaveProperty('input');
       expect(task.parameters.properties).toHaveProperty('agentId');
-      expect(task.parameters.properties).toHaveProperty('modelId');
+      expect(task.parameters.properties).toHaveProperty('logicalModelId');
+      expect(task.parameters.properties).not.toHaveProperty('modelId');
       for (const field of ['workspaceId', 'threadId', 'turnId', 'requestId', 'actorId'])
         expect(task.parameters.properties).not.toHaveProperty(field);
       expect([200, 202]).toContain(response.status);
