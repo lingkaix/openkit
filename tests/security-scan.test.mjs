@@ -13,7 +13,7 @@ const { kevIds, findingsFromOsvSource, newSevereFindings, runOsv, scanImage } = 
 const { scanLocks } = await import(
   pathToFileURL(join(process.cwd(), 'scripts/check-security.mjs')).href
 );
-const { assertReleaseFindingGate } = await import(
+const { assertReleaseFindingGate, releaseFindingRecord } = await import(
   pathToFileURL(join(process.cwd(), 'scripts/security-findings.mjs')).href
 );
 const pins = JSON.parse(readFileSync(join(process.cwd(), 'scripts/security-tools.json'), 'utf8'));
@@ -36,8 +36,10 @@ function source({
   fixed = false,
   summary = '',
   packagePurl = purl,
+  packageName = 'security-fixture',
   ecosystem = 'npm',
   version = '1.0.0',
+  versionsOnly = false,
 } = {}) {
   const vulnerability = {
     id,
@@ -45,20 +47,24 @@ function source({
     summary,
     affected: [
       {
-        package: { name: 'security-fixture', ecosystem, purl: packagePurl },
-        ranges: [
-          {
-            type: 'ECOSYSTEM',
-            events: [{ introduced: '0' }, ...(fixed ? [{ fixed: '2.0.0' }] : [])],
-          },
-        ],
+        package: { name: packageName, ecosystem, purl: packagePurl },
+        ...(versionsOnly
+          ? { versions: [version] }
+          : {
+              ranges: [
+                {
+                  type: 'ECOSYSTEM',
+                  events: [{ introduced: '0' }, ...(fixed ? [{ fixed: '2.0.0' }] : [])],
+                },
+              ],
+            }),
       },
     ],
   };
   return {
     packages: [
       {
-        package: { name: 'security-fixture', version, ecosystem, purl: packagePurl },
+        package: { name: packageName, version, ecosystem, purl: packagePurl },
         vulnerabilities: [vulnerability],
         groups: [{ ids: [id], aliases, ...(score == null ? {} : { max_severity: score }) }],
       },
@@ -108,6 +114,41 @@ test('native numeric severities project the Development Security class boundarie
       );
     }
   }
+});
+
+test('no-fix evidence must be open-ended, package-specific and cover every grouped advisory', () => {
+  const project = (observation) =>
+    findingsFromOsvSource(observation, { artifact, location, knownCves })[0].fixAvailable;
+  for (const modify of [
+    (affected) => {
+      affected.package.name = 'another-package';
+    },
+    (affected) => {
+      affected.package.ecosystem = 'Debian:12';
+    },
+    (affected) => {
+      affected.ranges[0].events.push({ last_affected: '1.0.0' });
+    },
+    (affected) => {
+      affected.ranges[0].events.push({ limit: '2.0.0' });
+    },
+  ]) {
+    const observation = source();
+    modify(observation.packages[0].vulnerabilities[0].affected[0]);
+    assert.equal(project(observation), undefined);
+  }
+
+  const grouped = source();
+  const entry = grouped.packages[0];
+  const id = 'GHSA-2345-6789-cfgj';
+  const addAdvisory = (options) => source({ id, ...options }).packages[0].vulnerabilities[0];
+  entry.groups[0].ids.push(id);
+  entry.vulnerabilities.push(addAdvisory({ versionsOnly: true }));
+  assert.equal(project(grouped), undefined);
+  entry.vulnerabilities[1] = addAdvisory({ fixed: true });
+  assert.equal(project(grouped), true);
+  entry.vulnerabilities[1] = addAdvisory({});
+  assert.equal(project(grouped), false);
 });
 
 test('only structured exploitation facts promote findings to K', () => {
@@ -348,7 +389,7 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port));
   }
 });
 
-test('image admission includes installed npm findings with exact bindings and fails closed', () => {
+test('image admission records only verified no-fix upstream findings without clearance', () => {
   const directory = mkdtempSync(join(tmpdir(), 'openkit-image-admission-'));
   try {
     const executable = join(directory, 'osv-scanner');
@@ -374,6 +415,104 @@ if (process.argv[2] === '--version') {
     const npmPath = '/usr/local/lib/node_modules/security-fixture/package.json';
     const os = { source: { type: 'os', path: '/var/lib/dpkg/status' }, packages: [] };
     for (const platform of ['linux/amd64', 'linux/arm64']) {
+      const context = {
+        image: `registry.example/synthetic@${artifact}`,
+        platform,
+        knownCves,
+        cwd: directory,
+        config,
+        env: { PATH: directory, OBSERVATION: observation, OBSERVED_ARGS: argsFile },
+      };
+      const debian = {
+        packagePurl: 'pkg:deb/debian/security-fixture@1.2.3-1?distro=debian-12',
+        ecosystem: 'Debian:12',
+        version: '1.2.3-1',
+        score: '9.8',
+      };
+      const scan = (...results) => {
+        writeFileSync(observation, JSON.stringify({ results }));
+        return scanImage(context);
+      };
+      for (const aliases of [[], [cve]]) {
+        const fixture = { ...debian, aliases };
+        const [upstream] = scan({ ...source(fixture), source: os.source });
+        const gate = {
+          findings: [upstream],
+          now: Date.now(),
+          onClear: () => assert.fail('An upstream observation must not count as clearance'),
+        };
+        assert.deepEqual(assertReleaseFindingGate(gate), []);
+        const record = releaseFindingRecord(gate);
+        assert.match(record, /Present K\/C advisory ids .*: none/u);
+        assert.match(record, /Recorded upstream advisory ids \(no fix reported; not clearance\)/u);
+        for (const id of upstream.advisoryIds) assert.ok(record.includes(JSON.stringify(id)));
+
+        const open = [{ introduced: '0' }];
+        const fixed = [{ introduced: '0' }, { fixed: '3.135' }];
+        const bounded = [{ introduced: '0' }, { last_affected: '3.134' }];
+        const later = [{ introduced: '3.150' }];
+        const cases = [
+          { name: 'versions only' },
+          { name: 'enumerated installed version plus later introduction', ranges: [later] },
+          { name: 'open from zero', ranges: [open], expectedFix: false },
+          { name: 'fixed range', ranges: [fixed], expectedFix: true },
+          { name: 'last affected range', ranges: [bounded] },
+          { name: 'two ranges, one fixed', ranges: [open, fixed], expectedFix: true },
+          { name: 'open from zero plus a last-affected range', ranges: [open, bounded] },
+          { name: 'intervening unaffected version', ranges: [bounded, later], gap: true },
+        ];
+        for (const { name, ranges, expectedFix, gap } of cases) {
+          const version = gap ? '3.135' : '3.134';
+          const report = {
+            ...source({
+              ...fixture,
+              packageName: 'adduser',
+              packagePurl: `pkg:deb/debian/adduser@${version}?arch=all&distro=bookworm`,
+              version,
+              versionsOnly: true,
+            }),
+            source: os.source,
+          };
+          const [entry] = report.packages;
+          const [affected] = entry.vulnerabilities[0].affected;
+          if (gap) {
+            affected.versions = ['3.134'];
+            // The native scanner inventories an unaffected version without a match.
+            const inventory = { ...entry, vulnerabilities: [], groups: [] };
+            assert.deepEqual(scan({ ...report, packages: [inventory] }), []);
+            // An injected match for this gap must still not get record-only.
+          }
+          if (ranges) affected.ranges = ranges.map((events) => ({ type: 'ECOSYSTEM', events }));
+          const [finding] = scan(report);
+          const cls = aliases.length ? 'K' : 'C';
+          const label = `${platform} ${cls}: ${name}`;
+          assert.equal(finding.class, cls, label);
+          assert.equal(finding.upstream, true, label);
+          const decision = { ...gate, findings: [finding] };
+          if (expectedFix === false) {
+            assert.deepEqual(assertReleaseFindingGate(decision), [], label);
+            assert.match(releaseFindingRecord(decision), /Recorded upstream advisory ids/u, label);
+          } else {
+            assert.throws(() => assertReleaseFindingGate(decision), /gate refused/u, label);
+          }
+          assert.equal(finding.fixAvailable, expectedFix, label);
+        }
+
+        for (const findings of [
+          scan({ ...source({ ...fixture, fixed: true }), source: os.source }),
+          [{ ...upstream, fixAvailable: undefined }],
+          scan(os, { ...source(fixture), source: { type: 'artifact', path: npmPath } }),
+          scan(os, { ...source(fixture), source: { type: 'os', path: npmPath } }),
+          scan({ ...source({ score: '9.8', aliases }), source: os.source }),
+          scan(
+            { ...source(fixture), source: os.source },
+            { ...source({ score: '9.8', aliases }), source: { type: 'unknown', path: npmPath } }
+          ),
+          normalize(fixture),
+        ]) {
+          assert.throws(() => assertReleaseFindingGate({ ...gate, findings }), /gate refused/u);
+        }
+      }
       for (const options of [
         { score: '9.8', fixed: true },
         { aliases: [cve], fixed: true },
@@ -381,16 +520,7 @@ if (process.argv[2] === '--version') {
         const report = {
           results: [os, { ...source(options), source: { type: 'unknown', path: npmPath } }],
         };
-        writeFileSync(observation, JSON.stringify(report));
-        const context = {
-          image: `registry.example/synthetic@${artifact}`,
-          platform,
-          knownCves,
-          cwd: directory,
-          config,
-          env: { PATH: directory, OBSERVATION: observation, OBSERVED_ARGS: argsFile },
-        };
-        const findings = scanImage(context);
+        const findings = scan(...report.results);
         const args = JSON.parse(readFileSync(argsFile, 'utf8'));
         assert.equal(args[args.indexOf('--x-plugins') + 1], 'javascript/packagejson');
         assert.ok(args.includes('--all-packages'));
