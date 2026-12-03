@@ -56,6 +56,7 @@ export function Inspector({
   usage = null,
   fallback = null,
   presentation = null,
+  skillSupply = undefined,
   runActivity,
   workspaceId = null,
   threadId = null,
@@ -65,6 +66,11 @@ export function Inspector({
   fallback?: TimelineRunEntry['fallback'];
   /** Server owner error for this run. Absent reads render nothing here. */
   presentation?: TurnErrorPresentation | null;
+  /**
+   * Exact Skill supply read from this run's admitted AEP snapshot. Undefined means no exact
+   * snapshot detail is available; null means the read did not carry a valid supply shape.
+   */
+  skillSupply?: readonly { id: string; digest: string; selectionSource: string | null }[] | null;
   items: readonly ThreadItem[];
   activity?: ReportedActivity | null;
   /**
@@ -145,6 +151,31 @@ export function Inspector({
         />
       ) : null}
       {presentation ? <OwnerRunError presentation={presentation} /> : null}
+      {skillSupply !== undefined ? (
+        <section className="mt-3" aria-label={timelineCopy.skillsSupplied}>
+          <h3 className="text-xs font-bold text-fg">{timelineCopy.skillsSupplied}</h3>
+          <p className="mt-1 text-xs text-fg-muted">{timelineCopy.skillsSupplyExact}</p>
+          {skillSupply === null ? (
+            <p className="mt-2 text-xs text-fg-muted">{timelineCopy.skillLineageUnavailable}</p>
+          ) : skillSupply.length === 0 ? (
+            <p className="mt-2 text-xs text-fg-muted">{timelineCopy.noSkillsSupplied}</p>
+          ) : (
+            <ul className="mt-2 flex flex-col gap-2">
+              {skillSupply.map((skill) => (
+                <li key={`${skill.id}:${skill.digest}`}>
+                  <p className="break-all text-sm text-fg">{skill.id}</p>
+                  <p className="break-all text-xs text-fg-muted">{skill.digest}</p>
+                  <p className="text-xs text-fg-muted">
+                    {skill.selectionSource
+                      ? `${timelineCopy.selectionSourcePrefix}${skill.selectionSource}`
+                      : timelineCopy.selectionSourceNotRecorded}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      ) : null}
       <section className="mt-3" aria-label={timelineCopy.identifiersHeading}>
         <h3 className="text-xs font-bold text-fg">{timelineCopy.identifiersHeading}</h3>
         <p className="mt-1 break-all text-xs text-fg-muted">{turnId}</p>

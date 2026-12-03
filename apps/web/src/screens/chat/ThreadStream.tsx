@@ -28,6 +28,7 @@ import {
   toastQueue,
 } from '../../primitives';
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
+import { useAepSnapshotDetail, useAepSnapshots } from '../settings/data';
 import { openHrefForRow } from '../workspace/data';
 import {
   type ThreadItem,
@@ -512,6 +513,13 @@ export function ThreadStream({
   }
   const [followRequest, setFollowRequest] = useState(0);
   const [inspectedTurnId, setInspectedTurnId] = useState<string | null>(null);
+  const activeInspectId = phone ? phoneInspectId : inspectedTurnId;
+  const aepSnapshots = useAepSnapshots(workspaceId, Boolean(workspaceId && activeInspectId));
+  const inspectedSnapshotId = activeInspectId
+    ? (aepSnapshots.data?.find((snapshot) => snapshot.turnId === activeInspectId)?.snapshotId ??
+      null)
+    : null;
+  const inspectedSnapshot = useAepSnapshotDetail(workspaceId, inspectedSnapshotId);
   const inspectButtonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const [portalNode, setPortalNode] = useState<HTMLElement | null>(null);
@@ -1715,7 +1723,6 @@ export function ThreadStream({
     inspectButtonRef.current?.focus();
   }
 
-  const activeInspectId = phone ? phoneInspectId : inspectedTurnId;
   const inspectedItems = feedItems.filter((item) => item.turnId === activeInspectId);
   const inspectedActivity = activeInspectId ? activityByTurn.get(activeInspectId) : undefined;
   const inspectedEntry = activeInspectId ? entryByTurn.get(activeInspectId) : undefined;
@@ -1742,6 +1749,7 @@ export function ThreadStream({
       usage={inspectedRun?.usage}
       fallback={inspectedRun?.fallback}
       presentation={inspectedTurn?.error?.presentation ?? inspectedRun?.error?.presentation ?? null}
+      skillSupply={inspectedSnapshot.data?.skills}
     />
   ) : null;
   const stepSource =

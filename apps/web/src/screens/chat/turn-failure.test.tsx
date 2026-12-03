@@ -387,6 +387,104 @@ describe('task runtime activity', () => {
   );
 });
 
+describe('inspected Turn Skill supply', () => {
+  const workspaceId = workspaceIdForOwner(THREAD.owner);
+  const skillDigest = `sha256:${'b'.repeat(64)}`;
+  const otherDigest = `sha256:${'c'.repeat(64)}`;
+  const baseSnapshot = {
+    workspaceId,
+    threadId: THREAD.id,
+    agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+    agentId: 'agent_codex',
+    packageId: 'aepkg_test',
+    runtimeKind: 'opencode',
+    backendKind: 'openshell',
+    contentDigest: `sha256:${'d'.repeat(64)}`,
+    createdAt: '2026-09-16T05:20:00.000Z',
+  };
+  const otherSnapshot = {
+    ...baseSnapshot,
+    snapshotId: 'aepsnap_other_turn',
+    turnId: 'tu_00000000-0000-780c-a2d1-635989a81c43',
+    snapshot: {
+      supply: {
+        skills: [
+          {
+            id: 'other-turn-skill',
+            integrity: { sha256: otherDigest },
+            selectionSource: 'current',
+          },
+        ],
+      },
+    },
+  };
+  const matchingSnapshot = {
+    ...baseSnapshot,
+    snapshotId: 'aepsnap_matching_turn',
+    turnId: FAILED_DASHBOARD_TURN.id,
+    snapshot: {
+      supply: {
+        skills: [
+          {
+            id: 'openkit-ops',
+            integrity: { sha256: skillDigest },
+            selectionSource: 'pin',
+            target: '/private/worker/path',
+          },
+        ],
+      },
+    },
+  };
+
+  it('shows the Skills supplied by the exact inspected Turn environment snapshot', async () => {
+    const user = userEvent.setup();
+    const list = vi.fn().mockResolvedValue({ items: [otherSnapshot, matchingSnapshot] });
+    const read = vi.fn().mockResolvedValue(matchingSnapshot);
+    const catalogRead = vi.fn();
+    renderTask(
+      makeClient({
+        'environment.snapshot-list': list,
+        'environment.snapshot-read': read,
+        'catalog.read': catalogRead,
+      })
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    const supply = await within(inspector).findByRole('region', { name: 'Skills supplied' });
+
+    expect(within(supply).getByText('openkit-ops')).toBeInTheDocument();
+    expect(within(supply).getByText(skillDigest)).toBeInTheDocument();
+    expect(within(supply).getByText('Selection source: pin')).toBeInTheDocument();
+    expect(within(supply).queryByText('other-turn-skill')).not.toBeInTheDocument();
+    expect(within(supply).queryByText(/rules/i)).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('/private/worker/path');
+    expect(list).toHaveBeenCalledWith({ workspaceId });
+    expect(read).toHaveBeenCalledWith({ workspaceId, snapshotId: 'aepsnap_matching_turn' });
+    expect(catalogRead).not.toHaveBeenCalled();
+  });
+
+  it('shows no Skill supply section when the inspected Turn has no snapshot', async () => {
+    const user = userEvent.setup();
+    const list = vi.fn().mockResolvedValue({ items: [otherSnapshot] });
+    const read = vi.fn();
+    renderTask(
+      makeClient({
+        'environment.snapshot-list': list,
+        'environment.snapshot-read': read,
+      })
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await waitFor(() => expect(list).toHaveBeenCalledWith({ workspaceId }));
+
+    expect(within(inspector).queryByRole('region', { name: 'Skills supplied' })).toBeNull();
+    expect(within(inspector).queryByText('other-turn-skill')).not.toBeInTheDocument();
+    expect(read).not.toHaveBeenCalled();
+  });
+});
+
 describe('task turn failure (dashboard reload)', () => {
   it('shows the dashboard failed Turn error on a fresh Task route without retrying', async () => {
     const client = renderTask(makeClient());
