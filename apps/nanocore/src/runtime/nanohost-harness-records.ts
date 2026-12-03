@@ -3083,6 +3083,64 @@ function requireConsumedHarnessResult(
   return consumption;
 }
 
+/** Identifies the retained unknown command; only the covering owner can use this for closeout. */
+export function readNanoHostUnknownJournalCommand(
+  owner: NanoHostHarnessDb,
+  lease: NanoHostRecoveryLease,
+  sandboxRuntimeId: string
+) {
+  const { grant, attempt } = lease;
+  const original = readNanoHostWorkerLease(owner, grant, attempt);
+  if (!original) return null;
+  const harness = requireHarness(owner, original.binding.harnessInstanceId);
+  const operation = harness.operation;
+  const operationId = harness.operation_id;
+  const sequence = harness.operation_sequence;
+  if (
+    harness.sandbox_runtime_id !== sandboxRuntimeId ||
+    harness.operation_state !== 'unknown' ||
+    (operation !== 'turn.interrupt' &&
+      operation !== 'turn.steer' &&
+      operation !== 'session.close' &&
+      operation !== 'turn.start') ||
+    !operationId ||
+    sequence === null ||
+    (operation === 'turn.start'
+      ? attempt.disposition !== 'unknown' ||
+        operationId !== original.binding.harnessOperationId ||
+        sequence !== original.binding.harnessSequence
+      : sequence <= original.binding.harnessSequence) ||
+    !harness.command_body_json ||
+    sha256Hex(harness.command_body_json) !== harness.command_fingerprint
+  )
+    return null;
+  const command = requireHarnessOperationBody(operation, readJsonObject(harness.command_body_json));
+  if (
+    operationId !== harnessOperationId(harness, operation, sequence, command) ||
+    command.agentSessionId !== attempt.agentSessionId ||
+    !owner.sqlite
+      .prepare(`SELECT 1 FROM agent_session_runtime_bindings
+      WHERE schema_version=1 AND agent_session_runtime_binding_id=? AND harness_instance_id=?
+        AND agent_session_id=? AND workspace_id=? AND thread_id=?`)
+      .get(
+        command.agentSessionRuntimeBindingId,
+        harness.harness_instance_id,
+        attempt.agentSessionId,
+        attempt.workspaceId,
+        attempt.threadId
+      ) ||
+    (operation !== 'session.close' &&
+      (command.turnId !== attempt.turnId || command.leaseId !== attempt.attemptId)) ||
+    ((operation === 'turn.steer' || operation === 'turn.start') &&
+      (command.workspaceId !== attempt.workspaceId ||
+        command.threadId !== attempt.threadId ||
+        command.packageSnapshotId !== attempt.inputRef)) ||
+    (operation === 'turn.start' && command.deadline !== attempt.deadline)
+  )
+    return null;
+  return { operation, operationId, sequence, bindingRef: harness.harness_binding_ref };
+}
+
 /**
  * Reads the original Turn's close from its retained Harness slot and Workspace invocation.
  * A consumed local result covers only its binding. A later fenced observation covers the old Sandbox.

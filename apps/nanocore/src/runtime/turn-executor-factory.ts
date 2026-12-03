@@ -55,6 +55,7 @@ import { OperationError, TurnStartValidationError } from '../operation-error.js'
 import {
   matchConsumedNanoHostDelete,
   readNanoHostReadyBindingCleanup,
+  readNanoHostUnknownJournalCommand,
   readOriginalNanoHostDeleteAddress,
   readOriginalNanoHostPlacementForAttempt,
 } from '../runtime/nanohost-harness-records.js';
@@ -165,6 +166,7 @@ import {
   createExecutionStepJournalReader,
   decodeExecutionJournalIntent,
   decodeExecutionJournalInvocation,
+  decodeExecutionJournalSpan,
   type ExecutionCandidate,
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
@@ -172,6 +174,7 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
+  WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
 import { ExecutionReconciler, type IdleCleanupSelection } from './execution-reconciler.js';
 import type {
@@ -3825,7 +3828,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       later ? { attemptId, sandboxBindingRef, sandboxRuntimeId, originPhysicalEpoch } : undefined,
       join
     );
-    this.readNanoHost((native) => {
+    const retiredCommand = this.readNanoHost((native) => {
       const covered = requireCorePlacementWriterAbsence(
         this.coreDb,
         native,
@@ -3838,8 +3841,135 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         getWorkerStorageBindingForSandbox(native, { sandboxBindingRef })
       )
         throw new NanoHostCleanupFencePendingError();
+      if (covered.absence !== 'epoch') return null;
+      const original = readRetainedNanoHostSubmission(this.coreDb, attemptId);
+      const fence = readAppliedOriginalEpochFenceRef(
+        this.coreDb,
+        native.sqlite,
+        covered.target,
+        originPhysicalEpoch
+      );
+      if (
+        !original ||
+        original.lease.attempt.phase !== 'closing' ||
+        !fence ||
+        original.lease.attempt.fenceRef !== fence
+      )
+        return null;
+      const command = readNanoHostUnknownJournalCommand(native, original.lease, sandboxRuntimeId);
+      return command && { ...original, command };
     });
+    if (retiredCommand) await this.endFencedHarnessWait(retiredCommand);
     return completion;
+  }
+
+  /** Ends only the Workspace pair joined to an exact unknown command on the covered predecessor. */
+  private async endFencedHarnessWait({
+    lease: { attempt },
+    requestId,
+    command,
+  }: NonNullable<ReturnType<typeof readRetainedNanoHostSubmission>> & {
+    command: NonNullable<ReturnType<typeof readNanoHostUnknownJournalCommand>>;
+  }): Promise<void> {
+    const workspace = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
+    try {
+      const [executionId, duplicate] = workspace.sqlite
+        .prepare(
+          `SELECT id FROM control_executions WHERE work_id=? AND definition_version=? LIMIT 2`
+        )
+        .pluck()
+        .all(attempt.turnId, WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION) as string[];
+      if (duplicate) throw new NanoHostCleanupFencePendingError();
+      if (!executionId) return;
+      const execution = {
+        owner: { kind: 'workspace' as const, workspaceId: attempt.workspaceId },
+        executionId,
+      };
+      const [stepId, extra] = workspace.sqlite
+        .prepare(`SELECT step_id FROM control_execution_steps WHERE execution_id=?
+        AND json_extract(control_json,'$.attemptId')=? AND json_extract(control_json,'$.operationId')=?
+        AND json_extract(control_json,'$.kind')<>'consume-receipt' LIMIT 2`)
+        .pluck()
+        .all(executionId, attempt.attemptId, command.operationId) as string[];
+      if (extra) throw new NanoHostCleanupFencePendingError();
+      if (!stepId) return;
+      const child = readExecutionJournalInvocation(workspace, { execution, stepId });
+      if (child.state !== 'intent' && child.state !== 'unknown') return;
+      if (!child.parent || !isDeepStrictEqual(child.parent.ref.execution, execution))
+        throw new NanoHostCleanupFencePendingError();
+      const wait = readExecutionJournalInvocation(workspace, child.parent.ref);
+      const kind =
+        command.operation === 'turn.interrupt'
+          ? 'cancel'
+          : command.operation === 'turn.steer'
+            ? 'deliver-steer'
+            : command.operation === 'turn.start'
+              ? 'deliver-start'
+              : 'inspect-cleanup';
+      const actor = requireSchedulerExecutionAttemptAdmissionContext(
+        this.coreDb,
+        attempt.attemptId
+      ).triggerActor;
+      const root = readExecutionJournalRoot(workspace, execution);
+      const matches = (step: ExecutionInvocation) =>
+        step.control.kind === kind &&
+        step.control.attemptId === attempt.attemptId &&
+        step.control.workId === attempt.turnId &&
+        isDeepStrictEqual(step.control.actor, actor) &&
+        isDeepStrictEqual(step.control.authorityRefs, [
+          attempt.turnId,
+          attempt.agentSessionId,
+          attempt.attemptId,
+        ]) &&
+        isDeepStrictEqual(step.control.inputRefs, [attempt.turnId, attempt.inputRef]) &&
+        step.control.fingerprint ===
+          commandInputHash({ execution: root.fingerprint, kind, carriage: step.carriage }) &&
+        step.carriage.bindingRef === command.bindingRef;
+      if (
+        !matches(child) ||
+        child.carriage.operation !== command.operation ||
+        child.carriage.requestId !== command.operationId ||
+        child.carriage.sequence !== command.sequence ||
+        !matches(wait) ||
+        wait.parent !== null ||
+        wait.control.operationId !== null ||
+        wait.carriage.operation !== `worker.${command.operation}.wait` ||
+        wait.carriage.requestId !== (requestId ?? attempt.turnId) ||
+        wait.carriage.sequence !== null ||
+        child.parent.deadlineUnixNano !== wait.control.deadlineUnixNano
+      )
+        throw new NanoHostCleanupFencePendingError();
+      const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
+      // Settle the child first. Its retained unknown row still pins the wait after an interrupted ACK.
+      for (const step of [child, wait]) {
+        if (step.state !== 'intent') continue;
+        const current = readExecutionJournalRoot(workspace, execution);
+        const spanJson = workspace.sqlite
+          .prepare(
+            'SELECT span_json FROM control_execution_steps WHERE execution_id=? AND step_id=?'
+          )
+          .pluck()
+          .get(executionId, step.ref.stepId) as string;
+        const span = decodeExecutionJournalSpan(JSON.parse(spanJson));
+        const now = BigInt(Date.now()) * 1_000_000n;
+        await store.settleWorkspaceExecutionJournalStep(attempt.workspaceId, {
+          ref: step.ref,
+          expectedExecutionRevision: current.revision,
+          state: 'unknown',
+          outputRefs: [],
+          span: {
+            ...span,
+            endTimeUnixNano: now < span.startTimeUnixNano ? span.startTimeUnixNano : now,
+            status: { code: 'ERROR' },
+          },
+          nextPhase: current.phase,
+          terminalCause: current.terminalCause,
+          exclusionRefs: current.exclusionRefs,
+        });
+      }
+    } finally {
+      workspace.sqlite.close();
+    }
   }
 
   /** Completes Core handoff after known physical deletion; a failed transfer retains and fences its rows. */
