@@ -379,6 +379,20 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
         ))
       : undefined;
 
+  const composerDisabledReason = disconnected
+    ? 'OpenKit needs a connection.'
+    : submission?.status === 'error' &&
+        classifySendFailure(submission.error) === 'kept' &&
+        (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
+      ? timelineCopy.keepDraft
+      : targets.isError
+        ? "Couldn't load conversation agents."
+        : candidateUnavailable
+          ? 'The selected candidate is unavailable or has changed.'
+          : hasCandidateInput && !unfinishedSubmission && candidate.isFetching
+            ? 'Checking the selected candidate.'
+            : undefined;
+
   async function submitConversation(draft: ComposerDraft) {
     const result = send.mutateAsync({ workspaceId: workspaceId ?? '', threadId, draft });
     navigate(location.pathname, { replace: true, state: { submissionRequestId: draft.requestId } });
@@ -688,6 +702,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     })
                   }
                   onFollowUp={focusComposerMessage}
+                  followUpUnavailableReason={composerDisabledReason}
                   sheets={sheets}
                   updatesHost={updatesHost}
                   chromeHost={chromeHost}
@@ -819,21 +834,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   }))}
                   variant={mode === 'chat' ? 'assistant' : undefined}
                   workerEnvironments={workerEnvironments}
-                  disabledReason={
-                    disconnected
-                      ? 'OpenKit needs a connection.'
-                      : submission?.status === 'error' &&
-                          classifySendFailure(submission.error) === 'kept' &&
-                          (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
-                        ? timelineCopy.keepDraft
-                        : targets.isError
-                          ? "Couldn't load conversation agents."
-                          : candidateUnavailable
-                            ? 'The selected candidate is unavailable or has changed.'
-                            : hasCandidateInput && !unfinishedSubmission && candidate.isFetching
-                              ? 'Checking the selected candidate.'
-                              : undefined
-                  }
+                  disabledReason={composerDisabledReason}
                   voice={composerVoice({
                     client,
                     workspaceId,

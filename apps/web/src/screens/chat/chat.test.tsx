@@ -6551,6 +6551,41 @@ describe('conversation artifact inspection', () => {
     );
   });
 
+  it('uses the composer unavailable reason for follow-up and restores the action on reconnect', async () => {
+    const user = userEvent.setup();
+    const meta = vi.fn().mockRejectedValue(new Error('down'));
+    renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      makeClient({
+        meta,
+        'thread.items': vi.fn().mockResolvedValue({ items: [reference], nextCursor: null }),
+      }),
+      undefined,
+      { threadActivity: 'task' }
+    );
+    await screen.findByText(reference.title);
+    const message = screen.getByRole('textbox', { name: 'Message' });
+    await waitFor(() => expect(message).toBeDisabled(), { timeout: 3000 });
+    const followUp = screen.getByRole('button', { name: 'Follow up' });
+    expect(followUp).toBeDisabled();
+    const reasonId = followUp.getAttribute('aria-describedby');
+    expect(reasonId).toBeTruthy();
+    expect(document.getElementById(reasonId as string)).toHaveTextContent(
+      'OpenKit needs a connection.'
+    );
+    expect(screen.getByRole('link', { name: 'Open version 1' })).toBeInTheDocument();
+    await user.click(followUp);
+    expect(message).not.toHaveFocus();
+
+    meta.mockResolvedValue({});
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(message).toBeEnabled(), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Follow up' })).toBeEnabled());
+    expect(screen.queryByText('OpenKit needs a connection.')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Follow up' }));
+    expect(message).toHaveFocus();
+  });
+
   it('makes recorded workspace paths and patch readable without treating the snapshot as a current decision', async () => {
     const user = userEvent.setup();
     const body = JSON.stringify({

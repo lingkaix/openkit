@@ -40,12 +40,16 @@ function exactArtifactHref(
 export function ArtifactReference({
   item,
   onFollowUp,
+  followUpUnavailableReason,
 }: {
   item: ArtifactReferenceItem;
   /** Focus the owning Thread's existing Composer for a text follow-up. */
   onFollowUp?: () => void;
+  /** Current reason the owning Composer cannot accept input. */
+  followUpUnavailableReason?: string;
 }) {
   const itemWorkspaceId = item.owner.kind === 'workspace' ? item.owner.workspaceId : null;
+  const followUpReasonId = `follow-up-unavailable-${item.id}`;
   return (
     <ItemCard
       kind="neutral"
@@ -79,9 +83,25 @@ export function ArtifactReference({
             </Dialog>
           </Modal>
           {onFollowUp ? (
-            <ActionButton size="sm" isQuiet onPress={onFollowUp}>
-              Follow up
-            </ActionButton>
+            <>
+              <ActionButton
+                size="sm"
+                isQuiet
+                isDisabled={Boolean(followUpUnavailableReason)}
+                aria-describedby={followUpUnavailableReason ? followUpReasonId : undefined}
+                onPress={onFollowUp}
+              >
+                Follow up
+              </ActionButton>
+              {followUpUnavailableReason ? (
+                <span
+                  id={followUpReasonId}
+                  className="inline-flex items-center text-xs text-fg-muted"
+                >
+                  {followUpUnavailableReason}
+                </span>
+              ) : null}
+            </>
           ) : null}
         </>
       }

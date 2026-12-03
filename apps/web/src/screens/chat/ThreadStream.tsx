@@ -356,6 +356,8 @@ export interface ThreadStreamProps {
   readOnly?: boolean;
   /** Focus the owning screen's existing Composer for a text follow-up. */
   onFollowUp?: () => void;
+  /** Current reason the owning screen's Composer cannot accept input. */
+  followUpUnavailableReason?: string;
   /** Empty-state title when the thread has no items yet. */
   emptyTitle?: string;
   /** Exact retained Turn selected by a link; lookup never starts or repairs work. */
@@ -423,6 +425,7 @@ export function ThreadStream({
   threadId,
   readOnly,
   onFollowUp,
+  followUpUnavailableReason,
   emptyTitle,
   focusTurnId,
   panelHost,
@@ -1705,6 +1708,7 @@ export function ThreadStream({
         }}
         emphasizePrimary={emphasized.has(item.id)}
         onFollowUp={onFollowUp}
+        followUpUnavailableReason={followUpUnavailableReason}
       />
     );
   }

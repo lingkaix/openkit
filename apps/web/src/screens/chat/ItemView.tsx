@@ -160,6 +160,8 @@ export interface ItemViewProps {
   holdReason?: string;
   /** Focus the existing Composer for a text follow-up to a saved output. */
   onFollowUp?: () => void;
+  /** Current reason the existing Composer cannot accept input. */
+  followUpUnavailableReason?: string;
 }
 
 /** Properties for one protocol user-input request's bounded inline form. */
@@ -391,6 +393,7 @@ export function ItemView({
   pendingDecision,
   holdReason,
   onFollowUp,
+  followUpUnavailableReason,
 }: ItemViewProps) {
   const bodyRef = useDisplayedMessageBody(item.id);
   const withholdReceipt = (text: string) => outputExceedsInlineOutputCap(utf8ByteLength(text));
@@ -501,6 +504,7 @@ export function ItemView({
           key={`${item.owner.kind === 'workspace' ? item.owner.workspaceId : 'server'}:${item.id}`}
           item={item}
           onFollowUp={onFollowUp}
+          followUpUnavailableReason={followUpUnavailableReason}
         />
       );
 
