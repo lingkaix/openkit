@@ -24266,7 +24266,7 @@ describe('createConfiguredTurnExecutor', () => {
               expect(refusal?.reason).toMatchObject({
                 code: 'recovery_required',
                 status: 409,
-                message: 'The AgentSession runtime binding changed after scheduler dispatch.',
+                message: 'AgentSession continuity preparation failed after scheduler dispatch.',
                 cause: { message: 'The retained record could not be read.' },
               });
             }
