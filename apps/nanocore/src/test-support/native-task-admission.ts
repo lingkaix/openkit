@@ -74,6 +74,8 @@ export async function createNativeTaskAdmissionFixture(
     hostReportsReadiness?: true;
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
+    /** Overrides `session.inspect` `childState` for rows modeling a live resident proof. */
+    terminalInspectChildState?: 'absent' | 'running';
     /** Delegates only interrupt refusal to the receiving Harness under test. */
     interruptRefusal?: (
       command: harnessOwner.NanoHostHarnessCommand
@@ -655,8 +657,11 @@ export async function createNativeTaskAdmissionFixture(
                 ['open', 'completed'],
                 binding.state,
                 {
+                  // Stock reply: packages/worker-shim/src/harness.ts:540-560,906-933;
+                  // Codex guard: packages/worker-shim/src/adapters/codex.ts:620-632,654-677
+                  // (ready requires a live running child; callers pass terminalInspectChildState: 'running').
                   state: options.requireTerminalSessionClose?.() ? 'failed' : 'open',
-                  childState: 'absent',
+                  childState: options.terminalInspectChildState ?? 'absent',
                   cleanupState: 'clean',
                   ...ready,
                 },

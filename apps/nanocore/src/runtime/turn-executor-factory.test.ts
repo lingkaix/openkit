@@ -13768,7 +13768,15 @@ describe('createConfiguredTurnExecutor', () => {
     });
     const options = {
       readRuntimeConfig: () => configuration,
-      ...(stockBody ? { hostReportsReadiness: true as const } : {}),
+      ...(stockBody
+        ? {
+            hostReportsReadiness: true as const,
+            // Stock Codex session.inspect reply: packages/worker-shim/src/harness.ts:540-560,906-933
+            // (open/clean/running/ready); guard: packages/worker-shim/src/adapters/codex.ts:620-632,654-677
+            // (ready requires the live running child with a non-empty rollout; absent cannot prove ready).
+            terminalInspectChildState: 'running' as const,
+          }
+        : {}),
     };
     if (fault === 'idle-concurrent') {
       // A predecessor observation must not make this peer call a mutable spy recursively.
