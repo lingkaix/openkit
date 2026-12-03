@@ -25,10 +25,8 @@ import {
   createNanoHostEffectRequest,
   nanoHostCleanupEffectInput,
 } from './nanohost-effect-identity.js';
-import {
-  matchConsumedNanoHostDelete,
-  readOriginalNanoHostDeleteAddress,
-} from './nanohost-harness-records.js';
+import { matchConsumedNanoHostDelete } from './nanohost-harness-records.js';
+import { readOriginalNanoHostDeleteAddress } from './nanohost-original-placement.js';
 import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';

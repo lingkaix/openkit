@@ -1,7 +1,7 @@
 import { readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
-import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target.js';
+import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 import { WorkerStoragePlacementInputSchema } from './worker-storage-binding-records.js';
 

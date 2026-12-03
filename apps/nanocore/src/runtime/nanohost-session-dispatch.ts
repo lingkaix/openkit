@@ -95,10 +95,8 @@ import {
   type NanoHostHarnessResultSettlement,
   settleNanoHostHarnessOperation,
 } from './nanohost-harness.js';
-import {
-  matchConsumedNanoHostDelete,
-  readOriginalNanoHostDeleteAddress,
-} from './nanohost-harness-records.js';
+import { matchConsumedNanoHostDelete } from './nanohost-harness-records.js';
+import { readOriginalNanoHostDeleteAddress } from './nanohost-original-placement.js';
 import {
   getNanoHostRuntimeTarget,
   requireNanoHostPhysicalEpoch,

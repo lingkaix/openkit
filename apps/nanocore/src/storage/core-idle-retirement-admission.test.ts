@@ -37,7 +37,7 @@ import {
 import {
   readNanoHostOriginalSandboxBinding,
   readOriginalNanoHostPlacementForAttempt,
-} from '../runtime/nanohost-harness-records.js';
+} from '../runtime/nanohost-original-placement.js';
 import { createNanoHostPlacementRetirementReceipt } from '../runtime/nanohost-placement-retirement.js';
 import { createNanoHostSessionDispatch } from '../runtime/nanohost-session-dispatch.js';
 import {

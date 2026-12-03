@@ -23,10 +23,8 @@ import {
   markNanoHostHarnessOperationUnknown,
   restoreNanoHostSandboxAdmissionIfSafe,
 } from '../runtime/nanohost-harness.js';
-import {
-  inspectNanoHostAgentSessionContinuity,
-  readOriginalNanoHostPlacementForAttempt,
-} from '../runtime/nanohost-harness-records.js';
+import { inspectNanoHostAgentSessionContinuity } from '../runtime/nanohost-harness-records.js';
+import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-original-placement.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import { requireCorePlacementWriterAbsence } from '../storage/core-journal-native.js';

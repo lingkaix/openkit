@@ -228,9 +228,9 @@ import {
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
 import {
   matchConsumedNanoHostDelete,
-  readOriginalNanoHostDeleteAddress,
   requireReleasedLoginPredecessor,
 } from './nanohost-harness-records.js';
+import { readOriginalNanoHostDeleteAddress } from './nanohost-original-placement.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import { selectThreadNativeResumeSource } from './native-resume-selection.js';

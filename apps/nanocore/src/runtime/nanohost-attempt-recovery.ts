@@ -63,10 +63,8 @@ import {
   type NanoHostExecutionAttemptRecord,
 } from './nanohost-attempt-records.js';
 import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
-import {
-  readNanoHostThreadAgentSessionBinding,
-  readOriginalNanoHostPlacementForAttempt,
-} from './nanohost-harness-records.js';
+import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness-records.js';
+import { readOriginalNanoHostPlacementForAttempt } from './nanohost-original-placement.js';
 import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,

@@ -44,7 +44,7 @@ import type {
   NanoHostCleanupCarriage,
   NanoHostUndispatchedCleanupClaim,
 } from '../runtime/nanohost-cleanup-continuation.js';
-import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-harness-records.js';
+import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-original-placement.js';
 import {
   getNanoHostRuntimeTarget,
   NanoHostHarnessOutageError,

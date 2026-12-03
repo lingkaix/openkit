@@ -291,7 +291,7 @@ import {
 import {
   readNanoHostOriginalSandboxBinding,
   readOriginalNanoHostPlacementForAttempt,
-} from './nanohost-harness-records.js';
+} from './nanohost-original-placement.js';
 import * as harnessRecords from './nanohost-harness.js';
 import {
   deriveNanoHostAgentSessionCompatibilityKey,

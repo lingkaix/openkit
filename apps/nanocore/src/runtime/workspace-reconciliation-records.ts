@@ -26,7 +26,7 @@ import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { AgentSessionRecordSchema } from '../storage/workspace-file-records.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
-import { readNanoHostOriginalSandboxBinding } from './nanohost-harness-records.js';
+import { readNanoHostOriginalSandboxBinding } from './nanohost-original-placement.js';
 import {
   getWorkerBackendSession,
   type WorkerBackendSessionRecord,

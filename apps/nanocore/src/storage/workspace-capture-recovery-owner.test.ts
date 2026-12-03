@@ -16,7 +16,7 @@ import {
 } from '../runtime/execution-attempt-records.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import { restoreNanoHostSandboxAdmissionIfSafe } from '../runtime/nanohost-harness.js';
-import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-harness-records.js';
+import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-original-placement.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import {
   createAndReserveWorkerStorageAttachment,

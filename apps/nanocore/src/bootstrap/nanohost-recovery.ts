@@ -20,8 +20,8 @@ import {
 import {
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
-  readOriginalNanoHostPlacementForAttempt,
 } from '../runtime/nanohost-harness-records.js';
+import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-original-placement.js';
 import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
@@ -33,6 +33,7 @@ import { ControlProductPreconditionError } from '../storage/control-store-produc
 import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
 import { hashNanoHostRecoveryObservation } from '../storage/control-store-worker-protocol.js';
 import type { ControlNanoHostOrphanRetirementInput } from '../storage/core-journal-codecs.js';
+import * as coreJournalReads from '../storage/core-journal-native.js';
 import {
   hasAppliedOriginalEpochFence,
   inspectAcceptedNanoHostFinalInDb,
@@ -207,7 +208,8 @@ export async function cleanupNanoHostPreparation(
               pkg.snapshot,
               actual,
               original,
-              target
+              target,
+              coreJournalReads
             )
           )
             throw new ControlProductPreconditionError();
@@ -274,7 +276,8 @@ export async function cleanupNanoHostPreparation(
           pkg,
           attempt,
           initial,
-          initial.target
+          initial.target,
+          coreJournalReads
         );
         return (
           provider ??
@@ -853,7 +856,14 @@ export function bindBootNanoHostAttemptRecovery(
               // Completed or explicitly disposed capture does not depend on its changing state.
               close: captureSettled
                 ? null
-                : readNanoHostRecoveredHarnessClose(coreDb, { sqlite }, workspace, lease, target),
+                : readNanoHostRecoveredHarnessClose(
+                    coreDb,
+                    { sqlite },
+                    workspace,
+                    lease,
+                    target,
+                    coreJournalReads
+                  ),
               captureSettled,
             };
           });

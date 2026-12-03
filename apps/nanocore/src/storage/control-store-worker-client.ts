@@ -201,10 +201,8 @@ import type {
   AdmittedNanoHostHarnessTurnLifecycle,
   WriteNanoHostIdleSandboxLifecycle,
 } from '../runtime/nanohost-harness.js';
-import {
-  type hasQueuedNanoHostHarnessOperation,
-  readOriginalNanoHostPlacementForAttempt,
-} from '../runtime/nanohost-harness-records.js';
+import type { hasQueuedNanoHostHarnessOperation } from '../runtime/nanohost-harness-records.js';
+import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-original-placement.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,

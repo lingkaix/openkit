@@ -56,8 +56,6 @@ import {
   matchConsumedNanoHostDelete,
   readCoveredNanoHostHarnessResult,
   readNanoHostReadyBindingCleanup,
-  readOriginalNanoHostDeleteAddress,
-  readOriginalNanoHostPlacementForAttempt,
 } from '../runtime/nanohost-harness-records.js';
 import {
   requireSchedulerExecutionAttemptAdmissionContext,
@@ -76,6 +74,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { ControlWorkerStorageReleaseSchema } from '../storage/control-store-worker-protocol.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
+import * as coreJournalReads from '../storage/core-journal-native.js';
 import {
   hasAppliedOriginalEpochFence,
   hasRetirementAttemptFence,
@@ -253,6 +252,10 @@ import {
   settleNanoHostHarnessOperation,
   type WriteNanoHostIdleSandboxLifecycle,
 } from './nanohost-harness.js';
+import {
+  readOriginalNanoHostDeleteAddress,
+  readOriginalNanoHostPlacementForAttempt,
+} from './nanohost-original-placement.js';
 import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,
@@ -8962,7 +8965,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 pkg.snapshot,
                 attempt,
                 preparation,
-                target
+                target,
+                coreJournalReads
               )
               ? cleanup
               : null;

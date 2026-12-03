@@ -24,7 +24,7 @@ import {
   createNanoHostInitialImageRequest,
   nanoHostCleanupEffectInput,
 } from '../runtime/nanohost-effect-identity.js';
-import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-harness-records.js';
+import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-original-placement.js';
 import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,
@@ -52,13 +52,6 @@ import type { ExecutionGrant } from './control-kernel-port.js';
 import { commandInputHash } from './control-store-input.js';
 import { assertControlProductWriter, readProduct } from './control-store-product-records.js';
 import type { ControlNanoHostOrphanRetirementInput } from './core-journal-codecs.js';
-import {
-  isRetiredOriginalAgentSessionBinding,
-  matchesNanoHostTerminalFence,
-  readAppliedOriginalEpochFenceRef,
-  readQualifiedFencedNanoHostCloseout,
-  requireCorePlacementWriterAbsence,
-} from './core-journal-native.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import {
   NanoHostRecoveryClockSchema as clock,
@@ -81,6 +74,8 @@ export {
   type NanoHostWorkspaceCleanupProof,
   NanoHostWorkspaceCleanupProofSchema,
 } from './nanohost-recovery-codecs.js';
+
+type CoreJournalReads = typeof import('./core-journal-native.js');
 
 /** The original cleanup-only claim stays on its materialization anchor without creating a lease. */
 const cleanupOnlyRecovery = z.strictObject({
@@ -393,7 +388,11 @@ export function readNanoHostFencedProviderImport(
   pkg: AgentEnvironmentPackage,
   attempt: SchedulerExecutionAttemptRecord,
   cleanup: NonNullable<ReturnType<typeof readNanoHostCleanupOnly>>,
-  target: NanoHostRuntimeTargetRecord
+  target: NanoHostRuntimeTargetRecord,
+  coreReads: Pick<
+    CoreJournalReads,
+    'readAppliedOriginalEpochFenceRef' | 'requireCorePlacementWriterAbsence'
+  >
 ) {
   const { session, proof } = cleanup;
   if (
@@ -427,7 +426,7 @@ export function readNanoHostFencedProviderImport(
     core.sqlite.prepare('SELECT 1 FROM control_executions WHERE id=?').get(attempt.attemptId)
   )
     return;
-  const fenceRef = readAppliedOriginalEpochFenceRef(
+  const fenceRef = coreReads.readAppliedOriginalEpochFenceRef(
     core,
     sqlite,
     target,
@@ -557,7 +556,7 @@ export function readNanoHostFencedProviderImport(
 
   const materializationPending = materialization.state === 'intent';
   if (placement.releaseProofRef !== null) {
-    const released = requireCorePlacementWriterAbsence(
+    const released = coreReads.requireCorePlacementWriterAbsence(
       core,
       native,
       attempt.attemptId,
@@ -1372,7 +1371,15 @@ export function verifyNanoHostTerminalDrainAndRevocation(
   lease: NanoHostRecoveryLease,
   recoveryFenceRef?: string,
   submittedUnknownRecovery?: true,
-  core?: CoreDb
+  retirement?: {
+    readonly core: CoreDb;
+    readonly reads: Pick<
+      CoreJournalReads,
+      | 'isRetiredOriginalAgentSessionBinding'
+      | 'matchesNanoHostTerminalFence'
+      | 'readQualifiedFencedNanoHostCloseout'
+    >;
+  }
 ): boolean {
   const { attempt, grant } = lease;
   const fenceRef = recoveryFenceRef ?? attempt.fenceRef;
@@ -1399,9 +1406,9 @@ export function verifyNanoHostTerminalDrainAndRevocation(
     native.session.state !== 'cleaned' ||
     native.session.workspaceHandoffState !== 'complete' ||
     !native.session.physicalCleanedAt ||
-    !(core
-      ? matchesNanoHostTerminalFence(
-          core,
+    !(retirement
+      ? retirement.reads.matchesNanoHostTerminalFence(
+          retirement.core,
           sqlite,
           attempt,
           native.session,
@@ -1415,16 +1422,21 @@ export function verifyNanoHostTerminalDrainAndRevocation(
   // Historical route hashes remain evidence. Live route authorization requires the current open
   // Core phase and launching Native placement, both revoked for this exact retained tuple.
   const candidate =
-    core &&
+    retirement &&
     sqlite
       .prepare(`SELECT agent_session_runtime_binding_id
     FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
       .pluck()
       .get(attempt.agentSessionId);
   const retiredBindingId =
-    core &&
+    retirement &&
     typeof candidate === 'string' &&
-    isRetiredOriginalAgentSessionBinding(core, sqlite, attempt, candidate)
+    retirement.reads.isRetiredOriginalAgentSessionBinding(
+      retirement.core,
+      sqlite,
+      attempt,
+      candidate
+    )
       ? candidate
       : null;
   if (
@@ -1453,9 +1465,15 @@ export function verifyNanoHostTerminalDrainAndRevocation(
       unresolvedStart.exactUnknown !== 1 ||
       !submittedUnknownRecovery ||
       attempt.disposition !== 'unknown' ||
-      !core ||
+      !retirement ||
       !target ||
-      !readQualifiedFencedNanoHostCloseout(core, sqlite, lease, target, attempt.phase)
+      !retirement.reads.readQualifiedFencedNanoHostCloseout(
+        retirement.core,
+        sqlite,
+        lease,
+        target,
+        attempt.phase
+      )
     )
       return false;
   }
