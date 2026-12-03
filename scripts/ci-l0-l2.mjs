@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /** Partition complete deterministic owners without changing any owner's test selection or thresholds. */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { actionsRequest, findRunArtifactIds } from './release-ci-reuse.mjs';
 import {
   coveredSuite,
   mergeCoveredSuite,
@@ -91,6 +92,25 @@ export function coveragePlan(root = process.cwd()) {
       count: s.partition.count,
     }))
     .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/** Maps each consumer's planned artifact to its exact Actions job name. */
+function artifactJobs(merge) {
+  const shards = shardPlan().filter(
+    (s) => !merge || (s.partition && merge.owners.includes(s.owners[0]))
+  );
+  const jobs = new Map(shards.map((s) => [s.id, `L0-L2 shard (${s.id})`]));
+  if (!merge) {
+    for (const s of coveragePlan()) jobs.set(`${s.id}-coverage`, `L0-L2 coverage (${s.id})`);
+  }
+  return jobs;
+}
+
+/** The download action can warn and succeed if only some selected IDs disappear. */
+function requireDownloadedObservations(directory, jobs) {
+  const missing = [...jobs.keys()].filter((id) => !existsSync(join(directory, `${id}.json`)));
+  if (missing.length)
+    throw Error(`Missing downloaded L0-L2 artifacts: ${missing.join(', ')}. Use Re-run all jobs.`);
 }
 
 /** A gate is complete only when every expected shard has exactly one successful observation. */
@@ -200,11 +220,28 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       console.log(JSON.stringify({ include: shardPlan() }));
     } else if (args.length === 1 && args[0] === '--coverage-matrix') {
       console.log(JSON.stringify({ include: coveragePlan() }));
+    } else if (args[0] === '--artifact-ids' && args.length <= 2) {
+      const merge =
+        args[1] === undefined ? undefined : coveragePlan().find((s) => s.id === args[1]);
+      if (args.length === 2 && !merge) throw Error('Unknown L0-L2 coverage merge');
+      const ids = await findRunArtifactIds(
+        {
+          repositoryId: Number(process.env.GITHUB_REPOSITORY_ID),
+          runId: Number(process.env.GITHUB_RUN_ID),
+          attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
+          sha: process.env.GITHUB_SHA,
+        },
+        artifactJobs(merge),
+        actionsRequest(process.env.GITHUB_TOKEN)
+      );
+      console.log(ids.join(','));
     } else if (args[0] === '--merge-coverage' && args.length === 2) {
       const merge = coveragePlan().find((s) => s.id === args[1]);
       if (!merge) throw Error('Unknown L0-L2 coverage merge');
       const owner = testOwners(process.cwd()).find((o) => merge.owners.includes(o.name));
-      const directory = resolve('temp/ci-shards', merge.id);
+      const artifacts = resolve('temp/ci-shards');
+      requireDownloadedObservations(artifacts, artifactJobs(merge));
+      const directory = join(artifacts, merge.id);
       const execution = mergeCoveredSuite(owner, {
         directory,
         reportFile: join(directory, `${merge.id}-merged-execution.report`),
@@ -215,6 +252,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         JSON.stringify({ id: `${merge.id}-coverage`, conclusion: 'success', execution })
       );
     } else if (args[0] === '--join' && args.length === 2) {
+      requireDownloadedObservations(args[1], artifactJobs());
       const files = readdirSync(args[1]).filter((f) => f.endsWith('.json'));
       requireShardResults(files.map((f) => JSON.parse(readFileSync(join(args[1], f), 'utf8'))));
     } else if (args.length === 1 && args[0] === '--prepare') {
@@ -237,7 +275,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       );
     } else {
       throw Error(
-        'Usage: node scripts/ci-l0-l2.mjs --matrix | --coverage-matrix | --prepare | --run ID [--workers N] | --merge-coverage ID | --join DIRECTORY'
+        'Usage: node scripts/ci-l0-l2.mjs --matrix | --coverage-matrix | --prepare | --run ID [--workers N] | --artifact-ids [COVERAGE_OWNER] | --merge-coverage ID | --join DIRECTORY'
       );
     }
   } catch (error) {

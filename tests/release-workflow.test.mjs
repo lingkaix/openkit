@@ -708,6 +708,7 @@ test('only complete L0-L2 shards, whole-owner coverage and NanoCore e2e read exa
       assert.equal(
         job.permissions?.actions,
         [
+          'l0-l2',
           'publish-container-images',
           'build-app-candidate',
           'candidate-registry',
@@ -800,6 +801,10 @@ test('only complete L0-L2 shards, whole-owner coverage and NanoCore e2e read exa
       } else if (later.name === 'Inspect runner CPU and memory') {
         assert.equal(name, 'l0-l2-shards');
         assert.equal(later.if, "steps.reuse.outputs.reused != 'true' && matrix.id == 'nanocore-1'");
+      } else if (later.name === 'Report unavailable coverage partitions') {
+        assert.equal(name, 'l0-l2-coverage');
+        assert.equal(later.if, "failure() && steps.download.outcome == 'failure'");
+        assert.match(later.run, /Use Re-run all jobs/u);
       } else assert.equal(later.if, "steps.reuse.outputs.reused != 'true'", later.name);
     }
   }
@@ -1686,7 +1691,7 @@ test('stable rehearsal is tag-only, authority-gated, serialized and has no const
   assert.match(readFileSync('scripts/release-preflight.mjs', 'utf8'), /requirePrerelease: true/u);
 });
 
-test('partitioned coverage merges the complete current-attempt reports without a product build', () => {
+test('partitioned coverage merges complete same-run reports without a product build', () => {
   const plan = workflow.jobs['l0-l2-plan'];
   assert.equal(plan.outputs.coverage, actionExpression('steps.plan.outputs.coverage'));
   assert.match(step(plan, 'Derive complete deterministic owners').run, /--coverage-matrix/u);
@@ -1701,13 +1706,22 @@ test('partitioned coverage merges the complete current-attempt reports without a
   assert.equal(merge.container.image, actionExpression('needs.test-image.outputs.image'));
   assert.equal(merge.permissions.actions, 'read');
   assert.equal(merge.if, workflow.jobs['l0-l2-shards'].if);
-  const download = step(merge, 'Download current-attempt coverage partitions');
-  assert.equal(
-    download.with.pattern,
-    `l0-l2-${actionExpression('matrix.id')}-*-attempt-${actionExpression('github.run_attempt')}`
-  );
-  assert.equal(download.with.path, 'temp/ci-shards');
-  assert.equal(download.with['merge-multiple'], true);
+  const aggregate = workflow.jobs['l0-l2'];
+  for (const [consumer, downloadName, command] of [
+    [merge, 'Download selected coverage partitions', /--artifact-ids "\$\{SHARD_ID\}"/u],
+    [aggregate, 'Download selected shard observations', /--artifact-ids(?:\s|\))/u],
+  ]) {
+    const select = consumer.steps.find((entry) => entry.id === 'artifacts');
+    assert.match(select.run, command);
+    assert.equal(select.env.GITHUB_TOKEN, actionExpression('secrets.GITHUB_TOKEN'));
+    assert.equal(consumer.permissions.actions, 'read');
+    const download = step(consumer, downloadName);
+    assert.equal(download.with['artifact-ids'], actionExpression('steps.artifacts.outputs.ids'));
+    assert.equal(download.with['run-id'], actionExpression('github.run_id'));
+    assert.equal(download.with['github-token'], actionExpression('secrets.GITHUB_TOKEN'));
+    assert.equal(download.with.path, 'temp/ci-shards');
+    assert.equal(download.with['merge-multiple'], true);
+  }
   const commands = merge.steps.map((entry) => entry.run ?? '').join('\n');
   assert.match(commands, /pnpm install --frozen-lockfile/u);
   assert.match(
@@ -1755,10 +1769,6 @@ test('exact-job reuse restores attempt-bound reports instead of manufacturing su
   assert.equal(
     retained.with.name,
     `l0-l2-${actionExpression('matrix.id')}-attempt-${actionExpression('github.run_attempt')}`
-  );
-  assert.equal(
-    step(workflow.jobs['l0-l2'], 'Download complete shard observations').with.pattern,
-    `l0-l2-*-attempt-${actionExpression('github.run_attempt')}`
   );
 });
 

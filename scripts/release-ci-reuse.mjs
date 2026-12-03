@@ -2,6 +2,21 @@ import { pathToFileURL } from 'node:url';
 
 const apiOrigin = 'https://api.github.com';
 
+/** Creates a read-only Actions API request with the job token and no redirects. */
+export function actionsRequest(token) {
+  if (!token) throw new Error('GITHUB_TOKEN is missing');
+  return (url) =>
+    fetch(url, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${token}`,
+        'X-GitHub-Api-Version': '2026-03-10',
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000),
+    });
+}
+
 /** Reads JSON without reflecting API bodies, credentials, or transport diagnostics into logs. */
 async function readJson(url, request) {
   const response = await request(url);
@@ -145,6 +160,78 @@ export async function findReusableJob({ repository, workflow, sha, jobName }, re
   return null;
 }
 
+/** Selects one artifact per expected job, using the artifact name to bind its producing attempt. */
+export async function findRunArtifactIds({ repositoryId, runId, attempt, sha }, expected, request) {
+  try {
+    if (
+      !Number.isSafeInteger(repositoryId) ||
+      repositoryId < 1 ||
+      !Number.isSafeInteger(runId) ||
+      runId < 1 ||
+      !Number.isSafeInteger(attempt) ||
+      attempt < 1 ||
+      !/^[a-f0-9]{40}$/u.test(sha) ||
+      !expected.size
+    )
+      throw new Error('Invalid current-run artifact inputs');
+    // GitHub emits numeric repository paths in pagination links for these endpoints.
+    const runUrl = `${apiOrigin}/repositories/${repositoryId}/actions/runs/${runId}`;
+    const artifacts = await readPages(
+      `${runUrl}/artifacts?per_page=100&page=1`,
+      'artifacts',
+      request
+    );
+    const available = artifacts.filter(
+      (artifact) =>
+        Number.isSafeInteger(artifact?.id) &&
+        artifact.id > 0 &&
+        artifact.expired === false &&
+        artifact.workflow_run?.id === runId &&
+        artifact.workflow_run.head_sha === sha
+    );
+    const selected = new Map();
+    for (let n = attempt; n > 0 && selected.size < expected.size; n--) {
+      const candidates = new Map();
+      for (const [id] of expected) {
+        if (selected.has(id)) continue;
+        const matches = available.filter(
+          (artifact) => artifact.name === `l0-l2-${id}-attempt-${n}`
+        );
+        if (matches.length > 1)
+          throw new Error(`Ambiguous L0-L2 artifact for ${id} in attempt ${n}`);
+        if (matches.length === 1) candidates.set(id, matches[0].id);
+      }
+      if (!candidates.size) continue;
+      // Attempt responses can include carried jobs. Only an artifact named for this attempt is eligible here.
+      const jobs = await readPages(
+        `${runUrl}/attempts/${n}/jobs?per_page=100&page=1`,
+        'jobs',
+        request
+      );
+      for (const [id, artifactId] of candidates) {
+        const matches = jobs.filter((job) => job?.name === expected.get(id));
+        if (matches.length > 1) throw new Error(`Ambiguous L0-L2 job for ${id} in attempt ${n}`);
+        const job = matches[0];
+        if (
+          job?.run_id === runId &&
+          job.run_attempt === n &&
+          job.head_sha === sha &&
+          job.status === 'completed' &&
+          job.conclusion === 'success'
+        ) {
+          selected.set(id, artifactId);
+        }
+      }
+    }
+    const missing = [...expected.keys()].filter((id) => !selected.has(id));
+    if (missing.length)
+      throw new Error(`Missing successful L0-L2 artifacts: ${missing.join(', ')}`);
+    return [...expected.keys()].map((id) => selected.get(id));
+  } catch (error) {
+    throw new Error(`${error.message}. Use Re-run all jobs.`);
+  }
+}
+
 /** Runs the read-only helper with the job token; all errors conservatively select normal tag tests. */
 async function main(args) {
   if (
@@ -167,16 +254,7 @@ async function main(args) {
   try {
     const proof = await findReusableJob(
       { repository: args[1], workflow: args[3], sha: args[5], jobName: args[7] },
-      (url) =>
-        fetch(url, {
-          headers: {
-            Accept: 'application/vnd.github+json',
-            Authorization: `Bearer ${token}`,
-            'X-GitHub-Api-Version': '2026-03-10',
-          },
-          redirect: 'error',
-          signal: AbortSignal.timeout(30_000),
-        })
+      actionsRequest(token)
     );
     if (!proof) {
       console.log(
