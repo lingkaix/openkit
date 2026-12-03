@@ -148,6 +148,51 @@ export function withScopeAdmissionReadiness(
   };
 }
 
+const NANOHOST_LISTENER_CERTIFICATE_WARNING_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** Projects the public leaf expiry through the existing readiness reason shape. */
+function withNanoHostListenerCertificateReadiness(
+  snapshot: BootReadinessSnapshot,
+  notAfter: string | null | undefined,
+  now: () => number
+): BootReadinessSnapshot {
+  if (!notAfter) return snapshot;
+  const expiry = Date.parse(notAfter);
+  const condition =
+    !Number.isFinite(expiry) || expiry <= now()
+      ? 'expired'
+      : expiry - now() <= NANOHOST_LISTENER_CERTIFICATE_WARNING_WINDOW_MS
+        ? 'warning'
+        : 'valid';
+  const message =
+    condition === 'expired'
+      ? `The active NanoHost listener peer leaf certificate expired at ${notAfter}; re-sign it and restart NanoCore.`
+      : condition === 'warning'
+        ? `The active NanoHost listener peer leaf certificate notAfter is ${notAfter}; re-sign it before expiry and restart NanoCore.`
+        : `The active NanoHost listener peer leaf certificate notAfter is ${notAfter}.`;
+  const config = snapshot.subsystems.config;
+  return computeBootReadinessSnapshot({
+    bootId: snapshot.bootId,
+    subsystems: {
+      ...snapshot.subsystems,
+      config: {
+        state:
+          condition === 'expired' && config.state !== 'failed'
+            ? ('degraded' as const)
+            : config.state,
+        reasons: [
+          ...config.reasons,
+          {
+            code: `config.nanohost_listener_certificate_${condition}`,
+            message,
+            blocks: condition === 'expired' ? ['nanohost.transport.admission'] : [],
+          },
+        ],
+      },
+    },
+  });
+}
+
 type BootSubsystemName = keyof BootReadinessSnapshot['subsystems'];
 
 const BOOT_SUBSYSTEMS: BootSubsystemName[] = [
@@ -221,6 +266,10 @@ export function computeCurrentReadiness(input: {
   readonly vaultHealth: 'available' | 'locked' | 'unavailable';
   readonly llmGatewayAvailable: boolean;
   readonly dataRoot: string;
+  /** Active peer leaf expiry for the secure dedicated NanoHost listener, or null when plaintext/absent. */
+  readonly nanoHostListenerCertificateNotAfter?: string | null;
+  /** Current clock for the temporal certificate condition. */
+  readonly now?: () => number;
 }): BootReadinessSnapshot {
   const current = computeBootReadinessSnapshot({
     bootId: input.snapshot.bootId,
@@ -253,10 +302,16 @@ export function computeCurrentReadiness(input: {
           },
     },
   });
+  const certificateAware = withNanoHostListenerCertificateReadiness(
+    current,
+    input.nanoHostListenerCertificateNotAfter,
+    input.now ?? Date.now
+  );
   return withScopeAdmissionReadiness(
     {
-      ...current,
-      acceptingProductWork: input.snapshot.acceptingProductWork && current.acceptingProductWork,
+      ...certificateAware,
+      acceptingProductWork:
+        input.snapshot.acceptingProductWork && certificateAware.acceptingProductWork,
     },
     input.dataRoot
   );

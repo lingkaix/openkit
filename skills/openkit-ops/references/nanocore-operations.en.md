@@ -77,6 +77,56 @@ Observe the new image/container, Web assets, boot identity, product-work readine
 
 For a configured NanoHost, record `identityId`, `deploymentId` and `connectionGeneration` with an authenticated `nanohost.runtime-target` read before the update. NanoHost may keep its process or be restarted by its service supervisor. Record which occurred and verify that the existing enrollment is intact and that host maintenance stayed outside the update. In both cases, before the first Worker Turn, verify an authenticated successor read with `ready: true`, the same identity and deployment, `predecessorFenced: true` and a strictly higher `connectionGeneration`. [Known issue #934](https://github.com/lingkaix/openkit/issues/934)
 
+### Re-sign The Native Listener Leaf Certificate In Place
+
+Use this subsection only for certificate expiry of the same approved native TLS key pair. It does not replace a key-compromise rotation, CA replacement, endpoint rename, certificate repair after malformed input, or a separately authorized upgrade. Preserve the existing leaf private key, issuer-CA private key, issuer-CA certificate, protected file locations, ownership and permissions. Never print private-key bytes, place them in shell output or copy them into an Agent context.
+
+1. Read authenticated `diagnostics.app` and identify the exact Config reason `config.nanohost_listener_certificate_warning` or `config.nanohost_listener_certificate_expired`. Read the current public leaf certificate only to confirm its `notAfter`, exact subject alternative names, `CA:FALSE` and `serverAuth`; do not infer authorization from a generic TLS client success.
+2. Work in a protected operator directory. Create a certificate-signing request from the existing leaf key. Replace the subject and SAN placeholders with the exact approved current values. Use `DNS:` entries for DNS names and `IP:` entries for literal IP addresses, keeping every required SAN.
+
+```bash
+openssl req -new -sha256 -key existing-leaf.key -out leaf.csr \
+  -subj "<existing-or-approved-subject>" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=serverAuth" \
+  -addext "subjectAltName=<exact-current-SAN-list>"
+```
+
+3. Sign that request with the existing issuer-CA key and certificate. Select the positive lifetime required by the deployment's certificate authority policy; do not use expiry control as a substitute for revocation or endpoint review.
+
+```bash
+openssl x509 -req -sha256 -days <positive-lifetime-days> \
+  -in leaf.csr -CA issuer-ca.crt -CAkey issuer-ca.key -CAcreateserial \
+  -copy_extensions copyall -out new-leaf.crt
+```
+
+4. Verify the public result before installation. The leaf public key must equal the existing key's public key, the chain must verify against the unchanged issuer CA, and the leaf must retain `CA:FALSE`, `serverAuth` and the exact advertised host SANs.
+
+```bash
+test "$(openssl x509 -in new-leaf.crt -pubkey -noout | openssl sha256)" = "$(openssl pkey -in existing-leaf.key -pubout | openssl sha256)"
+openssl verify -CAfile issuer-ca.crt new-leaf.crt
+openssl x509 -in new-leaf.crt -noout -enddate -ext subjectAltName,basicConstraints,extendedKeyUsage
+```
+
+5. Build the replacement file with the same certificate composition as the protected file it replaces. If the existing configured file is leaf-only, install leaf-only. If it contains a chain, keep the leaf first followed by the unchanged issuer certificate, in the existing order. Install atomically at the same configured paths with the existing ownership and permissions, using a same-directory temporary file and rename. A direct single-file bind mount can hide a renamed file from the container; that layout requires the separately authorized container replacement path rather than a claim of in-place visibility.
+6. Restart NanoCore through the authorized service or update path. The same-path file replacement is not live TLS material replacement. Do not restart NanoHost only to test the certificate.
+7. Read authenticated `diagnostics.app` again. Require the Config reason `config.nanohost_listener_certificate_valid` with the new `notAfter`, and require no remaining expired certificate reason. Then verify NanoHost transport readiness through its existing public owner. A verification failure preserves the renewal as incomplete; do not erase evidence or repeat restarts as proof.
+
+### Dokploy Service Label Exception
+
+A Dokploy redeploy can add exactly these seven `ContainerSpec` labels to the App service:
+
+- `dokploy.application`
+- `dokploy.application.id`
+- `dokploy.environment`
+- `dokploy.environment.id`
+- `dokploy.organization.id`
+- `dokploy.project`
+- `dokploy.project.id`
+
+During strict before/after service-spec comparison, treat only this complete additive set as platform metadata when each name and `.id` value matches the corresponding Dokploy platform record for the existing deployment. Keep every other label, label value and service-spec field in the strict comparison. Do not copy guessed values, accept a changed project/environment/organization binding, or use this exception to weaken mount, network, secret, restart, logging, entrypoint, command or image comparison.
+
 If a known validation defect prevents the current image from reopening retained data, do not claim a compatible automatic rollback or restart that image first. While the App still answers, create and verify a deployment backup through its public API, then acquire and smoke-test a published release that fixes the defect before the authorized operator replacement. Preserve raw evidence and all configured mounts; retain the previous container as evidence, not a runnable recovery target. Verify the unchanged evidence digest, new boot, retained authentication, NanoHost successor readiness and loaded configuration. This operator recovery is distinct from a successful ordinary App-update receipt.
 
 When the deployment has the restricted App-update helper installed, use Web Settings → App update or the bundled administrator CLI. Search for `app-update` and describe `app-update.preflight`, `app-update.prepare`, `app-update.start` and `app-update.status` before invoking them. After the v0.2.0 cutover, the ordinary helper can admit a published service-only update under the existing deployment eligibility checks. The four compared journals must match. The service owner seals and verifies its WAL-inclusive copy under exclusion, then qualifies its independent migration and normal operation. Before prepare, [stage the exact published App digest on the deployment host](#replace-the-installed-helper). The caller sends the published `{tag, sourceCommit, appDigest}` of the target release and `expectedCurrentImageId`. Prepare pins them in a receipt and returns it for review. It does not build or interrupt the App. Save its request ID before starting. Start requires consent to that exact prepared update and its maintenance interruption. Read status with the same ID after a disconnect or App restart; never create a second start to resolve an unknown handoff.

@@ -19,4 +19,6 @@ See [NanoCore Bootstrap And Readiness](../../../../docs/specs/20260704-nanocore_
 
 `diagnostics-operations.ts` joins the JSON `diagnostics.app` and `diagnostics.setup` definitions to the existing samples and setup owner. Common admission requires deployment-administrator authority in server mode before sampling. Raw `GET /api/diagnostics` keeps its support-binding authentication and response outside operation discovery.
 
+`diagnostics.app` projects the secure NanoHost listener leaf expiry only through the existing boot readiness Config reasons owned by `../bootstrap/readiness.ts`; it adds no readiness wire field and no independent certificate probe.
+
 `readiness.ts` separates service availability, product admission, update configuration and prepare-required qualification, and content-free maintenance safety. It includes the configured execution-host observation time and age without a live-probe claim; `freshEmpty` is not deployment idleness. Future-dated host observations retain their timestamp but report unknown readiness, null age and null `freshEmpty`. Completed index rebuilds remain informational on ready storage.

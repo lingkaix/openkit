@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { connect, createSecureServer } from 'node:http2';
 import { createServer, get } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -23,7 +23,7 @@ import { operationRequest } from './test-support/operation-request.js';
 import { initializeTestCore } from './test-support/store.js';
 
 /** Creates a short-lived, local-only TLS fixture without retaining its generated material. */
-async function createPair(root: string, name: string): Promise<NativeTlsSource> {
+async function createPair(root: string, name: string, days = '1'): Promise<NativeTlsSource> {
   const certPath = join(root, `${name}.cert`);
   const keyPath = join(root, `${name}.key`);
   await promisify(execFile)('openssl', [
@@ -35,7 +35,7 @@ async function createPair(root: string, name: string): Promise<NativeTlsSource> 
     '-subj',
     `/CN=${name}`,
     '-days',
-    '1',
+    days,
     '-keyout',
     keyPath,
     '-out',
@@ -187,5 +187,29 @@ it('reports TLS replacement and invalid same-path pairs without changing the ser
     if (native.listening) await new Promise<void>((resolve) => native.close(() => resolve()));
     await shutdownControlStoreWorkerClient();
     await rm(dataRoot, { recursive: true, force: true });
+  }
+});
+
+it('reads the first chain certificate as the peer leaf expiry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'openkit-tls-leaf-expiry-'));
+  try {
+    const leaf = await createPair(root, 'leaf', '1');
+    const issuer = await createPair(root, 'issuer', '2');
+    const source = {
+      certPath: join(root, 'listener.cert'),
+      keyPath: join(root, 'listener.key'),
+    };
+    await writeFile(
+      source.certPath,
+      Buffer.concat([await readFile(leaf.certPath), await readFile(issuer.certPath)])
+    );
+    await copyFile(leaf.keyPath, source.keyPath);
+
+    const loaded = await loadNativeTlsMaterial(source);
+    const leafCertificate = new X509Certificate(await readFile(leaf.certPath));
+
+    expect(loaded.leafNotAfter).toBe(leafCertificate.validToDate.toISOString());
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

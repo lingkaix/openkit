@@ -166,6 +166,63 @@ describe('current subsystem readiness', () => {
     expect(restored.overall).toBe('ready');
   });
 
+  it.each([
+    {
+      condition: 'valid',
+      notAfter: '2026-12-16T00:00:01.000Z',
+      state: 'ready',
+      blocks: [],
+    },
+    {
+      condition: 'warning',
+      notAfter: '2026-12-15T00:00:00.000Z',
+      state: 'ready',
+      blocks: [],
+    },
+    {
+      condition: 'expired',
+      notAfter: '2026-12-01T00:00:00.000Z',
+      state: 'degraded',
+      blocks: ['nanohost.transport.admission'],
+    },
+  ])(
+    'reports the active NanoHost listener leaf certificate as $condition through the existing readiness shape',
+    ({ blocks, condition, notAfter, state }) => {
+      const current = computeCurrentReadiness({
+        snapshot: computeBootReadinessSnapshot({ bootId: 'boot_certificate' }),
+        dataRoot: `/tmp/openkit-readiness-${randomUUID()}`,
+        vaultHealth: 'available',
+        llmGatewayAvailable: true,
+        nanoHostListenerCertificateNotAfter: notAfter,
+        now: () => Date.parse('2026-12-01T00:00:00.000Z'),
+      });
+
+      const code = `config.nanohost_listener_certificate_${condition}`;
+      expect(current.subsystems.config.state).toBe(state);
+      expect(current.subsystems.config.reasons).toContainEqual(
+        expect.objectContaining({ code, blocks })
+      );
+      expect(
+        current.subsystems.config.reasons.find((reason) => reason.code === code)?.message
+      ).toContain(notAfter);
+      expect(current.overall).toBe(state === 'ready' ? 'ready' : 'degraded');
+      expect(current.acceptingProductWork).toBe(true);
+    }
+  );
+
+  it('omits the certificate reason for a plaintext or absent NanoHost listener', () => {
+    const current = computeCurrentReadiness({
+      snapshot: computeBootReadinessSnapshot({ bootId: 'boot_certificate_plaintext' }),
+      dataRoot: `/tmp/openkit-readiness-${randomUUID()}`,
+      vaultHealth: 'available',
+      llmGatewayAvailable: true,
+      nanoHostListenerCertificateNotAfter: null,
+      now: () => Date.parse('2026-12-01T00:00:00.000Z'),
+    });
+
+    expect(current.subsystems.config).toEqual({ state: 'ready', reasons: [] });
+  });
+
   it('projects current scoped index facts without closing healthy sibling admission', () => {
     const dataRoot = `/tmp/openkit-readiness-${randomUUID()}`;
     const input = {
