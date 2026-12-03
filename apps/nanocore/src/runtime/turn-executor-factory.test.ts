@@ -21884,6 +21884,436 @@ describe('createConfiguredTurnExecutor', () => {
     expect(ctx.stock.deletes.size).toBe(0);
   });
 
+  it('settles fresh-Epoch absence with submitted-unknown Epoch-1 turn.start', async () => {
+    let coreDb = await createFactoryCoreDb();
+    const dataRoot = coreDb.dataRoot;
+    let store = await createDemoStore({ dataRoot });
+    const ownerUserId = ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId: DEMO_WORKSPACE_ID, ownerUserId });
+    const manifest = createTestAgentSetup({
+      adapter: 'codex',
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    // Host transport enrollment accepts an explicit expiresAt (C/auth/nanohost-operations.ts:661-681;
+    // C/auth/nanohost-transport-native.ts:148-190), independent of the 2-hour Turn grant deadline.
+    await enrollAdmittedTestNanoHost(
+      coreDb,
+      await openAdmittedTestNanoHost(coreDb),
+      ownerUserId,
+      4 * 3_600_000
+    );
+    const readRuntimeConfig = () =>
+      createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(dataRoot),
+        dataRoot,
+        agentManifests: [manifest],
+        gatewayConfig: createTestGatewayConfig(),
+        providerRegistry: new ProviderRegistry([
+          {
+            id: 'agent-openrouter',
+            displayName: 'Stock submitted-unknown start Worker',
+            kind: 'local',
+            models: ['openai/gpt-5.2'],
+          },
+        ]),
+      });
+    const fixtureOptions = {
+      hostReportsReadiness: true as const,
+      // Stock fresh Codex session.open and first turn.start reply pending/null before supply bind
+      // creates the thread: packages/worker-shim/src/adapters/codex.ts:466-467,654-677,758-815,1313-1346;
+      // packages/worker-shim/src/harness.ts:493-516,763-767,906-933.
+      freshCodexStart: true as const,
+      // Stock Codex session.inspect reply for a live running child:
+      // packages/worker-shim/src/harness.ts:540-560,906-933; adapters/codex.ts:620-632,654-677.
+      terminalInspectChildState: 'running' as const,
+      readRuntimeConfig,
+    };
+    let native = await createNativeTaskAdmissionFixture(coreDb, store, fixtureOptions);
+    const stock = createStockRetirementPeer(() => coreDb, native.outside.effects);
+    const originTarget = await stock.connect('target_local');
+    stock.install(native.sessionDispatch, false, { transportDelete: true });
+    let followup: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
+    const finals = vi.spyOn(native.workerControlGateway, 'recordFinalStatus');
+    onTestFinished(async () => {
+      try {
+        finals.mockRestore();
+        await followup?.cleanup();
+        await shutdownControlStoreWorkerClient();
+        if (coreDb.sqlite.open) coreDb.sqlite.close();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await native.restore();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    const attemptId = testEntityId('attempt', 'stock_submitted_unknown_start');
+    const agentSessionId = testEntityId('as', 'stock_submitted_unknown_start');
+    const turnId = testEntityId('tu', 'stock_submitted_unknown_start_turn');
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${attemptId}`,
+      requestId: testEntityId('tu', 'stock_submitted_unknown_start_req').slice(3),
+      requestedAgentId: manifest.id,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: DEMO_THREAD_ID,
+      turnId,
+      text: 'Fresh session without Workspace inputs whose Epoch-1 turn.start reply is lost.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+    });
+    await publishFactoryAdmission(store, entry);
+
+    const turnExecution = native.executionFor(turnId);
+    void turnExecution.launched.promise.catch(() => undefined);
+    void turnExecution.execution.catch(() => undefined);
+
+    // Model stock Epoch-1 turn.start dispatch whose reply is lost before the shim starts:
+    // 1) Stock session.open succeeds (packages/worker-shim/src/harness.ts:493-516,906-933).
+    // 2) Core submission records disposition='unknown' and deadline before the start result
+    //    (C/runtime/execution-attempt-records.ts:559-575,677-685); stock shim poll commits
+    //    launching + original turn.start operation_state='dispatched' with the start operationId
+    //    (packages/worker-shim/src/harness.ts:1623-1639; C/runtime/nanohost-harness-records.ts:1897-1923,1979-2004).
+    // 3) Losing the start reply lets the original Harness outage budget expire, so Core commits
+    //    harness_instance_records.operation_state='unknown' preserving the exact original start ID
+    //    (C/runtime/turn-executor-factory.ts:12414-12431; C/runtime/nanohost-harness-records.ts:2228-2240,3996-4017).
+    const executionBackend = native.executor.executionBackend;
+    if (!executionBackend) throw new Error('Row E requires its execution backend.');
+    const startDispatched = Promise.withResolvers<string>();
+    const submitUnknownCommitted = Promise.withResolvers<void>();
+    const releaseSubmitError = Promise.withResolvers<void>();
+    const origAcceptCmd = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
+    const origSubmit = executionBackend.submit.bind(executionBackend);
+    const commandSpy = vi
+      .spyOn(native.runtime, 'acceptNanoHostHarnessCommand')
+      .mockImplementation(async (command, signal) => {
+        if (command.operation === 'turn.start') {
+          await origAcceptCmd(command, signal);
+          native.outside.integrationBindingRef = undefined;
+          startDispatched.resolve(command.operationId);
+          return undefined as never;
+        }
+        return await origAcceptCmd(command, signal);
+      });
+    const submitSpy = vi.spyOn(executionBackend, 'submit').mockImplementation(async (...args) => {
+      try {
+        return await origSubmit(...args);
+      } catch (error) {
+        submitUnknownCommitted.resolve();
+        await releaseSubmitError.promise;
+        throw error;
+      }
+    });
+
+    const readHarnessOp = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT operation, operation_id AS operationId, operation_state AS operationState FROM harness_instance_records LIMIT 1'
+          )
+          .get()
+      ) as { operation: string | null; operationId: string | null; operationState: string } | undefined;
+    const snapshot = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) => {
+        const original = readRetainedNanoHostSubmission(coreDb, attemptId);
+        if (!original) throw new Error('Row E lost its original Core grant.');
+        return readNanoHostRecoveryLease(sqlite, original.lease);
+      });
+    const originalPlacement = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })
+      );
+
+    // Fake only setTimeout/clearTimeout (leaving Date and performance real so the main thread
+    // stays synchronized with the SQLite worker thread's monotonic/wall clocks) so
+    // armHarnessOperationTimeout (C/runtime/turn-executor-factory.ts:12232,12391-12465) expires
+    // without waiting 5 minutes of real wall time.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const configuration = readRuntimeConfig();
+    const dispatch = runSchedulerDispatchLoop({
+      coreDb,
+      store,
+      turnExecutor: native.executor,
+      executionBackend,
+      agentManifests: configuration.agentManifests,
+      gatewayConfig: configuration.gatewayConfig,
+      providerRegistry: configuration.providerRegistry,
+      workspaceConfigs: configuration.workspaceConfigs,
+      workspaceMcpServerCatalogs: configuration.workspaceMcpServerCatalogs,
+      maxDispatches: 1,
+      createAttemptId: () => attemptId,
+      createAgentSessionId: () => agentSessionId,
+    });
+    const dispatchSettled = dispatch.catch(() => undefined);
+
+    let startOperationId!: string;
+    try {
+      startOperationId = await startDispatched.promise;
+      expect(readHarnessOp()).toEqual({
+        operation: 'turn.start',
+        operationId: startOperationId,
+        operationState: 'dispatched',
+      });
+      await vi.advanceTimersByTimeAsync(harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS + 1);
+      await submitUnknownCommitted.promise;
+    } finally {
+      vi.useRealTimers();
+      commandSpy.mockRestore();
+    }
+
+    expect(readHarnessOp()).toEqual({
+      operation: 'turn.start',
+      operationId: startOperationId,
+      operationState: 'unknown',
+    });
+    const preCut = snapshot();
+    expect(preCut.session).toMatchObject({
+      state: 'launching',
+      physicalCleanedAt: null,
+      originPhysicalEpoch: originTarget.physicalEpoch,
+    });
+    expect(preCut.proof.cleanupOccurrence).toBeUndefined();
+    expect(preCut.attempt).toMatchObject({
+      phase: 'open',
+      disposition: 'unknown',
+      fenceRef: null,
+    });
+    expect(originalPlacement()?.releaseProofRef).toBeNull();
+    expect(store.getTurnById(turnId).status).toBe('running');
+    expect(finals.mock.calls).toEqual([]);
+    expect(stock.deletes.size).toBe(0);
+
+    // Cold Core restart cut right after markNanoHostHarnessOperationUnknown committed.
+    try {
+      const shutdown = shutdownControlStoreWorkerClient();
+      releaseSubmitError.resolve();
+      await shutdown.catch((error: unknown) => {
+        if (!(error instanceof AggregateError)) throw error;
+      });
+      coreDb.sqlite.close();
+      await dispatchSettled;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await native.restore();
+    } finally {
+      releaseSubmitError.resolve();
+      submitSpy.mockRestore();
+    }
+
+    coreDb = openCoreDb(dataRoot);
+    await verifyAndMigrateExistingScopedDatabases(dataRoot);
+    store = new FsStore({ dataRoot });
+    native.outside.bindings.clear();
+    native.outside.integrationBindingRef = undefined;
+    native = await createNativeTaskAdmissionFixture(coreDb, store, fixtureOptions, native.outside);
+    stock.install(native.sessionDispatch, false, { transportDelete: true });
+
+    // Stock NanoHost restarts into a fresh physical Epoch and Core applies the Epoch fence receipt
+    // (H/main.rs:1185-1192,1240-1250,1445-1468; H/epoch_coordinator.rs:2285-2305;
+    // H/nanocore_session.rs:1580-1597,1946; C/storage/nanohost-epoch-invalidation.ts:83-105,173-196).
+    const successorTarget = await stock.renew('target_local', originTarget);
+    expect(successorTarget.physicalEpoch).not.toBe(originTarget.physicalEpoch);
+    expect(successorTarget.connectionGeneration).toBeGreaterThan(originTarget.connectionGeneration);
+    const appliedFenceRef = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      readAppliedOriginalEpochFenceRef(coreDb, sqlite, successorTarget, originTarget.physicalEpoch)
+    );
+    expect(appliedFenceRef).toEqual(expect.any(String));
+
+    expect(readHarnessOp()).toEqual({
+      operation: 'turn.start',
+      operationId: startOperationId,
+      operationState: 'unknown',
+    });
+    const beforeMaintenance = snapshot();
+    expect(beforeMaintenance.session).toMatchObject({
+      state: 'launching',
+      physicalCleanedAt: null,
+      originPhysicalEpoch: originTarget.physicalEpoch,
+    });
+    expect(beforeMaintenance.proof.cleanupOccurrence).toBeUndefined();
+    expect(beforeMaintenance.attempt).toMatchObject({
+      phase: 'open',
+      disposition: 'unknown',
+      fenceRef: null,
+    });
+    expect(originalPlacement()?.releaseProofRef).toBeNull();
+    expect(store.getTurnById(turnId).status).toBe('running');
+
+    const heldAttempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+    const afterDeadlinesMs =
+      Math.max(
+        Date.parse(nanoHostStartupDeadline(heldAttempt)),
+        Date.parse(heldAttempt.createdAt) + NANO_HOST_HEARTBEAT_BUDGET_MS,
+        Date.parse(heldAttempt.deadline!),
+        Date.now()
+      ) + 60_000;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(afterDeadlinesMs));
+
+    const maintain = () =>
+      runNanoHostAttemptRecoveryMaintenance(coreDb, {
+        ...factoryStockMaintenance(coreDb, store, native.runtime),
+        firstClaimedCleanupOperation: native.runtime.firstClaimedCleanupOperation,
+        now: () => new Date().toISOString(),
+        projectRecoveredTurn: async (subject) => {
+          const admission = attemptActionOwners.requireSchedulerExecutionAttemptAdmissionContext(
+            coreDb,
+            subject.attemptId
+          );
+          const anchored = 'state' in subject;
+          const observationStopped = subject.terminalCause === 'observation_limit_reached';
+          const result = await terminalizeGovernedWorkerTurn({
+            agentSessionId: subject.agentSessionId,
+            completedAt: new Date().toISOString(),
+            errorCode: observationStopped
+              ? 'observation_limit_reached'
+              : 'worker_governance_restart_recovery',
+            message: observationStopped
+              ? 'Work observation collection reached its limit.'
+              : anchored
+                ? 'Worker execution was interrupted during scheduler recovery.'
+                : 'Worker execution stopped during scheduler recovery.',
+            outcome: anchored || observationStopped ? 'interrupted' : 'failed',
+            requestId: admission.requestId,
+            store,
+            turnId: subject.turnId,
+          });
+          if (result.status === 'pending' || result.status === 'running')
+            throw new Error('Stock recovery did not publish a terminal Turn.');
+          return { status: result.status };
+        },
+      });
+
+    const effectsBeforeMaintenance = native.effects.length;
+    const coveringReleaseObservations: {
+      attemptFenceRef: string | null;
+      releaseProofRefBefore: string | null;
+    }[] = [];
+    const recordCoveringReleaseObservation = () => {
+      coveringReleaseObservations.push({
+        attemptFenceRef: attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).fenceRef,
+        releaseProofRefBefore: originalPlacement()?.releaseProofRef ?? null,
+      });
+    };
+    const claimedCleanup = native.runtime.cleanupClaimedBackendSession.bind(native.runtime);
+    const backendCleanup = native.runtime.cleanupBackendSession.bind(native.runtime);
+    const claimedSpy = vi
+      .spyOn(native.runtime, 'cleanupClaimedBackendSession')
+      .mockImplementation(async (...args) => {
+        recordCoveringReleaseObservation();
+        return await claimedCleanup(...args);
+      });
+    const backendSpy = vi
+      .spyOn(native.runtime, 'cleanupBackendSession')
+      .mockImplementation(async (...args) => {
+        recordCoveringReleaseObservation();
+        return await backendCleanup(...args);
+      });
+    try {
+      await maintain();
+    } finally {
+      claimedSpy.mockRestore();
+      backendSpy.mockRestore();
+    }
+
+    // 1. Original attempt fenceRef exists before any covering release.
+    expect(coveringReleaseObservations.length).toBeGreaterThan(0);
+    for (const observation of coveringReleaseObservations) {
+      expect(observation.attemptFenceRef).toBe(appliedFenceRef);
+    }
+    expect(coveringReleaseObservations[0]!.releaseProofRefBefore).toBeNull();
+
+    // 2. Covering release frees slot and storage, then submitted-unknown release closes the attempt
+    // without fabricating start acceptance and with zero physical commands on the new Epoch.
+    const placement = originalPlacement();
+    expect(placement?.releaseProofRef).toEqual(expect.any(String));
+    const releasedStorage = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => {
+      const binding = getWorkerStorageBinding({ sqlite }, { storageRef: placement!.storageRef });
+      const heldParticipant = storageOwners.getHeldWorkerStorageParticipant({ sqlite }, binding, {
+        agentSessionId,
+        threadId: DEMO_THREAD_ID,
+        workspaceId: DEMO_WORKSPACE_ID,
+      });
+      return { binding, heldParticipant };
+    });
+    expect(releasedStorage.binding).toMatchObject({
+      storageRef: placement!.storageRef,
+      state: 'idle',
+      currentSandboxBindingRef: null,
+    });
+    expect(releasedStorage.heldParticipant).toBeNull();
+    const cleaned = snapshot();
+    expect(cleaned.session).toMatchObject({
+      state: 'cleaned',
+      physicalCleanedAt: expect.any(String),
+    });
+    expect(cleaned.proof.physicalCleanup).toMatchObject({
+      observedAt: cleaned.session.physicalCleanedAt,
+      physicalEpoch: successorTarget.physicalEpoch,
+    });
+    const closedAttempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+    expect(closedAttempt).toMatchObject({
+      phase: 'closed',
+      disposition: 'unknown',
+      fenceRef: appliedFenceRef,
+    });
+    const retainedSubmission = readRetainedNanoHostSubmission(coreDb, attemptId);
+    if (!retainedSubmission) throw new Error('Row E lost its original Core submission.');
+    expect(
+      journalOwners.readExecutionJournalRoot(coreDb, retainedSubmission.lease.grant.execution)
+    ).toMatchObject({ phase: 'closed', exclusionRefs: [] });
+
+    // 3. Turn ends interrupted with unknown outcome (ROW15-SPEC) and zero new-Epoch commands.
+    const recoveredTurn = store.getTurnById(turnId);
+    expect(recoveredTurn.status).toBe('interrupted');
+    expect(recoveredTurn.status).not.toBe('failed');
+    expect(recoveredTurn.error).toMatchObject({
+      code: 'worker_governance_restart_recovery',
+    });
+    expect(stock.deletes.size).toBe(0);
+    expect(
+      native.effects
+        .slice(effectsBeforeMaintenance)
+        .filter((effect) => ['bridge.close', 'sandbox.delete'].includes(effect.kind))
+    ).toEqual([]);
+
+    // Idempotent second maintenance pass sends zero physical commands.
+    await maintain();
+    expect(stock.deletes.size).toBe(0);
+    expect(
+      native.effects
+        .slice(effectsBeforeMaintenance)
+        .filter((effect) => ['bridge.close', 'sandbox.delete'].includes(effect.kind))
+    ).toEqual([]);
+
+    vi.useRealTimers();
+
+    // 4. Follow-up Turn in the same Workspace and Thread starts and completes immediately.
+    const followupTurnId = testEntityId('tu', 'stock_submitted_unknown_start_followup');
+    const followupAttemptId = testEntityId('attempt', 'stock_submitted_unknown_start_followup');
+    const followupSessionId = testEntityId('as', 'stock_submitted_unknown_start_followup');
+    const followupEntry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${followupAttemptId}`,
+      requestId: testEntityId('tu', 'stock_submitted_unknown_start_followup_req').slice(3),
+      requestedAgentId: manifest.id,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: DEMO_THREAD_ID,
+      turnId: followupTurnId,
+      text: 'Follow-up Turn after submitted-unknown start absence recovery.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+    });
+    await publishFactoryAdmission(store, followupEntry);
+    followup = await native.admitTurn(followupEntry, {
+      attemptId: followupAttemptId,
+      agentSessionId: followupSessionId,
+      candidateAgentSessionId: followupSessionId,
+    });
+    await followup.complete();
+    expect(store.getTurnById(followupTurnId).status).toBe('completed');
+    expect(native.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(2);
+    expect(stock.deletes.size).toBe(0);
+  });
+
   it.each([
     ['codex', 'interrupt'],
     ['codex', 'failed-closeout'],
