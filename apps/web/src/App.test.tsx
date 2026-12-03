@@ -46,6 +46,7 @@ function makeClient(
       'thread.list': vi.fn().mockResolvedValue({ items: [] }),
       'conversation.navigation': vi.fn().mockResolvedValue({ items: [] }),
       'attention.list': vi.fn().mockResolvedValue({ items: [] }),
+      'workspace.dashboard': vi.fn().mockResolvedValue({ recentCompletions: [] }),
       'workspace.resources': vi.fn().mockResolvedValue({
         knowledge: [],
         skills: [],

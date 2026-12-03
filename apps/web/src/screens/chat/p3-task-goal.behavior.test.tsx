@@ -311,6 +311,7 @@ function makeClient(options: ClientOptions = {}): CoreClient {
         options.navigationOperation ??
         vi.fn().mockResolvedValue({ items: options.navigation ?? [] }),
       'attention.list': vi.fn().mockResolvedValue({ items: [] }),
+      'workspace.dashboard': vi.fn().mockResolvedValue({ recentCompletions: [] }),
       'thread.list': vi.fn().mockResolvedValue({ items: options.threads ?? [] }),
       'thread.create': createThread,
       'conversation.submit': submitConversation,

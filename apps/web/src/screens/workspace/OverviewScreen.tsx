@@ -35,17 +35,21 @@ import {
   type AttentionRow,
   attentionDecisionErrorMessage,
   canDecideInline,
+  completionLabel,
   inlineAttentionActionLabel,
   isStaleAttentionDecision,
   openHrefForRow,
   useCurrentWorkspaceId,
   useDecideAttention,
   useHumanAttention,
+  useWorkspaceDashboard,
+  type WorkspaceDashboard,
   waitingLabel,
 } from './data';
 
 type ConversationItem = NonNullable<ReturnType<typeof useConversationNavigation>['data']>[number];
 type ThreadDashboard = NonNullable<ReturnType<typeof useThreadDashboard>['data']>;
+type WorkspaceCompletion = WorkspaceDashboard['recentCompletions'][number];
 
 const ACTIVITY_ICON: Record<ConversationItem['activity'], IconName> = {
   chat: 'chat',
@@ -73,6 +77,7 @@ export function OverviewScreen() {
   const workspaceId = useCurrentWorkspaceId();
   const attention = useHumanAttention(workspaceId);
   const navigation = useConversationNavigation(workspaceId);
+  const workspaceDashboard = useWorkspaceDashboard(workspaceId);
   const audience = useThreadAudience([workspaceId]);
   const decide = useDecideAttention();
   const { failed: disconnected } = useConnection();
@@ -160,6 +165,7 @@ export function OverviewScreen() {
     (item) => item.state === 'needs-you' && !attentionThreadIds.has(item.thread.id)
   );
   const conversationByThread = new Map(conversations.map((item) => [item.thread.id, item]));
+  const recentCompletions = workspaceDashboard.data?.recentCompletions ?? [];
   const needsYouCount = attentionRows.length + extraNeedsYou.length;
   const caughtUp = attention.isSuccess && navigation.isSuccess && needsYouCount === 0;
 
@@ -274,6 +280,34 @@ export function OverviewScreen() {
                 ))}
               </Card>
             </>
+          )}
+        </section>
+      ) : null}
+
+      {!workspaceId ||
+      workspaceDashboard.isLoading ||
+      workspaceDashboard.isError ||
+      recentCompletions.length > 0 ? (
+        <section className="flex flex-col gap-2">
+          <Eyebrow>Finished recently</Eyebrow>
+          {!workspaceId || workspaceDashboard.isLoading ? (
+            <Skeleton lines={2} />
+          ) : workspaceDashboard.isError ? (
+            <InlineAlert
+              message="Couldn't load finished work."
+              onRetry={() => void workspaceDashboard.refetch()}
+            />
+          ) : (
+            <Card className="p-0 px-4">
+              {recentCompletions.map((completion) => (
+                <CompletionRow
+                  key={`${completion.threadId}:${completion.turnId}`}
+                  workspaceId={workspaceId}
+                  completion={completion}
+                  conversation={conversationByThread.get(completion.threadId) ?? null}
+                />
+              ))}
+            </Card>
           )}
         </section>
       ) : null}
@@ -397,6 +431,48 @@ function AttentionListRow({
             Open
           </Link>
         ) : null}
+      </div>
+    </ListRow>
+  );
+}
+
+/** Displays one completed Turn from the Workspace dashboard's bounded recent-completion projection. */
+function CompletionRow({
+  workspaceId,
+  completion,
+  conversation,
+}: {
+  workspaceId: string;
+  completion: WorkspaceCompletion;
+  conversation: ConversationItem | null;
+}) {
+  const href = threadPath(workspaceId, completion.threadId);
+  const activity = conversation?.activity;
+  const detail = [completionLabel(completion.completedAt)];
+  if (completion.artifactCount > 0) {
+    detail.push(`${completion.artifactCount} artifact${completion.artifactCount === 1 ? '' : 's'}`);
+  }
+  if (completion.summary) detail.push(completion.summary);
+
+  return (
+    <ListRow className="flex-wrap items-start sm:items-center">
+      {activity ? <Icon name={ACTIVITY_ICON[activity]} label={ACTIVITY_LABEL[activity]} /> : null}
+      <div className="min-w-0 flex-1">
+        <h3 title={completion.title} className="line-clamp-2 text-sm font-bold text-fg-strong">
+          {completion.title}
+        </h3>
+        <p className="mt-0.5 text-xs text-fg-muted">{detail.join(' · ')}</p>
+      </div>
+      <StatusLight tone="positive">Completed</StatusLight>
+      <div className="flex flex-wrap items-center gap-2">
+        <Link
+          to={href}
+          state={activity ? threadRouteState(activity) : undefined}
+          aria-label={openLabelFor(href, activity)}
+          className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+        >
+          Open
+        </Link>
       </div>
     </ListRow>
   );

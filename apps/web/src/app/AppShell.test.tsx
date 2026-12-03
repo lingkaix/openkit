@@ -58,6 +58,7 @@ function makeClient(): CoreClient {
       'thread.list': vi.fn().mockResolvedValue({ items: [] }),
       'conversation.navigation': vi.fn().mockResolvedValue({ items: [] }),
       'attention.list': vi.fn().mockResolvedValue({ items: [] }),
+      'workspace.dashboard': vi.fn().mockResolvedValue({ recentCompletions: [] }),
       'workspace.list': vi.fn().mockResolvedValue({
         items: [{ id: 'ws_00000000-0000-7b10-9af8-12fd37a880e0', name: 'Market research' }].map(
           (workspace) => ({
@@ -154,8 +155,8 @@ describe('AppShell navigation breakpoints (DESIGN.md §3.4 / §12)', () => {
     const phoneNavigation = screen.getByRole('navigation');
     const destinations = within(phoneNavigation).getAllByRole('button');
     expect(destinations).toHaveLength(5);
-    expect(destinations[0]).toHaveAccessibleName('Assistant');
-    expect(destinations[1]).toHaveAccessibleName('Work');
+    expect(destinations[0]).toHaveAccessibleName('Needs you');
+    expect(destinations[1]).toHaveAccessibleName('Assistant');
     expect(destinations[2]).toHaveAccessibleName('Knowledge');
     expect(destinations[3]).toHaveAccessibleName('Artifacts');
     expect(destinations[4]).toHaveAccessibleName('More');
@@ -717,6 +718,7 @@ function register_p2_nav_behavior_test_tsx_1() {
           .mockResolvedValue({ knowledge: [], skills: [], agents: [], models: [] }),
         'conversation.navigation': vi.fn().mockResolvedValue({ items: options.navigation ?? [] }),
         'attention.list': vi.fn().mockResolvedValue({ items: options.attention ?? [] }),
+        'workspace.dashboard': vi.fn().mockResolvedValue({ recentCompletions: [] }),
         'thread.list': vi.fn().mockResolvedValue({ items: options.threads ?? [] }),
         'thread.create': options.createThread ?? vi.fn().mockResolvedValue(readThread),
         'conversation.submit': vi.fn(),
@@ -892,7 +894,7 @@ function register_p2_nav_behavior_test_tsx_1() {
       expect(createThread).not.toHaveBeenCalled();
     });
 
-    it('opens the existing Assistant timeline at / when a chat-classified thread exists', async () => {
+    it('opens Needs you at / even when a chat-classified thread exists', async () => {
       const user = userEvent.setup();
       const chat = threadRecord('th_019a0000-0000-7000-8000-000000000140', 'Ship the notes');
       const createThread = vi.fn();
@@ -907,16 +909,17 @@ function register_p2_nav_behavior_test_tsx_1() {
       renderAt('/', client);
 
       await waitFor(() =>
-        expect(screen.getByLabelText('Location')).toHaveTextContent(
-          `/w/${WORKSPACE_ID}/t/${chat.id}`
-        )
+        expect(screen.getByLabelText('Location')).toHaveTextContent('/needs-you')
       );
       expect(createThread).not.toHaveBeenCalled();
       expect(
-        await screen.findByRole('heading', { level: 1, name: 'Ship the notes' })
+        await screen.findByRole('heading', { level: 1, name: 'Needs you' })
       ).toBeInTheDocument();
+      expect(
+        screen.queryByRole('heading', { level: 1, name: 'Ship the notes' })
+      ).not.toBeInTheDocument();
 
-      // The Personal Assistant is the personal Workspace's timeline, not this Chat.
+      // The Personal Assistant remains one explicit destination, not the first screen.
       await user.click(await screen.findByRole('button', { name: 'Personal Assistant' }));
       expect(screen.getByLabelText('Location')).toHaveTextContent('/assistant');
       expect(await screen.findByText('Your account has no personal Workspace yet.')).toBeVisible();
@@ -974,7 +977,8 @@ function register_p2_nav_behavior_test_tsx_1() {
       ).toBeInTheDocument();
       // B1 follow-up: the Needs you page holds Needs you only, and names it once.
       expect(screen.queryByText('Personal Assistant')).not.toBeInTheDocument();
-      expect(screen.getAllByText('Needs you', { exact: true })).toHaveLength(1);
+      const main = screen.getByRole('main');
+      expect(within(main).getAllByText('Needs you', { exact: true })).toHaveLength(1);
       expect(
         screen.queryByRole('navigation', { name: 'Primary workspace navigation' })
       ).not.toBeInTheDocument();
@@ -1002,7 +1006,7 @@ function register_p2_nav_behavior_test_tsx_1() {
       ).toHaveAttribute('aria-current', 'page');
     });
 
-    it('keeps attention out of the phone row and lists Needs you from More', async () => {
+    it('opens Needs you directly from the phone row and keeps full navigation in More', async () => {
       const user = userEvent.setup();
       setViewportWidth(360);
       const client = makeClient({
@@ -1010,12 +1014,19 @@ function register_p2_nav_behavior_test_tsx_1() {
           attentionRow('q1', 'Answer required', 'th_019a0000-0000-7000-8000-000000000160'),
         ],
       });
-      renderAt('/needs-you', client);
+      renderAt('/work', client);
 
       const navigation = await screen.findByRole('navigation', { name: 'Sections' });
+      const needsYou = within(navigation).getByRole('button', { name: /^Needs you$/ });
+      expect(needsYou).toBeVisible();
+      await user.click(needsYou);
+
+      await waitFor(() =>
+        expect(screen.getByLabelText('Location')).toHaveTextContent('/needs-you')
+      );
       expect(
-        within(navigation).queryByRole('button', { name: /^Needs you/ })
-      ).not.toBeInTheDocument();
+        await screen.findByRole('heading', { level: 1, name: 'Needs you' })
+      ).toBeInTheDocument();
 
       await user.click(within(navigation).getByRole('button', { name: 'More' }));
       const drawer = await screen.findByRole('dialog');

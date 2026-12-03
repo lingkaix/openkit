@@ -502,9 +502,9 @@ async function expectLiveApproval(surface: 'desktop' | 'phone', scroll: ReturnTy
 
   const navigation = screen.getByRole('navigation', { name: 'Sections' });
   const user = userEvent.setup();
-  await user.click(within(navigation).getByRole('button', { name: 'Work' }));
-  const tasks = await screen.findByRole('tab', { name: /^Tasks/ });
-  await waitFor(() => expect(within(tasks).getByText('1')).toBeInTheDocument(), {
+  await user.click(within(navigation).getByRole('button', { name: 'Needs you' }));
+  await screen.findByRole('heading', { level: 1, name: 'Needs you' });
+  await waitFor(() => expect(screen.getByText('1 need you')).toBeInTheDocument(), {
     timeout: 8_000,
   });
 }

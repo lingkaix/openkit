@@ -1183,7 +1183,7 @@ describe('Needs you (board 07)', () => {
     expect(screen.queryByText(large)).not.toBeInTheDocument();
     expect(screen.getByText(/Exact effect unavailable; approval disabled/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled();
+    expect(await screen.findByRole('button', { name: 'Deny' })).toBeEnabled();
   });
 
   it('keeps authorized denial available when attention detail is unavailable', async () => {
@@ -1577,8 +1577,27 @@ describe('Needs you (board 07)', () => {
     ).toBeInTheDocument();
   });
 
-  it('keeps a completed idle task out of the ongoing list', async () => {
+  it('keeps a completed idle task out of in progress and lists it as finished recently', async () => {
     const threadId = allocateEntityId('th');
+    const workspaceDashboard = vi.fn().mockResolvedValue({
+      workspace: WORKSPACE_A,
+      counts: { ...WORKSPACE_COUNTS, providerCount: 1 },
+      defaultContext: { agentId: null },
+      agentHealth: [],
+      recentThreads: [],
+      activeWork: [],
+      recentCompletions: [
+        {
+          threadId,
+          title: 'Completed task',
+          turnId: 'tu_completed',
+          completedAt: TIMESTAMP_NEW,
+          artifactCount: 2,
+          summary: 'Draft ready for review',
+        },
+      ],
+      attentionNeeded: [],
+    });
     const dashboard = vi.fn().mockResolvedValue({
       now: {
         turnId: 'tu_completed',
@@ -1594,6 +1613,7 @@ describe('Needs you (board 07)', () => {
       '/needs-you',
       makeClient({
         operations: {
+          'workspace.dashboard': workspaceDashboard,
           'conversation.navigation': vi.fn().mockResolvedValue({
             items: [
               overviewConversation({
@@ -1610,8 +1630,19 @@ describe('Needs you (board 07)', () => {
       })
     );
 
-    await waitFor(() => expect(dashboard).toHaveBeenCalled());
-    expect(screen.queryByRole('heading', { name: 'Completed task' })).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(workspaceDashboard).toHaveBeenCalledWith({ workspaceId: WORKSPACE_A.id })
+    );
+    expect(screen.getByText('Finished recently')).toBeInTheDocument();
+    const heading = await screen.findByRole('heading', { name: 'Completed task' });
+    const row = heading.closest('[class*="border-b"]') as HTMLElement;
+    expect(within(row).getByText(/Finished/)).toBeInTheDocument();
+    expect(within(row).getByText(/2 artifacts/)).toBeInTheDocument();
+    expect(within(row).getByText(/Draft ready for review/)).toBeInTheDocument();
+    expect(within(row).getByRole('link', { name: 'Open task' })).toHaveAttribute(
+      'href',
+      `/w/${WORKSPACE_A.id}/t/${threadId}`
+    );
     expect(screen.queryByText('In progress')).not.toBeInTheDocument();
   });
 

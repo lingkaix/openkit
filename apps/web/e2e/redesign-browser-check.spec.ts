@@ -111,12 +111,17 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
 
     await check(`${viewport.name} sandbox select`, async () => {
       if (phone) {
+        // B2: on a phone, New Task lives in the More drawer's Workspace group ⋯ menu.
         await page
           .getByRole('navigation', { name: 'Sections' })
-          .getByRole('button', { name: 'Work', exact: true })
+          .getByRole('button', { name: 'More', exact: true })
           .click();
-        await page.getByRole('tab', { name: 'Tasks', exact: true }).click();
-        await page.getByRole('button', { name: 'New Task', exact: true }).click();
+        await page
+          .getByRole('dialog', { name: 'More' })
+          .getByRole('button', { name: / options$/ })
+          .first()
+          .click();
+        await page.getByRole('menuitem', { name: 'New Task', exact: true }).click();
       } else {
         // B2: New Task lives in the Workspace group's ⋯ menu until the B3 Composer.
         await page
