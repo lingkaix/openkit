@@ -5116,12 +5116,28 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       rollback.resolve();
       return writeRelease(post);
     }) : undefined;
+    const drain = scenario === 'idle eviction and reattachment'
+      ? vi.spyOn(harnessRecords, 'claimNanoHostIdleSandboxDrain')
+      : undefined;
+    if (drain) onTestFinished(() => { drain.mockRestore(); });
     const incoming = complete(workspaceA, threadA2);
     try {
       await Promise.race([
         firstInspection.promise,
         incoming.then(() => { throw new Error('Successor completed before Host detachment was inspected.'); }),
       ]);
+      if (drain) {
+        const originalSandbox = readOriginalRelease().claim!;
+        expect(drain).toHaveBeenCalledExactlyOnceWith(
+          coreDb,
+          expect.objectContaining({ sandboxRuntimeId: originalSandbox.sandboxRuntimeId }),
+          expect.anything()
+        );
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite.prepare('SELECT drain_state AS drainState FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
+            .get(originalSandbox.sandboxRuntimeId)
+        )).toEqual({ drainState: 'draining' });
+      }
       expect(volumes!.get(original!.storageRef)).toMatchObject({ attachment: null, bytes: originalBytes });
       expect(readProjectAStorage()).toContainEqual(original);
       expect(readOriginalRelease()).toMatchObject({
@@ -5133,6 +5149,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     try {
       if (probe) await Promise.race([rollback.promise, incoming]);
       await incoming;
+      if (drain) expect(drain).toHaveBeenCalledTimes(1);
     } finally {
       probe?.mockRestore();
     }
@@ -33943,7 +33960,9 @@ async function expectHeldLoginRetirement(
   const resultStart = results.mock.calls.length;
   try {
     if (expectRefusal) {
+      expect(before.sandbox).toMatchObject({ drain_state: 'accepting' });
       await expectRefusal(request());
+      expect(native.effects.slice(effectStart)).toEqual([]);
     } else {
       await expect(request()).rejects.toMatchObject({
         code: 'storage_fenced',
@@ -37180,6 +37199,21 @@ it.skipIf(process.env.OPENKIT_CARRIED_LOGIN_DRAIN !== '1')('fences same-account 
     const manager = createRuntimeConfigManager({ dataRoot: coreDb.dataRoot });
     const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
     const enqueueCreate = dispatch.effect.bind(dispatch);
+    const hostId = testEntityId('host', 'shared-login-drain');
+    const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId: hostId });
+    expect(target.identityId).toBe(hostId);
+    await currentAdmittedTestNanoHostOwner(coreDb)!.enrollTransport({
+      kind: 'enroll',
+      actor: { kind: 'local', userId: ownerUserId },
+      record: {
+        tokenId: testEntityId('nhtok', 'shared-login-drain'),
+        tokenHash: `sha256:${'e'.repeat(64)}`,
+        ownerNanoHostIdentityId: hostId,
+        deploymentId: target.deploymentId,
+        responsibleServerAdminActorId: ownerUserId,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+    });
     native = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () => manager.current(),
       vaultBackend: () => vault.backend(),
@@ -37197,7 +37231,6 @@ it.skipIf(process.env.OPENKIT_CARRIED_LOGIN_DRAIN !== '1')('fences same-account 
       })
     );
     await manager.bindNativePolicyPublication(coreDb);
-    const target = await recordTestNativeRuntimeTarget(coreDb);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const address = server.address();
