@@ -54,8 +54,8 @@ import { FsStore } from '../lib/store.js';
 import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import {
   matchConsumedNanoHostDelete,
+  readCoveredNanoHostHarnessResult,
   readNanoHostReadyBindingCleanup,
-  readNanoHostUnknownJournalCommand,
   readOriginalNanoHostDeleteAddress,
   readOriginalNanoHostPlacementForAttempt,
 } from '../runtime/nanohost-harness-records.js';
@@ -64,6 +64,7 @@ import {
   type SchedulerWorkerStorageChoice,
 } from '../scheduler-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { readNanoHostEpochFenceReservedAt } from '../storage/command-request-records.js';
 import {
   decode as decodeControlProduct,
   openControlStoreProductReadHandle,
@@ -2683,7 +2684,65 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const child = journal.child!;
     const fingerprint = journal.resultFingerprint!;
     journal.consume ??= this.harnessConsumptionIntent(child, fingerprint);
-    const consume = journal.consume;
+    journal.consumerReceipt = await this.consumeRecordedHarnessResult(
+      {
+        store: journal.store,
+        workspaceScope: journal.workspaceScope,
+        reader: journal.reader!,
+        child,
+        consume: journal.consume,
+      },
+      result,
+      harnessBindingRef,
+      fingerprint,
+      (pending.closeDeparture?.expectedReferenceId != null
+        ? pending.closeDeparture.completedAt
+        : undefined) ?? new Date().toISOString(),
+      async () => {
+        if (!pending.steer) return;
+        const target = pending.steer.target;
+        if (
+          result.disposition === 'succeeded' &&
+          (result.body.state !== 'accepted' ||
+            result.body.turnId !== target.turnId ||
+            result.body.inputItemId !== target.inputItemId ||
+            result.body.inputDigest !== target.inputDigest)
+        )
+          throw new Error('Native steer acceptance does not identify its original input.');
+        await pending.steer.control.complete({
+          disposition:
+            result.disposition === 'succeeded'
+              ? 'accepted'
+              : result.disposition === 'refused'
+                ? 'refused'
+                : 'unknown',
+          reason:
+            result.disposition === 'succeeded'
+              ? null
+              : typeof result.body.reasonCode === 'string'
+                ? result.body.reasonCode
+                : 'outcome_unknown',
+        });
+      }
+    );
+  }
+
+  /** Acknowledges only the original settled bytes; no live producer or Host reply is needed. */
+  private async consumeRecordedHarnessResult(
+    journal: {
+      store: FsStore;
+      workspaceScope: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>;
+      reader: ExecutionStepJournalReader;
+      child: ExecutionJournalIntent;
+      consume: ExecutionJournalIntent;
+    },
+    result: NanoHostHarnessResult,
+    harnessBindingRef: string,
+    fingerprint: string,
+    timestamp: string,
+    beforeAcknowledge?: () => Promise<void>
+  ): Promise<string> {
+    const { child, consume } = journal;
     const state =
       result.disposition === 'succeeded'
         ? 'completed'
@@ -2723,31 +2782,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         throw new Error('NanoHost Harness retained consumption replay conflicts.');
     }
-    if (pending.steer) {
-      const target = pending.steer.target;
-      if (
-        result.disposition === 'succeeded' &&
-        (result.body.state !== 'accepted' ||
-          result.body.turnId !== target.turnId ||
-          result.body.inputItemId !== target.inputItemId ||
-          result.body.inputDigest !== target.inputDigest)
-      )
-        throw new Error('Native steer acceptance does not identify its original input.');
-      await pending.steer.control.complete({
-        disposition:
-          result.disposition === 'succeeded'
-            ? 'accepted'
-            : result.disposition === 'refused'
-              ? 'refused'
-              : 'unknown',
-        reason:
-          result.disposition === 'succeeded'
-            ? null
-            : typeof result.body.reasonCode === 'string'
-              ? result.body.reasonCode
-              : 'outcome_unknown',
-      });
-    }
+    await beforeAcknowledge?.();
     const receipt = JSON.stringify({
       workspaceId: journal.workspaceScope.workspaceId,
       turnId: child.execution.workId,
@@ -2760,10 +2795,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         result,
         harnessBindingRef,
         consumerReceipt: receipt,
-        timestamp:
-          (pending.closeDeparture?.expectedReferenceId != null
-            ? pending.closeDeparture.completedAt
-            : undefined) ?? new Date().toISOString(),
+        timestamp,
       },
       this.harnessTurnLifecycle()
     );
@@ -2781,7 +2813,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     ) {
       throw new Error('NanoHost Harness receipt consumption replay conflicts.');
     }
-    journal.consumerReceipt = receipt;
+    return receipt;
   }
 
   /** Compatibility is not a Sandbox identity, even when the Factory has a cache hit. */
@@ -3828,7 +3860,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       later ? { attemptId, sandboxBindingRef, sandboxRuntimeId, originPhysicalEpoch } : undefined,
       join
     );
-    const retiredCommand = this.readNanoHost((native) => {
+    const retired = this.readNanoHost((native) => {
       const covered = requireCorePlacementWriterAbsence(
         this.coreDb,
         native,
@@ -3856,20 +3888,32 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         original.lease.attempt.fenceRef !== fence
       )
         return null;
-      const command = readNanoHostUnknownJournalCommand(native, original.lease, sandboxRuntimeId);
-      return command && { ...original, command };
+      const reservedAt = readNanoHostEpochFenceReservedAt(this.coreDb, fence);
+      const cutoff = reservedAt && Date.parse(reservedAt);
+      if (typeof cutoff !== 'number' || !Number.isFinite(cutoff))
+        throw new NanoHostCleanupFencePendingError();
+      return {
+        ...original,
+        fence,
+        cutoff: BigInt(cutoff) * 1_000_000n,
+        result: readCoveredNanoHostHarnessResult(native, original.lease, sandboxRuntimeId),
+      };
     });
-    if (retiredCommand) await this.endFencedHarnessWait(retiredCommand);
+    if (retired) await this.endFencedWorkspaceInvocations(retired);
     return completion;
   }
 
-  /** Ends only the Workspace pair joined to an exact unknown command on the covered predecessor. */
-  private async endFencedHarnessWait({
+  /** Ends only stale invocations; admission's terminal and release obligations keep their owners. */
+  private async endFencedWorkspaceInvocations({
     lease: { attempt },
     requestId,
-    command,
+    fence,
+    cutoff,
+    result,
   }: NonNullable<ReturnType<typeof readRetainedNanoHostSubmission>> & {
-    command: NonNullable<ReturnType<typeof readNanoHostUnknownJournalCommand>>;
+    fence: string;
+    cutoff: bigint;
+    result: ReturnType<typeof readCoveredNanoHostHarnessResult>;
   }): Promise<void> {
     const workspace = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
     try {
@@ -3885,34 +3929,29 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         owner: { kind: 'workspace' as const, workspaceId: attempt.workspaceId },
         executionId,
       };
-      const [stepId, extra] = workspace.sqlite
-        .prepare(`SELECT step_id FROM control_execution_steps WHERE execution_id=?
-        AND json_extract(control_json,'$.attemptId')=? AND json_extract(control_json,'$.operationId')=?
-        AND json_extract(control_json,'$.kind')<>'consume-receipt' LIMIT 2`)
-        .pluck()
-        .all(executionId, attempt.attemptId, command.operationId) as string[];
-      if (extra) throw new NanoHostCleanupFencePendingError();
-      if (!stepId) return;
-      const child = readExecutionJournalInvocation(workspace, { execution, stepId });
-      if (child.state !== 'intent' && child.state !== 'unknown') return;
-      if (!child.parent || !isDeepStrictEqual(child.parent.ref.execution, execution))
+      const root = readExecutionJournalRoot(workspace, execution);
+      const expectedRoot = (original: {
+        attemptId: string;
+        bindingRef: string | null;
+        inputRef: string | null;
+      }) =>
+        commandInputHash({
+          turnId: attempt.turnId,
+          attemptId: original.attemptId,
+          bindingRef: original.bindingRef,
+          packageSnapshotId: original.inputRef,
+        });
+      const original =
+        root.fingerprint === expectedRoot(attempt)
+          ? attempt
+          : readReleasedSandboxRefusalPredecessor(this.coreDb, attempt, attempt.attemptId);
+      if (!original || root.fingerprint !== expectedRoot(original))
         throw new NanoHostCleanupFencePendingError();
-      const wait = readExecutionJournalInvocation(workspace, child.parent.ref);
-      const kind =
-        command.operation === 'turn.interrupt'
-          ? 'cancel'
-          : command.operation === 'turn.steer'
-            ? 'deliver-steer'
-            : command.operation === 'turn.start'
-              ? 'deliver-start'
-              : 'inspect-cleanup';
       const actor = requireSchedulerExecutionAttemptAdmissionContext(
         this.coreDb,
         attempt.attemptId
       ).triggerActor;
-      const root = readExecutionJournalRoot(workspace, execution);
-      const matches = (step: ExecutionInvocation) =>
-        step.control.kind === kind &&
+      const owns = (step: ExecutionInvocation) =>
         step.control.attemptId === attempt.attemptId &&
         step.control.workId === attempt.turnId &&
         isDeepStrictEqual(step.control.actor, actor) &&
@@ -3920,37 +3959,184 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           attempt.turnId,
           attempt.agentSessionId,
           attempt.attemptId,
-        ]) &&
-        isDeepStrictEqual(step.control.inputRefs, [attempt.turnId, attempt.inputRef]) &&
-        step.control.fingerprint ===
-          commandInputHash({ execution: root.fingerprint, kind, carriage: step.carriage }) &&
-        step.carriage.bindingRef === command.bindingRef;
-      if (
-        !matches(child) ||
-        child.carriage.operation !== command.operation ||
-        child.carriage.requestId !== command.operationId ||
-        child.carriage.sequence !== command.sequence ||
-        !matches(wait) ||
-        wait.parent !== null ||
-        wait.control.operationId !== null ||
-        wait.carriage.operation !== `worker.${command.operation}.wait` ||
-        wait.carriage.requestId !== (requestId ?? attempt.turnId) ||
-        wait.carriage.sequence !== null ||
-        child.parent.deadlineUnixNano !== wait.control.deadlineUnixNano
-      )
-        throw new NanoHostCleanupFencePendingError();
+        ]);
+      const reader = createScopedHarnessJournalReader(workspace, execution.owner);
       const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
-      // Settle the child first. Its retained unknown row still pins the wait after an interrupted ACK.
-      for (const step of [child, wait]) {
-        if (step.state !== 'intent') continue;
-        const current = readExecutionJournalRoot(workspace, execution);
-        const spanJson = workspace.sqlite
-          .prepare(
-            'SELECT span_json FROM control_execution_steps WHERE execution_id=? AND step_id=?'
-          )
+      const readStep = (stepId: string) =>
+        readExecutionJournalInvocation(workspace, { execution, stepId });
+      const readIntent = (step: ExecutionInvocation): ExecutionJournalIntent => {
+        const row = workspace.sqlite
+          .prepare(`SELECT span_json AS span, inspected_execution_id AS inspectedExecutionId,
+            inspected_step_id AS inspectedStepId FROM control_execution_steps WHERE execution_id=? AND step_id=?`)
+          .get(executionId, step.ref.stepId) as {
+          span: string;
+          inspectedExecutionId: string | null;
+          inspectedStepId: string | null;
+        };
+        return {
+          execution: {
+            ref: execution,
+            definitionVersion: root.definitionVersion,
+            workId: root.workId,
+            fingerprint: root.fingerprint,
+            exclusionRefs: root.exclusionRefs,
+            span: { ...root.span, endTimeUnixNano: null },
+          },
+          stepId: step.ref.stepId,
+          parentStepId: step.parent?.ref.stepId ?? null,
+          parent: step.parent,
+          control: step.control,
+          carriage: step.carriage,
+          inspectedStep:
+            row.inspectedStepId && row.inspectedExecutionId
+              ? {
+                  execution: { owner: execution.owner, executionId: row.inspectedExecutionId },
+                  stepId: row.inspectedStepId,
+                }
+              : null,
+          span: { ...decodeExecutionJournalSpan(JSON.parse(row.span)), endTimeUnixNano: null },
+        };
+      };
+      const stale = (step: ExecutionInvocation) =>
+        owns(step) && step.clock.admittedUnixNano < cutoff;
+      if (result) {
+        const fingerprint = commandInputHash(result.result).slice('sha256:'.length);
+        const matchesInvocation = (step: ExecutionInvocation) =>
+          isDeepStrictEqual(step.control.inputRefs, [attempt.turnId, attempt.inputRef]) &&
+          step.control.fingerprint ===
+            commandInputHash({
+              execution: root.fingerprint,
+              kind: step.control.kind,
+              carriage: step.carriage,
+            });
+        const children = workspace.sqlite
+          .prepare(`SELECT step_id FROM control_execution_steps WHERE execution_id=?
+            AND json_extract(control_json,'$.attemptId')=? AND json_extract(control_json,'$.operationId')=?
+            AND json_extract(control_json,'$.kind')<>'consume-receipt' LIMIT 2`)
           .pluck()
-          .get(executionId, step.ref.stepId) as string;
-        const span = decodeExecutionJournalSpan(JSON.parse(spanJson));
+          .all(executionId, attempt.attemptId, result.operationId) as string[];
+        if (children.length > 1) throw new NanoHostCleanupFencePendingError();
+        if (children[0]) {
+          const child = readStep(children[0]);
+          if (stale(child)) {
+            if (
+              !child.parent ||
+              !isDeepStrictEqual(child.parent.ref.execution, execution) ||
+              child.carriage.operation !== result.operation ||
+              child.carriage.bindingRef !== result.bindingRef ||
+              child.carriage.sequence !== result.sequence ||
+              child.carriage.requestId !== result.operationId ||
+              !matchesInvocation(child)
+            )
+              throw new NanoHostCleanupFencePendingError();
+            const wait = readStep(child.parent.ref.stepId);
+            const companions = workspace.sqlite
+              .prepare(`SELECT step_id FROM control_execution_steps WHERE execution_id=? AND inspected_execution_id=?
+                AND inspected_step_id=? AND json_extract(control_json,'$.kind')='consume-receipt' LIMIT 2`)
+              .pluck()
+              .all(executionId, executionId, child.ref.stepId) as string[];
+            if (companions.length > 1) throw new NanoHostCleanupFencePendingError();
+            const existing = companions[0] ? readStep(companions[0]) : undefined;
+            const childIntent = readIntent(child);
+            const expected = this.harnessConsumptionIntent(childIntent, fingerprint);
+            const { invocationId: _newId, outputRefs: _newOutputs, ...control } = expected.control;
+            if (existing) {
+              const {
+                invocationId: _id,
+                outputRefs: _outputs,
+                ...originalControl
+              } = existing.control;
+              if (
+                !isDeepStrictEqual(originalControl, control) ||
+                existing.parent !== null ||
+                !isDeepStrictEqual(existing.carriage, expected.carriage)
+              )
+                throw new NanoHostCleanupFencePendingError();
+            }
+            if (
+              child.state === 'intent' ||
+              existing?.state === 'intent' ||
+              wait.state === 'intent'
+            ) {
+              if (
+                !stale(wait) ||
+                wait.parent !== null ||
+                wait.control.kind !== child.control.kind ||
+                wait.control.operationId !== null ||
+                wait.carriage.sequence !== null ||
+                wait.carriage.operation !== `worker.${result.operation}.wait` ||
+                wait.carriage.requestId !== (requestId ?? attempt.turnId) ||
+                wait.carriage.bindingRef !== result.bindingRef ||
+                !matchesInvocation(wait) ||
+                child.parent.deadlineUnixNano !== wait.control.deadlineUnixNano ||
+                (!existing && child.state !== 'intent')
+              )
+                throw new NanoHostCleanupFencePendingError();
+              // A companion created here is not a swept stale step: it belongs to this exact
+              // result's existing atomic settle/consume path, including replay after a crash.
+              await this.consumeRecordedHarnessResult(
+                {
+                  store,
+                  workspaceScope: workspace,
+                  reader,
+                  child: childIntent,
+                  consume: existing ? readIntent(existing) : expected,
+                },
+                result.result,
+                result.bindingRef,
+                fingerprint,
+                new Date().toISOString()
+              );
+              if (wait.state === 'intent')
+                await endWorkerTurnJournalStep(
+                  store,
+                  workspace,
+                  readIntent(wait),
+                  'completed',
+                  result.result.disposition === 'succeeded' ? [result.operationId] : []
+                );
+            }
+          }
+        }
+      }
+      // Re-read the open set after consumption. Reverse ordinal ends children before waits/wrappers.
+      const open = readExecutionJournalRoot(workspace, execution).openSteps;
+      for (const ref of [...open].reverse()) {
+        const step = readStep(ref.stepId);
+        if (!stale(step)) continue;
+        const { kind } = step.control;
+        if (
+          (kind === 'terminal-publication' || kind === 'release') &&
+          step.carriage.operation === `worker.${kind}` &&
+          step.control.fingerprint === root.fingerprint
+        )
+          continue;
+        // An inspection naming this fence is downstream of it, even across wall clock drift.
+        if (
+          kind === 'inspect-cleanup' &&
+          step.carriage.operation === 'worker.release-inspection' &&
+          step.carriage.requestId === fence &&
+          step.control.operationId === fence
+        )
+          continue;
+        if (
+          ![
+            'materialize',
+            'resolve-setup',
+            'validate-setup',
+            'open-session',
+            'inspect-session',
+            'deliver-start',
+            'deliver-steer',
+            'cancel',
+            'collect',
+            'inspect-cleanup',
+            'consume-receipt',
+          ].includes(kind)
+        )
+          throw new NanoHostCleanupFencePendingError();
+        const current = readExecutionJournalRoot(workspace, execution);
+        const { span } = readIntent(step);
         const now = BigInt(Date.now()) * 1_000_000n;
         await store.settleWorkspaceExecutionJournalStep(attempt.workspaceId, {
           ref: step.ref,
