@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Button, RadioGroup, TextField } from '../../../primitives';
 import {
   capInlineOutput,
@@ -63,8 +63,21 @@ export function DecisionSheet({
   const missingId = `sheet-missing-${item.id}`;
   const holdId = `sheet-hold-${item.id}`;
   const handoff = question ? item.assistantHandoff : undefined;
-  const [handoffReady, setHandoffReady] = useState(!handoff);
+  const requestId = question ? item.userInputRequestId : '';
+  const [readyRequestId, setReadyRequestId] = useState<string | null>(null);
+  const onHandoffReady = useCallback(
+    (ready: boolean) => {
+      setReadyRequestId((current) => {
+        if (ready) return requestId;
+        return current === requestId ? null : current;
+      });
+    },
+    [requestId]
+  );
   const answerState = useQuestionAnswers(question ? item : null);
+  const confirmsExactHandoff =
+    Boolean(handoff) && Object.values(answerState?.answers ?? {}).includes('Confirm exact handoff');
+  const handoffReady = !confirmsExactHandoff || readyRequestId === requestId;
   return (
     <PhoneSheetFrame
       label={timelineCopy.decisionSheet}
@@ -135,7 +148,7 @@ export function DecisionSheet({
               pending={Boolean(pending)}
               held={held}
               state={answerState}
-              onHandoffReady={setHandoffReady}
+              onHandoffReady={onHandoffReady}
             />
           )
         ) : (

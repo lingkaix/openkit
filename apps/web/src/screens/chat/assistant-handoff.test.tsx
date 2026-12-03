@@ -88,6 +88,30 @@ const requestItem = ItemSchema.parse({
   completedAt: '2026-07-21T00:00:02.000Z',
 });
 
+const formatItem = ItemSchema.parse({
+  id: 'it_00000000-0000-722b-8b9c-ef21b6ead701',
+  owner: { kind: 'workspace', workspaceId: ORIGIN_WORKSPACE },
+  threadId: ORIGIN_THREAD,
+  turnId: REQUEST_TURN,
+  type: 'user-input-request',
+  status: 'completed',
+  responsibleUserId: USER,
+  userInputRequestId: 'uir_format',
+  prompt: 'Choose how the answer should be written.',
+  questions: [
+    {
+      id: 'format',
+      header: 'Format',
+      question: 'Which format should the answer use?',
+      options: [{ label: 'Text', description: 'Plain text.' }],
+      isOther: false,
+      isSecret: false,
+    },
+  ],
+  createdAt: '2026-07-21T00:00:05.000Z',
+  completedAt: '2026-07-21T00:00:05.000Z',
+});
+
 const responseItem = ItemSchema.parse({
   id: RESPONSE_ITEM,
   owner: { kind: 'workspace', workspaceId: ORIGIN_WORKSPACE },
@@ -419,5 +443,78 @@ describe('Assistant handoff presentation', () => {
     await user.click(refresh);
     const link = await screen.findByRole('link', { name: 'Open the receiving Thread' });
     expect(link).toHaveAttribute('href', `/w/${ORIGIN_WORKSPACE}/t/${RECEIVING_THREAD}`);
+  });
+
+  it('submits Text for the next phone question while an unresolved handoff sheet stays open', async () => {
+    if (requestItem.type !== 'user-input-request' || formatItem.type !== 'user-input-request') {
+      throw new Error('request fixture');
+    }
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    const queryClient = queryClientWithWorkspaces(false);
+    const client = handoffClient({
+      'workspace.list': vi.fn(() => new Promise(() => {})),
+      'workspace.resources': vi.fn(() => new Promise(() => {})),
+      'conversation.targets': vi.fn(() => new Promise(() => {})),
+    });
+    const sheet = (item: typeof requestItem | typeof formatItem) => {
+      if (item.type !== 'user-input-request') throw new Error('request fixture');
+      return (
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <DecisionSheet
+              item={item}
+              actor="Assistant"
+              blocking={false}
+              effectText={null}
+              more={0}
+              onSubmitAnswers={submit}
+              onClose={() => {}}
+            />
+          </CoreClientProvider>
+        </QueryClientProvider>
+      );
+    };
+    const view = render(sheet(requestItem));
+
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    view.rerender(sheet(formatItem));
+    await user.click(screen.getByRole('radio', { name: 'Text' }));
+    const submitAnswers = screen.getByRole('button', { name: 'Submit answers' });
+    expect(submitAnswers).toBeEnabled();
+    await user.click(submitAnswers);
+    expect(submit).toHaveBeenCalledWith('uir_format', { format: ['Text'] });
+  });
+
+  it('submits Do not start on the phone sheet while the destination name is unresolved', async () => {
+    if (requestItem.type !== 'user-input-request') throw new Error('request fixture');
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    renderWithQuery(
+      <DecisionSheet
+        item={requestItem}
+        actor="Assistant"
+        blocking={false}
+        effectText={null}
+        more={0}
+        onSubmitAnswers={submit}
+        onClose={() => {}}
+      />,
+      {
+        seedWorkspace: false,
+        operations: {
+          'workspace.list': vi.fn(() => new Promise(() => {})),
+          'workspace.resources': vi.fn(() => new Promise(() => {})),
+          'conversation.targets': vi.fn(() => new Promise(() => {})),
+        },
+      }
+    );
+
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'Do not start' }));
+    const submitAnswers = screen.getByRole('button', { name: 'Submit answers' });
+    expect(submitAnswers).toBeEnabled();
+    await user.click(submitAnswers);
+    expect(submit).toHaveBeenCalledWith('uir_handoff', { handoff: ['Do not start'] });
   });
 });

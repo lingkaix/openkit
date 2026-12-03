@@ -1,5 +1,5 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useCallback, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AssistantMessage,
@@ -195,9 +195,22 @@ function UserInputRequestView({
   emphasizePrimary,
 }: UserInputRequestViewProps) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [handoffReady, setHandoffReady] = useState(() => !item.assistantHandoff);
+  const requestId = item.userInputRequestId;
+  const [readyRequestId, setReadyRequestId] = useState<string | null>(null);
+  const onHandoffReady = useCallback(
+    (ready: boolean) => {
+      setReadyRequestId((current) => {
+        if (ready) return requestId;
+        return current === requestId ? null : current;
+      });
+    },
+    [requestId]
+  );
   const containsSecret = item.questions.some((question) => question.isSecret);
   const complete = item.questions.every((question) => Boolean(answers[question.id]?.trim()));
+  const confirmsExactHandoff =
+    Boolean(item.assistantHandoff) && Object.values(answers).includes('Confirm exact handoff');
+  const handoffReady = !confirmsExactHandoff || readyRequestId === requestId;
 
   return (
     <div role="status" aria-label="Needs your input">
@@ -237,7 +250,7 @@ function UserInputRequestView({
                 {item.assistantHandoff ? (
                   <AssistantHandoffQuestion
                     handoff={item.assistantHandoff}
-                    onReady={setHandoffReady}
+                    onReady={onHandoffReady}
                   />
                 ) : (
                   <p className="text-xs text-fg-muted">{question.question}</p>
