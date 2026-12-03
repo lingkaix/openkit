@@ -145,7 +145,7 @@ export function DecisionSheet({
           <section aria-label="Complete exact effect">
             {capInlineOutput(
               utf8ByteLength(effectText),
-              <pre className="overflow-auto whitespace-pre-wrap break-all">{effectText}</pre>
+              <p className="overflow-auto whitespace-pre-wrap break-all">{effectText}</p>
             )}
           </section>
         ) : null}

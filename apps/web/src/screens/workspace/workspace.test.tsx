@@ -1118,6 +1118,43 @@ describe('Needs you (board 07)', () => {
 
   it('waits for complete exact detail before enabling an attention grant', async () => {
     const detail = createDeferred<unknown>();
+    const effectDetail = JSON.stringify({
+      operation: 'goal.plan.approve',
+      goalId: 'goal_report',
+      planVersionId: 'gp_report',
+      digest: `sha256:${'a'.repeat(64)}`,
+      bytes: JSON.stringify({
+        intentBasis: { revision: 0, intent: 'Ship the market report' },
+        cards: [],
+        permittedAdjustments: 'Reorder steps only.',
+        completionEvidence: ['Report Artifact'],
+        boundaries: 'Do not publish externally.',
+      }),
+      goalDomain: {
+        statement: {
+          scope: {
+            subjects: [{ kind: 'agent', id: 'goal-coordinator' }],
+            actions: ['artifact.write'],
+            resources: [
+              {
+                kind: 'mcp-tool',
+                workspaceId: 'ws_report',
+                serverId: 'srv_market',
+                toolName: 'save_report',
+              },
+            ],
+          },
+          lifetime: {
+            uses: 1,
+            anchor: {
+              kind: 'goal',
+              id: 'goal_report',
+              owner: { kind: 'workspace', workspaceId: 'ws_report' },
+            },
+          },
+        },
+      },
+    });
     const client = makeClient({
       operations: {
         'attention.list': vi.fn().mockResolvedValue({ items: [APPROVAL_ROW] }),
@@ -1139,13 +1176,22 @@ describe('Needs you (board 07)', () => {
             approvalEffect: {
               status: 'available',
               summary: 'Summary: One effect',
-              detail: '{"recipient":"late complete argument"}',
+              detail: effectDetail,
             },
           },
         ],
       })
     );
-    expect(await screen.findByText('{"recipient":"late complete argument"}')).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        /This approval includes a scoped grant\. Review who may act, the actions, the resources, and when the grant ends\./
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Plan content:/)).toBeInTheDocument();
+    expect(screen.getByText(/Intent: Ship the market report/)).toBeInTheDocument();
+    expect(screen.getByText(/Who may act:/)).toBeInTheDocument();
+    expect(screen.getByText(/Use limit: 1/)).toBeInTheDocument();
+    expect(screen.queryByText(effectDetail)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Allow' })).toBeEnabled();
   });
 
@@ -1254,7 +1300,7 @@ describe('Needs you (board 07)', () => {
       expect(
         await screen.findByText('Scout asks to sign in to the vendor portal')
       ).toBeInTheDocument();
-      expect(await screen.findByText('{}')).toBeInTheDocument();
+      expect(await screen.findByText('No fields.')).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Allow' })).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Deny' })).not.toBeInTheDocument();
     }

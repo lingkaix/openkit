@@ -27,8 +27,8 @@ import {
   TurnSeparator,
   toastQueue,
 } from '../../primitives';
-import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 import { openHrefForRow } from '../workspace/data';
+import { plainApprovalEffect } from './approval-effect';
 import {
   type ThreadItem,
   useLiveThreadItems,
@@ -2246,11 +2246,11 @@ export function ThreadStream({
           blocking={openRow?.blocking ?? false}
           effectText={
             openItem.type === 'approval-request'
-              ? approvalEffectText(
+              ? (plainApprovalEffect(
                   dashboard?.pendingRequests?.find(
                     (row) => row.requestId === openItem.approvalRequestId
                   )?.approvalEffect
-                )
+                )?.text ?? null)
               : null
           }
           pending={
@@ -2390,19 +2390,4 @@ function TimelineFrame({
   );
   if (!windowed) return feed;
   return <TimelineScroll {...props}>{feed}</TimelineScroll>;
-}
-
-function approvalEffectText(
-  effect: { status?: string; summary?: string | null; detail?: string | null } | null | undefined
-): string | null {
-  if (!effect || effect.status !== 'available') return null;
-  if (
-    outputExceedsInlineOutputCap(utf8ByteLength(effect.summary ?? '')) ||
-    outputExceedsInlineOutputCap(utf8ByteLength(effect.detail ?? ''))
-  )
-    return null;
-  const text = [effect.summary, effect.detail]
-    .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
-    .join('\n');
-  return text.length > 0 ? text : null;
 }
