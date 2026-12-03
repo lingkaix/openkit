@@ -950,8 +950,13 @@ impl NanoHostOpenShellClient {
                 return Err(ProviderRefusal::InvalidProjection);
             }
         } else {
-            dormant_provider_import(client, workspace, &binding.deployment, binding.profile.clone())
-                .await?;
+            dormant_provider_import(
+                client,
+                workspace,
+                &binding.deployment,
+                binding.profile.clone(),
+            )
+            .await?;
             let projection = ProviderProjection {
                 profile: binding.profile.clone(),
             };
@@ -1343,10 +1348,7 @@ impl NanoHostOpenShellClient {
             return Err(EpochFault::DeleteOutcomeUncertain);
         }
         let scoped = self.connected()?.workspace(workspace);
-        match scoped
-            .delete_sandbox(name, DeleteOptions::default())
-            .await
-        {
+        match scoped.delete_sandbox(name, DeleteOptions::default()).await {
             Ok(result)
                 if matches!(
                     result.outcome,
@@ -3352,7 +3354,14 @@ pub(crate) mod tests {
     pub(crate) async fn create_gateway_fixture(
         case: &'static str,
     ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
-        gateway_fixture(case, None).await
+        // Fixed incarnation vectors use the same explicit lookup scope as admitted claims.
+        let original = case.starts_with("incarnation-").then(|| {
+            serde_json::json!({
+                "providerAddress": "nh-keplbp5c6sa3ohuf",
+                "providerWorkspace": "original-workspace",
+            })
+        });
+        gateway_fixture(case, original).await
     }
 
     /// Supplies the actual admitted Native claim projection to the existing external SDK peer.
@@ -4570,10 +4579,8 @@ pub(crate) mod tests {
                 .block_on(async {
                     let (sdk, receiver) =
                         create_gateway_fixture("incarnation-generic-delete").await;
-                    let mut client = super::NanoHostOpenShellClient::new(
-                        "fixture".into(),
-                        PathBuf::new(),
-                    );
+                    let mut client =
+                        super::NanoHostOpenShellClient::new("fixture".into(), PathBuf::new());
                     client.fixture_client(sdk);
                     let name = "nh-keplbp5c6sa3ohuf";
                     let timeout = Duration::from_secs(5);
@@ -4590,7 +4597,9 @@ pub(crate) mod tests {
                         assert_eq!(methods, ["DeleteSandbox", "GetSandbox"]);
                     }
                     assert_eq!(
-                        client.delete_sandbox("", name, Some("native-id"), timeout).await,
+                        client
+                            .delete_sandbox("", name, Some("native-id"), timeout)
+                            .await,
                         Err(EpochFault::DeleteOutcomeUncertain)
                     );
                     receiver.peer.abort();

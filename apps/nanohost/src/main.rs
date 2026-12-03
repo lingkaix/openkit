@@ -2633,9 +2633,11 @@ mod tests {
     /// A pre-mutation storage refusal is request-local Create failure, not an outer-session failure.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pre_mutation_storage_refusal_settles_create_without_session_abort() {
-        use crate::epoch_coordinator::EpochFault;
+        use crate::epoch_coordinator::{
+            EpochFault, RuntimeEffectKind, SANDBOX_CREATE_PRE_MUTATION_STORAGE_REFUSAL,
+        };
+        use crate::nanocore_session::PolledEffectCommand;
         use crate::openshell_client::tests::ProviderTlsFixture;
-        use sha2::{Digest, Sha256};
         use tokio::net::TcpListener;
 
         let root = std::env::temp_dir().join(format!(
@@ -2657,7 +2659,6 @@ mod tests {
         let storage_ref = "wst_019af584-1234-7abc-8123-456789abcdef";
         let operation_id = "a".repeat(64);
         let attempt_id = "attempt_019af584-1234-7abc-8123-456789abcdef";
-        let address = "nh-keplbp5c6sa3ohuf";
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
         let mut command = fixture
@@ -2676,36 +2677,14 @@ mod tests {
             "layoutDigest": layout.layout_digest(),
             "targets": [{"target": "/workspace", "volumeRef": format!("{storage_ref}-volume")}]
         });
-        let mut payload = command.as_object().unwrap().clone();
-        payload.remove("requestId");
-        let digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(
-                super::canonical_create_payload(&serde_json::Value::Object(payload))
-                    .unwrap()
-                    .as_bytes()
-            )
+        command["requestId"] = operation_id.clone().into();
+        let record = c1_fixture_placement(
+            &command,
+            coordinator.physical_epoch(),
+            &tls.gateway_ref,
+            "default",
+            &tls.principal_ref,
         );
-        let record = serde_json::json!({
-            "schemaVersion": 1,
-            "sandboxRuntimeId": "sbxi_019af584-1234-7abc-8123-456789abcdef",
-            "runtimeTargetId": "original-target",
-            "originHostEpochId": coordinator.physical_epoch(),
-            "storageRef": storage_ref,
-            "writerGeneration": 2,
-            "providerGatewayRef": tls.gateway_ref,
-            "providerWorkspace": "default",
-            "providerAddress": address,
-            "providerMappingVersion": 1,
-            "createAttemptId": attempt_id,
-            "createOperationId": operation_id,
-            "createPayloadDigest": digest,
-            "createPrincipalRef": tls.principal_ref,
-            "createDeadline": "2099-01-01T00:00:00Z",
-            "providerRequestUuid": null,
-            "providerNativeId": null,
-            "releaseProofRef": null,
-        });
         let receiver = tls
             .receiver("incarnation-owned", Some(record.clone()))
             .await;
@@ -2713,8 +2692,23 @@ mod tests {
         tls.connect(&mut client, &receiver).await.unwrap();
         client.provider_readiness().await.unwrap();
         coordinator.fixture_bound_gateway(client);
-        command["requestId"] = operation_id.clone().into();
         command["placement"] = record;
+
+        // The wire maps both binding failure and storage refusal to effect_failed.
+        // Check the exact reason on the same locally refused, non-mutating command before sending it.
+        let mut checked = PolledEffectCommand {
+            kind: RuntimeEffectKind::CreateSandbox,
+            request_id: operation_id.clone(),
+            input: command.clone(),
+            file_data: None,
+            admission_failure: None,
+            trace_context: opentelemetry::Context::new(),
+        };
+        assert_eq!(
+            super::execute_effect_command(&mut coordinator, &mut checked).err(),
+            Some(SANDBOX_CREATE_PRE_MUTATION_STORAGE_REFUSAL),
+            "Create must reach the retained storage refusal after accepting its C1 binding"
+        );
 
         let (continued_tx, continued_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
