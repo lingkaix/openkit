@@ -3655,7 +3655,17 @@ function readCoreNanoHostSubmittedUnknownReleaseProof(
     physical.target.deploymentId !== input.target.deploymentId ||
     physical.cleanup.connectionGeneration !== input.target.connectionGeneration ||
     physical.cleanup.physicalEpoch !== input.target.physicalEpoch ||
-    input.fenceRef !== `worker-backend:${attempt.attemptId}:${physical.observedAt}` ||
+    (input.fenceRef !== `worker-backend:${attempt.attemptId}:${physical.observedAt}` &&
+      (physical.cleanup.physicalEpoch === physical.session.originPhysicalEpoch ||
+        !matchesNanoHostTerminalFence(
+          db,
+          native,
+          attempt,
+          physical.session,
+          input.fenceRef,
+          physical.observedAt
+        ) ||
+        (!receiptExists && !hasCoveredOriginalBackendBinding(db, native, lease)))) ||
     (!receiptExists &&
       !verifyNanoHostTerminalDrainAndRevocation(native, lease, input.fenceRef, true, db)) ||
     !native.readonly ||

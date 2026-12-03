@@ -56,6 +56,7 @@ import {
   isRetiredOriginalAgentSessionBinding,
   matchesNanoHostTerminalFence,
   readAppliedOriginalEpochFenceRef,
+  readQualifiedFencedNanoHostCloseout,
   requireCorePlacementWriterAbsence,
 } from './core-journal-native.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
@@ -1431,13 +1432,33 @@ export function verifyNanoHostTerminalDrainAndRevocation(
       .prepare(`SELECT 1 FROM agent_session_runtime_bindings
       WHERE (current_attempt_id=? OR current_turn_id=?)
         AND agent_session_runtime_binding_id IS NOT ? LIMIT 1`)
-      .get(attempt.attemptId, attempt.turnId, retiredBindingId) ||
-    sqlite
-      .prepare(`SELECT 1 FROM harness_instance_records WHERE harness_instance_id = ?
-        AND operation_id = ? AND operation_state IN ('queued', 'dispatched', 'unknown')`)
-      .get(native.binding.harnessInstanceId, native.binding.harnessOperationId)
+      .get(attempt.attemptId, attempt.turnId, retiredBindingId)
   )
     return false;
+  const unresolvedStart = sqlite
+    .prepare(`SELECT (schema_version=1 AND operation='turn.start' AND operation_sequence=?
+        AND operation_state='unknown') AS exactUnknown FROM harness_instance_records
+      WHERE harness_instance_id=? AND operation_id=?
+        AND operation_state IN ('queued', 'dispatched', 'unknown')`)
+    .get(
+      native.binding.harnessSequence,
+      native.binding.harnessInstanceId,
+      native.binding.harnessOperationId
+    ) as { exactUnknown: number } | undefined;
+  if (unresolvedStart) {
+    // Covering retirement revokes delivery authority. It does not change an unknown start
+    // into a settled or accepted one; a live queued/dispatched row still refuses release.
+    const target = getNanoHostRuntimeTarget({ sqlite }, native.session.runtimeTargetId);
+    if (
+      unresolvedStart.exactUnknown !== 1 ||
+      !submittedUnknownRecovery ||
+      attempt.disposition !== 'unknown' ||
+      !core ||
+      !target ||
+      !readQualifiedFencedNanoHostCloseout(core, sqlite, lease, target, attempt.phase)
+    )
+      return false;
+  }
   const resident = sqlite
     .prepare(`SELECT b.agent_session_runtime_binding_id AS bindingId,
       b.schema_version AS bindingVersion, h.schema_version AS harnessVersion,
