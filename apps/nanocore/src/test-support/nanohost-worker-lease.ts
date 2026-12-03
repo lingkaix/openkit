@@ -143,6 +143,8 @@ export async function prepareTestNanoHostHarnessSubmission(
     readonly attemptId: string;
     readonly target: NanoHostRuntimeTargetRecord;
     readonly imageDigest: string;
+    /** Logical Sandbox correlation for tests that also inspect the retained backend session. */
+    readonly backendSessionId?: string;
     readonly now: () => string;
   }
 ) {
@@ -160,7 +162,7 @@ export async function prepareTestNanoHostHarnessSubmission(
     identity: {
       agentSessionId,
       backendKind: 'openshell',
-      backendSessionId: `fixture-harness-${attemptId}`,
+      backendSessionId: input.backendSessionId ?? `fixture-harness-${attemptId}`,
       deploymentId: target.deploymentId,
       packageSnapshotId: inputRef,
       runtimeTargetId: target.targetId,

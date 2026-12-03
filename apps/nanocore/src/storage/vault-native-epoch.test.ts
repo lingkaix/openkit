@@ -349,7 +349,8 @@ it('rejects non-canonical delegate placements and holds epoch census on unresolv
       ).toEqual({ state: 'conflict' });
     }
 
-    const seedRetainedWriter = (physicalEpoch: string, state: 'pending' | 'active' | 'fenced') => {
+    const seedRetainedWriter = (physicalEpoch: string, state: 'pending' | 'active') => {
+      // RAW-SQL(corruption): unresolved retained writer epoch; the Vault delegate writer refuses it.
       db.sqlite
         .prepare('UPDATE vault_references SET credential_writer_json=? WHERE reference_id=?')
         .run(
@@ -366,8 +367,8 @@ it('rejects non-canonical delegate placements and holds epoch census on unresolv
         );
     };
 
-    for (const invalid of ['pre-witness', digest] as const) {
-      for (const state of ['pending', 'active'] as const) {
+    for (const invalid of [digest, 'pre-witness'] as const) {
+      for (const state of ['active', 'pending'] as const) {
         seedRetainedWriter(invalid, state);
         expect(
           db.sqlite.transaction(() =>
@@ -378,7 +379,9 @@ it('rejects non-canonical delegate placements and holds epoch census on unresolv
       }
     }
 
-    seedRetainedWriter('pre-witness', 'fenced');
+    db.sqlite.transaction(() =>
+      applyControlVault(db, { kind: 'reference-revoke', record: { referenceId } })
+    )();
     expect(
       db.sqlite.transaction(() => reserveVaultEpochFenceInDb(db, placement, true, () => true))()
     ).toMatchObject({ state: 'settled', receipt: { target: { holderReceiptIds: [] } } });
