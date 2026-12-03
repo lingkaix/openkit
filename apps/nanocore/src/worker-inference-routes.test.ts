@@ -26,6 +26,7 @@ import { workspaceIdForOwner } from '@openkit/protocol';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WORKER_ADAPTERS } from '../../../packages/worker-shim/src/adapter-registry.js';
 import { openSandboxIntegration } from '../../../packages/worker-shim/src/integration-client.js';
+import { resolveAgentSetup } from './agents/setup-resolver.js';
 import { createDefaultWorkerControlGateway } from './app.js';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { disableCanonicalUser } from './auth/user-lifecycle.js';
@@ -431,6 +432,8 @@ async function createWorkerInferenceRouteFixture(
     readonly dispatcher?: LLMGatewayProviderDispatcher;
     readonly missingApiKey?: boolean;
     readonly admittedLogicalModel?: ResolvedLogicalModel;
+    /** Resolve this Turn selection against the fixture's full Gateway supply. */
+    readonly requestedLogicalModelId?: string;
     readonly gatewayConfig?: GatewayConfig;
     readonly providerRegistry?: ProviderRegistry;
     readonly runtimeConfigManager?: RuntimeConfigManager;
@@ -478,7 +481,7 @@ async function createWorkerInferenceRouteFixture(
       turn
     );
   }
-  const agentSetup = createTestAgentSetup({
+  let agentSetup = createTestAgentSetup({
     logicalModelId: WORKER_LOGICAL_MODEL_ID,
     privateRoute: {
       providerProfileId,
@@ -493,6 +496,28 @@ async function createWorkerInferenceRouteFixture(
   });
   if (options.admittedLogicalModel) {
     agentSetup.logicalModels.allowed = [options.admittedLogicalModel];
+  }
+  if (options.requestedLogicalModelId !== undefined) {
+    if (!options.gatewayConfig || !options.providerRegistry) {
+      throw new Error('The requested model fixture requires Gateway configuration and supply.');
+    }
+    const resolution = resolveAgentSetup(
+      {
+        ...agentSetup.manifest,
+        models: {
+          ...agentSetup.manifest.models,
+          allowedLogicalModelIds: 'all',
+        },
+      },
+      {
+        gatewayConfig: options.gatewayConfig,
+        providerRegistry: options.providerRegistry,
+        providerCredentialConfigured: () => true,
+        requestedLogicalModelId: options.requestedLogicalModelId,
+      }
+    );
+    expect(resolution.diagnostics).toEqual([]);
+    agentSetup = resolution.setup!;
   }
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
@@ -852,6 +877,116 @@ function postRawWorkerResponses(
     },
     method: 'POST',
   });
+}
+
+const PRIMARY_SELECTION_MODEL = 'primary-tier';
+const AUXILIARY_SELECTION_MODEL = 'auxiliary-tier';
+const PRIMARY_NATIVE_MODEL = 'openai/gpt-primary-fixture';
+const AUXILIARY_NATIVE_MODEL = 'openai/gpt-auxiliary-fixture';
+const PRIMARY_PROVIDER_ID = 'primary-fixture-provider';
+const AUXILIARY_PROVIDER_ID = 'auxiliary-fixture-provider';
+
+/** Creates two eligible logical models with distinct provider-native billing routes. */
+function createTwoLogicalModelSupply(): {
+  readonly gatewayConfig: GatewayConfig;
+  readonly providerRegistry: ProviderRegistry;
+} {
+  const entries = [
+    {
+      logicalModelId: PRIMARY_SELECTION_MODEL,
+      nativeModel: PRIMARY_NATIVE_MODEL,
+      providerId: PRIMARY_PROVIDER_ID,
+    },
+    {
+      logicalModelId: AUXILIARY_SELECTION_MODEL,
+      nativeModel: AUXILIARY_NATIVE_MODEL,
+      providerId: AUXILIARY_PROVIDER_ID,
+    },
+  ];
+  return {
+    gatewayConfig: {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: PRIMARY_SELECTION_MODEL,
+      logicalModels: entries.map(({ logicalModelId, nativeModel, providerId }) => ({
+        id: logicalModelId,
+        displayName: logicalModelId,
+        contextManagement: [{ type: 'compaction' as const, compactThreshold: 8_000 }],
+        routes: [
+          {
+            id: `${logicalModelId}-route`,
+            providerProfileId: providerId,
+            providerModel: nativeModel,
+          },
+        ],
+      })),
+      requiredFeatures: [],
+    },
+    providerRegistry: new ProviderRegistry(
+      entries.map(({ nativeModel, providerId }) => ({
+        defaultModel: nativeModel,
+        displayName: providerId,
+        id: providerId,
+        kind: 'llm-gateway' as const,
+        secretRef: 'test:worker-api-key',
+        models: [nativeModel],
+        vendor: 'openrouter' as const,
+        modelMetadata: {
+          [nativeModel]: {
+            reasoning: true,
+            tool_call: true,
+            reasoning_options: [{ type: 'effort', values: ['low', 'high'] }],
+            limit: { context: 32_000, output: 4_000 },
+          },
+        },
+      }))
+    ),
+  };
+}
+
+/** Creates one trusted worker fixture whose admitted Turn selected one of two eligible models. */
+async function createTwoLogicalModelFixture(input: {
+  readonly preferredLogicalModelId: string;
+  readonly turnEffort?: ReasoningEffort;
+}): Promise<WorkerInferenceRouteFixture> {
+  const { gatewayConfig, providerRegistry } = createTwoLogicalModelSupply();
+  return createWorkerInferenceRouteFixture(true, undefined, true, true, false, {
+    gatewayConfig,
+    providerRegistry,
+    requestedLogicalModelId: input.preferredLogicalModelId,
+    ...(input.turnEffort === undefined ? {} : { reasoningEffort: input.turnEffort }),
+  });
+}
+
+/** Creates the normalized child/runtime evidence consumed at the trusted boundary. */
+function twoModelRuntimeHint(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    runtimeFamily: 'codex',
+    nativeSessionId: 'native-session',
+    nativeThreadId: 'native-thread',
+    ...overrides,
+  };
+}
+
+/** Reads one effort value from the exact pre-provider Responses dispatch. */
+function twoModelResponseEffort(request: OpenAICompatibleResponsesRequest): unknown {
+  const reasoning = (request as { reasoning?: unknown }).reasoning;
+  if (!reasoning || typeof reasoning !== 'object' || !('effort' in reasoning)) return undefined;
+  return reasoning.effort;
+}
+
+/** Reads route lineage for durable calls in creation order. */
+function readTwoModelRouteLineage(fixture: WorkerInferenceRouteFixture) {
+  const workspaceId = fixture.environmentPackage.scope.workspaceId;
+  const workspaceDb = openWorkspaceDb(fixture.coreDb!.dataRoot, workspaceId);
+  try {
+    applyScopedMigrations(workspaceDb);
+    return listWorkspaceCapabilityCalls(workspaceDb, workspaceId).map(
+      (call) => call.extensions?.['openkit.gateway/routeLineage']
+    );
+  } finally {
+    workspaceDb.sqlite.close();
+  }
 }
 
 describe('worker inference routes', () => {
@@ -2095,6 +2230,160 @@ describe('worker inference routes', () => {
     expect(fixture.dispatcher.chatCalls).toEqual([]);
     expect(fixture.dispatcher.responseCalls).toEqual([]);
     expect(readWorkerInferenceCapabilityCalls(fixture)).toEqual([]);
+  });
+
+  it('refuses an eligible but unselected model for primary inference before dispatch', async () => {
+    const fixture = await createTwoLogicalModelFixture({
+      preferredLogicalModelId: PRIMARY_SELECTION_MODEL,
+      turnEffort: 'low',
+    });
+    expect(fixture.environmentPackage.llm.preferredLogicalModelId).toBe(PRIMARY_SELECTION_MODEL);
+    expect(fixture.environmentPackage.llm.routes.map(({ model }) => model)).toEqual([
+      PRIMARY_SELECTION_MODEL,
+      AUXILIARY_SELECTION_MODEL,
+    ]);
+
+    const post = (model: string, hint?: Record<string, unknown>) =>
+      postWorkerResponses(fixture, {
+        input: 'Hello',
+        model,
+        reasoning: { effort: 'high' },
+        stream: false,
+        ...(hint ? { openkit_runtime_hint: hint } : {}),
+      });
+
+    const primary = await post(PRIMARY_SELECTION_MODEL);
+    expect(primary.status, await primary.clone().text()).toBe(200);
+    await primary.text();
+    expect(fixture.dispatcher.responseCalls).toHaveLength(1);
+    expect(fixture.dispatcher.responseCalls[0]).toMatchObject({
+      provider: { id: PRIMARY_PROVIDER_ID },
+      request: { model: PRIMARY_NATIVE_MODEL },
+    });
+    expect(twoModelResponseEffort(fixture.dispatcher.responseCalls[0]!.request)).toBe('low');
+
+    for (const hint of [undefined, twoModelRuntimeHint({ requestKind: 'turn' })]) {
+      const conflicting = await post(AUXILIARY_SELECTION_MODEL, hint);
+      expect(conflicting.status, await conflicting.clone().text()).toBe(403);
+      await expect(conflicting.json()).resolves.toMatchObject({
+        error: { code: 'worker_logical_model_not_allowed' },
+      });
+    }
+    expect(fixture.dispatcher.responseCalls).toHaveLength(1);
+
+    const lineage = readTwoModelRouteLineage(fixture);
+    expect(lineage).toHaveLength(1);
+    expect(lineage[0]).toMatchObject({
+      logicalModelId: PRIMARY_SELECTION_MODEL,
+      entries: [
+        expect.objectContaining({
+          kind: 'attempt',
+          routeMemberId: `${PRIMARY_SELECTION_MODEL}-route`,
+          providerProfileId: PRIMARY_PROVIDER_ID,
+          providerModel: PRIMARY_NATIVE_MODEL,
+          requestedEffort: 'high',
+        }),
+      ],
+    });
+  });
+
+  it('keeps explicitly identified auxiliary model and effort selection within the AEP', async () => {
+    const fixture = await createTwoLogicalModelFixture({
+      preferredLogicalModelId: PRIMARY_SELECTION_MODEL,
+      turnEffort: 'low',
+    });
+    const cases = [
+      ['prewarm', { requestKind: 'prewarm' }],
+      ['compaction', { requestKind: 'compaction' }],
+      [
+        'native child reporting turn',
+        {
+          requestKind: 'turn',
+          parentNativeThreadId: 'native-parent',
+          subagentKind: 'thread_spawn',
+        },
+      ],
+      [
+        'native child omitting requestKind',
+        { parentNativeThreadId: 'native-parent', subagentKind: 'thread_spawn' },
+      ],
+      ['native subagent kind without parent lineage', { subagentKind: 'memory_consolidation' }],
+      ['native parent lineage without a subagent kind', { parentNativeThreadId: 'native-parent' }],
+    ] as const;
+
+    for (const [name, hint] of cases) {
+      const response = await postWorkerResponses(fixture, {
+        input: `Hello from ${name}`,
+        model: AUXILIARY_SELECTION_MODEL,
+        reasoning: { effort: 'high' },
+        stream: false,
+        openkit_runtime_hint: twoModelRuntimeHint({
+          nativeThreadId: `native-${name}`,
+          ...hint,
+        }),
+      });
+      expect(response.status, `${name}: ${await response.clone().text()}`).toBe(200);
+      await response.text();
+    }
+
+    expect(fixture.dispatcher.responseCalls).toHaveLength(cases.length);
+    for (const [index] of cases.entries()) {
+      expect(fixture.dispatcher.responseCalls[index]).toMatchObject({
+        provider: { id: AUXILIARY_PROVIDER_ID },
+        request: { model: AUXILIARY_NATIVE_MODEL },
+      });
+      expect(twoModelResponseEffort(fixture.dispatcher.responseCalls[index]!.request)).toBe('high');
+    }
+
+    const lineage = readTwoModelRouteLineage(fixture);
+    expect(lineage).toHaveLength(cases.length);
+    for (const entry of lineage) {
+      expect(entry).toMatchObject({
+        logicalModelId: AUXILIARY_SELECTION_MODEL,
+        entries: [
+          expect.objectContaining({
+            kind: 'attempt',
+            routeMemberId: `${AUXILIARY_SELECTION_MODEL}-route`,
+            providerProfileId: AUXILIARY_PROVIDER_ID,
+            providerModel: AUXILIARY_NATIVE_MODEL,
+            requestedEffort: 'high',
+          }),
+        ],
+      });
+    }
+  });
+
+  it('binds a separately admitted Turn to its own Core selection', async () => {
+    const fixture = await createTwoLogicalModelFixture({
+      preferredLogicalModelId: AUXILIARY_SELECTION_MODEL,
+      turnEffort: 'high',
+    });
+    expect(fixture.environmentPackage.llm.preferredLogicalModelId).toBe(AUXILIARY_SELECTION_MODEL);
+
+    const primary = await postWorkerResponses(fixture, {
+      input: 'Hello from a separately admitted Turn',
+      model: AUXILIARY_SELECTION_MODEL,
+      reasoning: { effort: 'low' },
+      stream: false,
+    });
+    expect(primary.status, await primary.clone().text()).toBe(200);
+    await primary.text();
+    expect(fixture.dispatcher.responseCalls).toHaveLength(1);
+    expect(fixture.dispatcher.responseCalls[0]).toMatchObject({
+      provider: { id: AUXILIARY_PROVIDER_ID },
+      request: { model: AUXILIARY_NATIVE_MODEL },
+    });
+    expect(twoModelResponseEffort(fixture.dispatcher.responseCalls[0]!.request)).toBe('high');
+
+    const conflicting = await postWorkerResponses(fixture, {
+      input: 'A different eligible model',
+      model: PRIMARY_SELECTION_MODEL,
+      reasoning: { effort: 'low' },
+      stream: false,
+    });
+    expect(conflicting.status, await conflicting.clone().text()).toBe(403);
+    expect(fixture.dispatcher.responseCalls).toHaveLength(1);
+    expect(readTwoModelRouteLineage(fixture)).toHaveLength(1);
   });
 
   it('rejects caller authority conflicts before provider dispatch', async () => {

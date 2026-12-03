@@ -2046,6 +2046,24 @@ export function registerWorkerInferenceRoutes({
         throw invalidWorkerInferenceRequest();
       }
       const sanitized = sanitizeWorkerInferenceRequest(input, route);
+      const workerRequestKind = runtimeHint?.requestKind;
+      const turnBinding =
+        workerRequestKind === 'prewarm' ||
+        workerRequestKind === 'compaction' ||
+        runtimeHint?.subagentKind !== undefined ||
+        runtimeHint?.parentNativeThreadId !== undefined
+          ? 'auxiliary'
+          : 'primary';
+      if (
+        turnBinding === 'primary' &&
+        route.model !== environmentPackage.llm.preferredLogicalModelId
+      ) {
+        throw new WorkerInferenceRouteError(
+          'worker_logical_model_not_allowed',
+          'Worker logical model does not match its Turn selection.',
+          403
+        );
+      }
       const runtimeOriginRef = runtimeHint
         ? createWorkerRuntimeOriginRef(environmentPackage.snapshotId, runtimeHint.nativeThreadId)
         : null;
@@ -2409,16 +2427,12 @@ export function registerWorkerInferenceRoutes({
             ? (input as z.infer<typeof GatewayChatCompletionRequestSchema>).reasoning_effort
             : (input as z.infer<typeof GatewayResponsesRequestSchema>).reasoning?.effort;
         const recordedEffort = environmentPackage.llm.reasoningEffort;
-        const workerRequestKind = runtimeHint?.requestKind;
         const result = await dispatchLogicalModel<Response>({
           ledger: durableCall,
           reasoningEffort: {
             ...(requestedEffort === undefined ? {} : { requested: requestedEffort }),
             ...(recordedEffort === undefined ? {} : { recorded: recordedEffort }),
-            binding:
-              workerRequestKind === 'prewarm' || workerRequestKind === 'compaction'
-                ? 'auxiliary'
-                : 'primary',
+            binding: turnBinding,
           },
           logicalModel,
           ...(route.modelParameters
