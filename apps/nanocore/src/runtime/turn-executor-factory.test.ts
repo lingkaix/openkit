@@ -1592,11 +1592,18 @@ function createStockRetirementPeer(
   selectedStorage?: NonNullable<ReturnType<typeof currentAdmittedTestNanoHostStorage>>
 ) {
   const deletes = new Set<string>();
+  const replacementEpochs = new Map<string, string>();
+  type Transport = {
+    authority: ReturnType<typeof createNanoHostTransportSessionAuthority>;
+    receiver: NanoHostSessionDispatch;
+  };
   const live = new Map<string, {
     generation: number;
-    close: () => Promise<void>;
+    transport: Transport;
+    physical: object;
+    close: (retainReceiver?: boolean) => Promise<void>;
     isOpen: () => boolean;
-    receiveDelete: (request: NanoHostSessionEffectRequest) => Promise<void>;
+    receiveDelete: (request: NanoHostSessionEffectRequest) => Promise<{ pending: Promise<unknown> }>;
     disconnectHost(): void;
   }>();
   const lostDelete = new Error('Stock NanoHost ended the session without a Delete result.');
@@ -1618,14 +1625,18 @@ function createStockRetirementPeer(
   const isLostDelete = (error: unknown): boolean =>
     error === lostDelete || (error instanceof AggregateError && error.errors.some(isLostDelete));
   /** Opens an authenticated Host connection and sends its first provider observation. */
-  async function connect(targetId: string, epoch = testEntityId('hepoch', randomUUID())) {
+  async function connect(
+    targetId: string,
+    epoch = testEntityId('hepoch', randomUUID()),
+    transport?: Transport
+  ) {
     const coreDb = readCoreDb();
     const nativeStorage = selectedStorage ?? currentAdmittedTestNanoHostStorage(coreDb);
     if (!nativeStorage) throw new Error('Stock readiness has no admitted NanoHost owner.');
-    await live.get(targetId)?.close();
-    const authority = createNanoHostTransportSessionAuthority();
-    const receiver = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
-    const ready = Promise.withResolvers<number>();
+    await live.get(targetId)?.close(!!transport);
+    const authority = transport?.authority ?? createNanoHostTransportSessionAuthority();
+    const receiver = transport?.receiver ?? createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+    const ready = Promise.withResolvers<{ generation: number; physical: object }>();
     const server = createHttp2Server((incoming, response) => {
       const connection = readNanoHostPhysicalConnectionContext(incoming)!;
       response.on('error', ready.reject);
@@ -1648,7 +1659,7 @@ function createStockRetirementPeer(
           targetId, deploymentId, coreDb, nativeStorage,
         });
         response.end();
-        ready.resolve(connectionGeneration);
+        ready.resolve({ generation: connectionGeneration, physical: connection });
       })().catch(ready.reject);
     });
     server.listen(0, '127.0.0.1');
@@ -1666,23 +1677,36 @@ function createStockRetirementPeer(
     const closed = once(client, 'close');
     request.on('error', ready.reject);
     let closing: Promise<void> | undefined;
-    const close = () => closing ??= (async () => {
-      receiver.close();
+    const close = (retainReceiver = false) => closing ??= (async () => {
+      if (!retainReceiver) receiver.close?.();
       client.destroy();
       await closed;
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      try {
+        if (retainReceiver) await authority.closePhysicalConnection((await ready.promise).physical);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     })();
-    onTestFinished(close);
-    const generation = await ready.promise;
+    onTestFinished(async () => {
+      try {
+        await close();
+      } finally {
+        // A failed successor admission must not leave the transferred receiver open.
+        receiver.close?.();
+      }
+    });
+    const { generation, physical } = await ready.promise;
     const target = readTarget(targetId);
     expect(target.connectionGeneration).toBe(generation);
     live.set(targetId, {
-      generation, close, isOpen: () => !client.closed && !client.destroyed,
+      generation, physical, transport: { authority, receiver }, close,
+      isOpen: () => !client.closed && !client.destroyed && (!transport || authority.mayCarryWork(physical)),
       disconnectHost: () => client.destroy(),
       async receiveDelete(effect) {
         const pending = receiver.effect(effect).then(() => {
           throw new Error('The stock Host did not send a Delete result.');
         });
+        void pending.catch(() => undefined);
         const poll = async () => {
           const stream = client.request({ ':method': 'POST', ':path': '/fixture/delete' });
           stream.end();
@@ -1700,7 +1724,7 @@ function createStockRetirementPeer(
           expect(JSON.parse(body)).toMatchObject({
             requestId: effect.requestId, sandboxId: effect.input.sandboxId,
           });
-          return;
+          return { pending };
         }
       },
     });
@@ -1724,13 +1748,26 @@ function createStockRetirementPeer(
     },
     /** Sends the authenticated readiness of a replacement, not a caller-written fence receipt. */
     async renew(targetId = 'target_local', original = lost.get(targetId) ?? readTarget(targetId)) {
-      const successor = await connect(targetId);
+      const successor = await connect(targetId, replacementEpochs.get(targetId));
       verifyCoverage(original.physicalEpoch, successor);
+      replacementEpochs.delete(targetId);
       return successor;
     },
+    replacementEpoch: (targetId = 'target_local') => replacementEpochs.get(targetId),
+    close: async (targetId = 'target_local') => live.get(targetId)?.close(),
     /** Replaces only the peer answers, including after a controller reopen. */
-    install(peer: NanoHostSessionDispatch, retainedPeerInspects = false, options?: { transportDelete: true }) {
+    install(peer: NanoHostSessionDispatch, retainedPeerInspects = false, options?: {
+      transportDelete?: true;
+      acceptedDeleteAcrossRestart?: true;
+    }) {
       const deliver = peer.effect.bind(peer);
+      if (options?.acceptedDeleteAcrossRestart) {
+        peer.expectResultOnly = (expected) => {
+          const receiver = live.get('target_local')?.transport.receiver;
+          if (!receiver?.expectResultOnly) throw new Error('Stock result inspection has no receiver.');
+          return receiver.expectResultOnly(expected);
+        };
+      }
       peer.effect = async (connection: object, carried?: NanoHostSessionEffectRequest) => {
         const request = carried ?? (connection as NanoHostSessionEffectRequest);
         for (const [targetId, original] of lost) {
@@ -1740,7 +1777,8 @@ function createStockRetirementPeer(
         if (!['bridge.close', 'sandbox.delete', 'storage.inspect'].includes(request.kind) ||
           (retainedPeerInspects && request.kind === 'storage.inspect'))
           return carried ? deliver(connection, carried) : deliver(request);
-        const wireDelete = options?.transportDelete && request.kind === 'sandbox.delete';
+        const wireDelete = request.kind === 'sandbox.delete' &&
+          (options?.transportDelete || options?.acceptedDeleteAcrossRestart);
         if (!wireDelete) {
           const delivery = await request.beforeDelivery?.();
           const recheck = typeof delivery === 'function'
@@ -1801,9 +1839,10 @@ function createStockRetirementPeer(
           return { requestId: request.requestId, sandboxId: request.input.sandboxId, state: 'closed' };
         }
         if (deletes.has(request.requestId)) throw new Error('Stock peer received a repeated Delete.');
+        let pending: Promise<unknown> | undefined;
         if (wireDelete) {
           if (!sender) throw new Error('Stock Delete requires a live authenticated poller.');
-          await sender.receiveDelete(request);
+          ({ pending } = await sender.receiveDelete(request));
         } else {
           request.cleanupCarriage?.admit({ kind: 'sandbox.delete', requestId: request.requestId });
         }
@@ -1811,6 +1850,19 @@ function createStockRetirementPeer(
         deletes.add(request.requestId);
         // H/epoch_coordinator.rs:3384–3397,4120–4132: issued Delete terminates the Epoch without a result.
         lost.set(runtimeTargetId, target);
+        if (options?.acceptedDeleteAcrossRestart && sender && pending) {
+          // Keep the Core receiver, not the lost Host. The successor poll rejects the accepted
+          // waiter with the dispatcher's own evidence, before any detached-storage observation.
+          const fresh = await connect(runtimeTargetId, undefined, sender.transport);
+          replacementEpochs.set(runtimeTargetId, fresh.physicalEpoch);
+          verifyCoverage(target.physicalEpoch, fresh);
+          const replacement = live.get(runtimeTargetId)!;
+          await expect(replacement.transport.receiver.poll(replacement.physical, 'sandbox.delete'))
+            .rejects.toMatchObject({ status: 409 });
+          await expect(pending).rejects.toBeInstanceOf(nanoHostDispatchOwner.NanoHostAcceptedDeleteOutcomeUnknown);
+          await expect(pending).rejects.toMatchObject({ requestId: request.requestId, originPhysicalEpoch: target.physicalEpoch });
+          return pending;
+        }
         await sender?.close();
         throw lostDelete;
       };
@@ -5249,7 +5301,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     if (coldLostDelete) {
       const placement = readOriginalRelease().claim!;
       const stock = createStockRetirementPeer(() => coreDb, [...coldHostEffects, ...native.outside.effects]);
-      stock.install(dispatch, true);
+      // Transfer carriage to the stock HTTP peer without changing the physical Epoch.
+      await retirePeer(physical);
+      await stock.connect(target.targetId, placement.originHostEpochId);
+      stock.install(dispatch, true, { acceptedDeleteAcrossRestart: true });
       const queuedTurn = testEntityId('tu', 'cold-stock-waiting-turn');
       const entry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost', queueEntryId: 'queue:cold-stock-waiting-turn',
@@ -5270,8 +5325,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(store.getTurnById(queuedTurn).status).toBe('pending');
       expect(stock.deletes.size).toBe(1);
       expect(readOriginalRelease().claim?.releaseProofRef).toBeNull();
-      // Stock ends the original transport when issued Delete loses the Epoch (H/epoch_coordinator.rs:3384–3397).
-      await retirePeer(physical);
+      // Delete ended the original Epoch. Stop the peer before the Core restart, without inspecting storage.
+      const successorEpoch = stock.replacementEpoch(target.targetId)!;
+      expect(successorEpoch).toEqual(expect.any(String));
+      await stock.close(target.targetId);
       expect(findSettledNanoHostEpochFenceBefore(coreDb, {
         deploymentId: target.deploymentId, runtimeTargetId: target.targetId,
         physicalEpoch: placement.originHostEpochId, generation: target.connectionGeneration + 1,
@@ -5305,9 +5362,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       stock.install(dispatch, true);
       await native.runtime.executionReconciler.classifyStrandedClosesAtBoot();
       expect(readOriginalRelease().claim?.releaseProofRef).toBeNull();
-      const next = await reconnectPeer(physical, testEntityId('hepoch', 'cold-stock-delete'));
+      const next = await reconnectPeer(undefined, successorEpoch);
       physical = next.connection;
-      // The outside Volume owner loses its writer only after the real successor connects.
+      // The outside Volume owner exposes detachment after the successor reconnects to cold Core.
       volumes!.get(placement.storageRef)!.attachment = null;
       await native.runtime.executionReconciler.runOnce();
       expect(readOriginalRelease().claim?.releaseProofRef).toEqual(expect.any(String));
@@ -16553,7 +16610,7 @@ describe('createConfiguredTurnExecutor', () => {
         },
         outside
       );
-      stock.install(native.sessionDispatch);
+      stock.install(native.sessionDispatch, false, { acceptedDeleteAcrossRestart: true });
     } else {
       native = await (widerRetirement
         ? createFactoryRetiringPeer
@@ -26609,7 +26666,11 @@ describe('createConfiguredTurnExecutor', () => {
         readRuntimeConfig: () => config.current(),
       });
       const stock = scenario === 'closeout' ? createStockRetirementPeer(() => coreDb, native.outside.effects) : null;
-      stock?.install(native.sessionDispatch);
+      if (stock) {
+        const target = readAdmittedTestNanoHost(coreDb, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, 'target_local'))!;
+        await stock.connect(target.targetId, target.physicalEpoch!);
+        stock.install(native.sessionDispatch, false, { acceptedDeleteAcrossRestart: true });
+      }
       const executor = native.executor;
       const backend = executor.executionBackend as WorkerGovernanceBackend;
       const held = Promise.withResolvers<void>();
@@ -27463,7 +27524,7 @@ describe('createConfiguredTurnExecutor', () => {
       { readRuntimeConfig: () => configuration },
       outside
     );
-    stock.install(native.sessionDispatch);
+    stock.install(native.sessionDispatch, false, { acceptedDeleteAcrossRestart: true });
     const queue = async (
       label: string,
       threadId: string,
