@@ -4590,6 +4590,7 @@ async function privateLoginDispatchFixture(
     readonly withNativeStorage?: (
       storage: AdmittedNanoHostTransportStorage
     ) => AdmittedNanoHostTransportStorage;
+    readonly onClose?: () => Promise<void>;
   } = {}
 ) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-private-login-dispatch-'));
@@ -4637,6 +4638,7 @@ async function privateLoginDispatchFixture(
         connectionGeneration: 1,
         identityId: target.identityId,
         physicalConnection,
+        ...(options.onClose ? { onClose: options.onClose } : {}),
       });
     }
     void listener(request, response);
@@ -4733,6 +4735,45 @@ async function privateLoginDispatchFixture(
     throw error;
   }
 }
+
+it('refuses the first poll when an unknown Delete fences the connection and close publication fails', async () => {
+  const publishClose = vi.fn(async () => {
+    throw new Error();
+  });
+  const f = await privateLoginDispatchFixture({ onClose: publishClose });
+  try {
+    const original = f.dispatch.expectResultOnly!([
+      { kind: 'sandbox.delete', originPhysicalEpoch: f.epoch, requestId: 'c'.repeat(64) },
+    ]).catch((error: unknown) => error);
+    const headers = await f.post('/api/nanohost/transport/effects/sandbox.create', '{}');
+    expect(headers[':status']).toBe(409);
+    expect(publishClose).toHaveBeenCalledTimes(1);
+    expect(f.authority.mayCarryWork(f.physical())).toBe(false);
+    await expect(original).resolves.toMatchObject({
+      status: 409,
+      message: 'NanoHost accepted effect outcome is unknown; successor connection fenced.',
+    });
+    expect(getNanoHostRuntimeTarget(f.nanoHost, f.target.targetId)?.ready).toBe(true);
+  } finally {
+    await f.close();
+  }
+});
+
+it('uses the error encoder for a blank typed poll refusal instead of returning 500', async () => {
+  const f = await privateLoginDispatchFixture();
+  const poll = vi
+    .spyOn(f.dispatch, 'poll')
+    .mockRejectedValueOnce(Object.assign(new Error(), { status: 409 }));
+  try {
+    const headers = await f.post('/api/nanohost/transport/effects/sandbox.create', '{}');
+    expect(headers[':status']).toBe(409);
+    expect(headers['content-type']).toContain('application/json');
+    expect(poll).toHaveBeenCalledTimes(1);
+  } finally {
+    poll.mockRestore();
+    await f.close();
+  }
+});
 
 it('stops the result-only Epoch scan when the first rejection fences the poller', async () => {
   const f = await privateLoginDispatchFixture();

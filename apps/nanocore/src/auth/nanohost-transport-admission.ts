@@ -111,7 +111,12 @@ type TransportAdmissionStorage = {
   stillOpen?(): boolean;
 };
 
-class NanoHostTransportStorageUnavailable extends Error {}
+/** Refuses admission or close publication when the Native outcome is not available. */
+class NanoHostTransportStorageUnavailable extends Error {
+  constructor() {
+    super('NanoHost transport storage is unavailable.');
+  }
+}
 
 function requireNativeResult<Value>(
   result: StorageResult<'nanohost' | 'control-kernel', Value>
