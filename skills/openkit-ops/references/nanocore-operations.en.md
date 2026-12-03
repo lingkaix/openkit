@@ -81,7 +81,7 @@ For a configured NanoHost, record `identityId`, `deploymentId` and `connectionGe
 
 Use this subsection only for certificate expiry of the same approved native TLS key pair. It does not replace a key-compromise rotation, CA replacement, endpoint rename, certificate repair after malformed input, or a separately authorized upgrade. Preserve the existing leaf private key, issuer-CA private key, issuer-CA certificate, protected file locations, ownership and permissions. Never print private-key bytes, place them in shell output or copy them into an Agent context.
 
-1. Read authenticated `diagnostics.app` and identify the exact Config reason `config.nanohost_listener_certificate_warning` or `config.nanohost_listener_certificate_expired`. Read the current public leaf certificate only to confirm its `notAfter`, exact subject alternative names, `CA:FALSE` and `serverAuth`; do not infer authorization from a generic TLS client success.
+1. When verified HTTPS reaches the App, read authenticated `diagnostics.app`. Identify the Config reason `config.nanohost_listener_certificate_warning` or `config.nanohost_listener_certificate_expired`. When the App and NanoHost share the expired certificate, that verified read can fail before `diagnostics.app`. Do not disable TLS verification. Do not skip TLS verification. When the shared certificate prevents that verified read, the authorized host operator confirms expiry from the configured public leaf and continues. For example, run `openssl x509 -noout -enddate` on the configured certificate file. Read the current public leaf only to confirm its `notAfter`, the exact subject alternative names, `CA:FALSE`, and `serverAuth`. Do not infer authorization from a generic TLS client success.
 2. Work in a protected operator directory. Create a certificate-signing request from the existing leaf key. Replace the subject and SAN placeholders with the exact approved current values. Use `DNS:` entries for DNS names and `IP:` entries for literal IP addresses, keeping every required SAN.
 
 ```bash
@@ -93,7 +93,7 @@ openssl req -new -sha256 -key existing-leaf.key -out leaf.csr \
   -addext "subjectAltName=<exact-current-SAN-list>"
 ```
 
-3. Sign that request with the existing issuer-CA key and certificate. Select the positive lifetime required by the deployment's certificate authority policy; do not use expiry control as a substitute for revocation or endpoint review.
+3. Sign that request with the existing issuer-CA key and certificate. Select the positive lifetime required by the deployment's certificate authority policy. A lifetime inside the 14-day warning window is acceptable. Do not use expiry control as a substitute for revocation or endpoint review.
 
 ```bash
 openssl x509 -req -sha256 -days <positive-lifetime-days> \
@@ -111,7 +111,7 @@ openssl x509 -in new-leaf.crt -noout -enddate -ext subjectAltName,basicConstrain
 
 5. Build the replacement file with the same certificate composition as the protected file it replaces. If the existing configured file is leaf-only, install leaf-only. If it contains a chain, keep the leaf first followed by the unchanged issuer certificate, in the existing order. Install atomically at the same configured paths with the existing ownership and permissions, using a same-directory temporary file and rename. A direct single-file bind mount can hide a renamed file from the container; that layout requires the separately authorized container replacement path rather than a claim of in-place visibility.
 6. Restart NanoCore through the authorized service or update path. The same-path file replacement is not live TLS material replacement. Do not restart NanoHost only to test the certificate.
-7. Read authenticated `diagnostics.app` again. Require the Config reason `config.nanohost_listener_certificate_valid` with the new `notAfter`, and require no remaining expired certificate reason. Then verify NanoHost transport readiness through its existing public owner. A verification failure preserves the renewal as incomplete; do not erase evidence or repeat restarts as proof.
+7. Read authenticated `diagnostics.app` again. Accept the renewal as repaired when all three checks pass. The new `notAfter` equals the expected value. The expired admission block `nanohost.transport.admission` is gone. NanoHost readiness is back through its existing public owner. When the replacement lifetime is inside the 14-day warning window, accept the warning reason `config.nanohost_listener_certificate_warning`. When the lifetime is outside that window, accept `config.nanohost_listener_certificate_valid`. A verification failure leaves the renewal incomplete. Do not erase evidence. Do not repeat restarts as proof.
 
 ### Dokploy Service Label Exception
 
