@@ -10580,6 +10580,10 @@ async function createFinalReviewRecoveryFixture(
       boundary === 'failed-start' ? 'unlaunched' : boundary !== 'failed-preparation'
     );
   }
+  if (boundary === 'completed' || boundary === 'running') {
+    // An accepted recovery route must retain its original Native storage participant.
+    await retainOriginalRecoveryPlacement(coreDb, suffix);
+  }
   const [materialize] = await admitFixtureJournal(coreDb, store, suffix);
   const db = openWorkspaceDb(coreDb.dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
   try {

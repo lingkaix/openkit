@@ -105,7 +105,7 @@ export { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync, type Stats, statSync } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -8931,26 +8931,30 @@ class ControlStoreWorkerClient {
           !idleWorkspace && owner ? this.enterScope(owner, workspaceId, 'ordinary') : null;
         try {
           const reader = openCoreReadDb(dataRoot);
+          let status: unknown;
           try {
             if (
               reader.sqlite.name !== opening.command.path ||
               requireSchedulerExecutionAttempt(reader, input.attemptId).workspaceId !== workspaceId
             )
               throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-            const status = reader.sqlite
+            status = reader.sqlite
               .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
               .pluck()
               .get(workspaceId);
-            if (status === 'retired') {
-              // The closed execution gate stays closed. Capture exclusion protects this file pin.
-              idleWorkspace = undefined;
-              const file = lstatSync(path, { throwIfNoEntry: false });
-              if (!file?.isFile() || file.nlink !== 1 || realpathSync(path) !== path)
-                throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-              retiredWorkspaceFileIdentity = `${file.dev}:${file.ino}`;
-            }
           } finally {
             reader.sqlite.close();
+          }
+          if (status === 'retired') {
+            // Capture exclusion protects the async pin; the Core worker checks it before use.
+            idleWorkspace = undefined;
+            const file = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+              if (error.code === 'ENOENT') return undefined;
+              throw error;
+            });
+            if (!file?.isFile() || file.nlink !== 1 || (await realpath(path)) !== path)
+              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+            retiredWorkspaceFileIdentity = `${file.dev}:${file.ino}`;
           }
           if (!idleWorkspace && retiredWorkspaceFileIdentity === undefined) {
             if (!releaseOpen) throw new ControlStoreWorkerError('busy', 'not-committed');
