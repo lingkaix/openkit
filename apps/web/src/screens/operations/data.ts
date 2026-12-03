@@ -3,6 +3,7 @@ import { useMutation, useQuery } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
 import { useObservedQuery } from '../../primitives';
 import { threadPath, useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
+import { threadItemHref } from '../chat/timeline/resolve';
 import { projectSafeValue } from '../settings/secret-safe';
 
 /** Stable TanStack Query keys for recovery reads and shell search. */
@@ -165,7 +166,9 @@ export function pathForSearchHit(hit: AppSearchHit): string {
         ? artifactInventoryPath(hit.workspaceId, hit.id)
         : '/artifacts';
     case 'item':
-      return hit.threadId && hit.workspaceId ? threadPath(hit.workspaceId, hit.threadId) : '/new';
+      return hit.threadId && hit.workspaceId
+        ? threadItemHref(hit.workspaceId, hit.threadId, hit.id)
+        : '/new';
   }
 }
 

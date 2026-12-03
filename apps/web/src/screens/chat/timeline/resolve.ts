@@ -145,6 +145,18 @@ function joinSearch(path: string, search: string): string {
   return search ? `${path}?${search}` : path;
 }
 
+/**
+ * Builds the exact Thread route for one Item anchor through the timeline object-link owner.
+ *
+ * @param workspaceId Workspace that owns the Thread.
+ * @param threadId Thread containing the Item.
+ * @param itemId Exact Item to open.
+ * @returns Thread route carrying the Item anchor query.
+ */
+export function threadItemHref(workspaceId: string, threadId: string, itemId: string): string {
+  return joinSearch(threadPath(workspaceId, threadId), threadSearch(undefined, itemId, undefined));
+}
+
 function denyThread(facts: ResolveFacts, threadId: string): ResolvedUnavailable | null {
   if (!facts.threads) return null;
   if (facts.threads.has(threadId)) return null;

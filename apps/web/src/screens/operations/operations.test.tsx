@@ -1,6 +1,7 @@
 import {
   AppSearchResponseSchema,
   CancelSchedulerAdmissionResponseSchema,
+  ConversationNavigationResponseSchema,
   InterruptedWorkerStateSchema,
   RetryInterruptedWorkerCheckpointResponseSchema,
   RetrySchedulerAdmissionResponseSchema,
@@ -244,6 +245,21 @@ const SEARCH_THREAD = {
   localPath: HOST_PATH,
 };
 
+const SEARCH_ITEM = {
+  ...AppSearchResponseSchema.parse({
+    items: [
+      {
+        kind: 'item',
+        id: 'it_00000000-0000-7d3e-8e2a-8c9311ebf401',
+        title: 'The pricing decision is in the exact message.',
+        workspaceId: WORKSPACE.id,
+        threadId: 'th_00000000-0000-7a11-8f8d-f62c3c768201',
+      },
+    ],
+  }).items[0]!,
+  secret: POISON_SECRET,
+  localPath: HOST_PATH,
+};
 const EMPTY_SEARCH = AppSearchResponseSchema.parse({ items: [] });
 const SEARCH_CROSS_WORKSPACE = {
   ...AppSearchResponseSchema.parse({
@@ -2342,6 +2358,46 @@ describe('Recovery and search', () => {
     expect(within(retryRow).queryByRole('button', { name: 'Retry' })).toBeNull();
     await user.click(within(retryRow).getByRole('button', { name: /inspect/i }));
     expect(retryRow).toHaveTextContent('Retry interrupted worker turn');
+    poisonDom();
+  });
+
+  it('opens an item search hit at its exact message and keeps the owning Thread name visible', async () => {
+    const client = makeClient({
+      'app.search': vi.fn().mockResolvedValue({ items: [SEARCH_ITEM] }),
+      'conversation.navigation': vi.fn().mockResolvedValue(
+        ConversationNavigationResponseSchema.parse({
+          items: [
+            {
+              thread: {
+                id: SEARCH_ITEM.threadId,
+                owner: { kind: 'workspace', workspaceId: WORKSPACE.id },
+                name: 'Pricing research thread',
+                preview: 'Pricing research thread',
+                status: 'active',
+                entryPath: 'conversation',
+                visibility: 'workspace',
+                createdAt: TIMESTAMP,
+                updatedAt: TIMESTAMP,
+              },
+              activity: 'chat',
+              state: 'idle',
+              lastActivityAt: TIMESTAMP,
+              unreadCount: 0,
+            },
+          ],
+          nextCursor: null,
+        })
+      ),
+    });
+    renderApp(`/search?q=${SEARCH_QUERY}`, client);
+
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    const link = await within(main).findByRole('link', { name: /pricing research thread/i });
+    expect(link).toHaveAttribute(
+      'href',
+      `/w/${WORKSPACE.id}/t/${SEARCH_ITEM.threadId}?item=${SEARCH_ITEM.id}`
+    );
+    expect(link).toHaveTextContent(SEARCH_ITEM.title);
     poisonDom();
   });
 

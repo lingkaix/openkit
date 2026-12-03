@@ -12,6 +12,8 @@ export interface SearchResult {
   readonly path: string;
   /** Workspace the result belongs to; opening selects it first. */
   readonly workspaceId?: string;
+  /** Thread that owns a matched message result. */
+  readonly threadId?: string;
   readonly snippet?: string;
 }
 
@@ -106,7 +108,7 @@ export function resultForHit(hit: AppSearchHit, path: string): SearchResult | nu
           }
         : null;
     case 'item':
-      // An Item hit opens its Thread; the Item text is the snippet.
+      // An Item hit opens its exact Thread message; the Item text is the snippet.
       return hit.workspaceId && hit.threadId
         ? {
             key: `item:${hit.workspaceId}:${hit.id}`,
@@ -114,6 +116,7 @@ export function resultForHit(hit: AppSearchHit, path: string): SearchResult | nu
             title: hit.title,
             path,
             workspaceId: hit.workspaceId,
+            threadId: hit.threadId,
             snippet: hit.title,
           }
         : null;
