@@ -69,8 +69,34 @@ function writeFixture(t, { baselineCounts, outputCounts = baselineCounts, omit =
   return root;
 }
 
-function runRatchet(root) {
-  const result = spawnSync(process.execPath, [ratchet, '--root', root], {
+function writePredecessor(root, counts) {
+  const predecessorPath = join(root, 'predecessor-baseline.json');
+  const checkers = Object.fromEntries(
+    Object.entries(counts).map(([id, countValues], index) => [
+      id,
+      {
+        checkerCommit: String(index + 1).repeat(40),
+        counts: countValues,
+      },
+    ])
+  );
+  writeFileSync(
+    predecessorPath,
+    `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        kind: 'openkit-convergence-ratchet-baseline/v1',
+        checkers,
+      },
+      null,
+      2
+    )}\n`
+  );
+  return predecessorPath;
+}
+
+function runRatchet(root, extraArgs = []) {
+  const result = spawnSync(process.execPath, [ratchet, '--root', root, ...extraArgs], {
     encoding: 'utf8',
     timeout: 10_000,
   });
@@ -109,6 +135,28 @@ test('fails when a count falls below the baseline until the baseline is lowered'
   assert.equal(result.status, 1);
   assert.match(result.stderr, /orphans/u);
   assert.match(result.stderr, /lower the baseline in the same change/u);
+});
+
+test('fails when a count and its baseline both rise above the predecessor', (t) => {
+  const predecessorCounts = smallCounts();
+  const raised = smallCounts();
+  raised['object-model'].holdsWithoutExit += 1;
+  const root = writeFixture(t, { baselineCounts: raised, outputCounts: raised });
+  const predecessorPath = writePredecessor(root, predecessorCounts);
+  const result = runRatchet(root, ['--predecessor', predecessorPath]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /object-model\.holdsWithoutExit baseline 2 is above predecessor 1/u);
+  assert.doesNotMatch(result.stderr, /above baseline/u);
+});
+
+test('passes when the candidate baseline stays at or below the predecessor', (t) => {
+  const predecessorCounts = smallCounts();
+  const lowered = smallCounts();
+  lowered['truth-index'].orphans = 0;
+  const root = writeFixture(t, { baselineCounts: lowered, outputCounts: lowered });
+  const predecessorPath = writePredecessor(root, predecessorCounts);
+  const result = runRatchet(root, ['--predecessor', predecessorPath]);
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test('fails when a checker is missing', (t) => {

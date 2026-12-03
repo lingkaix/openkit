@@ -45,7 +45,19 @@ function main() {
     return 1;
   }
 
+  let predecessor = null;
+  if (args.predecessor) {
+    predecessor = readBaseline(args.predecessor, args.predecessor);
+    if (predecessor.errors.length > 0) {
+      for (const error of predecessor.errors) console.error(`convergence ratchet: ${error}`);
+      return 1;
+    }
+  }
+
   const failures = [];
+  if (predecessor) {
+    failures.push(...predecessorIncreases(baseline.value, predecessor.value));
+  }
   let checked = 0;
   let equalCount = 0;
   for (const checker of checkers) {
@@ -89,7 +101,7 @@ function main() {
 }
 
 function parseArgs(argv) {
-  const args = { ok: true, errors: [], root: repoRoot };
+  const args = { ok: true, errors: [], root: repoRoot, predecessor: null };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--root') {
@@ -97,6 +109,12 @@ function parseArgs(argv) {
       index += 1;
       if (typeof value !== 'string' || value.length === 0) args.errors.push('--root needs a value');
       else args.root = resolve(value);
+    } else if (arg === '--predecessor') {
+      const value = argv[index + 1];
+      index += 1;
+      if (typeof value !== 'string' || value.length === 0)
+        args.errors.push('--predecessor needs a value');
+      else args.predecessor = resolve(value);
     } else {
       args.errors.push(`unknown option ${arg}`);
     }
@@ -105,14 +123,30 @@ function parseArgs(argv) {
   return args;
 }
 
-function readBaseline(baselinePath) {
+function readBaseline(baselinePath, label = baselineRelativePath) {
   let value;
   try {
     value = JSON.parse(readFileSync(baselinePath, 'utf8'));
   } catch (error) {
-    return { errors: [`cannot read or parse ${baselineRelativePath}: ${error.message}`] };
+    return { errors: [`cannot read or parse ${label}: ${error.message}`] };
   }
   return { value, errors: validateBaseline(value) };
+}
+
+function predecessorIncreases(candidate, predecessor) {
+  const failures = [];
+  for (const checker of checkers) {
+    const candidateCounts = candidate.checkers[checker.id].counts;
+    const predecessorCounts = predecessor.checkers[checker.id].counts;
+    for (const key of checker.countKeys) {
+      if (candidateCounts[key] > predecessorCounts[key]) {
+        failures.push(
+          `${checker.id}.${key} baseline ${candidateCounts[key]} is above predecessor ${predecessorCounts[key]}`
+        );
+      }
+    }
+  }
+  return failures;
 }
 
 function validateBaseline(value) {
