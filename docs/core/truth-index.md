@@ -20,7 +20,7 @@ Rows use the object-map names when the current repository still contains those o
 | Count | Value | Meaning |
 | --- | ---: | --- |
 | `duplicates` | 10 | Entries in the explicit duplicate-source findings list. |
-| `stale` | 7 | Entries in the explicit stale or contradictory-source findings list. |
+| `stale` | 4 | Entries in the explicit stale or contradictory-source findings list. |
 | `orphans` | 2 | Explicit missing spec, schema, owner, or test findings. |
 | `conceptsWithoutTest` | 1 | Concept rows with no named test. |
 
@@ -102,11 +102,8 @@ The checker prints exactly these four counts as JSON. Counts are observations on
 
 - `stale-breaking-list-location` — **Code defect.** Contract evolution and the engineer decision require the breaking operation list inside `release-notes/v0.2.0.md`, while the validator and release-notes guide use the separate `release-notes/v0.2.0-breaking-list.txt` draft as an input to validation. Document: `docs/core/contract-evolution.md:99`. Contradicting source: `scripts/validate-operation-stability.mjs:12`.
 - `docsmap-stale-07-draft-compute-neutrality` — **Unresolved authority conflict.** The compute-neutrality document still carries status Draft, but accepted runtime and scheduler owners cite its backend port and environment-provider contract as authoritative. Accepting or narrowing that contract is a governing design decision reserved to the engineer. Document: `docs/specs/20261020-compute_neutrality_target.md:2`. Contradicting source: `docs/documentation-model.md:63`.
-- `docsmap-stale-15-release-rollout-order` — Release documentation still gives incompatible host rollout orders. Document: `docs/specs/20260829-release_management.md:77`. Contradicting source: `docs/specs/20260829-release_management.md:400`.
-- `docsmap-stale-16-r001-release-contradiction` — The release cookbook still both announces direct stable v0.2.0 and says R001 blocks production stable publication. Document: `docs/cookbooks/release.md:199`. Contradicting source: `docs/cookbooks/release.md:9`.
-- `docsmap-stale-18-terminal-change-records` — Terminal or shipped change records remain in docs/changes with in-progress or verified status contrary to closeout deletion rules. Document: `docs/changes/202611151940360000-v0_1_0_rc_9_prerelease/plan.md:3`. Contradicting source: `docs/documentation-model.md:121`.
-- `docsmap-stale-19-design-unclassified` — Root DESIGN.md declares itself canonical but remains outside the classified documentation index/model projection. Document: `DESIGN.md:6`. Contradicting source: `docs/INDEX.md:1`.
-- `docsmap-stale-22-local-ai-undocumented` — The local-ai subsystem exists in NanoCore source but has no local documentation coverage. Document: `docs/INDEX.md:1`. Contradicting source: `apps/nanocore/src/local-ai/catalog.ts:4`.
+- `docsmap-stale-18-terminal-change-records` — **Unresolved governed closeout.** Terminal or shipped change records remain in docs/changes with in-progress or verified status contrary to closeout deletion rules. Some cited records are explicitly retained by the DOC-FINAL closeout exception, while the later rc.10 through rc.12 release records need governed closeout disposition. Deleting those records is destructive and outside this lane. Document: `docs/changes/202611151940360000-v0_1_0_rc_9_prerelease/plan.md:3`. Contradicting source: `docs/documentation-model.md:121`.
+- `docsmap-stale-19-design-unclassified` — **Unresolved documentation classification.** Root DESIGN.md is accepted and load-bearing, but admitting it to the documentation model requires a type or classification amendment plus validator and generator changes outside this docs-only lane. Document: `DESIGN.md:6`. Contradicting source: `docs/INDEX.md:1`.
 
 ## Orphans
 
