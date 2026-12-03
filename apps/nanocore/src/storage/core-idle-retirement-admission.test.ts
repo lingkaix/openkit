@@ -1,15 +1,18 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import { refuseScope } from '../bootstrap/readiness.js';
 import { publishCoreJournal } from '../runtime/core-journal-owner.js';
 import { hasCoreIdleCleanupConsumption } from '../runtime/core-journal-records.js';
 import * as attempts from '../runtime/execution-attempt-records.js';
@@ -57,16 +60,73 @@ import { recordTestNativeRuntimeTarget } from '../test-support/native-environmen
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
+import { createWorkspaceSharingOperationImplementations } from '../workspace-sharing-operations.js';
 import { controlStoreFor } from './control-store.js';
-import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
+import { isControlWorkerRequest } from './control-store-worker-protocol.js';
 import { openCoreDb } from './db.js';
-import { readDataRootLayoutMarker } from './fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 
+const retainedOpenProbe = vi.hoisted(() => ({
+  current: undefined as { path: string; observation: Int32Array } | undefined,
+}));
+
+// Observe the actual SQLite file opened by the deciding worker, without replacing its SQL service.
+vi.mock('node:worker_threads', async (load) => {
+  const actual = await load<typeof import('node:worker_threads')>();
+  return {
+    ...actual,
+    Worker: class extends actual.Worker {
+      constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
+        const probe = retainedOpenProbe.current;
+        if (!probe) {
+          super(filename, options);
+          return;
+        }
+        const databaseModule = createRequire(import.meta.url).resolve('better-sqlite3');
+        super(
+          `const { databaseModule, probe, entry } = require('node:worker_threads').workerData;
+           const Database = require(databaseModule);
+           const close = Database.prototype.close;
+           Database.prototype.close = function() {
+             if (this.name === probe.path && Atomics.load(probe.observation, 0) === 1) {
+               Atomics.store(probe.observation, 2, Number(this.readonly));
+               Atomics.store(probe.observation, 3, this.pragma('query_only', { simple: true }));
+               Atomics.add(probe.observation, 1, 1);
+             }
+             return close.call(this);
+           };
+           import(entry);`,
+          { ...options, eval: true, workerData: { databaseModule, probe, entry: String(filename) } }
+        );
+      }
+    },
+  };
+});
+
 /** Creates the real admitted original claim; only the never-delivered preparation/drain is modeled. */
-async function createIdleCleanupFixture(bindNativeId = false, keepClosing = false) {
+async function createIdleCleanupFixture(
+  bindNativeId = false,
+  keepClosing = false,
+  probe?: Int32Array
+) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-core-retire-admission-'));
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  if (probe) {
+    retainedOpenProbe.current = {
+      path: workspaceDbPath(dataRoot, workspaceId),
+      observation: probe,
+    };
+    onTestFinished(() => {
+      retainedOpenProbe.current = undefined;
+    });
+  }
   const coreDb = openCoreDb(dataRoot);
   onTestFinished(async () => {
     await shutdownControlStoreWorkerClient();
@@ -75,8 +135,7 @@ async function createIdleCleanupFixture(bindNativeId = false, keepClosing = fals
   });
   applyMigrations(coreDb);
   const LOCAL_USER_ID = ensureLocalUser(coreDb);
-  await createDemoStore({ dataRoot });
-  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const store = await createDemoStore({ dataRoot });
   recordWorkspaceOwnerMembership({ coreDb, ownerUserId: LOCAL_USER_ID, workspaceId });
   const suffix = 'canonical_retire_admission';
   const suffixEntry = createSchedulerAdmissionEntry(coreDb, {
@@ -348,6 +407,7 @@ async function createIdleCleanupFixture(bindNativeId = false, keepClosing = fals
   };
   return {
     coreDb,
+    store,
     LOCAL_USER_ID,
     workspaceId,
     attemptId,
@@ -364,6 +424,109 @@ async function createIdleCleanupFixture(bindNativeId = false, keepClosing = fals
     input,
   };
 }
+
+it.each(['unchanged', 'withheld', 'substituted'] as const)(
+  'checks the retired original file pin at the deciding writer (%s)',
+  async (cut) => {
+    // Armed, completed opens, readonly, query-only.
+    const observation = new Int32Array(new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT));
+    const { coreDb, store, LOCAL_USER_ID, workspaceId, input, intent, readOriginal } =
+      await createIdleCleanupFixture(false, false, observation);
+    const { dataRoot } = coreDb;
+    const expectedRegistryRevision = getWorkspaceRegistryLifecycleFact(
+      coreDb,
+      workspaceId
+    )!.registryRevision;
+    // Model the reported authority failure at this unit seam; the stock test drives quarantine.
+    refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'records' });
+    const operations = createWorkspaceSharingOperationImplementations({ coreDb, store });
+    const actor = { kind: 'local' as const, userId: LOCAL_USER_ID };
+    await operations['workspace.retire-quarantined'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRegistryRevision,
+        confirmation: `retire-quarantined-workspace:${workspaceId}:${expectedRegistryRevision}`,
+      },
+      { kind: 'public', actor, actorRef: input.package.triggerActor, scope: { kind: 'server' } }
+    );
+    expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceId)?.status).toBe('retired');
+    expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(dataRoot, workspaceId)).toBe(
+      true
+    );
+
+    const path = workspaceDbPath(dataRoot, workspaceId);
+    const original = lstatSync(path);
+    const postMessage = Worker.prototype.postMessage;
+    const posted = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+      this: Worker,
+      message: Parameters<Worker['postMessage']>[0],
+      transferList?: Parameters<Worker['postMessage']>[1]
+    ) {
+      if (message.operation === 'core-journal') {
+        // The client already selected and pinned the original. Change only the posted file's path.
+        if (cut === 'withheld') renameSync(path, `${path}.retained`);
+        if (cut === 'substituted') {
+          renameSync(path, `${path}.retained`);
+          copyFileSync(`${path}.retained`, path);
+        }
+      }
+      return postMessage.call(this, message, transferList);
+    });
+    onTestFinished(() => {
+      posted.mockRestore();
+    });
+    Atomics.store(observation, 0, 1);
+    if (cut === 'unchanged') {
+      await expect(publishCoreJournal(coreDb, input)).resolves.toEqual(expect.any(String));
+      expect(Array.from(observation)).toEqual([1, 1, 1, 1]);
+    } else {
+      await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(
+        'Idle cleanup retired original Workspace file changed.'
+      );
+      const session = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, input.attemptId)
+      );
+      expect(session).not.toBeNull();
+      expect(hasIdleCleanupExecution(coreDb, session!)).toBe(false);
+      expect(Array.from(observation)).toEqual([1, 0, 0, 0]);
+      if (cut === 'withheld') {
+        expect(existsSync(path)).toBe(false);
+        // A retry made with the file already missing cannot even post an idle reservation.
+        await expect(publishCoreJournal(coreDb, input)).rejects.toMatchObject({
+          code: 'owner-recovery-required',
+          commit: 'not-committed',
+        });
+      } else expect(lstatSync(path).ino).not.toBe(original.ino);
+    }
+    expect(readOriginal().placement.releaseProofRef).toBeNull();
+
+    const messages = posted.mock.calls
+      .map(([message]) => message)
+      .filter((message) => message.operation === 'core-journal');
+    expect(messages).toHaveLength(1);
+    const [message] = messages;
+    expect(message.retiredWorkspaceFileIdentity).toBe(`${original.dev}:${original.ino}`);
+    expect(message).not.toHaveProperty('workspaceOwnerIdentity');
+    expect(isControlWorkerRequest(message)).toBe(true);
+    expect(isControlWorkerRequest({ ...message, retiredWorkspaceFileIdentity: path })).toBe(false);
+    expect(isControlWorkerRequest({ ...message, workspaceOwnerIdentity: '1:2' })).toBe(false);
+    expect(isControlWorkerRequest({ ...message, nanoHostOwnerIdentity: undefined })).toBe(false);
+    const otherInput = {
+      kind: 'image-abandon',
+      ref: { execution: intent.execution.ref, stepId: intent.stepId },
+      accepted: true,
+    };
+    expect(
+      isControlWorkerRequest({
+        ...message,
+        input: otherInput,
+        retiredWorkspaceFileIdentity: undefined,
+      })
+    ).toBe(true);
+    expect(isControlWorkerRequest({ ...message, input: otherInput })).toBe(false);
+  }
+);
 
 it('admits retirement for a fenced closing attempt but not an unfenced closing attempt', async () => {
   const { coreDb, attemptId, input, readOriginal } = await createIdleCleanupFixture(false, true);
