@@ -73,7 +73,7 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
       if (phone) {
         await expect(sections.getByRole('button')).toHaveCount(5);
         await expect(sidebar).toHaveCount(0);
-        for (const label of ['Assistant', 'Work', 'Knowledge', 'Artifacts', 'More']) {
+        for (const label of ['Assistant', 'Needs you', 'Knowledge', 'Artifacts', 'More']) {
           const button = sections.getByRole('button', { name: label, exact: true });
           const box = await button.boundingBox();
           expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
