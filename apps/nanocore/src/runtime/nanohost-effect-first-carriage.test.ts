@@ -29,6 +29,7 @@ import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { createHttpTelemetryMiddleware, shutdownTelemetry, startTelemetry } from '../telemetry.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -300,6 +301,7 @@ async function nativeEffects(input: { unwind?: () => void; exposure?: () => bool
     settlePreparedImage: (request) => settlePreparedNanoHostImage(coreDb, storage, request),
   });
   const app = new Hono<{ Variables: AuthVariables }>();
+  app.use('*', createHttpTelemetryMiddleware());
   app.use('*', async (context, next) => {
     await next();
     if (context.req.path.startsWith(EFFECT_PATH)) input.unwind?.();
@@ -1144,6 +1146,49 @@ it('refuses the native first write when the original command has no owner proof'
   } finally {
     original.abort();
     await pending;
+  }
+});
+
+it('logs the unavailable poll fact under its server trace without exposing the cause', async () => {
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const original = new AbortController();
+  let pending: Promise<unknown> | undefined;
+  const privateCause = 'fixture-only private storage diagnosis';
+  try {
+    startTelemetry({ bootId: 'poll-denial-fixture', env: {} });
+    const fixture = await nativeEffects();
+    pending = fixture.dispatch
+      .effect({
+        ...sandboxDelete(),
+        beforeDelivery: () => ({ kind: 'unknown', cause: new Error(privateCause) }),
+        signal: original.signal,
+      })
+      .catch((error: unknown) => error);
+    const reply = await fixture.post('sandbox.delete');
+    expect(reply.status).toBe(503);
+    expect(reply.body.toString()).not.toContain(privateCause);
+    expect(reply.body.toString()).not.toContain('producer_preparation');
+    expect(fixture.writes).toEqual([]);
+    const handoff = info.mock.calls
+      .flat()
+      .find(
+        (entry) =>
+          typeof entry === 'string' && entry.includes(`${EFFECT_PATH}sandbox.delete status=503`)
+      );
+    const traceId =
+      typeof handoff === 'string' ? /trace_id=([a-f0-9]{32})$/.exec(handoff)?.[1] : undefined;
+    expect(traceId).toBeDefined();
+    expect(warning.mock.calls).toContainEqual([
+      `nanocore nanohost.effect.poll_denied operation=sandbox.delete status=503 fact=producer_preparation trace_id=${traceId}`,
+    ]);
+    expect(JSON.stringify(warning.mock.calls)).not.toContain(privateCause);
+  } finally {
+    original.abort();
+    await pending;
+    await shutdownTelemetry();
+    warning.mockRestore();
+    info.mockRestore();
   }
 });
 

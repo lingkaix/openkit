@@ -23,7 +23,7 @@ import {
   removePrivateTree,
 } from '@openkit/storage';
 import { HarnessResultEnvelopeReaderSchema } from '@openkit/worker-protocol';
-import type { Context as TelemetryContext } from '@opentelemetry/api';
+import { type Context as TelemetryContext, trace } from '@opentelemetry/api';
 import type { Context, Hono } from 'hono';
 import { createScanner } from 'jsonc-parser';
 import { z } from 'zod';
@@ -958,19 +958,34 @@ interface CompletedNanoHostEffect {
   redeliveredConnection?: object;
 }
 
+/** Closed labels for unavailable command-poll evidence, never error text or request values. */
+type PollDenialFact =
+  | 'physical_carriage'
+  | 'runtime_target'
+  | 'route_admission'
+  | 'original_placement_authority'
+  | 'original_create_binding'
+  | 'producer_preparation'
+  | 'producer_authority'
+  | 'image_invocation'
+  | 'native_handoff';
+
 /**
  * Poller-local and exposure refusals never carry an original invalidity fact.
  * `emptyPoll` is a slot race or a foreign selector: 204, and the command stays queued.
  * `pollerLost` refuses this poller with 409 and also leaves the command queued.
  */
 type FirstWriteDecision<T> =
-  | ReadDecision<T>
+  | Exclude<ReadDecision<T>, { kind: 'unknown' }>
+  | { readonly kind: 'unknown'; readonly cause: unknown; readonly pollFact?: PollDenialFact }
   | { readonly kind: 'pollerLost' | 'emptyPoll' | 'refused'; readonly error: Error };
 
 /** Carries affirmative local admission through a temporarily unavailable durable carriage read. */
 type CarriageDecision =
   | FirstWriteDecision<void>
-  | { readonly kind: 'unknown'; readonly cause: unknown; readonly admitted: true };
+  | (Extract<FirstWriteDecision<void>, { kind: 'unknown' }> & {
+      readonly admitted: true;
+    });
 
 /** The deciding fact for original invalidity. Poller scope and unavailable reads never produce this fact. */
 type InvalidFact = Extract<ReadDecision<never>, { kind: 'invalid' }>;
@@ -1163,11 +1178,13 @@ export function createNanoHostSessionDispatch(
         throw lostEffectPoller('NanoHost effect connection readiness changed.');
       requireBoundIdentity(physical, readiness.runtimeTarget.identityId);
     });
-    if (admitted.kind !== 'valid') return admitted;
+    if (admitted.kind !== 'valid') return labelUnavailablePollFact(admitted, 'physical_carriage');
     const durable = readFirstWriteProof(() => {
       requireCurrentReadiness(readiness);
     });
-    return durable.kind === 'unknown' ? { ...durable, admitted: true } : durable;
+    return durable.kind === 'unknown'
+      ? { ...durable, admitted: true, pollFact: 'runtime_target' }
+      : durable;
   }
 
   /** Requires current physical and durable authority at a carriage barrier. */
@@ -1183,7 +1200,7 @@ export function createNanoHostSessionDispatch(
     command: Readonly<Record<string, unknown>>,
     reservation?: WorkerStorageReservationAcknowledgement,
     firstWrite = true
-  ): ReadDecision<number | undefined> {
+  ): FirstWriteDecision<number | undefined> {
     if (
       ![
         'sandbox.create',
@@ -1244,6 +1261,7 @@ export function createNanoHostSessionDispatch(
       return {
         kind: 'unknown',
         cause: new Error('NanoHost original file placement is awaiting Create.'),
+        pollFact: 'original_create_binding',
       };
     if (!placement) return { kind: 'valid', value: undefined };
     if (stableNanoHostEffectJson(scoped.placement) !== stableNanoHostEffectJson(placement))
@@ -1983,7 +2001,8 @@ export function createNanoHostSessionDispatch(
       const carriage = readCurrentCarriage(physicalConnection, pollingReadiness);
       if (carriage.kind !== 'valid') throw firstWriteError(carriage);
       const admission = readFirstWriteProof(recheckAdmission);
-      if (admission.kind !== 'valid') throw firstWriteError(admission);
+      if (admission.kind !== 'valid')
+        throw firstWriteError(labelUnavailablePollFact(admission, 'route_admission'));
       const pollingPhysicalEpoch = pollingReadiness.physicalEpoch;
       for (const [candidateOperation, candidate] of pendingEffects.entries()) {
         assertCurrentCarriage(physicalConnection, pollingReadiness);
@@ -2165,8 +2184,9 @@ export function createNanoHostSessionDispatch(
           originalCommand,
           pending.storageReservation
         );
-        if (placement.kind !== 'valid') return placement;
-        return readFirstWriteProof(recheckAdmission);
+        if (placement.kind !== 'valid')
+          return labelUnavailablePollFact(placement, 'original_placement_authority');
+        return labelUnavailablePollFact(readFirstWriteProof(recheckAdmission), 'route_admission');
       };
       const refuseWrite = async (
         decision: Exclude<FirstWriteDecision<void>, { kind: 'valid' }>
@@ -2211,7 +2231,7 @@ export function createNanoHostSessionDispatch(
               kind: 'server',
             }).readInvocation(image.ref);
           } catch (cause) {
-            return refuseWrite({ kind: 'unknown', cause });
+            return refuseWrite({ kind: 'unknown', cause, pollFact: 'image_invocation' });
           }
         }
         const proof = await prepareFirstWriteProof(
@@ -2220,21 +2240,25 @@ export function createNanoHostSessionDispatch(
         );
         const current = preflight();
         if (current.kind !== 'valid') return refuseWrite(current);
-        if (proof.kind !== 'valid') return refuseWrite(proof);
+        if (proof.kind !== 'valid')
+          return refuseWrite(labelUnavailablePollFact(proof, 'producer_preparation'));
         if (send && !image && !proof.value)
           throw effectTransportError(
             409,
             'NanoHost effect first-write owner proof is unavailable.'
           );
         const owner = readFirstWriteProof(proof.value);
-        if (owner.kind !== 'valid') return refuseWrite(owner);
+        if (owner.kind !== 'valid')
+          return refuseWrite(labelUnavailablePollFact(owner, 'producer_authority'));
         if (image) {
           const authority = image.authorize();
-          if (authority.kind !== 'valid') return refuseWrite(authority);
+          if (authority.kind !== 'valid')
+            return refuseWrite(labelUnavailablePollFact(authority, 'producer_authority'));
           const currentIntent = readEffectFact(() =>
             readExecutionJournalInvocation(input.coreDb!, image.ref)
           );
-          if (currentIntent.kind !== 'valid') return refuseWrite(currentIntent);
+          if (currentIntent.kind !== 'valid')
+            return refuseWrite(labelUnavailablePollFact(currentIntent, 'image_invocation'));
           if (
             original?.state !== 'intent' ||
             original.remainingMs <= 0 ||
@@ -2754,10 +2778,24 @@ async function prepareFirstWriteProof(
   }
 }
 
+/** Adds a fallback diagnostic label without changing the decision or replacing a more specific label. */
+function labelUnavailablePollFact<T extends FirstWriteDecision<unknown>>(
+  decision: T,
+  pollFact: PollDenialFact
+): T {
+  return decision.kind === 'unknown' && decision.pollFact === undefined
+    ? { ...decision, pollFact }
+    : decision;
+}
+
 /** Projects typed decisions through the private transport without disclosing a reader exception. */
 function firstWriteError(decision: Exclude<FirstWriteDecision<unknown>, { kind: 'valid' }>): Error {
   return decision.kind === 'unknown'
-    ? effectTransportError(503, 'NanoHost effect first-write authority is unavailable.')
+    ? effectTransportError(
+        503,
+        'NanoHost effect first-write authority is unavailable.',
+        decision.pollFact
+      )
     : decision.error;
 }
 
@@ -4883,10 +4921,16 @@ export function registerNanoHostSessionEffectRoutes(
         );
         if (!command) return context.body(null, 204);
         if (!native.headersSent)
-          throw effectTransportError(503, 'NanoHost effect first-write owner is unavailable.');
+          throw effectTransportError(
+            503,
+            'NanoHost effect first-write owner is unavailable.',
+            'native_handoff'
+          );
         return RESPONSE_ALREADY_SENT;
       } catch (error) {
-        return refuseNativeEffect(outgoing, error);
+        const response = refuseNativeEffect(outgoing, error);
+        if (response.status === 503) logUnavailableEffectPoll(operation, error);
+        return response;
       } finally {
         release?.();
       }
@@ -6013,15 +6057,34 @@ function isNormalizedRelativePath(value: string): boolean {
 class NanoHostEffectTransportError extends Error {
   constructor(
     readonly status: 400 | 403 | 409 | 413 | 500 | 503,
-    message: string
+    message: string,
+    readonly pollFact?: PollDenialFact
   ) {
     super(message);
   }
 }
 
 /** Creates an explicit decision from the transport itself. */
-function effectTransportError(status: 400 | 403 | 409 | 413 | 500 | 503, message: string): Error {
-  return new NanoHostEffectTransportError(status, message);
+function effectTransportError(
+  status: 400 | 403 | 409 | 413 | 500 | 503,
+  message: string,
+  pollFact?: PollDenialFact
+): Error {
+  return new NanoHostEffectTransportError(status, message, pollFact);
+}
+
+/** Correlates a 503 command refusal with its server handoff trace without logging its cause. */
+function logUnavailableEffectPoll(operation: NanoHostEffectOperation, error: unknown): void {
+  const fact = error instanceof NanoHostEffectTransportError ? error.pollFact : undefined;
+  try {
+    const context = captureTelemetryContext();
+    const traceId = context && trace.getSpanContext(context)?.traceId;
+    console.warn(
+      `nanocore nanohost.effect.poll_denied operation=${operation} status=503 fact=${fact ?? 'unclassified'} trace_id=${traceId ?? 'none'}`
+    );
+  } catch {
+    // Failed diagnostics must not change the transport refusal.
+  }
 }
 
 /** Preserves explicit transport refusals and treats other pre-write callback throws as unavailable. */
