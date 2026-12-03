@@ -8924,32 +8924,41 @@ class ControlStoreWorkerClient {
       let idleWorkspace: Opening | undefined;
       if (input.kind === 'idle-intent' && workspaceId) {
         const dataRoot = opening.command.dataRoot;
-        const reader = openCoreReadDb(dataRoot);
+        const path = workspaceDbPath(dataRoot, workspaceId);
+        idleWorkspace = this.openings.get(`workspace:${path}`);
+        // A cold writer needs the admission that retirement closes and drains before its commit.
+        const releaseOpen =
+          !idleWorkspace && owner ? this.enterScope(owner, workspaceId, 'ordinary') : null;
         try {
-          if (
-            reader.sqlite.name !== opening.command.path ||
-            requireSchedulerExecutionAttempt(reader, input.attemptId).workspaceId !== workspaceId
-          )
-            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          const status = reader.sqlite
-            .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
-            .pluck()
-            .get(workspaceId);
-          if (status === 'retired') {
-            // The closed execution gate stays closed. Capture exclusion protects this file pin.
-            const path = workspaceDbPath(dataRoot, workspaceId);
-            const file = lstatSync(path, { throwIfNoEntry: false });
-            if (!file?.isFile() || file.nlink !== 1 || realpathSync(path) !== path)
-              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-            retiredWorkspaceFileIdentity = `${file.dev}:${file.ino}`;
+          const reader = openCoreReadDb(dataRoot);
+          try {
+            if (
+              reader.sqlite.name !== opening.command.path ||
+              requireSchedulerExecutionAttempt(reader, input.attemptId).workspaceId !== workspaceId
+            )
+              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+            const status = reader.sqlite
+              .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
+              .pluck()
+              .get(workspaceId);
+            if (status === 'retired') {
+              // The closed execution gate stays closed. Capture exclusion protects this file pin.
+              idleWorkspace = undefined;
+              const file = lstatSync(path, { throwIfNoEntry: false });
+              if (!file?.isFile() || file.nlink !== 1 || realpathSync(path) !== path)
+                throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+              retiredWorkspaceFileIdentity = `${file.dev}:${file.ino}`;
+            }
+          } finally {
+            reader.sqlite.close();
+          }
+          if (!idleWorkspace && retiredWorkspaceFileIdentity === undefined) {
+            if (!releaseOpen) throw new ControlStoreWorkerError('busy', 'not-committed');
+            const key = await this.openExistingWorkspaceKey(dataRoot, workspaceId);
+            idleWorkspace = this.openings.get(key);
           }
         } finally {
-          reader.sqlite.close();
-        }
-        if (retiredWorkspaceFileIdentity === undefined) {
-          // Cold boot verifies existing files. Admit only the non-retired writer under this gate.
-          const key = await this.openExistingWorkspaceKey(dataRoot, workspaceId);
-          idleWorkspace = this.openings.get(key);
+          releaseOpen?.();
         }
       }
       const workspaceOwnerIdentity =

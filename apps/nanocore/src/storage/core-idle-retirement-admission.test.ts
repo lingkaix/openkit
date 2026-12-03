@@ -533,6 +533,75 @@ it.each(['unchanged', 'withheld', 'substituted'] as const)(
   }
 );
 
+it('keeps a cold retired Workspace without a writer during and after registry retirement', async () => {
+  const { coreDb, store, LOCAL_USER_ID, workspaceId, input } = await createIdleCleanupFixture();
+  const { dataRoot } = coreDb;
+  const client = getControlStoreWorkerClient();
+  const workspaceKey = `workspace:${workspaceDbPath(dataRoot, workspaceId)}`;
+  await client.close(workspaceKey);
+  expect(client['openings'].has(workspaceKey)).toBe(false);
+  const expectedRegistryRevision = getWorkspaceRegistryLifecycleFact(
+    coreDb,
+    workspaceId
+  )!.registryRevision;
+  refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'records' });
+  const operations = createWorkspaceSharingOperationImplementations({ coreDb, store });
+  const atCommit = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const coreSharing = client.coreSharing.bind(client);
+  const paused = vi.spyOn(client, 'coreSharing').mockImplementation(async (...args) => {
+    if (args[1].command === 'workspace.retire-quarantined') {
+      atCommit.resolve();
+      await resume.promise;
+    }
+    return coreSharing(...args);
+  });
+  const retirement = operations['workspace.retire-quarantined'](
+    {
+      workspaceId,
+      requestId: randomUUID(),
+      expectedRegistryRevision,
+      confirmation: `retire-quarantined-workspace:${workspaceId}:${expectedRegistryRevision}`,
+    },
+    {
+      kind: 'public',
+      actor: { kind: 'local', userId: LOCAL_USER_ID },
+      actorRef: input.package.triggerActor,
+      scope: { kind: 'server' },
+    }
+  );
+  try {
+    await Promise.race([
+      atCommit.promise,
+      retirement.then(() => {
+        throw new Error('Retirement did not reach the commit cut.');
+      }),
+    ]);
+    expect(client.isWorkspaceMutationClosed(dataRoot, workspaceId)).toBe(true);
+    expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceId)?.status).toBe('active');
+    const [reservation] = await Promise.allSettled([publishCoreJournal(coreDb, input)]);
+    resume.resolve();
+    await retirement;
+    expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceId)?.status).toBe('retired');
+    expect(client['openings'].has(workspaceKey)).toBe(false);
+    expect(reservation).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'busy', commit: 'not-committed' },
+    });
+
+    // Model only the missing process-local closure after cold boot; Core still owns retirement.
+    client.reopenWorkspaceMutations(dataRoot, workspaceId);
+    expect(client.isWorkspaceMutationClosed(dataRoot, workspaceId)).toBe(false);
+    await expect(publishCoreJournal(coreDb, input)).resolves.toEqual(expect.any(String));
+    expect(client['openings'].has(workspaceKey)).toBe(false);
+    expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceId)?.status).toBe('retired');
+  } finally {
+    resume.resolve();
+    await retirement.catch(() => undefined);
+    paused.mockRestore();
+  }
+});
+
 it('admits retirement for a fenced closing attempt but not an unfenced closing attempt', async () => {
   const { coreDb, attemptId, input, readOriginal } = await createIdleCleanupFixture(false, true);
   const readAttempt = () => attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
