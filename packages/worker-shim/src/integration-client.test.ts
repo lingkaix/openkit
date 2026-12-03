@@ -927,6 +927,120 @@ describe('Sandbox Integration', () => {
     }
   });
 
+  it('forwards a native child without request_kind and rejects a malformed phase', async () => {
+    const requests: Array<{ headers: Record<string, unknown>; body: Record<string, unknown> }> = [];
+    const bridge = createHttp2Server();
+    let bridgeSession: ServerHttp2Session | undefined;
+    bridge.on('session', (session) => {
+      bridgeSession = session;
+    });
+    bridge.on('stream', (stream, headers) => {
+      const chunks: Buffer[] = [];
+      stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+      stream.on('end', () => {
+        requests.push({ headers, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+        stream.respond({ ':status': 200 });
+        stream.end('{}');
+      });
+    });
+    const { integration, integrationTarget, nativeTarget } =
+      await openEphemeralSandboxIntegration();
+    const supervisorSocket = connectSocket(
+      Number(integrationTarget.port),
+      integrationTarget.hostname
+    );
+    bridge.emit('connection', supervisorSocket);
+
+    const postNativeInference = async (turnMetadata: Record<string, unknown>) => {
+      const canonical = JSON.stringify(turnMetadata);
+      const nativeBody = {
+        input: 'Hello',
+        model: 'worker-model',
+        client_metadata: {
+          session_id: 'native-session',
+          thread_id: 'native-thread',
+          'x-codex-parent-thread-id': 'native-parent',
+          'x-codex-turn-metadata': canonical,
+        },
+      };
+      const body = Buffer.from(JSON.stringify(nativeBody));
+      return new Promise<number>((resolve, reject) => {
+        const request = requestHttp(
+          {
+            host: '127.0.0.1',
+            port: Number(nativeTarget.port),
+            method: 'POST',
+            path: '/inference/v1/responses',
+            headers: {
+              authorization: `Bearer ${'I'.repeat(43)}`,
+              'content-type': 'application/json',
+              'content-length': String(body.length),
+              'session-id': 'native-session',
+              'thread-id': 'native-thread',
+              'x-client-request-id': 'native-thread',
+              'x-codex-parent-thread-id': 'native-parent',
+              'x-codex-turn-metadata': canonical,
+            },
+          },
+          (response) => {
+            response.resume();
+            response.on('end', () => resolve(response.statusCode ?? 0));
+          }
+        );
+        request.on('error', reject);
+        request.end(body);
+      });
+    };
+
+    try {
+      await integration.ready;
+      integration.registerSessionLoopback('as_00000000-0000-7e21-a5ac-a39ca3d5f979', {
+        capabilityCredential: 'C'.repeat(43),
+        inferenceCredential: 'I'.repeat(43),
+        inferenceRuntimeHintMapping: WORKER_ADAPTERS.codex?.inferenceRuntimeHintMapping,
+      });
+      integration.bindTurnRouteTokens('as_00000000-0000-7e21-a5ac-a39ca3d5f979', {
+        capabilityToken: 'capability',
+        controlToken: 'control',
+        inferenceToken: 'inference',
+      });
+
+      const malformedStatus = await postNativeInference({
+        request_kind: 'memory',
+        session_id: 'native-session',
+        thread_id: 'native-thread',
+        parent_thread_id: 'native-parent',
+      });
+      expect(malformedStatus).toBe(400);
+      expect(requests).toEqual([]);
+
+      const childStatus = await postNativeInference({
+        session_id: 'native-session',
+        thread_id: 'native-thread',
+        parent_thread_id: 'native-parent',
+      });
+      expect(childStatus).toBe(200);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.headers.authorization).toBe('Bearer inference');
+      expect(requests[0]?.headers['x-codex-parent-thread-id']).toBeUndefined();
+      expect(requests[0]?.body).toEqual({
+        input: 'Hello',
+        model: 'worker-model',
+        openkit_runtime_hint: {
+          runtimeFamily: 'codex',
+          nativeSessionId: 'native-session',
+          nativeThreadId: 'native-thread',
+          parentNativeThreadId: 'native-parent',
+        },
+      });
+    } finally {
+      integration.close();
+      bridgeSession?.destroy();
+      supervisorSocket.destroy();
+      await new Promise<void>((resolve) => bridge.close(() => resolve()));
+    }
+  });
+
   it('keeps overlapping Integration fixtures on distinct live loopback listeners', async () => {
     const first = await openEphemeralSandboxIntegration();
     void first.integration.ready.catch(() => undefined);
