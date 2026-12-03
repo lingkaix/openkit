@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { Button, TextField } from '../../../primitives';
+import { Button, RadioGroup, TextField } from '../../../primitives';
 import {
   capInlineOutput,
   outputExceedsInlineOutputCap,
   utf8ByteLength,
 } from '../../../primitives/inline-output';
+import { AssistantHandoffQuestion } from '../assistant-handoff';
 import type { ThreadItem } from '../data';
 import { fillCopy, timelineCopy } from './copy';
 import { attentionRunClock } from './needs-you';
@@ -269,13 +270,50 @@ function QuestionBody({
         if (showText) seen.add(text);
         return (
           <div key={entry.id} className="flex flex-col gap-2">
-            {showText ? <p className="text-base font-medium text-fg">{entry.question}</p> : null}
-            <TextField
-              label={entry.header}
-              isDisabled={pending || held}
-              value={state.answers[entry.id] ?? ''}
-              onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
-            />
+            {item.assistantHandoff ? (
+              <AssistantHandoffQuestion handoff={item.assistantHandoff} />
+            ) : showText ? (
+              <p className="text-base font-medium text-fg">{entry.question}</p>
+            ) : null}
+            {entry.options ? (
+              <>
+                <RadioGroup
+                  aria-label={entry.header}
+                  isDisabled={pending || held}
+                  value={state.answers[entry.id] ?? null}
+                  onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
+                  items={entry.options.map((option) => ({
+                    id: option.label,
+                    label: option.label,
+                    content: (
+                      <>
+                        <span className="font-bold text-fg-strong">{option.label}</span>
+                        <span className="text-xs text-fg-muted">{option.description}</span>
+                      </>
+                    ),
+                  }))}
+                />
+                {entry.isOther ? (
+                  <TextField
+                    label="Other"
+                    isDisabled={pending || held}
+                    value={
+                      entry.options.some((option) => option.label === state.answers[entry.id])
+                        ? ''
+                        : (state.answers[entry.id] ?? '')
+                    }
+                    onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
+                  />
+                ) : null}
+              </>
+            ) : (
+              <TextField
+                label={entry.header}
+                isDisabled={pending || held}
+                value={state.answers[entry.id] ?? ''}
+                onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
+              />
+            )}
           </div>
         );
       })}

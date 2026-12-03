@@ -1,0 +1,253 @@
+import type { CoreClient } from '@openkit/core-client';
+import { ApiCallError } from '@openkit/core-client';
+import { ItemSchema } from '@openkit/protocol';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import { describe, expect, it, vi } from 'vitest';
+import { CoreClientProvider } from '../../app/core-client';
+import { chatKeys } from './data';
+import { ItemView } from './ItemView';
+import { DecisionSheet } from './timeline/decision-sheet';
+
+const ORIGIN_WORKSPACE = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
+const TARGET_WORKSPACE = 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6';
+const ORIGIN_THREAD = 'th_00000000-0000-70a0-9cde-4561f64881c6';
+const REQUEST_TURN = 'tu_00000000-0000-7da3-a7fc-80982f9b215e';
+const OUTCOME_TURN = 'tu_00000000-0000-7c3d-9396-86f77325ff24';
+const WORKER_TURN = 'tu_00000000-0000-7968-a053-ad9e71464afe';
+const REQUEST_ITEM = 'it_00000000-0000-722b-8b9c-ef21b6ead700';
+const RESPONSE_ITEM = 'it_00000000-0000-7618-b870-ed916b3802da';
+const STATUS_ITEM = 'it_00000000-0000-7570-9913-dd37f2bda2fe';
+const WRONG_THREAD = 'th_00000000-0000-75c2-bada-0a01c17d153e';
+const RECEIVING_THREAD = 'th_00000000-0000-7a2a-8d80-ada19c95b5ee';
+const USER = 'usr_00000000-0000-7609-aed5-db4b5c95e76c';
+
+const handoff = {
+  kind: 'task' as const,
+  targetWorkspaceId: TARGET_WORKSPACE,
+  input: 'Compare notebook prices and report the best option',
+};
+
+const requestItem = ItemSchema.parse({
+  id: REQUEST_ITEM,
+  owner: { kind: 'workspace', workspaceId: ORIGIN_WORKSPACE },
+  threadId: ORIGIN_THREAD,
+  turnId: REQUEST_TURN,
+  type: 'user-input-request',
+  status: 'completed',
+  responsibleUserId: USER,
+  userInputRequestId: 'uir_handoff',
+  prompt: 'Confirm the exact work before it becomes shared execution.',
+  questions: [
+    {
+      id: 'handoff',
+      header: 'Confirm work',
+      question: `Confirm this exact shared work and receiving Workspace: ${JSON.stringify(handoff)}`,
+      options: [
+        {
+          label: 'Confirm exact handoff',
+          description: 'Start only the work shown above under current authority.',
+        },
+        { label: 'Do not start', description: 'Keep this proposal without execution.' },
+      ],
+      isOther: false,
+      isSecret: false,
+    },
+  ],
+  assistantHandoff: handoff,
+  createdAt: '2026-07-21T00:00:02.000Z',
+  completedAt: '2026-07-21T00:00:02.000Z',
+});
+
+const responseItem = ItemSchema.parse({
+  id: RESPONSE_ITEM,
+  owner: { kind: 'workspace', workspaceId: ORIGIN_WORKSPACE },
+  threadId: ORIGIN_THREAD,
+  turnId: OUTCOME_TURN,
+  type: 'user-input-response',
+  status: 'completed',
+  actor: { kind: 'user', id: USER },
+  causationId: REQUEST_ITEM,
+  userInputRequestId: 'uir_handoff',
+  answers: { handoff: ['Confirm exact handoff'] },
+  answeredAt: '2026-07-21T00:00:03.000Z',
+  createdAt: '2026-07-21T00:00:03.000Z',
+  completedAt: '2026-07-21T00:00:03.000Z',
+});
+
+const statusItem = ItemSchema.parse({
+  id: STATUS_ITEM,
+  owner: { kind: 'workspace', workspaceId: ORIGIN_WORKSPACE },
+  threadId: ORIGIN_THREAD,
+  turnId: OUTCOME_TURN,
+  type: 'status',
+  status: 'completed',
+  level: 'info',
+  title: 'Task Mode handoff',
+  summary: null,
+  causationId: WORKER_TURN,
+  createdAt: '2026-07-21T00:00:04.000Z',
+  completedAt: '2026-07-21T00:00:04.000Z',
+});
+
+function queryClientWithWorkspaces() {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.setQueryData(chatKeys.workspaceSummaries, [
+    {
+      membershipStatus: 'active',
+      accessCause: 'membership',
+      isOwner: true,
+      membershipRevision: 1,
+      ownerUserId: USER,
+      registryRevision: 1,
+      workspace: {
+        id: TARGET_WORKSPACE,
+        name: 'Research workspace',
+        kind: 'research',
+        status: 'active',
+        counts: { threadCount: 2, artifactCount: 0, knowledgeEntryCount: 0 },
+        createdAt: '2026-07-21T00:00:00.000Z',
+        updatedAt: '2026-07-21T00:00:00.000Z',
+      },
+    },
+  ]);
+  return queryClient;
+}
+
+function renderWithQuery(node: React.ReactNode) {
+  return render(
+    <QueryClientProvider client={queryClientWithWorkspaces()}>{node}</QueryClientProvider>
+  );
+}
+
+describe('Assistant handoff presentation', () => {
+  it('shows the structured task and receiving Workspace name instead of the raw JSON question', () => {
+    if (requestItem.type !== 'user-input-request') throw new Error('request fixture');
+    renderWithQuery(<ItemView item={requestItem} readOnly />);
+
+    expect(screen.queryByText(/"kind":"task"/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/"targetWorkspaceId"/)).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Compare notebook prices and report the best option')
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Research workspace/)).toBeInTheDocument();
+  });
+
+  it('uses the same plain handoff and option controls in the phone decision sheet', async () => {
+    if (requestItem.type !== 'user-input-request') throw new Error('request fixture');
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    renderWithQuery(
+      <DecisionSheet
+        item={requestItem}
+        actor="Assistant"
+        blocking={false}
+        effectText={null}
+        more={0}
+        onSubmitAnswers={submit}
+        onClose={() => {}}
+      />
+    );
+
+    expect(screen.queryByText(/"kind":"task"/)).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Compare notebook prices and report the best option')
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Research workspace/)).toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'Confirm exact handoff' }));
+    expect(screen.getByRole('radio', { name: 'Do not start' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Submit answers' }));
+    expect(submit).toHaveBeenCalledWith('uir_handoff', { handoff: ['Confirm exact handoff'] });
+  });
+
+  it('links the completed handoff to the exact receiving Thread proved by its first worker Turn', async () => {
+    if (statusItem.type !== 'status' || responseItem.type !== 'user-input-response') {
+      throw new Error('handoff fixtures');
+    }
+    const turnRead = vi.fn(async (input: { threadId: string; turnId: string }) => {
+      if (input.threadId === RECEIVING_THREAD && input.turnId === WORKER_TURN) return {};
+      throw new ApiCallError(404, 'Turn not found.');
+    });
+    const threadList = vi.fn(async (input: { workspaceId: string }) => ({
+      items:
+        input.workspaceId === TARGET_WORKSPACE
+          ? [
+              {
+                id: WRONG_THREAD,
+                parentThreadId: ORIGIN_THREAD,
+                threadSource: 'worker',
+                status: 'active',
+              },
+              {
+                id: RECEIVING_THREAD,
+                parentThreadId: ORIGIN_THREAD,
+                threadSource: 'worker',
+                status: 'active',
+              },
+            ]
+          : [],
+    }));
+    const timeline = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.view === 'items') {
+        return {
+          items: [
+            {
+              id: responseItem.id,
+              turnId: responseItem.turnId,
+              type: responseItem.type,
+              placement: 'narrative',
+              status: responseItem.status,
+              createdAt: responseItem.createdAt,
+              completedAt: responseItem.completedAt,
+              actor: responseItem.actor,
+              detail: { kind: 'complete', value: responseItem },
+              steer: null,
+            },
+          ],
+          beforeCursor: null,
+          afterCursor: null,
+        };
+      }
+      return {
+        anchor: { turnId: REQUEST_TURN, itemId: REQUEST_ITEM },
+        itemWindow: { turnId: REQUEST_TURN, items: [], beforeCursor: null, afterCursor: null },
+        runs: [],
+      };
+    });
+    const client = {
+      operations: {
+        'thread.timeline': timeline,
+        'thread.item-body': vi.fn(async () => ({
+          workspaceId: ORIGIN_WORKSPACE,
+          threadId: ORIGIN_THREAD,
+          turnId: REQUEST_TURN,
+          item: requestItem,
+        })),
+        'thread.list': threadList,
+        'turn.read': turnRead,
+      },
+    } as unknown as CoreClient;
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <MemoryRouter>
+            <ItemView item={statusItem} />
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    const link = await screen.findByRole('link', { name: 'Open the receiving Thread' });
+    expect(link).toHaveAttribute('href', `/w/${TARGET_WORKSPACE}/t/${RECEIVING_THREAD}`);
+    expect(turnRead).toHaveBeenCalledWith(
+      expect.objectContaining({ threadId: RECEIVING_THREAD, turnId: WORKER_TURN })
+    );
+    expect(turnRead).toHaveBeenCalledWith(
+      expect.objectContaining({ threadId: WRONG_THREAD, turnId: WORKER_TURN })
+    );
+  });
+});

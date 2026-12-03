@@ -17,6 +17,7 @@ import {
 } from '../../primitives/inline-output';
 import { useSteerController } from '../../primitives/steer-context';
 import { ArtifactReference } from '../artifacts/ArtifactReference';
+import { AssistantHandoffQuestion, AssistantTaskHandoffLink } from './assistant-handoff';
 import type { ThreadItem } from './data';
 import { GenerativePresentationView } from './GenerativePresentationView';
 import { useDisplayedMessageBody } from './ThreadReadReceipts';
@@ -232,7 +233,11 @@ function UserInputRequestView({
           >
             {item.questions.map((question) => (
               <div key={question.id} className="flex flex-col gap-2">
-                <p className="text-xs text-fg-muted">{question.question}</p>
+                {item.assistantHandoff ? (
+                  <AssistantHandoffQuestion handoff={item.assistantHandoff} />
+                ) : (
+                  <p className="text-xs text-fg-muted">{question.question}</p>
+                )}
                 {question.options ? (
                   <>
                     <RadioGroup
@@ -723,7 +728,9 @@ export function ItemView({
             kind={item.level === 'info' ? 'informative' : 'neutral'}
             title={title}
             meta={summary ?? undefined}
-          />
+          >
+            {item.title === 'Task Mode handoff' ? <AssistantTaskHandoffLink item={item} /> : null}
+          </ItemCard>
           {revisionLink}
         </>
       );
