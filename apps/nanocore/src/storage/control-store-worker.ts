@@ -344,6 +344,7 @@ import {
   hasAppliedOriginalEpochFence,
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostOrphanAudit,
+  isRetiredOriginalAgentSessionBinding,
   observeAcceptedNanoHostFinalInDb,
   readNanoHostFinalCloseDecision,
   refuseOrdinaryLinkedBackendFinish,
@@ -1884,6 +1885,34 @@ function requireNanoHostFinalCommitment(
     );
 }
 
+/** Consumes the original logical close in Native; a successor cannot match the retired placement. */
+function clearClosedRetiredBinding(
+  core: CoreDb,
+  sqlite: Database.Database,
+  attempt: ReturnType<typeof requireSchedulerExecutionAttempt>
+): void {
+  if (attempt.phase !== 'closed') throw new ControlProductPreconditionError();
+  sqlite
+    .transaction(() => {
+      const bindingId = sqlite
+        .prepare(`SELECT agent_session_runtime_binding_id
+      FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
+        .pluck()
+        .get(attempt.agentSessionId);
+      if (
+        typeof bindingId !== 'string' ||
+        !isRetiredOriginalAgentSessionBinding(core, sqlite, attempt, bindingId)
+      )
+        return;
+      sqlite
+        .prepare(
+          'DELETE FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id=?'
+        )
+        .run(bindingId);
+    })
+    .immediate();
+}
+
 /** Reads the matching Core file without changing the selected Native opening. */
 function withNanoHostCore<Value>(
   owner: OwnedDatabase,
@@ -2373,8 +2402,6 @@ function applyNanoHostOwnerMutation(
       return withCurrentPeerRead(coreDbPath(input.dataRoot), input.coreIdentity, (coreSqlite) =>
         coreSqlite.transaction(() => {
           const core = bindCoreSqlite(coreSqlite, input.dataRoot);
-          if (input.classification.kind === 'finish-cleanup')
-            refuseOrdinaryLinkedBackendFinish(core, input.attemptId);
           const lease = requireNanoHostRecoveryLease(core, input.attemptId);
           const { session, proof } = readNanoHostRecoveryLease(sqlite, lease);
           if (
@@ -2383,6 +2410,19 @@ function applyNanoHostOwnerMutation(
           )
             throw new ServerOwnerAdmissionError('recovery-required');
           const classification = input.classification;
+          if (
+            lease.attempt.phase === 'closed' &&
+            session.state === 'cleaned' &&
+            classification.kind === 'transition' &&
+            classification.toState === 'physical-cleaned' &&
+            classification.cleanupResult?.kind === 'fenced-absence' &&
+            classification.cleanupResult.originPhysicalEpoch === session.originPhysicalEpoch
+          ) {
+            clearClosedRetiredBinding(core, sqlite, lease.attempt);
+            return { kind: mutation.kind, value: session };
+          }
+          if (classification.kind === 'finish-cleanup')
+            refuseOrdinaryLinkedBackendFinish(core, input.attemptId);
           const expected = {
             lease,
             expectedSession: input.expectedSession,
@@ -2443,7 +2483,7 @@ function applyNanoHostOwnerMutation(
                   matchesNanoHostCleanupInspection(workspace, proof, exactSession, 'completed'),
               }
             );
-            if (close?.absence)
+            if (close?.absence && !lease.attempt.fenceRef)
               removeNanoHostSandboxRuntimeByBinding({ sqlite }, session.sandboxBindingRef);
             return value;
           };
@@ -2475,6 +2515,15 @@ function applyNanoHostOwnerMutation(
         if (!coordinates || commandInputHash({ attempt, ...coordinates }) !== input.observationHash)
           throw new ControlProductPreconditionError();
         const { session } = coordinates;
+        if (
+          input.readyBinding &&
+          input.classification.kind === 'finish' &&
+          attempt.phase === 'closed' &&
+          session.state === 'cleaned'
+        ) {
+          clearClosedRetiredBinding(core, sqlite, attempt);
+          return { kind: mutation.kind, value: session };
+        }
         const admission = requireSchedulerExecutionAttemptAdmissionContext(core, attempt.attemptId);
         const grant = readRetainedNanoHostSubmission(core, attempt.attemptId);
         if (
@@ -2635,7 +2684,16 @@ function applyNanoHostOwnerMutation(
                     input.observedAt,
                     readyBindingProof,
                     revokedBeforeSubmit,
-                    fencedUnactivated
+                    fencedUnactivated ||
+                      (!!readyBindingProof &&
+                        !!attempt.fenceRef &&
+                        input.target.physicalEpoch !== session.originPhysicalEpoch &&
+                        hasAppliedOriginalEpochFence(
+                          core,
+                          sqlite,
+                          input.target,
+                          session.originPhysicalEpoch
+                        ))
                   ),
                 };
               })
@@ -2644,6 +2702,14 @@ function applyNanoHostOwnerMutation(
       });
     }
     case 'worker-storage-binding':
+      if (
+        mutation.input.kind === 'create-and-reserve' ||
+        mutation.input.kind === 'reserve-existing'
+      )
+        return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
+          kind: mutation.kind,
+          value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, { coreDb }),
+        }));
       return {
         kind: mutation.kind,
         value: applyControlWorkerStorageBinding({ sqlite }, mutation.input),
@@ -5039,7 +5105,13 @@ function flush(owner: OwnedDatabase): void {
                         native,
                         workspace,
                         verifyDrainAndRevocation: (lease) =>
-                          verifyNanoHostTerminalDrainAndRevocation(native, lease),
+                          verifyNanoHostTerminalDrainAndRevocation(
+                            native,
+                            lease,
+                            undefined,
+                            undefined,
+                            core
+                          ),
                       })
               ),
             };

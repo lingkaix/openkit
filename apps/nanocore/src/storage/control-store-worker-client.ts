@@ -201,7 +201,10 @@ import type {
   AdmittedNanoHostHarnessTurnLifecycle,
   WriteNanoHostIdleSandboxLifecycle,
 } from '../runtime/nanohost-harness.js';
-import type { hasQueuedNanoHostHarnessOperation } from '../runtime/nanohost-harness-records.js';
+import {
+  type hasQueuedNanoHostHarnessOperation,
+  readOriginalNanoHostPlacementForAttempt,
+} from '../runtime/nanohost-harness-records.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -4047,6 +4050,8 @@ class ControlStoreWorkerClient {
             const reader = openCoreReadDb(root);
             try {
               const attempt = requireSchedulerExecutionAttempt(reader, attemptId);
+              // Replaying the Core ACK only owes the exact Native projection cleanup below.
+              if (mode && attempt.phase === 'closed' && attempt.fenceRef === fenceRef) return;
               const recoveryRoot =
                 mode === 'recovery'
                   ? readExecutionJournalRoot(reader, {
@@ -4188,6 +4193,92 @@ class ControlStoreWorkerClient {
             }
           })
         );
+        await withCoreHold(async (coreIdentity) => {
+          const reader = openCoreReadDb(root);
+          try {
+            const attempt = requireSchedulerExecutionAttempt(reader, attemptId);
+            if (attempt.phase !== 'closed' || attempt.fenceRef !== fenceRef) return;
+            const finish = readCurrent((sqlite) => {
+              const session = readers.getWorkerBackendSession({ sqlite }, attemptId);
+              if (session?.state !== 'cleaned') return null;
+              const original = readOriginalNanoHostPlacementForAttempt(
+                { sqlite },
+                session,
+                'retained'
+              );
+              const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
+              if (
+                !original?.placement.releaseProofRef ||
+                !target?.physicalEpoch ||
+                target.physicalEpoch === session.originPhysicalEpoch
+              )
+                return null;
+              const observedAt = session.physicalCleanedAt!;
+              if (attempt.deadline === null) {
+                const snapshot = readNanoHostCleanupOnly(sqlite, attempt);
+                if (!snapshot?.proof?.readyBindingProof) return null;
+                return {
+                  kind: 'ready' as const,
+                  observedAt,
+                  target,
+                  observationHash: commandInputHash({ attempt, ...snapshot }),
+                };
+              }
+              const retained = readAdmittedNanoHostAttempt(reader, sqlite, attempt);
+              return {
+                kind: 'submitted' as const,
+                observedAt,
+                target,
+                session,
+                proof: retained.proof,
+                observationHash: hashNanoHostRecoveryObservation(retained),
+              };
+            });
+            if (!finish) return;
+            const coordinates = {
+              dataRoot: root,
+              coreIdentity,
+              attemptId,
+              observationHash: finish.observationHash,
+              observedAt: finish.observedAt,
+            };
+            if (finish.kind === 'ready') {
+              await withWorkspaceForAttempt(attemptId, (workspaceIdentity) =>
+                write({
+                  kind: 'cleanup-only-classification',
+                  input: {
+                    ...coordinates,
+                    workspaceIdentity,
+                    readyBinding: true,
+                    target: finish.target,
+                    classification: { kind: 'finish' },
+                  },
+                })
+              );
+            } else {
+              await write({
+                kind: 'recovery-classification',
+                input: {
+                  ...coordinates,
+                  expectedPhase: 'closed',
+                  expectedSession: finish.session,
+                  expectedRecovery: finish.proof,
+                  classification: {
+                    kind: 'transition',
+                    toState: 'physical-cleaned',
+                    target: finish.target,
+                    cleanupResult: {
+                      kind: 'fenced-absence',
+                      originPhysicalEpoch: finish.session.originPhysicalEpoch,
+                    },
+                  },
+                },
+              });
+            }
+          } finally {
+            reader.sqlite.close();
+          }
+        });
       };
 
       const abandonTerminalScopes: NanoHostOwnerBinding['abandonTerminalScopes'] = (input) =>
@@ -4459,11 +4550,14 @@ class ControlStoreWorkerClient {
             'authorization_denied',
             'Worker storage Create result does not match its admitted attempt.'
           );
-        return withCoreHold(() =>
+        return withCoreHold((coreIdentity) =>
           withWorkspaceForAttempt(attemptId, async () => {
             try {
               return (
-                await write({ kind: 'worker-storage-binding', input: original }, verifyBeforePost)
+                await write(
+                  { kind: 'worker-storage-binding', input: original, coreIdentity },
+                  verifyBeforePost
+                )
               ).value;
             } finally {
               if (opening.host.failed) await opening.host.exited.promise;
@@ -5228,7 +5322,13 @@ class ControlStoreWorkerClient {
             }
           },
           workerStorageBinding: async (input) =>
-            (await write({ kind: 'worker-storage-binding', input })).value.binding,
+            input.kind === 'create-and-reserve' || input.kind === 'reserve-existing'
+              ? withCoreHold(
+                  async (coreIdentity) =>
+                    (await write({ kind: 'worker-storage-binding', input, coreIdentity })).value
+                      .binding
+                )
+              : (await write({ kind: 'worker-storage-binding', input })).value.binding,
           releaseCoveredStorage: (input) => {
             const original = structuredClone(input);
             return withCoreHold(

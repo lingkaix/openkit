@@ -18,6 +18,7 @@ import {
 import { hashNanoHostFinalDecision } from '../storage/control-store-worker-protocol.js';
 import type { UndeliveredRefusalSuccessorSchema } from '../storage/core-journal-codecs.js';
 import {
+  hasAppliedOriginalEpochFence,
   hasClosedNanoHostPreparationRelease,
   hasCoreWorkerFinalIntake,
   hasSurvivingNanoHostFinalEvidence,
@@ -60,6 +61,10 @@ import {
   type NanoHostExecutionAttemptRecord,
 } from './nanohost-attempt-records.js';
 import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
+import {
+  readNanoHostThreadAgentSessionBinding,
+  readOriginalNanoHostPlacementForAttempt,
+} from './nanohost-harness-records.js';
 import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,
@@ -840,7 +845,37 @@ export async function runNanoHostAttemptRecoveryMaintenance(
     try {
       const owner = requireSchedulerExecutionAttempt(coreDb, session.attemptId);
       if (owner.backendId !== input.executionBackend.id || owner.phase !== 'closed') continue;
-      if (session.state === 'cleaned') continue;
+      if (session.state === 'cleaned') {
+        // The Core ACK can survive loss of the subsequent exact Native close acknowledgement.
+        if (
+          owner.fenceRef &&
+          input.releaseRecoveryScopes &&
+          readRecovery(recovery, (sqlite) => {
+            const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
+            return (
+              !!target?.ready &&
+              !!target.freshEmpty &&
+              !!target.predecessorFenced &&
+              target.physicalEpoch !== session.originPhysicalEpoch &&
+              hasAppliedOriginalEpochFence(coreDb, sqlite, target, session.originPhysicalEpoch) &&
+              !!readOriginalNanoHostPlacementForAttempt({ sqlite }, session, 'retained')?.placement
+                .releaseProofRef &&
+              readNanoHostThreadAgentSessionBinding({ sqlite }, session)?.agentSessionId ===
+                session.agentSessionId &&
+              !!(
+                owner.deadline !== null ||
+                readNanoHostCleanupOnly(sqlite, owner)?.proof?.readyBindingProof
+              )
+            );
+          })
+        )
+          await input.releaseRecoveryScopes(
+            owner.attemptId,
+            owner.fenceRef,
+            owner.deadline === null ? true : undefined
+          );
+        continue;
+      }
       if (!owner.operationId && owner.terminalCause === 'turn-start-failed') {
         if (
           (await cleanupOriginalPreparation(coreDb, input, recovery, owner, now)) ===
@@ -1006,6 +1041,7 @@ async function cleanupOriginalPreparation(
       return true;
     const session = await cleanup(attempt, authorize, now, false, readyBinding);
     if (session === 'untouched-resident') return session;
+    if (readyBinding) attempt = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
     if (session.state !== 'cleaned') {
       const materializationNotPublished = !hasPublishedHandoff();
       if (!materializationNotPublished) {
@@ -1065,7 +1101,9 @@ async function cleanupOriginalPreparation(
       });
       if (
         release.state !== 'released' ||
-        release.fenceRef !== `worker-backend:${attempt.attemptId}:${session.physicalCleanedAt}` ||
+        release.fenceRef !==
+          (closing.fenceRef ??
+            `worker-backend:${attempt.attemptId}:${session.physicalCleanedAt}`) ||
         !Object.entries(correlation).every(([key, value]) => Reflect.get(release, key) === value)
       )
         throw new Error('Unused NanoHost grant has no exact backend fence.');

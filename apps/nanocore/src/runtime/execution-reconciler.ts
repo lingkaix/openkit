@@ -2,6 +2,7 @@ import { scheduler } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
+import { hasRetirementAttemptFence } from '../storage/core-journal-native.js';
 import type { CoreDb } from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
@@ -301,7 +302,7 @@ export class ExecutionReconciler {
         ? !refusal || !isDeepStrictEqual(refusal.ref, candidate.ref)
         : root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
           root.workId !== original.carriage.requestId ||
-          (!refusal && (attempt.phase !== 'closed' || !attempt.fenceRef))) ||
+          (!refusal && !hasRetirementAttemptFence(attempt))) ||
       session.backendKind !== 'openshell' ||
       session.workspaceId !== attempt.workspaceId ||
       session.threadId !== attempt.threadId ||
@@ -362,6 +363,8 @@ export class ExecutionReconciler {
       throw new NanoHostCleanupFencePendingError();
     if (target.physicalEpoch !== session.originPhysicalEpoch)
       return { ...selected, action: 'release' };
+    // Closing attempts can only resume through a later, applied Epoch fence in v0.2.0.
+    if (!refusal && attempt.phase !== 'closed') throw new NanoHostCleanupFencePendingError();
     if (startsRefusal) return { ...selected, action: 'retire-refusal' };
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {

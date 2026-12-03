@@ -747,7 +747,8 @@ type WorkerStoragePlacementReservationInput =
 
 export function reserveWorkerStoragePlacement(
   owner: WorkerStorageBindingDb,
-  input: WorkerStoragePlacementReservationInput
+  input: WorkerStoragePlacementReservationInput,
+  core?: CoreDb
 ): WorkerStorageReservationAcknowledgement {
   const intent = input.placement;
   // Recover the original ID before issuing another incarnation, including after an unknown commit reply.
@@ -835,7 +836,29 @@ export function reserveWorkerStoragePlacement(
     .prepare(`SELECT count(*) AS held FROM sandbox_runtime_records
       WHERE runtime_target_id = ? AND release_proof_ref IS NULL`)
     .get(input.runtimeTargetId) as { held: number };
-  if (held >= target.slotCount)
+  // Retirement detaches bytes, but the earliest admitted owner still holds the Host slot
+  // until the pinned Core attempt closes. A missing Core owner is not closure proof.
+  const detached = owner.sqlite
+    .prepare(`SELECT s.sandbox_runtime_id AS placement, p.admission_attempt_id AS attempt
+      FROM sandbox_runtime_records s LEFT JOIN worker_storage_participants p
+        ON p.storage_ref=s.storage_ref AND p.attachment_generation=s.writer_generation
+      WHERE s.runtime_target_id=@target AND s.release_proof_ref IS NOT NULL
+      UNION SELECT s.sandbox_runtime_id, b.attempt_id
+      FROM sandbox_runtime_records s JOIN worker_backend_sessions b
+        ON b.sandbox_binding_ref=s.sandbox_binding_ref
+        AND b.runtime_target_id=s.runtime_target_id
+        AND b.origin_physical_epoch=s.origin_host_epoch_id
+      WHERE s.runtime_target_id=@target AND s.release_proof_ref IS NOT NULL`)
+    .all({ target: input.runtimeTargetId }) as { placement: string; attempt: string | null }[];
+  const phase = core?.sqlite
+    .prepare('SELECT phase FROM scheduler_execution_attempts WHERE attempt_id=?')
+    .pluck();
+  const closing = new Set(
+    detached
+      .filter(({ attempt }) => !attempt || phase?.get(attempt) !== 'closed')
+      .map(({ placement }) => placement)
+  );
+  if (held + closing.size >= target.slotCount)
     throw new WorkerStorageBindingError('occupied', 'Worker storage placement is already held.');
   const authorizeContributor = (contributor: { contributorRef: string }) =>
     input.authorizedContributorRefs.includes(contributor.contributorRef);
@@ -1029,13 +1052,25 @@ export function selectWorkerStorageBinding(
   return binding;
 }
 
-/** Authorizes one selected association before its exact attached Sandbox is replaced. */
+/** Original participant of a proved replacement, not authority to admit a successor. */
+export type WorkerStorageReplacementPredecessor = Pick<
+  WorkerStorageParticipant,
+  | 'workspaceId'
+  | 'threadId'
+  | 'agentSessionId'
+  | 'workSlotRef'
+  | 'storageRef'
+  | 'attachmentGeneration'
+>;
+
+/** Authorizes selection before replacement without changing the attachment or its hold. */
 export function authorizeAttachedWorkerStorageReplacement(
   owner: WorkerStorageBindingDb,
   input: Omit<WorkerStorageSelectionInput, 'layout'> & {
     readonly agentSessionId: string;
     readonly reuseWorkSlotRef?: string;
     readonly sandboxBindingRef: string;
+    readonly predecessor?: WorkerStorageReplacementPredecessor;
   }
 ): WorkerStorageBinding {
   const binding = requireWorkerStorageBinding(owner, input.storageRef);
@@ -1059,12 +1094,26 @@ export function authorizeAttachedWorkerStorageReplacement(
   if (participant?.releaseProofRef != null)
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage participant is retired.');
   const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
+  const predecessor = input.predecessor;
+  const original =
+    predecessor &&
+    predecessor.workspaceId === input.workspaceId &&
+    predecessor.threadId === input.threadId &&
+    predecessor.agentSessionId !== agentSessionId &&
+    predecessor.storageRef === binding.storageRef &&
+    predecessor.attachmentGeneration === binding.attachmentGeneration &&
+    predecessor.workSlotRef === workSlotRef
+      ? getHeldWorkerStorageParticipant(owner, binding, predecessor)
+      : null;
+  // Only the proved predecessor may remain held until this eviction joins its release.
   if (
-    owner.sqlite
-      .prepare(`SELECT 1 FROM worker_storage_participants
-    WHERE storage_ref = ? AND work_slot_ref = ? AND agent_session_id <> ?
-      AND release_proof_ref IS NULL LIMIT 1`)
-      .get(binding.storageRef, workSlotRef, agentSessionId)
+    predecessor
+      ? !original || hasOtherHeldWorkerStorageParticipants(owner, original)
+      : owner.sqlite
+          .prepare(`SELECT 1 FROM worker_storage_participants
+          WHERE storage_ref = ? AND work_slot_ref = ? AND agent_session_id <> ?
+            AND release_proof_ref IS NULL LIMIT 1`)
+          .get(binding.storageRef, workSlotRef, agentSessionId)
   )
     throw new WorkerStorageBindingError(
       'occupied',
