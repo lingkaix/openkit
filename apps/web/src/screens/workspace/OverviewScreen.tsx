@@ -16,6 +16,7 @@ import {
   PageHeader,
   Skeleton,
   StatusLight,
+  type StatusTone,
 } from '../../primitives';
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 import {
@@ -23,9 +24,11 @@ import {
   threadRouteState,
   useConversationNavigation,
   useThreadDashboard,
+  useThreadDashboards,
 } from '../chat/data';
 import { useThreadAudience } from '../chat/timeline/audience';
 import { BackLink } from '../chat/timeline/BackLink';
+import { fillCopy, timelineCopy } from '../chat/timeline/copy';
 import {
   type AttentionRow,
   attentionDecisionErrorMessage,
@@ -40,6 +43,7 @@ import {
 } from './data';
 
 type ConversationItem = NonNullable<ReturnType<typeof useConversationNavigation>['data']>[number];
+type ThreadDashboard = NonNullable<ReturnType<typeof useThreadDashboard>['data']>;
 
 const ACTIVITY_ICON: Record<ConversationItem['activity'], IconName> = {
   chat: 'chat',
@@ -73,12 +77,27 @@ export function OverviewScreen() {
 
   const attentionRows = attention.data ?? [];
   const conversations = navigation.data ?? [];
-  const ongoing = conversations.filter(
-    (item) =>
-      (item.activity === 'task' || item.activity === 'goal') &&
-      (item.state === 'working' || item.state === 'needs-you')
+  const work = conversations.filter((item) => item.activity === 'task' || item.activity === 'goal');
+  const ongoing = work.filter((item) => item.state === 'working' || item.state === 'needs-you');
+  const dashboardRows = work.filter(
+    (item) => item.activity === 'task' && (item.state === 'working' || item.state === 'idle')
   );
-  const inProgress = ongoing.filter((item) => item.state === 'working');
+  const dashboards = useThreadDashboards(
+    dashboardRows.map((item) => ({
+      workspaceId: item.thread.owner.kind === 'workspace' ? item.thread.owner.workspaceId : null,
+      threadId: item.thread.id,
+      enabled: item.thread.owner.kind === 'workspace',
+      poll: item.state === 'idle' ? ('while-active' as const) : true,
+    }))
+  );
+  const dashboardByThread = new Map(
+    dashboardRows.map((item, index) => [item.thread.id, dashboards[index]?.data] as const)
+  );
+  const inProgress = work.filter((item) => {
+    if (item.state === 'working') return true;
+    if (item.state !== 'idle' || item.activity !== 'task') return false;
+    return workRowStatus(item, dashboardByThread.get(item.thread.id)).visible;
+  });
   const attentionThreadIds = new Set(
     attentionRows.flatMap((row) => {
       const id = row.threadId ?? ('threadId' in row.source ? row.source.threadId : null);
@@ -168,7 +187,11 @@ export function OverviewScreen() {
               />
             ))}
             {extraNeedsYou.map((item) => (
-              <ConversationWorkRow key={item.thread.id} item={item} />
+              <ConversationWorkRow
+                key={item.thread.id}
+                item={item}
+                dashboard={dashboardByThread.get(item.thread.id)}
+              />
             ))}
           </Card>
         ) : null}
@@ -187,7 +210,11 @@ export function OverviewScreen() {
           ) : (
             <Card className="p-0 px-4">
               {inProgress.map((item) => (
-                <ConversationWorkRow key={item.thread.id} item={item} />
+                <ConversationWorkRow
+                  key={item.thread.id}
+                  item={item}
+                  dashboard={dashboardByThread.get(item.thread.id)}
+                />
               ))}
             </Card>
           )}
@@ -319,11 +346,19 @@ function AttentionListRow({
 }
 
 /** Displays one current Task or Goal with its mode-specific destination. */
-function ConversationWorkRow({ item }: { item: ConversationItem }) {
+function ConversationWorkRow({
+  item,
+  dashboard,
+}: {
+  item: ConversationItem;
+  dashboard?: ThreadDashboard;
+}) {
   const threadWorkspaceId =
     item.thread.owner.kind === 'workspace' ? item.thread.owner.workspaceId : null;
   const href = threadWorkspaceId ? threadPath(threadWorkspaceId, item.thread.id) : null;
   const title = item.thread.name ?? ACTIVITY_LABEL[item.activity];
+  const status = workRowStatus(item, dashboard);
+  if (!status.visible) return null;
 
   return (
     <ListRow className="flex-wrap items-start sm:items-center">
@@ -333,12 +368,11 @@ function ConversationWorkRow({ item }: { item: ConversationItem }) {
           {title}
         </h3>
         <p className="mt-0.5 text-xs text-fg-muted">
-          {ACTIVITY_LABEL[item.activity]} · {statusLabel(item.state)}
+          {ACTIVITY_LABEL[item.activity]} · {status.label}
+          {status.detail ? ` · ${status.detail}` : ''}
         </p>
       </div>
-      <StatusLight tone={item.state === 'needs-you' ? 'notice' : 'informative'}>
-        {statusLabel(item.state)}
-      </StatusLight>
+      <StatusLight tone={status.tone}>{status.label}</StatusLight>
       <div className="flex flex-wrap items-center gap-2">
         {href ? (
           <Link
@@ -353,6 +387,53 @@ function ConversationWorkRow({ item }: { item: ConversationItem }) {
       </div>
     </ListRow>
   );
+}
+
+/** Reads the dashboard's current Turn status, using the latest Turn when the Now projection is absent. */
+function dashboardTurnStatus(dashboard: ThreadDashboard): string | undefined {
+  return dashboard.now?.status ?? dashboard.turns.at(-1)?.status;
+}
+
+/** Projects the current task status already exposed by the Thread dashboard onto one work row. */
+function workRowStatus(
+  item: ConversationItem,
+  dashboard: ThreadDashboard | undefined
+): { label: string; detail: string | null; tone: StatusTone; visible: boolean } {
+  const fallback = {
+    label: statusLabel(item.state),
+    detail: null,
+    tone: item.state === 'needs-you' ? ('notice' as const) : ('informative' as const),
+    visible: item.state !== 'idle',
+  };
+  if (item.activity !== 'task' || !dashboard) return fallback;
+
+  const status = dashboardTurnStatus(dashboard);
+  if (status === 'pending') {
+    const queuePosition = dashboard.now?.queuePosition ?? null;
+    const ahead =
+      queuePosition != null && queuePosition > 1
+        ? fillCopy(timelineCopy.queueAhead, { count: queuePosition - 1 })
+        : null;
+    return {
+      label: 'Queued',
+      detail: ahead ? `${timelineCopy.waitingForWorker} · ${ahead}` : timelineCopy.waitingForWorker,
+      tone: 'notice',
+      visible: true,
+    };
+  }
+  if (status === 'running') {
+    return { label: timelineCopy.statusRunning, detail: null, tone: 'informative', visible: true };
+  }
+  if (status === 'failed') {
+    const turn = dashboard.turns.find((candidate) => candidate.id === dashboard.now?.turnId);
+    return {
+      label: timelineCopy.statusFailed,
+      detail: turn?.error?.presentation?.summary ?? null,
+      tone: 'negative',
+      visible: true,
+    };
+  }
+  return fallback;
 }
 
 /** Labels the current navigation state. */

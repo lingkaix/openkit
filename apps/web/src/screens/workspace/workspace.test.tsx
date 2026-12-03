@@ -784,6 +784,15 @@ function makeClient(
         };
       }),
       'thread.dashboard': vi.fn().mockResolvedValue({
+        now: {
+          turnId: null,
+          status: 'idle',
+          step: null,
+          lastEventAt: null,
+          queuePosition: null,
+          stepsReportedLive: null,
+        },
+        turns: [],
         pendingRequests: ['ap1', 'ap2', 'ap_disabled'].map((requestId) => ({
           requestId,
           state: 'pending',
@@ -1449,6 +1458,160 @@ describe('Needs you (board 07)', () => {
     expect(screen.queryByRole('heading', { name: 'Idle chat' })).not.toBeInTheDocument();
     expect(screen.queryByText('Competitive pricing report')).not.toBeInTheDocument();
     expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(8);
+  });
+
+  it('shows queued, running, and failed work with the wait reason outside the thread', async () => {
+    const runningId = allocateEntityId('th');
+    const queuedId = allocateEntityId('th');
+    const failedId = allocateEntityId('th');
+    const items = [
+      overviewConversation({
+        id: runningId,
+        name: 'Running task',
+        preview: 'First task',
+        activity: 'task',
+        state: 'working',
+      }),
+      overviewConversation({
+        id: queuedId,
+        name: 'Queued task',
+        preview: 'Second task',
+        activity: 'task',
+        state: 'working',
+      }),
+      overviewConversation({
+        id: failedId,
+        name: 'Failed task',
+        preview: 'Earlier task',
+        activity: 'task',
+        state: 'idle',
+      }),
+    ];
+    const dashboardFor = (threadId: string) => {
+      if (threadId === runningId) {
+        return {
+          now: {
+            turnId: 'tu_running',
+            status: 'running',
+            step: null,
+            lastEventAt: TIMESTAMP_NEW,
+            queuePosition: null,
+            stepsReportedLive: true,
+          },
+          turns: [{ id: 'tu_running', status: 'running', error: null, items: [] }],
+        };
+      }
+      if (threadId === queuedId) {
+        return {
+          now: {
+            turnId: 'tu_queued',
+            status: 'pending',
+            step: null,
+            lastEventAt: null,
+            queuePosition: 2,
+            stepsReportedLive: null,
+          },
+          turns: [{ id: 'tu_queued', status: 'pending', error: null, items: [] }],
+        };
+      }
+      return {
+        now: {
+          turnId: 'tu_failed',
+          status: 'failed',
+          step: null,
+          lastEventAt: TIMESTAMP_NEW,
+          queuePosition: null,
+          stepsReportedLive: null,
+        },
+        turns: [
+          {
+            id: 'tu_failed',
+            status: 'failed',
+            error: {
+              code: 'worker_governance_turn_failed',
+              message: 'Worker reported terminal status: failed.',
+              presentation: {
+                class: 'work',
+                summary: 'Tests failed in export_test',
+                actions: [],
+              },
+            },
+            items: [],
+          },
+        ],
+      };
+    };
+    renderApp(
+      '/needs-you',
+      makeClient({
+        operations: {
+          'conversation.navigation': vi.fn().mockResolvedValue({ items }),
+          'thread.dashboard': vi
+            .fn()
+            .mockImplementation(async ({ threadId }: { threadId: string }) =>
+              dashboardFor(threadId)
+            ),
+        },
+      })
+    );
+
+    await screen.findByText('Task · Running');
+    await screen.findByText('Task · Queued · Waiting for a free worker · 1 ahead');
+    const runningRow = (await screen.findByRole('heading', { name: 'Running task' })).closest(
+      '[class*="border-b"]'
+    ) as HTMLElement;
+    const queuedRow = (await screen.findByRole('heading', { name: 'Queued task' })).closest(
+      '[class*="border-b"]'
+    ) as HTMLElement;
+    const failedRow = (await screen.findByRole('heading', { name: 'Failed task' })).closest(
+      '[class*="border-b"]'
+    ) as HTMLElement;
+
+    expect(within(runningRow).getByText('Task · Running')).toBeInTheDocument();
+    expect(
+      within(queuedRow).getByText('Task · Queued · Waiting for a free worker · 1 ahead')
+    ).toBeInTheDocument();
+    expect(
+      within(failedRow).getByText('Task · Failed · Tests failed in export_test')
+    ).toBeInTheDocument();
+  });
+
+  it('keeps a completed idle task out of the ongoing list', async () => {
+    const threadId = allocateEntityId('th');
+    const dashboard = vi.fn().mockResolvedValue({
+      now: {
+        turnId: 'tu_completed',
+        status: 'completed',
+        step: null,
+        lastEventAt: TIMESTAMP_NEW,
+        queuePosition: null,
+        stepsReportedLive: null,
+      },
+      turns: [{ id: 'tu_completed', status: 'completed', error: null, items: [] }],
+    });
+    renderApp(
+      '/needs-you',
+      makeClient({
+        operations: {
+          'conversation.navigation': vi.fn().mockResolvedValue({
+            items: [
+              overviewConversation({
+                id: threadId,
+                name: 'Completed task',
+                preview: 'Finished earlier',
+                activity: 'task',
+                state: 'idle',
+              }),
+            ],
+          }),
+          'thread.dashboard': dashboard,
+        },
+      })
+    );
+
+    await waitFor(() => expect(dashboard).toHaveBeenCalled());
+    expect(screen.queryByRole('heading', { name: 'Completed task' })).not.toBeInTheDocument();
+    expect(screen.queryByText('In progress')).not.toBeInTheDocument();
   });
 
   it.each([

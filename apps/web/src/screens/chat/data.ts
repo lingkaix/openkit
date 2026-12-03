@@ -18,9 +18,11 @@ import {
 import {
   type QueryClient,
   skipToken,
+  type UseQueryOptions,
   useInfiniteQuery,
   useMutation,
   useMutationState,
+  useQueries,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
@@ -634,6 +636,32 @@ async function readThreadDashboard(client: CoreClient, workspaceId: string, thre
   return dashboard;
 }
 
+type ThreadDashboardData = Awaited<ReturnType<typeof readThreadDashboard>>;
+type ThreadDashboardQueryKey = ReturnType<typeof chatKeys.dashboard>;
+type ThreadDashboardPoll = boolean | 'while-active';
+
+/** Shared query configuration for one authoritative Thread dashboard observer. */
+function threadDashboardQueryOptions(
+  client: CoreClient | null,
+  workspaceId: string | null,
+  threadId: string,
+  enabled: boolean,
+  poll: ThreadDashboardPoll
+): UseQueryOptions<ThreadDashboardData, Error, ThreadDashboardData, ThreadDashboardQueryKey> {
+  return {
+    queryKey: chatKeys.dashboard(workspaceId ?? '', threadId),
+    queryFn: () => {
+      if (!client || !workspaceId) throw new Error('Dashboard read is not admitted.');
+      return readThreadDashboard(client, workspaceId, threadId);
+    },
+    enabled: Boolean(client && workspaceId) && enabled,
+    // Shared stream and workbench observers reuse a fresh dashboard until the next poll.
+    staleTime: (query) => (poll ? dashboardPollMs(query.state.data) : 0),
+    refetchInterval: (query) => dashboardRefetchInterval(poll, query.state.data),
+    refetchIntervalInBackground: false,
+  };
+}
+
 /**
  * Load the authoritative dashboard projection for one thread.
  *
@@ -650,18 +678,41 @@ export function useThreadDashboard(
   poll = false
 ) {
   const client = useOptionalCoreClient();
-  return useQuery({
-    queryKey: chatKeys.dashboard(workspaceId ?? '', threadId),
-    queryFn: () => {
-      if (!client || !workspaceId) throw new Error('Dashboard read is not admitted.');
-      return readThreadDashboard(client, workspaceId, threadId);
-    },
-    enabled: Boolean(client && workspaceId) && enabled,
-    // Shared stream and workbench observers reuse a fresh dashboard until the next poll.
-    staleTime: (query) => (poll ? dashboardPollMs(query.state.data) : 0),
-    refetchInterval: (query) => (poll ? dashboardPollMs(query.state.data) : false),
-    refetchIntervalInBackground: false,
+  return useQuery(threadDashboardQueryOptions(client, workspaceId, threadId, enabled, poll));
+}
+
+/**
+ * Load a changing inventory of Thread dashboards inside one hook call.
+ * Inputs use the same per-row semantics as `useThreadDashboard`.
+ */
+export function useThreadDashboards(
+  rows: readonly {
+    workspaceId: string | null;
+    threadId: string;
+    enabled?: boolean;
+    poll?: ThreadDashboardPoll;
+  }[]
+) {
+  const client = useOptionalCoreClient();
+  return useQueries({
+    queries: rows.map((row) =>
+      threadDashboardQueryOptions(
+        client,
+        row.workspaceId,
+        row.threadId,
+        row.enabled ?? true,
+        row.poll ?? false
+      )
+    ),
   });
+}
+
+/** True while the dashboard carries a pending or running Turn. */
+function dashboardHasActiveTurn(
+  dashboard: { turns?: readonly { status: string }[] } | undefined
+): boolean {
+  const turns = dashboard?.turns ?? [];
+  return turns.some((turn) => turn.status === 'running' || turn.status === 'pending');
 }
 
 /** Foreground dashboard cadence. A running or pending Turn is the fast poll. */
@@ -673,6 +724,16 @@ function dashboardPollMs(dashboard: { turns?: readonly { status: string }[] } | 
     pending: turns.some((turn) => turn.status === 'pending'),
   });
   return interval === false ? IDLE_POLL_MS : interval;
+}
+
+/** Poll cadence for one dashboard observer; `while-active` stops after an observed terminal or absent Turn. */
+function dashboardRefetchInterval(
+  poll: ThreadDashboardPoll,
+  dashboard: { turns?: readonly { status: string }[] } | undefined
+): number | false {
+  if (!poll) return false;
+  if (poll === 'while-active' && dashboard && !dashboardHasActiveTurn(dashboard)) return false;
+  return dashboardPollMs(dashboard);
 }
 
 /**
