@@ -116,3 +116,77 @@ test('red: a test entry with no valid file and line exits 1', () => {
   assert.match(result.stderr, /concepts\[0\]\.tests\[0\]/u);
   assert.match(result.stderr, /invalid lineStart/u);
 });
+
+function conceptFixture(additionalSpecs) {
+  return {
+    schemaVersion: 1,
+    index: 'truth-source-index/v1',
+    concepts: [
+      {
+        id: 'additional-spec',
+        name: 'additional-spec',
+        kind: 'durable-object',
+        atomicObject: 'A1',
+        ownerModule: 'M1',
+        spec: null,
+        schemaTypes: [],
+        additionalSpecs,
+        tests: [
+          {
+            path: 'tests/check-truth-index.test.mjs',
+            lineStart: 18,
+            lineEnd: 18,
+            name: 'green: the repository truth index validates and prints its owned counts',
+          },
+        ],
+      },
+    ],
+    duplicates: [],
+    stale: [],
+    orphans: [],
+    counts: { duplicates: 0, stale: 0, orphans: 0, conceptsWithoutTest: 0 },
+  };
+}
+
+test('red: additionalSpecs given as one object exits 1', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'truth-index-'));
+  const fixture = join(directory, 'object-specs.json');
+  writeFileSync(
+    fixture,
+    `${JSON.stringify(
+      conceptFixture({
+        path: 'missing-second-spec.md',
+        lineStart: null,
+        heading: 'Missing',
+      }),
+      null,
+      2
+    )}\n`
+  );
+  const result = runChecker([fixture]);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /additionalSpecs is not an array/u);
+});
+
+test('red: an additionalSpecs entry with an empty heading exits 1', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'truth-index-'));
+  const fixture = join(directory, 'empty-heading.json');
+  writeFileSync(
+    fixture,
+    `${JSON.stringify(
+      conceptFixture([
+        {
+          heading: '',
+          path: 'docs/core/sandbox.md',
+          lineStart: 142,
+          lineEnd: 142,
+        },
+      ]),
+      null,
+      2
+    )}\n`
+  );
+  const result = runChecker([fixture]);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /lacks a nonempty heading/u);
+});

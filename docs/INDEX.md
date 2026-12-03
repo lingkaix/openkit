@@ -43,6 +43,8 @@ and are not listed here.
 - `docs/core/identity.md` — This document defines OpenKit identity semantics.
 - `docs/core/knowledge.md` — This document defines OpenKit knowledge semantics.
 - `docs/core/mediation.md` — This document defines OpenKit mediation semantics for operation definition and invocation, worker capability supply, and internal-role Tool projection.
+- `docs/core/module-map.md` — This document records the current NanoCore and NanoHost module projection used by the v0.2.1 convergence baseline.
+- `docs/core/object-model.md` — This document is a current-state evidence projection, not a new core design aspect and not design authority.
 - `docs/core/policy.md` — This document defines OpenKit policy and permission semantics.
 - `docs/core/protocol.md` — This document defines stable OpenKit core protocol semantics.
 - `docs/core/runtime-model.md` — This document defines OpenKit runtime semantics.

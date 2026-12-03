@@ -108,9 +108,16 @@ function validateConcept(concept, index, errors) {
       if (isObject(testEntry)) validateCitation(testEntry, testLabel, errors);
     });
   }
-  if (Array.isArray(concept.additionalSpecs)) {
+  if (Object.hasOwn(concept, 'additionalSpecs') && !Array.isArray(concept.additionalSpecs)) {
+    errors.push(`${label}.additionalSpecs is not an array`);
+  } else if (Array.isArray(concept.additionalSpecs)) {
     concept.additionalSpecs.forEach((spec, specIndex) => {
-      validateCitation(spec, `${label}.additionalSpecs[${specIndex}]`, errors);
+      const specLabel = `${label}.additionalSpecs[${specIndex}]`;
+      if (!isObject(spec) || typeof spec.heading !== 'string' || spec.heading.length === 0) {
+        errors.push(`${specLabel} lacks a nonempty heading`);
+        return;
+      }
+      validateCitation(spec, specLabel, errors);
     });
   }
 }
@@ -210,9 +217,13 @@ for (const [conceptIndex, concept] of data.concepts.entries()) {
     ) {
       continue;
     }
+    if (typeof spec.heading !== 'string' || spec.heading.length === 0) {
+      errors.push(`${label} lacks a nonempty heading`);
+      continue;
+    }
     const line =
       readFileSync(resolve(repoRoot, spec.path), 'utf8').split(/\r?\n/u)[spec.lineStart - 1] ?? '';
-    if (typeof spec.heading !== 'string' || !line.includes(spec.heading)) {
+    if (!line.includes(spec.heading)) {
       errors.push(`${label} heading is absent from its cited line`);
     }
   }

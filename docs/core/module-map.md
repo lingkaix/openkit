@@ -14,10 +14,10 @@ This document does not own product behavior, object lifecycle, wire contracts, s
 | M1 ProtocolAndDbKernel | Shared protocol, canonical encoding, database opening, durable file, identity, and control-store kernel code. | None in the object map. |
 | M2 WorkspaceOwner | Workspace lifecycle, membership, deletion, recovery, synchronization, capture, quarantine, and Workspace persistence. | O01-O08 Workspace objects. |
 | M3 TurnAndSessionOwner | Turn, Thread, AgentSession, pending request, checkpoint, Goal, recurring-work, and server-work coordination. | O09-O15 and O46 Turn, session, and recurring-work objects. |
-| M4 SchedulerAndAttemptOwner | Scheduler queue entries, execution attempts, Worker backend sessions, Worker control, dispatch, and execution grants. | O16-O23 scheduler, attempt, and Worker objects. |
+| M4 SchedulerAndAttemptOwner | Scheduler queue entries, execution attempts, Worker backend sessions, Worker control, dispatch, and execution grants. | O16-O18 and O20-O22 scheduler, attempt, and Worker objects. |
 | M5 CloseoutCoordinator | Execution journals, command-request evidence, closeout, restart recovery, administrator cleanup, and the data-root lock. | O35-O38 journal, idempotency, lock, and quarantine objects. |
-| M6 SandboxAndVolumeOwner | Sandbox incarnation, Harness, runtime binding, work-slot Volume attachment, drain, release, and purge state. | O24-O30 Sandbox, Harness, binding, and storage objects. |
-| M7 TransportAndVaultOwner | NanoHost transport admission and dispatch, Host Epoch records, Vault references and grants, access tokens, and Harness Login authority. | O31-O34 RuntimeTarget and credential objects; O39-O45 Vault and access-token objects. |
+| M6 SandboxAndVolumeOwner | Sandbox incarnation, Harness, runtime binding, work-slot Volume attachment, drain, release, and purge state. | O24-O29 Sandbox, Harness, binding, and storage objects. |
+| M7 TransportAndVaultOwner | NanoHost transport admission and dispatch, Host Epoch records, Vault references and grants, access tokens, and Harness Login authority. | O23 image settlements; O31-O34 RuntimeTarget and credential objects; O39-O45 Vault and access-token objects. |
 | M8 HostEpochRuntime | The Rust NanoHost epoch coordinator and execution-host runtime. | None in the NanoCore object map. |
 | M9 TableDrivenTestSupport | Test support, stock Host peers, fixtures, and owner-driven test builders. | None. |
 | N1 ApplicationShellAndOperations | Root HTTP application composition, operations, artifacts, retrieval, and remote MCP routes. | None. |
