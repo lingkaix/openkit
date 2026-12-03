@@ -10,6 +10,7 @@ import {
 } from '@tanstack/react-query';
 import { useCallback } from 'react';
 import { useCoreClient } from '../../app/core-client';
+import { useObservedQuery } from '../../primitives';
 import { accountAdmissionKey } from '../account/session';
 import {
   chatKeys,
@@ -1142,18 +1143,23 @@ export function useRuntimeEvidence(workspaceId: string | null) {
  *
  * @param workspaceId Validated selected Workspace identity, or null before discovery resolves.
  * @param enabled Whether the caller's exact detail need is currently open.
- * @returns TanStack query for snapshot and owning Turn identities only.
+ * @returns Observed query for snapshot and owning Turn identities only.
  */
 export function useAepSnapshots(workspaceId: string | null, enabled = true) {
   const client = useCoreClient();
-  return useQuery({
-    queryKey: settingsKeys.aepSnapshots(workspaceId ?? ''),
-    queryFn: async () =>
-      projectAepSnapshots(
-        await client.operations['environment.snapshot-list']({ workspaceId: workspaceId as string })
-      ),
-    enabled: enabled && Boolean(workspaceId),
-  });
+  return useObservedQuery(
+    {
+      queryKey: settingsKeys.aepSnapshots(workspaceId ?? ''),
+      queryFn: async () =>
+        projectAepSnapshots(
+          await client.operations['environment.snapshot-list']({
+            workspaceId: workspaceId as string,
+          })
+        ),
+      enabled: enabled && Boolean(workspaceId),
+    },
+    { staleAfterMs: 60_000 }
+  );
 }
 
 /**
@@ -1161,21 +1167,24 @@ export function useAepSnapshots(workspaceId: string | null, enabled = true) {
  *
  * @param workspaceId Validated selected Workspace identity, or null before discovery resolves.
  * @param snapshotId Selected snapshot identity, or null before selection.
- * @returns TanStack query for the product-safe snapshot summary.
+ * @returns Observed query for the product-safe snapshot summary.
  */
 export function useAepSnapshotDetail(workspaceId: string | null, snapshotId: string | null) {
   const client = useCoreClient();
-  return useQuery({
-    queryKey: settingsKeys.aepSnapshot(workspaceId ?? '', snapshotId ?? ''),
-    queryFn: async () =>
-      projectAepSnapshotDetail(
-        await client.operations['environment.snapshot-read']({
-          workspaceId: workspaceId as string,
-          snapshotId: snapshotId as string,
-        })
-      ),
-    enabled: Boolean(workspaceId && snapshotId),
-  });
+  return useObservedQuery(
+    {
+      queryKey: settingsKeys.aepSnapshot(workspaceId ?? '', snapshotId ?? ''),
+      queryFn: async () =>
+        projectAepSnapshotDetail(
+          await client.operations['environment.snapshot-read']({
+            workspaceId: workspaceId as string,
+            snapshotId: snapshotId as string,
+          })
+        ),
+      enabled: Boolean(workspaceId && snapshotId),
+    },
+    { staleAfterMs: 60_000 }
+  );
 }
 
 /**

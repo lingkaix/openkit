@@ -465,81 +465,88 @@ describe('inspected Turn Skill supply', () => {
     expect(catalogRead).not.toHaveBeenCalled();
   });
 
-  it('withdraws supplied Skills when the snapshot list read is denied', async () => {
-    const user = userEvent.setup();
-    let listDenied = false;
-    const list = vi.fn(async () => {
-      if (listDenied) {
-        throw new ApiCallError(403, 'Snapshot list access denied.', {
-          code: 'workspace_access_denied',
-        });
-      }
-      return { items: [matchingSnapshot] };
-    });
-    const read = vi.fn().mockResolvedValue(matchingSnapshot);
-    const { queryClient } = renderTask(
-      makeClient({
-        'environment.snapshot-list': list,
-        'environment.snapshot-read': read,
-      })
-    );
+  it.each([
+    {
+      name: 'snapshot list',
+      operation: 'environment.snapshot-list' as const,
+      queryKey: () => settingsKeys.aepSnapshots(workspaceId),
+    },
+    {
+      name: 'exact snapshot detail',
+      operation: 'environment.snapshot-read' as const,
+      queryKey: () => settingsKeys.aepSnapshot(workspaceId, 'aepsnap_matching_turn'),
+    },
+  ])(
+    'keeps supplied Skills hidden after $name denial until a fresh authorized read',
+    async ({ operation, queryKey }) => {
+      const user = userEvent.setup();
+      let phase: 'authorized' | 'denied' | 'unavailable' = 'authorized';
+      const respond = <T,>(value: T): Promise<T> => {
+        if (phase === 'denied') {
+          return Promise.reject(
+            new ApiCallError(403, 'Snapshot access denied.', { code: 'workspace_access_denied' })
+          );
+        }
+        if (phase === 'unavailable') {
+          return Promise.reject(new ApiCallError(503, 'Snapshot read unavailable.'));
+        }
+        return Promise.resolve(value);
+      };
+      const list = vi.fn(() =>
+        operation === 'environment.snapshot-list'
+          ? respond({ items: [matchingSnapshot] })
+          : Promise.resolve({ items: [matchingSnapshot] })
+      );
+      const read = vi.fn(() =>
+        operation === 'environment.snapshot-read'
+          ? respond(matchingSnapshot)
+          : Promise.resolve(matchingSnapshot)
+      );
+      const target = operation === 'environment.snapshot-list' ? list : read;
+      const { queryClient } = renderTask(
+        makeClient({
+          'environment.snapshot-list': list,
+          'environment.snapshot-read': read,
+        })
+      );
 
-    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
-    expect(
-      await within(inspector).findByRole('region', { name: 'Skills supplied' })
-    ).toBeInTheDocument();
+      await user.click(await screen.findByRole('button', { name: 'Inspect' }));
+      const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+      expect(
+        await within(inspector).findByRole('region', { name: 'Skills supplied' })
+      ).toBeInTheDocument();
 
-    listDenied = true;
-    await act(async () => {
-      await queryClient.refetchQueries({ queryKey: settingsKeys.aepSnapshots(workspaceId) });
-    });
-    expect(list).toHaveBeenCalledTimes(2);
-
-    await waitFor(() =>
-      expect(within(inspector).queryByRole('region', { name: 'Skills supplied' })).toBeNull()
-    );
-    expect(within(inspector).queryByText('openkit-ops')).not.toBeInTheDocument();
-  });
-
-  it('withdraws supplied Skills when the exact snapshot detail read is denied', async () => {
-    const user = userEvent.setup();
-    let detailDenied = false;
-    const list = vi.fn().mockResolvedValue({ items: [matchingSnapshot] });
-    const read = vi.fn(async () => {
-      if (detailDenied) {
-        throw new ApiCallError(403, 'Snapshot detail access denied.', {
-          code: 'workspace_access_denied',
-        });
-      }
-      return matchingSnapshot;
-    });
-    const { queryClient } = renderTask(
-      makeClient({
-        'environment.snapshot-list': list,
-        'environment.snapshot-read': read,
-      })
-    );
-
-    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
-    expect(
-      await within(inspector).findByRole('region', { name: 'Skills supplied' })
-    ).toBeInTheDocument();
-
-    detailDenied = true;
-    await act(async () => {
-      await queryClient.refetchQueries({
-        queryKey: settingsKeys.aepSnapshot(workspaceId, 'aepsnap_matching_turn'),
+      phase = 'denied';
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: queryKey() });
       });
-    });
-    expect(read).toHaveBeenCalledTimes(2);
+      expect(target).toHaveBeenCalledTimes(2);
+      await waitFor(() =>
+        expect(within(inspector).queryByRole('region', { name: 'Skills supplied' })).toBeNull()
+      );
+      expect(within(inspector).queryByText('openkit-ops')).not.toBeInTheDocument();
 
-    await waitFor(() =>
-      expect(within(inspector).queryByRole('region', { name: 'Skills supplied' })).toBeNull()
-    );
-    expect(within(inspector).queryByText('openkit-ops')).not.toBeInTheDocument();
-  });
+      phase = 'unavailable';
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: queryKey() });
+      });
+      expect(target).toHaveBeenCalledTimes(3);
+      expect(queryClient.getQueryState(queryKey())?.error).toMatchObject({ status: 503 });
+      // Let the settled 503 observer update render before asserting continued absence.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(within(inspector).queryByRole('region', { name: 'Skills supplied' })).toBeNull();
+      expect(within(inspector).queryByText('openkit-ops')).not.toBeInTheDocument();
+
+      phase = 'authorized';
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: queryKey() });
+      });
+      expect(target).toHaveBeenCalledTimes(4);
+      expect(await within(inspector).findByText('openkit-ops')).toBeInTheDocument();
+    }
+  );
 
   it('shows no Skill supply section when the inspected Turn has no snapshot', async () => {
     const user = userEvent.setup();
