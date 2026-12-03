@@ -433,7 +433,16 @@ function cleanupIdentity(
 
 /** Uses the same acknowledged owner that fenced the RuntimeTarget before serving. */
 export function bindBootNanoHostAttemptRecovery(
-  owner: NanoHostOwnerBinding,
+  owner: Pick<
+    NanoHostOwnerBinding,
+    | 'read'
+    | 'readWorkerCompletion'
+    | 'afterWorkerControlAcknowledgement'
+    | 'closeRecovery'
+    | 'classifyRecovery'
+    | 'recoverUndeliveredSuccessor'
+    | 'commitCleanupOnly'
+  >,
   closeout: BootNanoHostAcceptedFinalCloseout,
   cleanupOwners?: BootNanoHostCleanupOwners
 ): BootNanoHostRecovery {

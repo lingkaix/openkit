@@ -372,7 +372,6 @@ describe('durable NanoHost RuntimeTarget authority', () => {
     ['unallocated target', { targetId: 'other-target' }],
     ['old generation', { connectionGeneration: 0 }],
     ['future generation', { connectionGeneration: 99 }],
-    ['stale observation', { observedAt: '2026-08-10T00:00:00.000Z' }],
     ['missing fence', { predecessorFenced: false }],
     ['missing ready', { ready: false }],
     ['missing empty proof', { freshEmpty: false }],
@@ -424,6 +423,72 @@ describe('durable NanoHost RuntimeTarget authority', () => {
           owner.sqlite.prepare('SELECT COUNT(*) FROM nanohost_runtime_targets').pluck().get()
         ).toBe(1);
       }
+    }
+  );
+
+  it('accepts an earlier observation time for a current generation that is still open', async () => {
+    const owner = openNanoHostTestOwner();
+    const allocated = await allocateTarget(owner, {
+      targetId,
+      identityId: 'nanohost-test',
+      deploymentId: 'deployment-test',
+      observedAt: '2026-08-10T00:00:01.000Z',
+    });
+    const observedAt = '2026-08-10T00:00:00.000Z';
+    await expect(
+      markTargetReady(owner, {
+        ...allocated,
+        observedAt,
+        physicalEpoch: physicalEpochA,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+      })
+    ).resolves.toMatchObject({ ready: true, observedAt });
+  });
+
+  it.each(['close', 'restart'] as const)(
+    'keeps an allocated generation closed across reopen after %s before readiness',
+    async (kind) => {
+      const owner = openNanoHostTestOwner();
+      const observedAt = '2026-08-10T00:00:00.000Z';
+      const allocation = {
+        targetId,
+        identityId: 'nanohost-test',
+        deploymentId: 'deployment-test',
+        observedAt,
+      };
+      const allocated = await allocateTarget(owner, allocation);
+      if (kind === 'close') {
+        await closeTarget(owner, {
+          targetId,
+          closedGeneration: allocated.connectionGeneration,
+          authoritativeGeneration: null,
+          observedAt,
+        });
+      } else {
+        await restartTarget(owner, observedAt);
+      }
+      await owner.reopen();
+      const witness = {
+        physicalEpoch: physicalEpochA,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+      };
+      await expect(markTargetReady(owner, { ...allocated, ...witness })).rejects.toThrow(
+        /generation/
+      );
+      expect(getNanoHostRuntimeTarget(owner, targetId)).toMatchObject({
+        connectionGeneration: 1,
+        ready: false,
+        physicalEpoch: null,
+      });
+      const successor = await allocateTarget(owner, allocation);
+      await expect(markTargetReady(owner, { ...successor, ...witness })).resolves.toMatchObject({
+        connectionGeneration: 2,
+        ready: true,
+      });
     }
   );
 

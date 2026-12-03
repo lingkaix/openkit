@@ -314,6 +314,43 @@ export function readNanoHostEpochFenceRecord(
   }
 }
 
+/** Finds the last applied restriction for this physical Epoch, without consulting writer eligibility. */
+export function readPriorVaultEpochRestriction(
+  db: CoreDb,
+  placement: VaultEpochPlacement
+):
+  | { readonly state: 'absent' | 'unknown' }
+  | { readonly state: 'settled'; readonly receipt: NanoHostEpochReceipt } {
+  const rows = db.sqlite
+    .prepare(`SELECT request_key AS requestKey FROM idempotency_requests
+      WHERE command_name='fence-vault-epoch' AND (response_id=? OR response_id IS NULL)`)
+    .all(placement.runtimeTargetId) as { requestKey: string }[];
+  let latest: { generation: number; receipt: NanoHostEpochReceipt } | undefined;
+  for (const { requestKey } of rows) {
+    const record = readNanoHostEpochFenceRecord(db, requestKey);
+    if (record.state !== 'settled' && record.state !== 'reserved') return { state: 'unknown' };
+    const intent = record.state === 'settled' ? record.receipt.intent : record.intent;
+    if (
+      intent.deploymentId !== placement.deploymentId ||
+      intent.target.runtimeTargetId !== placement.runtimeTargetId ||
+      intent.target.physicalEpoch !== placement.physicalEpoch
+    )
+      continue;
+    const generation = Number(intent.expectedGeneration);
+    const requested = Number(placement.generation);
+    if (
+      record.state !== 'settled' ||
+      !Number.isSafeInteger(generation) ||
+      generation < 1 ||
+      !Number.isSafeInteger(requested) ||
+      generation >= requested
+    )
+      return { state: 'unknown' };
+    if (!latest || generation > latest.generation) latest = { generation, receipt: record.receipt };
+  }
+  return latest ? { state: 'settled', receipt: latest.receipt } : { state: 'absent' };
+}
+
 /** Reads an exact physical Epoch's settled Core fence before a later admitted generation. */
 export function hasSettledNanoHostEpochFenceBefore(
   db: CoreDb,
