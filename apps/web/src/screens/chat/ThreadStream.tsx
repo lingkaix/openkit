@@ -515,11 +515,15 @@ export function ThreadStream({
   const [inspectedTurnId, setInspectedTurnId] = useState<string | null>(null);
   const activeInspectId = phone ? phoneInspectId : inspectedTurnId;
   const aepSnapshots = useAepSnapshots(workspaceId, Boolean(workspaceId && activeInspectId));
+  // A denied refetch leaves the last success in TanStack Query; that cache is not authority.
+  const aepSnapshotRows = isDeniedRead(aepSnapshots.error) ? undefined : aepSnapshots.data;
   const inspectedSnapshotId = activeInspectId
-    ? (aepSnapshots.data?.find((snapshot) => snapshot.turnId === activeInspectId)?.snapshotId ??
-      null)
+    ? (aepSnapshotRows?.find((snapshot) => snapshot.turnId === activeInspectId)?.snapshotId ?? null)
     : null;
   const inspectedSnapshot = useAepSnapshotDetail(workspaceId, inspectedSnapshotId);
+  const inspectedSkillSupply = isDeniedRead(inspectedSnapshot.error)
+    ? undefined
+    : inspectedSnapshot.data?.skills;
   const inspectButtonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const [portalNode, setPortalNode] = useState<HTMLElement | null>(null);
@@ -1749,7 +1753,7 @@ export function ThreadStream({
       usage={inspectedRun?.usage}
       fallback={inspectedRun?.fallback}
       presentation={inspectedTurn?.error?.presentation ?? inspectedRun?.error?.presentation ?? null}
-      skillSupply={inspectedSnapshot.data?.skills}
+      skillSupply={inspectedSkillSupply}
     />
   ) : null;
   const stepSource =
