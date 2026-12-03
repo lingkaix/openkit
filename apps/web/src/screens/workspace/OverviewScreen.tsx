@@ -93,21 +93,49 @@ export function OverviewScreen() {
     }))
   );
   // A terminal idle dashboard does not poll, so navigation's activity timestamp is the
-  // bounded trigger that rereads it when the thread saw new activity meanwhile.
-  const idleActivityRef = useRef(new Map<string, string>());
+  // bounded trigger that rereads it when the thread saw new activity meanwhile. The newer
+  // activity stays unresolved until a dashboard read succeeds: the trigger records the
+  // observation instant it superseded, and only a newer successful read clears it, so a
+  // failed refresh neither counts as seen nor passes the stale cache off as current.
+  const idleActivityRef = useRef(
+    new Map<string, { activityAt: string; baseline: string | null | undefined }>()
+  );
   useEffect(() => {
     dashboardRows.forEach((item, index) => {
       if (item.state !== 'idle' || item.thread.owner.kind !== 'workspace') {
         idleActivityRef.current.delete(item.thread.id);
         return;
       }
-      const seen = idleActivityRef.current.get(item.thread.id);
-      if (seen === item.lastActivityAt) return;
-      idleActivityRef.current.set(item.thread.id, item.lastActivityAt);
-      if (seen !== undefined) void dashboards[index]?.refetch();
+      const result = dashboards[index];
+      const entry = idleActivityRef.current.get(item.thread.id);
+      if (!entry) {
+        idleActivityRef.current.set(item.thread.id, {
+          activityAt: item.lastActivityAt,
+          baseline: undefined,
+        });
+        return;
+      }
+      if (entry.activityAt !== item.lastActivityAt) {
+        entry.activityAt = item.lastActivityAt;
+        entry.baseline = result?.kind === 'observed' ? result.observedAt : null;
+        void result?.refetch();
+        return;
+      }
+      if (
+        entry.baseline !== undefined &&
+        result?.kind === 'observed' &&
+        result.observedAt !== entry.baseline
+      ) {
+        entry.baseline = undefined;
+      }
     });
   });
-  const rowReads = dashboards.map((result) => rowDashboardRead(result));
+  const rowReads = dashboardRows.map((item, index) =>
+    rowDashboardRead(
+      dashboards[index],
+      idleActivityRef.current.get(item.thread.id)?.baseline !== undefined
+    )
+  );
   const readByThread = new Map(
     dashboardRows.map((item, index) => [item.thread.id, rowReads[index]!] as const)
   );
@@ -433,14 +461,20 @@ function isUnadmittedDashboardRead(error: unknown): boolean {
 
 /**
  * Folds one observed dashboard read into the row inputs. Admission refusal drops the
- * projection quietly, a recoverable failure with no usable data is unavailable rather
- * than a pretend successful read, and retained data stays through a recoverable refresh error.
+ * projection quietly and a recoverable failure with no usable data is unavailable rather
+ * than a pretend successful read. Retained data stays through a recoverable refresh error
+ * only while nothing proves it stale: unresolved newer navigation activity means the cached
+ * Turn can no longer speak for the thread, so the row is unavailable with retry instead.
  */
-function rowDashboardRead(result: ThreadDashboardResult | undefined): ThreadDashboardRead {
+function rowDashboardRead(
+  result: ThreadDashboardResult | undefined,
+  pendingActivity = false
+): ThreadDashboardRead {
   if (!result) return { dashboard: undefined, unavailable: false };
   if (result.kind === 'observed') {
     if (isUnadmittedDashboardRead(result.refreshError))
       return { dashboard: undefined, unavailable: false };
+    if (pendingActivity && result.refreshError) return { dashboard: undefined, unavailable: true };
     return { dashboard: result.data, unavailable: false };
   }
   if (result.kind === 'failed' && !isUnadmittedDashboardRead(result.error))
