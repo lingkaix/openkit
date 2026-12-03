@@ -38,11 +38,12 @@ export async function openAdmittedTestNanoHost(coreDb: CoreDb) {
 export async function enrollAdmittedTestNanoHost(
   coreDb: CoreDb,
   storage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>,
-  existingAdministratorId?: string
+  existingAdministratorId?: string,
+  tokenTtlMs = 60_000
 ) {
   const administratorId = existingAdministratorId ?? allocateEntityId('usr');
   const now = Date.now();
-  const expiresAt = new Date(now + 60_000).toISOString();
+  const expiresAt = new Date(now + tokenTtlMs).toISOString();
   if (!existingAdministratorId)
     coreDb.sqlite
       .prepare(`INSERT INTO users (id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at)

@@ -76,6 +76,13 @@ export async function createNativeTaskAdmissionFixture(
     requireTerminalSessionClose?: () => boolean;
     /** Overrides `session.inspect` `childState` for rows modeling a live resident proof. */
     terminalInspectChildState?: 'absent' | 'running';
+    /**
+     * Models a fresh Codex session where `session.open` and the first `turn.start` reply
+     * `nativeHandleState: 'pending'` with `nativeHandleDigest: null` before supply bind creates
+     * the native thread (packages/worker-shim/src/adapters/codex.ts:466-467,654-677,758-815,1313-1346;
+     * packages/worker-shim/src/harness.ts:493-516,763-767,906-933).
+     */
+    freshCodexStart?: true;
     /** Delegates only interrupt refusal to the receiving Harness under test. */
     interruptRefusal?: (
       command: harnessOwner.NanoHostHarnessCommand
@@ -629,6 +636,14 @@ export async function createNativeTaskAdmissionFixture(
             if (!binding) throw new Error('Native command lacks its opened Session.');
             turn = executions.get(String(command.body.turnId ?? binding.turnId));
             const ready = { nativeHandleState: 'ready', nativeHandleDigest: 'a'.repeat(64) };
+            // Stock fresh Codex starts without a thread or rollout until the first Turn's supply bind:
+            // packages/worker-shim/src/adapters/codex.ts:466-467,654-677,758-815,1313-1346;
+            // session.open (packages/worker-shim/src/harness.ts:493-516,906-933) and the first
+            // turn.start (packages/worker-shim/src/harness.ts:763-767) report pending with a null digest.
+            const pending = { nativeHandleState: 'pending', nativeHandleDigest: null };
+            const openHandle = options.freshCodexStart ? pending : ready;
+            const startHandle =
+              options.freshCodexStart && binding.state === 'open' ? pending : ready;
             const operations: Record<string, [string[], string, Record<string, unknown>]> = {
               'session.open': [
                 ['new'],
@@ -636,13 +651,17 @@ export async function createNativeTaskAdmissionFixture(
                 {
                   state: 'open',
                   maxActiveTurns: command.body.maxActiveTurns,
-                  ...ready,
+                  ...openHandle,
                   ...(options.workspaceGitBaseline
                     ? { workspaceGitBaseline: options.workspaceGitBaseline }
                     : {}),
                 },
               ],
-              'turn.start': [['open', 'completed'], 'running', { state: 'started', ...ready }],
+              'turn.start': [
+                ['open', 'completed'],
+                'running',
+                { state: 'started', ...startHandle },
+              ],
               'turn.steer': [
                 ['running'],
                 'running',
