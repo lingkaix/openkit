@@ -34145,23 +34145,435 @@ describe('retired Workspace resident isolation', () => {
     60_000
   );
 
-  // CARRIED(t-release-min): Same-Epoch Delete needs a pinned original Workspace before retirement.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
-    'preserves native proof and retained storage during same-epoch retirement: delete-failed',
-    () => verifyRetirement('delete-failed'),
-    60_000
+  it.each([
+    ['native', 'lost-delete'],
+    ['retained-v1', 'lost-delete'],
+    ['native', 'already-fenced'],
+    ['native', 'missing-pin'],
+    ['native', 'substituted-pin'],
+    ['native', 'missing-census'],
+    ['native', 'no-applied-fence'],
+    ['native', 'no-detachment'],
+  ] as const)(
+    'reclaims only a proved stock retired original: %s / %s',
+    verifyStockRetiredOriginal,
+    150_000
   );
 
-  // CARRIED(t-release-min): An already-retired V1 root cannot supply the original Workspace send census.
-  it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
-    'preserves native proof and retained storage during same-epoch retirement: retained-v1-delete-failed',
-    () => verifyRetirement('retained-v1-delete-failed'),
-    60_000
-  );
-
-  async function verifyRetirement(
-    proof: (typeof proofs)[number] | 'delete-failed' | 'retained-v1-delete-failed'
+  /** Exercises only the exact idle original after public retirement (trial rows 45/46). */
+  async function verifyStockRetiredOriginal(
+    history: 'native' | 'retained-v1',
+    cut:
+      | 'lost-delete'
+      | 'already-fenced'
+      | 'missing-pin'
+      | 'substituted-pin'
+      | 'missing-census'
+      | 'no-applied-fence'
+      | 'no-detachment'
   ) {
+    const { createApp } = await import('../app.js');
+    const { scopeAdmissionFailures } = await import('../bootstrap/readiness.js');
+    const { getWorkspaceRegistryLifecycleFact } = await import('../workspace-sharing.js');
+    const product = await import('../storage/workspace-file-records.js');
+    const fs = await import('node:fs');
+    const saved = requireRetirementCheckpoint();
+    const coreDb = openClonedFactoryCoreDb(
+      history === 'native' ? saved.acceptedRoot : saved.retainedRoot
+    );
+    const { dataRoot } = coreDb;
+    const workspaceId = DEMO_WORKSPACE_ID;
+    const ownerUserId = ensureLocalUser(coreDb);
+    const store = new FsStore({ dataRoot });
+    const manifest = createTestAgentSetup({
+      adapter: 'codex',
+      agentId: 'agent_retired_scope',
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const config = createInMemoryRuntimeConfigSnapshot({
+      ...loadRuntimeConfig(dataRoot),
+      agentManifests: [manifest],
+      gatewayConfig: createTestGatewayConfig(),
+      providerRegistry: new ProviderRegistry([
+        {
+          id: 'agent-openrouter',
+          displayName: 'Retirement fixture',
+          kind: 'local',
+          models: ['openai/gpt-5.2'],
+        },
+      ]),
+    });
+    const native = await createNativeTaskAdmissionFixture(
+      coreDb,
+      store,
+      { readRuntimeConfig: () => config },
+      seedFactoryOutside(saved.effects)
+    );
+    onTestFinished(async () => {
+      await native.runtime.executionReconciler.stop();
+      await native.restore();
+      await shutdownControlStoreWorkerClient();
+      coreDb.sqlite.close();
+    });
+    const { first } = saved;
+    const original = store.getAgentSession(first.agentSessionId);
+    const storageKey = original.retainedStorage!;
+    const readStorage = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, storageKey)
+      )!;
+    const before = readStorage();
+    const readPlacement = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: first.attemptId })
+      )!;
+    const placement = readPlacement();
+    expect(before.state).toBe('attached');
+    expect(placement.releaseProofRef).toBeNull();
+    const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, placement.runtimeTargetId)
+    )!;
+    const origin = placement.originHostEpochId;
+    expect(target.physicalEpoch).toBe(origin);
+    const stock = createStockRetirementPeer(() => coreDb, native.outside.effects);
+    stock.install(native.sessionDispatch);
+    const firstEffect = native.effects.length;
+    const post = NativeWorker.prototype.postMessage;
+    const posted = vi.spyOn(NativeWorker.prototype, 'postMessage');
+    const stockEffect = native.sessionDispatch.effect.bind(native.sessionDispatch);
+    let replacement: ReturnType<typeof connectHttp2> | undefined;
+    const inspected = vi
+      .spyOn(native.sessionDispatch, 'effect')
+      .mockImplementation(async (first, carried) => {
+        const request = (carried ?? first) as NanoHostSessionEffectRequest;
+        if (request.kind === 'storage.inspect') {
+          // apps/nanohost/src/nanocore_session.rs:2846–2857,2877–2904: inspection needs a live sender.
+          expect(replacement?.closed).toBe(false);
+          expect(replacement?.destroyed).toBe(false);
+          if (cut === 'no-detachment') throw new Error('Outside peer has no detached observation.');
+        }
+        if (request.kind === 'sandbox.create') {
+          expect(readPlacement().releaseProofRef).toEqual(expect.any(String));
+          expect(readStorage().currentSandboxBindingRef).toBeNull();
+          expect(
+            attempts.requireSchedulerExecutionAttempt(coreDb, saved.first.attemptId).phase
+          ).toBe('closed');
+        }
+        return stockEffect(first, carried);
+      });
+    const recorder = vi.spyOn(native.executor, 'recordNativeHandleDigest');
+    onTestFinished(() => {
+      posted.mockRestore();
+      inspected.mockRestore();
+      recorder.mockRestore();
+    });
+    const cleanupEffects = () =>
+      native.effects
+        .slice(firstEffect)
+        .filter(({ kind }) => kind === 'bridge.close' || kind === 'sandbox.delete');
+    const successorCreates = () =>
+      native.effects.slice(firstEffect).filter(({ kind }) => kind === 'sandbox.create');
+    const inspections = () =>
+      inspected.mock.calls
+        .map(([first, carried]) => (carried ?? first) as NanoHostSessionEffectRequest)
+        .filter(({ kind }) => kind === 'storage.inspect');
+    const assertHeld = () => {
+      expect(readPlacement().releaseProofRef).toBeNull();
+      expect(readStorage().currentSandboxBindingRef).toBe(before.currentSandboxBindingRef);
+      expect(successorCreates()).toEqual([]);
+    };
+
+    // Start the serving App before the live discovery fault. Boot recovery exclusions are separate.
+    const app = createApp({
+      coreDb,
+      dataRoot,
+      store,
+      mode: 'local',
+      localUserId: ownerUserId,
+      turnExecutor: native.executor,
+      workerControlGateway: native.workerControlGateway,
+    });
+    const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+    const configPath = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
+    // Stock discovery quarantines missing authority configuration before reading journal data.
+    fs.renameSync(configPath, `${configPath}.withheld`);
+    try {
+      product.loadWorkspaceFileRecords(dataRoot);
+    } finally {
+      fs.renameSync(`${configPath}.withheld`, configPath);
+    }
+    expect(scopeAdmissionFailures(dataRoot)).toContainEqual({
+      scope: 'workspace',
+      id: workspaceId,
+      check: 'records',
+    });
+    const registry = getWorkspaceRegistryLifecycleFact(coreDb, workspaceId)!;
+    const retirement = await app.request(
+      ...operationRequest(
+        'workspace.retire-quarantined',
+        {},
+        {
+          body: JSON.stringify({
+            workspaceId,
+            requestId: randomUUID(),
+            expectedRegistryRevision: registry.registryRevision,
+            confirmation: `retire-quarantined-workspace:${workspaceId}:${registry.registryRevision}`,
+          }),
+        }
+      )
+    );
+    expect(retirement.status, await retirement.clone().text()).toBe(200);
+    expect(getWorkspaceRegistryLifecycleFact(coreDb, workspaceId)?.status).toBe('retired');
+    expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(dataRoot, workspaceId)).toBe(
+      true
+    );
+    await expect(
+      store.createThread(workspaceId, 'Cannot write to the original')
+    ).rejects.toMatchObject({ code: 'workspace_frozen' });
+
+    const readNative = product.readNativeProduct;
+    let withheldNativeProof = 0;
+    if (history === 'retained-v1') {
+      // Model only the absent native projection. The retained V1 file and every journal read stay real.
+      const read = vi.spyOn(product, 'readNativeProduct').mockImplementation((owner, kind, id) => {
+        if (owner.path === scope.path && kind === 'agent-session' && id === original.id) {
+          withheldNativeProof++;
+          return undefined;
+        }
+        return readNative(owner, kind, id);
+      });
+      onTestFinished(() => {
+        read.mockRestore();
+      });
+    }
+    if (cut === 'missing-pin' || cut === 'missing-census') {
+      const client = getControlStoreWorkerClient();
+      const coreJournal = client.coreJournal.bind(client);
+      const unavailable = vi.spyOn(client, 'coreJournal').mockImplementation((database, input) => {
+        if (
+          input.kind === 'idle-intent' &&
+          input.attemptId === first.attemptId &&
+          !fs.existsSync(`${scope.path}.retained`)
+        ) {
+          fs.renameSync(scope.path, `${scope.path}.retained`);
+          if (cut === 'missing-census') {
+            // This valid database was produced by the healthy Workspace. It has no original sends.
+            const healthy = nativeProductScope(dataRoot, {
+              kind: 'workspace',
+              workspaceId: saved.healthyWorkspaceId,
+            });
+            fs.copyFileSync(healthy.path, scope.path);
+          }
+        }
+        return coreJournal(database, input);
+      });
+      onTestFinished(() => {
+        unavailable.mockRestore();
+      });
+    }
+    if (cut === 'substituted-pin') {
+      posted.mockImplementation(function (
+        this: NativeWorker,
+        ...args: Parameters<NativeWorker['postMessage']>
+      ) {
+        if (
+          args[0]?.operation === 'core-journal' &&
+          args[0].retiredWorkspaceFileIdentity &&
+          !fs.existsSync(`${scope.path}.retained`)
+        ) {
+          fs.renameSync(scope.path, `${scope.path}.retained`);
+          fs.copyFileSync(`${scope.path}.retained`, scope.path);
+        }
+        return Reflect.apply(post, this, args);
+      });
+    }
+    const enqueue = async (label: string) => {
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue:${label}`,
+        requestId: testEntityId('tu', `${label}-request`).slice(3),
+        requestedAgentId: manifest.id,
+        workspaceId: saved.healthyWorkspaceId,
+        threadId: saved.healthyThreadId,
+        turnId: testEntityId('tu', label),
+        text: 'Use the healthy Workspace.',
+        triggerActor: { kind: 'user', id: ownerUserId },
+      });
+      await publishFactoryAdmission(store, entry);
+      return entry;
+    };
+    let entry = await enqueue('retired-stock-initial');
+    const waitForCapacity = () =>
+      runSchedulerDispatchLoop({
+        coreDb,
+        store,
+        turnExecutor: native.executor,
+        executionBackend: native.executor.executionBackend!,
+        agentManifests: config.agentManifests,
+        gatewayConfig: config.gatewayConfig,
+        providerRegistry: config.providerRegistry,
+        workspaceConfigs: config.workspaceConfigs,
+        workspaceMcpServerCatalogs: config.workspaceMcpServerCatalogs,
+        maxDispatches: 1,
+        createAttemptId: () => testEntityId('attempt', 'retired-stock-before-renewal'),
+        createAgentSessionId: () => testEntityId('as', 'retired-stock-before-renewal'),
+      });
+    // Keep the authenticated replacement connection alive until all of its inspection replies finish.
+    // apps/nanohost/src/main.rs:1444–1466 and nanocore_session.rs:1580–1597,1946: only a live successor reports its own Epoch.
+    const renew = async () => {
+      const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+        deploymentId: target.deploymentId,
+        identityId: target.identityId,
+        observedAt: new Date().toISOString(),
+        targetId: placement.runtimeTargetId,
+      });
+      const epoch = testEntityId('hepoch', randomUUID());
+      const authority = createNanoHostTransportSessionAuthority();
+      const receiver = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      const ready = Promise.withResolvers<void>();
+      const server = createHttp2Server((incoming, response) => {
+        const connection = readNanoHostPhysicalConnectionContext(incoming)!;
+        authority.admit({
+          physicalConnection: connection,
+          identityId: allocated.identityId,
+          connectionGeneration: allocated.connectionGeneration,
+        });
+        void receiver.readiness!(
+          connection,
+          factoryProviderReadiness(epoch),
+          admittedReadinessTarget({ ...allocated, coreDb })
+        ).then(() => {
+          response.end();
+          ready.resolve();
+        }, ready.reject);
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw new Error('Replacement peer has no address.');
+      const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+      replacement = client;
+      onTestFinished(async () => {
+        receiver.close!();
+        client.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      });
+      const request = client.request({ ':path': '/fixture/readiness' });
+      request.resume();
+      request.end();
+      await ready.promise;
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) => {
+          const current = getNanoHostRuntimeTarget({ sqlite }, placement.runtimeTargetId)!;
+          return (
+            current.physicalEpoch === epoch &&
+            current.connectionGeneration === allocated.connectionGeneration &&
+            hasAppliedOriginalEpochFence(coreDb, sqlite, current, origin)
+          );
+        })
+      ).toBe(true);
+    };
+    if (cut !== 'already-fenced') {
+      const initial = await waitForCapacity().then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error })
+      );
+      if ('result' in initial) expect(initial.result.startedTurns).toEqual([]);
+      else expect(initial.error).toMatchObject({ code: 'recovery_required' });
+      assertHeld();
+      expect(inspections()).toEqual([]);
+      if (cut === 'missing-pin' || cut === 'substituted-pin' || cut === 'missing-census') {
+        expect(cleanupEffects()).toEqual([]);
+        expect(fs.existsSync(`${scope.path}.retained`)).toBe(true);
+        const reservations = posted.mock.calls.filter(
+          ([message]) =>
+            message?.operation === 'core-journal' &&
+            message.input.kind === 'idle-intent' &&
+            message.input.attemptId === first.attemptId
+        );
+        expect(reservations).toHaveLength(cut === 'missing-pin' ? 0 : 1);
+        return;
+      }
+      expect(cleanupEffects().map(({ kind }) => kind)).toEqual(['bridge.close', 'sandbox.delete']);
+      expect(stock.deletes.size).toBe(1);
+      if (cut === 'no-applied-fence') {
+        expect(
+          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            hasAppliedOriginalEpochFence(
+              coreDb,
+              sqlite,
+              getNanoHostRuntimeTarget({ sqlite }, placement.runtimeTargetId)!,
+              origin
+            )
+          )
+        ).toBe(false);
+        return;
+      }
+    }
+    await renew();
+    const beforeDetachRevision = readStorage().revision;
+    if (cut === 'no-detachment') {
+      await expect(native.runtime.executionReconciler.runOnce()).rejects.toThrow();
+      const attempts = inspections();
+      expect(attempts.length).toBeGreaterThan(0);
+      for (const request of attempts)
+        expect(request.input).toEqual({
+          storageRef: before.storageRef,
+          attachmentGeneration: before.attachmentGeneration,
+        });
+      expect(new Set(attempts.map(({ requestId }) => requestId)).size).toBe(attempts.length);
+      expect(readStorage().revision).toBe(beforeDetachRevision);
+      assertHeld();
+      return;
+    }
+    if (cut !== 'already-fenced') await native.runtime.executionReconciler.runOnce();
+    if (store.getTurnById(entry.turnId).status !== 'pending')
+      entry = await enqueue('retired-stock-successor');
+    const attemptId = testEntityId('attempt', 'retired-stock-successor');
+    const agentSessionId = testEntityId('as', 'retired-stock-successor');
+    const admitted = await native.admitTurn(entry, {
+      attemptId,
+      agentSessionId,
+      candidateAgentSessionId: agentSessionId,
+    });
+    onTestFinished(admitted.cleanup);
+    await admitted.complete();
+    expect(store.getTurnById(entry.turnId).status).toBe('completed');
+    expect(readPlacement().releaseProofRef).toEqual(expect.any(String));
+    expect(readStorage()).toMatchObject({
+      storageRef: before.storageRef,
+      attachmentGeneration: before.attachmentGeneration,
+      state: 'idle',
+      currentSandboxBindingRef: null,
+      targets: before.targets,
+      revision: beforeDetachRevision + 1,
+    });
+    expect(attempts.requireSchedulerExecutionAttempt(coreDb, first.attemptId).phase).toBe('closed');
+    const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getWorkerBackendSession({ sqlite }, first.attemptId)
+    )!;
+    expect(readConsumedIdleDelete(coreDb, anchor)).toBeNull();
+    expect(
+      readCorePlacementRetirement(
+        coreDb,
+        before.currentSandboxBindingRef,
+        placement.sandboxRuntimeId
+      )
+    ).not.toBeNull();
+    expect(inspections()).toHaveLength(1);
+    expect(successorCreates()).toHaveLength(1);
+    expect(cleanupEffects().map(({ kind }) => kind)).toEqual(
+      cut === 'already-fenced' ? [] : ['bridge.close', 'sandbox.delete']
+    );
+    if (history === 'retained-v1') expect(withheldNativeProof).toBeGreaterThan(0);
+    expect(recorder.mock.calls.some(([, id]) => id === original.id)).toBe(false);
+    await expect(store.createThread(workspaceId, 'Must remain retired')).rejects.toMatchObject({
+      code: 'workspace_frozen',
+    });
+  }
+
+  async function verifyRetirement(proof: (typeof proofs)[number]) {
     const { refuseScope, isScopeAdmitted } = await import('../bootstrap/readiness.js');
     const { openControlStoreProductReadHandle } = await import(
       '../storage/control-store-product-records.js'
@@ -34171,7 +34583,6 @@ describe('retired Workspace resident isolation', () => {
     );
     const retainedOnly = proof.startsWith('retained-v1');
     const accepted = proof === 'accepted' || proof === 'retained-v1';
-    const deleteFailed = proof === 'delete-failed' || proof === 'retained-v1-delete-failed';
     const savedRetirement = requireRetirementCheckpoint();
     const coreDb = openClonedFactoryCoreDb(
       proof === 'retained-v1' ? savedRetirement.retainedRoot : savedRetirement.acceptedRoot
@@ -34548,7 +34959,6 @@ describe('retired Workspace resident isolation', () => {
                 packageSnapshotId: resident.pkg.snapshotId,
                 backendSessionId: anchorBefore.backendSessionId,
               });
-              if (deleteFailed) throw new Error('Outside peer cannot prove physical deletion.');
             }
           return count;
         });
@@ -34567,7 +34977,7 @@ describe('retired Workspace resident isolation', () => {
       try {
         if (
           retainedOnly &&
-          (accepted || deleteFailed || proof === 'retained-v1-unknown-required-feature')
+          (accepted || proof === 'retained-v1-unknown-required-feature')
         ) {
           const backend = (native.runtime.turnExecutor as WorkerGovernanceTurnExecutor)
             .executionBackend!;
@@ -34632,34 +35042,20 @@ describe('retired Workspace resident isolation', () => {
         } else {
           // Missing/contradictory accepted authority cannot grant capacity or a replacement execution.
           await expect(native.admitTurn(second.entry, second)).rejects.toThrow();
-          if (deleteFailed) {
-            expect(deleteObserved).toBe(true);
-            expect(
-              native.effects
-                .slice(effectsBefore.length)
-                .some((effect) => effect.kind === 'sandbox.create')
-            ).toBe(false);
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                getWorkerStorageBinding({ sqlite }, original.retainedStorage!)
-              )!.currentSandboxBindingRef
-            ).not.toBeNull();
-          } else {
-            expect(deleteObserved).toBe(false);
-            expect(native.effects).toEqual(effectsBefore);
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                getWorkerBackendSession({ sqlite }, first.attemptId)
-              )
-            ).toEqual(anchorBefore);
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                getWorkerStorageBinding({ sqlite }, original.retainedStorage!)
-              )
-            ).toEqual(storageBefore);
-          }
+          expect(deleteObserved).toBe(false);
+          expect(native.effects).toEqual(effectsBefore);
+          expect(
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, first.attemptId)
+            )
+          ).toEqual(anchorBefore);
+          expect(
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, original.retainedStorage!)
+            )
+          ).toEqual(storageBefore);
           expect(newCommands.some((command) => command.operation === 'turn.start')).toBe(false);
-          if (retainedOnly && !deleteFailed) {
+          if (retainedOnly) {
             const failure = capacityLog.mock.calls
               .map(([entry]) => JSON.parse(String(entry)))
               .find((entry) => entry.event === 'worker.admission.capacity-inspection-failed');
