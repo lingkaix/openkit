@@ -72,3 +72,47 @@ test('red: a broken fixture with a missing cited path exits 1', () => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /missing\/file\.sql/u);
 });
+
+test('red: a test entry with no valid file and line exits 1', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'truth-index-'));
+  const fixture = join(directory, 'missing-test.json');
+  writeFileSync(
+    fixture,
+    `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        index: 'truth-source-index/v1',
+        concepts: [
+          {
+            id: 'broken-test',
+            name: 'broken-test',
+            kind: 'durable-object',
+            atomicObject: 'A1',
+            ownerModule: 'M1',
+            spec: null,
+            schemaTypes: [],
+            tests: [
+              {
+                path: 'missing-test.ts',
+                lineStart: null,
+                lineEnd: null,
+                name: 'absent test',
+              },
+            ],
+          },
+        ],
+        duplicates: [],
+        stale: [],
+        orphans: [],
+        counts: { duplicates: 0, stale: 0, orphans: 0, conceptsWithoutTest: 0 },
+      },
+      null,
+      2
+    )}\n`
+  );
+  const result = runChecker([fixture]);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /schema error/u);
+  assert.match(result.stderr, /concepts\[0\]\.tests\[0\]/u);
+  assert.match(result.stderr, /invalid lineStart/u);
+});

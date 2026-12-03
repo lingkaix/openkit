@@ -9,7 +9,7 @@ This document does not own concept semantics, module design, lifecycle design, t
 
 ## Scope And Method
 
-The index starts from the durable objects in the v0.2.0 convergence object map and adds the current wire and receipt concepts needed to join that map to the module map. Every cited path and line range is checked by `scripts/check-truth-index.mjs`. Schema entries also require the cited symbol in the cited lines, specification entries require the cited heading text on the cited line, and test entries require the exact test name in the cited file.
+The index starts from the durable objects in the v0.2.0 convergence object map and adds the current wire and receipt concepts needed to join that map to the module map. Every cited path and line range is checked by `scripts/check-truth-index.mjs`. Schema entries also require the cited symbol in the cited lines, specification entries require the cited heading text on the cited line, and test entries require an existing file, an integer line range, and the exact test name in that file. A second accepted section is cited in `additionalSpecs` and checked the same way as `spec`.
 
 `ownerModule` values are the M1-M9 convergence target labels used by the v0.2.0 convergence proposal. They are joining labels for this draft framework, not proof that those physical modules exist at the current head. The input `module-map.md` does not define M1-M9; the proposal does. This contradiction is recorded in the lane ledger.
 
@@ -21,8 +21,8 @@ Rows use the object-map names when the current repository still contains those o
 | --- | ---: | --- |
 | `duplicates` | 10 | Entries in the explicit duplicate-source findings list. |
 | `stale` | 4 | Entries in the explicit stale or contradictory-source findings list. |
-| `orphans` | 2 | Explicit missing spec, schema, owner, or test findings. |
-| `conceptsWithoutTest` | 1 | Concept rows with no named test. |
+| `orphans` | 0 | Explicit missing spec, schema, owner, or test findings. |
+| `conceptsWithoutTest` | 0 | Concept rows with no named test. |
 
 The checker prints exactly these four counts as JSON. Counts are observations only; this script does not ratchet them and never fails because a count increases.
 
@@ -55,7 +55,7 @@ The checker prints exactly these four counts as JSON. Counts are observations on
 | `sandbox_runtime_records` | A4 | M6 | Sandbox Incarnation Map (`docs/specs/20260802-nanohost_runtime_and_transport.md:115`) | `export const sandboxRuntimeRecords` (`apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts:13`) | refuses Sandbox publication when the pre-effect physical Epoch is no longer current (`apps/nanocore/src/runtime/nanohost-harness-records.test.ts:1906`) |
 | `harness_instance_records` | A4 | M6 | Sandbox Incarnation Map (`docs/specs/20260802-nanohost_runtime_and_transport.md:115`) | `export const harnessInstanceRecords` (`apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts:61`) | publishes the complete Harness lifecycle through the native owner while Main is query-only (`apps/nanocore/src/runtime/nanohost-harness-records.test.ts:491`) |
 | `agent_session_runtime_bindings` | A4 | M6 | Sandbox Incarnation Map (`docs/specs/20260802-nanohost_runtime_and_transport.md:115`) | `export const agentSessionRuntimeBindings` (`apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts:129`) | removes only the closed AgentSession binding and decrements open_session_count (`apps/nanocore/src/runtime/nanohost-harness-records.test.ts:2526`) |
-| `agent_session_runtime_binding_image_digests` | A4 | M6 | — | `export const agentSessionRuntimeBindingImageDigests` (`apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts:195`) | refuses a contradicting live digest copy and leaves an exact copy idempotent (`apps/nanocore/src/storage/nanohost-harness-owner.test.ts:213`) |
+| `agent_session_runtime_binding_image_digests` | A4 | M6 | Server Database Allowlist (`docs/specs/20260703-storage_layout_record_ownership.md:57-71`)<br>SQLite Authority Families (`docs/specs/20261017-retained_format_register.md:184-210`) | `export const agentSessionRuntimeBindingImageDigests` (`apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts:195`) | refuses a contradicting live digest copy and leaves an exact copy idempotent (`apps/nanocore/src/storage/nanohost-harness-owner.test.ts:213`) |
 | `worker_storage_bindings` | A5 | M6 | Association And Lifecycle (`docs/specs/20260910-persistent_worker_volumes.md:99`) | `export const workerStorageBindings` (`apps/nanocore/src/storage/schema/worker-storage-bindings.ts:14`) | creates and reserves one association atomically through the native owner (`apps/nanocore/src/runtime/worker-storage-bindings.test.ts:463`) |
 | `worker_storage_contributors` | A5 | M6 | Association And Lifecycle (`docs/specs/20260910-persistent_worker_volumes.md:99`) | `export const workerStorageContributors` (`apps/nanocore/src/storage/schema/worker-storage-bindings.ts:76`) | preserves an attached shared work slot when the native owner admits its next contributor (`apps/nanocore/src/runtime/worker-storage-bindings.test.ts:524`) |
 | `nanohost_runtime_targets` | A6 | M7 | Connection Generations And Route/Session Credentials (`docs/specs/20261116-nanohost_transport.md:67`) | `export const nanohostRuntimeTargets` (`apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts:4`) | accepts readiness only for an existing exact allocated generation and identity (`apps/nanocore/src/runtime/nanohost-runtime-target.test.ts:96`) |
@@ -70,7 +70,7 @@ The checker prints exactly these four counts as JSON. Counts are observations on
 | `vault_references` | A8 | M7 | Reference Shape (`docs/specs/20260703-vault_secret_injection.md:46`) | `export const vaultReferences` (`apps/nanocore/src/storage/schema/vault-references.ts:15`) | creates a reference through the public owner while Main DML is denied (`apps/nanocore/src/storage/vault-native.test.ts:329`) |
 | `vault_injection_plans` | A8 | M7 | Plan, Receipt, And Use Records (`docs/specs/20260703-vault_secret_injection.md:63`) | `export const vaultInjectionPlans` (`apps/nanocore/src/storage/schema/vault-injection-plans.ts:12`) | commits exactly one overlapping reservation and retains that holder (`apps/nanocore/src/storage/vault-native-writer.test.ts:121`) |
 | `vault_injection_receipts` | A8 | M7 | Plan, Receipt, And Use Records (`docs/specs/20260703-vault_secret_injection.md:63`) | `export const vaultInjectionReceipts` (`apps/nanocore/src/storage/schema/vault-injection-receipts.ts:13`) | settles proven removal to Core and admits exactly one new delegation (`apps/nanocore/src/storage/vault-native-writer.test.ts:182`) |
-| `vault_use_records` | A8 | M7 | Plan, Receipt, And Use Records (`docs/specs/20260703-vault_secret_injection.md:63`) | `export const vaultUseRecords` (`apps/nanocore/src/storage/schema/vault-use-records.ts:20`) | — |
+| `vault_use_records` | A8 | M7 | Plan, Receipt, And Use Records (`docs/specs/20260703-vault_secret_injection.md:63`) | `export const vaultUseRecords` (`apps/nanocore/src/storage/schema/vault-use-records.ts:20`) | creates, reads, and lists non-secret server vault use records (`apps/nanocore/src/vault/vault-use-records.test.ts:63`) |
 | `encrypted_vault_file_store` | A8 | M7 | Records (`docs/specs/20260703-vault_secret_injection.md:40`) | `export interface EncryptedFileVaultEntry` (`apps/nanocore/src/vault/vault-encrypted-file-store.ts:78`) | writes and reads a non-secret entry envelope with owner-only files (`apps/nanocore/src/vault/vault-encrypted-file-store.test.ts:68`) |
 | `openkit_access_tokens` | A8 | M7 | Token format and record (`docs/specs/20260704-remote_auth_credential_bootstrap.md:40`) | `openkit_access_tokens` (`apps/nanocore/drizzle/core/0000_baseline.sql:97`) | stores only a hashed token secret and verifies active server-admin tokens (`apps/nanocore/src/auth/access-token-store.test.ts:280`) |
 | `recurring_schedules_occurrences_expired_ranges` | A2 | M3 | Durable definition (`docs/specs/20260711-scheduler_recurring_event_triggers.md:73`) | `recurring_schedules` (`apps/nanocore/drizzle/core/0000_baseline.sql:157`)<br>`recurring_occurrences` (`apps/nanocore/drizzle/core/0000_baseline.sql:145`)<br>`recurring_expired_ranges` (`apps/nanocore/drizzle/core/0000_baseline.sql:134`) | round-trips a complete fixed-interval schedule with its exact authored identity (`apps/nanocore/src/storage/recurring-records.test.ts:193`)<br>round-trips a complete accepted occurrence with exact request identity, deadline and attempt order (`apps/nanocore/src/storage/recurring-records.test.ts:210`) |
@@ -107,11 +107,10 @@ The checker prints exactly these four counts as JSON. Counts are observations on
 
 ## Orphans
 
-- `orphan-agent_session_runtime_binding_image_digests-spec` (`missing-spec-section`, concept `agent_session_runtime_binding_image_digests`) — agent_session_runtime_binding_image_digests has no located owning spec section in this index.
-- `orphan-vault_use_records-test` (`missing-test`, concept `vault_use_records`) — vault_use_records has no test named in this index.
+None.
 
 ## Verification
 
 Run `node scripts/check-truth-index.mjs` from the repository root. Run its focused test with `node --test tests/check-truth-index.test.mjs`.
 
-The checker validates JSON shape, unique concept identifiers, M1-M9 owner labels, references from findings to concepts, cited path existence, cited line-range bounds, schema symbols in cited lines, specification headings on cited lines, exact test names in cited files, and consistency between the stored counts and the arrays. It does not prove that a cited specification is the accepted semantic owner, and it does not execute the named product tests.
+The checker validates JSON shape, unique concept identifiers, M1-M9 owner labels, references from findings to concepts, cited path existence, cited line-range bounds, schema symbols in cited lines, specification headings on cited lines, exact test names in cited files, and consistency between the stored counts and the arrays. A test entry without an existing file and an integer line range is a schema error. It does not prove that a cited specification is the accepted semantic owner, and it does not execute the named product tests.

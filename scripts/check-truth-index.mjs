@@ -97,13 +97,20 @@ function validateConcept(concept, index, errors) {
     errors.push(`${label}.tests is not an array`);
   } else {
     concept.tests.forEach((testEntry, testIndex) => {
+      const testLabel = `${label}.tests[${testIndex}]`;
       if (
         !isObject(testEntry) ||
         typeof testEntry.name !== 'string' ||
         testEntry.name.length === 0
       ) {
-        errors.push(`${label}.tests[${testIndex}] lacks a test name`);
+        errors.push(`${testLabel} lacks a test name`);
       }
+      if (isObject(testEntry)) validateCitation(testEntry, testLabel, errors);
+    });
+  }
+  if (Array.isArray(concept.additionalSpecs)) {
+    concept.additionalSpecs.forEach((spec, specIndex) => {
+      validateCitation(spec, `${label}.additionalSpecs[${specIndex}]`, errors);
     });
   }
 }
@@ -176,26 +183,37 @@ for (const [conceptIndex, concept] of data.concepts.entries()) {
     }
   }
   for (const [testIndex, testEntry] of concept.tests.entries()) {
-    if (typeof testEntry.path !== 'string' || !existsSync(resolve(repoRoot, testEntry.path)))
+    const testLabel = `concepts[${conceptIndex}].tests[${testIndex}]`;
+    if (typeof testEntry.path !== 'string' || !existsSync(resolve(repoRoot, testEntry.path))) {
+      errors.push(
+        `${testLabel} cites missing path ${typeof testEntry.path === 'string' ? testEntry.path : ''}`
+      );
       continue;
+    }
     const text = readFileSync(resolve(repoRoot, testEntry.path), 'utf8');
     if (!text.includes(testEntry.name)) {
-      errors.push(
-        `concepts[${conceptIndex}].tests[${testIndex}] name is absent from ${testEntry.path}`
-      );
+      errors.push(`${testLabel} name is absent from ${testEntry.path}`);
     }
   }
-  if (
-    concept.spec &&
-    typeof concept.spec.path === 'string' &&
-    existsSync(resolve(repoRoot, concept.spec.path))
-  ) {
+  const headingTargets = [];
+  if (isObject(concept.spec)) headingTargets.push([`concepts[${conceptIndex}].spec`, concept.spec]);
+  if (Array.isArray(concept.additionalSpecs)) {
+    concept.additionalSpecs.forEach((spec, specIndex) => {
+      headingTargets.push([`concepts[${conceptIndex}].additionalSpecs[${specIndex}]`, spec]);
+    });
+  }
+  for (const [label, spec] of headingTargets) {
+    if (
+      !isObject(spec) ||
+      typeof spec.path !== 'string' ||
+      !existsSync(resolve(repoRoot, spec.path))
+    ) {
+      continue;
+    }
     const line =
-      readFileSync(resolve(repoRoot, concept.spec.path), 'utf8').split(/\r?\n/u)[
-        concept.spec.lineStart - 1
-      ] ?? '';
-    if (!line.includes(concept.spec.heading)) {
-      errors.push(`concepts[${conceptIndex}].spec heading is absent from its cited line`);
+      readFileSync(resolve(repoRoot, spec.path), 'utf8').split(/\r?\n/u)[spec.lineStart - 1] ?? '';
+    if (typeof spec.heading !== 'string' || !line.includes(spec.heading)) {
+      errors.push(`${label} heading is absent from its cited line`);
     }
   }
 }

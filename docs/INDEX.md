@@ -49,6 +49,7 @@ and are not listed here.
 - `docs/core/sandbox.md` — This document defines OpenKit sandbox semantics.
 - `docs/core/security.md` — This document coordinates OpenKit security: the trust boundaries, the threat model, the security-specific principles, the finding concepts and the limits…
 - `docs/core/storage.md` — This document records the storage principles and key concepts for OpenKit across two explicit layers of one persistence module: Layer 1 (System State And Work…
+- `docs/core/truth-index.md` — This document is the human-readable projection of `docs/core/truth-index.json`.
 - `docs/core/vault.md` — This document defines OpenKit secret vault semantics.
 - `docs/core/work-model.md` — Owns how OpenKit work appears to users and product surfaces and the Core workflow mechanisms used to coordinate worker-agent work.
 

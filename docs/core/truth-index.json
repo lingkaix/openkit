@@ -760,7 +760,20 @@
       "kind": "durable-object",
       "atomicObject": "A4",
       "ownerModule": "M6",
-      "spec": null,
+      "spec": {
+        "heading": "Server Database Allowlist",
+        "path": "docs/specs/20260703-storage_layout_record_ownership.md",
+        "lineStart": 57,
+        "lineEnd": 71
+      },
+      "additionalSpecs": [
+        {
+          "heading": "SQLite Authority Families",
+          "path": "docs/specs/20261017-retained_format_register.md",
+          "lineStart": 184,
+          "lineEnd": 210
+        }
+      ],
       "schemaTypes": [
         {
           "kind": "typescript-schema",
@@ -1227,7 +1240,14 @@
           "lineEnd": 20
         }
       ],
-      "tests": []
+      "tests": [
+        {
+          "path": "apps/nanocore/src/vault/vault-use-records.test.ts",
+          "lineStart": 63,
+          "lineEnd": 91,
+          "name": "creates, reads, and lists non-secret server vault use records"
+        }
+      ]
     },
     {
       "id": "encrypted_vault_file_store",
@@ -1991,24 +2011,11 @@
       "unresolvedReason": "Root DESIGN.md is accepted and load-bearing, but admitting it to the documentation model requires a type or classification amendment plus validator and generator changes. Those executable files are outside this docs-only lane, so this lane cannot settle the owning classification."
     }
   ],
-  "orphans": [
-    {
-      "id": "orphan-agent_session_runtime_binding_image_digests-spec",
-      "conceptId": "agent_session_runtime_binding_image_digests",
-      "kind": "missing-spec-section",
-      "summary": "agent_session_runtime_binding_image_digests has no located owning spec section in this index."
-    },
-    {
-      "id": "orphan-vault_use_records-test",
-      "conceptId": "vault_use_records",
-      "kind": "missing-test",
-      "summary": "vault_use_records has no test named in this index."
-    }
-  ],
+  "orphans": [],
   "counts": {
     "duplicates": 10,
     "stale": 4,
-    "orphans": 2,
-    "conceptsWithoutTest": 1
+    "orphans": 0,
+    "conceptsWithoutTest": 0
   }
 }
