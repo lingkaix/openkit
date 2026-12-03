@@ -1562,10 +1562,12 @@ async function admitFactoryStockConnection(
   coreDb: ReturnType<typeof openCoreDb>,
   authority: ReturnType<typeof createNanoHostTransportSessionAuthority>,
   physicalConnection: object,
-  targetId: string
+  targetId: string,
+  storage = currentAdmittedTestNanoHostStorage(coreDb)
 ) {
+  if (!storage) throw new Error('Stock transport has no admitted NanoHost owner.');
   const admitted = await admitNativeNanoHostTransportConnection(
-    currentAdmittedTestNanoHostStorage(coreDb)!, authority, {
+    storage, authority, {
       physicalConnection, targetId, transportRevision: String(transportRevision),
       secret: readFileSync(join(coreDb.dataRoot, 'enrollment-A.token'), 'utf8'),
     }
@@ -1577,7 +1579,8 @@ async function admitFactoryStockConnection(
 /** Models the stock Host's loss of Delete, renewed readiness, and exact retained Volume read. */
 function createStockRetirementPeer(
   readCoreDb: () => ReturnType<typeof openCoreDb>,
-  effects: NanoHostSessionEffectRequest[]
+  effects: NanoHostSessionEffectRequest[],
+  selectedStorage?: NonNullable<ReturnType<typeof currentAdmittedTestNanoHostStorage>>
 ) {
   const deletes = new Set<string>();
   const live = new Map<string, { generation: number; close: () => Promise<void>; isOpen: () => boolean }>();
@@ -1602,6 +1605,8 @@ function createStockRetirementPeer(
   /** Opens an authenticated Host connection and sends its first provider observation. */
   async function connect(targetId: string) {
     const coreDb = readCoreDb();
+    const nativeStorage = selectedStorage ?? currentAdmittedTestNanoHostStorage(coreDb);
+    if (!nativeStorage) throw new Error('Stock readiness has no admitted NanoHost owner.');
     await live.get(targetId)?.close();
     const authority = createNanoHostTransportSessionAuthority();
     const receiver = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
@@ -1612,12 +1617,13 @@ function createStockRetirementPeer(
       response.on('error', ready.reject);
       void (async () => {
         const { connectionGeneration, deploymentId } = await admitFactoryStockConnection(
-          coreDb, authority, connection, targetId
+          coreDb, authority, connection, targetId, nativeStorage
         );
         const body: Buffer[] = [];
         for await (const chunk of incoming) body.push(chunk);
-        await receiver.readiness(connection, Buffer.concat(body),
-          admittedReadinessTarget({ targetId, deploymentId, coreDb }));
+        await receiver.readiness(connection, Buffer.concat(body), {
+          targetId, deploymentId, coreDb, nativeStorage,
+        });
         response.end();
         ready.resolve(connectionGeneration);
       })().catch(ready.reject);
@@ -1747,16 +1753,30 @@ function createStockRetirementPeer(
 function factoryStockMaintenance(
   coreDb: ReturnType<typeof openCoreDb>,
   store: FsStore,
-  runtime: ReturnType<typeof createConfiguredWorkerLifecycleRuntime>
+  runtime: ReturnType<typeof createConfiguredWorkerLifecycleRuntime>,
+  owner = currentAdmittedTestNanoHostOwner(coreDb)
 ) {
-  const owner = currentAdmittedTestNanoHostOwner(coreDb);
   if (!owner) throw new Error('Stock maintenance has no admitted NanoHost owner.');
   return {
     store,
     executionBackend: (runtime.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend,
-    admittedNanoHostRecovery: { state: 'ready', value: bindBootNanoHostAttemptRecovery(owner, {
-      coreDb, reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
-    }) } as const,
+    admittedNanoHostRecovery: {
+      state: 'ready',
+      value: bindBootNanoHostAttemptRecovery(
+        owner,
+        { coreDb, reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus },
+        {
+          isTurnExecutionActive: runtime.isTurnExecutionActive,
+          cleanupClaimedBackendSession: runtime.cleanupClaimedBackendSession,
+          restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
+          inspectIdleCleanup: (identity) => runtime.executionReconciler.inspectIdleCleanup(identity),
+          commitPhysicalTransition: (transition, authorize) =>
+            owner.classifyRecovery(transition, authorize ? { authorize } : undefined),
+          commitOrphanAudit: owner.commitOrphanAudit,
+          commitOrphanRetirement: (retirement, audit) => owner.classifyRecovery({ ...retirement, audit }),
+        }
+      ),
+    } as const,
     cleanupBackendSession: runtime.cleanupBackendSession,
     ...(runtime.cleanupPreparation ? { cleanupPreparation: runtime.cleanupPreparation } : {}),
     ...(runtime.releaseRecoveryScopes ? { releaseRecoveryScopes: runtime.releaseRecoveryScopes } : {}),
@@ -10133,14 +10153,15 @@ describe('createConfiguredTurnExecutor', () => {
       expect(fixtureLock).toBeDefined();
       const coreDb = appOptions?.coreDb;
       const runtime = appOptions?.workerLifecycleRuntime;
-      if (!coreDb || !runtime)
-        throw new Error('Boot did not hand off its Core and Worker runtime.');
+      const storage = appOptions?.nanoHostStorage;
+      if (!coreDb || !runtime || storage?.state !== 'ready')
+        throw new Error('Boot did not hand off its admitted Core, Worker runtime, and NanoHost owner.');
       expect(appOptions?.releaseIdentity).toEqual(TEST_WORKER_RELEASE_IDENTITY);
       expect(coreDb.sqlite.readonly).toBe(true);
       expect(coreDb.sqlite.pragma('query_only', { simple: true })).toBe(1);
       const backend = (runtime.turnExecutor as unknown as { backend: WorkerGovernanceBackend })
         .backend;
-      const stock = createStockRetirementPeer(() => coreDb, effects);
+      const stock = createStockRetirementPeer(() => coreDb, effects, storage.value);
       stock.install(peer);
       if (!predecessor.physicalEpoch) throw new Error('Boot fixture lost its enrolled predecessor.');
       await stock.renew(predecessor.targetId, { ...predecessor, physicalEpoch: predecessor.physicalEpoch });
@@ -10225,8 +10246,7 @@ describe('createConfiguredTurnExecutor', () => {
         coreDb,
         { attemptId: mismatch.attemptId, cause: 'execution-failed', now: mismatchClock }
       );
-      const owner = currentAdmittedTestNanoHostOwner(coreDb);
-      if (!owner) throw new Error('Image refusal has no original admitted preparation owner.');
+      const { owner } = storage.value;
       await runNanoHostAttemptRecoveryMaintenance(coreDb, {
         store: mismatchStore,
         executionBackend: backend,
@@ -10275,7 +10295,7 @@ describe('createConfiguredTurnExecutor', () => {
         'image.inspect',
         'sandbox.create',
       ]);
-      const maintenance = factoryStockMaintenance(coreDb, mismatchStore, runtime);
+      const maintenance = factoryStockMaintenance(coreDb, mismatchStore, runtime, owner);
       const preparation = attempts.requireSchedulerExecutionAttempt(coreDb, compatible.attemptId);
       const afterPreparation = new Date(Date.parse(preparation.createdAt) + attempts.EXECUTION_ATTEMPT_BUDGET_MS + 1).toISOString();
       await runSchedulerRecoveryMaintenance(coreDb, { ...maintenance, now: () => afterPreparation });
@@ -19364,6 +19384,7 @@ describe('createConfiguredTurnExecutor', () => {
     const turnId = testEntityId('tu', 'stock_unproved_cleanup_turn');
     let inspectedBeforeInterrupt = false;
     let finalPublication: Promise<void> | undefined;
+    let publishUnprovedStop: () => Promise<void>;
     const native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>> =
       await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () => createInMemoryRuntimeConfigSnapshot({
@@ -19376,11 +19397,9 @@ describe('createConfiguredTurnExecutor', () => {
       }),
       interruptRefusal: async () => {
         inspectedBeforeInterrupt = requests.mock.calls.some(([request]) => request.operation === 'session.inspect');
-        const report = native.executionFor(turnId).reportFinal;
-        if (!report) throw new Error('The interrupted Worker has no admitted original final.');
-        // Worker intake and the refused Harness reply have separate owners. Do not join intake
-        // while the Harness still owes the interrupt reply.
-        finalPublication = report(true);
+        // An unproved stop attempts failed/error, not a proved interruption (worker-shim turn.ts:553–556,680–706).
+        // Do not join Worker intake while the Harness still owes the interrupt reply.
+        finalPublication = publishUnprovedStop();
         void finalPublication.catch(() => undefined);
         return 'cleanup_required';
       },
@@ -19406,6 +19425,10 @@ describe('createConfiguredTurnExecutor', () => {
     });
     await publishFactoryAdmission(store, entry);
     active = await native.admitTurn(entry, { attemptId, agentSessionId, candidateAgentSessionId: agentSessionId });
+    const { reportFinal } = native.executionFor(turnId);
+    if (!reportFinal) throw new Error('The admitted Worker has no original final publisher.');
+    native.peerFaults.failedFinal = true;
+    publishUnprovedStop = () => reportFinal(false);
     native.peerFaults.closeRefusal = 'cleanup_required';
     const requests = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
     onTestFinished(() => requests.mockRestore());
@@ -31432,10 +31455,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       if (request.kind !== 'bridge.close') return outsideEffect(request);
       bridgeRequest = request;
       bridgeRef = originalRef(currentDb, request);
-      expectedDeleteRequest = createNanoHostEffectRequest(anchor, attemptId, 'sandbox.delete', {
-        attemptId,
-        sandboxId: request.input.sandboxId,
-      });
+      // Core hashes the ordinary Sandbox ID, not the provider address in bridge carriage.
+      expectedDeleteRequest = createNanoHostEffectRequest(
+        anchor, attemptId, 'sandbox.delete', nanoHostEffectIdentity.nanoHostCleanupEffectInput(anchor, attemptId)
+      );
       // Normal Sandbox Drain And End requires durable exclusion before bridge contact.
       expect(
         readAdmittedTestNanoHost(currentDb, (sqlite) => sqlite
