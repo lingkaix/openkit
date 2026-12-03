@@ -4761,6 +4761,18 @@ export function reserveCoreIdleCleanupInDb(
     read: (query) => ({ state: 'ready', value: query(native) }),
   });
   const originalDrain = refusal ? nativeRead.readResident(input.sandboxBindingRef) : undefined;
+  // An unproved interrupt retains its Native slot. Only the exact submitted Turn under the
+  // applied original Epoch fence may keep that historical slot through covering retirement.
+  const fencedLease =
+    fencedPredecessor &&
+    attempt.phase === 'closing' &&
+    attempt.deadline !== null &&
+    attempt.fenceRef ===
+      readAppliedOriginalEpochFenceRef(db, native, target, anchor.originPhysicalEpoch)
+      ? readRetainedNanoHostSubmission(db, attempt.attemptId)?.lease
+      : null;
+  const fencedActive =
+    fencedLease && verifyNanoHostCleanupSubmitPlacement(db, native, fencedLease, anchor);
   if (
     !resident ||
     (cleanup && resident.drain !== 'draining') ||
@@ -4769,15 +4781,29 @@ export function reserveCoreIdleCleanupInDb(
     (!refusal &&
       // The qualified predecessor cannot produce another effect. Its unknown outcome stays unknown.
       native
-        .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ?
-        AND (h.schema_version <> 1 OR h.active_turn_count <> 0
+        .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = @sandboxId
+        AND (h.schema_version <> 1 OR h.active_turn_count <> (
+            SELECT count(*) FROM agent_session_runtime_bindings b
+            WHERE b.harness_instance_id=h.harness_instance_id AND @fencedActive=1
+              AND b.agent_session_id=@agentSession AND b.current_turn_id=@turnId
+              AND b.current_attempt_id=@attemptId)
           OR (h.operation_state NOT IN ('idle', 'settled')
-            AND NOT (? = 1 AND h.operation_state = 'unknown'))
+            AND NOT (@fencedPredecessor = 1 AND h.operation_state = 'unknown'))
           OR EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
             WHERE b.harness_instance_id = h.harness_instance_id
-            AND (b.schema_version <> 1 OR b.current_turn_id IS NOT NULL
-              OR b.current_attempt_id IS NOT NULL))) LIMIT 1`)
-        .get(resident.id, fencedPredecessor ? 1 : 0))
+            AND (b.schema_version <> 1 OR ((b.current_turn_id IS NOT NULL
+              OR b.current_attempt_id IS NOT NULL) AND NOT (
+                @fencedActive=1 AND b.agent_session_id=@agentSession
+                AND b.current_turn_id IS @turnId AND b.current_attempt_id IS @attemptId
+              ))))) LIMIT 1`)
+        .get({
+          sandboxId: resident.id,
+          fencedActive: fencedActive ? 1 : 0,
+          fencedPredecessor: fencedPredecessor ? 1 : 0,
+          agentSession: anchor.agentSessionId,
+          turnId: attempt.turnId,
+          attemptId: attempt.attemptId,
+        }))
   )
     throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
 

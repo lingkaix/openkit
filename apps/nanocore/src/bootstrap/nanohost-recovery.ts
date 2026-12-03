@@ -25,6 +25,7 @@ import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-rec
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from '../runtime/worker-governance-backend.js';
 import { endWorkerTurnMaterialization } from '../runtime/worker-governance-turn-executor.js';
+import { hasAbandonedWorkspaceCapture } from '../runtime/workspace-reconciliation-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
 import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
@@ -42,7 +43,6 @@ import {
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
-import { readProvedNanoHostPredecessorEpoch } from '../storage/nanohost-epoch-invalidation-native.js';
 import {
   hasExclusiveNanoHostCleanupOnly,
   type NanoHostCleanupOccurrence,
@@ -377,16 +377,14 @@ export async function cleanupNanoHostPreparation(
     const applied = providerImport
       ? { state: 'ready' as const, value: providerImport.fenceRef }
       : owner.readWorkerCompletion((sqlite) =>
-          initial.target.physicalEpoch !== initial.session.originPhysicalEpoch &&
-          hasAppliedOriginalEpochFence(
-            coreDb,
-            sqlite,
-            initial.target,
-            initial.session.originPhysicalEpoch
-          )
-            ? readProvedNanoHostPredecessorEpoch(sqlite, initial.target.targetId)?.receipt.intent
-                .requestId
-            : undefined
+          initial.target.physicalEpoch === initial.session.originPhysicalEpoch
+            ? null
+            : readAppliedOriginalEpochFenceRef(
+                coreDb,
+                sqlite,
+                initial.target,
+                initial.session.originPhysicalEpoch
+              )
         );
     if (applied.state !== 'ready' || !applied.value || !authorize())
       throw new ControlProductPreconditionError();
@@ -729,6 +727,8 @@ export function bindBootNanoHostAttemptRecovery(
           return hold;
       } else {
         const applied = owner.readWorkerCompletion((sqlite) => {
+          const current = readNanoHostRecoveryLease(sqlite, lease);
+          const occurrence = proof.cleanupOccurrence;
           if (
             !isDeepStrictEqual(
               getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId),
@@ -736,7 +736,16 @@ export function bindBootNanoHostAttemptRecovery(
             ) ||
             !target.ready ||
             !target.freshEmpty ||
-            !target.predecessorFenced
+            !target.predecessorFenced ||
+            !isDeepStrictEqual(current.session, session) ||
+            !isDeepStrictEqual(current.proof, proof) ||
+            !verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, session) ||
+            (occurrence &&
+              (occurrence.targetId !== target.targetId ||
+                occurrence.identityId !== target.identityId ||
+                occurrence.deploymentId !== target.deploymentId ||
+                occurrence.physicalEpoch !== session.originPhysicalEpoch ||
+                occurrence.connectionGeneration >= target.connectionGeneration))
           )
             return null;
           return readAppliedOriginalEpochFenceRef(
@@ -750,7 +759,7 @@ export function bindBootNanoHostAttemptRecovery(
         earlyFence = applied.value;
       }
 
-      const inspectClose = () => {
+      const inspectAcceptedCleanup = () => {
         const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, session.workspaceId);
         try {
           const read = owner.readWorkerCompletion((sqlite) => {
@@ -764,36 +773,51 @@ export function bindBootNanoHostAttemptRecovery(
                 'settled'
             )
               return null;
-            return readNanoHostRecoveredHarnessClose(
-              coreDb,
-              { sqlite },
-              workspace,
-              lease,
-              target,
-              proof.cleanupUnknownAt
-            );
+            return {
+              close: readNanoHostRecoveredHarnessClose(
+                coreDb,
+                { sqlite },
+                workspace,
+                lease,
+                target,
+                proof.cleanupUnknownAt
+              ),
+              abandoned: later && hasAbandonedWorkspaceCapture(workspace, session),
+            };
           });
           return read.state === 'ready' ? read.value : null;
         } finally {
           workspace.sqlite.close();
         }
       };
-      const close = proof.cleanupOccurrence ? null : inspectClose();
-      if (!proof.cleanupOccurrence && !close) return hold;
-      if (close?.absence && earlyFence && !lease.attempt.fenceRef) {
+      const acceptedCleanup = proof.cleanupOccurrence ? null : inspectAcceptedCleanup();
+      const close = acceptedCleanup?.close;
+      const abandoned = acceptedCleanup?.abandoned === true && !close;
+      // An abandoned capture grants teardown, not successful collection or logical release.
+      if (!proof.cleanupOccurrence && !close && !abandoned) return hold;
+      const absenceFence = !close || close.absence ? earlyFence : undefined;
+      if ((!close || close.absence) && !absenceFence) return hold;
+      if (
+        absenceFence &&
+        lease.attempt.phase === 'closing' &&
+        lease.attempt.fenceRef &&
+        lease.attempt.fenceRef !== absenceFence
+      )
+        return hold;
+      if (absenceFence && lease.attempt.phase === 'closing' && !lease.attempt.fenceRef) {
         const observed = await acceptSchedulerExecutionObservation(coreDb, {
           ...schedulerExecutionCorrelation(lease.attempt),
           disposition: lease.attempt.disposition,
           execution: 'terminal',
-          fenceRef: earlyFence,
+          fenceRef: absenceFence,
           outcomeRef: null,
         });
-        if (observed?.phase !== 'closing' || observed.fenceRef !== earlyFence) return hold;
+        if (observed?.phase !== 'closing' || observed.fenceRef !== absenceFence) return hold;
         const pinned = readRetainedNanoHostSubmission(coreDb, lease.grant.attemptId)?.lease;
         if (
           !pinned ||
           !isDeepStrictEqual(pinned.grant, lease.grant) ||
-          pinned.attempt.fenceRef !== earlyFence
+          pinned.attempt.fenceRef !== absenceFence
         )
           return hold;
         lease = pinned;
@@ -824,7 +848,7 @@ export function bindBootNanoHostAttemptRecovery(
         if (
           read.state !== 'ready' ||
           !read.value ||
-          (close && !isDeepStrictEqual(close, inspectClose()))
+          (acceptedCleanup && !isDeepStrictEqual(acceptedCleanup, inspectAcceptedCleanup()))
         )
           throw new ControlProductPreconditionError();
       };
@@ -838,7 +862,7 @@ export function bindBootNanoHostAttemptRecovery(
               admit: () => {
                 throw new ControlProductPreconditionError();
               },
-              ...(close ? { retainFencedSandbox: true } : {}),
+              ...(lease.attempt.phase === 'closing' ? { retainFencedSandbox: true } : {}),
             });
       if (
         result &&
@@ -860,7 +884,7 @@ export function bindBootNanoHostAttemptRecovery(
             : result!,
           observedAt: now(),
         },
-        close ? () => !cleanupOwners.isTurnExecutionActive(lease.grant.turnId) : undefined
+        () => !cleanupOwners.isTurnExecutionActive(lease.grant.turnId)
       );
       if (settled.state !== 'ready' || !lease.attempt.fenceRef) return settled;
       const original = owner.readWorkerCompletion((sqlite) =>

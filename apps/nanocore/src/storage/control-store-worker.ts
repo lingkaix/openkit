@@ -163,6 +163,7 @@ import {
   WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
 import { WorkspaceCollectionError } from '../runtime/workspace-collect-wire.js';
+import { hasAbandonedWorkspaceCapture } from '../runtime/workspace-reconciliation-records.js';
 import {
   PreservedWorkspaceCaptureRefusal,
   type RawWorkspaceCapture,
@@ -347,6 +348,7 @@ import {
   inspectCoreNanoHostOrphanAudit,
   isRetiredOriginalAgentSessionBinding,
   observeAcceptedNanoHostFinalInDb,
+  readAppliedOriginalEpochFenceRef,
   readNanoHostFinalCloseDecision,
   refuseOrdinaryLinkedBackendFinish,
   releaseCoreNanoHostTerminalInDb,
@@ -2483,6 +2485,48 @@ function applyNanoHostOwnerMutation(
               ? typeof bindingId === 'string' &&
                 isRetiredOriginalAgentSessionBinding(core, sqlite, lease.attempt, bindingId)
               : !getWorkerStorageBindingForSandbox({ sqlite }, session);
+            if (
+              classification.kind === 'transition' &&
+              classification.cleanupResult?.kind === 'fenced-absence' &&
+              lease.attempt.phase === 'closing'
+            ) {
+              // The applied fence is not the detach. The Native writer must see both before
+              // publishing cleanup, including when no cleanup occurrence was reserved.
+              const fence = readAppliedOriginalEpochFenceRef(
+                core,
+                sqlite,
+                classification.target,
+                session.originPhysicalEpoch
+              );
+              const originalBindingId = sqlite
+                .prepare(
+                  'SELECT agent_session_runtime_binding_id FROM agent_session_runtime_bindings WHERE agent_session_id=?'
+                )
+                .pluck()
+                .get(session.agentSessionId);
+              if (
+                !fence ||
+                fence !== lease.attempt.fenceRef ||
+                typeof originalBindingId !== 'string' ||
+                !isRetiredOriginalAgentSessionBinding(
+                  core,
+                  sqlite,
+                  lease.attempt,
+                  originalBindingId
+                ) ||
+                (!proof.cleanupOccurrence &&
+                  (!workspace ||
+                    !hasAbandonedWorkspaceCapture(workspace, session) ||
+                    !withCurrentPeerRead(
+                      owner.path,
+                      owner.identity,
+                      (native) =>
+                        inspectAcceptedNanoHostFinalInDb(core, native, lease.attempt.attemptId)
+                          .state === 'settled'
+                    )))
+              )
+                throw new ControlProductPreconditionError();
+            }
             const value = applyNanoHostRecoveryMutation(
               sqlite,
               { ...classification, ...expected },
