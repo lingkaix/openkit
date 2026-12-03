@@ -99,8 +99,8 @@ function readRetainedTargetState(raw: string | null | undefined) {
   return state;
 }
 
-/** A retired transport generation is physical fence proof only with distinct fresh-Epoch readiness. */
-export function readProvedNanoHostPredecessorEpoch(sqlite: Database.Database, targetId: string) {
+/** Joins the latest applied connection fence to the exact acknowledged ready target. */
+export function readNanoHostReadyEpochFence(sqlite: Database.Database, targetId: string) {
   const row = readTarget(sqlite, targetId);
   const fence = readEpochFence(row?.epochFence);
   const successor = fence?.lastTransition?.result;
@@ -120,13 +120,18 @@ export function readProvedNanoHostPredecessorEpoch(sqlite: Database.Database, ta
     row.generation !== successor.connectionGeneration ||
     row.physicalEpoch !== successor.physicalEpoch ||
     !isNanoHostPhysicalEpoch(row.physicalEpoch) ||
-    row.physicalEpoch === fence.placement.physicalEpoch ||
     fence.placement.deploymentId !== row.deploymentId ||
     fence.placement.runtimeTargetId !== row.targetId ||
     Number(fence.placement.generation) >= row.generation
   )
     return null;
   return { successor, predecessor: fence.placement, receipt: fence.receipt };
+}
+
+/** Proves physical absence only when the acknowledged successor is in a distinct physical Epoch. */
+export function readProvedNanoHostPredecessorEpoch(sqlite: Database.Database, targetId: string) {
+  const fence = readNanoHostReadyEpochFence(sqlite, targetId);
+  return fence && fence.successor.physicalEpoch !== fence.predecessor.physicalEpoch ? fence : null;
 }
 
 function readEpochFence(raw: string | null | undefined) {
