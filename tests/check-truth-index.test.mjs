@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+
+const repoRoot = resolve(import.meta.dirname, '..');
+const script = resolve(repoRoot, 'scripts/check-truth-index.mjs');
+
+function runChecker(args) {
+  return spawnSync(process.execPath, [script, ...args], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+}
+
+test('green: the repository truth index validates and prints its owned counts', () => {
+  const result = runChecker([]);
+  assert.equal(result.status, 0, result.stderr);
+  const counts = JSON.parse(result.stdout);
+  assert.deepEqual(Object.keys(counts), ['duplicates', 'stale', 'orphans', 'conceptsWithoutTest']);
+  assert.ok(Object.values(counts).every((value) => Number.isInteger(value) && value >= 0));
+});
+
+test('red: a broken fixture with a missing cited path exits 1', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'truth-index-'));
+  const fixture = join(directory, 'broken.json');
+  writeFileSync(
+    fixture,
+    `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        index: 'truth-source-index/v1',
+        concepts: [
+          {
+            id: 'broken',
+            name: 'broken',
+            kind: 'durable-object',
+            atomicObject: 'A1',
+            ownerModule: 'M1',
+            spec: null,
+            schemaTypes: [
+              {
+                kind: 'sql-ddl',
+                symbol: 'missing_table',
+                path: 'missing/file.sql',
+                lineStart: 1,
+                lineEnd: 1,
+              },
+            ],
+            tests: [],
+          },
+        ],
+        duplicates: [],
+        stale: [],
+        orphans: [
+          {
+            id: 'orphan-broken-test',
+            conceptId: 'broken',
+            kind: 'missing-test',
+            summary: 'broken has no test.',
+          },
+        ],
+        counts: { duplicates: 0, stale: 0, orphans: 1, conceptsWithoutTest: 1 },
+      },
+      null,
+      2
+    )}\n`
+  );
+  const result = runChecker([fixture]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing\/file\.sql/u);
+});

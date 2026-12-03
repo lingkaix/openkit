@@ -1,0 +1,1873 @@
+{
+  "schemaVersion": 1,
+  "index": "truth-source-index/v1",
+  "sourceHead": "8b7ddaee4",
+  "ownerModuleBasis": "M1-M9 convergence target labels from the v0.2.0 convergence proposal; these labels are not yet present as physical module directories.",
+  "concepts": [
+    {
+      "id": "workspace_registry",
+      "name": "workspace_registry",
+      "kind": "durable-object",
+      "atomicObject": "A1",
+      "ownerModule": "M2",
+      "spec": {
+        "heading": "Workspace Lifecycle",
+        "path": "docs/specs/20260715-multi_user_workspace_system.md",
+        "lineStart": 89,
+        "lineEnd": 89
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workspaceRegistry",
+          "path": "apps/nanocore/src/storage/schema/workspace-membership.ts",
+          "lineStart": 29,
+          "lineEnd": 29
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/workspace-sharing.test.ts",
+          "lineStart": 683,
+          "lineEnd": 683,
+          "name": "transfers ownership to an active member without changing either membership revision or removing the former owner"
+        }
+      ]
+    },
+    {
+      "id": "control_workspaces",
+      "name": "control_workspaces",
+      "kind": "durable-object",
+      "atomicObject": "A1",
+      "ownerModule": "M2",
+      "spec": {
+        "heading": "Control Store Per Scope",
+        "path": "docs/specs/20261019-durable_execution_and_control_store.md",
+        "lineStart": 36,
+        "lineEnd": 36
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const controlWorkspaces",
+          "path": "apps/nanocore/src/storage/schema/work-product.ts",
+          "lineStart": 23,
+          "lineEnd": 23
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/lib/store-persistence-scope.test.ts",
+          "lineStart": 55,
+          "lineEnd": 55,
+          "name": "persists one owner-independent workspace tree without a user storage scope"
+        }
+      ]
+    },
+    {
+      "id": "workspace_deletion_request_json",
+      "name": "Workspace deletion request JSON",
+      "kind": "durable-object",
+      "atomicObject": "A1",
+      "ownerModule": "M2",
+      "spec": {
+        "heading": "Governed Deletion",
+        "path": "docs/specs/20260715-multi_user_workspace_system.md",
+        "lineStart": 111,
+        "lineEnd": 111
+      },
+      "schemaTypes": [
+        {
+          "kind": "file-format-schema",
+          "symbol": "WorkspaceDeletionRequestRecordSchema",
+          "path": "apps/nanocore/src/workspace-deletion-request.ts",
+          "lineStart": 47,
+          "lineEnd": 47
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/control-store-workspace-deletion.test.ts",
+          "lineStart": 374,
+          "lineEnd": 374,
+          "name": "commits both original transitions with a query-only Main Core and retains the exact complete tuple after cold reopen"
+        }
+      ]
+    },
+    {
+      "id": "workspace_capture_records",
+      "name": "workspace_capture_records",
+      "kind": "durable-object",
+      "atomicObject": "A1",
+      "ownerModule": "M2",
+      "spec": {
+        "heading": "Scoped Freeze And Blockers",
+        "path": "docs/specs/20260704-workspace_backup_export_import.md",
+        "lineStart": 159,
+        "lineEnd": 159
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workspaceCaptureRecords",
+          "path": "apps/nanocore/src/storage/schema/workspace-capture-protection.ts",
+          "lineStart": 5,
+          "lineEnd": 5
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/workspace-capture-protection.test.ts",
+          "lineStart": 83,
+          "lineEnd": 83,
+          "name": "same active identity/scope retries return the unchanged row"
+        }
+      ]
+    },
+    {
+      "id": "workspace_quarantine_records",
+      "name": "workspace_quarantine_records",
+      "kind": "durable-object",
+      "atomicObject": "A1",
+      "ownerModule": "M2",
+      "spec": {
+        "heading": "Failure And Recovery",
+        "path": "docs/specs/20260715-multi_user_workspace_system.md",
+        "lineStart": 195,
+        "lineEnd": 195
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workspaceQuarantineRecords",
+          "path": "apps/nanocore/src/storage/schema/workspace-quarantine-records.ts",
+          "lineStart": 5,
+          "lineEnd": 5
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/workspace-quarantine-records.test.ts",
+          "lineStart": 17,
+          "lineEnd": 17,
+          "name": "writes v1 and normalizes retained quarantine annotations without rewriting bytes"
+        }
+      ]
+    },
+    {
+      "id": "workspace_reconciliation_records",
+      "name": "workspace_reconciliation_records",
+      "kind": "durable-object",
+      "atomicObject": "A1",
+      "ownerModule": "M2",
+      "spec": {
+        "heading": "Failure And Recovery",
+        "path": "docs/specs/20260715-multi_user_workspace_system.md",
+        "lineStart": 195,
+        "lineEnd": 195
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workspaceReconciliationRecords",
+          "path": "apps/nanocore/src/storage/schema/workspace-reconciliation-records.ts",
+          "lineStart": 5,
+          "lineEnd": 5
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/workspace-reconciliation-records.test.ts",
+          "lineStart": 375,
+          "lineEnd": 375,
+          "name": "records durable reconciliation state transitions"
+        }
+      ]
+    },
+    {
+      "id": "workspace_members",
+      "name": "workspace_members",
+      "kind": "durable-object",
+      "atomicObject": "A1",
+      "ownerModule": "M2",
+      "spec": {
+        "heading": "Workspace Membership",
+        "path": "docs/specs/20260715-multi_user_workspace_system.md",
+        "lineStart": 64,
+        "lineEnd": 64
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workspaceMembers",
+          "path": "apps/nanocore/src/storage/schema/workspace-membership.ts",
+          "lineStart": 151,
+          "lineEnd": 151
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/workspace-sharing.test.ts",
+          "lineStart": 596,
+          "lineEnd": 596,
+          "name": "removes and leaves equal memberships with owner and revision safeguards"
+        }
+      ]
+    },
+    {
+      "id": "workspace_invitations",
+      "name": "workspace_invitations",
+      "kind": "durable-object",
+      "atomicObject": "A1",
+      "ownerModule": "M2",
+      "spec": {
+        "heading": "Workspace Membership",
+        "path": "docs/specs/20260715-multi_user_workspace_system.md",
+        "lineStart": 64,
+        "lineEnd": 64
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workspaceInvitations",
+          "path": "apps/nanocore/src/storage/schema/workspace-membership.ts",
+          "lineStart": 63,
+          "lineEnd": 63
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/workspace-sharing.test.ts",
+          "lineStart": 200,
+          "lineEnd": 200,
+          "name": "creates fixed-expiry invitations and atomically revokes an earlier pending invitation"
+        }
+      ]
+    },
+    {
+      "id": "control_turns",
+      "name": "control_turns",
+      "kind": "durable-object",
+      "atomicObject": "A2",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "Turn",
+        "path": "docs/core/core-concepts.md",
+        "lineStart": 93,
+        "lineEnd": 93
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const controlTurns",
+          "path": "apps/nanocore/src/storage/schema/work-product.ts",
+          "lineStart": 65,
+          "lineEnd": 65
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/control-store-terminal.test.ts",
+          "lineStart": 751,
+          "lineEnd": 751,
+          "name": "commits the actual Workspace journal terminal, Task/Goal, evidence, reap and original receipt together without releasing physical exclusion"
+        }
+      ]
+    },
+    {
+      "id": "control_threads",
+      "name": "control_threads",
+      "kind": "durable-object",
+      "atomicObject": "A2",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "Thread",
+        "path": "docs/core/core-concepts.md",
+        "lineStart": 73,
+        "lineEnd": 73
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const controlThreads",
+          "path": "apps/nanocore/src/storage/schema/work-product.ts",
+          "lineStart": 29,
+          "lineEnd": 29
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/lib/store-native-products.test.ts",
+          "lineStart": 164,
+          "lineEnd": 164,
+          "name": "acknowledges independent concurrent shared Thread creations without losing parent metadata"
+        }
+      ]
+    },
+    {
+      "id": "control_agent_sessions",
+      "name": "control_agent_sessions",
+      "kind": "durable-object",
+      "atomicObject": "A2",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "Definition And Exclusions",
+        "path": "docs/core/agent-session.md",
+        "lineStart": 18,
+        "lineEnd": 18
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const controlAgentSessions",
+          "path": "apps/nanocore/src/storage/schema/work-product.ts",
+          "lineStart": 41,
+          "lineEnd": 41
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/native-agent-session-lineage.test.ts",
+          "lineStart": 262,
+          "lineEnd": 262,
+          "name": "retains a settled historical Turn reference to its closed AgentSession without reopening it"
+        }
+      ]
+    },
+    {
+      "id": "worker_turn_checkpoints",
+      "name": "worker_turn_checkpoints",
+      "kind": "durable-object",
+      "atomicObject": "A2",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "Runtime Checkpoint",
+        "path": "docs/specs/20260531-worker_turn_reliability_envelope.md",
+        "lineStart": 288,
+        "lineEnd": 288
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workerTurnCheckpoints",
+          "path": "apps/nanocore/src/storage/schema/worker-turn-checkpoints.ts",
+          "lineStart": 9,
+          "lineEnd": 9
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/worker-checkpoints.test.ts",
+          "lineStart": 41,
+          "lineEnd": 41,
+          "name": "owns exactly the accepted worker checkpoint stages"
+        }
+      ]
+    },
+    {
+      "id": "pending_requests",
+      "name": "pending_requests",
+      "kind": "durable-object",
+      "atomicObject": "A2",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "The Record",
+        "path": "docs/specs/20260930-pending_requests.md",
+        "lineStart": 34,
+        "lineEnd": 34
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "pending_requests",
+          "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
+          "lineStart": 311,
+          "lineEnd": 311
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/pending-requests.test.ts",
+          "lineStart": 625,
+          "lineEnd": 625,
+          "name": "refuses an unknown request version before JSON, direct mutation or bulk delivery effects"
+        }
+      ]
+    },
+    {
+      "id": "task_turn_terminal_facts",
+      "name": "task_turn_terminal_facts",
+      "kind": "durable-object",
+      "atomicObject": "A2",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "Completion Disposition",
+        "path": "docs/specs/20261002-goal.md",
+        "lineStart": 155,
+        "lineEnd": 155
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "task_turn_terminal_facts",
+          "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
+          "lineStart": 463,
+          "lineEnd": 463
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/task-terminal-fact.test.ts",
+          "lineStart": 70,
+          "lineEnd": 70,
+          "name": "writes v1 and recovers the result while preserving descriptive fact bytes"
+        }
+      ]
+    },
+    {
+      "id": "server_work_intents",
+      "name": "server_work_intents",
+      "kind": "durable-object",
+      "atomicObject": "A2",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "Server Work Publication And Kernel Repair Evidence",
+        "path": "docs/specs/20260703-audit_usage_evidence_records.md",
+        "lineStart": 112,
+        "lineEnd": 112
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "server_work_intents",
+          "path": "apps/nanocore/drizzle/services/server-work/0000_baseline.sql",
+          "lineStart": 174,
+          "lineEnd": 174
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/kernel-server-work-receipts.test.ts",
+          "lineStart": 24,
+          "lineEnd": 24,
+          "name": "commits the exact original Server decision and Audit and inspects a lost reply"
+        }
+      ]
+    },
+    {
+      "id": "scheduler_admission_entries",
+      "name": "scheduler_admission_entries",
+      "kind": "durable-object",
+      "atomicObject": "A3",
+      "ownerModule": "M4",
+      "spec": {
+        "heading": "Retained Admission And Attempt",
+        "path": "docs/specs/20260703-durable_scheduler_design.md",
+        "lineStart": 58,
+        "lineEnd": 58
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const schedulerAdmissionEntries",
+          "path": "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",
+          "lineStart": 12,
+          "lineEnd": 12
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/scheduler-records.test.ts",
+          "lineStart": 363,
+          "lineEnd": 363,
+          "name": "persists admission queue entries in committed FIFO order without priority policy"
+        }
+      ]
+    },
+    {
+      "id": "scheduler_execution_attempts",
+      "name": "scheduler_execution_attempts",
+      "kind": "durable-object",
+      "atomicObject": "A3",
+      "ownerModule": "M4",
+      "spec": {
+        "heading": "Retained Admission And Attempt",
+        "path": "docs/specs/20260703-durable_scheduler_design.md",
+        "lineStart": 58,
+        "lineEnd": 58
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const schedulerExecutionAttempts",
+          "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+          "lineStart": 21,
+          "lineEnd": 21
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/execution-attempt-native.test.ts",
+          "lineStart": 146,
+          "lineEnd": 146,
+          "name": "owns the accepted execution attempt lifecycle while the Main Core handle is read only"
+        }
+      ]
+    },
+    {
+      "id": "worker_backend_sessions",
+      "name": "worker_backend_sessions",
+      "kind": "durable-object",
+      "atomicObject": "A3",
+      "ownerModule": "M4",
+      "spec": {
+        "heading": "Sandbox And Session Lifecycle",
+        "path": "docs/specs/20260802-nanohost_runtime_and_transport.md",
+        "lineStart": 113,
+        "lineEnd": 113
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workerBackendSessions",
+          "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+          "lineStart": 22,
+          "lineEnd": 22
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/worker-backend-sessions.test.ts",
+          "lineStart": 373,
+          "lineEnd": 373,
+          "name": "persists v1 package-scoped identity before materialization and accepts exact replay"
+        }
+      ]
+    },
+    {
+      "id": "worker_control_records",
+      "name": "worker_control_records",
+      "kind": "durable-object",
+      "atomicObject": "A3",
+      "ownerModule": "M4",
+      "spec": {
+        "heading": "Durable Worker-Control State",
+        "path": "docs/specs/20260703-worker_control_protocol.md",
+        "lineStart": 223,
+        "lineEnd": 223
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "worker_control_records",
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 168,
+          "lineEnd": 168
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/worker-control-records.test.ts",
+          "lineStart": 368,
+          "lineEnd": 368,
+          "name": "writes v1 control records and retains cause diagnostics online and after database reopen"
+        }
+      ]
+    },
+    {
+      "id": "worker_control_rejected_evidence",
+      "name": "worker_control_rejected_evidence",
+      "kind": "durable-object",
+      "atomicObject": "A3",
+      "ownerModule": "M4",
+      "spec": {
+        "heading": "Durable Worker-Control State",
+        "path": "docs/specs/20260703-worker_control_protocol.md",
+        "lineStart": 223,
+        "lineEnd": 223
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "worker_control_rejected_evidence",
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 183,
+          "lineEnd": 183
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/control-store-worker-client.test.ts",
+          "lineStart": 1587,
+          "lineEnd": 1587,
+          "name": "places rejected Worker evidence only on the admitted Native owner and holds retired openings"
+        }
+      ]
+    },
+    {
+      "id": "worker_control_sequence_fingerprints",
+      "name": "worker_control_sequence_fingerprints",
+      "kind": "durable-object",
+      "atomicObject": "A3",
+      "ownerModule": "M4",
+      "spec": {
+        "heading": "Durable Worker-Control State",
+        "path": "docs/specs/20260703-worker_control_protocol.md",
+        "lineStart": 223,
+        "lineEnd": 223
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "worker_control_sequence_fingerprints",
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 199,
+          "lineEnd": 199
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/worker-control-sequences.test.ts",
+          "lineStart": 54,
+          "lineEnd": 54,
+          "name": "replays equivalent historical JSON after restart without rewriting its recorded text"
+        }
+      ]
+    },
+    {
+      "id": "worker_image_settlements",
+      "name": "worker_image_settlements",
+      "kind": "durable-object",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Durable Image Settlement",
+        "path": "docs/specs/20260910-persistent_worker_volumes.md",
+        "lineStart": 218,
+        "lineEnd": 218
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workerImageSettlements",
+          "path": "apps/nanocore/src/storage/schema/worker-image-settlements.ts",
+          "lineStart": 5,
+          "lineEnd": 5
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/worker-image-settlements.test.ts",
+          "lineStart": 170,
+          "lineEnd": 170,
+          "name": "writes v1 and reopens annotated environment bytes without rewriting them"
+        }
+      ]
+    },
+    {
+      "id": "sandbox_runtime_records",
+      "name": "sandbox_runtime_records",
+      "kind": "durable-object",
+      "atomicObject": "A4",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "Sandbox Incarnation Map",
+        "path": "docs/specs/20260802-nanohost_runtime_and_transport.md",
+        "lineStart": 115,
+        "lineEnd": 115
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const sandboxRuntimeRecords",
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 13,
+          "lineEnd": 13
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
+          "lineStart": 1906,
+          "lineEnd": 1906,
+          "name": "refuses Sandbox publication when the pre-effect physical Epoch is no longer current"
+        }
+      ]
+    },
+    {
+      "id": "harness_instance_records",
+      "name": "harness_instance_records",
+      "kind": "durable-object",
+      "atomicObject": "A4",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "Sandbox Incarnation Map",
+        "path": "docs/specs/20260802-nanohost_runtime_and_transport.md",
+        "lineStart": 115,
+        "lineEnd": 115
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const harnessInstanceRecords",
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 61,
+          "lineEnd": 61
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
+          "lineStart": 491,
+          "lineEnd": 491,
+          "name": "publishes the complete Harness lifecycle through the native owner while Main is query-only"
+        }
+      ]
+    },
+    {
+      "id": "agent_session_runtime_bindings",
+      "name": "agent_session_runtime_bindings",
+      "kind": "durable-object",
+      "atomicObject": "A4",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "Sandbox Incarnation Map",
+        "path": "docs/specs/20260802-nanohost_runtime_and_transport.md",
+        "lineStart": 115,
+        "lineEnd": 115
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const agentSessionRuntimeBindings",
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 129,
+          "lineEnd": 129
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
+          "lineStart": 2526,
+          "lineEnd": 2526,
+          "name": "removes only the closed AgentSession binding and decrements open_session_count"
+        }
+      ]
+    },
+    {
+      "id": "agent_session_runtime_binding_image_digests",
+      "name": "agent_session_runtime_binding_image_digests",
+      "kind": "durable-object",
+      "atomicObject": "A4",
+      "ownerModule": "M6",
+      "spec": null,
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const agentSessionRuntimeBindingImageDigests",
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 195,
+          "lineEnd": 195
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/nanohost-harness-owner.test.ts",
+          "lineStart": 213,
+          "lineEnd": 213,
+          "name": "refuses a contradicting live digest copy and leaves an exact copy idempotent"
+        }
+      ]
+    },
+    {
+      "id": "worker_storage_bindings",
+      "name": "worker_storage_bindings",
+      "kind": "durable-object",
+      "atomicObject": "A5",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "Association And Lifecycle",
+        "path": "docs/specs/20260910-persistent_worker_volumes.md",
+        "lineStart": 99,
+        "lineEnd": 99
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workerStorageBindings",
+          "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
+          "lineStart": 14,
+          "lineEnd": 14
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/worker-storage-bindings.test.ts",
+          "lineStart": 463,
+          "lineEnd": 463,
+          "name": "creates and reserves one association atomically through the native owner"
+        }
+      ]
+    },
+    {
+      "id": "worker_storage_contributors",
+      "name": "worker_storage_contributors",
+      "kind": "durable-object",
+      "atomicObject": "A5",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "Association And Lifecycle",
+        "path": "docs/specs/20260910-persistent_worker_volumes.md",
+        "lineStart": 99,
+        "lineEnd": 99
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const workerStorageContributors",
+          "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
+          "lineStart": 76,
+          "lineEnd": 76
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/worker-storage-bindings.test.ts",
+          "lineStart": 524,
+          "lineEnd": 524,
+          "name": "preserves an attached shared work slot when the native owner admits its next contributor"
+        }
+      ]
+    },
+    {
+      "id": "nanohost_runtime_targets",
+      "name": "nanohost_runtime_targets",
+      "kind": "durable-object",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Connection Generations And Route/Session Credentials",
+        "path": "docs/specs/20261116-nanohost_transport.md",
+        "lineStart": 67,
+        "lineEnd": 67
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const nanohostRuntimeTargets",
+          "path": "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
+          "lineStart": 4,
+          "lineEnd": 4
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-runtime-target.test.ts",
+          "lineStart": 96,
+          "lineEnd": 96,
+          "name": "accepts readiness only for an existing exact allocated generation and identity"
+        }
+      ]
+    },
+    {
+      "id": "nanohost_integration_identities",
+      "name": "nanohost_integration_identities",
+      "kind": "durable-object",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Configured Identity And Bearer Token",
+        "path": "docs/specs/20261116-nanohost_transport.md",
+        "lineStart": 53,
+        "lineEnd": 53
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const nanohostIntegrationIdentities",
+          "path": "apps/nanocore/src/storage/schema/nanohost-transport-tokens.ts",
+          "lineStart": 7,
+          "lineEnd": 7
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/auth/nanohost-transport-lifecycle.test.ts",
+          "lineStart": 630,
+          "lineEnd": 630,
+          "name": "decommission revokes every token without fabricating a connection"
+        }
+      ]
+    },
+    {
+      "id": "nanohost_transport_tokens",
+      "name": "nanohost_transport_tokens",
+      "kind": "durable-object",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Enrollment, Two-Slot Storage, Rotation, And Revocation",
+        "path": "docs/specs/20261116-nanohost_transport.md",
+        "lineStart": 59,
+        "lineEnd": 59
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const nanohostTransportTokens",
+          "path": "apps/nanocore/src/storage/schema/nanohost-transport-tokens.ts",
+          "lineStart": 35,
+          "lineEnd": 35
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/auth/nanohost-transport-token-store.test.ts",
+          "lineStart": 33,
+          "lineEnd": 33,
+          "name": "issues hash-only records and verifies without leaking the raw secret"
+        }
+      ]
+    },
+    {
+      "id": "host_filesystem_credential_slots",
+      "name": "Host filesystem credential slots",
+      "kind": "durable-object",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Enrollment, Two-Slot Storage, Rotation, And Revocation",
+        "path": "docs/specs/20261116-nanohost_transport.md",
+        "lineStart": 59,
+        "lineEnd": 59
+      },
+      "schemaTypes": [
+        {
+          "kind": "file-layout-type",
+          "symbol": "NanoHostCredentialSinkPaths",
+          "path": "apps/nanocore/src/auth/nanohost-transport-sink.ts",
+          "lineStart": 5,
+          "lineEnd": 5
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/auth/nanohost-transport-sink.test.ts",
+          "lineStart": 35,
+          "lineEnd": 35,
+          "name": "writes secret and companion at the declared A/B paths with mode 0600"
+        }
+      ]
+    },
+    {
+      "id": "control_executions_and_control_execution_steps",
+      "name": "control_executions & control_execution_steps",
+      "kind": "durable-object",
+      "atomicObject": "A7",
+      "ownerModule": "M5",
+      "spec": {
+        "heading": "Execution Journal",
+        "path": "docs/specs/20261019-durable_execution_and_control_store.md",
+        "lineStart": 67,
+        "lineEnd": 67
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const controlExecutions",
+          "path": "apps/nanocore/src/storage/schema/execution-journal.ts",
+          "lineStart": 14,
+          "lineEnd": 14
+        },
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const controlExecutionSteps",
+          "path": "apps/nanocore/src/storage/schema/execution-journal.ts",
+          "lineStart": 60,
+          "lineEnd": 60
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/workspace-execution-journal.test.ts",
+          "lineStart": 363,
+          "lineEnd": 363,
+          "name": "retains exact typed open, ended and linked reader views after cold reopen without writes"
+        }
+      ]
+    },
+    {
+      "id": "idempotency_requests",
+      "name": "idempotency_requests",
+      "kind": "durable-object",
+      "atomicObject": "A7",
+      "ownerModule": "M5",
+      "spec": {
+        "heading": "Command Idempotency",
+        "path": "docs/core/protocol.md",
+        "lineStart": 541,
+        "lineEnd": 541
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "idempotency_requests",
+          "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
+          "lineStart": 78,
+          "lineEnd": 78
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/command-request-records.test.ts",
+          "lineStart": 551,
+          "lineEnd": 551,
+          "name": "reads retained v1 and the owned receipt without a repair write"
+        }
+      ]
+    },
+    {
+      "id": "data_root_kernel_exclusive_lock",
+      "name": "Data-root kernel exclusive lock",
+      "kind": "durable-object",
+      "atomicObject": "A7",
+      "ownerModule": "M5",
+      "spec": {
+        "heading": "Boot phases",
+        "path": "docs/specs/20260704-nanocore_bootstrap_readiness.md",
+        "lineStart": 39,
+        "lineEnd": 39
+      },
+      "schemaTypes": [
+        {
+          "kind": "file-lock-owner",
+          "symbol": "retainDataRootLock",
+          "path": "apps/nanocore/src/bootstrap/lock.ts",
+          "lineStart": 35,
+          "lineEnd": 35
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/bootstrap/lock.test.ts",
+          "lineStart": 104,
+          "lineEnd": 104,
+          "name": "writes holder identity and releases the lock"
+        }
+      ]
+    },
+    {
+      "id": "active_policy_quarantine_statements",
+      "name": "Active Policy quarantine statements",
+      "kind": "durable-object",
+      "atomicObject": "A7",
+      "ownerModule": "M5",
+      "spec": {
+        "heading": "Quarantine Lifetime",
+        "path": "docs/specs/20260629-openkit_policy_model.md",
+        "lineStart": 290,
+        "lineEnd": 290
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const PolicyPermissionV1Schema",
+          "path": "packages/protocol/src/models/policy-v1.ts",
+          "lineStart": 283,
+          "lineEnd": 283
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/policy/workspace-policy-graph.test.ts",
+          "lineStart": 100,
+          "lineEnd": 100,
+          "name": "does not read revocable author or anchor facts for a committed quarantine"
+        }
+      ]
+    },
+    {
+      "id": "vault_grants",
+      "name": "vault_grants",
+      "kind": "durable-object",
+      "atomicObject": "A8",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Grant Shape",
+        "path": "docs/specs/20260703-vault_secret_injection.md",
+        "lineStart": 56,
+        "lineEnd": 56
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const vaultGrants",
+          "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
+          "lineStart": 27,
+          "lineEnd": 27
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/vault-native-writer.test.ts",
+          "lineStart": 392,
+          "lineEnd": 392,
+          "name": "keeps the current writer when another grant for the same reference is revoked"
+        }
+      ]
+    },
+    {
+      "id": "vault_references",
+      "name": "vault_references",
+      "kind": "durable-object",
+      "atomicObject": "A8",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Reference Shape",
+        "path": "docs/specs/20260703-vault_secret_injection.md",
+        "lineStart": 46,
+        "lineEnd": 46
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const vaultReferences",
+          "path": "apps/nanocore/src/storage/schema/vault-references.ts",
+          "lineStart": 15,
+          "lineEnd": 15
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/vault-native.test.ts",
+          "lineStart": 329,
+          "lineEnd": 329,
+          "name": "creates a reference through the public owner while Main DML is denied"
+        }
+      ]
+    },
+    {
+      "id": "vault_injection_plans",
+      "name": "vault_injection_plans",
+      "kind": "durable-object",
+      "atomicObject": "A8",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Plan, Receipt, And Use Records",
+        "path": "docs/specs/20260703-vault_secret_injection.md",
+        "lineStart": 63,
+        "lineEnd": 63
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const vaultInjectionPlans",
+          "path": "apps/nanocore/src/storage/schema/vault-injection-plans.ts",
+          "lineStart": 12,
+          "lineEnd": 12
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/vault-native-writer.test.ts",
+          "lineStart": 121,
+          "lineEnd": 121,
+          "name": "commits exactly one overlapping reservation and retains that holder"
+        }
+      ]
+    },
+    {
+      "id": "vault_injection_receipts",
+      "name": "vault_injection_receipts",
+      "kind": "durable-object",
+      "atomicObject": "A8",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Plan, Receipt, And Use Records",
+        "path": "docs/specs/20260703-vault_secret_injection.md",
+        "lineStart": 63,
+        "lineEnd": 63
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const vaultInjectionReceipts",
+          "path": "apps/nanocore/src/storage/schema/vault-injection-receipts.ts",
+          "lineStart": 13,
+          "lineEnd": 13
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/vault-native-writer.test.ts",
+          "lineStart": 182,
+          "lineEnd": 182,
+          "name": "settles proven removal to Core and admits exactly one new delegation"
+        }
+      ]
+    },
+    {
+      "id": "vault_use_records",
+      "name": "vault_use_records",
+      "kind": "durable-object",
+      "atomicObject": "A8",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Plan, Receipt, And Use Records",
+        "path": "docs/specs/20260703-vault_secret_injection.md",
+        "lineStart": 63,
+        "lineEnd": 63
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "export const vaultUseRecords",
+          "path": "apps/nanocore/src/storage/schema/vault-use-records.ts",
+          "lineStart": 20,
+          "lineEnd": 20
+        }
+      ],
+      "tests": []
+    },
+    {
+      "id": "encrypted_vault_file_store",
+      "name": "Encrypted Vault file store",
+      "kind": "durable-object",
+      "atomicObject": "A8",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Records",
+        "path": "docs/specs/20260703-vault_secret_injection.md",
+        "lineStart": 40,
+        "lineEnd": 40
+      },
+      "schemaTypes": [
+        {
+          "kind": "file-format-type",
+          "symbol": "export interface EncryptedFileVaultEntry",
+          "path": "apps/nanocore/src/vault/vault-encrypted-file-store.ts",
+          "lineStart": 78,
+          "lineEnd": 78
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/vault/vault-encrypted-file-store.test.ts",
+          "lineStart": 68,
+          "lineEnd": 68,
+          "name": "writes and reads a non-secret entry envelope with owner-only files"
+        }
+      ]
+    },
+    {
+      "id": "openkit_access_tokens",
+      "name": "openkit_access_tokens",
+      "kind": "durable-object",
+      "atomicObject": "A8",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Token format and record",
+        "path": "docs/specs/20260704-remote_auth_credential_bootstrap.md",
+        "lineStart": 40,
+        "lineEnd": 40
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "openkit_access_tokens",
+          "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
+          "lineStart": 97,
+          "lineEnd": 97
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/auth/access-token-store.test.ts",
+          "lineStart": 280,
+          "lineEnd": 280,
+          "name": "stores only a hashed token secret and verifies active server-admin tokens"
+        }
+      ]
+    },
+    {
+      "id": "recurring_schedules_occurrences_expired_ranges",
+      "name": "recurring_schedules, recurring_occurrences & recurring_expired_ranges",
+      "kind": "durable-object",
+      "atomicObject": "A2",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "Durable definition",
+        "path": "docs/specs/20260711-scheduler_recurring_event_triggers.md",
+        "lineStart": 73,
+        "lineEnd": 73
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "recurring_schedules",
+          "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
+          "lineStart": 157,
+          "lineEnd": 157
+        },
+        {
+          "kind": "sql-ddl",
+          "symbol": "recurring_occurrences",
+          "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
+          "lineStart": 145,
+          "lineEnd": 145
+        },
+        {
+          "kind": "sql-ddl",
+          "symbol": "recurring_expired_ranges",
+          "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
+          "lineStart": 134,
+          "lineEnd": 134
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/recurring-records.test.ts",
+          "lineStart": 193,
+          "lineEnd": 193,
+          "name": "round-trips a complete fixed-interval schedule with its exact authored identity"
+        },
+        {
+          "path": "apps/nanocore/src/storage/recurring-records.test.ts",
+          "lineStart": 210,
+          "lineEnd": 210,
+          "name": "round-trips a complete accepted occurrence with exact request identity, deadline and attempt order"
+        }
+      ]
+    },
+    {
+      "id": "worker_identity",
+      "name": "Worker (`wkr_`)",
+      "kind": "wire-concept",
+      "atomicObject": "A3",
+      "ownerModule": "M4",
+      "spec": {
+        "heading": "Host, Sandbox And Worker Identities",
+        "path": "docs/specs/20261021-protocol_identifiers_and_enums.md",
+        "lineStart": 101,
+        "lineEnd": 101
+      },
+      "schemaTypes": [
+        {
+          "kind": "wire-schema",
+          "symbol": "const WorkerShimObservationSchema",
+          "path": "packages/worker-protocol/src/harness-control.ts",
+          "lineStart": 627,
+          "lineEnd": 627
+        }
+      ],
+      "tests": [
+        {
+          "path": "packages/worker-protocol/src/harness-control.test.ts",
+          "lineStart": 117,
+          "lineEnd": 117,
+          "name": "rejects a Worker ID in the sandbox selector on both poll directions"
+        }
+      ],
+      "notes": "The Worker is a wire/runtime participant identity; no separate worker_start_bindings table exists at this head."
+    },
+    {
+      "id": "worker_storage_work_slot",
+      "name": "Worker storage work slot",
+      "kind": "durable-object",
+      "atomicObject": "A5",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "Association And Lifecycle",
+        "path": "docs/specs/20260910-persistent_worker_volumes.md",
+        "lineStart": 99,
+        "lineEnd": 99
+      },
+      "schemaTypes": [
+        {
+          "kind": "schema-field",
+          "symbol": "workSlotRef: text",
+          "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
+          "lineStart": 98,
+          "lineEnd": 98
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/worker-storage-bindings.test.ts",
+          "lineStart": 524,
+          "lineEnd": 524,
+          "name": "preserves an attached shared work slot when the native owner admits its next contributor"
+        }
+      ],
+      "notes": "The current schema carries slots as fields on worker_storage_bindings and worker_storage_contributors; the input worker_storage_participants table is absent."
+    },
+    {
+      "id": "nanohost_transport_readiness",
+      "name": "NanoHost transport readiness physicalEpoch",
+      "kind": "wire-concept",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Transport Readiness",
+        "path": "docs/specs/20261116-nanohost_transport.md",
+        "lineStart": 95,
+        "lineEnd": 95
+      },
+      "schemaTypes": [
+        {
+          "kind": "wire-validator",
+          "symbol": "fn is_physical_epoch",
+          "path": "apps/nanohost/src/nanocore_session.rs",
+          "lineStart": 1445,
+          "lineEnd": 1445
+        },
+        {
+          "kind": "wire-schema",
+          "symbol": "physicalEpoch: z.string().regex",
+          "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
+          "lineStart": 815,
+          "lineEnd": 815
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-runtime-target.test.ts",
+          "lineStart": 226,
+          "lineEnd": 226,
+          "name": "preserves one physical Epoch across reconnect readiness and rejects a changed witness in one ready generation"
+        }
+      ]
+    },
+    {
+      "id": "nanohost_fixed_effect_operations",
+      "name": "twelve fixed NanoHost effect operation pairs",
+      "kind": "wire-concept",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Twelve Fixed NanoHost Effect Pairs And Subpaths",
+        "path": "docs/specs/20261116-nanohost_transport.md",
+        "lineStart": 102,
+        "lineEnd": 102
+      },
+      "schemaTypes": [
+        {
+          "kind": "wire-enum",
+          "symbol": "pub enum OuterSessionOperation",
+          "path": "apps/nanohost/src/nanocore_session.rs",
+          "lineStart": 1223,
+          "lineEnd": 1223
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-effect-first-carriage.test.ts",
+          "lineStart": 354,
+          "lineEnd": 354,
+          "name": "uses the same native first write on all 12 fixed poll routes"
+        }
+      ]
+    },
+    {
+      "id": "nanohost_effect_request_identity",
+      "name": "NanoHost effect request identity",
+      "kind": "wire-concept",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Twelve Fixed NanoHost Effect Pairs And Subpaths",
+        "path": "docs/specs/20261116-nanohost_transport.md",
+        "lineStart": 102,
+        "lineEnd": 102
+      },
+      "schemaTypes": [
+        {
+          "kind": "request-identity-function",
+          "symbol": "export function createNanoHostEffectRequest",
+          "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
+          "lineStart": 19,
+          "lineEnd": 19
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-credential-effect-identity.test.ts",
+          "lineStart": 10,
+          "lineEnd": 10,
+          "name": "keeps credential body and digest out of the retained import identity"
+        }
+      ]
+    },
+    {
+      "id": "harness_command_envelope",
+      "name": "private Harness command envelope",
+      "kind": "wire-concept",
+      "atomicObject": "A4",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "Worker Shim Poll",
+        "path": "docs/specs/20260703-worker_control_protocol.md",
+        "lineStart": 112,
+        "lineEnd": 112
+      },
+      "schemaTypes": [
+        {
+          "kind": "wire-schema",
+          "symbol": "export const HarnessCommandEnvelopeSchema",
+          "path": "packages/worker-protocol/src/harness-control.ts",
+          "lineStart": 274,
+          "lineEnd": 274
+        }
+      ],
+      "tests": [
+        {
+          "path": "packages/worker-protocol/src/harness-control.test.ts",
+          "lineStart": 108,
+          "lineEnd": 108,
+          "name": "round-trips the complete desired set and inventory through the exact codecs"
+        }
+      ]
+    },
+    {
+      "id": "harness_result_envelope",
+      "name": "private Harness result envelope",
+      "kind": "wire-concept",
+      "atomicObject": "A4",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "Final Status",
+        "path": "docs/specs/20260703-worker_control_protocol.md",
+        "lineStart": 153,
+        "lineEnd": 153
+      },
+      "schemaTypes": [
+        {
+          "kind": "wire-schema",
+          "symbol": "export const HarnessResultEnvelopeSchema",
+          "path": "packages/worker-protocol/src/harness-control.ts",
+          "lineStart": 430,
+          "lineEnd": 430
+        }
+      ],
+      "tests": [
+        {
+          "path": "packages/worker-protocol/src/harness-control.test.ts",
+          "lineStart": 265,
+          "lineEnd": 265,
+          "name": "keeps the existing retained command bodies and descriptive result readable"
+        }
+      ]
+    },
+    {
+      "id": "worker_shim_inventory_receipts",
+      "name": "Worker Shim inventory original receipts",
+      "kind": "wire-concept",
+      "atomicObject": "A3",
+      "ownerModule": "M4",
+      "spec": {
+        "heading": "Worker-To-NanoCore Messages",
+        "path": "docs/specs/20260703-worker_control_protocol.md",
+        "lineStart": 90,
+        "lineEnd": 90
+      },
+      "schemaTypes": [
+        {
+          "kind": "wire-schema",
+          "symbol": "export const WorkerShimInventorySchema",
+          "path": "packages/worker-protocol/src/harness-control.ts",
+          "lineStart": 652,
+          "lineEnd": 652
+        }
+      ],
+      "tests": [
+        {
+          "path": "packages/worker-protocol/src/harness-control.test.ts",
+          "lineStart": 169,
+          "lineEnd": 169,
+          "name": "strips descriptive inventory additions and refuses those additions on emission"
+        }
+      ]
+    },
+    {
+      "id": "worker_control_record_receipt",
+      "name": "worker-control record receipt",
+      "kind": "wire-concept",
+      "atomicObject": "A3",
+      "ownerModule": "M4",
+      "spec": {
+        "heading": "Retained Delivery Proof",
+        "path": "docs/specs/20260703-worker_control_protocol.md",
+        "lineStart": 143,
+        "lineEnd": 143
+      },
+      "schemaTypes": [
+        {
+          "kind": "wire-schema",
+          "symbol": "export const ControlWorkerRecordPayloadSchema",
+          "path": "apps/nanocore/src/storage/worker-control-record-codecs.ts",
+          "lineStart": 54,
+          "lineEnd": 54
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/worker-control-receipts-nanohost.test.ts",
+          "lineStart": 27,
+          "lineEnd": 27,
+          "name": "reopens exact Worker receipts and keeps evidence scoped to their original owner"
+        }
+      ]
+    },
+    {
+      "id": "nanohost_epoch_vault_fence_receipt",
+      "name": "NanoHost epoch Vault fence receipt",
+      "kind": "wire-concept",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Physical Receipt Consumption",
+        "path": "docs/specs/20261019-durable_execution_and_control_store.md",
+        "lineStart": 149,
+        "lineEnd": 149
+      },
+      "schemaTypes": [
+        {
+          "kind": "wire-schema",
+          "symbol": "const nanoHostEpochReceipt",
+          "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
+          "lineStart": 836,
+          "lineEnd": 836
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
+          "lineStart": 139,
+          "lineEnd": 139,
+          "name": "inspects a committed fence after acknowledgement loss without sending it twice"
+        }
+      ]
+    }
+  ],
+  "duplicates": [
+    {
+      "id": "duplicate-turn-lifecycle",
+      "conceptIds": ["control_turns"],
+      "summary": "Turn lifecycle is defined both as a Core concept and as protocol lifecycle semantics, while implementation-facing reliability text adds a third state-bearing account.",
+      "places": [
+        {
+          "label": "Core Turn concept",
+          "path": "docs/core/core-concepts.md",
+          "lineStart": 93,
+          "lineEnd": 93
+        },
+        {
+          "label": "Protocol Turn semantics",
+          "path": "docs/core/protocol.md",
+          "lineStart": 205,
+          "lineEnd": 205
+        },
+        {
+          "label": "Worker Turn reliability envelope",
+          "path": "docs/specs/20260531-worker_turn_reliability_envelope.md",
+          "lineStart": 161,
+          "lineEnd": 161
+        }
+      ]
+    },
+    {
+      "id": "duplicate-sandbox-lifecycle",
+      "conceptIds": ["sandbox_runtime_records", "nanohost_fixed_effect_operations"],
+      "summary": "Sandbox lifecycle and conformance facts are split across the Core aspect, the runtime topology specification, and a local runtime guide.",
+      "places": [
+        {
+          "label": "Core shared-Sandbox lifecycle",
+          "path": "docs/core/sandbox.md",
+          "lineStart": 121,
+          "lineEnd": 121
+        },
+        {
+          "label": "NanoHost runtime lifecycle",
+          "path": "docs/specs/20260802-nanohost_runtime_and_transport.md",
+          "lineStart": 113,
+          "lineEnd": 113
+        },
+        {
+          "label": "Runtime guide cleanup prose",
+          "path": "apps/nanocore/src/runtime/README.md",
+          "lineStart": 125,
+          "lineEnd": 125
+        }
+      ]
+    },
+    {
+      "id": "duplicate-host-epoch-identity",
+      "conceptIds": ["nanohost_runtime_targets", "nanohost_transport_readiness"],
+      "summary": "Host Epoch identity is described through physicalEpoch transport text, protocol entity prefixes, and NanoHost address code; these are related but not one canonical definition.",
+      "places": [
+        {
+          "label": "Transport physical epoch contract",
+          "path": "docs/specs/20260802-nanohost_runtime_and_transport.md",
+          "lineStart": 134,
+          "lineEnd": 134
+        },
+        {
+          "label": "Protocol host identities",
+          "path": "docs/specs/20261021-protocol_identifiers_and_enums.md",
+          "lineStart": 101,
+          "lineEnd": 101
+        },
+        {
+          "label": "Rust physical witness derivation",
+          "path": "apps/nanohost/src/epoch_coordinator.rs",
+          "lineStart": 537,
+          "lineEnd": 537
+        }
+      ]
+    },
+    {
+      "id": "duplicate-worker-control-receipts",
+      "conceptIds": [
+        "worker_control_records",
+        "worker_control_record_receipt",
+        "worker_shim_inventory_receipts"
+      ],
+      "summary": "Worker-control receipt truth is split across the private wire package, NanoCore admission codecs, and NanoHost SQLite receipt tables.",
+      "places": [
+        {
+          "label": "Worker protocol inventory codec",
+          "path": "packages/worker-protocol/src/harness-control.ts",
+          "lineStart": 652,
+          "lineEnd": 652
+        },
+        {
+          "label": "NanoCore record payload codec",
+          "path": "apps/nanocore/src/storage/worker-control-record-codecs.ts",
+          "lineStart": 54,
+          "lineEnd": 54
+        },
+        {
+          "label": "NanoHost receipt table",
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 168,
+          "lineEnd": 168
+        }
+      ]
+    },
+    {
+      "id": "duplicate-openshell-release-pin",
+      "conceptIds": ["nanohost_fixed_effect_operations"],
+      "summary": "The accepted OpenShell release is pinned in a specification and operator/test guides while the executable release metadata carries a different current pin.",
+      "places": [
+        {
+          "label": "Gateway specification pin",
+          "path": "docs/specs/20261116-nanohost_openshell_gateway.md",
+          "lineStart": 112,
+          "lineEnd": 112
+        },
+        {
+          "label": "Executable release metadata",
+          "path": "apps/nanohost/openshell/release.json",
+          "lineStart": 3,
+          "lineEnd": 3
+        },
+        {
+          "label": "Operations manual stale pin",
+          "path": "skills/openkit-ops/references/nanocore-operations.en.md",
+          "lineStart": 319,
+          "lineEnd": 319
+        }
+      ]
+    }
+  ],
+  "stale": [
+    {
+      "id": "stale-openshell-release-pin",
+      "conceptId": "nanohost_fixed_effect_operations",
+      "summary": "The OpenShell Gateway specification and two guides still pin 0.0.99/GHCR, while the executable release metadata pins 0.1.10/Quay.",
+      "doc": {
+        "label": "stale specification pin",
+        "path": "docs/specs/20261116-nanohost_openshell_gateway.md",
+        "lineStart": 112,
+        "lineEnd": 112
+      },
+      "code": {
+        "label": "current executable release pin",
+        "path": "apps/nanohost/openshell/release.json",
+        "lineStart": 3,
+        "lineEnd": 3
+      }
+    },
+    {
+      "id": "stale-sandbox-drain-conformance",
+      "conceptId": "sandbox_runtime_records",
+      "summary": "The Core Sandbox aspect requires sibling drain in observable conformance and also states immediate replace-by-recycle for v0.2.0 in the same section.",
+      "doc": {
+        "label": "immediate replace-by-recycle statement",
+        "path": "docs/core/sandbox.md",
+        "lineStart": 142,
+        "lineEnd": 142
+      },
+      "code": {
+        "label": "contradictory conformance statement",
+        "path": "docs/core/sandbox.md",
+        "lineStart": 160,
+        "lineEnd": 160
+      }
+    },
+    {
+      "id": "stale-runtime-delete-capacity-claim",
+      "conceptId": "sandbox_runtime_records",
+      "summary": "The runtime guide says successful sandbox.delete releases capacity, while the production OpenShell client states that stock inventory cannot join all accepted work and release requires epoch renewal.",
+      "doc": {
+        "label": "runtime guide capacity claim",
+        "path": "apps/nanocore/src/runtime/README.md",
+        "lineStart": 173,
+        "lineEnd": 173
+      },
+      "code": {
+        "label": "production stock delete boundary",
+        "path": "apps/nanohost/src/openshell_client.rs",
+        "lineStart": 1988,
+        "lineEnd": 1988
+      }
+    },
+    {
+      "id": "stale-breaking-list-location",
+      "conceptId": "idempotency_requests",
+      "summary": "Contract evolution points readers to release-notes/v0.2.0.md for breaking operation changes, but the repository uses release-notes/v0.2.0-breaking-list.txt.",
+      "doc": {
+        "label": "contract evolution breaking-list rule",
+        "path": "docs/core/contract-evolution.md",
+        "lineStart": 99,
+        "lineEnd": 99
+      },
+      "code": {
+        "label": "validator reads breaking list",
+        "path": "scripts/validate-operation-stability.mjs",
+        "lineStart": 12,
+        "lineEnd": 12
+      }
+    }
+  ],
+  "orphans": [
+    {
+      "id": "orphan-agent_session_runtime_binding_image_digests-spec",
+      "conceptId": "agent_session_runtime_binding_image_digests",
+      "kind": "missing-spec-section",
+      "summary": "agent_session_runtime_binding_image_digests has no located owning spec section in this index."
+    },
+    {
+      "id": "orphan-vault_use_records-test",
+      "conceptId": "vault_use_records",
+      "kind": "missing-test",
+      "summary": "vault_use_records has no test named in this index."
+    }
+  ],
+  "counts": {
+    "duplicates": 5,
+    "stale": 4,
+    "orphans": 2,
+    "conceptsWithoutTest": 1
+  }
+}
