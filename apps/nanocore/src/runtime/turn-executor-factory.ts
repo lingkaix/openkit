@@ -80,6 +80,7 @@ import {
   inspectAcceptedNanoHostFinalInDb,
   isRetiredOriginalAgentSessionBinding,
   type NanoHostAcceptedFinalCommitment,
+  readAppliedOriginalEpochFenceRef,
   requireCorePlacementWriterAbsence,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
@@ -3787,11 +3788,35 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         originPhysicalEpoch,
         identity.deploymentId
       );
-      if (!releaseProofRef)
+      if (!releaseProofRef) {
+        const absent = this.readNanoHost(({ sqlite }) => {
+          const target = getNanoHostRuntimeTarget({ sqlite }, identity.runtimeTargetId);
+          const fence =
+            target &&
+            readAppliedOriginalEpochFenceRef(this.coreDb, sqlite, target, originPhysicalEpoch);
+          if (
+            !target?.ready ||
+            !target.freshEmpty ||
+            !target.predecessorFenced ||
+            target.deploymentId !== identity.deploymentId ||
+            target.physicalEpoch === originPhysicalEpoch ||
+            !fence ||
+            (attempt.phase === 'closing' && attempt.fenceRef !== fence)
+          )
+            return null;
+          return sqlite
+            .prepare(`SELECT b.agent_session_runtime_binding_id AS agentSessionRuntimeBindingId
+            FROM agent_session_runtime_bindings b JOIN harness_instance_records h
+              ON h.harness_instance_id=b.harness_instance_id WHERE h.sandbox_runtime_id=?`)
+            .all(sandboxRuntimeId) as { agentSessionRuntimeBindingId: string }[];
+        });
+        if (!absent) throw new NanoHostCleanupFencePendingError();
         await drainNanoHostSandboxAdmission(this.harnessWriter(), {
           sandboxBindingRef,
           originPhysicalEpoch,
         });
+        await this.invalidatePhysicallyAbsentSandbox({ sandboxRuntimeId, bindings: absent });
+      }
     } else if (!releaseProofRef) {
       throw new NanoHostCleanupFencePendingError();
     }
@@ -6182,9 +6207,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   }
 
   /** Settles old commands as unknown and rejects waiters after fresh Epoch absence proof. */
-  private async invalidatePhysicallyAbsentSandbox(
-    eviction: NanoHostIdleSandboxEviction
-  ): Promise<void> {
+  private async invalidatePhysicallyAbsentSandbox(eviction: {
+    readonly sandboxRuntimeId: string;
+    readonly bindings: readonly { readonly agentSessionRuntimeBindingId: string }[];
+  }): Promise<void> {
     // Absence proves cleanup, not the outcome of an old command; preserve truthful uncertainty.
     const operations = this.readNanoHost(({ sqlite }) =>
       sqlite

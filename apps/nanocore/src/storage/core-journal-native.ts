@@ -98,6 +98,7 @@ import {
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
+  hasSettledOriginalHarnessClose,
   matchConsumedNanoHostDelete,
   readNanoHostReadyBindingCleanup,
   readOriginalNanoHostDeleteAddress,
@@ -4617,6 +4618,46 @@ export function isRetiredOriginalAgentSessionBinding(
   }
 }
 
+/** Joins covering retirement to the retained original binding or its exact Native close. */
+export function hasCoveredOriginalBackendBinding(
+  core: CoreDb,
+  sqlite: CoreDb['sqlite'],
+  lease: NanoHostRecoveryLease
+): boolean {
+  const { attempt } = lease;
+  const bindingId = sqlite
+    .prepare(`SELECT agent_session_runtime_binding_id
+    FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
+    .pluck()
+    .get(attempt.agentSessionId);
+  if (typeof bindingId === 'string')
+    return isRetiredOriginalAgentSessionBinding(core, sqlite, attempt, bindingId);
+  if (bindingId !== undefined || !hasRetirementAttemptFence(attempt)) return false;
+  const native = { sqlite };
+  try {
+    const covered = requireCorePlacementWriterAbsence(
+      core,
+      native,
+      attempt.attemptId,
+      attempt.bindingRef,
+      'retained'
+    );
+    const { placement } = covered.original;
+    return (
+      covered.absence === 'epoch' &&
+      placement.releaseProofRef === covered.proofRef &&
+      !!placement.providerNativeId &&
+      readCorePlacementRetirement(core, attempt.bindingRef, placement.sandboxRuntimeId)?.control
+        .attemptId === attempt.attemptId &&
+      !getWorkerStorageBindingForSandbox(native, { sandboxBindingRef: attempt.bindingRef }) &&
+      hasSettledOriginalHarnessClose(native, lease, placement.sandboxRuntimeId)
+    );
+  } catch (error) {
+    if (error instanceof CoreJournalRefusal) return false;
+    throw error;
+  }
+}
+
 /** Qualifies only the already-detached original for terminal handoff under its committed fence. */
 export function readQualifiedFencedNanoHostCloseout(
   core: CoreDb,
@@ -4644,15 +4685,7 @@ export function readQualifiedFencedNanoHostCloseout(
     )
   )
     return null;
-  const bindingId = sqlite
-    .prepare(`SELECT agent_session_runtime_binding_id
-    FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
-    .pluck()
-    .get(attempt.agentSessionId);
-  return typeof bindingId === 'string' &&
-    isRetiredOriginalAgentSessionBinding(core, sqlite, attempt, bindingId)
-    ? receipt
-    : null;
+  return hasCoveredOriginalBackendBinding(core, sqlite, lease) ? receipt : null;
 }
 
 /** Reserves the original fenced resident's physical scope against one pinned Native snapshot. */

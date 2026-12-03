@@ -127,8 +127,6 @@ import {
   inspectNanoHostIdleCloseConsumption,
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
-  readOriginalNanoHostPlacementForAttempt,
-  removeNanoHostSandboxRuntimeByBinding,
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
@@ -159,10 +157,7 @@ import {
   readRetainedRuntimeProvenance,
   recordWorkerRuntimeProvenanceMetadata,
 } from '../runtime/worker-runtime-provenance.js';
-import {
-  getWorkerStorageBindingForSandbox,
-  WorkerStorageBindingError,
-} from '../runtime/worker-storage-binding-records.js';
+import { WorkerStorageBindingError } from '../runtime/worker-storage-binding-records.js';
 import { WorkspaceCollectionError } from '../runtime/workspace-collect-wire.js';
 import { hasAbandonedWorkspaceCapture } from '../runtime/workspace-reconciliation-records.js';
 import {
@@ -345,6 +340,7 @@ import {
   detachSandboxReleaseRefusalInDb,
   handoffSandboxReleaseRefusalInDb,
   hasAppliedOriginalEpochFence,
+  hasCoveredOriginalBackendBinding,
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostOrphanAudit,
   isRetiredOriginalAgentSessionBinding,
@@ -2465,31 +2461,17 @@ function applyNanoHostOwnerMutation(
                       { sqlite: native },
                       workspace,
                       lease,
-                      classification.target,
-                      proof.cleanupUnknownAt
+                      classification.target
                     )
                   )
                 : null;
             // The original coverage receipt does not detach an activated writer. Read the
             // exact retired history before recording absence as completed physical cleanup.
             const laterClose =
-              close &&
+              !!close &&
               classification.kind === 'transition' &&
               classification.target.physicalEpoch !== session.originPhysicalEpoch;
-            const placement = laterClose
-              ? readOriginalNanoHostPlacementForAttempt({ sqlite }, session, 'retained')
-              : null;
-            const bindingId = placement
-              ? sqlite
-                  .prepare(`SELECT agent_session_runtime_binding_id
-                  FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
-                  .pluck()
-                  .get(session.agentSessionId)
-              : undefined;
-            const detached = placement
-              ? typeof bindingId === 'string' &&
-                isRetiredOriginalAgentSessionBinding(core, sqlite, lease.attempt, bindingId)
-              : !getWorkerStorageBindingForSandbox({ sqlite }, session);
+            const detached = laterClose && hasCoveredOriginalBackendBinding(core, sqlite, lease);
             if (
               classification.kind === 'transition' &&
               classification.cleanupResult?.kind === 'fenced-absence' &&
@@ -2503,22 +2485,10 @@ function applyNanoHostOwnerMutation(
                 classification.target,
                 session.originPhysicalEpoch
               );
-              const originalBindingId = sqlite
-                .prepare(
-                  'SELECT agent_session_runtime_binding_id FROM agent_session_runtime_bindings WHERE agent_session_id=?'
-                )
-                .pluck()
-                .get(session.agentSessionId);
               if (
                 !fence ||
                 fence !== lease.attempt.fenceRef ||
-                typeof originalBindingId !== 'string' ||
-                !isRetiredOriginalAgentSessionBinding(
-                  core,
-                  sqlite,
-                  lease.attempt,
-                  originalBindingId
-                ) ||
+                !hasCoveredOriginalBackendBinding(core, sqlite, lease) ||
                 (!proof.cleanupOccurrence &&
                   !withCurrentPeerRead(owner.path, owner.identity, (native) => {
                     const attemptId = lease.attempt.attemptId;
@@ -2548,15 +2518,13 @@ function applyNanoHostOwnerMutation(
                   !!close &&
                   close.operationId === closeResult?.operationId &&
                   close.sequence === closeResult.sequence &&
-                  (!laterClose || (placement !== null && detached)),
+                  (!laterClose || detached),
                 readIdleDelete: (session) => readConsumedIdleDelete(core, session, { sqlite }),
                 verifyWorkspaceCleanup: (proof, exactSession) =>
                   workspace !== undefined &&
                   matchesNanoHostCleanupInspection(workspace, proof, exactSession, 'completed'),
               }
             );
-            if (close?.absence && !placement)
-              removeNanoHostSandboxRuntimeByBinding({ sqlite }, session.sandboxBindingRef);
             return value;
           };
           const workspaceId = lease.attempt.workspaceId;

@@ -776,19 +776,17 @@ export function bindBootNanoHostAttemptRecovery(
                 'settled'
             )
               return null;
+            const captureSettled =
+              later &&
+              (hasAbandonedWorkspaceCapture(workspace, session) ||
+                readCompletedWorkerTurnCollection(workspace, session));
             return {
-              close: readNanoHostRecoveredHarnessClose(
-                coreDb,
-                { sqlite },
-                workspace,
-                lease,
-                target,
-                proof.cleanupUnknownAt
-              ),
-              captureSettled:
-                later &&
-                (hasAbandonedWorkspaceCapture(workspace, session) ||
-                  readCompletedWorkerTurnCollection(workspace, session)),
+              // The covering owner can retire the old Harness operation before settlement.
+              // Completed or explicitly disposed capture does not depend on its changing state.
+              close: captureSettled
+                ? null
+                : readNanoHostRecoveredHarnessClose(coreDb, { sqlite }, workspace, lease, target),
+              captureSettled,
             };
           });
           return read.state === 'ready' ? read.value : null;
