@@ -309,8 +309,11 @@ export async function createNativeTaskAdmissionFixture(
         return { accepted: true, integrationReady: true, state: 'open' };
       }
       if (request.kind === 'reference.import')
+        // Stock reply: apps/nanohost/src/main.rs:999-1019, epoch_coordinator.rs:3883-3892;
+        // state guard: epoch_coordinator.rs:3785-3900 (current ready Sandbox and verified staging).
         return {
-          state: 'imported',
+          byteLength: request.input.entryKind === 'directory' ? 0 : request.input.byteLength,
+          reference: `sandbox://${String(request.input.sandboxId)}/${String(request.input.slot)}/${String(request.input.relativePath)}`,
           ...(request.input.slot === 'runtime-credential' ||
           request.input.slot === 'runtime-credential-replace'
             ? {
