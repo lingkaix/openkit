@@ -39,6 +39,7 @@ import {
   type RunNanoHostAttemptRecoveryInput,
   runNanoHostAttemptRecoveryMaintenance,
 } from '../runtime/nanohost-attempt-recovery.js';
+import { nanoHostSandboxId } from '../runtime/nanohost-capture-anchors.js';
 import type {
   NanoHostCleanupCarriage,
   NanoHostUndispatchedCleanupClaim,
@@ -123,6 +124,7 @@ import { type CoreDb, openCoreDb, openWorkspaceDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import {
+  prepareNanoHostCleanupOccurrence,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,
 } from './nanohost-recovery-native.js';
@@ -171,7 +173,7 @@ type FinalStageClient = {
  * Real Core admission, Native binding and Worker gateway for one submitted ordinary Turn.
  * The original final passes the production intake, Native FULL and Core observation stages.
  */
-async function createFixture() {
+async function createFixture(options: { readonly cleanupCarriage?: true } = {}) {
   // Native storage keeps its real clock; give each fixture the same current wall-time origin.
   const now = new Date(vi.getRealSystemTime()).toISOString();
   vi.useFakeTimers();
@@ -249,7 +251,15 @@ async function createFixture() {
       workerControlTokenHash: hashWorkerRouteToken(CONTROL_TOKEN),
       workerInferenceTokenHash: hashWorkerRouteToken(INFERENCE_TOKEN),
     },
-    { attemptId: ATTEMPT_ID, readyTarget }
+    {
+      attemptId: ATTEMPT_ID,
+      readyTarget,
+      ...(options.cleanupCarriage
+        ? {
+            backendSessionId: `${nanoHostSandboxId(commandInputHash(BINDING))}-${createHash('sha256').update(environmentPackage.snapshotId).digest('hex').slice(0, 16)}`,
+          }
+        : {}),
+    }
   );
   const lineage: WorkerControlLineage = {
     agentSessionId: environmentPackage.scope.agentSessionId,
@@ -320,8 +330,8 @@ async function createFixture() {
       await runSchedulerRestartRecovery(coreDb, classified);
       return classifyNanoHostAttemptsAfterRestart(coreDb, classified);
     },
-    /** Acknowledges the successor Epoch on a new connection generation of the same target. */
-    async readyFreshEpoch() {
+    /** Acknowledges a new connection generation with the selected physical Epoch. */
+    async readyFreshEpoch(physicalEpoch = SUCCESSOR_EPOCH) {
       const { deploymentId, identityId, targetId } = readyTarget;
       const subject = { deploymentId, identityId, targetId };
       const observedAt = new Date().toISOString();
@@ -335,7 +345,7 @@ async function createFixture() {
         kind: 'ready',
         connectionGeneration,
         observedAt,
-        physicalEpoch: SUCCESSOR_EPOCH,
+        physicalEpoch,
         predecessorFenced: true,
         ready: true,
         freshEmpty: true,
@@ -522,7 +532,8 @@ function bootSelection(fixture: Fixture, closeout: Parameters<typeof testBootNan
   const selection = testBootNanoHostRecovery(fixture.coreDb, closeout);
   if (selection?.state !== 'ready') throw new Error('Fixture has no Boot recovery selection.');
   const cleanup = vi.spyOn(selection.value, 'cleanup');
-  return { admittedNanoHostRecovery: selection, cleanup };
+  const absence = vi.spyOn(selection.value, 'settleClaimAbsence');
+  return { admittedNanoHostRecovery: selection, cleanup, absence };
 }
 
 /**
@@ -1655,6 +1666,7 @@ describe('K8b accepted-final readback', () => {
     // No Worker returns. Before the original absolute deadline the Native-only final waits.
     await runNanoHostAttemptRecoveryMaintenance(fixture.coreDb, { ...ports, ...boot });
     expect(boot.cleanup).not.toHaveBeenCalled();
+    expect(boot.absence).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledTimes(1);
     const waiting = fixture.session();
 
@@ -1707,9 +1719,10 @@ describe('K8b accepted-final readback', () => {
       state: 'ready',
       value: { phase: 'closing', terminalCause: 'worker-final-status', fenceRef: null },
     });
-    expect(boot.cleanup).toHaveBeenCalledTimes(1);
+    expect(boot.cleanup).not.toHaveBeenCalled();
+    expect(boot.absence).toHaveBeenCalledOnce();
     expect(close.mock.invocationCallOrder[2]).toBeLessThan(
-      boot.cleanup.mock.invocationCallOrder[0] ?? 0
+      boot.absence.mock.invocationCallOrder[0] ?? 0
     );
     expect(requireSchedulerExecutionAttempt(fixture.coreDb, ATTEMPT_ID)).toMatchObject({
       phase: 'closing',
@@ -1719,10 +1732,10 @@ describe('K8b accepted-final readback', () => {
     // The run-bound credential of this attempt is durably revoked; an unrelated one stays active.
     expect(credentials()).toEqual({ attempt: 'revoked', unrelated: 'active' });
     expectRoutesRevoked(fixture);
-    expect(boot.cleanup.mock.calls[0]?.[2]).toEqual(
+    expect(boot.absence.mock.calls[0]?.[0].lease).toEqual(
       readRetainedNanoHostSubmission(fixture.coreDb, ATTEMPT_ID)?.lease
     );
-    await expect(boot.cleanup.mock.results[0]?.value).resolves.toEqual({
+    await expect(boot.absence.mock.results[0]?.value).resolves.toEqual({
       state: 'unavailable',
       owner: 'nanohost',
       reason: 'recovery-required',
@@ -1840,7 +1853,7 @@ describe('K8b accepted-final readback', () => {
     await expectBootHold(fixture, ports);
 
     // A crash before Native FULL leaves the Core intake and no Native final: the expiry path stays.
-    const absent = await createFixture();
+    const absent = await createFixture({ cleanupCarriage: true });
     const workspace = openWorkspaceDb(absent.dataRoot, absent.lineage.workspaceId);
     try {
       const { backendKind, runtimeTargetId, sandboxBindingRef } = absent.session();
@@ -1864,12 +1877,46 @@ describe('K8b accepted-final readback', () => {
     let clock = new Date(Date.parse(absent.original.lease.grant.deadline) - 1).toISOString();
     const absentPorts = recoveryPorts(() => clock);
     await absent.restart(absentPorts);
-    await absent.readyFreshEpoch();
-    const boot = bootSelection(
-      absent,
-      vi.fn(async () => {})
+    // The absent final permits expiry, not inferred physical absence. The original Epoch
+    // returns and supplies the exact Delete result on the already admitted cleanup carriage.
+    await absent.readyFreshEpoch(absent.session().originPhysicalEpoch);
+    const owner = currentAdmittedTestNanoHostOwner(absent.coreDb)!;
+    const physical = vi.fn<BootNanoHostCleanupOwners['cleanupClaimedBackendSession']>(
+      async (_identity, carriage) => {
+        const lease = readRetainedNanoHostSubmission(absent.coreDb, ATTEMPT_ID)!.lease;
+        const occurrence = readAdmittedTestNanoHost(
+          absent.coreDb,
+          (sqlite) => readNanoHostRecoveryLease(sqlite, lease).proof.cleanupOccurrence
+        );
+        if (!occurrence) throw new Error('Expected the original cleanup claim.');
+        carriage.assertCurrent();
+        carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId });
+        return { kind: 'deleted', requestId: occurrence.deleteRequestId };
+      }
     );
-    const close = vi.spyOn(boot.admittedNanoHostRecovery.value, 'close');
+    const recovery = bindBootNanoHostAttemptRecovery(
+      owner,
+      {
+        coreDb: absent.coreDb,
+        reconcileAcceptedFinalStatus: vi.fn(async () => {}),
+      },
+      {
+        isTurnExecutionActive: () => false,
+        cleanupClaimedBackendSession: physical,
+        restoreClaimedCleanupResult: async () => {},
+        inspectIdleCleanup: async () => null,
+        commitPhysicalTransition: (input, authorize) =>
+          owner.classifyRecovery(input, authorize ? { authorize } : undefined),
+        commitOrphanAudit: owner.commitOrphanAudit,
+        commitOrphanRetirement: (input, audit) => owner.classifyRecovery({ ...input, audit }),
+      }
+    );
+    const boot = {
+      admittedNanoHostRecovery: { state: 'ready', value: recovery },
+      firstClaimedCleanupOperation: () => 'sandbox.delete',
+    } as const satisfies Partial<RunNanoHostAttemptRecoveryInput>;
+    const close = vi.spyOn(recovery, 'close');
+    const claim = vi.spyOn(recovery, 'claimCleanup');
     const early = await runNanoHostAttemptRecoveryMaintenance(absent.coreDb, {
       ...absentPorts,
       ...boot,
@@ -1878,37 +1925,10 @@ describe('K8b accepted-final readback', () => {
       (error: unknown) => error
     );
     expect(close).not.toHaveBeenCalled();
-    expect(boot.cleanup).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(physical).not.toHaveBeenCalled();
     expect(early).toBeUndefined();
     clock = absent.original.lease.grant.deadline;
-    await expect(
-      runNanoHostAttemptRecoveryMaintenance(absent.coreDb, { ...absentPorts, ...boot })
-    ).rejects.toThrow('Native attempt recovery failed.');
-    expect(boot.cleanup).toHaveBeenCalledTimes(1);
-
-    // The admitted Native owner can prove absence in the successor Epoch. That exact cleanup
-    // receipt still does not let the restart projector decide the original Worker outcome.
-    const owner = currentAdmittedTestNanoHostOwner(absent.coreDb)!;
-    const original = readRetainedNanoHostSubmission(absent.coreDb, ATTEMPT_ID)!;
-    const { session, proof, target } = readAdmittedTestNanoHost(absent.coreDb, (sqlite) => {
-      const lease = readNanoHostRecoveryLease(sqlite, original.lease);
-      return {
-        ...lease,
-        target: getNanoHostRuntimeTarget({ sqlite }, lease.session.runtimeTargetId)!,
-      };
-    });
-    await expect(
-      owner.classifyRecovery({
-        kind: 'transition',
-        toState: 'physical-cleaned',
-        target,
-        lease: original.lease,
-        expectedSession: session,
-        expectedRecovery: proof,
-        observedAt: clock,
-        cleanupResult: { kind: 'fenced-absence', originPhysicalEpoch: session.originPhysicalEpoch },
-      } as Parameters<typeof owner.classifyRecovery>[0])
-    ).resolves.toMatchObject({ state: 'ready', value: { state: 'physical-cleaned' } });
     const before = absent.store.getTurnById(absent.turnId);
     const events = absent.store.getTurnEvents(absent.turnId);
     absentPorts.projectRecoveredTurn.mockImplementation(async (subject) => {
@@ -1931,6 +1951,19 @@ describe('K8b accepted-final readback', () => {
       () => undefined,
       (error: unknown) => error
     );
+    expect(close).toHaveBeenCalledOnce();
+    expect(claim).toHaveBeenCalledOnce();
+    expect(physical).toHaveBeenCalledOnce();
+    const lease = readRetainedNanoHostSubmission(absent.coreDb, ATTEMPT_ID)!.lease;
+    const targetId = absent.session().runtimeTargetId;
+    const receipt = readAdmittedTestNanoHost(absent.coreDb, (sqlite) => {
+      const target = getNanoHostRuntimeTarget({ sqlite }, targetId)!;
+      return readNanoHostPhysicalCleanupReceipt(sqlite, lease, target);
+    });
+    expect(receipt).toMatchObject({
+      cleanup: { observedAt: clock, physicalEpoch: absent.session().originPhysicalEpoch },
+      occurrence: { firstOperation: 'sandbox.delete' },
+    });
     const reopened = new FsStore({ dataRoot: absent.dataRoot });
     expect(reopened.getTurnById(absent.turnId)).toEqual(before);
     expect(reopened.getTurnEvents(absent.turnId)).toEqual(events);
@@ -2866,7 +2899,8 @@ describe('K8b accepted-final readback', () => {
 
     clock = fixture.original.lease.grant.deadline;
     await fixture.restart(ports);
-    await fixture.readyFreshEpoch();
+    // The original peer returns. Losing the Core ACK cannot authorize a command on another Epoch.
+    await fixture.readyFreshEpoch(fixture.session().originPhysicalEpoch);
     const restarted = bootSelection(
       fixture,
       vi.fn(async () => {})
@@ -3568,7 +3602,11 @@ describe('K8b accepted-final readback', () => {
       state: 'ready',
       value: { phase: 'closing', terminalCause: 'worker-final-status', fenceRef: null },
     });
-    expect(boot.cleanup).toHaveBeenCalledTimes(1);
+    expect(boot.cleanup).not.toHaveBeenCalled();
+    expect(boot.absence).toHaveBeenCalledOnce();
+    await expect(boot.absence.mock.results[0]?.value).resolves.toMatchObject({
+      state: 'unavailable',
+    });
     expect(credentials()).toEqual({ attempt: 'revoked', unrelated: 'active' });
     expect(closeout).not.toHaveBeenCalled();
     expect(ports.cleanupBackendSession).not.toHaveBeenCalled();
@@ -3684,7 +3722,7 @@ describe('K8b accepted-final readback', () => {
   });
 
   it('W20 settles an existing cleanup receipt after reconnect without reminting it', async () => {
-    const fixture = await createFixture();
+    const fixture = await createFixture({ cleanupCarriage: true });
     await fixture.recordFinal();
     const clock = () => fixture.original.lease.grant.deadline;
     const ports = recoveryPorts(clock);
@@ -3694,7 +3732,8 @@ describe('K8b accepted-final readback', () => {
         vi.fn(async () => {})
       )
     );
-    await fixture.readyFreshEpoch();
+    const origin = fixture.session().originPhysicalEpoch;
+    await fixture.readyFreshEpoch(origin);
     const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb);
     if (!owner) throw new Error('The Native recovery owner is not admitted.');
     const original = readRetainedNanoHostSubmission(fixture.coreDb, ATTEMPT_ID)!;
@@ -3709,16 +3748,19 @@ describe('K8b accepted-final readback', () => {
         | { kind: 'transition'; toState: 'cleanup-pending' | 'physical-cleaned' }
     ) => {
       const { session, proof, target } = read();
+      const transition = () => {
+        if (stage.kind !== 'transition') return stage;
+        const occurrence = prepareNanoHostCleanupOccurrence(session, target, 'sandbox.delete');
+        return {
+          ...stage,
+          target,
+          ...(stage.toState === 'physical-cleaned'
+            ? { cleanupResult: { kind: 'deleted' as const, requestId: occurrence.deleteRequestId } }
+            : { cleanupOccurrence: occurrence }),
+        };
+      };
       return owner.classifyRecovery({
-        ...(stage.kind === 'transition' ? { ...stage, target } : stage),
-        ...(stage.kind === 'transition' && stage.toState === 'physical-cleaned'
-          ? {
-              cleanupResult: {
-                kind: 'fenced-absence',
-                originPhysicalEpoch: session.originPhysicalEpoch,
-              },
-            }
-          : {}),
+        ...transition(),
         lease: original.lease,
         expectedSession: session,
         expectedRecovery: proof,
@@ -3726,7 +3768,8 @@ describe('K8b accepted-final readback', () => {
       } as Parameters<typeof owner.classifyRecovery>[0]);
     };
 
-    // A prior owner has already proved absence in a successor generation; only read it back here.
+    // Retain the original Epoch's exact Delete result before reconnect. This is an
+    // acknowledged result at the Native writer boundary, not absence inferred from readiness.
     await expect(post({ kind: 'transition', toState: 'cleanup-pending' })).resolves.toMatchObject({
       state: 'ready',
     });
@@ -3743,10 +3786,15 @@ describe('K8b accepted-final readback', () => {
       Number(original.lease.grant.generation)
     );
 
+    // Neither a new physical Epoch nor a further connection within it remints that receipt.
+    await fixture.readyFreshEpoch();
+    const successor = read().target;
+    expect(successor.physicalEpoch).not.toBe(origin);
+    expect(read().proof).toEqual(cleaned.proof);
     await fixture.readyFreshEpoch();
     expect(read().target).toMatchObject({
-      connectionGeneration: cleaned.target.connectionGeneration + 1,
-      physicalEpoch: cleaned.target.physicalEpoch,
+      connectionGeneration: successor.connectionGeneration + 1,
+      physicalEpoch: successor.physicalEpoch,
     });
     mutateAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
       sqlite.prepare('UPDATE nanohost_runtime_targets SET predecessor_fenced = 0').run()
