@@ -14747,10 +14747,31 @@ describe('createConfiguredTurnExecutor', () => {
         readAppliedOriginalEpochFenceRef(coreDb, sqlite, successorTarget, anchor.originPhysicalEpoch)
       );
       expect(fenceRef).toEqual(expect.any(String));
+      const expectHeldCloseout = async () => {
+        const failure = await wakeStockDisposition().then(
+          () => {
+            throw new Error('Expected wakeStockDisposition to reject with recovery_required.');
+          },
+          (error: unknown) => error
+        );
+        expect(failure).toBeInstanceOf(AggregateError);
+        const nested = (failure as AggregateError).errors.map((error) => ({
+          name: error instanceof Error ? error.constructor.name : undefined,
+          causeCode:
+            error instanceof Error &&
+            typeof error.cause === 'object' &&
+            error.cause !== null &&
+            'code' in error.cause
+              ? (error.cause as { code?: unknown }).code
+              : undefined,
+        }));
+        expect(nested).toContainEqual({
+          name: 'WorkerFailurePublicationHeld',
+          causeCode: 'recovery_required',
+        });
+      };
       // Abandon permits physical cleanup but does not stand in for the original collection.
-      await expect(wakeStockDisposition()).rejects.toMatchObject({
-        errors: expect.arrayContaining([expect.objectContaining({ cause: { code: 'recovery_required' } })]),
-      });
+      await expectHeldCloseout();
       const cleaned = snapshot();
       expect(cleaned.session).toMatchObject({
         state: 'cleaned',
@@ -14774,9 +14795,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(
         coldStore.getTurnEvents(entry.turnId).filter((event) => event.event === 'turn.completed')
       ).toMatchObject([{ data: { stopReason: 'completed' } }]);
-      await expect(wakeStockDisposition()).rejects.toMatchObject({
-        errors: expect.arrayContaining([expect.objectContaining({ cause: { code: 'recovery_required' } })]),
-      });
+      await expectHeldCloseout();
       expect(native.effects.slice(afterReopen).map(({ kind }) => kind)).toEqual(effects);
       expect(stockDisposition.deletes.size).toBe(1);
       expect(snapshot()).toEqual(cleaned);
@@ -20037,6 +20056,20 @@ describe('createConfiguredTurnExecutor', () => {
     let finalPublication: Promise<void> | undefined;
     let publishUnprovedStop: () => Promise<void>;
     let requireClose = true;
+    const runtimeConfig = createInMemoryRuntimeConfigSnapshot({
+      ...loadRuntimeConfig(coreDb.dataRoot),
+      dataRoot: coreDb.dataRoot,
+      agentManifests: [manifest],
+      gatewayConfig: createTestGatewayConfig(),
+      providerRegistry: new ProviderRegistry([
+        {
+          id: 'agent-openrouter',
+          displayName: 'Stock interrupted Worker',
+          kind: 'local',
+          models: ['openai/gpt-5.2'],
+        },
+      ]),
+    });
     const native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>> =
       await createNativeTaskAdmissionFixture(coreDb, store, {
       hostReportsReadiness: true,
@@ -20047,14 +20080,7 @@ describe('createConfiguredTurnExecutor', () => {
       // Stock Codex session.inspect reply for the post-exit successor Turn:
       // packages/worker-shim/src/harness.ts:540-560,906-933; adapters/codex.ts:620-632,654-677.
       terminalInspectChildState: 'running',
-      readRuntimeConfig: () => createInMemoryRuntimeConfigSnapshot({
-        ...loadRuntimeConfig(coreDb.dataRoot), dataRoot: coreDb.dataRoot, agentManifests: [manifest],
-        gatewayConfig: createTestGatewayConfig(),
-        providerRegistry: new ProviderRegistry([{
-          id: 'agent-openrouter', displayName: 'Stock interrupted Worker', kind: 'local',
-          models: ['openai/gpt-5.2'],
-        }]),
-      }),
+      readRuntimeConfig: () => runtimeConfig,
       interruptRefusal: async () => {
         inspectedBeforeInterrupt = requests.mock.calls.some(([request]) => request.operation === 'session.inspect');
         // An unproved stop attempts failed/error, not a proved interruption (worker-shim turn.ts:553–556,680–706).
@@ -20071,8 +20097,10 @@ describe('createConfiguredTurnExecutor', () => {
     stock.install(native.sessionDispatch, false, { transportDelete: true });
     let active: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
     let successor: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
+    let affected: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
     onTestFinished(async () => {
       try {
+        await affected?.cleanup();
         await successor?.cleanup();
         await active?.cleanup();
         await native.restore();
@@ -20126,9 +20154,37 @@ describe('createConfiguredTurnExecutor', () => {
     const maintain = () =>
       runNanoHostAttemptRecoveryMaintenance(coreDb, {
         ...factoryStockMaintenance(coreDb, store, native.runtime),
-        // Match production maintenance wiring (apps/nanocore/src/index.ts:637).
+        // Match production maintenance wiring (apps/nanocore/src/index.ts:637,648-670):
+        // anchored recovery projects an interrupted Turn with unknown outcome, not failed.
         firstClaimedCleanupOperation: native.runtime.firstClaimedCleanupOperation,
         now: () => new Date().toISOString(),
+        projectRecoveredTurn: async (subject) => {
+          const admission = attempts.requireSchedulerExecutionAttemptAdmissionContext(
+            coreDb,
+            subject.attemptId
+          );
+          const anchored = 'state' in subject;
+          const observationStopped = subject.terminalCause === 'observation_limit_reached';
+          const result = await terminalizeGovernedWorkerTurn({
+            agentSessionId: subject.agentSessionId,
+            completedAt: new Date().toISOString(),
+            errorCode: observationStopped
+              ? 'observation_limit_reached'
+              : 'worker_governance_restart_recovery',
+            message: observationStopped
+              ? 'Work observation collection reached its limit.'
+              : anchored
+                ? 'Worker execution was interrupted during scheduler recovery.'
+                : 'Worker execution stopped during scheduler recovery.',
+            outcome: anchored || observationStopped ? 'interrupted' : 'failed',
+            requestId: admission.requestId,
+            store,
+            turnId: subject.turnId,
+          });
+          if (result.status === 'pending' || result.status === 'running')
+            throw new Error('Stock recovery did not publish a terminal Turn.');
+          return { status: result.status };
+        },
       });
     const backend = native.executor.executionBackend as WorkerGovernanceBackend;
 
@@ -20173,18 +20229,15 @@ describe('createConfiguredTurnExecutor', () => {
     expect(appliedFenceRef).toEqual(expect.any(String));
     await maintain();
 
-    // 3. Exit oracle: original attempt fenced and closed, Turn settled failed, slot released.
+    // 3. Spec oracle (docs/specs/20260703-durable_scheduler_design.md:134-136,149 —
+    // "Original-Operation Reconciliation" and "Residency without live attempt"):
+    // (a) original attempt fenced; storage idle with releaseProofRef; capacity available.
     const originalPlacement = original();
     expect(originalPlacement?.releaseProofRef).toEqual(expect.any(String));
-    expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
-      phase: 'closed',
-      fenceRef: appliedFenceRef,
-    });
+    const fencedAttempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+    expect(fencedAttempt.fenceRef).toBe(appliedFenceRef);
+    expect(fencedAttempt.phase).not.toBe('open');
     expect(stock.deletes.size).toBe(1);
-    expect(store.getTurnById(turnId)).toMatchObject({
-      status: 'failed',
-      error: { code: 'worker_governance_restart_recovery' },
-    });
     const releasedStorage = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => {
       const binding = getWorkerStorageBinding(
         { sqlite },
@@ -20209,7 +20262,21 @@ describe('createConfiguredTurnExecutor', () => {
     expect(releasedStorage.heldParticipant).toBeNull();
     expect(await backend.inspectMaterializationCapacity!(active.pkg)).toBe('available');
 
-    // Confirm a successor Turn can be admitted on the freed slot at the renewed Epoch.
+    // (b) Turn is interrupted with unknown outcome (not failed), and the attempt keeps its Thread exclusion.
+    const interruptedTurn = store.getTurnById(turnId);
+    expect(interruptedTurn.status).toBe('interrupted');
+    expect(interruptedTurn.status).not.toBe('failed');
+    expect(interruptedTurn.error).toMatchObject({ code: 'worker_governance_restart_recovery' });
+    const retainedSubmission = readRetainedNanoHostSubmission(coreDb, attemptId);
+    if (!retainedSubmission) throw new Error('Row 15 lost its original Core submission.');
+    const heldRoot = journalOwners.readExecutionJournalRoot(
+      coreDb,
+      retainedSubmission.lease.grant.execution
+    );
+    expect(heldRoot.phase).not.toBe('closed');
+    expect(heldRoot.exclusionRefs).toContain(`thread:${DEMO_THREAD_ID}`);
+
+    // (c) A successor Turn on a new Thread is admitted on the freed slot and completes.
     const successorThreadId = testEntityId('th', 'stock_unproved_cleanup_successor');
     await store.createThread(DEMO_WORKSPACE_ID, 'Successor after unproved cleanup', successorThreadId);
     const successorTurnId = testEntityId('tu', 'stock_unproved_cleanup_successor');
@@ -20238,6 +20305,145 @@ describe('createConfiguredTurnExecutor', () => {
     await successor.complete();
     expect(store.getTurnById(successorTurnId).status).toBe('completed');
     expect(native.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(2);
+    expect(stock.deletes.size).toBe(1);
+
+    // (d) New work on the affected Thread is refused while the exclusion stands.
+    const affectedTurnId = testEntityId('tu', 'stock_unproved_cleanup_affected_thread');
+    const affectedAttemptId = testEntityId('attempt', 'stock_unproved_cleanup_affected_thread');
+    const affectedAgentSessionId = testEntityId('as', 'stock_unproved_cleanup_affected_thread');
+    const affectedEntry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${affectedAttemptId}`,
+      requestId: testEntityId('tu', 'stock_unproved_cleanup_affected_req').slice(3),
+      requestedAgentId: manifest.id,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: DEMO_THREAD_ID,
+      turnId: affectedTurnId,
+      text: 'Continue the affected Thread.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+    });
+    await publishFactoryAdmission(store, affectedEntry);
+    const blockedDispatch = await runSchedulerDispatchLoop({
+      coreDb,
+      store,
+      turnExecutor: native.executor,
+      executionBackend: backend,
+      agentManifests: runtimeConfig.agentManifests,
+      gatewayConfig: runtimeConfig.gatewayConfig,
+      providerRegistry: runtimeConfig.providerRegistry,
+      workspaceConfigs: runtimeConfig.workspaceConfigs,
+      workspaceMcpServerCatalogs: runtimeConfig.workspaceMcpServerCatalogs,
+      maxDispatches: 1,
+      createAttemptId: () => affectedAttemptId,
+      createAgentSessionId: () => affectedAgentSessionId,
+    });
+    expect(blockedDispatch.startedTurns).toEqual([]);
+    expect(blockedDispatch.terminalResult).toMatchObject({
+      status: 'queued',
+      reason: 'thread-busy',
+    });
+    expect(store.getTurnById(affectedTurnId).status).toBe('pending');
+
+    // (e) Public administration.attempt-abandon (deployment administrator, original attempt,
+    // complete selection) succeeds, and then the affected Thread accepts new work
+    // (docs/specs/20260703-durable_scheduler_design.md:134,138-144).
+    const readMissingHandoffRefs = async () => {
+      const workspaceDb = openAdmittedWorkspaceReadDb(coreDb.dataRoot, DEMO_WORKSPACE_ID);
+      try {
+        const rows = workspaceDb.sqlite
+          .prepare('SELECT id FROM control_executions WHERE work_id=? LIMIT 2')
+          .all(turnId) as { id: string }[];
+        if (rows.length !== 1) return [];
+        const execution = {
+          owner: { kind: 'workspace' as const, workspaceId: DEMO_WORKSPACE_ID },
+          executionId: rows[0]!.id,
+        };
+        const handoffOperations = new Set([
+          'worker.terminal-publication',
+          'worker.collect.publication',
+          'worker.collect.transcript',
+          'worker.collect.capture',
+        ]);
+        const reader = createExecutionStepJournalReader(workspaceDb, execution.owner);
+        const ended = await reader.readEndedSteps(execution);
+        return ended
+          .filter((step) => {
+            if (step.state === 'completed') return false;
+            const invocation = journalOwners.readExecutionJournalInvocation(workspaceDb, step.ref);
+            return handoffOperations.has(invocation.carriage.operation);
+          })
+          .map(
+            (step) =>
+              `workspace-step/v1:${DEMO_WORKSPACE_ID}:${execution.executionId}:${step.ref.stepId}`
+          )
+          .sort();
+      } finally {
+        workspaceDb.sqlite.close();
+      }
+    };
+    const missingHandoffRefs = await readMissingHandoffRefs();
+    expect(missingHandoffRefs.length).toBeGreaterThan(0);
+    const adminToken = createOpenKitAccessTokenRecord(coreDb, {
+      ownerUserId,
+      scope: 'server-admin',
+      workspaceIds: [],
+      expiresAt: new Date(afterDeadlinesMs + 3_600_000).toISOString(),
+    });
+    const adminApp = appOwner.createApp({
+      mode: 'server',
+      coreDb,
+      dataRoot: coreDb.dataRoot,
+      store,
+      nanoHostStorage: { state: 'ready', value: currentAdmittedTestNanoHostStorage(coreDb)! },
+    });
+    const abandonRoot = journalOwners.readExecutionJournalRoot(
+      coreDb,
+      retainedSubmission.lease.grant.execution
+    );
+    const abandonResponse = await adminApp.request(
+      '/api/app/operations/administration.attempt-abandon',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${adminToken.secret}`,
+          'x-openkit-request-id': randomUUID(),
+        },
+        body: JSON.stringify({
+          attemptId,
+          expectedRevision: abandonRoot.revision,
+          scopes: abandonRoot.exclusionRefs.map((scopeRef) => ({
+            scopeRef,
+            missingHandoffRefs,
+          })),
+        }),
+      }
+    );
+    expect(abandonResponse.status, await abandonResponse.clone().text()).toBe(200);
+    const abandonBody = (await abandonResponse.json()) as {
+      receipt: { execution: { owner: { kind: string }; executionId: string }; stepId: string };
+      remainingScopeRefs: string[];
+    };
+    expect(abandonBody.receipt).toMatchObject({
+      execution: {
+        owner: { kind: 'server' },
+        executionId: retainedSubmission.lease.grant.execution.executionId,
+      },
+    });
+    expect(abandonBody.receipt.stepId).toMatch(/^worker-terminal-release:/);
+    expect(abandonBody.remainingScopeRefs).toEqual([]);
+    expect(
+      journalOwners.readExecutionJournalRoot(coreDb, retainedSubmission.lease.grant.execution)
+    ).toMatchObject({ phase: 'closed', exclusionRefs: [] });
+    expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
+
+    affected = await native.admitTurn(affectedEntry, {
+      attemptId: affectedAttemptId,
+      agentSessionId: affectedAgentSessionId,
+      candidateAgentSessionId: affectedAgentSessionId,
+    });
+    await affected.complete();
+    expect(store.getTurnById(affectedTurnId).status).toBe('completed');
     expect(stock.deletes.size).toBe(1);
   });
 
