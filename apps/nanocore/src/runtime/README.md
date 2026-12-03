@@ -610,3 +610,11 @@ The backend carries the new plan's original proposal and Policy proof through th
 Direct Task admission preserves the actual authenticated User or MCP Integration as its trigger and command identity, separately from the responsible human used for Task delegation. The scheduler carries the original Token/AuthSession reference through asynchronous acceptance and native effects; live authority reads never infer a replacement credential from an Integration id. Existing exact Turn/admission/recovery comparisons retain both principal and responsibility.
 
 Worker MCP authority reads the exact retained admission credential through the original Token lineage owner. Its current owner and issuer facts constrain the existing I16 gate and Tool-condition selectors through the original Policy pipeline; rotations cannot replace the initiating credential or widen that inheritance.
+
+## Task Entry Index: Build A Core Recovery Fix
+
+Use this repository-controlled reading order; it adds no rule.
+
+1. Start with [AGENTS.md](../../../../AGENTS.md), [Fault Tolerance](../../../../docs/core/fault-tolerance.md), [Runtime Model](../../../../docs/core/runtime-model.md), and [Sandbox](../../../../docs/core/sandbox.md).
+2. Read [Durable Execution And Control Store](../../../../docs/specs/20261019-durable_execution_and_control_store.md), [Durable Scheduler Design](../../../../docs/specs/20260703-durable_scheduler_design.md), [NanoHost Runtime And Transport](../../../../docs/specs/20260802-nanohost_runtime_and_transport.md), [NanoHost Transport](../../../../docs/specs/20261116-nanohost_transport.md), and [Compute Neutrality Target](../../../../docs/specs/20261020-compute_neutrality_target.md) for the owning contract.
+3. Apply [Test Strategy](../../../../docs/specs/20260529-test_strategy.md) and the [builder role](../../../../docs/roles/builder.md); then use the [NanoCore guide](../../README.md), [NanoCore execution rules](../../AGENTS.md), this runtime guide, and the [storage guide](../storage/README.md) for local ownership and verification.

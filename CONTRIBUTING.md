@@ -270,6 +270,14 @@ For local documentation roles:
 - `AGENTS.md` is for agent-facing execution guidance
 - `README.md` is for human-facing quick overview and usage
 
+## Task Entry Index: Land A Branch
+
+Use this repository-controlled reading order; it adds no rule.
+
+1. Start with [AGENTS.md](AGENTS.md), this contribution guide, [Toolchain](docs/toolchain.md), and [Test Strategy](docs/specs/20260529-test_strategy.md).
+2. When the branch touches NanoCore, read [NanoCore execution rules](apps/nanocore/AGENTS.md) and the nearest app or package guide before editing.
+3. Use the pre-commit checklist, local validation workflow, pull-request checklist, and review rules in this guide as the execution projection; do not treat generated coordination state as repository authority.
+
 ## Questions?
 
 If you have questions about these guidelines:
