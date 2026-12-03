@@ -1584,7 +1584,12 @@ function createStockRetirementPeer(
   selectedStorage?: NonNullable<ReturnType<typeof currentAdmittedTestNanoHostStorage>>
 ) {
   const deletes = new Set<string>();
-  const live = new Map<string, { generation: number; close: () => Promise<void>; isOpen: () => boolean }>();
+  const live = new Map<string, {
+    generation: number;
+    close: () => Promise<void>;
+    isOpen: () => boolean;
+    receiveDelete: (request: NanoHostSessionEffectRequest) => Promise<void>;
+  }>();
   const lostDelete = new Error('Stock NanoHost ended the session without a Delete result.');
   const readTargetRecord = (targetId: string) => readAdmittedTestNanoHost(readCoreDb(), (sqlite) =>
     getNanoHostRuntimeTarget({ sqlite }, targetId)
@@ -1616,6 +1621,15 @@ function createStockRetirementPeer(
     const server = createHttp2Server((incoming, response) => {
       const connection = readNanoHostPhysicalConnectionContext(incoming)!;
       response.on('error', ready.reject);
+      if (incoming.url === '/fixture/delete') {
+        incoming.resume();
+        void receiver.poll(connection, 'sandbox.delete', undefined, undefined,
+          (command, commit) => commit(() => response.end(JSON.stringify(command)))
+        ).then((command) => {
+          if (!command) response.writeHead(204).end();
+        }).catch((error: Error) => response.destroy(error));
+        return;
+      }
       void (async () => {
         const { connectionGeneration, deploymentId } = await admitFactoryStockConnection(
           coreDb, authority, connection, targetId, nativeStorage
@@ -1654,7 +1668,33 @@ function createStockRetirementPeer(
     const generation = await ready.promise;
     const target = readTarget(targetId);
     expect(target.connectionGeneration).toBe(generation);
-    live.set(targetId, { generation, close, isOpen: () => !client.closed && !client.destroyed });
+    live.set(targetId, {
+      generation, close, isOpen: () => !client.closed && !client.destroyed,
+      async receiveDelete(effect) {
+        const pending = receiver.effect(effect).then(() => {
+          throw new Error('The stock Host did not send a Delete result.');
+        });
+        const poll = async () => {
+          const stream = client.request({ ':method': 'POST', ':path': '/fixture/delete' });
+          stream.end();
+          const chunks: Buffer[] = [];
+          for await (const chunk of stream) chunks.push(chunk);
+          return Buffer.concat(chunks).toString('utf8');
+        };
+        // Keep polling the live connection until the production dispatcher writes the command.
+        for (;;) {
+          const body = await Promise.race([pending, poll()]);
+          if (!body) {
+            await nextTurn();
+            continue;
+          }
+          expect(JSON.parse(body)).toMatchObject({
+            requestId: effect.requestId, sandboxId: effect.input.sandboxId,
+          });
+          return;
+        }
+      },
+    });
     return target;
   }
   return {
@@ -1669,7 +1709,7 @@ function createStockRetirementPeer(
       return successor;
     },
     /** Replaces only the peer answers, including after a controller reopen. */
-    install(peer: NanoHostSessionDispatch, retainedPeerInspects = false) {
+    install(peer: NanoHostSessionDispatch, retainedPeerInspects = false, options?: { transportDelete: true }) {
       const deliver = peer.effect.bind(peer);
       peer.effect = async (connection: object, carried?: NanoHostSessionEffectRequest) => {
         const request = carried ?? (connection as NanoHostSessionEffectRequest);
@@ -1680,10 +1720,13 @@ function createStockRetirementPeer(
         if (!['bridge.close', 'sandbox.delete', 'storage.inspect'].includes(request.kind) ||
           (retainedPeerInspects && request.kind === 'storage.inspect'))
           return carried ? deliver(connection, carried) : deliver(request);
-        const delivery = await request.beforeDelivery?.();
-        const recheck = typeof delivery === 'function'
-          ? delivery : delivery?.kind === 'valid' ? delivery.value : undefined;
-        if (recheck?.()?.kind !== 'valid') throw new Error('Stock retirement lost delivery authority.');
+        const wireDelete = options?.transportDelete && request.kind === 'sandbox.delete';
+        if (!wireDelete) {
+          const delivery = await request.beforeDelivery?.();
+          const recheck = typeof delivery === 'function'
+            ? delivery : delivery?.kind === 'valid' ? delivery.value : undefined;
+          if (recheck?.()?.kind !== 'valid') throw new Error('Stock retirement lost delivery authority.');
+        }
         if (request.kind === 'storage.inspect') {
           const create = effects.filter(({ kind }) => kind === 'sandbox.create')
             .map(({ input }) => ({ input, placement: WorkerStoragePlacementRecordSchema.parse(input.placement) }))
@@ -1737,9 +1780,14 @@ function createStockRetirementPeer(
           effects.push(request);
           return { requestId: request.requestId, sandboxId: request.input.sandboxId, state: 'closed' };
         }
-        request.cleanupCarriage?.admit({ kind: 'sandbox.delete', requestId: request.requestId });
-        effects.push(request);
         if (deletes.has(request.requestId)) throw new Error('Stock peer received a repeated Delete.');
+        if (wireDelete) {
+          if (!sender) throw new Error('Stock Delete requires a live authenticated poller.');
+          await sender.receiveDelete(request);
+        } else {
+          request.cleanupCarriage?.admit({ kind: 'sandbox.delete', requestId: request.requestId });
+        }
+        effects.push(request);
         deletes.add(request.requestId);
         // H/epoch_coordinator.rs:3384–3397,4120–4132: issued Delete terminates the Epoch without a result.
         lost.set(runtimeTargetId, target);
@@ -10751,9 +10799,12 @@ describe('createConfiguredTurnExecutor', () => {
         });
       };
       let inspectedBindingNeedsClose = false;
-      if (fault === 'closeout') await enrollFactoryRetirementHost(coreDb);
+      if (fault === 'closeout') {
+        await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb), ownerUserId);
+      }
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
         readRuntimeConfig,
+        ...(fault === 'closeout' ? { hostReportsReadiness: true as const } : {}),
         requireTerminalSessionClose: () => inspectedBindingNeedsClose,
       });
       const stock = fault === 'closeout' ? createStockRetirementPeer(() => coreDb, native.outside.effects) : null;
@@ -10761,25 +10812,17 @@ describe('createConfiguredTurnExecutor', () => {
       const inspectAllowed = Promise.withResolvers<void>();
       const inspections: NanoHostSessionEffectRequest[] = [];
       if (stock) {
-        stock.install(native.sessionDispatch);
+        await stock.connect('target_local');
+        stock.install(native.sessionDispatch, false, { transportDelete: true });
         const deliver = native.sessionDispatch.effect.bind(native.sessionDispatch);
         native.sessionDispatch.effect = async (connection, carried) => {
           const request = carried ?? (connection as NanoHostSessionEffectRequest);
-          const requestId = request.kind === 'sandbox.delete' ? request.requestId : undefined;
-          const alreadyIssued = requestId ? stock.deletes.has(requestId) : false;
           if (request.kind === 'storage.inspect') {
             inspections.push(request);
             inspectEntered.resolve();
             await inspectAllowed.promise;
           }
-          try {
-            return carried ? await deliver(connection, carried) : await deliver(request);
-          } catch (error) {
-            // The external peer recorded the first poll write, then lost only its result.
-            if (requestId && !alreadyIssued && stock.deletes.has(requestId) && stock.isLostDelete(error))
-              request.observeFirstWrite?.();
-            throw error;
-          }
+          return carried ? deliver(connection, carried) : deliver(request);
         };
       }
       const backend = native.executor.executionBackend as WorkerGovernanceBackend;
@@ -13296,7 +13339,10 @@ describe('createConfiguredTurnExecutor', () => {
         },
       ]),
     });
-    const options = { readRuntimeConfig: () => configuration };
+    const options = {
+      readRuntimeConfig: () => configuration,
+      ...(stockBody ? { hostReportsReadiness: true as const } : {}),
+    };
     if (fault === 'idle-concurrent') {
       // A predecessor observation must not make this peer call a mutable spy recursively.
       const queue = harnessRecords.queueNanoHostHarnessOperation;
@@ -13312,7 +13358,9 @@ describe('createConfiguredTurnExecutor', () => {
         acknowledged.mockRestore();
       });
     }
-    if (stockBody) await enrollFactoryRetirementHost(coreDb);
+    if (stockBody) {
+      await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb), ownerUserId);
+    }
     if (idleCapture) {
       const { identityId } = await enrollAdmittedTestNanoHost(
         coreDb,
@@ -13325,6 +13373,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
     let native = await createNativeTaskAdmissionFixture(coreDb, store, options);
     const stockDisposition = stockBody ? createStockRetirementPeer(() => coreDb, native.outside.effects) : null;
+    await stockDisposition?.connect('target_local');
     const stockCapture = fault === 'idle-concurrent' ? createStockRetirementPeer(() => coreDb, native.outside.effects) : null;
     stockCapture?.install(native.sessionDispatch);
     let admitted: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
@@ -19580,14 +19629,29 @@ describe('createConfiguredTurnExecutor', () => {
     publishUnprovedStop = () => reportFinal(false);
     native.peerFaults.closeRefusal = 'cleanup_required';
     const requests = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
-    onTestFinished(() => requests.mockRestore());
+    const finals = vi.spyOn(native.workerControlGateway, 'recordFinalStatus');
+    onTestFinished(() => {
+      finals.mockRestore();
+      requests.mockRestore();
+    });
     await expect(native.executor.interruptTurn(store, entry.turnId, {
       requestId: testEntityId('tu', 'stock_unproved_interrupt').slice(3),
     })).rejects.toThrow();
     expect(requests.mock.calls.map(([request]) => request.operation)).toContain('turn.interrupt');
     await vi.waitFor(() => expect(finalPublication).toBeDefined());
     expect(inspectedBeforeInterrupt).toBe(false);
-    await finalPublication;
+    // The unproved stop reports failed/error; it is not proof of an aborted Turn.
+    await expect(finalPublication).rejects.toMatchObject({
+      code: 'worker_control_lease_not_live',
+      status: 403,
+    });
+    expect(
+      finals.mock.calls.map(([{ lineage, status, stopReason }]) => ({
+        turnId: lineage.turnId,
+        status,
+        stopReason,
+      }))
+    ).toEqual([{ turnId, status: 'failed', stopReason: 'error' }]);
     await expect(active.complete()).rejects.toThrow();
     const maintain = () => runNanoHostAttemptRecoveryMaintenance(coreDb, factoryStockMaintenance(coreDb, store, native.runtime));
     if (!stock.deletes.size) await expect(maintain()).rejects.toThrow();

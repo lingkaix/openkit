@@ -31,7 +31,11 @@ import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { configuredFileStorageAdmission } from '../storage/configured-file-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
-import { readAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import {
+  openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+  reopenAdmittedTestNanoHost,
+} from './admitted-nanohost.js';
 import { TEST_NANOHOST_PROVIDER_READINESS } from './nanohost-provider-readiness.js';
 import { recordTestNativeRuntimeTarget } from './native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
@@ -66,6 +70,8 @@ export async function createNativeTaskAdmissionFixture(
      * exact same envelope. The default fixture Worker posts its final once.
      */
     retryAmbiguousFinal?: boolean;
+    /** Leaves target readiness to the fixture's authenticated Host connection. */
+    hostReportsReadiness?: true;
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
     /** Delegates only interrupt refusal to the receiving Harness under test. */
@@ -109,12 +115,14 @@ export async function createNativeTaskAdmissionFixture(
     },
   }
 ) {
-  await recordTestNativeRuntimeTarget(coreDb);
+  if (!options.hostReportsReadiness) await recordTestNativeRuntimeTarget(coreDb);
   const fileAdmission =
     getControlStoreWorkerClient().getFileStorageAdmission(coreDb.dataRoot) ??
     configuredFileStorageAdmission(coreDb.dataRoot);
   const startup = observeNativeTaskStartup(store);
-  const admitted = await reopenAdmittedTestNanoHost(coreDb);
+  const admitted = options.hostReportsReadiness
+    ? await openAdmittedTestNanoHost(coreDb)
+    : await reopenAdmittedTestNanoHost(coreDb);
   const { owner } = admitted.value;
   const harnessWriter = owner.harnessTurnLifecycle;
   const workerControlGateway =
