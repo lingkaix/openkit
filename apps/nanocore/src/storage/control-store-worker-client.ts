@@ -3320,6 +3320,23 @@ class ControlStoreWorkerClient {
     );
   }
 
+  /** Admits an existing Workspace writer before a Core/Native peer read needs its opening. */
+  private async openExistingWorkspaceKey(dataRoot: string, workspaceId: string): Promise<string> {
+    const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+    const database = `workspace:${workspaceDbPath(dataRoot, workspaceId)}`;
+    if (!this.openings.has(database))
+      await this.open({
+        database,
+        path: scope.path,
+        dataRoot,
+        create: false,
+        initialize: 'workspace',
+        productOwner: scope.owner,
+        contentMount: scope.contentMount,
+      });
+    return database;
+  }
+
   /** Opens an existing file after kernel boot and before its owner starts effects. */
   async openServerOwner<Owner extends ServerOwnerDescriptor['owner']>(
     dataRoot: string,
@@ -3986,18 +4003,7 @@ class ControlStoreWorkerClient {
         } finally {
           reader.sqlite.close();
         }
-        const workspaceScope = nativeProductScope(root, { kind: 'workspace', workspaceId });
-        const workspaceKey = `workspace:${workspaceDbPath(root, workspaceId)}`;
-        if (!this.openings.has(workspaceKey))
-          await this.open({
-            database: workspaceKey,
-            path: workspaceScope.path,
-            dataRoot: root,
-            create: false,
-            initialize: 'workspace',
-            productOwner: workspaceScope.owner,
-            contentMount: workspaceScope.contentMount,
-          });
+        const workspaceKey = await this.openExistingWorkspaceKey(root, workspaceId);
         const workspace = this.openings.get(workspaceKey);
         const workspaceIdentity = workspace?.identity;
         if (
@@ -8906,6 +8912,11 @@ class ControlStoreWorkerClient {
           reader.sqlite.close();
         }
       }
+      // Cold boot verifies Workspace files but admits serving openings on demand.
+      const idleWorkspaceKey =
+        input.kind === 'idle-intent' && workspaceId
+          ? await this.openExistingWorkspaceKey(opening.command.dataRoot, workspaceId)
+          : undefined;
       const owner =
         opening?.command.dataRoot && workspaceId
           ? this.workspaceMutations(opening.command.dataRoot)
@@ -8915,10 +8926,7 @@ class ControlStoreWorkerClient {
         if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
       }
       // The existing scope gate keeps a chosen Workspace opening stable through this peer read.
-      const idleWorkspace =
-        input.kind === 'idle-intent' && workspaceId
-          ? this.openings.get(`workspace:${workspaceDbPath(opening.command.dataRoot, workspaceId)}`)
-          : undefined;
+      const idleWorkspace = idleWorkspaceKey ? this.openings.get(idleWorkspaceKey) : undefined;
       const workspaceOwnerIdentity =
         idleWorkspace?.acknowledged &&
         idleWorkspace.command.productOwner?.kind === 'workspace' &&
