@@ -27,7 +27,7 @@ import { connect as connectHttp2, createServer as createHttp2Server } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
-import { isDeepStrictEqual } from 'node:util';
+import { inspect, isDeepStrictEqual } from 'node:util';
 import { Worker as NativeWorker } from 'node:worker_threads';
 import { getRequestListener } from '@hono/node-server';
 import Database from 'better-sqlite3';
@@ -4063,7 +4063,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'equal-time readiness after current close', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'failed activation exit', 'interrupted Create exit', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery', 'unmarked fenced Epoch cold cleanup', 'cold lost Delete after a completed Turn', 'cold lost Delete after a failed Turn'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'equal-time readiness after current close', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'failed activation exit', 'interrupted Create exit', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery', 'unmarked fenced Epoch cold cleanup', 'cold lost Delete after a completed Turn', 'cold lost Delete after a failed Turn', 'golden W2 after same-Epoch Core reopen'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -4108,6 +4108,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     coreDb, await openAdmittedTestNanoHost(coreDb), localUserId
   );
   const coldLostDelete = scenario === 'cold lost Delete after a completed Turn' || scenario === 'cold lost Delete after a failed Turn';
+  const goldenW2 = scenario === 'golden W2 after same-Epoch Core reopen';
   const restartsWithAuthenticatedTransport = [
     'fenced Epoch recovery',
     'twice-fenced Epoch recovery',
@@ -4119,7 +4120,17 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   let native!: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>>;
   let connected = Promise.withResolvers<object>();
   const server = createHttp2Server((incoming, response) => {
-    connected.resolve(readNanoHostPhysicalConnectionContext(incoming)!);
+    const connection = readNanoHostPhysicalConnectionContext(incoming)!;
+    if (goldenW2 && incoming.url === '/fixture/w2-delete') {
+      // Deliver the command through the actual poll/first-write owner. The Host sends no result.
+      void dispatch.poll(connection, 'sandbox.delete', undefined, undefined,
+        (command, commit) => commit(() => response.end(JSON.stringify(command)))
+      ).then((command) => {
+        if (!command) response.writeHead(204).end();
+      }).catch((error: Error) => response.destroy(error));
+      return;
+    }
+    connected.resolve(connection);
     response.writeHead(204).end();
   });
   server.listen(0, '127.0.0.1');
@@ -4187,7 +4198,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     };
     const closing = vi.fn(publishClose);
     let physical: object;
-    if (coldLostDelete || restartsWithAuthenticatedTransport) {
+    if (coldLostDelete || goldenW2 || restartsWithAuthenticatedTransport) {
       const targetId = 'target_local';
       const deploymentId = readDataRootLayoutMarker(coreDb.dataRoot).deploymentId;
       physical = await openPeer();
@@ -5067,6 +5078,146 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         state: 'idle', currentSandboxBindingRef: null, revision: fenced.revision + 1,
       }));
       expect(providerDeletes).toEqual([requestId]);
+      return;
+    }
+    if (goldenW2) {
+      const placement = readOriginalRelease().claim!;
+      const previous = native;
+      await previous.runtime.executionReconciler.stop();
+      await retirePeer(physical);
+      await previous.restore();
+      dispatch.close();
+      await shutdownControlStoreWorkerClient();
+      dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      const enqueue = dispatch.effect.bind(dispatch);
+      native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => config, nanoHostSessionDispatch: dispatch,
+      }, previous.outside);
+      const same = await reconnectPeer(undefined, placement.originHostEpochId);
+      physical = same.connection;
+      expect(same.ready.connectionGeneration).toBeGreaterThan(target.connectionGeneration);
+      const readFence = (ready: typeof same.ready) => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readAppliedOriginalEpochFenceRef(coreDb, sqlite, ready, placement.originHostEpochId)
+      );
+      expect(readFence(same.ready)).toBeNull();
+      expect(readOriginalRelease().claim?.releaseProofRef).toBeNull();
+      installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, volumes, {
+        afterCreatePoll: async (effect) => observeCreate(effect),
+      });
+      const modeled = dispatch.effect.bind(dispatch);
+      const deletes: string[] = [];
+      const lostDelete = Promise.withResolvers<void>();
+      dispatch.effect = async (connection: object, carried?: NanoHostSessionEffectRequest) => {
+        const effect = carried ?? (connection as NanoHostSessionEffectRequest);
+        if (effect.kind !== 'sandbox.delete')
+          return carried ? modeled(connection, carried) : modeled(effect);
+        const client = sockets.get(physical);
+        if (!client) throw new Error('W2 Delete needs a live Host connection.');
+        const pending = enqueue(effect);
+        let polling = true;
+        const receive = async () => {
+          while (polling) {
+            effect.signal?.throwIfAborted();
+            const stream = client.request({ ':method': 'POST', ':path': '/fixture/w2-delete' });
+            stream.end();
+            const body: Buffer[] = [];
+            for await (const chunk of stream) body.push(chunk);
+            if (!body.length) {
+              await nextTurn();
+              continue;
+            }
+            const command = JSON.parse(Buffer.concat(body).toString('utf8'));
+            expect(command).toMatchObject({
+              requestId: effect.requestId, sandboxId: placement.providerAddress,
+            });
+            deletes.push(command.requestId);
+            // Stock Delete loses its result when NanoHost fences and exits. Only the peer closes.
+            await retirePeer(physical);
+            lostDelete.resolve();
+            return pending;
+          }
+          return pending;
+        };
+        return Promise.race([pending, receive()]).finally(() => { polling = false; });
+      };
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost', queueEntryId: 'queue:golden-w2',
+        requestId: testEntityId('tu', 'golden-w2-request').slice(3), requestedAgentId: agent.id,
+        workspaceId: workspaceB, threadId: threadB1, turnId: testEntityId('tu', 'golden-w2'),
+        text: 'Complete W2 after the preceding resident releases its slot.',
+        triggerActor: { kind: 'user', id: localUserId },
+      });
+      await publishFactoryAdmission(store, entry);
+      const work = runSchedulerDispatchLoop({
+        coreDb, store, turnExecutor: native.executor, executionBackend: native.executor.executionBackend!,
+        ...config, maxDispatches: 1,
+        createAttemptId: () => testEntityId('attempt', 'golden-w2-before-renewal'),
+        createAgentSessionId: () => testEntityId('as', 'golden-w2-before-renewal'),
+      }).then(
+        (result) => ({ result, error: null }),
+        (error: unknown) => ({ result: null, error })
+      );
+      await Promise.race([
+        lostDelete.promise,
+        work.then(() => {
+          throw new Error('W2 dispatch ended before the retiring Host lost its Delete result.');
+        }),
+      ]);
+      expect(deletes).toHaveLength(1);
+      expect(providerCreates).toHaveLength(1);
+      expect(readOriginalRelease()).toMatchObject({
+        claim: { releaseProofRef: null }, participant: { releaseProofRef: null },
+      });
+      expect(volumes!.get(placement.storageRef)?.attachment).toMatchObject({
+        generation: placement.writerGeneration,
+      });
+
+      // The new physical process reports distinct readiness while W2's preparation unwinds.
+      const fresh = await reconnectPeer(undefined, testEntityId('hepoch', 'golden-w2-successor'));
+      physical = fresh.connection;
+      const fence = readFence(fresh.ready);
+      expect(fence).toEqual(expect.any(String));
+      // The new Host's normal polling observes the unknown accepted command; it must not resend it.
+      const poll = await dispatch.poll(physical, 'sandbox.delete').then(
+        (command) => ({ command, error: null }),
+        (error: unknown) => ({ command: null, error })
+      );
+      expect(poll.command).toBeNull();
+      if (poll.error) expect(poll.error).toMatchObject({ message: expect.stringContaining('outcome is unknown') });
+      const { result, error } = await work;
+      expect(store.getTurnById(entry.turnId), inspect(error, { depth: 6 })).toMatchObject({
+        status: 'pending', error: null,
+      });
+      expect(error).toBeNull();
+      expect(result).toMatchObject({ startedTurns: [], terminalResult: { status: 'queued', reason: 'backend-busy' } });
+      expect(attemptActionOwners.listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+        workspaceId: workspaceB, statuses: ['queued'],
+      })).toContainEqual(expect.objectContaining({ turnId: entry.turnId }));
+      volumes!.get(placement.storageRef)!.attachment = null;
+      if (poll.error) {
+        // A 409 closes only the new connection; the same physical Epoch may reconnect again.
+        const resumed = await reconnectPeer(physical, fresh.ready.physicalEpoch);
+        physical = resumed.connection;
+        expect(readFence(resumed.ready)).toBe(fence);
+      }
+      await native.runtime.executionReconciler.runOnce();
+      const { proofRef } = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        requireCorePlacementWriterAbsence(
+          coreDb, { sqlite }, first.attemptId, original!.currentSandboxBindingRef!, 'retained'
+        )
+      );
+      expect(readOriginalRelease()).toMatchObject({
+        claim: { releaseProofRef: proofRef }, participant: { releaseProofRef: proofRef },
+      });
+      const admitted = await native.admitTurn(entry, {
+        attemptId: testEntityId('attempt', 'golden-w2-successor'),
+        agentSessionId: testEntityId('as', 'golden-w2-successor'),
+        candidateAgentSessionId: testEntityId('as', 'golden-w2-successor'),
+      });
+      await admitted.complete();
+      expect(store.getTurnById(entry.turnId).status).toBe('completed');
+      expect(deletes).toHaveLength(1);
+      expect(providerCreates).toHaveLength(2);
       return;
     }
     if (coldLostDelete) {
