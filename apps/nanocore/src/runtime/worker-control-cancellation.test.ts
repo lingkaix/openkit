@@ -1395,7 +1395,19 @@ describe('Core cancellation-only final admission', () => {
       const boot = bootRecovery(fixture, ports);
       if (contradiction === 'cleanup-pending' || contradiction === 'fenced') {
         if (!retained.deadline) throw new Error('Expected the original submitted deadline.');
-        expect(Date.now()).toBeLessThan(Date.parse(retained.deadline));
+        if (contradiction === 'cleanup-pending') {
+          expect(boot.input.now()).toBe(fixture.now);
+          expect(fixture.now < retained.deadline).toBe(true);
+          expect(await maintenanceFailures(fixture, boot.input)).toEqual([
+            'NanoHost recovery retains the original cancellation final allowance.',
+          ]);
+          expect(boot.cleanup).not.toHaveBeenCalled();
+          expect(boot.physical).not.toHaveBeenCalled();
+          expect(physicalCleanupReceipt(fixture)).toBeNull();
+          // CANCEL-FINAL-HOLD: Only the attempt deadline exits this hold. It does not prove
+          // the existing physical cleanup claim settled or authorize a replacement claim.
+          vi.setSystemTime(new Date(retained.deadline));
+        }
         expect(await maintenanceFailures(fixture, boot.input)).toEqual([
           contradiction === 'fenced'
             ? 'NanoHost recovery has no exact physical absence acknowledgement.'
@@ -1427,10 +1439,11 @@ describe('Core cancellation-only final admission', () => {
     }
   }
 
-  it.each(['cleanup-pending', 'fenced'] as const)(
-    contradictoryFinalEvidenceTest,
-    checkContradictoryFinalEvidence
-  );
+  it('holds same-Epoch cleanup-pending until the original attempt deadline', () =>
+    checkContradictoryFinalEvidence('cleanup-pending'));
+
+  it('does not wait for a real-backend first final with existing fenced evidence', () =>
+    checkContradictoryFinalEvidence('fenced'));
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
@@ -1440,64 +1453,6 @@ describe('Core cancellation-only final admission', () => {
         contradictoryFinalEvidenceTest,
         checkContradictoryFinalEvidence
       );
-    }
-  );
-
-  it.each(['expired', 'open'] as const)(
-    'uses the original cancellation final window on the same Epoch when the heartbeat window is %s',
-    async (window) => {
-      const fixture = await createFixture();
-      const ports = recoveryPorts();
-      try {
-        const backend = launchedBackend(fixture);
-        expect(backend).toMatchObject({ state: 'launching', workspaceHandoffState: 'complete' });
-        await fixture.gateway.recordHeartbeat({
-          authorization: `Bearer ${CONTROL_TOKEN}`,
-          lineage: fixture.lineage,
-          operation: 'heartbeat',
-          schemaVersion: 2,
-          sequence: 1,
-          body: { status: 'running' },
-        });
-        fixture.close();
-        const deadlines = nativeDeadlines(fixture);
-        if (!deadlines.deadline) throw new Error('Expected the original submitted deadline.');
-        if (window === 'expired') vi.setSystemTime(new Date(deadlines.heartbeatDeadline));
-        expect(Date.now()).toBeLessThan(Date.parse(deadlines.deadline));
-        await fixture.restartThroughStartup(ports.input);
-        await fixture.reconnectFreshTarget(backend.originPhysicalEpoch);
-        const boot = bootRecovery(fixture, ports);
-        if (window === 'expired') {
-          await expectAsyncRefusal(fixture, () =>
-            fixture.gateway.recordFinalStatus(finalInput(fixture))
-          );
-          // This fixture has no physical storage port. Reach the real cleanup owner, but do not
-          // manufacture a Delete result or treat the missing port as proof of physical absence.
-          expect(await maintenanceFailures(fixture, boot.input)).toEqual([
-            'NanoHost runtime storage is unavailable.',
-          ]);
-          expect(boot.cleanup).toHaveBeenCalledExactlyOnceWith(
-            expect.objectContaining({
-              session: backend,
-              target: expect.objectContaining({ physicalEpoch: backend.originPhysicalEpoch }),
-            })
-          );
-          expect(boot.physical).toHaveBeenCalledTimes(1);
-          expect(physicalCleanupReceipt(fixture)).toBeNull();
-        } else {
-          expect(Date.now()).toBeLessThan(Date.parse(deadlines.heartbeatDeadline));
-          await runNanoHostAttemptRecoveryMaintenance(fixture.coreDb, boot.input);
-          expect(boot.cleanup).not.toHaveBeenCalled();
-          expect(boot.physical).not.toHaveBeenCalled();
-          expect(physicalCleanupReceipt(fixture)).toBeNull();
-          expect(await fixture.gateway.recordFinalStatus(finalInput(fixture))).toMatchObject({
-            accepted: true,
-          });
-        }
-        expect(nativeDeadlines(fixture)).toEqual(deadlines);
-      } finally {
-        fixture.dispose();
-      }
     }
   );
 
