@@ -47,13 +47,11 @@ function main() {
 
   const failures = [];
   let checked = 0;
-  let skipped = 0;
   let equalCount = 0;
   for (const checker of checkers) {
     const scriptPath = join(args.root, checker.script);
     if (!existsSync(scriptPath)) {
-      console.log(`convergence ratchet: missing checker ${checker.script}; skipped`);
-      skipped += 1;
+      failures.push(`missing checker ${checker.script}`);
       continue;
     }
 
@@ -84,9 +82,9 @@ function main() {
     return 1;
   }
 
-  const summary = [`${equalCount} counts equal baseline across ${checked} checkers`];
-  if (skipped > 0) summary.push(`${skipped} missing checker${skipped === 1 ? '' : 's'} skipped`);
-  console.log(`convergence ratchet: ${summary.join('; ')}`);
+  console.log(
+    `convergence ratchet: ${equalCount} counts equal baseline across ${checked} checkers`
+  );
   return 0;
 }
 

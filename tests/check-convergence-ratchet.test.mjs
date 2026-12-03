@@ -111,11 +111,10 @@ test('fails when a count falls below the baseline until the baseline is lowered'
   assert.match(result.stderr, /lower the baseline in the same change/u);
 });
 
-test('reports and skips a missing checker', (t) => {
+test('fails when a checker is missing', (t) => {
   const counts = smallCounts();
   const root = writeFixture(t, { baselineCounts: counts, omit: ['truth-index'] });
   const result = runRatchet(root);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stderr, '');
-  assert.match(result.stdout, /missing checker scripts\/check-truth-index\.mjs; skipped/u);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing checker scripts\/check-truth-index\.mjs/u);
 });
