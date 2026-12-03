@@ -71,7 +71,7 @@ export async function createNativeTaskAdmissionFixture(
     /** Delegates only interrupt refusal to the receiving Harness under test. */
     interruptRefusal?: (
       command: harnessOwner.NanoHostHarnessCommand
-    ) => Promise<'stale' | 'conflict'>;
+    ) => Promise<'stale' | 'conflict' | 'cleanup_required'>;
     /**
      * Optional real Worker consumer for a component fixture. Image/transport facts
      * remain the explicit outside peer; Harness results and file bytes do not.
