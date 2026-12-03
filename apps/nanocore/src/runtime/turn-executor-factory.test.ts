@@ -20758,7 +20758,10 @@ describe('createConfiguredTurnExecutor', () => {
     expect(stock.deletes.size).toBe(2);
   });
 
-  const setupUnclaimedLaunchingAttempt = async (tag: string) => {
+  const setupUnclaimedLaunchingAttempt = async (
+    tag: string,
+    extraOptions?: { readonly terminalInspectHandleState?: 'ready' | 'unknown' }
+  ) => {
     let coreDb = await createFactoryCoreDb();
     const dataRoot = coreDb.dataRoot;
     let store = await createDemoStore({ dataRoot });
@@ -20801,6 +20804,9 @@ describe('createConfiguredTurnExecutor', () => {
       // Stock Codex session.inspect reply for a live running child:
       // packages/worker-shim/src/harness.ts:540-560,906-933; adapters/codex.ts:620-632,654-677.
       terminalInspectChildState: 'running' as const,
+      ...(extraOptions?.terminalInspectHandleState
+        ? { terminalInspectHandleState: extraOptions.terminalInspectHandleState }
+        : {}),
       readRuntimeConfig,
     };
     let native = await createNativeTaskAdmissionFixture(coreDb, store, fixtureOptions);
@@ -21649,7 +21655,12 @@ describe('createConfiguredTurnExecutor', () => {
   );
 
   it('settles fresh-Epoch absence after succeeded Epoch-1 session.close deleted binding row before physical-cleaned', async () => {
-    const ctx = await setupUnclaimedLaunchingAttempt('stock_closed_binding_fresh_epoch');
+    // Stock interrupted fresh Codex session.inspect reports unknown/null native handle before
+    // rollout completion (packages/worker-shim/src/harness.ts:506-509,540-560,725,913-920;
+    // packages/worker-shim/src/adapters/codex.ts:620-632,654-657).
+    const ctx = await setupUnclaimedLaunchingAttempt('stock_closed_binding_fresh_epoch', {
+      terminalInspectHandleState: 'unknown',
+    });
     const closeFinished = Promise.withResolvers<void>();
     const releaseClose = Promise.withResolvers<void>();
     // Stock interrupt + session.close path on Epoch 1:
