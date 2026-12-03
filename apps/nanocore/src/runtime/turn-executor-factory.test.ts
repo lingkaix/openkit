@@ -1589,6 +1589,7 @@ function createStockRetirementPeer(
     close: () => Promise<void>;
     isOpen: () => boolean;
     receiveDelete: (request: NanoHostSessionEffectRequest) => Promise<void>;
+    disconnectHost(): void;
   }>();
   const lostDelete = new Error('Stock NanoHost ended the session without a Delete result.');
   const readTargetRecord = (targetId: string) => readAdmittedTestNanoHost(readCoreDb(), (sqlite) =>
@@ -1670,6 +1671,7 @@ function createStockRetirementPeer(
     expect(target.connectionGeneration).toBe(generation);
     live.set(targetId, {
       generation, close, isOpen: () => !client.closed && !client.destroyed,
+      disconnectHost: () => client.destroy(),
       async receiveDelete(effect) {
         const pending = receiver.effect(effect).then(() => {
           throw new Error('The stock Host did not send a Delete result.');
@@ -1702,6 +1704,17 @@ function createStockRetirementPeer(
     deletes,
     lostDelete,
     isLostDelete,
+    /** Ends the real connection without a Provider reply, as the fenced stock Host does. */
+    async loseProviderReply(targetId: string): Promise<never> {
+      const original = readTarget(targetId);
+      const sender = live.get(targetId);
+      if (!sender?.isOpen() || sender.generation !== original.connectionGeneration)
+        throw new Error('Provider refusal has no live original connection.');
+      lost.set(targetId, original);
+      // Only NanoHost exits. Core's receiver must stay alive to observe the physical close.
+      sender.disconnectHost();
+      throw new Error('Stock Host ended the original Epoch without a Provider reply.');
+    },
     /** Sends the authenticated readiness of a replacement, not a caller-written fence receipt. */
     async renew(targetId = 'target_local', original = lost.get(targetId) ?? readTarget(targetId)) {
       const successor = await connect(targetId);
@@ -8377,7 +8390,12 @@ describe('createConfiguredTurnExecutor', () => {
       effects?: NanoHostSessionEffectRequest[];
       vaultBackend?: () => VaultBackend;
       policyInterception?: PolicyInterception;
-      onImport?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
+      onImport?: (
+        request: NanoHostSessionEffectRequest,
+        stock: ReturnType<typeof createStockRetirementPeer> | null
+      ) => Promise<Record<string, unknown>>;
+      /** Admits live stock transport before the first Provider request. */
+      stockProviderRefusal?: boolean;
       materializationContext?: (input: {
         coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>;
         environmentPackage: AgentEnvironmentPackage;
@@ -8431,7 +8449,7 @@ describe('createConfiguredTurnExecutor', () => {
     const terminalData = { status: 'failed', stopReason: 'error', evidenceManifestDigests: {} } as const;
     const sessionDispatch = createFactoryNanoHostDispatch(effects, {
       onCollection: options.onCollection,
-      onImport: options.onImport,
+      onImport: options.onImport && ((request) => options.onImport!(request, stock)),
       onExport: options.stockRetirement ? async (request) => {
         if (request.input.presence === 'optional') return { state: 'absent' };
         const lineage = {
@@ -8479,12 +8497,17 @@ describe('createConfiguredTurnExecutor', () => {
     const identityId = options.enrollHost
       ? (await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb))).identityId
       : `identity_${label}`;
-    await recordTestNativeRuntimeTarget(coreDb, `target_${label}`, {
-      identityId,
-      physicalEpoch: factoryHostEpoch,
-      allocationAt: '2026-09-06T00:00:00.000Z',
-      readyAt: '2026-09-06T00:00:00.000Z',
-    });
+    if (options.stockProviderRefusal) {
+      if (!stock || !options.enrollHost) throw new Error('Provider refusal requires the enrolled stock peer.');
+      await stock.connect(`target_${label}`);
+    } else {
+      await recordTestNativeRuntimeTarget(coreDb, `target_${label}`, {
+        identityId,
+        physicalEpoch: factoryHostEpoch,
+        allocationAt: '2026-09-06T00:00:00.000Z',
+        readyAt: '2026-09-06T00:00:00.000Z',
+      });
+    }
     const providerConfiguration =
       options.providerAccessShapes === undefined
         ? undefined
@@ -8858,14 +8881,16 @@ describe('createConfiguredTurnExecutor', () => {
         restoreStartObservation?.();
         vault?.lock();
       });
-      const work = admitIdleSupplyResident(`static_provider_${fault}`, {
+      const label = `static_provider_${fault}`;
+      const work = admitIdleSupplyResident(label, {
         effects,
         localIdentity: true,
         enrollHost: true,
         stockRetirement: true,
+        stockProviderRefusal: fault !== 'exact',
         providerAccessShapes: [shape],
         vaultBackend: () => vault!.backend(),
-        onImport: async (request) => {
+        onImport: async (request, stock) => {
           const binding = request.input.providerBinding as Record<string, unknown> | undefined;
           if (!binding) return { state: 'imported' };
           protectionObserved = true;
@@ -8884,7 +8909,9 @@ describe('createConfiguredTurnExecutor', () => {
           expect(listVaultInjectionReceipts(core!)).toEqual([]);
           entered.resolve();
           await release.promise;
-          if (fault === 'unknown-protection') return { state: 'imported' };
+          // apps/nanohost/src/epoch_coordinator.rs:3670–3678,3767–3774 and main.rs:1771–1777,1829:
+          // a Provider protection refusal fences the original Epoch and sends no result.
+          if (fault !== 'exact') return stock!.loseProviderReply(`target_${label}`);
           // The external peer reports protection; Core must correlate and validate it.
           const policyDigest = createHash('sha256')
             .update('admitted-static-provider-effective-policy')
@@ -8902,7 +8929,7 @@ describe('createConfiguredTurnExecutor', () => {
               openshellRelease: '0.1.10',
               profileDigest: createHash('sha256').update(JSON.stringify(shape)).digest('hex'),
               expectedPolicyDigest: policyDigest,
-              observedPolicyDigest: fault === 'wrong-policy' ? '0'.repeat(64) : policyDigest,
+              observedPolicyDigest: policyDigest,
               placeholderOnly: true,
               exposure: 'sandbox-provider',
             },
@@ -9042,10 +9069,40 @@ describe('createConfiguredTurnExecutor', () => {
             const maintenance = factoryStockMaintenance(coreDb, new FsStore({ dataRoot: coreDb.dataRoot }), runtime);
             const turn = attempts.listSchedulerExecutionAttemptsForTurn(coreDb, pkg.scope)[0]!;
             const afterPreparation = new Date(Date.parse(turn.createdAt) + attempts.EXECUTION_ATTEMPT_BUDGET_MS + 1).toISOString();
+            // Probe the stock trace before the preserved old oracle, which expected a Delete on
+            // the dead Epoch. That expectation is not evidence of issuance.
+            if (fault !== 'exact') {
+              expect(stock!.deletes.size).toBe(0);
+              const effectsBefore = [...effects];
+              // Model detection of a failed Provider probe and process restart, not an immediate reconnect.
+              await new Promise<void>((resolve) => setTimeout(resolve, 500));
+              await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+                getNanoHostRuntimeTarget({ sqlite }, `target_${label}`)
+              );
+              await stock!.renew(`target_${label}`);
+              try {
+                await runSchedulerRecoveryMaintenance(coreDb, { ...maintenance, now: () => afterPreparation });
+                await runNanoHostAttemptRecoveryMaintenance(coreDb, maintenance);
+                console.warn('HOLDS-STOCK-PROVIDER', fault, 'maintenance settled');
+              } catch (error) {
+                const pending = error instanceof AggregateError ? error.errors : [error];
+                for (const failure of pending) {
+                  if (failure instanceof Error)
+                    console.warn('HOLDS-STOCK-PROVIDER', fault, failure.message, failure.stack?.split('\n')[1]?.trim());
+                }
+              }
+              const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, turn.attemptId);
+              const placement = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: turn.attemptId })
+              );
+              console.warn('HOLDS-STOCK-PROVIDER', fault, attempt.phase, attempt.terminalCause,
+                Boolean(attempt.fenceRef), Boolean(placement?.releaseProofRef),
+                effects.slice(effectsBefore.length).map(({ kind }) => kind));
+            }
             await runSchedulerRecoveryMaintenance(coreDb, { ...maintenance, now: () => afterPreparation });
             await expect(runNanoHostAttemptRecoveryMaintenance(coreDb, maintenance)).rejects.toThrow();
             expect(stock!.deletes.size).toBe(1);
-            await stock!.renew(`target_static_provider_${fault}`);
+            await stock!.renew(`target_${label}`);
             await runNanoHostAttemptRecoveryMaintenance(coreDb, maintenance);
             expect(attempts.requireSchedulerExecutionAttempt(coreDb, turn.attemptId).phase).toBe('closed');
           };
