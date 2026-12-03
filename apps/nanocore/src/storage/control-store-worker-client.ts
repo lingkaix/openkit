@@ -8911,11 +8911,35 @@ class ControlStoreWorkerClient {
         release = this.enterScope(owner, workspaceId, 'capture') ?? undefined;
         if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
       }
-      // The existing scope gate keeps a chosen Workspace opening stable through this peer read.
-      const idleWorkspace =
-        input.kind === 'idle-intent' && workspaceId
-          ? this.openings.get(`workspace:${workspaceDbPath(opening.command.dataRoot, workspaceId)}`)
-          : undefined;
+      let retiredWorkspaceFileIdentity: string | undefined;
+      let idleWorkspace: Opening | undefined;
+      if (input.kind === 'idle-intent' && workspaceId) {
+        const dataRoot = opening.command.dataRoot;
+        const reader = openCoreReadDb(dataRoot);
+        try {
+          if (
+            reader.sqlite.name !== opening.command.path ||
+            requireSchedulerExecutionAttempt(reader, input.attemptId).workspaceId !== workspaceId
+          )
+            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+          const status = reader.sqlite
+            .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
+            .pluck()
+            .get(workspaceId);
+          const path = workspaceDbPath(dataRoot, workspaceId);
+          if (status === 'retired') {
+            // The closed execution gate stays closed. Capture exclusion protects this file pin.
+            const file = lstatSync(path, { throwIfNoEntry: false });
+            if (!file?.isFile() || file.nlink !== 1 || realpathSync(path) !== path)
+              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+            retiredWorkspaceFileIdentity = `${file.dev}:${file.ino}`;
+          } else {
+            idleWorkspace = this.openings.get(`workspace:${path}`);
+          }
+        } finally {
+          reader.sqlite.close();
+        }
+      }
       const workspaceOwnerIdentity =
         idleWorkspace?.acknowledged &&
         idleWorkspace.command.productOwner?.kind === 'workspace' &&
@@ -8963,6 +8987,7 @@ class ControlStoreWorkerClient {
             input,
             ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
             ...(workspaceOwnerIdentity ? { workspaceOwnerIdentity } : {}),
+            ...(retiredWorkspaceFileIdentity ? { retiredWorkspaceFileIdentity } : {}),
           });
           return (reply as Extract<Success, { operation: 'core-journal' }>).result;
         },

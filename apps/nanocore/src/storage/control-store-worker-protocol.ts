@@ -1960,6 +1960,8 @@ export type ControlWorkerCommand =
           readonly input: ControlCoreJournalInput | ControlCoreImageResult;
           readonly nanoHostOwnerIdentity?: string;
           readonly workspaceOwnerIdentity?: string;
+          /** File identity for cleanup only. It does not identify an admitted Workspace writer. */
+          readonly retiredWorkspaceFileIdentity?: string;
         }
       | { readonly operation: 'worker-image'; readonly input: ControlWorkerImageInput }
       | { readonly operation: 'runtime-target'; readonly input: ControlRuntimeTargetInput }
@@ -3876,12 +3878,13 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
         : value.content === undefined)
     );
   }
-  if (value.operation === 'core-journal')
+  if (value.operation === 'core-journal') {
+    const journal = ControlCoreJournalInputSchema.safeParse(value.input);
     return (
       exactFields(
         value,
         [...scoped, 'input'],
-        ['nanoHostOwnerIdentity', 'workspaceOwnerIdentity']
+        ['nanoHostOwnerIdentity', 'workspaceOwnerIdentity', 'retiredWorkspaceFileIdentity']
       ) &&
       (value.nanoHostOwnerIdentity === undefined ||
         (typeof value.nanoHostOwnerIdentity === 'string' &&
@@ -3889,10 +3892,17 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
       (value.workspaceOwnerIdentity === undefined ||
         (typeof value.workspaceOwnerIdentity === 'string' &&
           /^\d+:\d+$/.test(value.workspaceOwnerIdentity))) &&
-      (ControlCoreJournalInputSchema.safeParse(value.input).success ||
-        ControlCoreImageResultSchema.safeParse(value.input).success) &&
+      (value.retiredWorkspaceFileIdentity === undefined ||
+        (typeof value.retiredWorkspaceFileIdentity === 'string' &&
+          /^\d+:\d+$/.test(value.retiredWorkspaceFileIdentity) &&
+          value.nanoHostOwnerIdentity !== undefined &&
+          value.workspaceOwnerIdentity === undefined &&
+          journal.success &&
+          journal.data.kind === 'idle-intent')) &&
+      (journal.success || ControlCoreImageResultSchema.safeParse(value.input).success) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
+  }
   if (value.operation === 'worker-image')
     return (
       exactFields(value, [...scoped, 'input']) &&

@@ -253,6 +253,7 @@ import {
   ControlProductPreconditionError,
   closeWorkspaceProductReadHandles,
   decode as decodeControlProduct,
+  openControlStoreProductReadHandle,
   readProduct,
 } from './control-store-product-records.js';
 import type { ControlContentPreparation } from './control-store-products.js';
@@ -4425,30 +4426,84 @@ function flush(owner: OwnedDatabase): void {
                         }
                       );
                     }
-                    if (input.kind === 'idle-intent' && request.workspaceOwnerIdentity) {
-                      const workspaceId = input.package.workspaceId;
-                      return withCurrentPeerRead(
-                        workspaceDbPath(db.dataRoot, workspaceId),
-                        request.workspaceOwnerIdentity,
-                        (workspace) =>
-                          sqlite
-                            .transaction(() =>
-                              workspace
-                                .transaction(() =>
-                                  reserveCoreIdleCleanupInDb(
-                                    db,
-                                    input,
-                                    sqlite,
-                                    bindWorkspaceSqlite(workspace, db.dataRoot, workspaceId)
-                                  )
-                                )
-                                .deferred()
+                    if (input.kind === 'idle-intent') {
+                      return sqlite
+                        .transaction(() => {
+                          const { workspaceId } = requireSchedulerExecutionAttempt(
+                            db,
+                            input.attemptId
+                          );
+                          if (input.package.workspaceId !== workspaceId)
+                            throw new CoreJournalRefusal(
+                              'Idle cleanup original Workspace conflicts.'
+                            );
+                          const status = db.sqlite
+                            .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
+                            .pluck()
+                            .get(workspaceId);
+                          const path = workspaceDbPath(db.dataRoot, workspaceId);
+                          const reserve = (workspace: Database.Database) =>
+                            reserveCoreIdleCleanupInDb(
+                              db,
+                              input,
+                              sqlite,
+                              bindWorkspaceSqlite(workspace, db.dataRoot, workspaceId)
+                            );
+                          const { retiredWorkspaceFileIdentity, workspaceOwnerIdentity } = request;
+                          if (status === 'retired') {
+                            const anchor = getWorkerBackendSession({ sqlite }, input.attemptId);
+                            if (
+                              !retiredWorkspaceFileIdentity ||
+                              workspaceOwnerIdentity ||
+                              anchor?.workspaceId !== workspaceId
                             )
-                            .deferred()
-                      );
+                              throw new CoreJournalRefusal(
+                                'Idle cleanup has no exact retired original Workspace pin.'
+                              );
+                            // This file has no admitted writer. Recheck its identity at the reservation.
+                            const assertPinnedFile = () => {
+                              const file = lstatSync(path, { throwIfNoEntry: false });
+                              if (
+                                !file?.isFile() ||
+                                file.nlink !== 1 ||
+                                `${file.dev}:${file.ino}` !== retiredWorkspaceFileIdentity ||
+                                realpathSync(path) !== path
+                              )
+                                throw new CoreJournalRefusal(
+                                  'Idle cleanup retired original Workspace file changed.'
+                                );
+                            };
+                            assertPinnedFile();
+                            const reader = openControlStoreProductReadHandle(path, {
+                              kind: 'workspace',
+                              workspaceId,
+                            });
+                            try {
+                              return reader.sqlite
+                                .transaction(() => {
+                                  assertPinnedFile();
+                                  const reservation = reserve(reader.sqlite);
+                                  assertPinnedFile();
+                                  return reservation;
+                                })
+                                .deferred();
+                            } finally {
+                              reader.close();
+                            }
+                          }
+                          if (retiredWorkspaceFileIdentity)
+                            throw new CoreJournalRefusal(
+                              'Idle cleanup original Workspace is not retired.'
+                            );
+                          return workspaceOwnerIdentity
+                            ? withCurrentPeerRead(path, workspaceOwnerIdentity, (workspace) =>
+                                workspace.transaction(() => reserve(workspace)).deferred()
+                              )
+                            : reserveCoreIdleCleanupInDb(db, input, sqlite);
+                        })
+                        .deferred();
                     }
                     if (
-                      request.input.kind === 'idle-intent' ||
                       request.input.kind === 'sandbox-release-refusal' ||
                       request.input.kind === 'image-abandon'
                     ) {
