@@ -1443,6 +1443,7 @@ function createFactoryNanoHostDispatch(
     async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
       const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
       effects.push(request);
+      // Stock reply: apps/nanohost/src/main.rs:822-828; guard: apps/nanohost/src/epoch_coordinator.rs:3538-3579.
       if (request.kind === 'image.acquire')
         return {
           digest: String(request.input.imageReference).startsWith('sha256:')
@@ -1450,10 +1451,12 @@ function createFactoryNanoHostDispatch(
             : `sha256:${'a'.repeat(64)}`,
         };
       if (request.kind === 'image.build') return { digest: `sha256:${'a'.repeat(64)}` };
+      // Stock reply: apps/nanohost/src/main.rs:1022-1024; guard: apps/nanohost/src/epoch_coordinator.rs:2815-2819.
       if (request.kind === 'image.inspect') {
         hooks.onInspect?.();
         return nanoHostImageInspection(request);
       }
+      // Stock reply: apps/nanohost/src/main.rs:746-781; guard: apps/nanohost/src/epoch_coordinator.rs:3217-3363.
       if (request.kind === 'sandbox.create') {
         const placement = WorkerStoragePlacementRecordSchema.parse(request.input.placement);
         if (
@@ -8892,7 +8895,13 @@ describe('createConfiguredTurnExecutor', () => {
         vaultBackend: () => vault!.backend(),
         onImport: async (request, stock) => {
           const binding = request.input.providerBinding as Record<string, unknown> | undefined;
-          if (!binding) return { state: 'imported' };
+          if (!binding)
+            // Stock reply: apps/nanohost/src/main.rs:999-1009, epoch_coordinator.rs:3883-3892;
+            // state guard: epoch_coordinator.rs:3785-3900 (current ready Sandbox and verified staging).
+            return {
+              byteLength: request.input.entryKind === 'directory' ? 0 : request.input.byteLength,
+              reference: `sandbox://${String(request.input.sandboxId)}/${String(request.input.slot)}/${String(request.input.relativePath)}`,
+            };
           protectionObserved = true;
           expect(JSON.stringify(request).includes(material)).toBe(false);
           expect(binding).toMatchObject({
@@ -8916,8 +8925,11 @@ describe('createConfiguredTurnExecutor', () => {
           const policyDigest = createHash('sha256')
             .update('admitted-static-provider-effective-policy')
             .digest('hex');
+          // Stock reply: apps/nanohost/src/main.rs:989-997, epoch_coordinator.rs:3768-3770,
+          // openshell_provider_delivery.rs:185-205; state guard: epoch_coordinator.rs:3689-3774.
           return {
-            state: 'imported',
+            byteLength: request.input.byteLength,
+            reference: `sandbox://${String(request.input.sandboxId)}/${String(request.input.slot)}/${String(request.input.relativePath)}`,
             providerProtection: {
               declarationId: binding.declarationId,
               grantId,
@@ -9066,45 +9078,152 @@ describe('createConfiguredTurnExecutor', () => {
         }) => {
           ownerStage = 'governed-delivery';
           recoverPreparation = async () => {
-            const maintenance = factoryStockMaintenance(coreDb, new FsStore({ dataRoot: coreDb.dataRoot }), runtime);
+            const store = new FsStore({ dataRoot: coreDb.dataRoot });
+            const maintenance = factoryStockMaintenance(coreDb, store, runtime);
             const turn = attempts.listSchedulerExecutionAttemptsForTurn(coreDb, pkg.scope)[0]!;
-            const afterPreparation = new Date(Date.parse(turn.createdAt) + attempts.EXECUTION_ATTEMPT_BUDGET_MS + 1).toISOString();
-            // Probe the stock trace before the preserved old oracle, which expected a Delete on
-            // the dead Epoch. That expectation is not evidence of issuance.
-            if (fault !== 'exact') {
-              expect(stock!.deletes.size).toBe(0);
-              const effectsBefore = [...effects];
-              // Model detection of a failed Provider probe and process restart, not an immediate reconnect.
-              await new Promise<void>((resolve) => setTimeout(resolve, 500));
-              await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
-                getNanoHostRuntimeTarget({ sqlite }, `target_${label}`)
+            const afterPreparation = new Date(
+              Date.parse(turn.createdAt) + attempts.EXECUTION_ATTEMPT_BUDGET_MS + 1
+            ).toISOString();
+            // After Provider refusal, stock NanoHost fences the Epoch and ends the session with no
+            // reply; no Delete is sent on the terminated Epoch (apps/nanohost/src/epoch_coordinator.rs:3670-3678,3767-3774;
+            // apps/nanohost/src/main.rs:1771-1777,1829).
+            expect(stock!.deletes.size).toBe(0);
+            expect(
+              effects.filter(({ kind }) => kind === 'bridge.close' || kind === 'sandbox.delete')
+            ).toEqual([]);
+            // Model detection of a failed Provider probe and process restart, not an immediate reconnect.
+            await new Promise<void>((resolve) => setTimeout(resolve, 500));
+            const originalPlacement = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => {
+              getNanoHostRuntimeTarget({ sqlite }, `target_${label}`);
+              return storageOwners.getWorkerStoragePlacement(
+                { sqlite },
+                { createAttemptId: turn.attemptId }
               );
-              await stock!.renew(`target_${label}`);
-              try {
-                await runSchedulerRecoveryMaintenance(coreDb, { ...maintenance, now: () => afterPreparation });
-                await runNanoHostAttemptRecoveryMaintenance(coreDb, maintenance);
-                console.warn('HOLDS-STOCK-PROVIDER', fault, 'maintenance settled');
-              } catch (error) {
-                const pending = error instanceof AggregateError ? error.errors : [error];
-                for (const failure of pending) {
-                  if (failure instanceof Error)
-                    console.warn('HOLDS-STOCK-PROVIDER', fault, failure.message, failure.stack?.split('\n')[1]?.trim());
-                }
-              }
-              const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, turn.attemptId);
-              const placement = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: turn.attemptId })
-              );
-              console.warn('HOLDS-STOCK-PROVIDER', fault, attempt.phase, attempt.terminalCause,
-                Boolean(attempt.fenceRef), Boolean(placement?.releaseProofRef),
-                effects.slice(effectsBefore.length).map(({ kind }) => kind));
-            }
-            await runSchedulerRecoveryMaintenance(coreDb, { ...maintenance, now: () => afterPreparation });
-            await expect(runNanoHostAttemptRecoveryMaintenance(coreDb, maintenance)).rejects.toThrow();
-            expect(stock!.deletes.size).toBe(1);
-            await stock!.renew(`target_${label}`);
+            });
+            if (!originalPlacement) throw new Error('Provider refusal lost its original placement.');
+            const successorTarget = await stock!.renew(`target_${label}`);
+            const appliedFenceRef = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+              readAppliedOriginalEpochFenceRef(
+                coreDb,
+                sqlite,
+                successorTarget,
+                originalPlacement.originHostEpochId
+              )
+            );
+            expect(appliedFenceRef).toEqual(expect.any(String));
+            await runSchedulerRecoveryMaintenance(coreDb, {
+              ...maintenance,
+              now: () => afterPreparation,
+            });
             await runNanoHostAttemptRecoveryMaintenance(coreDb, maintenance);
-            expect(attempts.requireSchedulerExecutionAttempt(coreDb, turn.attemptId).phase).toBe('closed');
+            // (a) Core fences the attempt.
+            const closedAttempt = attempts.requireSchedulerExecutionAttempt(coreDb, turn.attemptId);
+            expect(closedAttempt.fenceRef).toBe(appliedFenceRef);
+            // (b) Zero Host cleanup sends occur on the old Epoch.
+            expect(stock!.deletes.size).toBe(0);
+            expect(
+              effects.filter(({ kind }) => kind === 'bridge.close' || kind === 'sandbox.delete')
+            ).toEqual([]);
+            // (c) The existing Native owner verifies the detached generation.
+            const releasedPlacement = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+              storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: turn.attemptId })
+            );
+            expect(releasedPlacement?.releaseProofRef).toEqual(expect.any(String));
+            // (d) Core closes.
+            expect(closedAttempt.phase).toBe('closed');
+            // (e) After Core closes, the next Turn in the same Workspace starts on the freed target
+            // at the fresh Epoch with exactly one Create there, using stock replies:
+            // image.acquire (apps/nanohost/src/main.rs:822-828), image.inspect (apps/nanohost/src/main.rs:1022-1024),
+            // sandbox.create (apps/nanohost/src/main.rs:746-781; guard: apps/nanohost/src/epoch_coordinator.rs:3217-3363).
+            const successorLabel = `${label}_successor`;
+            const successorPkg = await completeNanoHostPackage({
+              extensions: {
+                openkit: {
+                  workerStorage: {
+                    workSlotRef: workerStorageDefaultWorkSlotRef(
+                      pkg.scope.workspaceId,
+                      pkg.scope.threadId
+                    ),
+                  },
+                },
+              },
+              scope: {
+                workspaceId: pkg.scope.workspaceId,
+                threadId: pkg.scope.threadId,
+                agentSessionId: testEntityId('as', successorLabel),
+                turnId: testEntityId('tu', successorLabel),
+                triggerActor: pkg.scope.triggerActor,
+              },
+              snapshotId: `snapshot_${successorLabel}`,
+            });
+            const successorAttemptId = testEntityId('attempt', successorLabel);
+            const successorBindingRef = `sandbox-binding:${successorLabel}`;
+            const now = () => new Date().toISOString();
+            const successorAdmission = await admitCoreScheduler(coreDb, {
+              mode: 'create',
+              entry: {
+                backendId: 'nanohost',
+                queueEntryId: `queue:${successorAttemptId}`,
+                requestId: successorPkg.scope.requestId,
+                requestedAgentId: successorPkg.agent.agentId,
+                threadId: successorPkg.scope.threadId,
+                triggerActor: successorPkg.scope.triggerActor,
+                turnId: successorPkg.scope.turnId,
+                inputRef: await stageSchedulerStartInput(
+                  coreDb.dataRoot,
+                  successorPkg.scope,
+                  successorPkg.scope.requestId ?? `queue:${successorAttemptId}`,
+                  'Successor Turn after static Provider refusal'
+                ),
+                workspaceId: successorPkg.scope.workspaceId,
+                timestamp: now(),
+              },
+            });
+            if (successorAdmission.kind !== 'queue')
+              throw new Error('Successor admission did not publish.');
+            await nativeAttemptOwners.createSchedulerExecutionAttempt(coreDb, {
+              entry: successorAdmission.entry,
+              attemptId: successorAttemptId,
+              preparationInput: { admission: successorAdmission.entry },
+              now,
+            });
+            await nativeAttemptOwners.bindSchedulerExecutionAttemptSession(coreDb, {
+              attemptId: successorAttemptId,
+              agentSessionId: successorPkg.scope.agentSessionId,
+              now,
+            });
+            await nativeAttemptOwners.bindNanoHostAttemptPreparation(coreDb, {
+              attemptId: successorAttemptId,
+              agentSessionId: successorPkg.scope.agentSessionId,
+              inputRef: successorPkg.snapshotId,
+              bindingRef: successorBindingRef,
+              sessionCompatibilityKey: (
+                successorPkg.extensions.openkit as {
+                  sessionWorkspace: SessionWorkspaceMaterializationPlan;
+                }
+              ).sessionWorkspace.compatibilityKey.digest,
+              now,
+            });
+            await anchorNanoHostMaterialization(coreDb, backend, successorPkg);
+            const effectsBeforeSuccessor = effects.length;
+            await backend.materialize(successorPkg, {
+              dataRoot: coreDb.dataRoot,
+              workspaceRoots: [],
+              sandboxBindingRef: successorBindingRef,
+            });
+            const successorCreates = effects
+              .slice(effectsBeforeSuccessor)
+              .filter(({ kind }) => kind === 'sandbox.create');
+            expect(successorCreates).toHaveLength(1);
+            const successorPlacement = WorkerStoragePlacementRecordSchema.parse(
+              successorCreates[0]!.input.placement
+            );
+            expect(successorPlacement.runtimeTargetId).toBe(`target_${label}`);
+            expect(successorPlacement.originHostEpochId).toBe(successorTarget.physicalEpoch);
+            expect(successorPlacement.storageRef).toBe(originalPlacement.storageRef);
+            expect(successorPlacement.writerGeneration).toBeGreaterThan(
+              originalPlacement.writerGeneration
+            );
           };
           const accept = runtime.acceptNanoHostHarnessCommand.bind(runtime);
           const observation = vi
