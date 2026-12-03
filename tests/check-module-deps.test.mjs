@@ -122,6 +122,25 @@ test('module dependency checker accepts a valid fixture and prints owned counts'
   });
 });
 
+test('module dependency checker rejects a missing or empty source root', (t) => {
+  const missing = makeFixture(t);
+  missing.map.sourceRoot = 'missing-graph-root';
+  writeFileSync(missing.mapPath, `${JSON.stringify(missing.map, null, 2)}\n`);
+  const missingResult = runChecker(missing.root, missing.mapPath);
+  assert.equal(missingResult.status, 1);
+  assert.match(missingResult.stderr, /sourceRoot does not exist: missing-graph-root/u);
+  assert.equal(missingResult.stdout, '');
+
+  const empty = makeFixture(t);
+  mkdirSync(join(empty.root, 'empty-graph-root'));
+  empty.map.sourceRoot = 'empty-graph-root';
+  writeFileSync(empty.mapPath, `${JSON.stringify(empty.map, null, 2)}\n`);
+  const emptyResult = runChecker(empty.root, empty.mapPath);
+  assert.equal(emptyResult.status, 1);
+  assert.match(emptyResult.stderr, /sourceRoot has no files: empty-graph-root/u);
+  assert.equal(emptyResult.stdout, '');
+});
+
 test('module dependency checker rejects a missing cited path', (t) => {
   const { root, mapPath, map } = makeFixture(t);
   map.modules[0].publicEntryPoints[0].path = 'apps/nanocore/src/missing.ts';

@@ -279,11 +279,9 @@
         "scheduler_admission_entries",
         "scheduler_execution_attempts",
         "worker_backend_sessions",
-        "worker_start_bindings",
         "worker_control_records",
         "worker_control_rejected_evidence",
-        "worker_control_sequence_fingerprints",
-        "worker_image_settlements"
+        "worker_control_sequence_fingerprints"
       ],
       "pathGlobs": [
         "apps/nanocore/src/scheduler-records.ts",
@@ -455,8 +453,7 @@
         "agent_session_runtime_bindings",
         "agent_session_runtime_binding_image_digests",
         "worker_storage_bindings",
-        "worker_storage_contributors",
-        "worker_storage_participants"
+        "worker_storage_contributors"
       ],
       "pathGlobs": [
         "apps/nanocore/src/runtime/nanohost-harness*.ts",
@@ -554,7 +551,8 @@
         "vault_injection_receipts",
         "vault_use_records",
         "Encrypted Vault file store",
-        "openkit_access_tokens"
+        "openkit_access_tokens",
+        "worker_image_settlements"
       ],
       "pathGlobs": [
         "apps/nanocore/src/auth/access-token*.ts",

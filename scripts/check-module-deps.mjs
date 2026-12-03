@@ -68,7 +68,14 @@ export function analyzeModuleDeps(root, mapPath) {
   if (errors.length === 0) validateGlobs(root, map, errors);
   if (errors.length > 0) return { ok: false, errors };
 
+  const sourceAbsolute = join(root, map.sourceRoot);
+  if (!existsSync(sourceAbsolute) || !statSync(sourceAbsolute).isDirectory()) {
+    return { ok: false, errors: [`sourceRoot does not exist: ${map.sourceRoot}`] };
+  }
   const files = collectTypeScriptFiles(root, map.sourceRoot);
+  if (files.length === 0) {
+    return { ok: false, errors: [`sourceRoot has no files: ${map.sourceRoot}`] };
+  }
   const compiled = new Map(
     map.modules.map((module) => [module.id, module.pathGlobs.map((glob) => compileGlob(glob))])
   );
