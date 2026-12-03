@@ -1084,7 +1084,9 @@ async function cleanupOriginalPreparation(
       return true;
     const session = await cleanup(attempt, authorize, now, false, readyBinding);
     if (session === 'untouched-resident') return session;
-    if (readyBinding) attempt = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+    // A later-Epoch preparation may have committed its retirement fence before physical cleanup.
+    if (readyBinding || attempt.deadline === null)
+      attempt = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
     if (session.state !== 'cleaned') {
       const materializationNotPublished = !hasPublishedHandoff();
       if (!materializationNotPublished) {
@@ -1118,7 +1120,7 @@ async function cleanupOriginalPreparation(
       if (attempt.deadline === null && !readyBinding) {
         await input.releaseRecoveryScopes(
           attempt.attemptId,
-          `worker-backend:${attempt.attemptId}:${session.physicalCleanedAt}`
+          attempt.fenceRef ?? `worker-backend:${attempt.attemptId}:${session.physicalCleanedAt}`
         );
         return true;
       }

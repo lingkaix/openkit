@@ -19,6 +19,7 @@ import {
 import {
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
+  readOriginalNanoHostPlacementForAttempt,
 } from '../runtime/nanohost-harness-records.js';
 import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -428,6 +429,69 @@ export async function cleanupNanoHostPreparation(
     // A reopened same-Epoch claim can only settle its retained result, never issue a new command.
     throw new ControlProductPreconditionError();
   }
+  let fencedPreparation = false;
+  if (
+    !canClaim &&
+    occurrence?.firstOperation === 'sandbox.delete' &&
+    before.session.workspaceHandoffState === 'pending' &&
+    attempt.operationId !== null &&
+    attempt.deadline === null
+  ) {
+    // The Workspace reader above qualified the original Create. A surviving Native claim can
+    // join retirement only for that activated placement and its own applied Epoch coverage.
+    const { session, target } = before;
+    const applied = owner.readWorkerCompletion((sqlite) => {
+      const original = readOriginalNanoHostPlacementForAttempt(
+        { sqlite },
+        session,
+        attempt.fenceRef === null ? 'held' : 'retained'
+      );
+      if (
+        !original ||
+        original.sandboxBindingRef !== attempt.bindingRef ||
+        original.placement.createAttemptId !== attempt.attemptId ||
+        original.placement.createOperationId !== attempt.operationId ||
+        original.placement.providerNativeId === null ||
+        target.physicalEpoch === session.originPhysicalEpoch ||
+        target.connectionGeneration <= occurrence.connectionGeneration ||
+        !isDeepStrictEqual(
+          occurrence,
+          prepareNanoHostCleanupOccurrence(
+            session,
+            {
+              ...target,
+              physicalEpoch: session.originPhysicalEpoch,
+              connectionGeneration: occurrence.connectionGeneration,
+            },
+            'sandbox.delete'
+          )
+        )
+      )
+        return null;
+      return readAppliedOriginalEpochFenceRef(coreDb, sqlite, target, session.originPhysicalEpoch);
+    });
+    if (
+      applied.state !== 'ready' ||
+      !applied.value ||
+      (attempt.fenceRef !== null && attempt.fenceRef !== applied.value) ||
+      !authorize() ||
+      !isDeepStrictEqual(observe(), before)
+    )
+      throw new ControlProductPreconditionError();
+    if (!attempt.fenceRef) {
+      const fenced = await acceptSchedulerExecutionObservation(coreDb, {
+        ...schedulerExecutionCorrelation(attempt),
+        disposition: attempt.disposition,
+        execution: 'terminal',
+        fenceRef: applied.value,
+        outcomeRef: null,
+      });
+      if (fenced?.phase !== 'closing' || fenced.fenceRef !== applied.value)
+        throw new ControlProductPreconditionError();
+      attempt = fenced;
+    }
+    fencedPreparation = true;
+  }
   const continuation =
     canClaim && occurrence
       ? createNanoHostCleanupContinuation(owner, {
@@ -447,6 +511,7 @@ export async function cleanupNanoHostPreparation(
       assertCurrent,
       cleanupOnly: true,
       captureReadOnly: true,
+      ...(fencedPreparation ? { retainFencedSandbox: true } : {}),
       admit: (command) => {
         assertCurrent();
         if (!continuation) throw new ControlProductPreconditionError();
@@ -455,7 +520,10 @@ export async function cleanupNanoHostPreparation(
     });
     if (
       result.kind === 'idle-deleted' ||
-      (result.kind === 'deleted' && !continuation?.admittedDelete(result.requestId))
+      (result.kind === 'deleted' && !continuation?.admittedDelete(result.requestId)) ||
+      (fencedPreparation &&
+        (result.kind !== 'fenced-absence' ||
+          result.originPhysicalEpoch !== before.session.originPhysicalEpoch))
     )
       throw new ControlProductPreconditionError();
   } catch (error) {
