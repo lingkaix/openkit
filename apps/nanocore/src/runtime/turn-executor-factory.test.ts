@@ -20159,7 +20159,7 @@ describe('createConfiguredTurnExecutor', () => {
         firstClaimedCleanupOperation: native.runtime.firstClaimedCleanupOperation,
         now: () => new Date().toISOString(),
         projectRecoveredTurn: async (subject) => {
-          const admission = attempts.requireSchedulerExecutionAttemptAdmissionContext(
+          const admission = attemptActionOwners.requireSchedulerExecutionAttemptAdmissionContext(
             coreDb,
             subject.attemptId
           );
@@ -20381,8 +20381,16 @@ describe('createConfiguredTurnExecutor', () => {
         workspaceDb.sqlite.close();
       }
     };
+    // Spec docs/specs/20260703-durable_scheduler_design.md:142 & core-journal-native.ts:2882-2904:
+    // the owner accepts refs only for existing ended noncompleted Workspace handoff steps. On this
+    // stock unproved-cleanup path, worker.terminal-publication is created at launch
+    // (C/runtime/worker-governance-turn-executor.ts:4425,7749-7765) and completed by the
+    // interrupted Turn handoff (C/runtime/worker-turn-failure.ts:289-310,660-678); finishLaunchedTurn
+    // never runs, so worker.collect.transcript (worker-governance-turn-executor.ts:5842-5870),
+    // worker.collect.capture (:6027-6036), and worker.collect.publication (:6060-6069) are never
+    // created. The complete selection therefore has missingHandoffRefs: [] per scope.
     const missingHandoffRefs = await readMissingHandoffRefs();
-    expect(missingHandoffRefs.length).toBeGreaterThan(0);
+    expect(missingHandoffRefs).toEqual([]);
     const adminToken = createOpenKitAccessTokenRecord(coreDb, {
       ownerUserId,
       scope: 'server-admin',
