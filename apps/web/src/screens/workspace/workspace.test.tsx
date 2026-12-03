@@ -1187,10 +1187,10 @@ describe('Needs you (board 07)', () => {
         /This approval includes a scoped grant\. Review who may act, the actions, the resources, and when the grant ends\./
       )
     ).toBeInTheDocument();
-    expect(screen.getByText(/Plan content:/)).toBeInTheDocument();
-    expect(screen.getByText(/Intent: Ship the market report/)).toBeInTheDocument();
-    expect(screen.getByText(/Who may act:/)).toBeInTheDocument();
-    expect(screen.getByText(/Use limit: 1/)).toBeInTheDocument();
+    expect(screen.getByText(/Plan content \(field "bytes"\): object/)).toBeInTheDocument();
+    expect(screen.getByText(/Field "intent": text "Ship the market report"/)).toBeInTheDocument();
+    expect(screen.getByText(/Field "subjects": array/)).toBeInTheDocument();
+    expect(screen.getByText(/Field "uses": number 1/)).toBeInTheDocument();
     expect(screen.queryByText(effectDetail)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Allow' })).toBeEnabled();
   });

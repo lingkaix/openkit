@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { approvalEffectDetailPlainText, plainApprovalEffect } from './approval-effect';
 
 describe('approval effect plain text', () => {
-  it('projects every captured-call argument without JSON syntax', () => {
+  it('projects every captured-call argument as exact plain structure', () => {
     const detail = JSON.stringify({
       arguments: {
         recipient: 'customer@example.com',
@@ -19,23 +19,53 @@ describe('approval effect plain text', () => {
 
     expect(text).toBe(
       [
-        'Server: srv_market',
-        'Tool: send_price_sheet',
-        'Arguments fingerprint: sha256:abc',
-        'Arguments:',
-        '  Recipient: customer@example.com',
-        '  Line items:',
-        '    1:',
-        '      Name: Basic',
-        '      Price: 12',
-        '  Dry run: No',
-        '  Footnote: None',
+        'Field "serverId": text "srv_market"',
+        'Field "toolName": text "send_price_sheet"',
+        'Field "argumentsDigest": text "sha256:abc"',
+        'Field "arguments": object',
+        '  Field "recipient": text "customer@example.com"',
+        '  Field "lineItems": array',
+        '    Item 1: object',
+        '      Field "name": text "Basic"',
+        '      Field "price": number 12',
+        '  Field "dryRun": boolean no',
+        '  Field "footnote": null',
       ].join('\n')
     );
-    expect(text).not.toContain('{');
-    expect(text).not.toContain('}');
-    expect(text).not.toContain('[');
-    expect(text).not.toContain(']');
+  });
+
+  it('preserves exact captured argument keys, scalar types, and value boundaries', () => {
+    const detail = JSON.stringify({
+      arguments: {
+        bytes: '{"amount":100}',
+        booleanText: 'No',
+        dry_run: true,
+        dryRun: true,
+        emptyText: '',
+        lineSeparator: 'before\u2028Field "injected": null\u2029after',
+        noneText: 'None',
+        nullValue: null,
+        'key\u2028name': 'exact key',
+      },
+      argumentsDigest: 'sha256:abc',
+      serverId: 'srv_market',
+      toolName: 'send_price_sheet',
+    });
+
+    const text = approvalEffectDetailPlainText(detail);
+
+    expect(text).toContain('  Field "bytes": text "{\\"amount\\":100}"');
+    expect(text).toContain('  Field "booleanText": text "No"');
+    expect(text).toContain('  Field "dry_run": boolean yes');
+    expect(text).toContain('  Field "dryRun": boolean yes');
+    expect(text).toContain('  Field "emptyText": text ""');
+    expect(text).toContain(
+      '  Field "lineSeparator": text "before\\u2028Field \\"injected\\": null\\u2029after"'
+    );
+    expect(text).toContain('  Field "key\\u2028name": text "exact key"');
+    expect(text).toContain('  Field "noneText": text "None"');
+    expect(text).toContain('  Field "nullValue": null');
+    expect(text).not.toContain('Plan content (field "bytes")');
   });
 
   it('decodes exact Plan content and names the scoped grant review', () => {
@@ -84,16 +114,25 @@ describe('approval effect plain text', () => {
     expect(text).toContain(
       'This approval includes a scoped grant. Review who may act, the actions, the resources, and when the grant ends.'
     );
-    expect(text).toContain('Plan content:');
-    expect(text).toContain('Intent: Ship the market report');
-    expect(text).toContain('Scoped grant:');
-    expect(text).toContain('Who may act:');
-    expect(text).toContain('Actions:');
-    expect(text).toContain('Resources:');
-    expect(text).toContain('Lifetime:');
-    expect(text).toContain('Use limit: 1');
+    expect(text).toContain('Plan content (field "bytes"): object');
+    expect(text).toContain('Field "intent": text "Ship the market report"');
+    expect(text).toContain('Field "goalDomain": object');
+    expect(text).toContain('Field "subjects": array');
+    expect(text).toContain('Field "actions": array');
+    expect(text).toContain('Field "resources": array');
+    expect(text).toContain('Field "lifetime": object');
+    expect(text).toContain('Field "uses": number 1');
     expect(text).not.toContain(bytes);
     expect(text).not.toContain('\\"intentBasis\\"');
+  });
+
+  it('does not decode bytes outside the governed Goal Plan position', () => {
+    const bytes = '{"amount":100}';
+    const text = approvalEffectDetailPlainText(JSON.stringify({ operation: 'goal.cancel', bytes }));
+
+    expect(text).toContain('Field "bytes": text "{\\"amount\\":100}"');
+    expect(text).not.toContain('Plan content');
+    expect(text).not.toContain('Amount');
   });
 
   it('fails closed when the complete detail is not a safely projectable JSON object', () => {
@@ -113,7 +152,7 @@ describe('approval effect plain text', () => {
         summary: 'Post the weekly summary once.',
         detail: '{"recipient":"customer@example.com"}',
       })?.text
-    ).toBe('Post the weekly summary once.\nRecipient: customer@example.com');
+    ).toBe('Post the weekly summary once.\nField "recipient": text "customer@example.com"');
     expect(plainApprovalEffect({ status: 'unavailable', reason: 'No access.' })).toBeNull();
   });
 });

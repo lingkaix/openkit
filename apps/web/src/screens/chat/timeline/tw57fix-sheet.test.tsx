@@ -178,10 +178,14 @@ describe('TW57FIX sheet admission gates', () => {
     const { tree } = mountSheet('approval');
     render(tree());
     const dialog = await screen.findByRole('dialog', { name: 'Decision' });
-    expect(within(dialog).getByText(/Server: srv_market/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/Tool: send_price_sheet/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/Recipient: customer@example\.com/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/Send copy: Yes/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Field "serverId": text "srv_market"/)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/Field "toolName": text "send_price_sheet"/)
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/Field "recipient": text "customer@example\.com"/)
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText(/Field "sendCopy": boolean yes/)).toBeInTheDocument();
     expect(within(dialog).queryByText(APPROVAL_DETAIL)).not.toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeEnabled();
     expect(within(dialog).getByRole('button', { name: 'Deny' })).toBeEnabled();

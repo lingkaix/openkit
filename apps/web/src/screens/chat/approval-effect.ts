@@ -34,35 +34,14 @@ const MAX_STRUCTURE_DEPTH = 512;
 
 class EffectDepthExceeded extends Error {}
 
-const KEY_LABELS: Record<string, string> = {
-  arguments: 'Arguments',
-  argumentsDigest: 'Arguments fingerprint',
-  bytes: 'Plan content',
-  goalDomain: 'Scoped grant',
-  goalId: 'Goal',
-  lifetime: 'Lifetime',
-  mcpId: 'MCP server',
-  notAfter: 'Not after',
-  planVersionId: 'Plan version',
-  resources: 'Resources',
-  scope: 'Scope',
-  serverId: 'Server',
-  subjects: 'Who may act',
-  threadId: 'Thread ID',
-  toolName: 'Tool',
-  turnId: 'Turn ID',
-  uses: 'Use limit',
-  workspaceId: 'Workspace ID',
-  userId: 'User ID',
-};
-
 /**
  * Projects canonical detail JSON into labeled plain-text lines.
  *
- * Every object entry, array item, and scalar remains represented. Immutable Plan
- * bytes are themselves JSON, so they are decoded into the same labeled form; the
- * surrounding digest still names the exact bytes. Malformed, non-object, or
- * excessively nested detail cannot support a grant and returns null.
+ * Every object entry, array item, and scalar remains represented with its exact
+ * key, type, and value boundary. Immutable Goal Plan bytes are themselves JSON,
+ * so only the typed `goal.plan.approve` bytes field is decoded into the same
+ * labeled form; the surrounding digest still names the exact bytes. Malformed,
+ * non-object, or excessively nested detail cannot support a grant and returns null.
  */
 export function approvalEffectDetailPlainText(detail: string): string | null {
   const value = parseJson(detail);
@@ -75,7 +54,7 @@ export function approvalEffectDetailPlainText(detail: string): string | null {
     );
   }
   try {
-    renderObjectEntries(value, 0, lines);
+    renderObjectEntries(value, 0, lines, value.operation === 'goal.plan.approve');
   } catch (error) {
     if (error instanceof EffectDepthExceeded) return null;
     throw error;
@@ -109,7 +88,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function renderObjectEntries(
   value: Record<string, unknown>,
   indent: number,
-  lines: string[]
+  lines: string[],
+  decodePlanBytes = false
 ): void {
   const entries = Object.entries(value).toSorted(
     ([left], [right]) =>
@@ -120,15 +100,18 @@ function renderObjectEntries(
     return;
   }
   for (const [key, original] of entries) {
-    const item = displayValue(key, original);
-    const label = labelForKey(key);
+    const isPlanBytes = decodePlanBytes && key === 'bytes';
+    const item = isPlanBytes ? planBytesDisplayValue(original) : original;
+    const label = labelForKey(key, isPlanBytes);
     const prefix = `${spaces(indent)}${label}:`;
     if (isScalar(item)) {
       appendScalar(lines, `${prefix} `, item, indent + 2);
     } else if (isEmptyStructured(item)) {
-      lines.push(`${prefix} ${Array.isArray(item) ? 'No items.' : 'No fields.'}`);
+      lines.push(
+        `${prefix} ${Array.isArray(item) ? 'array with no items' : 'object with no fields'}`
+      );
     } else {
-      lines.push(prefix);
+      lines.push(`${prefix} ${Array.isArray(item) ? 'array' : 'object'}`);
       renderStructured(item, indent + 2, lines);
     }
   }
@@ -144,13 +127,15 @@ function renderStructured(value: unknown, indent: number, lines: string[]): void
       return;
     }
     value.forEach((item, index) => {
-      const prefix = `${spaces(indent)}${index + 1}:`;
+      const prefix = `${spaces(indent)}Item ${index + 1}:`;
       if (isScalar(item)) {
         appendScalar(lines, `${prefix} `, item, indent + 2);
       } else if (isEmptyStructured(item)) {
-        lines.push(`${prefix} ${Array.isArray(item) ? 'No items.' : 'No fields.'}`);
+        lines.push(
+          `${prefix} ${Array.isArray(item) ? 'array with no items' : 'object with no fields'}`
+        );
       } else {
-        lines.push(prefix);
+        lines.push(`${prefix} ${Array.isArray(item) ? 'array' : 'object'}`);
         renderStructured(item, indent + 2, lines);
       }
     });
@@ -171,14 +156,14 @@ function appendScalar(
 }
 
 function scalarText(value: string | number | boolean | null): string {
-  if (value === null) return 'None';
-  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (typeof value === 'number') return String(value);
-  return value.length > 0 ? value : 'Empty text';
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return `boolean ${value ? 'yes' : 'no'}`;
+  if (typeof value === 'number') return `number ${String(value)}`;
+  return `text ${quotedExactText(value)}`;
 }
 
-function displayValue(key: string, value: unknown): unknown {
-  if (key !== 'bytes' || typeof value !== 'string') return value;
+function planBytesDisplayValue(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
   const parsed = parseJson(value);
   return isRecord(parsed) || Array.isArray(parsed) ? parsed : value;
 }
@@ -193,21 +178,13 @@ function isEmptyStructured(value: unknown): boolean {
     : isRecord(value) && Object.keys(value).length === 0;
 }
 
-function labelForKey(key: string): string {
-  if (KEY_LABELS[key]) return KEY_LABELS[key];
-  const spaced = key
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/[_-]+/g, ' ')
-    .trim();
-  if (!spaced) return 'Unnamed field';
-  return spaced
-    .split(/\s+/)
-    .map((word, index) => {
-      const lower = word.toLowerCase();
-      if (['id', 'mcp', 'api', 'uri', 'url'].includes(lower)) return lower.toUpperCase();
-      return index === 0 ? `${lower.slice(0, 1).toUpperCase()}${lower.slice(1)}` : lower;
-    })
-    .join(' ');
+function labelForKey(key: string, planBytes: boolean): string {
+  const exactKey = `field ${quotedExactText(key)}`;
+  return planBytes ? `Plan content (${exactKey})` : `Field ${quotedExactText(key)}`;
+}
+
+function quotedExactText(value: string): string {
+  return JSON.stringify(value).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029');
 }
 
 function spaces(count: number): string {
