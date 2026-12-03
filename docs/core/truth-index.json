@@ -1955,91 +1955,6 @@
       "unresolvedReason": "The compute-neutrality document still carries status Draft, but accepted runtime and scheduler owners cite its backend port and environment-provider contract as authoritative. Accepting or narrowing that contract is a governing design decision reserved to the engineer, so this lane cannot choose the owning side."
     },
     {
-      "id": "docsmap-stale-08-t2-transitional-validator-note",
-      "conceptId": "data_root_kernel_exclusive_lock",
-      "summary": "The documentation model still says validators retain transitional spec-terminal branches, while the current field schema admits only Draft and Accepted.",
-      "doc": {
-        "label": "docs-map statement",
-        "path": "docs/documentation-model.md",
-        "lineStart": 133,
-        "lineEnd": 133
-      },
-      "code": {
-        "label": "current contradicting or fixing source",
-        "path": "scripts/lib/doc-fields.mjs",
-        "lineStart": 26,
-        "lineEnd": 26
-      }
-    },
-    {
-      "id": "docsmap-stale-09-terminal-archive-rules",
-      "conceptId": "data_root_kernel_exclusive_lock",
-      "summary": "The Core README still carries retired-archive rules deleted by the current documentation-model lifecycle.",
-      "doc": {
-        "label": "docs-map statement",
-        "path": "docs/core/README.md",
-        "lineStart": 206,
-        "lineEnd": 206
-      },
-      "code": {
-        "label": "current contradicting or fixing source",
-        "path": "docs/documentation-model.md",
-        "lineStart": 63,
-        "lineEnd": 63
-      }
-    },
-    {
-      "id": "docsmap-stale-10-security-hook-omission",
-      "conceptId": "idempotency_requests",
-      "summary": "Contribution and toolchain text omit the staged security command that the actual pre-commit hook runs.",
-      "doc": {
-        "label": "docs-map statement",
-        "path": "CONTRIBUTING.md",
-        "lineStart": 122,
-        "lineEnd": 122
-      },
-      "code": {
-        "label": "current contradicting or fixing source",
-        "path": "lefthook.yml",
-        "lineStart": 4,
-        "lineEnd": 4
-      }
-    },
-    {
-      "id": "docsmap-stale-12-rc10-workspace-fixture",
-      "conceptId": "control_agent_sessions",
-      "summary": "The test guide still claims an rc.10 Workspace baseline fixture, while the current Workspace journal contains only the baseline entries visible in its journal file.",
-      "doc": {
-        "label": "docs-map statement",
-        "path": "tests/README.md",
-        "lineStart": 161,
-        "lineEnd": 161
-      },
-      "code": {
-        "label": "current contradicting or fixing source",
-        "path": "apps/nanocore/drizzle/workspace/meta/_journal.json",
-        "lineStart": 9,
-        "lineEnd": 9
-      }
-    },
-    {
-      "id": "docsmap-stale-14-scheduler-hardcoded-lines",
-      "conceptId": "scheduler_admission_entries",
-      "summary": "The durable scheduler specification embeds hard-coded implementation line citations whose target lines have shifted.",
-      "doc": {
-        "label": "docs-map statement",
-        "path": "docs/specs/20260703-durable_scheduler_design.md",
-        "lineStart": 53,
-        "lineEnd": 53
-      },
-      "code": {
-        "label": "current contradicting or fixing source",
-        "path": "apps/nanocore/src/scheduler-records.ts",
-        "lineStart": 96,
-        "lineEnd": 96
-      }
-    },
-    {
       "id": "docsmap-stale-15-release-rollout-order",
       "conceptId": "idempotency_requests",
       "summary": "Release documentation still gives incompatible host rollout orders.",
@@ -2141,7 +2056,7 @@
   ],
   "counts": {
     "duplicates": 10,
-    "stale": 12,
+    "stale": 7,
     "orphans": 2,
     "conceptsWithoutTest": 1
   }

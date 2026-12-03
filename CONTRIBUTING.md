@@ -119,7 +119,7 @@ Before committing, ensure:
 
 - The tracked `lefthook.yml` is the single canonical Git-hook configuration; the repository has no example configuration or promotion lifecycle.
 - `bash scripts/repo-init.sh` installs the Lefthook-managed hooks from that tracked configuration.
-- Pre-commit runs `lint:staged`, so only staged files are validated.
+- Pre-commit runs `lint:staged` and `check:security --staged`, so only staged files are validated.
 - Commit-msg runs `commitmsg:check` to validate the subject and scan the entire message for prohibited metadata.
 
 This document owns the commit syntax and allowed types. A commit
