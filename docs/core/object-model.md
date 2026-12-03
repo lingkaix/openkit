@@ -1,0 +1,18 @@
+---
+status: Accepted
+---
+# Current core object model
+
+This document is a current-state evidence projection, not a new core design aspect and not design authority. It records the implementation object model at the branch head so later ownership work can compare facts instead of relying on memory. The machine-readable evidence is [object-model.json](object-model.json); `node scripts/check-object-model.mjs` validates the JSON shape and every repository citation and prints ratchet counts.
+
+The object names are the durable record names used by the implementation. Required conceptual objects that span several records are represented by their current owning record and explicit links: Epoch by `nanohost_runtime_targets`, Worker by `worker_backend_sessions`, AgentSession by `control_agent_sessions` plus `agent_session_runtime_bindings`, Turn by `control_turns`, execution attempt by `scheduler_execution_attempts`, work slot lineage by `worker_storage_contributors`, Volume by `worker_storage_bindings`, Login/Vault grant by `vault_grants`, and scheduler queue entry by `scheduler_admission_entries`.
+
+The JSON uses fact granularity rather than one entry for every scalar column. A fact is a decision-bearing lifecycle, authority, identity, occupancy, handoff, or lineage field group. Immutable creation fields are separated from mutable lifecycle fields where that distinction is visible in the implementation. Every fact lists its direct SQL or file writers with the convergence module label, operation, and repository line evidence. A writer entry is evidence that the statement contains a write of the fact; it is not a claim that every column in the group is always written by every listed statement.
+
+State machines are recorded in the vocabulary used by the implementation. Some objects use one enum, while others use orthogonal lifecycle, health, drain, cleanup, operation, readiness, or proof fields; those entries use composite state names. If a declared state or transition has no found writer, the JSON says so rather than inventing one. Holds name the waiting condition and the public exit operation where one was found. `exit: null` means no ordinary exit was found in current production evidence; it does not mean the hold is acceptable.
+
+The current ratchet counts are `factsWithMultipleWriters: 27` and `holdsWithoutExit: 6`. These counts are diagnostics only. The checker exits nonzero only for malformed JSON, malformed citations, missing files, or line ranges outside the cited files.
+
+## Boundaries
+
+This file does not own object semantics, does not promote implementation details into the abstract core model, and does not authorize product-code changes. It does not replace the conceptual owners indexed by the core README. It excludes external test doubles and does not treat test-only writers as production writers. Citations are current-head evidence and can become stale when code moves; the checker detects missing paths and impossible line ranges but cannot prove semantic completeness.

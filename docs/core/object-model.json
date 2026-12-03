@@ -1,0 +1,3863 @@
+{
+  "schemaVersion": 1,
+  "kind": "openkit-current-object-model/v1",
+  "authority": "Current-state evidence projection. It describes the implementation at this branch head and does not create a new lifecycle or owner.",
+  "modules": {
+    "M1": "ProtocolAndDbKernel",
+    "M2": "WorkspaceOwner",
+    "M3": "TurnAndSessionOwner",
+    "M4": "SchedulerAndAttemptOwner",
+    "M5": "CloseoutCoordinator",
+    "M6": "SandboxAndVolumeOwner",
+    "M7": "TransportAndVaultOwner",
+    "M8": "HostEpochRuntime",
+    "M9": "TableDrivenTestSupport"
+  },
+  "moduleIdNote": "M1-M9 labels use the convergence proposal's module names because the supplied module-map.md does not contain M1-M9 identifiers; the lane ledger records this input contradiction.",
+  "objects": [
+    {
+      "name": "scheduler_admission_entries",
+      "concept": "scheduler queue entry",
+      "store": {
+        "kind": "Core SQLite table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",
+          "lineStart": 11,
+          "lineEnd": 23
+        }
+      },
+      "identity": {
+        "key": "queue_entry_id",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",
+          "lineStart": 21,
+          "lineEnd": 23
+        },
+        "mintedBy": [
+          {
+            "module": "M3",
+            "operation": "derive queue_<requestId>_<suffix> before admission",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/product-turn-start.ts",
+              "lineStart": 255,
+              "lineEnd": 263
+            }
+          },
+          {
+            "module": "M3",
+            "operation": "derive recurring queue identity from the occurrence request id",
+            "citation": {
+              "path": "apps/nanocore/src/storage/recurring-records.ts",
+              "lineStart": 103,
+              "lineEnd": 122
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "admission-input-and-lineage",
+          "fields": [
+            "backendId",
+            "inputHash",
+            "requestId",
+            "triggerActor",
+            "credentialRef",
+            "workspaceCwd",
+            "workspaceRoots",
+            "workspaceId",
+            "threadId",
+            "turnId",
+            "inputRef",
+            "workerStorageChoice",
+            "requestedAgentId",
+            "profileRef",
+            "modelId",
+            "reasoningEffort",
+            "enqueuedAt"
+          ],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "insert queued admission",
+              "citation": {
+                "path": "apps/nanocore/src/scheduler-records.ts",
+                "lineStart": 326,
+                "lineEnd": 332
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",
+              "lineStart": 15,
+              "lineEnd": 61
+            },
+            {
+              "path": "apps/nanocore/src/storage/control-store-admission.ts",
+              "lineStart": 1224,
+              "lineEnd": 1230
+            }
+          ]
+        },
+        {
+          "id": "status-and-denial",
+          "fields": ["status", "denialReason"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "insert queued admission",
+              "citation": {
+                "path": "apps/nanocore/src/scheduler-records.ts",
+                "lineStart": 326,
+                "lineEnd": 332
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "deny queued admission",
+              "citation": {
+                "path": "apps/nanocore/src/scheduler-records.ts",
+                "lineStart": 385,
+                "lineEnd": 389
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "retry denied admission as queued",
+              "citation": {
+                "path": "apps/nanocore/src/scheduler-records.ts",
+                "lineStart": 443,
+                "lineEnd": 447
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "cancel queued or denied admission",
+              "citation": {
+                "path": "apps/nanocore/src/scheduler-records.ts",
+                "lineStart": 480,
+                "lineEnd": 484
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "claim queued admission as admitted",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 422,
+                "lineEnd": 428
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "requeue admitted admission on no-effect close",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 834,
+                "lineEnd": 839
+              }
+            },
+            {
+              "module": "M5",
+              "operation": "requeue admitted admission after sandbox handoff refusal",
+              "citation": {
+                "path": "apps/nanocore/src/storage/core-journal-native.ts",
+                "lineStart": 4581,
+                "lineEnd": 4587
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",
+              "lineStart": 5,
+              "lineEnd": 9
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": ["queued", "admitted", "denied", "cancelled", "expired"],
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",
+          "lineStart": 5,
+          "lineEnd": 9
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "queued",
+            "evidence": {
+              "path": "apps/nanocore/src/scheduler-records.ts",
+              "lineStart": 326,
+              "lineEnd": 332
+            }
+          },
+          {
+            "from": "queued",
+            "to": "admitted",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 422,
+              "lineEnd": 428
+            }
+          },
+          {
+            "from": "admitted",
+            "to": "queued",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 834,
+              "lineEnd": 839
+            },
+            "note": "also written by the Core journal handoff-refusal path"
+          },
+          {
+            "from": "queued",
+            "to": "denied",
+            "evidence": {
+              "path": "apps/nanocore/src/scheduler-records.ts",
+              "lineStart": 379,
+              "lineEnd": 391
+            }
+          },
+          {
+            "from": "denied",
+            "to": "queued",
+            "evidence": {
+              "path": "apps/nanocore/src/scheduler-records.ts",
+              "lineStart": 443,
+              "lineEnd": 447
+            }
+          },
+          {
+            "from": "queued",
+            "to": "cancelled",
+            "evidence": {
+              "path": "apps/nanocore/src/scheduler-records.ts",
+              "lineStart": 474,
+              "lineEnd": 484
+            },
+            "note": "the same guard also admits denied -> cancelled"
+          },
+          {
+            "from": "denied",
+            "to": "cancelled",
+            "evidence": {
+              "path": "apps/nanocore/src/scheduler-records.ts",
+              "lineStart": 474,
+              "lineEnd": 484
+            }
+          },
+          {
+            "from": "*",
+            "to": "expired",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",
+              "lineStart": 5,
+              "lineEnd": 9
+            },
+            "note": "declared in the type union; no production writer was found"
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "queued-awaiting-dispatch",
+          "state": "queued",
+          "exit": {
+            "kind": "public operation or dispatch pass",
+            "summary": "FIFO dispatch can claim the entry through the immediate wake or periodic retry service, and a public cancellation or denial can terminate it.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/scheduler-dispatch-service.ts",
+              "lineStart": 85,
+              "lineEnd": 104
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/scheduler-records.ts",
+            "lineStart": 289,
+            "lineEnd": 332
+          }
+        },
+        {
+          "id": "admitted-awaiting-attempt-closeout",
+          "state": "admitted",
+          "exit": {
+            "kind": "proof-backed closeout",
+            "summary": "No-effect closure or release closeout can requeue the admission or leave it terminal with its attempt.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 805,
+              "lineEnd": 848
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+            "lineStart": 422,
+            "lineEnd": 428
+          }
+        }
+      ],
+      "links": [
+        {
+          "to": "control_turns",
+          "fields": ["turnId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",
+            "lineStart": 37,
+            "lineEnd": 40
+          }
+        },
+        {
+          "to": "scheduler_execution_attempts",
+          "fields": ["queueEntryId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+            "lineStart": 27,
+            "lineEnd": 33
+          }
+        }
+      ]
+    },
+    {
+      "name": "scheduler_execution_attempts",
+      "concept": "execution attempt",
+      "store": {
+        "kind": "Core SQLite table plus lifecycle-journal projections for outcomeRef and fenceRef",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+          "lineStart": 20,
+          "lineEnd": 48
+        }
+      },
+      "identity": {
+        "key": "attempt_id",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+          "lineStart": 25,
+          "lineEnd": 28
+        },
+        "mintedBy": [
+          {
+            "module": "M4",
+            "operation": "allocate attempt id during admission claim",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 376,
+              "lineEnd": 412
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "queue-and-product-lineage",
+          "fields": ["queueEntryId", "workspaceId", "threadId", "turnId", "createdAt"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "insert open not_accepted attempt",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 409,
+                "lineEnd": 412
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+              "lineStart": 27,
+              "lineEnd": 33
+            }
+          ]
+        },
+        {
+          "id": "agent-session-binding",
+          "fields": ["agentSessionId"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "bind exact AgentSession",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 469,
+                "lineEnd": 479
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+              "lineStart": 34,
+              "lineEnd": 35
+            }
+          ]
+        },
+        {
+          "id": "prepared-input-and-backend-binding",
+          "fields": ["inputRef", "bindingRef"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "finalize exact input and binding",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 506,
+                "lineEnd": 517
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+              "lineStart": 36,
+              "lineEnd": 38
+            }
+          ]
+        },
+        {
+          "id": "operation-acceptance",
+          "fields": ["operationId", "disposition", "deadline"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "record operation intent as unknown",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 562,
+                "lineEnd": 570
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "observe operation disposition",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 752,
+                "lineEnd": 764
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+              "lineStart": 39,
+              "lineEnd": 44
+            }
+          ]
+        },
+        {
+          "id": "phase-and-terminal-cause",
+          "fields": ["phase", "terminalCause"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "mark attempt closing",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 790,
+                "lineEnd": 800
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "close attempt without effects",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 828,
+                "lineEnd": 845
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "close attempt with release fence",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 901,
+                "lineEnd": 917
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+              "lineStart": 39,
+              "lineEnd": 46
+            }
+          ]
+        },
+        {
+          "id": "outcome-and-fence-projection",
+          "fields": ["outcomeRef", "fenceRef"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "record an observation outcome output ref",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 743,
+                "lineEnd": 760
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "record a cancellation outcome output ref",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 787,
+                "lineEnd": 799
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "record a release fence output ref",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+                "lineStart": 908,
+                "lineEnd": 915
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 63,
+              "lineEnd": 97
+            },
+            {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 192,
+              "lineEnd": 212
+            }
+          ],
+          "note": "these fields are projections from completed core-scheduler-lifecycle output refs, not columns on scheduler_execution_attempts"
+        }
+      ],
+      "stateMachine": {
+        "states": ["open/not_accepted", "open/unknown", "open/accepted", "closing", "closed"],
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+          "lineStart": 14,
+          "lineEnd": 18
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "open/not_accepted",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 409,
+              "lineEnd": 412
+            }
+          },
+          {
+            "from": "open/not_accepted",
+            "to": "open/unknown",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 562,
+              "lineEnd": 570
+            }
+          },
+          {
+            "from": "open/unknown",
+            "to": "open/accepted",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 736,
+              "lineEnd": 764
+            },
+            "note": "the same observation path can retain unknown or prove not_accepted"
+          },
+          {
+            "from": "open/*",
+            "to": "closing",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 767,
+              "lineEnd": 803
+            }
+          },
+          {
+            "from": "open/*",
+            "to": "closed",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 805,
+              "lineEnd": 848
+            },
+            "note": "only with whole-attempt no-effect proof"
+          },
+          {
+            "from": "closing",
+            "to": "closed",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 850,
+              "lineEnd": 917
+            },
+            "note": "requires the exact backend fence and complete handoff proof"
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "open-preparation-before-submission",
+          "state": "open with no operation deadline",
+          "exit": {
+            "kind": "no-effect closeout or successful submission",
+            "summary": "A definite preparation refusal closes without effects; a successful submission records the operation and deadline.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 805,
+              "lineEnd": 848
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+            "lineStart": 175,
+            "lineEnd": 204
+          }
+        },
+        {
+          "id": "open-unknown-operation",
+          "state": "open/unknown",
+          "exit": {
+            "kind": "proof-backed observation, inspection, or fence",
+            "summary": "A definite observation updates disposition; closeout still requires the exact release fence.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 720,
+              "lineEnd": 764
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+            "lineStart": 562,
+            "lineEnd": 570
+          }
+        },
+        {
+          "id": "closing-awaiting-release-fence",
+          "state": "closing",
+          "exit": {
+            "kind": "proof-backed release or explicit abandonment",
+            "summary": "The close owner admits the release only after complete handoff and fencing proof, including the explicit abandonment receipt path.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+              "lineStart": 850,
+              "lineEnd": 917
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
+            "lineStart": 767,
+            "lineEnd": 803
+          }
+        },
+        {
+          "id": "contradictory-final-proof",
+          "state": "open/closing with missing, duplicate, or contradictory final proof",
+          "exit": null,
+          "evidence": {
+            "path": "apps/nanocore/src/bootstrap/nanohost-recovery.ts",
+            "lineStart": 454,
+            "lineEnd": 464
+          },
+          "note": "the recovery owner explicitly holds this proof condition as recovery_required; no admin, timer, peer, or restart exit was found in current evidence"
+        }
+      ],
+      "links": [
+        {
+          "to": "scheduler_admission_entries",
+          "fields": ["queueEntryId", "workspaceId", "threadId", "turnId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+            "lineStart": 49,
+            "lineEnd": 59
+          }
+        },
+        {
+          "to": "control_turns",
+          "fields": ["turnId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+            "lineStart": 31,
+            "lineEnd": 33
+          }
+        },
+        {
+          "to": "control_agent_sessions",
+          "fields": ["agentSessionId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+            "lineStart": 34,
+            "lineEnd": 35
+          }
+        },
+        {
+          "to": "worker_backend_sessions",
+          "fields": ["attemptId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+            "lineStart": 27,
+            "lineEnd": 28
+          }
+        }
+      ]
+    },
+    {
+      "name": "control_turns",
+      "concept": "Turn",
+      "store": {
+        "kind": "Workspace or Server-Work SQLite control table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/work-product.ts",
+          "lineStart": 64,
+          "lineEnd": 79
+        }
+      },
+      "identity": {
+        "key": "id",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/work-product.ts",
+          "lineStart": 64,
+          "lineEnd": 69
+        },
+        "mintedBy": [
+          {
+            "module": "M3",
+            "operation": "derive or reserve the Turn id during admission",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/product-turn-start.ts",
+              "lineStart": 263,
+              "lineEnd": 271
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "metadata-status-and-payload",
+          "fields": ["record_json", "status", "revision"],
+          "writers": [
+            {
+              "module": "M3",
+              "operation": "generic control-product insert/update",
+              "citation": {
+                "path": "apps/nanocore/src/storage/control-store-products.ts",
+                "lineStart": 582,
+                "lineEnd": 596
+              }
+            },
+            {
+              "module": "M3",
+              "operation": "portable staging insert",
+              "citation": {
+                "path": "apps/nanocore/src/lib/store.ts",
+                "lineStart": 1948,
+                "lineEnd": 1964
+              }
+            },
+            {
+              "module": "M3",
+              "operation": "born-terminal admission insert",
+              "citation": {
+                "path": "apps/nanocore/src/storage/control-store-admission.ts",
+                "lineStart": 1102,
+                "lineEnd": 1108
+              }
+            },
+            {
+              "module": "M3",
+              "operation": "work-observation metadata patch",
+              "citation": {
+                "path": "apps/nanocore/src/storage/work-observations.ts",
+                "lineStart": 1503,
+                "lineEnd": 1519
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/work-product.ts",
+              "lineStart": 64,
+              "lineEnd": 79
+            },
+            {
+              "path": "apps/nanocore/src/storage/retained-work-metadata-v1.ts",
+              "lineStart": 212,
+              "lineEnd": 273
+            }
+          ]
+        },
+        {
+          "id": "thread-and-session-lineage",
+          "fields": ["threadId", "agentSessionId"],
+          "writers": [
+            {
+              "module": "M3",
+              "operation": "generic control-product insert/update",
+              "citation": {
+                "path": "apps/nanocore/src/storage/control-store-products.ts",
+                "lineStart": 572,
+                "lineEnd": 596
+              }
+            },
+            {
+              "module": "M3",
+              "operation": "portable staging insert",
+              "citation": {
+                "path": "apps/nanocore/src/lib/store.ts",
+                "lineStart": 1954,
+                "lineEnd": 1964
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/work-product.ts",
+              "lineStart": 68,
+              "lineEnd": 78
+            }
+          ]
+        },
+        {
+          "id": "admission-and-read-order",
+          "fields": ["admissionOrder", "threadReadOrder"],
+          "writers": [
+            {
+              "module": "M1",
+              "operation": "SQLite insertion triggers assign order",
+              "citation": {
+                "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
+                "lineStart": 987,
+                "lineEnd": 1004
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/work-product.ts",
+              "lineStart": 73,
+              "lineEnd": 84
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": ["pending", "running", "completed", "interrupted", "cancelled", "failed"],
+        "evidence": {
+          "path": "apps/nanocore/src/storage/retained-work-metadata-v1.ts",
+          "lineStart": 252,
+          "lineEnd": 256
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "pending",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 359,
+              "lineEnd": 383
+            },
+            "note": "ordinary admissions are pending or running; thread single-flight is enforced in the same writer"
+          },
+          {
+            "from": null,
+            "to": "running",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 359,
+              "lineEnd": 383
+            }
+          },
+          {
+            "from": null,
+            "to": "completed",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-admission.ts",
+              "lineStart": 1102,
+              "lineEnd": 1108
+            },
+            "note": "born-terminal admission path"
+          },
+          {
+            "from": "pending",
+            "to": "running",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 161,
+              "lineEnd": 176
+            },
+            "note": "generic writer permits mutation only while pending or running"
+          },
+          {
+            "from": "pending",
+            "to": "completed",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 3030,
+              "lineEnd": 3125
+            },
+            "note": "terminal publication also covers interrupted, cancelled, and failed"
+          },
+          {
+            "from": "running",
+            "to": "completed",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 3030,
+              "lineEnd": 3125
+            },
+            "note": "terminal publication also covers interrupted, cancelled, and failed"
+          },
+          {
+            "from": "*terminal",
+            "to": "*same-terminal",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 142,
+              "lineEnd": 152
+            },
+            "note": "sealed Turns admit only exact replay or fill-only terminal metadata"
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "pending-awaiting-dispatch",
+          "state": "pending",
+          "exit": {
+            "kind": "scheduler dispatch or cancellation",
+            "summary": "A queued worker Turn exits through scheduler dispatch; public cancellation or terminal publication can terminate it.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/scheduler-dispatch-loop.ts",
+              "lineStart": 175,
+              "lineEnd": 204
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/storage/control-store-products.ts",
+            "lineStart": 359,
+            "lineEnd": 383
+          }
+        },
+        {
+          "id": "running-awaiting-terminal-publication",
+          "state": "running",
+          "exit": {
+            "kind": "terminal publication or interrupt closeout",
+            "summary": "The complete terminal tuple seals the Turn with evidence, entries, companion products, and journal settlement.",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 3030,
+              "lineEnd": 3125
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/storage/control-store-products.ts",
+            "lineStart": 161,
+            "lineEnd": 176
+          }
+        },
+        {
+          "id": "awaiting-input-gate",
+          "state": "running with a pending request",
+          "exit": {
+            "kind": "decision, cancellation, or expiry",
+            "summary": "The pending-request owner resolves, withdraws, invalidates, or expires the gate and terminal publication closes the Turn.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/pending-requests.ts",
+              "lineStart": 841,
+              "lineEnd": 905
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/pending-requests.ts",
+            "lineStart": 841,
+            "lineEnd": 905
+          },
+          "note": "pending requests are a linked object outside the minimum C1 object set; this hold records only their Turn-facing gate"
+        }
+      ],
+      "links": [
+        {
+          "to": "control_agent_sessions",
+          "fields": ["agentSessionId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/work-product.ts",
+            "lineStart": 68,
+            "lineEnd": 78
+          }
+        },
+        {
+          "to": "scheduler_admission_entries",
+          "fields": ["id -> turnId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",
+            "lineStart": 37,
+            "lineEnd": 40
+          }
+        },
+        {
+          "to": "scheduler_execution_attempts",
+          "fields": ["id -> turnId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/scheduler-execution-attempts.ts",
+            "lineStart": 31,
+            "lineEnd": 33
+          }
+        }
+      ]
+    },
+    {
+      "name": "control_agent_sessions",
+      "concept": "AgentSession product record",
+      "store": {
+        "kind": "Workspace SQLite control table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/work-product.ts",
+          "lineStart": 40,
+          "lineEnd": 51
+        }
+      },
+      "identity": {
+        "key": "id",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/work-product.ts",
+          "lineStart": 40,
+          "lineEnd": 49
+        },
+        "mintedBy": [
+          {
+            "module": "M3",
+            "operation": "allocate as-prefixed id when a session is selected",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/worker-governance-turn-executor.ts",
+              "lineStart": 1339,
+              "lineEnd": 1339
+            }
+          },
+          {
+            "module": "M3",
+            "operation": "allocate fresh session id during scheduler dispatch",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/scheduler-dispatch-loop.ts",
+              "lineStart": 589,
+              "lineEnd": 589
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "metadata-status-and-payload",
+          "fields": ["record_json", "status", "revision"],
+          "writers": [
+            {
+              "module": "M3",
+              "operation": "generic control-product insert/update",
+              "citation": {
+                "path": "apps/nanocore/src/storage/control-store-products.ts",
+                "lineStart": 572,
+                "lineEnd": 596
+              }
+            },
+            {
+              "module": "M3",
+              "operation": "portable staging insert",
+              "citation": {
+                "path": "apps/nanocore/src/lib/store.ts",
+                "lineStart": 1931,
+                "lineEnd": 1944
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/retained-work-metadata-v1.ts",
+              "lineStart": 430,
+              "lineEnd": 491
+            }
+          ]
+        },
+        {
+          "id": "thread-and-workspace-lineage",
+          "fields": ["workspaceId", "threadId"],
+          "writers": [
+            {
+              "module": "M3",
+              "operation": "generic control-product insert/update",
+              "citation": {
+                "path": "apps/nanocore/src/storage/control-store-products.ts",
+                "lineStart": 572,
+                "lineEnd": 596
+              }
+            },
+            {
+              "module": "M3",
+              "operation": "portable staging insert",
+              "citation": {
+                "path": "apps/nanocore/src/lib/store.ts",
+                "lineStart": 1931,
+                "lineEnd": 1944
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/work-product.ts",
+              "lineStart": 44,
+              "lineEnd": 50
+            }
+          ]
+        },
+        {
+          "id": "retained-storage-and-native-handle",
+          "fields": ["retainedStorage", "nativeHandleDigest", "sessionCompatibilityKey", "stale"],
+          "writers": [
+            {
+              "module": "M3",
+              "operation": "generic control-product payload replacement",
+              "citation": {
+                "path": "apps/nanocore/src/storage/control-store-products.ts",
+                "lineStart": 572,
+                "lineEnd": 596
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/retained-work-metadata-v1.ts",
+              "lineStart": 459,
+              "lineEnd": 482
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": [
+          "created",
+          "initializing",
+          "ready",
+          "busy",
+          "idle",
+          "degraded",
+          "interrupted",
+          "failed",
+          "closed"
+        ],
+        "evidence": {
+          "path": "apps/nanocore/src/storage/retained-work-metadata-v1.ts",
+          "lineStart": 435,
+          "lineEnd": 445
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "created",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 582,
+              "lineEnd": 596
+            },
+            "note": "ordinary creation uses created, but the generic insert writer does not restrict the initial status to created"
+          },
+          {
+            "from": "*nonterminal",
+            "to": "*nonterminal",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 582,
+              "lineEnd": 596
+            },
+            "note": "no central per-status transition table was found; the generic owner can replace record_json/status while the row is nonterminal, subject to revision and graph validation"
+          },
+          {
+            "from": "*nonterminal",
+            "to": "closed",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 177,
+              "lineEnd": 182
+            },
+            "note": "closed and failed are sealed by the generic terminal guard"
+          },
+          {
+            "from": "*nonterminal",
+            "to": "failed",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 177,
+              "lineEnd": 182
+            },
+            "note": "closed and failed are sealed by the generic terminal guard"
+          },
+          {
+            "from": "closed/failed",
+            "to": "same terminal status",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/control-store-products.ts",
+              "lineStart": 177,
+              "lineEnd": 182
+            },
+            "note": "exact replay or fill-only terminal metadata only"
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "current-session-awaiting-work-or-close",
+          "state": "created/initializing/ready/busy/idle/degraded/interrupted",
+          "exit": {
+            "kind": "turn closeout or session close",
+            "summary": "Turn and closeout producers move the session through idle, interrupted, failed, or closed using the control-product writer.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-governance-turn-executor.ts",
+              "lineStart": 3791,
+              "lineEnd": 3791
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/storage/agent-session-status.ts",
+            "lineStart": 3,
+            "lineEnd": 16
+          },
+          "note": "the broad state family is current; interrupted is recoverable only when a producer writes a later current or terminal status"
+        }
+      ],
+      "links": [
+        {
+          "to": "control_turns",
+          "fields": ["id <- agentSessionId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/work-product.ts",
+            "lineStart": 68,
+            "lineEnd": 78
+          }
+        },
+        {
+          "to": "agent_session_runtime_bindings",
+          "fields": ["id -> agentSessionId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+            "lineStart": 134,
+            "lineEnd": 145
+          }
+        },
+        {
+          "to": "worker_storage_bindings",
+          "fields": ["retainedStorage.storageRef/workSlotRef"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/retained-work-metadata-v1.ts",
+            "lineStart": 459,
+            "lineEnd": 469
+          }
+        }
+      ]
+    },
+    {
+      "name": "worker_backend_sessions",
+      "concept": "Worker",
+      "store": {
+        "kind": "NanoHost SQLite table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+          "lineStart": 21,
+          "lineEnd": 28
+        }
+      },
+      "identity": {
+        "key": "attempt_id",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+          "lineStart": 27,
+          "lineEnd": 28
+        },
+        "mintedBy": [
+          {
+            "module": "M4",
+            "operation": "insert materializing session for the owning execution attempt",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 392,
+              "lineEnd": 425
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "lineage-and-placement",
+          "fields": [
+            "workspaceId",
+            "threadId",
+            "turnId",
+            "agentSessionId",
+            "packageSnapshotId",
+            "backendKind",
+            "deploymentId",
+            "backendSessionId",
+            "runtimeTargetId",
+            "originPhysicalEpoch",
+            "sandboxBindingRef"
+          ],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "insert materializing session",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+                "lineStart": 392,
+                "lineEnd": 422
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+              "lineStart": 29,
+              "lineEnd": 78
+            }
+          ]
+        },
+        {
+          "id": "lifecycle-state-and-cleaned-proof",
+          "fields": ["state", "physicalCleanedAt", "updatedAt"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "insert materializing session",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+                "lineStart": 392,
+                "lineEnd": 422
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "compare-and-set lifecycle transition",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+                "lineStart": 436,
+                "lineEnd": 462
+              }
+            },
+            {
+              "module": "M5",
+              "operation": "restart recovery updates updatedAt under an expected state",
+              "citation": {
+                "path": "apps/nanocore/src/storage/nanohost-recovery-native.ts",
+                "lineStart": 1294,
+                "lineEnd": 1294
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+              "lineStart": 61,
+              "lineEnd": 72
+            }
+          ]
+        },
+        {
+          "id": "workspace-handoff",
+          "fields": ["workspaceHandoffState"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "insert as pending",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+                "lineStart": 392,
+                "lineEnd": 422
+              }
+            },
+            {
+              "module": "M4",
+              "operation": "mark handoff complete",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+                "lineStart": 550,
+                "lineEnd": 555
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+              "lineStart": 18,
+              "lineEnd": 20
+            }
+          ]
+        },
+        {
+          "id": "route-and-recovery-metadata",
+          "fields": ["workerRouteBindingJson", "workerRecoveryJson"],
+          "writers": [
+            {
+              "module": "M4",
+              "operation": "write worker route binding",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+                "lineStart": 834,
+                "lineEnd": 834
+              }
+            },
+            {
+              "module": "M5",
+              "operation": "write cleanup-only recovery",
+              "citation": {
+                "path": "apps/nanocore/src/storage/nanohost-recovery-native.ts",
+                "lineStart": 504,
+                "lineEnd": 504
+              }
+            },
+            {
+              "module": "M5",
+              "operation": "write native recovery state",
+              "citation": {
+                "path": "apps/nanocore/src/storage/nanohost-recovery-native.ts",
+                "lineStart": 1193,
+                "lineEnd": 1193
+              }
+            },
+            {
+              "module": "M5",
+              "operation": "rewrite native recovery state",
+              "citation": {
+                "path": "apps/nanocore/src/storage/nanohost-recovery-native.ts",
+                "lineStart": 1507,
+                "lineEnd": 1507
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+              "lineStart": 153,
+              "lineEnd": 165
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": [
+          "materializing",
+          "materialized",
+          "launching",
+          "cleanup-pending",
+          "cleanup-failed",
+          "physical-cleaned",
+          "cleaned"
+        ],
+        "evidence": {
+          "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+          "lineStart": 259,
+          "lineEnd": 269
+        },
+        "transitions": [
+          {
+            "from": "materializing",
+            "to": "materialized",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          },
+          {
+            "from": "materializing",
+            "to": "cleanup-pending",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          },
+          {
+            "from": "materialized",
+            "to": "launching",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          },
+          {
+            "from": "materialized",
+            "to": "cleanup-pending",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          },
+          {
+            "from": "launching",
+            "to": "cleanup-pending",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          },
+          {
+            "from": "cleanup-pending",
+            "to": "cleanup-failed",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          },
+          {
+            "from": "cleanup-pending",
+            "to": "physical-cleaned",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          },
+          {
+            "from": "cleanup-failed",
+            "to": "cleanup-pending",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          },
+          {
+            "from": "physical-cleaned",
+            "to": "cleaned",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "launch-or-materialization-in-progress",
+          "state": "materializing/materialized/launching",
+          "exit": {
+            "kind": "public lifecycle transition or cleanup",
+            "summary": "The owning transition function advances launch or moves the session to cleanup-pending.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 436,
+              "lineEnd": 462
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+            "lineStart": 259,
+            "lineEnd": 269
+          }
+        },
+        {
+          "id": "cleanup-awaiting-physical-proof",
+          "state": "cleanup-pending/cleanup-failed",
+          "exit": {
+            "kind": "physical cleanup proof or bounded retry",
+            "summary": "cleanup-pending can reach physical-cleaned; cleanup-failed can re-enter cleanup-pending for a retry.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+              "lineStart": 259,
+              "lineEnd": 269
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+            "lineStart": 259,
+            "lineEnd": 269
+          }
+        }
+      ],
+      "links": [
+        {
+          "to": "scheduler_execution_attempts",
+          "fields": ["attemptId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+            "lineStart": 27,
+            "lineEnd": 28
+          }
+        },
+        {
+          "to": "control_turns",
+          "fields": ["turnId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+            "lineStart": 31,
+            "lineEnd": 34
+          }
+        },
+        {
+          "to": "control_agent_sessions",
+          "fields": ["agentSessionId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
+            "lineStart": 35,
+            "lineEnd": 36
+          }
+        },
+        {
+          "to": "nanohost_runtime_targets",
+          "fields": ["runtimeTargetId", "originPhysicalEpoch"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 153,
+            "lineEnd": 155
+          }
+        },
+        {
+          "to": "sandbox_runtime_records",
+          "fields": ["sandboxBindingRef"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 156,
+            "lineEnd": 156
+          }
+        }
+      ]
+    },
+    {
+      "name": "nanohost_runtime_targets",
+      "concept": "Epoch-bearing NanoHost runtime target",
+      "store": {
+        "kind": "NanoHost SQLite table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
+          "lineStart": 3,
+          "lineEnd": 27
+        }
+      },
+      "identity": {
+        "key": "target_id; the live physical Epoch is the physicalEpoch witness on that target",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
+          "lineStart": 5,
+          "lineEnd": 20
+        },
+        "mintedBy": [
+          {
+            "module": "M7",
+            "operation": "insert configured target row",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+              "lineStart": 182,
+              "lineEnd": 218
+            }
+          },
+          {
+            "module": "M8",
+            "operation": "derive physical Epoch as SHA-256 of the fresh epoch name",
+            "citation": {
+              "path": "apps/nanohost/src/epoch_coordinator.rs",
+              "lineStart": 536,
+              "lineEnd": 539
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "configured-target-and-capacity",
+          "fields": ["targetId", "identityId", "deploymentId", "slotCount"],
+          "writers": [
+            {
+              "module": "M7",
+              "operation": "insert configured target row",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 182,
+                "lineEnd": 218
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
+              "lineStart": 5,
+              "lineEnd": 24
+            }
+          ]
+        },
+        {
+          "id": "connection-generation-and-predecessor-fence",
+          "fields": ["connectionGeneration", "predecessorFenced"],
+          "writers": [
+            {
+              "module": "M7",
+              "operation": "allocate or reset generation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 204,
+                "lineEnd": 218
+              }
+            },
+            {
+              "module": "M7",
+              "operation": "close or restart generation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 260,
+                "lineEnd": 312
+              }
+            },
+            {
+              "module": "M7",
+              "operation": "upsert ready generation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 356,
+                "lineEnd": 408
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
+              "lineStart": 11,
+              "lineEnd": 16
+            }
+          ]
+        },
+        {
+          "id": "epoch-readiness",
+          "fields": ["ready", "freshEmpty", "physicalEpoch", "observedAt", "lastFreshReadyAt"],
+          "writers": [
+            {
+              "module": "M7",
+              "operation": "allocate or reset generation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 204,
+                "lineEnd": 218
+              }
+            },
+            {
+              "module": "M7",
+              "operation": "close or restart generation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 260,
+                "lineEnd": 312
+              }
+            },
+            {
+              "module": "M7",
+              "operation": "upsert ready generation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 356,
+                "lineEnd": 408
+              }
+            },
+            {
+              "module": "M7",
+              "operation": "begin epoch retirement",
+              "citation": {
+                "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
+                "lineStart": 364,
+                "lineEnd": 387
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
+              "lineStart": 15,
+              "lineEnd": 26
+            }
+          ]
+        },
+        {
+          "id": "vault-epoch-fence",
+          "fields": ["vault_epoch_fence_json"],
+          "writers": [
+            {
+              "module": "M7",
+              "operation": "begin or settle epoch retirement fence",
+              "citation": {
+                "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
+                "lineStart": 364,
+                "lineEnd": 387
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+              "lineStart": 76,
+              "lineEnd": 89
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": [
+          "not-ready/no-epoch",
+          "admitted-not-ready",
+          "ready fresh-empty epoch",
+          "epoch-retirement-fenced"
+        ],
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
+          "lineStart": 11,
+          "lineEnd": 26
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "not-ready/no-epoch",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+              "lineStart": 182,
+              "lineEnd": 218
+            }
+          },
+          {
+            "from": "not-ready/no-epoch",
+            "to": "admitted-not-ready",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+              "lineStart": 204,
+              "lineEnd": 218
+            },
+            "note": "connection generation advances before readiness"
+          },
+          {
+            "from": "admitted-not-ready",
+            "to": "ready fresh-empty epoch",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+              "lineStart": 356,
+              "lineEnd": 408
+            }
+          },
+          {
+            "from": "ready fresh-empty epoch",
+            "to": "not-ready/no-epoch",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+              "lineStart": 260,
+              "lineEnd": 312
+            },
+            "note": "connection close clears ready and physicalEpoch"
+          },
+          {
+            "from": "ready fresh-empty epoch",
+            "to": "epoch-retirement-fenced",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
+              "lineStart": 364,
+              "lineEnd": 387
+            }
+          },
+          {
+            "from": "epoch-retirement-fenced",
+            "to": "ready fresh-empty epoch",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+              "lineStart": 356,
+              "lineEnd": 408
+            },
+            "note": "a later fresh ready Epoch can be admitted"
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "epoch-not-ready",
+          "state": "not-ready/no-epoch",
+          "exit": {
+            "kind": "authenticated reconnection and fresh-ready proof",
+            "summary": "A new admitted connection can upsert fresh-empty readiness with a physical Epoch witness.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+              "lineStart": 356,
+              "lineEnd": 408
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+            "lineStart": 260,
+            "lineEnd": 312
+          }
+        },
+        {
+          "id": "vault-epoch-fence-unsettled",
+          "state": "epoch-retirement-fenced",
+          "exit": {
+            "kind": "epoch invalidation settlement or successor epoch",
+            "summary": "The epoch-invalidation owner writes and settles vault_epoch_fence_json; a successor fresh-ready epoch supersedes the old physical incarnation.",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
+              "lineStart": 364,
+              "lineEnd": 397
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 88,
+            "lineEnd": 89
+          }
+        },
+        {
+          "id": "retired-physical-epoch-vault-writer-fence",
+          "state": "a physicalEpoch with any retained fence-vault-epoch request",
+          "exit": null,
+          "evidence": {
+            "path": "apps/nanocore/src/storage/command-request-records.ts",
+            "lineStart": 211,
+            "lineEnd": 235
+          },
+          "note": "the guard says reconnecting the same physical Epoch does not reopen the retired writer; only a distinct physical Epoch can proceed"
+        }
+      ],
+      "links": [
+        {
+          "to": "sandbox_runtime_records",
+          "fields": ["targetId <- runtimeTargetId", "physicalEpoch <- originPhysicalEpoch"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 110,
+            "lineEnd": 115
+          }
+        },
+        {
+          "to": "worker_backend_sessions",
+          "fields": ["targetId <- runtimeTargetId", "physicalEpoch <- originPhysicalEpoch"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 153,
+            "lineEnd": 155
+          }
+        },
+        {
+          "to": "worker_storage_bindings",
+          "fields": ["targetId <- runtimeTargetId"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 229,
+            "lineEnd": 232
+          }
+        }
+      ]
+    },
+    {
+      "name": "sandbox_runtime_records",
+      "concept": "Sandbox incarnation",
+      "store": {
+        "kind": "NanoHost SQLite table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 12,
+          "lineEnd": 58
+        }
+      },
+      "identity": {
+        "key": "sandbox_runtime_id; sandbox_binding_ref and sandbox_integration_binding_ref are unique opaque bindings",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 16,
+          "lineEnd": 25
+        },
+        "mintedBy": [
+          {
+            "module": "M6",
+            "operation": "insert retained Sandbox projection",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 661,
+              "lineEnd": 681
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "creation-identity-compatibility-and-capacity",
+          "fields": [
+            "sandboxRuntimeId",
+            "runtimeTargetId",
+            "originPhysicalEpoch",
+            "sandboxBindingRef",
+            "sandboxIntegrationBindingRef",
+            "sandboxCompatibilityKey",
+            "imageDigest",
+            "environmentClass",
+            "maxOpenSessions",
+            "maxHarnesses",
+            "maxActiveTurns"
+          ],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert retained Sandbox projection",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 661,
+                "lineEnd": 681
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 16,
+              "lineEnd": 37
+            }
+          ]
+        },
+        {
+          "id": "lifecycle-health-drain-and-cleanup",
+          "fields": ["lifecycleState", "healthState", "drainState", "cleanupState", "updatedAt"],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert open/ready/accepting/clean",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 661,
+                "lineEnd": 681
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "mark drain on admission drain",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 832,
+                "lineEnd": 844
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "fence or fail runtime projection",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 3476,
+                "lineEnd": 3476
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "restore accepting drain state",
+              "citation": {
+                "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+                "lineStart": 253,
+                "lineEnd": 253
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "mark draining during lifecycle close",
+              "citation": {
+                "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+                "lineStart": 441,
+                "lineEnd": 441
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 38,
+              "lineEnd": 49
+            }
+          ]
+        },
+        {
+          "id": "retained-row-existence",
+          "fields": ["row presence"],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert retained Sandbox projection",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 661,
+                "lineEnd": 681
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "delete by runtime id",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 756,
+                "lineEnd": 756
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "delete by binding ref",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 770,
+                "lineEnd": 770
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 12,
+              "lineEnd": 58
+            }
+          ],
+          "note": "current production has delete paths; the older input map said production rows were never deleted"
+        }
+      ],
+      "stateMachine": {
+        "states": [
+          "open/ready/accepting/clean",
+          "open/ready/draining/clean",
+          "failed/unknown/draining/unknown",
+          "deleted-row"
+        ],
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 38,
+          "lineEnd": 49
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "open/ready/accepting/clean",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 661,
+              "lineEnd": 681
+            },
+            "note": "current insertion already projects an active ready Sandbox"
+          },
+          {
+            "from": "open/*/accepting/*",
+            "to": "open/*/draining/*",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 832,
+              "lineEnd": 844
+            }
+          },
+          {
+            "from": "open/*/draining/*",
+            "to": "open/*/accepting/*",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+              "lineStart": 253,
+              "lineEnd": 253
+            }
+          },
+          {
+            "from": "open/*/*/*",
+            "to": "failed/unknown/draining/unknown",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 3476,
+              "lineEnd": 3476
+            }
+          },
+          {
+            "from": "*",
+            "to": "deleted-row",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 756,
+              "lineEnd": 770
+            }
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "draining-admission-closed",
+          "state": "open/ready/draining/clean",
+          "exit": {
+            "kind": "public lifecycle restore or retirement",
+            "summary": "The lifecycle owner can restore accepting when the row remains open, ready, and clean; otherwise closeout drains and removes or fails the projection.",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+              "lineStart": 253,
+              "lineEnd": 271
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+            "lineStart": 832,
+            "lineEnd": 844
+          }
+        },
+        {
+          "id": "failed-runtime-projection",
+          "state": "failed/unknown/draining/unknown",
+          "exit": {
+            "kind": "proof-backed cleanup and row removal or explicit abandonment",
+            "summary": "Current delete paths remove the projection after their guards; no ordinary transition returns failed to open.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 756,
+              "lineEnd": 770
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+            "lineStart": 3476,
+            "lineEnd": 3476
+          }
+        },
+        {
+          "id": "incompatible-worker-release-refusal-hold",
+          "state": "open core-sandbox-release-refusal hold without an exact repair step",
+          "exit": null,
+          "evidence": {
+            "path": "apps/nanocore/src/administrator-cleanup-operations.ts",
+            "lineStart": 372,
+            "lineEnd": 438
+          },
+          "note": "the administrator surface can read and validate the hold and exact repair shape, but no production writer of sandbox.release-repair was found"
+        }
+      ],
+      "links": [
+        {
+          "to": "nanohost_runtime_targets",
+          "fields": ["runtimeTargetId", "originPhysicalEpoch"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+            "lineStart": 18,
+            "lineEnd": 21
+          }
+        },
+        {
+          "to": "harness_instance_records",
+          "fields": ["sandboxRuntimeId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+            "lineStart": 67,
+            "lineEnd": 70
+          }
+        },
+        {
+          "to": "worker_backend_sessions",
+          "fields": ["sandboxBindingRef"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 156,
+            "lineEnd": 156
+          }
+        },
+        {
+          "to": "worker_storage_bindings",
+          "fields": ["sandboxBindingRef <- currentSandboxBindingRef"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 247,
+            "lineEnd": 264
+          }
+        }
+      ]
+    },
+    {
+      "name": "harness_instance_records",
+      "concept": "Harness",
+      "store": {
+        "kind": "NanoHost SQLite table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 60,
+          "lineEnd": 126
+        }
+      },
+      "identity": {
+        "key": "harness_instance_id; harness_binding_ref is a unique opaque binding",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 64,
+          "lineEnd": 72
+        },
+        "mintedBy": [
+          {
+            "module": "M6",
+            "operation": "insert open accepting Harness projection",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 711,
+              "lineEnd": 730
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "creation-identity-compatibility-and-capacity",
+          "fields": [
+            "harnessInstanceId",
+            "sandboxRuntimeId",
+            "harnessBindingRef",
+            "harnessCompatibilityKey",
+            "runtimeFamily",
+            "adapterId",
+            "adapterVersion",
+            "protocolVersion",
+            "capabilitiesJson",
+            "maxOpenSessions",
+            "maxActiveTurns"
+          ],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert Harness projection",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 711,
+                "lineEnd": 730
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 64,
+              "lineEnd": 87
+            }
+          ]
+        },
+        {
+          "id": "occupancy",
+          "fields": ["openSessionCount", "activeTurnCount"],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert zero occupancy",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 711,
+                "lineEnd": 730
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "increment open sessions",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1147,
+                "lineEnd": 1156
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "increment active turns",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1988,
+                "lineEnd": 1988
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "decrement active turns",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 2022,
+                "lineEnd": 2022
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "decrement open sessions on session close",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1937,
+                "lineEnd": 1946
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 84,
+              "lineEnd": 91
+            }
+          ]
+        },
+        {
+          "id": "lifecycle-and-drain",
+          "fields": ["lifecycleState", "drainState"],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert open accepting",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 711,
+                "lineEnd": 730
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "mark failed draining",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 805,
+                "lineEnd": 820
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "drain with Sandbox admission",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 832,
+                "lineEnd": 844
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "restore accepting",
+              "citation": {
+                "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+                "lineStart": 273,
+                "lineEnd": 276
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "mark draining during close",
+              "citation": {
+                "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+                "lineStart": 445,
+                "lineEnd": 492
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "mark drain for harness.drain projection",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1912,
+                "lineEnd": 1912
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "fail and drain Harnesses with their Sandbox fence",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 3485,
+                "lineEnd": 3491
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "mark draining during idle capture drain",
+              "citation": {
+                "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+                "lineStart": 474,
+                "lineEnd": 493
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 92,
+              "lineEnd": 95
+            }
+          ]
+        },
+        {
+          "id": "operation-state-and-result",
+          "fields": [
+            "operationState",
+            "operationId",
+            "operationSequence",
+            "operation",
+            "commandBodyJson",
+            "commandFingerprint",
+            "resultJson",
+            "resultFingerprint",
+            "nextSequence"
+          ],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert idle operation state",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 711,
+                "lineEnd": 730
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "dispatch queued operation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1624,
+                "lineEnd": 1640
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "queue an idle or settled operation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1381,
+                "lineEnd": 1399
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "expire queued inspection",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1690,
+                "lineEnd": 1699
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "retain unknown operation result",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1825,
+                "lineEnd": 1839
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "settle dispatched operation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1844,
+                "lineEnd": 1860
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "mark unknown failed Harness",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 3422,
+                "lineEnd": 3435
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 96,
+              "lineEnd": 113
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": [
+          "open/accepting/idle",
+          "open/accepting/queued",
+          "open/accepting/dispatched",
+          "open/accepting/settled",
+          "failed/draining/unknown",
+          "open-or-failed/draining/*"
+        ],
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 92,
+          "lineEnd": 99
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "open/accepting/idle",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 711,
+              "lineEnd": 730
+            }
+          },
+          {
+            "from": "idle/settled",
+            "to": "queued",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1381,
+              "lineEnd": 1399
+            }
+          },
+          {
+            "from": "queued",
+            "to": "dispatched",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1624,
+              "lineEnd": 1640
+            }
+          },
+          {
+            "from": "queued",
+            "to": "idle",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1690,
+              "lineEnd": 1699
+            },
+            "note": "expired session.inspect only"
+          },
+          {
+            "from": "dispatched",
+            "to": "settled",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1844,
+              "lineEnd": 1860
+            }
+          },
+          {
+            "from": "queued",
+            "to": "unknown",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 3421,
+              "lineEnd": 3439
+            },
+            "note": "the unknown fence accepts either queued or dispatched as its exact prior operation state"
+          },
+          {
+            "from": "dispatched",
+            "to": "unknown",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1825,
+              "lineEnd": 1839
+            }
+          },
+          {
+            "from": "*",
+            "to": "failed/draining",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 805,
+              "lineEnd": 820
+            }
+          },
+          {
+            "from": "draining",
+            "to": "accepting",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+              "lineStart": 273,
+              "lineEnd": 276
+            }
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "operation-in-flight",
+          "state": "queued or dispatched operation",
+          "exit": {
+            "kind": "exact result, expiry, or unknown closeout",
+            "summary": "A queued operation dispatches or expires in the narrow inspection case; a dispatched operation settles or becomes unknown.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1624,
+              "lineEnd": 1640
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+            "lineStart": 1825,
+            "lineEnd": 1860
+          }
+        },
+        {
+          "id": "unknown-operation-failed-harness",
+          "state": "operationState unknown and lifecycle failed",
+          "exit": {
+            "kind": "proof-backed wider Sandbox retirement",
+            "summary": "The executor preserves the unknown close rather than repeating it, then uses exact resident cleanup or deletion evidence to retire the wider Sandbox projection.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/turn-executor-factory.ts",
+              "lineStart": 5362,
+              "lineEnd": 5404
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+            "lineStart": 3422,
+            "lineEnd": 3435
+          },
+          "note": "This is not a transition of the Harness row back to open; it exits the blocked slot by retiring the containing Sandbox."
+        }
+      ],
+      "links": [
+        {
+          "to": "sandbox_runtime_records",
+          "fields": ["sandboxRuntimeId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+            "lineStart": 67,
+            "lineEnd": 70
+          }
+        },
+        {
+          "to": "agent_session_runtime_bindings",
+          "fields": ["harnessInstanceId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+            "lineStart": 134,
+            "lineEnd": 139
+          }
+        }
+      ]
+    },
+    {
+      "name": "agent_session_runtime_bindings",
+      "concept": "AgentSession runtime binding",
+      "store": {
+        "kind": "NanoHost SQLite table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 128,
+          "lineEnd": 206
+        }
+      },
+      "identity": {
+        "key": "agent_session_runtime_binding_id; agent_session_id is unique",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 132,
+          "lineEnd": 145
+        },
+        "mintedBy": [
+          {
+            "module": "M6",
+            "operation": "insert opening runtime binding",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1116,
+              "lineEnd": 1139
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "binding-lineage-and-compatibility",
+          "fields": [
+            "harnessInstanceId",
+            "agentSessionId",
+            "workspaceId",
+            "threadId",
+            "agentSessionCompatibilityKey",
+            "effectiveSetupGeneration",
+            "imageDigest"
+          ],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert opening binding",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1116,
+                "lineEnd": 1139
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "copy measured image digest",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1197,
+                "lineEnd": 1208
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 134,
+              "lineEnd": 147
+            }
+          ]
+        },
+        {
+          "id": "native-handle-readiness",
+          "fields": ["nativeHandleState", "nativeHandleDigest", "nativeEnvironmentApplied"],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert pending handle",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1116,
+                "lineEnd": 1139
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "update runtime binding state and handle projection",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1969,
+                "lineEnd": 2032
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 148,
+              "lineEnd": 153
+            }
+          ]
+        },
+        {
+          "id": "binding-lifecycle",
+          "fields": [
+            "lifecycleState",
+            "cleanupState",
+            "currentTurnId",
+            "currentAttemptId",
+            "nextTurnSequence",
+            "nativeEnvironmentApplied",
+            "runtimeEnvCheckVersionsJson"
+          ],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert opening clean binding",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1116,
+                "lineEnd": 1139
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "delete binding on close",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1927,
+                "lineEnd": 1927
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "update active/open/failed binding state",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1969,
+                "lineEnd": 2032
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "write runtime environment check versions",
+              "citation": {
+                "path": "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+                "lineStart": 532,
+                "lineEnd": 532
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 148,
+              "lineEnd": 170
+            }
+          ]
+        },
+        {
+          "id": "binding-row-existence",
+          "fields": ["row presence"],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert opening binding",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1116,
+                "lineEnd": 1139
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "delete binding on session close",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1927,
+                "lineEnd": 1927
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 128,
+              "lineEnd": 206
+            }
+          ],
+          "note": "current production deletes the runtime binding row on close while the product AgentSession remains in control_agent_sessions"
+        },
+        {
+          "id": "loopback-credential-digests",
+          "fields": ["inferenceLoopbackCredentialDigest", "capabilityLoopbackCredentialDigest"],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "write delivered loopback credential digests while opening",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+                "lineStart": 1595,
+                "lineEnd": 1623
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+              "lineStart": 170,
+              "lineEnd": 178
+            }
+          ],
+          "note": "only lowercase SHA-256 digests are stored; raw credentials are not stored"
+        }
+      ],
+      "stateMachine": {
+        "states": ["opening/pending", "open/ready", "active/ready", "failed", "deleted-row"],
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+          "lineStart": 148,
+          "lineEnd": 170
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "opening/pending",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1116,
+              "lineEnd": 1139
+            }
+          },
+          {
+            "from": "opening",
+            "to": "open",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 2030,
+              "lineEnd": 2040
+            },
+            "note": "session.open settlement writes body.state open through the generic result projection"
+          },
+          {
+            "from": "opening/open",
+            "to": "active",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1966,
+              "lineEnd": 1994
+            },
+            "note": "turn.start settlement requires lifecycle_state IN (open, opening) and exact turn sequence"
+          },
+          {
+            "from": "active",
+            "to": "open/failed",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1996,
+              "lineEnd": 2028
+            },
+            "note": "clean terminal inspection clears the active Turn and Attempt slots"
+          },
+          {
+            "from": "*",
+            "to": "failed",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 2030,
+              "lineEnd": 2040
+            },
+            "note": "the generic result projection can write body.state failed without first persisting closing"
+          },
+          {
+            "from": "*",
+            "to": "deleted-row",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1924,
+              "lineEnd": 1947
+            },
+            "note": "session.close deletes the binding row; no durable closing state writer was found"
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "opening-awaiting-native-handle",
+          "state": "opening/pending",
+          "exit": {
+            "kind": "session.open result or closeout",
+            "summary": "The Harness session.open result projects the native handle and moves the binding open, active, failed, or deleted on close.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1595,
+              "lineEnd": 1640
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+            "lineStart": 1116,
+            "lineEnd": 1139
+          }
+        },
+        {
+          "id": "active-turn-slot-awaiting-clean-barrier",
+          "state": "active with currentTurnId/currentAttemptId",
+          "exit": {
+            "kind": "clean terminal inspection or session close",
+            "summary": "A clean session.inspect result clears the Turn and Attempt slots; session.close deletes the binding row after its proof.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1996,
+              "lineEnd": 2028
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+            "lineStart": 1966,
+            "lineEnd": 1994
+          },
+          "note": "turn.interrupt alone does not release the binding Turn slot"
+        },
+        {
+          "id": "current-thread-or-session-binding-uniqueness",
+          "state": "a non-closed/non-failed binding exists for the Thread or AgentSession",
+          "exit": {
+            "kind": "session close, cleanup closeout, or covering Sandbox retirement",
+            "summary": "The close path deletes the runtime binding row; covering retirement and retired-binding cleanup can also remove it after exact proof.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+              "lineStart": 1927,
+              "lineEnd": 1927
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+            "lineStart": 182,
+            "lineEnd": 190
+          },
+          "note": "the partial current-thread unique index blocks a replacement while lifecycle_state is not closed or failed"
+        }
+      ],
+      "links": [
+        {
+          "to": "harness_instance_records",
+          "fields": ["harnessInstanceId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+            "lineStart": 134,
+            "lineEnd": 139
+          }
+        },
+        {
+          "to": "control_agent_sessions",
+          "fields": ["agentSessionId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+            "lineStart": 138,
+            "lineEnd": 145
+          }
+        },
+        {
+          "to": "control_turns",
+          "fields": ["currentTurnId"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 18,
+            "lineEnd": 21
+          }
+        },
+        {
+          "to": "scheduler_execution_attempts",
+          "fields": ["currentAttemptId"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 19,
+            "lineEnd": 21
+          }
+        }
+      ]
+    },
+    {
+      "name": "worker_storage_bindings",
+      "concept": "Volume",
+      "store": {
+        "kind": "NanoHost SQLite table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
+          "lineStart": 14,
+          "lineEnd": 79
+        }
+      },
+      "identity": {
+        "key": "storage_ref; targets_json contains per-target volumeRef values",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
+          "lineStart": 14,
+          "lineEnd": 20
+        },
+        "mintedBy": [
+          {
+            "module": "M6",
+            "operation": "allocate wst storage ref or retain supplied import ref",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 181,
+              "lineEnd": 197
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "layout-scope-and-targets",
+          "fields": [
+            "runtimeTargetId",
+            "deploymentId",
+            "workspaceId",
+            "scopeDigest",
+            "layoutDigest",
+            "layoutFamily",
+            "layoutVersion",
+            "platformOs",
+            "platformArchitecture",
+            "ownerUid",
+            "ownerGid",
+            "workingDirectory",
+            "targetsJson"
+          ],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert idle binding",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 189,
+                "lineEnd": 217
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "rewrite layout on reservation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 379,
+                "lineEnd": 417
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "write initialized targets on activation",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 499,
+                "lineEnd": 515
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
+              "lineStart": 20,
+              "lineEnd": 55
+            }
+          ]
+        },
+        {
+          "id": "attachment-state-and-current occupants",
+          "fields": [
+            "state",
+            "revision",
+            "attachmentGeneration",
+            "currentAgentSessionId",
+            "currentThreadId",
+            "currentWorkSlotRef",
+            "currentSandboxBindingRef",
+            "updatedAt"
+          ],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert idle binding",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 189,
+                "lineEnd": 217
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "reserve idle binding",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 379,
+                "lineEnd": 417
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "bump revision for added contributor",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 455,
+                "lineEnd": 463
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "activate attachment",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 499,
+                "lineEnd": 515
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "release attachment to idle",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 548,
+                "lineEnd": 565
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "mark attachment unknown",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 583,
+                "lineEnd": 598
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+              "lineStart": 229,
+              "lineEnd": 266
+            }
+          ]
+        },
+        {
+          "id": "purge-state",
+          "fields": ["state", "purgedAt"],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "mark purge pending",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 626,
+                "lineEnd": 635
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "settle purge outcome",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 638,
+                "lineEnd": 670
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+              "lineStart": 253,
+              "lineEnd": 265
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": ["idle", "reserved", "attached", "unknown", "purge-pending", "purged"],
+        "evidence": {
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 254,
+          "lineEnd": 265
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "idle",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 189,
+              "lineEnd": 217
+            }
+          },
+          {
+            "from": "idle",
+            "to": "reserved",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 379,
+              "lineEnd": 417
+            }
+          },
+          {
+            "from": "reserved",
+            "to": "attached",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 499,
+              "lineEnd": 515
+            }
+          },
+          {
+            "from": "reserved",
+            "to": "unknown",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 568,
+              "lineEnd": 598
+            }
+          },
+          {
+            "from": "attached",
+            "to": "unknown",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 568,
+              "lineEnd": 598
+            }
+          },
+          {
+            "from": "reserved",
+            "to": "idle",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 531,
+              "lineEnd": 565
+            },
+            "note": "requires exact cleanup proof"
+          },
+          {
+            "from": "attached",
+            "to": "idle",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 531,
+              "lineEnd": 565
+            },
+            "note": "requires exact cleanup proof"
+          },
+          {
+            "from": "unknown",
+            "to": "idle",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 531,
+              "lineEnd": 565
+            },
+            "note": "requires exact cleanup proof and matching Sandbox binding"
+          },
+          {
+            "from": "idle",
+            "to": "purge-pending",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 601,
+              "lineEnd": 635
+            }
+          },
+          {
+            "from": "purge-pending",
+            "to": "purged",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 637,
+              "lineEnd": 670
+            },
+            "note": "the same settle operation can return retained-to-idle or unknown"
+          },
+          {
+            "from": "purge-pending",
+            "to": "idle",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 637,
+              "lineEnd": 670
+            }
+          },
+          {
+            "from": "purge-pending",
+            "to": "unknown",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 637,
+              "lineEnd": 670
+            }
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "reserved-or-attached-awaiting-release",
+          "state": "reserved/attached",
+          "exit": {
+            "kind": "exact cleanup proof and release operation",
+            "summary": "The release writer requires cleanupProved, exact revision and generation, and a matching current Sandbox binding before returning the Volume to idle.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 531,
+              "lineEnd": 565
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+            "lineStart": 379,
+            "lineEnd": 515
+          }
+        },
+        {
+          "id": "unknown-attachment-fenced",
+          "state": "unknown",
+          "exit": {
+            "kind": "exact cleanup proof and release operation when the binding matches",
+            "summary": "The same release writer can move unknown to idle only with exact proof and a matching current Sandbox binding.",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 531,
+              "lineEnd": 565
+            }
+          },
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+            "lineStart": 568,
+            "lineEnd": 598
+          }
+        },
+        {
+          "id": "unknown-detached-or-conflicted-bytes",
+          "state": "unknown without a releasable matching attachment",
+          "exit": null,
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+            "lineStart": 710,
+            "lineEnd": 718
+          },
+          "note": "selection refuses unknown storage; when no exact matching attachment and intact inspection exist, this v1 found no ordinary exit"
+        },
+        {
+          "id": "purge-pending-awaiting-outcome",
+          "state": "purge-pending",
+          "exit": null,
+          "evidence": {
+            "path": "apps/nanocore/src/worker-environments/worker-environment-operations.ts",
+            "lineStart": 473,
+            "lineEnd": 505
+          },
+          "note": "worker-environment.purge can settle an outcome inside the same invocation, but a Core crash between mark and settle leaves the row fenced; storage.purge is explicitly connection-ephemeral without successor replay"
+        }
+      ],
+      "links": [
+        {
+          "to": "nanohost_runtime_targets",
+          "fields": ["runtimeTargetId"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 229,
+            "lineEnd": 232
+          }
+        },
+        {
+          "to": "control_agent_sessions",
+          "fields": ["currentAgentSessionId"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 247,
+            "lineEnd": 249
+          }
+        },
+        {
+          "to": "control_turns",
+          "fields": ["currentThreadId"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 247,
+            "lineEnd": 249
+          }
+        },
+        {
+          "to": "sandbox_runtime_records",
+          "fields": ["currentSandboxBindingRef"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 250,
+            "lineEnd": 264
+          }
+        },
+        {
+          "to": "worker_storage_contributors",
+          "fields": ["storageRef", "currentWorkSlotRef"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 268,
+            "lineEnd": 281
+          }
+        }
+      ]
+    },
+    {
+      "name": "worker_storage_contributors",
+      "concept": "work slot lineage on a Volume",
+      "store": {
+        "kind": "NanoHost SQLite append-only lineage table",
+        "evidence": {
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 268,
+          "lineEnd": 282
+        }
+      },
+      "identity": {
+        "key": "contributor_ref; work_slot_ref identifies the logical work slot within storage_ref and attachment_generation",
+        "evidence": {
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 268,
+          "lineEnd": 279
+        },
+        "mintedBy": [
+          {
+            "module": "M6",
+            "operation": "insert contributor when reserving or admitting a work slot",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 769,
+              "lineEnd": 769
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "contributor-lineage",
+          "fields": [
+            "storageRef",
+            "attachmentGeneration",
+            "workspaceId",
+            "responsibleUserId",
+            "threadId",
+            "goalId",
+            "taskId",
+            "purpose",
+            "workSlotRef",
+            "createdAt"
+          ],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "insert contributor lineage row",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 769,
+                "lineEnd": 769
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+              "lineStart": 268,
+              "lineEnd": 281
+            }
+          ]
+        },
+        {
+          "id": "current-work-slot-projection",
+          "fields": ["worker_storage_bindings.currentWorkSlotRef"],
+          "writers": [
+            {
+              "module": "M6",
+              "operation": "reserve current work slot",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 379,
+                "lineEnd": 417
+              }
+            },
+            {
+              "module": "M6",
+              "operation": "clear current work slot on release",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+                "lineStart": 548,
+                "lineEnd": 565
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+              "lineStart": 247,
+              "lineEnd": 264
+            }
+          ],
+          "note": "the current slot is a mutable projection on worker_storage_bindings; contributor rows are immutable lineage"
+        }
+      ],
+      "stateMachine": {
+        "states": ["retained-lineage"],
+        "evidence": {
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 268,
+          "lineEnd": 282
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "retained-lineage",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+              "lineStart": 769,
+              "lineEnd": 769
+            },
+            "note": "append-only; no update or delete transition was found"
+          }
+        ]
+      },
+      "holds": [],
+      "links": [
+        {
+          "to": "worker_storage_bindings",
+          "fields": ["storageRef", "workSlotRef"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 268,
+            "lineEnd": 281
+          }
+        },
+        {
+          "to": "control_turns",
+          "fields": ["threadId"],
+          "evidence": {
+            "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+            "lineStart": 272,
+            "lineEnd": 276
+          }
+        },
+        {
+          "to": "control_agent_sessions",
+          "fields": ["workSlotRef through retainedStorage"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/retained-work-metadata-v1.ts",
+            "lineStart": 459,
+            "lineEnd": 469
+          }
+        }
+      ]
+    },
+    {
+      "name": "vault_grants",
+      "concept": "Login/Vault grant",
+      "store": {
+        "kind": "Core SQLite table",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
+          "lineStart": 24,
+          "lineEnd": 33
+        }
+      },
+      "identity": {
+        "key": "grant_id",
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
+          "lineStart": 32,
+          "lineEnd": 33
+        },
+        "mintedBy": [
+          {
+            "module": "M7",
+            "operation": "insert active grant",
+            "citation": {
+              "path": "apps/nanocore/src/storage/vault-native.ts",
+              "lineStart": 450,
+              "lineEnd": 495
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "grant-scope-authority-and-expiry",
+          "fields": [
+            "issuance",
+            "vaultReferenceId",
+            "ownerScope",
+            "workspaceId",
+            "userId",
+            "subjectSummary",
+            "targetAgentId",
+            "targetAgentSessionId",
+            "targetCapabilityId",
+            "allowedInjectionPaths",
+            "lifetime",
+            "policyDecisionId",
+            "approvalId",
+            "expiresAt"
+          ],
+          "writers": [
+            {
+              "module": "M7",
+              "operation": "insert active grant",
+              "citation": {
+                "path": "apps/nanocore/src/storage/vault-native.ts",
+                "lineStart": 450,
+                "lineEnd": 495
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
+              "lineStart": 34,
+              "lineEnd": 65
+            }
+          ]
+        },
+        {
+          "id": "status",
+          "fields": ["status"],
+          "writers": [
+            {
+              "module": "M7",
+              "operation": "insert active grant",
+              "citation": {
+                "path": "apps/nanocore/src/storage/vault-native.ts",
+                "lineStart": 450,
+                "lineEnd": 495
+              }
+            },
+            {
+              "module": "M7",
+              "operation": "revoke all grants for a reference",
+              "citation": {
+                "path": "apps/nanocore/src/storage/vault-native.ts",
+                "lineStart": 276,
+                "lineEnd": 276
+              }
+            },
+            {
+              "module": "M7",
+              "operation": "revoke one grant",
+              "citation": {
+                "path": "apps/nanocore/src/storage/vault-native.ts",
+                "lineStart": 518,
+                "lineEnd": 518
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
+              "lineStart": 18,
+              "lineEnd": 22
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": ["active", "revoked", "expired"],
+        "evidence": {
+          "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
+          "lineStart": 18,
+          "lineEnd": 22
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "active",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/vault-native.ts",
+              "lineStart": 450,
+              "lineEnd": 495
+            },
+            "note": "production writes issuance target; imported-history is a retained vocabulary value"
+          },
+          {
+            "from": "active",
+            "to": "revoked",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/vault-native.ts",
+              "lineStart": 518,
+              "lineEnd": 518
+            },
+            "note": "the reference-level bulk revocation path also writes revoked"
+          },
+          {
+            "from": "active",
+            "to": "expired",
+            "evidence": {
+              "path": "apps/nanocore/src/storage/vault-native.ts",
+              "lineStart": 1281,
+              "lineEnd": 1286
+            },
+            "note": "expired is evaluated dynamically against expiresAt; no durable status writer was found"
+          }
+        ]
+      },
+      "holds": [
+        {
+          "id": "unusable-grant-terminal-refusal",
+          "state": "revoked, expired, or issuance imported-history",
+          "exit": null,
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
+            "lineStart": 18,
+            "lineEnd": 22
+          },
+          "note": "revocation and expiry are terminal for the grant, and imported-history never regains live issuance; a caller must create a distinct target grant"
+        }
+      ],
+      "links": [
+        {
+          "to": "control_agent_sessions",
+          "fields": ["targetAgentSessionId"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
+            "lineStart": 48,
+            "lineEnd": 49
+          }
+        },
+        {
+          "to": "worker_backend_sessions",
+          "fields": ["targetAgentSessionId through AgentSession"],
+          "evidence": {
+            "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
+            "lineStart": 48,
+            "lineEnd": 49
+          }
+        }
+      ]
+    }
+  ]
+}
