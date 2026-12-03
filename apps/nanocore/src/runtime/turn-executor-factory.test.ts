@@ -1613,14 +1613,13 @@ function createStockRetirementPeer(
   const isLostDelete = (error: unknown): boolean =>
     error === lostDelete || (error instanceof AggregateError && error.errors.some(isLostDelete));
   /** Opens an authenticated Host connection and sends its first provider observation. */
-  async function connect(targetId: string) {
+  async function connect(targetId: string, epoch = testEntityId('hepoch', randomUUID())) {
     const coreDb = readCoreDb();
     const nativeStorage = selectedStorage ?? currentAdmittedTestNanoHostStorage(coreDb);
     if (!nativeStorage) throw new Error('Stock readiness has no admitted NanoHost owner.');
     await live.get(targetId)?.close();
     const authority = createNanoHostTransportSessionAuthority();
     const receiver = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
-    const epoch = testEntityId('hepoch', randomUUID());
     const ready = Promise.withResolvers<number>();
     const server = createHttp2Server((incoming, response) => {
       const connection = readNanoHostPhysicalConnectionContext(incoming)!;
@@ -8884,6 +8883,290 @@ describe('createConfiguredTurnExecutor', () => {
         restoreStartObservation?.();
         vault?.lock();
       });
+      if (fault === 'exact') {
+        const coreDb = await createFactoryCoreDb();
+        const ownerUserId = ensureLocalUser(coreDb);
+        const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+        const workspaceId = DEMO_WORKSPACE_ID;
+        recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId });
+        const exactVault = createVaultUnlockState({
+          backendKind: 'encrypted-file',
+          storeDir: join(coreDb.dataRoot, 'vault'),
+        });
+        exactVault.unlock({
+          masterKey: Buffer.from(
+            randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', ''),
+            'hex'
+          ),
+        });
+        let exactNative: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>> | undefined;
+        let active: Awaited<ReturnType<NonNullable<typeof exactNative>['admitTurn']>> | undefined;
+        onTestFinished(async () => {
+          release.resolve();
+          restoreStartObservation?.();
+          await active?.cleanup();
+          await exactNative?.restore();
+          exactVault.lock();
+          await shutdownControlStoreWorkerClient();
+          if (coreDb.sqlite.open) coreDb.sqlite.close();
+        });
+        exactVault.backend().store({
+          referenceId,
+          material,
+          metadata: { ownerScope: 'workspace', workspaceId },
+        });
+        await createVaultReference(coreDb, {
+          referenceId,
+          ownerScope: 'workspace',
+          workspaceId,
+          displayName: 'Synthetic static Provider',
+          secretKind: 'opaque',
+          backendKind: 'encrypted-file',
+          backendLocator: `encrypted-file://workspace/vault/${referenceId}`,
+        });
+        await createVaultGrant(coreDb, {
+          grantId,
+          vaultReferenceId: referenceId,
+          ownerScope: 'workspace',
+          workspaceId,
+          lifetime: 'workspace',
+          allowedInjectionPaths: ['backend-provider'],
+        });
+        const base = loadRuntimeConfig(coreDb.dataRoot);
+        const gatewayConfig = createTestGatewayConfig();
+        const setup = createTestAgentSetup({
+          imageRef: `sha256:${'a'.repeat(64)}`,
+          logicalModelId: gatewayConfig.defaultLogicalModelId,
+          requiredCapabilities: ['trusted-worker-inference-relay'],
+        });
+        const authored = AuthoredAgentConfigSchema.parse({
+          ...setup.manifest,
+          sandbox: {
+            ...setup.manifest.sandbox,
+            credentialDeclarations: [
+              {
+                id: 'static_provider',
+                requirementId: 'static_provider',
+                purpose: 'Use static Provider',
+                required: true,
+                visibility: 'sandbox-provider',
+                provider: {
+                  instanceId: 'static-provider-fixture',
+                  type: 'generic',
+                  credentialKey: shape.credentialKey,
+                  profileId: shape.id,
+                },
+              },
+            ],
+          },
+        });
+        const configuration = createInMemoryRuntimeConfigSnapshot({
+          ...base,
+          dataRoot: coreDb.dataRoot,
+          gatewayConfig: {
+            ...gatewayConfig,
+            providerAccessShapes: [shape],
+          },
+          agentManifests: [authored],
+          providerRegistry: new ProviderRegistry([
+            {
+              id: 'agent-openrouter',
+              displayName: 'Static Provider relay metadata only',
+              kind: 'local',
+              baseUrl: 'http://127.0.0.1:0/v1',
+              models: ['openai/gpt-5.2'],
+            },
+          ]),
+          workspaceConfigs: base.workspaceConfigs.map((source) =>
+            source.workspaceId !== workspaceId
+              ? source
+              : {
+                  ...source,
+                  config: WorkspaceConfigSchema.parse({
+                    ...source.config,
+                    workspace: {
+                      ...source.config.workspace,
+                      agents: [
+                        {
+                          agentId: authored.id,
+                          credentialBindings: [
+                            { requirementId: 'static_provider', vaultGrantId: grantId },
+                          ],
+                        },
+                      ],
+                    },
+                  }),
+                }
+          ),
+        });
+        await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb), ownerUserId);
+        exactNative = await createNativeTaskAdmissionFixture(coreDb, store, {
+          hostReportsReadiness: true,
+          readRuntimeConfig: () => configuration,
+          vaultBackend: () => exactVault.backend(),
+          policyInterception: () => new PolicyInterception(),
+          requireTerminalSessionClose: () => true,
+        });
+        const exactStock = createStockRetirementPeer(() => coreDb, exactNative.outside.effects);
+        await exactStock.connect('target_local');
+        exactStock.install(exactNative.sessionDispatch, false, { transportDelete: true });
+        const accept = exactNative.runtime.acceptNanoHostHarnessCommand.bind(exactNative.runtime);
+        const observation = vi
+          .spyOn(exactNative.runtime, 'acceptNanoHostHarnessCommand')
+          .mockImplementation(async (command) => {
+            const result = await accept(command);
+            if (command.operation === 'turn.start') startCommands += 1;
+            return result;
+          });
+        restoreStartObservation = () => observation.mockRestore();
+        let observedBinding: Record<string, unknown> | undefined;
+        const deliver = exactNative.sessionDispatch.effect.bind(exactNative.sessionDispatch);
+        exactNative.sessionDispatch.effect = async (
+          connectionOrRequest: object,
+          carried?: NanoHostSessionEffectRequest
+        ) => {
+          const request = carried ?? (connectionOrRequest as NanoHostSessionEffectRequest);
+          const binding =
+            request.kind === 'reference.import'
+              ? (request.input.providerBinding as Record<string, unknown> | undefined)
+              : undefined;
+          if (!binding)
+            return carried
+              ? deliver(connectionOrRequest, carried)
+              : deliver(connectionOrRequest as NanoHostSessionEffectRequest);
+          exactNative!.outside.effects.push(request);
+          protectionObserved = true;
+          observedBinding = binding;
+          expect(JSON.stringify(request).includes(material)).toBe(false);
+          expect(binding).toMatchObject({
+            declarationId: 'static_provider',
+            grantId,
+            vaultReferenceId: referenceId,
+            materialVersion: 1,
+            accessShape: shape,
+          });
+          expect(binding.planId).toEqual(expect.any(String));
+          expect(binding.receiptId).toEqual(expect.any(String));
+          expect(startCommands).toBe(0);
+          expect(exactNative!.outside.effects.some((effect) => effect.kind === 'bridge.open')).toBe(
+            false
+          );
+          expect(listVaultInjectionReceipts(coreDb)).toEqual([]);
+          entered.resolve();
+          await release.promise;
+          const policyDigest = createHash('sha256')
+            .update('admitted-static-provider-effective-policy')
+            .digest('hex');
+          // Stock reply: apps/nanohost/src/main.rs:989-997, epoch_coordinator.rs:3768-3770,
+          // openshell_provider_delivery.rs:185-205; state guard: epoch_coordinator.rs:3689-3774.
+          return {
+            byteLength: request.input.byteLength,
+            reference: `sandbox://${String(request.input.sandboxId)}/${String(request.input.slot)}/${String(request.input.relativePath)}`,
+            providerProtection: {
+              declarationId: binding.declarationId,
+              grantId,
+              planId: binding.planId,
+              receiptId: binding.receiptId,
+              vaultReferenceId: referenceId,
+              materialVersion: 1,
+              mappingVersion: 1,
+              openshellRelease: '0.1.10',
+              profileDigest: createHash('sha256').update(JSON.stringify(shape)).digest('hex'),
+              expectedPolicyDigest: policyDigest,
+              observedPolicyDigest: policyDigest,
+              placeholderOnly: true,
+              exposure: 'sandbox-provider',
+            },
+          };
+        };
+        const attemptId = testEntityId('attempt', 'static_provider_exact');
+        const agentSessionId = testEntityId('as', 'static_provider_exact');
+        const commandRequestId = randomUUID();
+        const turnId = deriveEntityId('tu', [
+          JSON.stringify({ kind: 'user', id: ownerUserId }),
+          workspaceId,
+          DEMO_THREAD_ID,
+          commandRequestId,
+          null,
+        ]);
+        const entry = await createTestQueueEntry(coreDb, {
+          backendId: 'nanohost',
+          queueEntryId: `queue:${attemptId}`,
+          requestId: commandRequestId,
+          requestedAgentId: authored.id,
+          workspaceId,
+          threadId: DEMO_THREAD_ID,
+          turnId,
+          text: 'Use static Provider',
+          triggerActor: { kind: 'user', id: ownerUserId },
+        });
+        await createNativeCommandTurn(
+          store,
+          { requestId: commandRequestId, agentId: authored.id },
+          entry.workspaceId,
+          entry.threadId,
+          readFactoryAdmissionInput(store, entry),
+          entry.triggerActor,
+          undefined,
+          { turnId: entry.turnId, status: 'pending', executorKind: 'worker' }
+        );
+        const admitted = exactNative.admitTurn(entry, {
+          attemptId,
+          agentSessionId,
+          candidateAgentSessionId: agentSessionId,
+        });
+        void admitted.catch(() => {});
+        await Promise.race([
+          entered.promise,
+          admitted.then(() => {
+            throw new Error('Static Provider Turn admitted without private import.');
+          }),
+        ]);
+        expect(startCommands).toBe(0);
+        expect(listVaultInjectionReceipts(coreDb)).toEqual([]);
+        release.resolve();
+        active = await admitted;
+        expect(observedBinding).toBeDefined();
+        expect(listVaultInjectionReceipts(coreDb)).toEqual([
+          expect.objectContaining({
+            receiptId: observedBinding!.receiptId,
+            planId: observedBinding!.planId,
+            grantId,
+            revocationStatus: 'active',
+          }),
+        ]);
+        expect(getVaultGrant(coreDb, grantId)?.status).toBe('active');
+        expect(getVaultReference(coreDb, referenceId)?.currentVersion).toBe(1);
+        const wsDb = openWorkspaceDb(coreDb.dataRoot, workspaceId);
+        try {
+          expect(
+            listExportableWorkspacePermissionDecisions(wsDb, workspaceId).some(
+              (decision) =>
+                decision.result === 'allow' &&
+                decision.enforcementPoint === 'vault.binding-deliver@decide' &&
+                decision.mediation?.role === 'final'
+            )
+          ).toBe(true);
+        } finally {
+          wsDb.sqlite.close();
+        }
+        exactNative.peerFaults.closeRefusal = 'cleanup_required';
+        await expect(active.complete()).rejects.toThrow();
+        expect(exactStock.deletes.size).toBe(1);
+        await exactStock.renew('target_local');
+        await runNanoHostAttemptRecoveryMaintenance(
+          coreDb,
+          factoryStockMaintenance(coreDb, store, exactNative.runtime)
+        );
+        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
+        expect(protectionObserved).toBe(true);
+        expect(startCommands).toBe(1);
+        expect(JSON.stringify(exactNative.outside.effects).includes(material)).toBe(false);
+        expect(
+          exactNative.outside.effects.filter((effect) => effect.kind === 'sandbox.delete')
+        ).toHaveLength(1);
+        return;
+      }
       const label = `static_provider_${fault}`;
       const work = admitIdleSupplyResident(label, {
         effects,
@@ -14297,7 +14580,10 @@ describe('createConfiguredTurnExecutor', () => {
     coreDb = openCoreDb(dataRoot);
     const coldStore = new FsStore({ dataRoot });
     native = await createNativeTaskAdmissionFixture(coreDb, coldStore, options, native.outside);
-    stockDisposition?.install(native.sessionDispatch);
+    // Stock NanoHost reconnects on its live physical Epoch after a Core restart
+    // (H/main.rs:1445-1468; H/nanocore_session.rs:1208,1589-1597,1946), then polls Delete on wire.
+    await stockDisposition?.connect('target_local', anchor.originPhysicalEpoch);
+    stockDisposition?.install(native.sessionDispatch, false, { transportDelete: true });
     const wakeStockDisposition = () => wakeFactoryStockFinal(coreDb, coldStore, native.runtime);
     db = openWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);
     expect(coldStore.getAgentSession(agentSessionId).retainedStorage).toStrictEqual(
@@ -19722,13 +20008,14 @@ describe('createConfiguredTurnExecutor', () => {
       adapter: 'codex', imageRef: `sha256:${'a'.repeat(64)}`,
       requiredCapabilities: ['trusted-worker-inference-relay'],
     }).manifest;
-    await enrollFactoryRetirementHost(coreDb);
+    await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb), ownerUserId);
     const turnId = testEntityId('tu', 'stock_unproved_cleanup_turn');
     let inspectedBeforeInterrupt = false;
     let finalPublication: Promise<void> | undefined;
     let publishUnprovedStop: () => Promise<void>;
     const native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>> =
       await createNativeTaskAdmissionFixture(coreDb, store, {
+      hostReportsReadiness: true,
       readRuntimeConfig: () => createInMemoryRuntimeConfigSnapshot({
         ...loadRuntimeConfig(coreDb.dataRoot), dataRoot: coreDb.dataRoot, agentManifests: [manifest],
         gatewayConfig: createTestGatewayConfig(),
@@ -19743,12 +20030,14 @@ describe('createConfiguredTurnExecutor', () => {
         // Do not join Worker intake while the Harness still owes the interrupt reply.
         finalPublication = publishUnprovedStop();
         void finalPublication.catch(() => undefined);
+        // Stock reply & guard: packages/worker-shim/src/harness.ts:827-839 (unknown cleanupState -> cleanup_required).
         return 'cleanup_required';
       },
       requireTerminalSessionClose: () => true,
     });
     const stock = createStockRetirementPeer(() => coreDb, native.outside.effects);
-    stock.install(native.sessionDispatch);
+    await stock.connect('target_local');
+    stock.install(native.sessionDispatch, false, { transportDelete: true });
     let active: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
     onTestFinished(async () => {
       await active?.cleanup();

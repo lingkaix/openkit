@@ -254,7 +254,9 @@ export async function createNativeTaskAdmissionFixture(
         }
         return result;
       }
+      // Stock reply: apps/nanohost/src/main.rs:822-828; guard: epoch_coordinator.rs:3538-3579.
       if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
+      // Stock reply: apps/nanohost/src/main.rs:1022-1024; guard: epoch_coordinator.rs:2815-2819.
       if (request.kind === 'image.inspect')
         return {
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -273,6 +275,7 @@ export async function createNativeTaskAdmissionFixture(
             targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({ target })),
           },
         };
+      // Stock reply: apps/nanohost/src/main.rs:746-781; guard: epoch_coordinator.rs:3054-3167,3217-3363.
       if (request.kind === 'sandbox.create') {
         const storage = request.input.storage as { targets: object[] };
         const placement = request.input.placement as
@@ -301,6 +304,7 @@ export async function createNativeTaskAdmissionFixture(
         }
         return result;
       }
+      // Stock reply: apps/nanohost/src/main.rs:783-821; guard: epoch_coordinator.rs:3261-3382.
       if (request.kind === 'bridge.open') {
         const ref = request.input.sandboxIntegrationBindingRef;
         if (typeof ref !== 'string' || !ref)
@@ -326,6 +330,8 @@ export async function createNativeTaskAdmissionFixture(
               }
             : {}),
         };
+      // Stock reply: apps/nanohost/src/main.rs:1047-1053, workspace_collect.rs:990-996;
+      // guard: epoch_coordinator.rs:3947-3954 (live ready Sandbox in current Epoch).
       if (request.kind === 'workspace.collect')
         return request.input.mode === 'baseline'
           ? {
@@ -337,6 +343,7 @@ export async function createNativeTaskAdmissionFixture(
               },
             }
           : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
+      // Stock reply: apps/nanohost/src/main.rs:903-982; guard: epoch_coordinator.rs:4007-4119.
       if (request.kind === 'file.export') {
         const transcript = [...transcripts.values()].find(
           (candidate) => candidate.lineage.packageSnapshotId === request.input.packageSnapshotId
