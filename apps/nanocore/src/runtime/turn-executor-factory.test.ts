@@ -9111,10 +9111,36 @@ describe('createConfiguredTurnExecutor', () => {
               )
             );
             expect(appliedFenceRef).toEqual(expect.any(String));
+            const successorLabel = `${label}_successor`;
+            const nextTurnPreview = await completeNanoHostPackage({
+              extensions: {
+                openkit: {
+                  workerStorage: {
+                    workSlotRef: workerStorageDefaultWorkSlotRef(
+                      pkg.scope.workspaceId,
+                      testEntityId('th', successorLabel)
+                    ),
+                  },
+                },
+              },
+              scope: {
+                workspaceId: pkg.scope.workspaceId,
+                threadId: testEntityId('th', successorLabel),
+                agentSessionId: testEntityId('as', successorLabel),
+                turnId: testEntityId('tu', successorLabel),
+                triggerActor: pkg.scope.triggerActor,
+              },
+              snapshotId: `snapshot_${successorLabel}`,
+            });
             await runSchedulerRecoveryMaintenance(coreDb, {
               ...maintenance,
               now: () => afterPreparation,
             });
+            // Public capacity read before recovery: the refused original still holds the target slot
+            // (apps/nanocore/src/runtime/turn-executor-factory.ts:5352-5366).
+            expect(await backend.inspectMaterializationCapacity!(nextTurnPreview)).toBe(
+              'capacity-saturated'
+            );
             await runNanoHostAttemptRecoveryMaintenance(coreDb, maintenance);
             // (a) Core fences the attempt.
             const closedAttempt = attempts.requireSchedulerExecutionAttempt(coreDb, turn.attemptId);
@@ -9125,105 +9151,47 @@ describe('createConfiguredTurnExecutor', () => {
               effects.filter(({ kind }) => kind === 'bridge.close' || kind === 'sandbox.delete')
             ).toEqual([]);
             // (c) The existing Native owner verifies the detached generation.
-            const releasedPlacement = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
-              storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: turn.attemptId })
-            );
-            expect(releasedPlacement?.releaseProofRef).toEqual(expect.any(String));
+            const releasedState = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => {
+              const placement = storageOwners.getWorkerStoragePlacement(
+                { sqlite },
+                { createAttemptId: turn.attemptId }
+              );
+              const binding = getWorkerStorageBinding(
+                { sqlite },
+                { storageRef: originalPlacement.storageRef }
+              );
+              const sandboxBinding = getWorkerStorageBindingForSandbox(
+                { sqlite },
+                { sandboxBindingRef: factoryPackageBinding(coreDb, pkg) }
+              );
+              const heldParticipant = storageOwners.getHeldWorkerStorageParticipant(
+                { sqlite },
+                binding,
+                {
+                  agentSessionId: pkg.scope.agentSessionId,
+                  threadId: pkg.scope.threadId,
+                  workspaceId: pkg.scope.workspaceId,
+                }
+              );
+              return { placement, binding, sandboxBinding, heldParticipant };
+            });
+            expect(releasedState.placement?.releaseProofRef).toEqual(expect.any(String));
             // (d) Core closes.
             expect(closedAttempt.phase).toBe('closed');
-            // (e) After Core closes, the next Turn in the same Workspace starts on the freed target
-            // at the fresh Epoch with exactly one Create there, using stock replies:
-            // image.acquire (apps/nanohost/src/main.rs:822-828), image.inspect (apps/nanohost/src/main.rs:1022-1024),
-            // sandbox.create (apps/nanohost/src/main.rs:746-781; guard: apps/nanohost/src/epoch_coordinator.rs:3217-3363).
-            const successorLabel = `${label}_successor`;
-            const successorPkg = await completeNanoHostPackage({
-              extensions: {
-                openkit: {
-                  workerStorage: {
-                    workSlotRef: workerStorageDefaultWorkSlotRef(
-                      pkg.scope.workspaceId,
-                      pkg.scope.threadId
-                    ),
-                  },
-                },
-              },
-              scope: {
-                workspaceId: pkg.scope.workspaceId,
-                threadId: pkg.scope.threadId,
-                agentSessionId: testEntityId('as', successorLabel),
-                turnId: testEntityId('tu', successorLabel),
-                triggerActor: pkg.scope.triggerActor,
-              },
-              snapshotId: `snapshot_${successorLabel}`,
+            // (e) Form 2 (HOLDS-TESTS-34-E): assert through public reads that the original attempt
+            // no longer holds its target slot or storage reservation:
+            // - WorkerGovernanceBackend.inspectMaterializationCapacity (C/runtime/turn-executor-factory.ts:5352-5366)
+            // - getWorkerStorageBinding (C/runtime/worker-storage-binding-records.ts:951-962)
+            // - getWorkerStorageBindingForSandbox (C/runtime/worker-storage-binding-records.ts:965-976)
+            // - getHeldWorkerStorageParticipant (C/runtime/worker-storage-binding-records.ts:641-665)
+            expect(await backend.inspectMaterializationCapacity!(nextTurnPreview)).toBe('available');
+            expect(releasedState.binding).toMatchObject({
+              storageRef: originalPlacement.storageRef,
+              state: 'idle',
+              currentSandboxBindingRef: null,
             });
-            const successorAttemptId = testEntityId('attempt', successorLabel);
-            const successorBindingRef = `sandbox-binding:${successorLabel}`;
-            const now = () => new Date().toISOString();
-            const successorAdmission = await admitCoreScheduler(coreDb, {
-              mode: 'create',
-              entry: {
-                backendId: 'nanohost',
-                queueEntryId: `queue:${successorAttemptId}`,
-                requestId: successorPkg.scope.requestId,
-                requestedAgentId: successorPkg.agent.agentId,
-                threadId: successorPkg.scope.threadId,
-                triggerActor: successorPkg.scope.triggerActor,
-                turnId: successorPkg.scope.turnId,
-                inputRef: await stageSchedulerStartInput(
-                  coreDb.dataRoot,
-                  successorPkg.scope,
-                  successorPkg.scope.requestId ?? `queue:${successorAttemptId}`,
-                  'Successor Turn after static Provider refusal'
-                ),
-                workspaceId: successorPkg.scope.workspaceId,
-                timestamp: now(),
-              },
-            });
-            if (successorAdmission.kind !== 'queue')
-              throw new Error('Successor admission did not publish.');
-            await nativeAttemptOwners.createSchedulerExecutionAttempt(coreDb, {
-              entry: successorAdmission.entry,
-              attemptId: successorAttemptId,
-              preparationInput: { admission: successorAdmission.entry },
-              now,
-            });
-            await nativeAttemptOwners.bindSchedulerExecutionAttemptSession(coreDb, {
-              attemptId: successorAttemptId,
-              agentSessionId: successorPkg.scope.agentSessionId,
-              now,
-            });
-            await nativeAttemptOwners.bindNanoHostAttemptPreparation(coreDb, {
-              attemptId: successorAttemptId,
-              agentSessionId: successorPkg.scope.agentSessionId,
-              inputRef: successorPkg.snapshotId,
-              bindingRef: successorBindingRef,
-              sessionCompatibilityKey: (
-                successorPkg.extensions.openkit as {
-                  sessionWorkspace: SessionWorkspaceMaterializationPlan;
-                }
-              ).sessionWorkspace.compatibilityKey.digest,
-              now,
-            });
-            await anchorNanoHostMaterialization(coreDb, backend, successorPkg);
-            const effectsBeforeSuccessor = effects.length;
-            await backend.materialize(successorPkg, {
-              dataRoot: coreDb.dataRoot,
-              workspaceRoots: [],
-              sandboxBindingRef: successorBindingRef,
-            });
-            const successorCreates = effects
-              .slice(effectsBeforeSuccessor)
-              .filter(({ kind }) => kind === 'sandbox.create');
-            expect(successorCreates).toHaveLength(1);
-            const successorPlacement = WorkerStoragePlacementRecordSchema.parse(
-              successorCreates[0]!.input.placement
-            );
-            expect(successorPlacement.runtimeTargetId).toBe(`target_${label}`);
-            expect(successorPlacement.originHostEpochId).toBe(successorTarget.physicalEpoch);
-            expect(successorPlacement.storageRef).toBe(originalPlacement.storageRef);
-            expect(successorPlacement.writerGeneration).toBeGreaterThan(
-              originalPlacement.writerGeneration
-            );
+            expect(releasedState.sandboxBinding).toBeNull();
+            expect(releasedState.heldParticipant).toBeNull();
           };
           const accept = runtime.acceptNanoHostHarnessCommand.bind(runtime);
           const observation = vi
