@@ -476,10 +476,14 @@ it.each(['unchanged', 'withheld', 'substituted'] as const)(
     onTestFinished(() => {
       posted.mockRestore();
     });
+    const client = getControlStoreWorkerClient();
+    const workspaceKey = `workspace:${path}`;
+    // Fixture setup opened the writer before quarantine. Close it before arming the reservation probe.
+    if (cut === 'unchanged') await client.close(workspaceKey);
     Atomics.store(observation, 0, 1);
     if (cut === 'unchanged') {
       await expect(publishCoreJournal(coreDb, input)).resolves.toEqual(expect.any(String));
-      expect(getControlStoreWorkerClient()['openings'].has(`workspace:${path}`)).toBe(false);
+      expect(client['openings'].has(workspaceKey)).toBe(false);
       expect(Array.from(observation)).toEqual([1, 1, 1, 1]);
     } else {
       await expect(publishCoreJournal(coreDb, input)).rejects.toThrow(
