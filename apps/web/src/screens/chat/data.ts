@@ -17,12 +17,12 @@ import {
 } from '@openkit/protocol';
 import {
   type QueryClient,
+  type QueryKey,
   skipToken,
   type UseQueryOptions,
   useInfiniteQuery,
   useMutation,
   useMutationState,
-  useQueries,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
@@ -33,6 +33,7 @@ import {
   type ComposerWorkerEnvironmentOption,
   type ComposerWorkerEnvironments,
   toastQueue,
+  useObservedQueries,
 } from '../../primitives';
 import { accountGeneration } from '../account/generation';
 import { reuseAdmissionList } from '../account/session';
@@ -637,7 +638,6 @@ async function readThreadDashboard(client: CoreClient, workspaceId: string, thre
 }
 
 type ThreadDashboardData = Awaited<ReturnType<typeof readThreadDashboard>>;
-type ThreadDashboardQueryKey = ReturnType<typeof chatKeys.dashboard>;
 type ThreadDashboardPoll = boolean | 'while-active';
 
 /** Shared query configuration for one authoritative Thread dashboard observer. */
@@ -647,7 +647,7 @@ function threadDashboardQueryOptions(
   threadId: string,
   enabled: boolean,
   poll: ThreadDashboardPoll
-): UseQueryOptions<ThreadDashboardData, Error, ThreadDashboardData, ThreadDashboardQueryKey> {
+): UseQueryOptions<ThreadDashboardData, Error, ThreadDashboardData, QueryKey> {
   return {
     queryKey: chatKeys.dashboard(workspaceId ?? '', threadId),
     queryFn: () => {
@@ -683,7 +683,9 @@ export function useThreadDashboard(
 
 /**
  * Load a changing inventory of Thread dashboards inside one hook call.
- * Inputs use the same per-row semantics as `useThreadDashboard`.
+ * Inputs use the same per-row semantics as `useThreadDashboard`. Each result is the
+ * shared observed closed state, so a denied read clears its cached content in place
+ * instead of letting it pass as current permission.
  */
 export function useThreadDashboards(
   rows: readonly {
@@ -694,8 +696,8 @@ export function useThreadDashboards(
   }[]
 ) {
   const client = useOptionalCoreClient();
-  return useQueries({
-    queries: rows.map((row) =>
+  return useObservedQueries(
+    rows.map((row) =>
       threadDashboardQueryOptions(
         client,
         row.workspaceId,
@@ -704,7 +706,8 @@ export function useThreadDashboards(
         row.poll ?? false
       )
     ),
-  });
+    { staleAfterMs: 0 }
+  );
 }
 
 /** True while the dashboard carries a pending or running Turn. */

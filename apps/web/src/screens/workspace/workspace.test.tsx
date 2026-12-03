@@ -9,6 +9,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { chatKeys } from '../chat/data';
 import { anchorFromSearch } from '../chat/timeline/window';
 import { useWorkspaceStore } from '../workspace-store';
 import { workspaceKeys } from './data';
@@ -1612,6 +1613,212 @@ describe('Needs you (board 07)', () => {
     await waitFor(() => expect(dashboard).toHaveBeenCalled());
     expect(screen.queryByRole('heading', { name: 'Completed task' })).not.toBeInTheDocument();
     expect(screen.queryByText('In progress')).not.toBeInTheDocument();
+  });
+
+  it.each([403, 404])(
+    'drops the cached failure detail when the dashboard read is then denied (%i)',
+    async (status) => {
+      const threadId = allocateEntityId('th');
+      const dashboard = vi
+        .fn()
+        .mockResolvedValueOnce({
+          now: {
+            turnId: 'tu_failed',
+            status: 'failed',
+            step: null,
+            lastEventAt: TIMESTAMP_NEW,
+            queuePosition: null,
+            stepsReportedLive: null,
+          },
+          turns: [
+            {
+              id: 'tu_failed',
+              status: 'failed',
+              error: {
+                code: 'worker_governance_turn_failed',
+                message: 'Worker reported terminal status: failed.',
+                presentation: {
+                  class: 'work',
+                  summary: 'Tests failed in export_test',
+                  actions: [],
+                },
+              },
+              items: [],
+            },
+          ],
+        })
+        .mockRejectedValue(new ApiCallError(status, 'private-denial-detail', { code: 'denied' }));
+      const queryClient = renderApp(
+        '/needs-you',
+        makeClient({
+          operations: {
+            'conversation.navigation': vi.fn().mockResolvedValue({
+              items: [
+                overviewConversation({
+                  id: threadId,
+                  name: 'Failed task',
+                  preview: 'Earlier task',
+                  activity: 'task',
+                  state: 'idle',
+                }),
+              ],
+            }),
+            'thread.dashboard': dashboard,
+          },
+        })
+      );
+
+      expect(
+        await screen.findByText('Task · Failed · Tests failed in export_test')
+      ).toBeInTheDocument();
+      await act(async () => {
+        await queryClient.invalidateQueries({
+          queryKey: chatKeys.dashboard(WORKSPACE_A.id, threadId),
+        });
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole('heading', { name: 'Failed task' })).not.toBeInTheDocument()
+      );
+    }
+  );
+
+  it('refreshes an idle task dashboard when navigation proves new activity', async () => {
+    const threadId = allocateEntityId('th');
+    let activityAt: string = TIMESTAMP_NEW;
+    let failed = false;
+    const navigation = vi.fn().mockImplementation(async () => ({
+      items: [
+        {
+          ...overviewConversation({
+            id: threadId,
+            name: 'Quiet task',
+            preview: 'Earlier work',
+            activity: 'task',
+            state: 'idle',
+          }),
+          lastActivityAt: activityAt,
+        },
+      ],
+    }));
+    const dashboard = vi.fn().mockImplementation(async () => ({
+      now: {
+        turnId: 'tu_current',
+        status: failed ? 'failed' : 'completed',
+        step: null,
+        lastEventAt: activityAt,
+        queuePosition: null,
+        stepsReportedLive: null,
+      },
+      turns: [
+        {
+          id: 'tu_current',
+          status: failed ? 'failed' : 'completed',
+          error: failed
+            ? {
+                code: 'worker_governance_turn_failed',
+                message: 'Worker reported terminal status: failed.',
+                presentation: {
+                  class: 'work',
+                  summary: 'Build failed in pack_test',
+                  actions: [],
+                },
+              }
+            : null,
+          items: [],
+        },
+      ],
+    }));
+    const queryClient = renderApp(
+      '/needs-you',
+      makeClient({
+        operations: {
+          'conversation.navigation': navigation,
+          'thread.dashboard': dashboard,
+        },
+      })
+    );
+
+    await waitFor(() => expect(dashboard).toHaveBeenCalled());
+    expect(screen.queryByRole('heading', { name: 'Quiet task' })).not.toBeInTheDocument();
+
+    failed = true;
+    activityAt = '2026-07-21T12:00:00.000Z';
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: chatKeys.navigation(WORKSPACE_A.id) });
+    });
+
+    expect(
+      await screen.findByText('Task · Failed · Build failed in pack_test')
+    ).toBeInTheDocument();
+  });
+
+  it('exposes an unavailable task status with retry when the dashboard read fails', async () => {
+    const user = userEvent.setup();
+    const threadId = allocateEntityId('th');
+    let failing = true;
+    const dashboard = vi.fn().mockImplementation(async () => {
+      if (failing) throw new ApiCallError(503, 'private-status-failure', { code: 'failed' });
+      return {
+        now: {
+          turnId: 'tu_failed',
+          status: 'failed',
+          step: null,
+          lastEventAt: TIMESTAMP_NEW,
+          queuePosition: null,
+          stepsReportedLive: null,
+        },
+        turns: [
+          {
+            id: 'tu_failed',
+            status: 'failed',
+            error: {
+              code: 'worker_governance_turn_failed',
+              message: 'Worker reported terminal status: failed.',
+              presentation: {
+                class: 'work',
+                summary: 'Tests failed in export_test',
+                actions: [],
+              },
+            },
+            items: [],
+          },
+        ],
+      };
+    });
+    renderApp(
+      '/needs-you',
+      makeClient({
+        operations: {
+          'conversation.navigation': vi.fn().mockResolvedValue({
+            items: [
+              overviewConversation({
+                id: threadId,
+                name: 'Unsteady task',
+                preview: 'Earlier work',
+                activity: 'task',
+                state: 'idle',
+              }),
+            ],
+          }),
+          'thread.dashboard': dashboard,
+        },
+      })
+    );
+
+    expect(await screen.findByRole('heading', { name: 'Unsteady task' })).toBeInTheDocument();
+    expect(screen.getByText('Task · Status unavailable')).toBeInTheDocument();
+    expect(screen.getByText("Couldn't load task status.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Couldn't load task status.").closest('[role="alert"]')
+    ).not.toHaveTextContent('private-status-failure');
+
+    failing = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+
+    expect(
+      await screen.findByText('Task · Failed · Tests failed in export_test')
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Couldn't load task status.")).not.toBeInTheDocument();
   });
 
   it.each([

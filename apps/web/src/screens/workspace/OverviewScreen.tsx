@@ -1,4 +1,5 @@
 import { ApiCallError, createRequestId } from '@openkit/core-client';
+import { useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
@@ -29,6 +30,7 @@ import {
 import { useThreadAudience } from '../chat/timeline/audience';
 import { BackLink } from '../chat/timeline/BackLink';
 import { fillCopy, timelineCopy } from '../chat/timeline/copy';
+import { isDeniedRead } from '../chat/timeline/degraded';
 import {
   type AttentionRow,
   attentionDecisionErrorMessage,
@@ -90,13 +92,35 @@ export function OverviewScreen() {
       poll: item.state === 'idle' ? ('while-active' as const) : true,
     }))
   );
-  const dashboardByThread = new Map(
-    dashboardRows.map((item, index) => [item.thread.id, dashboards[index]?.data] as const)
+  // A terminal idle dashboard does not poll, so navigation's activity timestamp is the
+  // bounded trigger that rereads it when the thread saw new activity meanwhile.
+  const idleActivityRef = useRef(new Map<string, string>());
+  useEffect(() => {
+    dashboardRows.forEach((item, index) => {
+      if (item.state !== 'idle' || item.thread.owner.kind !== 'workspace') {
+        idleActivityRef.current.delete(item.thread.id);
+        return;
+      }
+      const seen = idleActivityRef.current.get(item.thread.id);
+      if (seen === item.lastActivityAt) return;
+      idleActivityRef.current.set(item.thread.id, item.lastActivityAt);
+      if (seen !== undefined) void dashboards[index]?.refetch();
+    });
+  });
+  const rowReads = dashboards.map((result) => rowDashboardRead(result));
+  const readByThread = new Map(
+    dashboardRows.map((item, index) => [item.thread.id, rowReads[index]!] as const)
   );
+  const retryStatusReads = () => {
+    dashboards.forEach((result, index) => {
+      if (rowReads[index]?.unavailable) void result?.refetch();
+    });
+  };
+  const statusReadUnavailable = rowReads.some((read) => read.unavailable);
   const inProgress = work.filter((item) => {
     if (item.state === 'working') return true;
     if (item.state !== 'idle' || item.activity !== 'task') return false;
-    return workRowStatus(item, dashboardByThread.get(item.thread.id)).visible;
+    return workRowStatus(item, readByThread.get(item.thread.id)).visible;
   });
   const attentionThreadIds = new Set(
     attentionRows.flatMap((row) => {
@@ -190,7 +214,7 @@ export function OverviewScreen() {
               <ConversationWorkRow
                 key={item.thread.id}
                 item={item}
-                dashboard={dashboardByThread.get(item.thread.id)}
+                read={readByThread.get(item.thread.id)}
               />
             ))}
           </Card>
@@ -208,15 +232,20 @@ export function OverviewScreen() {
               onRetry={() => void navigation.refetch()}
             />
           ) : (
-            <Card className="p-0 px-4">
-              {inProgress.map((item) => (
-                <ConversationWorkRow
-                  key={item.thread.id}
-                  item={item}
-                  dashboard={dashboardByThread.get(item.thread.id)}
-                />
-              ))}
-            </Card>
+            <>
+              {statusReadUnavailable ? (
+                <InlineAlert message="Couldn't load task status." onRetry={retryStatusReads} />
+              ) : null}
+              <Card className="p-0 px-4">
+                {inProgress.map((item) => (
+                  <ConversationWorkRow
+                    key={item.thread.id}
+                    item={item}
+                    read={readByThread.get(item.thread.id)}
+                  />
+                ))}
+              </Card>
+            </>
           )}
         </section>
       ) : null}
@@ -348,16 +377,16 @@ function AttentionListRow({
 /** Displays one current Task or Goal with its mode-specific destination. */
 function ConversationWorkRow({
   item,
-  dashboard,
+  read,
 }: {
   item: ConversationItem;
-  dashboard?: ThreadDashboard;
+  read?: ThreadDashboardRead;
 }) {
   const threadWorkspaceId =
     item.thread.owner.kind === 'workspace' ? item.thread.owner.workspaceId : null;
   const href = threadWorkspaceId ? threadPath(threadWorkspaceId, item.thread.id) : null;
   const title = item.thread.name ?? ACTIVITY_LABEL[item.activity];
-  const status = workRowStatus(item, dashboard);
+  const status = workRowStatus(item, read);
   if (!status.visible) return null;
 
   return (
@@ -394,10 +423,35 @@ function dashboardTurnStatus(dashboard: ThreadDashboard): string | undefined {
   return dashboard.now?.status ?? dashboard.turns.at(-1)?.status;
 }
 
+type ThreadDashboardResult = ReturnType<typeof useThreadDashboards>[number];
+type ThreadDashboardRead = { dashboard: ThreadDashboard | undefined; unavailable: boolean };
+
+/** The dashboard of a navigation-listed Thread is admitted only while the read is; 404 is the server's opaque projection of a missing or invisible Thread. */
+function isUnadmittedDashboardRead(error: unknown): boolean {
+  return isDeniedRead(error) || (error instanceof ApiCallError && error.status === 404);
+}
+
+/**
+ * Folds one observed dashboard read into the row inputs. Admission refusal drops the
+ * projection quietly, a recoverable failure with no usable data is unavailable rather
+ * than a pretend successful read, and retained data stays through a recoverable refresh error.
+ */
+function rowDashboardRead(result: ThreadDashboardResult | undefined): ThreadDashboardRead {
+  if (!result) return { dashboard: undefined, unavailable: false };
+  if (result.kind === 'observed') {
+    if (isUnadmittedDashboardRead(result.refreshError))
+      return { dashboard: undefined, unavailable: false };
+    return { dashboard: result.data, unavailable: false };
+  }
+  if (result.kind === 'failed' && !isUnadmittedDashboardRead(result.error))
+    return { dashboard: undefined, unavailable: true };
+  return { dashboard: undefined, unavailable: false };
+}
+
 /** Projects the current task status already exposed by the Thread dashboard onto one work row. */
 function workRowStatus(
   item: ConversationItem,
-  dashboard: ThreadDashboard | undefined
+  read: ThreadDashboardRead | undefined
 ): { label: string; detail: string | null; tone: StatusTone; visible: boolean } {
   const fallback = {
     label: statusLabel(item.state),
@@ -405,7 +459,12 @@ function workRowStatus(
     tone: item.state === 'needs-you' ? ('notice' as const) : ('informative' as const),
     visible: item.state !== 'idle',
   };
-  if (item.activity !== 'task' || !dashboard) return fallback;
+  if (item.activity !== 'task') return fallback;
+  if (read?.unavailable) {
+    return { label: timelineCopy.statusUnknown, detail: null, tone: 'notice', visible: true };
+  }
+  const dashboard = read?.dashboard;
+  if (!dashboard) return fallback;
 
   const status = dashboardTurnStatus(dashboard);
   if (status === 'pending') {
