@@ -20056,20 +20056,21 @@ describe('createConfiguredTurnExecutor', () => {
     let finalPublication: Promise<void> | undefined;
     let publishUnprovedStop: () => Promise<void>;
     let requireClose = true;
-    const runtimeConfig = createInMemoryRuntimeConfigSnapshot({
-      ...loadRuntimeConfig(coreDb.dataRoot),
-      dataRoot: coreDb.dataRoot,
-      agentManifests: [manifest],
-      gatewayConfig: createTestGatewayConfig(),
-      providerRegistry: new ProviderRegistry([
-        {
-          id: 'agent-openrouter',
-          displayName: 'Stock interrupted Worker',
-          kind: 'local',
-          models: ['openai/gpt-5.2'],
-        },
-      ]),
-    });
+    const readRuntimeConfig = () =>
+      createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(coreDb.dataRoot),
+        dataRoot: coreDb.dataRoot,
+        agentManifests: [manifest],
+        gatewayConfig: createTestGatewayConfig(),
+        providerRegistry: new ProviderRegistry([
+          {
+            id: 'agent-openrouter',
+            displayName: 'Stock interrupted Worker',
+            kind: 'local',
+            models: ['openai/gpt-5.2'],
+          },
+        ]),
+      });
     const native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>> =
       await createNativeTaskAdmissionFixture(coreDb, store, {
       hostReportsReadiness: true,
@@ -20080,7 +20081,7 @@ describe('createConfiguredTurnExecutor', () => {
       // Stock Codex session.inspect reply for the post-exit successor Turn:
       // packages/worker-shim/src/harness.ts:540-560,906-933; adapters/codex.ts:620-632,654-677.
       terminalInspectChildState: 'running',
-      readRuntimeConfig: () => runtimeConfig,
+      readRuntimeConfig,
       interruptRefusal: async () => {
         inspectedBeforeInterrupt = requests.mock.calls.some(([request]) => request.operation === 'session.inspect');
         // An unproved stop attempts failed/error, not a proved interruption (worker-shim turn.ts:553–556,680–706).
@@ -20276,6 +20277,11 @@ describe('createConfiguredTurnExecutor', () => {
     expect(heldRoot.phase).not.toBe('closed');
     expect(heldRoot.exclusionRefs).toContain(`thread:${DEMO_THREAD_ID}`);
 
+    // Restore the real clock before fresh Workspace creation and dispatch so Core writer
+    // timestamps (execution-attempt-records.ts:375) and startup-deadline checks
+    // (turn-executor-factory.ts:12644) share one consistent clock.
+    vi.useRealTimers();
+
     // (c) A successor Turn on a new Thread in a disjoint Workspace (no shared claim scope with
     // the held original — apps/nanocore/src/runtime/execution-attempt-records.ts:353-361;
     // docs/specs/20260703-durable_scheduler_design.md:134) is admitted on the freed slot and
@@ -20357,16 +20363,17 @@ describe('createConfiguredTurnExecutor', () => {
       triggerActor: { kind: 'user', id: ownerUserId },
     });
     await publishFactoryAdmission(store, affectedEntry);
+    const blockedConfig = readRuntimeConfig();
     const blockedDispatch = await runSchedulerDispatchLoop({
       coreDb,
       store,
       turnExecutor: native.executor,
       executionBackend: backend,
-      agentManifests: runtimeConfig.agentManifests,
-      gatewayConfig: runtimeConfig.gatewayConfig,
-      providerRegistry: runtimeConfig.providerRegistry,
-      workspaceConfigs: runtimeConfig.workspaceConfigs,
-      workspaceMcpServerCatalogs: runtimeConfig.workspaceMcpServerCatalogs,
+      agentManifests: blockedConfig.agentManifests,
+      gatewayConfig: blockedConfig.gatewayConfig,
+      providerRegistry: blockedConfig.providerRegistry,
+      workspaceConfigs: blockedConfig.workspaceConfigs,
+      workspaceMcpServerCatalogs: blockedConfig.workspaceMcpServerCatalogs,
       maxDispatches: 1,
       createAttemptId: () => affectedAttemptId,
       createAgentSessionId: () => affectedAgentSessionId,
@@ -20429,7 +20436,7 @@ describe('createConfiguredTurnExecutor', () => {
       ownerUserId,
       scope: 'server-admin',
       workspaceIds: [],
-      expiresAt: new Date(afterDeadlinesMs + 3_600_000).toISOString(),
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
     });
     const adminApp = appOwner.createApp({
       mode: 'server',
@@ -20484,16 +20491,17 @@ describe('createConfiguredTurnExecutor', () => {
     // Sandbox through the stock lost-Delete -> fresh-Epoch -> storage.inspect path
     // (H/epoch_coordinator.rs:3384-3397; H/persistent_volume.rs:1039-1091,1818-1839;
     // apps/nanocore/src/runtime/turn-executor-factory.test.ts:5068-5128).
+    const evictConfig = readRuntimeConfig();
     const evictDispatch = await runSchedulerDispatchLoop({
       coreDb,
       store,
       turnExecutor: native.executor,
       executionBackend: backend,
-      agentManifests: runtimeConfig.agentManifests,
-      gatewayConfig: runtimeConfig.gatewayConfig,
-      providerRegistry: runtimeConfig.providerRegistry,
-      workspaceConfigs: runtimeConfig.workspaceConfigs,
-      workspaceMcpServerCatalogs: runtimeConfig.workspaceMcpServerCatalogs,
+      agentManifests: evictConfig.agentManifests,
+      gatewayConfig: evictConfig.gatewayConfig,
+      providerRegistry: evictConfig.providerRegistry,
+      workspaceConfigs: evictConfig.workspaceConfigs,
+      workspaceMcpServerCatalogs: evictConfig.workspaceMcpServerCatalogs,
       maxDispatches: 1,
       createAttemptId: () => testEntityId('attempt', 'stock_unproved_cleanup_evict_disjoint'),
       createAgentSessionId: () => testEntityId('as', 'stock_unproved_cleanup_evict_disjoint'),
