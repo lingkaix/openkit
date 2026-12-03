@@ -4424,6 +4424,52 @@ it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
   }
 );
 
+it('keeps the activated release-refusal predecessor held even if Delete returns a definite result', async () => {
+  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
+  const observeDetach = vi.fn((post: () => Promise<unknown>) => post());
+  const detach = cutRefusalRequest(
+    (request) => request.mutation?.kind === 'sandbox-release-refusal-detach',
+    observeDetach
+  );
+  try {
+    await f.waitQueued('session.open');
+    const attemptId = testEntityId('attempt', 'fault-lease');
+    const original = requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue');
+    const anchor = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))!;
+    const attached = onNative(f.coreDb, (owner) =>
+      getWorkerStorageBindingForSandbox(owner, anchor)
+    )!;
+    expect(attached.state).toBe('attached');
+    expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
+    const failure = await f.maintenance().catch((error: unknown) => error);
+    expect(observeDetach).toHaveBeenCalledOnce();
+    expect(failure).toMatchObject({
+      errors: [
+        expect.objectContaining({
+          errors: [expect.objectContaining({ code: 'precondition', commit: 'not-committed' })],
+        }),
+      ],
+    });
+    expect(onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, attached))).toEqual(
+      attached
+    );
+    expect(onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))).toEqual(
+      anchor
+    );
+    expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toMatchObject({
+      phase: 'closing',
+      terminalCause: 'sandbox-release-refusal',
+    });
+    expect(requireSchedulerAdmissionEntry(f.coreDb, original.queueEntryId)).toEqual(original);
+    await expect(f.maintenance()).rejects.toBeInstanceOf(AggregateError);
+    expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
+    expect(f.dispatchedCommands).toEqual([]);
+  } finally {
+    detach.mockRestore();
+    await closeReleaseRefusalFixture(f);
+  }
+});
+
 // CARRIED(t-release-min): detachSandboxReleaseRefusalInDb -> releaseWorkerStorageAttachment requires qualified release proof.
 it.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
   'reopens the original admission as queued only after the exact predecessor release',

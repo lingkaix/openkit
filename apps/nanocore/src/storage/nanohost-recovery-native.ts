@@ -52,7 +52,11 @@ import type { ExecutionGrant } from './control-kernel-port.js';
 import { commandInputHash } from './control-store-input.js';
 import { assertControlProductWriter } from './control-store-product-records.js';
 import type { ControlNanoHostOrphanRetirementInput } from './core-journal-codecs.js';
-import type { WorkspaceDb } from './db.js';
+import {
+  isRetiredOriginalAgentSessionBinding,
+  matchesNanoHostTerminalFence,
+} from './core-journal-native.js';
+import type { CoreDb, WorkspaceDb } from './db.js';
 
 const clock = z.iso.datetime({ precision: 3 });
 /** Retains the original transport pin on the existing Native recovery claim. */
@@ -716,7 +720,11 @@ export function applyNanoHostCleanupOnlyMutation(
     fencedUnactivated &&
     result.kind === 'fenced-absence' &&
     !proof &&
-    session.state === 'materializing';
+    (session.state === 'materializing' ||
+      (session.state === 'materialized' &&
+        !!readyBindingProof &&
+        !!attempt.fenceRef &&
+        attempt.deadline === null));
   const absent =
     result.kind === 'fenced-absence' &&
     result.originPhysicalEpoch === session.originPhysicalEpoch &&
@@ -1216,7 +1224,7 @@ export function verifyNanoHostTerminalDrainAndRevocation(
   lease: NanoHostRecoveryLease,
   recoveryFenceRef?: string,
   submittedUnknownRecovery?: true,
-  coveredByOriginalEpoch?: true
+  core?: CoreDb
 ): boolean {
   const { attempt, grant } = lease;
   const fenceRef = recoveryFenceRef ?? attempt.fenceRef;
@@ -1243,17 +1251,40 @@ export function verifyNanoHostTerminalDrainAndRevocation(
     native.session.state !== 'cleaned' ||
     native.session.workspaceHandoffState !== 'complete' ||
     !native.session.physicalCleanedAt ||
-    fenceRef !== `worker-backend:${attempt.attemptId}:${native.session.physicalCleanedAt}`
+    !(core
+      ? matchesNanoHostTerminalFence(
+          core,
+          sqlite,
+          attempt,
+          native.session,
+          fenceRef,
+          native.session.physicalCleanedAt
+        )
+      : fenceRef === `worker-backend:${attempt.attemptId}:${native.session.physicalCleanedAt}`)
   )
     return false;
 
   // Historical route hashes remain evidence. Live route authorization requires the current open
   // Core phase and launching Native placement, both revoked for this exact retained tuple.
+  const candidate =
+    core &&
+    sqlite
+      .prepare(`SELECT agent_session_runtime_binding_id
+    FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
+      .pluck()
+      .get(attempt.agentSessionId);
+  const retiredBindingId =
+    core &&
+    typeof candidate === 'string' &&
+    isRetiredOriginalAgentSessionBinding(core, sqlite, attempt, candidate)
+      ? candidate
+      : null;
   if (
     sqlite
       .prepare(`SELECT 1 FROM agent_session_runtime_bindings
-        WHERE current_attempt_id = ? OR current_turn_id = ? LIMIT 1`)
-      .get(attempt.attemptId, attempt.turnId) ||
+      WHERE (current_attempt_id=? OR current_turn_id=?)
+        AND agent_session_runtime_binding_id IS NOT ? LIMIT 1`)
+      .get(attempt.attemptId, attempt.turnId, retiredBindingId) ||
     sqlite
       .prepare(`SELECT 1 FROM harness_instance_records WHERE harness_instance_id = ?
         AND operation_id = ? AND operation_state IN ('queued', 'dispatched', 'unknown')`)
@@ -1261,7 +1292,8 @@ export function verifyNanoHostTerminalDrainAndRevocation(
   )
     return false;
   const resident = sqlite
-    .prepare(`SELECT b.schema_version AS bindingVersion, h.schema_version AS harnessVersion,
+    .prepare(`SELECT b.agent_session_runtime_binding_id AS bindingId,
+      b.schema_version AS bindingVersion, h.schema_version AS harnessVersion,
       (b.workspace_id = @workspaceId AND b.thread_id = @threadId AND
        b.harness_instance_id = @harnessInstanceId AND
        b.current_turn_id IS NULL AND b.current_attempt_id IS NULL AND
@@ -1281,11 +1313,11 @@ export function verifyNanoHostTerminalDrainAndRevocation(
       harnessInstanceId: native.binding.harnessInstanceId,
       targetId: native.session.runtimeTargetId,
       physicalEpoch: native.session.originPhysicalEpoch,
-    }) as { bindingVersion: unknown; harnessVersion: unknown; clean: number | null } | undefined;
-  if (!resident) return true;
-  // Core independently proves the original Epoch fence in this terminal transaction.
-  // A covered resident remains charged and is detached only by the placement writer.
-  if (resident.clean !== 1 && !coveredByOriginalEpoch) return false;
+    }) as
+    | { bindingId: string; bindingVersion: unknown; harnessVersion: unknown; clean: number | null }
+    | undefined;
+  if (!resident || resident.bindingId === retiredBindingId) return true;
+  if (resident.clean !== 1) return false;
   return readRetainedV1({ schemaVersion: resident.bindingVersion }, () =>
     readRetainedV1({ schemaVersion: resident.harnessVersion }, () => true)
   );

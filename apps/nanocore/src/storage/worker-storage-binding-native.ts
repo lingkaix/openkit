@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { compareCodeUnits } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { readCorePlacementRetirement } from '../runtime/core-journal-records.js';
+import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-harness-records.js';
 import { encodeNanoHostPlacementRetirementRef } from '../runtime/nanohost-placement-retirement.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -172,13 +173,17 @@ function applyCoveringWorkerStorageRelease(
         );
       if (changed.changes !== 1)
         return refuse('Original attachment release compare and set failed.');
-      // A fenced predecessor cannot return session.close. Retire its live Thread projections
-      // after Factory hands off their ready proofs. Keep the placement and operation history.
-      owner.sqlite
-        .prepare(`DELETE FROM agent_session_runtime_bindings WHERE harness_instance_id IN (
-          SELECT harness_instance_id FROM harness_instance_records WHERE sandbox_runtime_id=?
-        )`)
-        .run(placement.sandboxRuntimeId);
+      // A closing predecessor still owns its Harness binding. Only its logical close can
+      // clear that projection. Ordinary post-close eviction still clears its idle projections.
+      if (
+        absence !== 'epoch' ||
+        requireSchedulerExecutionAttempt(core, input.attemptId).phase !== 'closing'
+      )
+        owner.sqlite
+          .prepare(`DELETE FROM agent_session_runtime_bindings WHERE harness_instance_id IN (
+            SELECT harness_instance_id FROM harness_instance_records WHERE sandbox_runtime_id=?
+          )`)
+          .run(placement.sandboxRuntimeId);
       return {
         binding: getWorkerStorageBinding(owner, { storageRef: binding.storageRef })!,
         firstCommit: false,
@@ -234,7 +239,7 @@ export function applyControlWorkerStorageBinding(
   }
   if (input.kind === 'create-and-reserve' || input.kind === 'reserve-existing') {
     assertControlProductWriter(db.sqlite);
-    return reserveWorkerStoragePlacement(db, input);
+    return reserveWorkerStoragePlacement(db, input, admitted?.coreDb);
   }
   if (input.kind !== 'purge-pending')
     return { binding: applyLocalWorkerStorageBinding(db, input), firstCommit: false };

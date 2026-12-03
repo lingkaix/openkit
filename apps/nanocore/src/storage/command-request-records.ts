@@ -352,7 +352,7 @@ export function readPriorVaultEpochRestriction(
 }
 
 /** Reads an exact physical Epoch's settled Core fence before a later admitted generation. */
-export function hasSettledNanoHostEpochFenceBefore(
+export function findSettledNanoHostEpochFenceBefore(
   db: CoreDb,
   scope: {
     readonly deploymentId: string;
@@ -360,15 +360,15 @@ export function hasSettledNanoHostEpochFenceBefore(
     readonly physicalEpoch: string;
     readonly generation: number;
   }
-): boolean {
+): string | null {
   const rows = db.sqlite
     .prepare(`SELECT request_key AS requestKey FROM idempotency_requests
       WHERE command_name='fence-vault-epoch' AND response_id=?`)
     .all(scope.runtimeTargetId) as { requestKey: string }[];
-  let found = false;
+  let found: string | null = null;
   for (const { requestKey } of rows) {
     const record = readNanoHostEpochFenceRecord(db, requestKey);
-    if (record.state === 'unknown' || record.state === 'absent') return false;
+    if (record.state === 'unknown' || record.state === 'absent') return null;
     if (record.state !== 'settled') continue;
     const { intent } = record.receipt;
     if (
@@ -376,8 +376,10 @@ export function hasSettledNanoHostEpochFenceBefore(
       intent.target.runtimeTargetId === scope.runtimeTargetId &&
       intent.target.physicalEpoch === scope.physicalEpoch &&
       Number(intent.expectedGeneration) < scope.generation
-    )
-      found = true;
+    ) {
+      if (found !== null) return null;
+      found = requestKey;
+    }
   }
   return found;
 }

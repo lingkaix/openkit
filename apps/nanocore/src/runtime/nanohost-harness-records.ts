@@ -27,6 +27,12 @@ import { TurnStartValidationError } from '../operation-error.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
+import {
+  hasAppliedOriginalEpochFence,
+  isRetiredOriginalAgentSessionBinding,
+  readAppliedOriginalEpochFenceRef,
+  requireCorePlacementWriterAbsence,
+} from '../storage/core-journal-native.js';
 import { type CoreDb, openWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
@@ -3060,7 +3066,14 @@ export function readNanoHostRecoveredHarnessClose(
     );
   if (
     attempt.phase !== 'closing' ||
-    attempt.fenceRef !== null ||
+    (attempt.fenceRef !== null &&
+      (target.physicalEpoch === session.originPhysicalEpoch ||
+        readAppliedOriginalEpochFenceRef(
+          coreDb,
+          owner.sqlite,
+          target,
+          session.originPhysicalEpoch
+        ) !== attempt.fenceRef)) ||
     !['cleanup-pending', 'cleanup-failed'].includes(session.state) ||
     !sandbox ||
     harness.operation !== 'session.close' ||
@@ -3299,6 +3312,9 @@ export function readNanoHostReadyBindingCleanup(
   target: NanoHostRuntimeTargetRecord
 ): string | undefined {
   const { session, proof } = original;
+  const appliedPredecessor =
+    target.physicalEpoch !== session.originPhysicalEpoch &&
+    hasAppliedOriginalEpochFence(core, sqlite, target, session.originPhysicalEpoch);
   if (
     attempt.deadline !== null ||
     !attempt.operationId ||
@@ -3311,7 +3327,7 @@ export function readNanoHostReadyBindingCleanup(
     !target.ready ||
     !target.freshEmpty ||
     !target.predecessorFenced ||
-    (!proof && target.physicalEpoch !== session.originPhysicalEpoch) ||
+    (!proof && target.physicalEpoch !== session.originPhysicalEpoch && !appliedPredecessor) ||
     // A later Thread occupant does not invalidate the original committed receipt.
     (attempt.phase !== 'closed' &&
       core.sqlite
@@ -3347,6 +3363,15 @@ export function readNanoHostReadyBindingCleanup(
 
   const occurrence = proof?.occurrence;
   const receipt = proof?.physicalCleanup;
+  const readyFenceReceipt =
+    !!receipt &&
+    !occurrence &&
+    !!attempt.fenceRef &&
+    appliedPredecessor &&
+    receipt.physicalEpoch !== session.originPhysicalEpoch &&
+    receipt.connectionGeneration <= target.connectionGeneration &&
+    (receipt.connectionGeneration !== target.connectionGeneration ||
+      receipt.physicalEpoch === target.physicalEpoch);
   if (
     (occurrence &&
       (occurrence.targetId !== target.targetId ||
@@ -3355,6 +3380,7 @@ export function readNanoHostReadyBindingCleanup(
         occurrence.physicalEpoch !== session.originPhysicalEpoch ||
         occurrence.connectionGeneration > target.connectionGeneration)) ||
     (receipt &&
+      !readyFenceReceipt &&
       (!occurrence ||
         occurrence.connectionGeneration > receipt.connectionGeneration ||
         receipt.connectionGeneration > target.connectionGeneration ||
@@ -3490,6 +3516,26 @@ export function readNanoHostReadyBindingCleanup(
     sandboxBinding: string;
   }>;
   if (bindings.length === 0) {
+    if (readyFenceReceipt && attempt.phase === 'closed') {
+      const placement = readOriginalNanoHostPlacementForAttempt({ sqlite }, session, 'retained');
+      if (
+        placement?.placement.releaseProofRef &&
+        storage.state === 'idle' &&
+        storage.currentSandboxBindingRef === null
+      ) {
+        const absence = requireCorePlacementWriterAbsence(
+          core,
+          { sqlite },
+          attempt.attemptId,
+          placement.sandboxBindingRef,
+          'retained'
+        );
+        return absence.absence === 'epoch' &&
+          absence.proofRef === placement.placement.releaseProofRef
+          ? digest
+          : undefined;
+      }
+    }
     return proof?.occurrence &&
       storage.state === 'idle' &&
       storage.currentSandboxBindingRef === null &&
@@ -3500,6 +3546,18 @@ export function readNanoHostReadyBindingCleanup(
       : undefined;
   }
   const [binding] = bindings;
+  if (
+    appliedPredecessor &&
+    (!receipt || readyFenceReceipt) &&
+    bindings.length === 1 &&
+    binding &&
+    storage.state === 'idle' &&
+    storage.currentSandboxBindingRef === null &&
+    binding.nativeHandleDigest === product.nativeHandleDigest &&
+    binding.harnessBindingRef === bindingRef &&
+    isRetiredOriginalAgentSessionBinding(core, sqlite, attempt, binding.bindingId)
+  )
+    return digest;
   if (
     receipt ||
     bindings.length !== 1 ||

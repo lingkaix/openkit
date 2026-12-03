@@ -345,6 +345,7 @@ import {
   hasAppliedOriginalEpochFence,
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostOrphanAudit,
+  isRetiredOriginalAgentSessionBinding,
   observeAcceptedNanoHostFinalInDb,
   readNanoHostFinalCloseDecision,
   refuseOrdinaryLinkedBackendFinish,
@@ -1885,6 +1886,34 @@ function requireNanoHostFinalCommitment(
     );
 }
 
+/** Consumes the original logical close in Native; a successor cannot match the retired placement. */
+function clearClosedRetiredBinding(
+  core: CoreDb,
+  sqlite: Database.Database,
+  attempt: ReturnType<typeof requireSchedulerExecutionAttempt>
+): void {
+  if (attempt.phase !== 'closed') throw new ControlProductPreconditionError();
+  sqlite
+    .transaction(() => {
+      const bindingId = sqlite
+        .prepare(`SELECT agent_session_runtime_binding_id
+      FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
+        .pluck()
+        .get(attempt.agentSessionId);
+      if (
+        typeof bindingId !== 'string' ||
+        !isRetiredOriginalAgentSessionBinding(core, sqlite, attempt, bindingId)
+      )
+        return;
+      sqlite
+        .prepare(
+          'DELETE FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id=?'
+        )
+        .run(bindingId);
+    })
+    .immediate();
+}
+
 /** Reads the matching Core file without changing the selected Native opening. */
 function withNanoHostCore<Value>(
   owner: OwnedDatabase,
@@ -2374,8 +2403,6 @@ function applyNanoHostOwnerMutation(
       return withCurrentPeerRead(coreDbPath(input.dataRoot), input.coreIdentity, (coreSqlite) =>
         coreSqlite.transaction(() => {
           const core = bindCoreSqlite(coreSqlite, input.dataRoot);
-          if (input.classification.kind === 'finish-cleanup')
-            refuseOrdinaryLinkedBackendFinish(core, input.attemptId);
           const lease = requireNanoHostRecoveryLease(core, input.attemptId);
           const { session, proof } = readNanoHostRecoveryLease(sqlite, lease);
           if (
@@ -2384,6 +2411,19 @@ function applyNanoHostOwnerMutation(
           )
             throw new ServerOwnerAdmissionError('recovery-required');
           const classification = input.classification;
+          if (
+            lease.attempt.phase === 'closed' &&
+            session.state === 'cleaned' &&
+            classification.kind === 'transition' &&
+            classification.toState === 'physical-cleaned' &&
+            classification.cleanupResult?.kind === 'fenced-absence' &&
+            classification.cleanupResult.originPhysicalEpoch === session.originPhysicalEpoch
+          ) {
+            clearClosedRetiredBinding(core, sqlite, lease.attempt);
+            return { kind: mutation.kind, value: session };
+          }
+          if (classification.kind === 'finish-cleanup')
+            refuseOrdinaryLinkedBackendFinish(core, input.attemptId);
           const expected = {
             lease,
             expectedSession: input.expectedSession,
@@ -2422,19 +2462,22 @@ function applyNanoHostOwnerMutation(
                     proof.cleanupUnknownAt
                   )
                 : null;
-            // A covered attempt can settle without detaching its still-held physical placement.
-            // The covering placement writer remains the sole owner of that later mutation.
-            const covered =
-              close?.absence &&
-              classification.kind === 'transition' &&
-              readOriginalNanoHostPlacementForAttempt({ sqlite }, session, 'held')
-                ?.sandboxBindingRef === session.sandboxBindingRef &&
-              hasAppliedOriginalEpochFence(
-                core,
-                sqlite,
-                classification.target,
-                session.originPhysicalEpoch
-              );
+            // The original coverage receipt does not detach an activated writer. Read the
+            // exact retired history before recording absence as completed physical cleanup.
+            const placement = close?.absence
+              ? readOriginalNanoHostPlacementForAttempt({ sqlite }, session, 'retained')
+              : null;
+            const bindingId = placement
+              ? sqlite
+                  .prepare(`SELECT agent_session_runtime_binding_id
+                  FROM agent_session_runtime_bindings WHERE agent_session_id=?`)
+                  .pluck()
+                  .get(session.agentSessionId)
+              : undefined;
+            const detached = placement
+              ? typeof bindingId === 'string' &&
+                isRetiredOriginalAgentSessionBinding(core, sqlite, lease.attempt, bindingId)
+              : !getWorkerStorageBindingForSandbox({ sqlite }, session);
             const value = applyNanoHostRecoveryMutation(
               sqlite,
               { ...classification, ...expected },
@@ -2444,21 +2487,14 @@ function applyNanoHostOwnerMutation(
                   !!close &&
                   close.operationId === closeResult?.operationId &&
                   close.sequence === closeResult.sequence &&
-                  (!close.absence ||
-                    covered ||
-                    !getWorkerStorageBindingForSandbox(
-                      { sqlite },
-                      {
-                        sandboxBindingRef: session.sandboxBindingRef,
-                      }
-                    )),
+                  (!close.absence || detached),
                 readIdleDelete: (session) => readConsumedIdleDelete(core, session, { sqlite }),
                 verifyWorkspaceCleanup: (proof, exactSession) =>
                   workspace !== undefined &&
                   matchesNanoHostCleanupInspection(workspace, proof, exactSession, 'completed'),
               }
             );
-            if (close?.absence && !covered)
+            if (close?.absence && !placement)
               removeNanoHostSandboxRuntimeByBinding({ sqlite }, session.sandboxBindingRef);
             return value;
           };
@@ -2490,6 +2526,15 @@ function applyNanoHostOwnerMutation(
         if (!coordinates || commandInputHash({ attempt, ...coordinates }) !== input.observationHash)
           throw new ControlProductPreconditionError();
         const { session } = coordinates;
+        if (
+          input.readyBinding &&
+          input.classification.kind === 'finish' &&
+          attempt.phase === 'closed' &&
+          session.state === 'cleaned'
+        ) {
+          clearClosedRetiredBinding(core, sqlite, attempt);
+          return { kind: mutation.kind, value: session };
+        }
         const admission = requireSchedulerExecutionAttemptAdmissionContext(core, attempt.attemptId);
         const grant = readRetainedNanoHostSubmission(core, attempt.attemptId);
         if (
@@ -2650,7 +2695,16 @@ function applyNanoHostOwnerMutation(
                     input.observedAt,
                     readyBindingProof,
                     revokedBeforeSubmit,
-                    fencedUnactivated
+                    fencedUnactivated ||
+                      (!!readyBindingProof &&
+                        !!attempt.fenceRef &&
+                        input.target.physicalEpoch !== session.originPhysicalEpoch &&
+                        hasAppliedOriginalEpochFence(
+                          core,
+                          sqlite,
+                          input.target,
+                          session.originPhysicalEpoch
+                        ))
                   ),
                 };
               })
@@ -2659,6 +2713,14 @@ function applyNanoHostOwnerMutation(
       });
     }
     case 'worker-storage-binding':
+      if (
+        mutation.input.kind === 'create-and-reserve' ||
+        mutation.input.kind === 'reserve-existing'
+      )
+        return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
+          kind: mutation.kind,
+          value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, { coreDb }),
+        }));
       return {
         kind: mutation.kind,
         value: applyControlWorkerStorageBinding({ sqlite }, mutation.input),
@@ -5053,13 +5115,13 @@ function flush(owner: OwnedDatabase): void {
                     : releaseCoreNanoHostTerminalInDb(core, request.input, {
                         native,
                         workspace,
-                        verifyDrainAndRevocation: (lease, coveredByOriginalEpoch) =>
+                        verifyDrainAndRevocation: (lease) =>
                           verifyNanoHostTerminalDrainAndRevocation(
                             native,
                             lease,
                             undefined,
                             undefined,
-                            coveredByOriginalEpoch
+                            core
                           ),
                       })
               ),

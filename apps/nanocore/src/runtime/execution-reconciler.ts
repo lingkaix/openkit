@@ -2,6 +2,7 @@ import { scheduler } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
+import { hasRetirementAttemptFence } from '../storage/core-journal-native.js';
 import type { CoreDb } from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
@@ -190,6 +191,31 @@ export class ExecutionReconciler {
           // Each SQL read is bounded; yield between pages rather than monopolizing Main with history.
           if (cursor !== null) await scheduler.yield();
         } while (cursor !== null && !this.stopped);
+        // A covered placement leaves the Native draining-resident page. The fenced Core
+        // attempt remains the owner of its close, including after a process restart.
+        let attemptCursor = '';
+        while (this.input.advanceStrandedClose && !this.stopped) {
+          const attempts = this.input.coreDb.sqlite
+            .prepare(`SELECT attempt_id AS id,
+            binding_ref AS binding FROM scheduler_execution_attempts
+            WHERE phase='closing' AND disposition='accepted'
+              AND attempt_id>? ORDER BY attempt_id LIMIT 128`)
+            .all(attemptCursor) as { id: string; binding: string }[];
+          for (const attempt of attempts) {
+            if (this.stopped) break;
+            try {
+              const original = requireSchedulerExecutionAttempt(this.input.coreDb, attempt.id);
+              if (original.backendId !== 'nanohost' || !hasRetirementAttemptFence(original))
+                continue;
+              if (await this.input.advanceStrandedClose(attempt.binding)) this.invalidated = true;
+            } catch (error) {
+              errors.push(error);
+            }
+          }
+          if (attempts.length < 128) break;
+          attemptCursor = attempts[127]!.id;
+          await scheduler.yield();
+        }
       } while (this.invalidated && !this.stopped);
       if (errors.length) throw new AggregateError(errors, 'Execution reconciliation failed.');
     });
@@ -340,7 +366,7 @@ export class ExecutionReconciler {
         ? !refusal || !isDeepStrictEqual(refusal.ref, candidate.ref)
         : root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
           root.workId !== original.carriage.requestId ||
-          (!refusal && (attempt.phase !== 'closed' || !attempt.fenceRef))) ||
+          (!refusal && !hasRetirementAttemptFence(attempt))) ||
       session.backendKind !== 'openshell' ||
       session.workspaceId !== attempt.workspaceId ||
       session.threadId !== attempt.threadId ||
@@ -401,6 +427,8 @@ export class ExecutionReconciler {
       throw new NanoHostCleanupFencePendingError();
     if (target.physicalEpoch !== session.originPhysicalEpoch)
       return { ...selected, action: 'release' };
+    // Closing attempts can only resume through a later, applied Epoch fence in v0.2.0.
+    if (!refusal && attempt.phase !== 'closed') throw new NanoHostCleanupFencePendingError();
     if (startsRefusal) return { ...selected, action: 'retire-refusal' };
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {

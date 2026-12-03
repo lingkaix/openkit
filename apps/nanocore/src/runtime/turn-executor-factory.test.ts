@@ -205,7 +205,7 @@ import {
   recordTestNativeRuntimeTarget,
   transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
-import { createNativeTaskAdmissionFixture, modelNativeTaskVolumeInspection } from '../test-support/native-task-admission.js';
+import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
@@ -1554,6 +1554,33 @@ function installFactoryVolumeInspection(
   return inspections;
 }
 
+/** Enrolls the outside peer's Host once per data root, before its first controller. */
+async function enrollFactoryRetirementHost(
+  coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>
+): Promise<void> {
+  const { identityId } = await enrollAdmittedTestNanoHost(
+    coreDb,
+    await openAdmittedTestNanoHost(coreDb)
+  );
+  const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+  expect(target.identityId).toBe(identityId);
+}
+
+/**
+ * Creates the first admission peer able to evidence retirement: enrolled Host plus external Volume
+ * inspection. A reopened controller reuses the Host and only calls `installFactoryVolumeInspection`.
+ */
+async function createFactoryRetiringPeer(
+  coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
+  store: FsStore,
+  options: Parameters<typeof createNativeTaskAdmissionFixture>[2]
+) {
+  await enrollFactoryRetirementHost(coreDb);
+  const native = await createNativeTaskAdmissionFixture(coreDb, store, options);
+  installFactoryVolumeInspection(() => coreDb, native);
+  return native;
+}
+
 /**
  * Materializes until storage activation aborts, leaving a created Sandbox and a reserved association.
  *
@@ -2417,6 +2444,7 @@ async function observeOriginalCreateReservation(
   const postActivationJournalError = mode === 'post-ack-journal-error';
   const postActivationContradictoryNativeId = mode === 'post-ack-contradictory-native-id';
   const lostCommittedActivationAck = mode === 'post-commit-ack-lost';
+  let drainAtLostAck: unknown;
   const postActivationOutcome =
     postActivationTransportError || postActivationJournalError || postActivationContradictoryNativeId;
   const transportErrorMessage = 'Controlled transport loss after acknowledged Create activation.';
@@ -2573,6 +2601,8 @@ async function observeOriginalCreateReservation(
       }
       if (lostCommittedActivationAck) {
         postActivationFaults++;
+        drainAtLostAck = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite.prepare('SELECT drain_state FROM sandbox_runtime_records').all());
         throw new Error(lostActivationAckMessage);
       }
       return result;
@@ -3040,6 +3070,11 @@ async function observeOriginalCreateReservation(
     expect(refusalErrors.some((error) => String(error).includes(expectedError))).toBe(true);
     expect(postActivationFaults).toBe(1);
     expect(activationPort).toHaveBeenCalledTimes(1);
+    if (lostCommittedActivationAck) {
+      // The hold follows the lost ACK, not earlier occupancy, and the Create is not repeated.
+      expect(drainAtLostAck).toEqual([{ drain_state: 'accepting' }]);
+      expect(outgoingNames).toHaveLength(1);
+    }
     expect(activations).toHaveLength(1);
     expect(acknowledgedBinding).toEqual({
       state: 'attached',
@@ -3069,9 +3104,10 @@ async function observeOriginalCreateReservation(
       ).toEqual({
         lifecycle_state: 'open',
         health_state: 'ready',
-        // Once the Create result is journaled, the failure drains admission without releasing the placement.
+        // Once the Create result is journaled, or the committed activation ACK is lost, the failure
+        // drains admission without releasing the placement.
         drain_state:
-          postActivationTransportError || postActivationContradictoryNativeId
+          postActivationTransportError || postActivationContradictoryNativeId || lostCommittedActivationAck
             ? 'draining'
             : 'accepting',
         cleanup_state: 'clean',
@@ -3686,7 +3722,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'equal-time readiness after current close', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'failed activation exit', 'interrupted Create exit', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'equal-time readiness after current close', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'failed activation exit', 'interrupted Create exit', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery', 'unmarked fenced Epoch cold cleanup', 'definite delete updates the durable Sandbox even without a process-local session', 'failed Turn cold definite delete'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -4051,7 +4087,13 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     };
     let app = appOwner.createApp({ ...appOptions, mode: 'local', localUserId });
     const purgeApp = admin ? appOwner.createApp({ ...appOptions, mode: 'server' }) : app;
-    const complete = async (workspaceId: string, threadId: string, whileActive?: () => Promise<void>, input = 'Complete this Turn.') => {
+    const complete = async (
+      workspaceId: string,
+      threadId: string,
+      whileActive?: () => Promise<void>,
+      input = 'Complete this Turn.',
+      outcome: 'completed' | 'failed' = 'completed'
+    ) => {
       const prior = admissions.mock.results.length;
       const firstEffect = native.effects.length;
       const response = await request(app, 'turn.start', { workspaceId, threadId, agentId: agent.id, input });
@@ -4089,7 +4131,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       } finally {
         if (watchdog) clearTimeout(watchdog);
       }
-      expect(store.getTurnById(turnId), 'Turn must complete').toMatchObject({ status: 'completed', error: null });
+      expect(store.getTurnById(turnId), 'Turn must settle').toMatchObject(
+        outcome === 'completed' ? { status: 'completed', error: null } : { status: 'failed' }
+      );
       const accepted = attempts.listSchedulerExecutionAttemptsForTurn(coreDb, { workspaceId, threadId, turnId });
       expect(accepted).toEqual([
         expect.objectContaining({ phase: 'closed', disposition: 'accepted', terminalCause: 'worker-final-status' }),
@@ -4413,6 +4457,12 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         native = await createNativeTaskAdmissionFixture(coreDb, store, {
           readRuntimeConfig: () => config, nanoHostSessionDispatch: dispatch,
         }, previous.outside);
+        // Production boot admits the original Workspace before the Native recovery wake.
+        const scope = nativeProductScope(coreDb.dataRoot, { kind: 'workspace', workspaceId: workspaceA });
+        await getControlStoreWorkerClient().open({
+          database: `workspace:${scope.path}`, path: scope.path, dataRoot: coreDb.dataRoot,
+          create: false, initialize: 'workspace', productOwner: scope.owner, contentMount: scope.contentMount,
+        });
         const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
         const { transitionTestNativeRuntimeTarget } = await import('../test-support/native-environment.js');
         const fenced = await transitionTestNativeRuntimeTarget(coreDb, { kind: 'restart', observedAt: new Date().toISOString() });
@@ -4490,6 +4540,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(providerCreates).toHaveLength(2);
       return;
     }
+    const failedFinal = scenario === 'failed Turn cold definite delete';
     const first = await complete(workspaceA, threadA1, scenario === 'busy resident' ? async () => {
       const held = readProjectAStorage()!.find(({ state }) => state === 'attached');
       expect(held).toBeDefined();
@@ -4510,7 +4561,8 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(readProjectAStorage()).toContainEqual(held);
       expect(volumes!.size).toBe(1);
       expect(volumes!.get(held!.storageRef)?.attachment?.generation).toBe(held!.attachmentGeneration);
-    } : undefined);
+    } : failedFinal ? async () => { native.peerFaults.failedFinal = true; } : undefined,
+      undefined, failedFinal ? 'failed' : 'completed');
     if (scenario === 'busy resident') return;
     const original = readProjectAStorage()!.find(({ state }) => state === 'attached');
     expect(original).toBeDefined();
@@ -4642,8 +4694,77 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(providerDeletes).toEqual([requestId]);
       return;
     }
+    if (scenario === 'definite delete updates the durable Sandbox even without a process-local session' || failedFinal) {
+      const { expectOriginalPlacementClosure } = await import('../test-support/release-min-witness.js');
+      const { sandboxBindingRef, placement } = await expectOriginalPlacementClosure({
+        coreDb, target, first, original: original!, localUserId, outcome: 'drain-only',
+      });
+      const previous = native;
+      await previous.runtime.executionReconciler.stop();
+      await previous.restore();
+      dispatch.close();
+      await shutdownControlStoreWorkerClient();
+      dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      const enqueue = dispatch.effect.bind(dispatch);
+      native = await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => config, nanoHostSessionDispatch: dispatch,
+      }, previous.outside);
+      native.peerFaults.failedFinal = false;
+      // The idle Core owner needs the admitted original Workspace database on reopen.
+      const scope = nativeProductScope(coreDb.dataRoot, { kind: 'workspace', workspaceId: workspaceA });
+      await getControlStoreWorkerClient().open({
+        database: `workspace:${scope.path}`, path: scope.path, dataRoot: coreDb.dataRoot,
+        create: false, initialize: 'workspace', productOwner: scope.owner, contentMount: scope.contentMount,
+      });
+      await dispatch.readiness(physical, factoryLoginProviderReadiness(target.physicalEpoch), admittedReadinessTarget({ ...target, coreDb }));
+      installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, volumes);
+      app = appOwner.createApp({
+        ...appOptions, mode: 'local', localUserId,
+        nanoHostSessionDispatch: dispatch,
+        nanoHostStorage: { state: 'ready', value: currentAdmittedTestNanoHostStorage(coreDb)! },
+        fileAdmission: native.fileAdmission,
+        workerControlGateway: native.workerControlGateway,
+        turnExecutor: native.executor,
+      });
+      const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, first.attemptId)
+      );
+      if (!anchor || anchor.backendKind !== 'openshell') throw new Error('Missing original anchor.');
+      const identity = {
+        agentSessionId: anchor.agentSessionId,
+        backendKind: anchor.backendKind,
+        backendSessionId: anchor.backendSessionId,
+        deploymentId: anchor.deploymentId,
+        packageSnapshotId: anchor.packageSnapshotId,
+        runtimeTargetId: anchor.runtimeTargetId,
+        stagingDirectoryRef: anchor.stagingDirectoryRef,
+        transientProviderInstanceId: anchor.transientProviderInstanceId,
+      };
+      const before = native.effects.length;
+      await native.runtime.cleanupBackendSession(identity);
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => {
+        const owner = { sqlite };
+        return readOriginalNanoHostPlacementForAttempt(owner, getWorkerBackendSession(owner, first.attemptId)!, 'retained')?.placement;
+      })).toMatchObject({ sandboxRuntimeId: placement.sandboxRuntimeId, releaseProofRef: expect.any(String) });
+      expect(readProjectAStorage()).toContainEqual(expect.objectContaining({ storageRef: placement.storageRef, state: 'idle', currentSandboxBindingRef: null, revision: original!.revision + 1 }));
+      expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)?.state).toBe('completed');
+      const cleanupEffects = native.effects.slice(before).map(({ kind }) => kind);
+      expect(cleanupEffects.filter((kind) => kind === 'sandbox.delete')).toHaveLength(1);
+      await native.runtime.cleanupBackendSession(identity);
+      expect(native.effects.slice(before).map(({ kind }) => kind)).toEqual(cleanupEffects);
+      const successor = await complete(workspaceB, threadB1);
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, successor.attemptId)
+      )).toMatchObject({
+        deploymentId: target.deploymentId,
+        runtimeTargetId: target.targetId,
+        originPhysicalEpoch: target.physicalEpoch,
+      });
+      return;
+    }
+    const coldEpochCleanup = scenario === 'unmarked fenced Epoch cold cleanup';
     const unmarkedEpochRecovery =
-      scenario === 'unmarked fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
+      coldEpochCleanup || scenario === 'unmarked fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
     const twiceFenced =
       scenario === 'twice-fenced Epoch recovery' || scenario === 'unmarked twice-fenced Epoch recovery';
     if (scenario === 'permanent closure' || scenario === 'foreign Delete refusal' || scenario === 'same Epoch reconnect refusal' || scenario === 'fenced Epoch recovery' || scenario === 'release commit with lost caller ACK' || unmarkedEpochRecovery || twiceFenced) {
@@ -4662,7 +4783,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
           native.outside.integrationBindingRef = route;
         }
       }
-      const { sandboxBindingRef, placement } = unknownClose ?? (unmarkedEpochRecovery
+      const drainOnly = coldEpochCleanup ? await expectOriginalPlacementClosure({
+        coreDb, target, first, original: original!, localUserId, outcome: 'drain-only',
+      }) : undefined;
+      const { sandboxBindingRef, placement } = unknownClose ?? drainOnly ?? (unmarkedEpochRecovery
         ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
             const owner = { sqlite };
             const original = readOriginalNanoHostPlacementForAttempt(owner, getWorkerBackendSession(owner, first.attemptId)!, 'held');
@@ -4729,8 +4853,35 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)).toBeNull();
         expect(readAbsence).toThrow('Placement writer absence requires exact permanent closure.');
         const before = native.effects.length;
+        if (coldEpochCleanup) {
+          const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getWorkerBackendSession({ sqlite }, first.attemptId)
+          );
+          if (!anchor || anchor.backendKind !== 'openshell') throw new Error('Missing original anchor.');
+          await native.runtime.cleanupBackendSession({
+            agentSessionId: anchor.agentSessionId,
+            backendKind: anchor.backendKind,
+            backendSessionId: anchor.backendSessionId,
+            deploymentId: anchor.deploymentId,
+            packageSnapshotId: anchor.packageSnapshotId,
+            runtimeTargetId: anchor.runtimeTargetId,
+            stagingDirectoryRef: anchor.stagingDirectoryRef,
+            transientProviderInstanceId: anchor.transientProviderInstanceId,
+          });
+          expect(readProjectAStorage()).toContainEqual(expect.objectContaining({
+            storageRef: placement.storageRef, state: 'idle', currentSandboxBindingRef: null,
+          }));
+        }
         try {
-          await complete(workspaceB, threadB1);
+          const successor = await complete(workspaceB, threadB1);
+          if (coldEpochCleanup) {
+            expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, successor.attemptId)
+            )).toMatchObject({
+              deploymentId: fresh.deploymentId, runtimeTargetId: fresh.targetId,
+              originPhysicalEpoch: fresh.physicalEpoch,
+            });
+          }
         } catch (error) {
           expect(readProjectAStorage()).toContainEqual(original);
           expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)).toBeNull();
@@ -8645,10 +8796,10 @@ describe('createConfiguredTurnExecutor', () => {
   );
 
   // Static cut B: revoke through the live executor owner, not a backend-only resident.
-  // CARRIED(release-min)
-  it.skipIf(process.env.OPENKIT_CARRIED_VAULT_RETIREMENT !== '1')('withdraws a live Provider grant and joins whole-Sandbox removal before revocation succeeds', async ({
-    signal,
-  }) => {
+  for (const [title, losesDelete] of [
+    ['withdraws a live Provider grant and joins whole-Sandbox removal before revocation succeeds', false],
+    ['refuses live Provider grant withdrawal without exact physical removal proof', true],
+  ] as const) it(title, async ({ signal }) => {
     const coreDb = await createFactoryCoreDb();
     const ownerUserId = ensureLocalUser(coreDb);
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -8725,6 +8876,11 @@ describe('createConfiguredTurnExecutor', () => {
         requiredCapabilities: ['trusted-worker-inference-relay'],
       });
       admitFactoryNativeEnvironment(coreDb, setup.manifest);
+      const { identityId } = await enrollAdmittedTestNanoHost(
+        coreDb,
+        await openAdmittedTestNanoHost(coreDb)
+      );
+      await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
       const authored = AuthoredAgentConfigSchema.parse({
         ...setup.manifest,
         sandbox: {
@@ -8806,6 +8962,7 @@ describe('createConfiguredTurnExecutor', () => {
         policyInterception: () => interception,
       });
       const f = native;
+      f.peerFaults.failSandboxDelete = losesDelete;
       const app = createAppWithWorkspaceAuthority({
         ...configuration,
         coreDb,
@@ -9025,8 +9182,15 @@ describe('createConfiguredTurnExecutor', () => {
         coreDb, original.lease.grant.execution
       ).exclusionRefs;
       expect(originalExclusions.length).toBeGreaterThan(0);
+      const storageBefore = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+        getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef: original.lease.attempt.bindingRef })
+      );
+      if (!storageBefore) throw new Error('Grant removal requires the original attachment.');
       deleteRelease.resolve();
-      expect((await revoke).status).toBe(200);
+      const response = await revoke;
+      expect(response.status).toBe(losesDelete ? 409 : 200);
+      if (losesDelete)
+        await expect(response.clone().json()).resolves.toMatchObject({ code: 'recovery_required' });
       // Stop may lawfully refuse the held startup ACK. Join original work, not a reconstructed success.
       await Promise.allSettled([admission, execution!, claim!]);
       expect(claimSettled).toBe(true);
@@ -9035,7 +9199,15 @@ describe('createConfiguredTurnExecutor', () => {
       expect(deletes).toHaveLength(1);
       const create = f.effects.find((request) => request.kind === 'sandbox.create');
       expect(create).toBeDefined();
-      expect(deletes[0]!.input.sandboxId).toBe(create!.input.sandboxId);
+      const placement = WorkerStoragePlacementRecordSchema.parse(create!.input.placement);
+      expect(deletes[0]!.input.sandboxId).toBe(placement.providerAddress);
+      const heldAfter = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => ({
+        storage: getWorkerStorageBinding({ sqlite }, storageBefore),
+        placement: storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: originalAttemptId }),
+      }));
+      expect(heldAfter.placement).toMatchObject({ releaseProofRef: null });
+      if (!losesDelete) expect(heldAfter.storage).toEqual(storageBefore);
+      else expect(heldAfter.storage).toMatchObject({ currentSandboxBindingRef: storageBefore.currentSandboxBindingRef });
       expect(store.getTurnById(entry.turnId)).toMatchObject({ status: 'running', agentSessionId });
       expect(store.getAgentSession(agentSessionId)).toMatchObject({ status: 'busy', stale: true });
       expect(attempts.requireSchedulerExecutionAttempt(coreDb, originalAttemptId)).toMatchObject({
@@ -9054,7 +9226,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(getVaultGrant(coreDb, grantId)?.status).toBe('revoked');
       expect(
         listVaultInjectionReceipts(coreDb).find((item) => item.receiptId === receipt!.receiptId)
-      ).toBeDefined();
+      ).toMatchObject({ revocationStatus: losesDelete ? 'stale-session' : 'revoked' });
       expect(
         listVaultInjectionReceipts(coreDb)
           .filter((item) => item.grantId === grantId)
@@ -14993,7 +15165,9 @@ describe('createConfiguredTurnExecutor', () => {
       for (const manifest of manifests) admitFactoryNativeEnvironment(coreDb, manifest);
     let manifest = manifests[0]!;
     let configuration = createInMemoryRuntimeConfigSnapshot({ dataRoot });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+    const native = await (widerRetirement || sharedAdapters
+      ? createFactoryRetiringPeer
+      : createNativeTaskAdmissionFixture)(coreDb, store, {
       readRuntimeConfig: () => configuration,
       requireTerminalSessionClose: () => localClose,
     });
@@ -15265,13 +15439,31 @@ describe('createConfiguredTurnExecutor', () => {
               expect(predecessorStorage.attachmentGeneration).toBe(1);
               expect(successorStorage).toMatchObject({
                 storageRef: predecessorStorage.storageRef,
-                currentWorkSlotRef: predecessorStorage.workSlotRef,
                 attachmentGeneration: 2,
               });
               expect(store.getAgentSession(nextId).retainedStorage).toMatchObject({
-                storageRef: successorStorage!.storageRef,
-                workSlotRef: successorStorage!.currentWorkSlotRef,
-                attachmentGeneration: successorStorage!.attachmentGeneration,
+                storageRef: predecessorStorage.storageRef,
+                workSlotRef: predecessorStorage.workSlotRef,
+                attachmentGeneration: 2,
+              });
+              // The slot is owned by the participant, not the association: require the successor's
+              // unreleased participant on the predecessor's exact slot.
+              expect(
+                readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                  storageOwners.getHeldWorkerStorageParticipant({ sqlite }, successorStorage, {
+                    agentSessionId: nextId,
+                    threadId: initialThreadId,
+                    workspaceId,
+                    workSlotRef: predecessorStorage!.workSlotRef,
+                  })
+                )
+              ).toMatchObject({
+                storageRef: predecessorStorage.storageRef,
+                attachmentGeneration: 2,
+                agentSessionId: nextId,
+                admissionAttemptId: attemptId,
+                workSlotRef: predecessorStorage.workSlotRef,
+                releaseProofRef: null,
               });
               expect(started.body.agentSessionRuntimeBindingId).not.toBe(
                 commands[0]!.body.agentSessionRuntimeBindingId
@@ -15411,8 +15603,12 @@ describe('createConfiguredTurnExecutor', () => {
         const starts = commands.filter((command) => command.operation === 'turn.start');
         expect(new Set(starts.map((command) => command.harnessInstanceId)).size).toBe(3);
         expect(starts[1]!.harnessInstanceId).not.toBe(starts[0]!.harnessInstanceId);
-      } else if (change !== 'mcp')
-        expect(new Set(commands.map((command) => command.harnessInstanceId)).size).toBe(1);
+      } else
+        // Whole-Sandbox retirement ends its Harness; the successor has a fresh one. The command
+        // loop above keeps each Session's commands, including the old close, on its own instance.
+        expect(new Set(commands.map((command) => command.harnessInstanceId)).size).toBe(
+          widerRetirement ? 2 : 1
+        );
       expect(
         new Set(commands.map((command) => command.body.agentSessionRuntimeBindingId)).size
       ).toBe(sharedAdapters ? 3 : change === 'same' ? 1 : 2);
@@ -15937,7 +16133,7 @@ describe('createConfiguredTurnExecutor', () => {
           },
         ],
       });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+    const native = await createFactoryRetiringPeer(coreDb, store, {
       readRuntimeConfig,
       workspaceGitBaseline: {
         commit: 'a'.repeat(40),
@@ -16065,7 +16261,27 @@ describe('createConfiguredTurnExecutor', () => {
       const selectedWorkSlotRef = original.workSlotRef;
       expect(selectedWorkSlotRef).toBe(workerStorageDefaultWorkSlotRef(workspaceId, p));
       assertWorktree(prior.pkg, selectedWorkSlotRef);
+      // An ordinary fresh Turn on another Thread makes the product retire the donor first.
+      const transit = await run(
+        await entryFor('transit', await thread('transit'), {
+          kind: 'fresh',
+          goalId: null,
+          taskId: null,
+        })
+      );
+      expect(transit.session.retainedStorage!.storageRef).not.toBe(original.storageRef);
       const donor = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))!;
+      expect(donor).toMatchObject({ state: 'idle', currentSandboxBindingRef: null });
+      expect(store.getAgentSession(prior.session.id)).toMatchObject({
+        nativeHandleDigest: prior.session.nativeHandleDigest, retainedStorage: original,
+      });
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) => storageOwners.getWorkerStorageParticipant({ sqlite }, {
+          storageRef: original.storageRef,
+          attachmentGeneration: original.attachmentGeneration!,
+          agentSessionId: prior.session.id,
+        }))
+      ).toMatchObject({ workSlotRef: selectedWorkSlotRef, releaseProofRef: expect.any(String) });
       const a = await thread('a');
       const first = await run(
         await entryFor('a', a, {
@@ -16084,10 +16300,19 @@ describe('createConfiguredTurnExecutor', () => {
         ...original,
         attachmentGeneration: readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))!.attachmentGeneration,
       });
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))).toMatchObject({
-        state: 'attached',
-        currentWorkSlotRef: selectedWorkSlotRef,
-        targets: donor.targets,
+      // The slot is owned by Thread A's held participant, not by the association.
+      const selectedAttachment = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+        const owner = { sqlite };
+        const binding = getWorkerStorageBinding(owner, original);
+        return { binding, participant: storageOwners.getHeldWorkerStorageParticipant(owner, binding, {
+          workspaceId, threadId: a, agentSessionId: first.session.id, workSlotRef: selectedWorkSlotRef,
+        }) };
+      });
+      expect(selectedAttachment.binding).toMatchObject({ state: 'attached', targets: donor.targets });
+      expect(selectedAttachment.participant).toMatchObject({
+        storageRef: original.storageRef,
+        attachmentGeneration: first.session.retainedStorage!.attachmentGeneration,
+        workSlotRef: selectedWorkSlotRef,
       });
       const opensBeforeB = commands.mock.calls.filter(
         ([c]) => c.operation === 'session.open'
@@ -16115,7 +16340,7 @@ describe('createConfiguredTurnExecutor', () => {
           ? [createHash('sha256').update(String(wire.body.workerControlToken)).digest('hex')]
           : []
       );
-      expect(new Set(startAuthorities).size).toBe(3);
+      expect(new Set(startAuthorities).size).toBe(4);
       expect(
         readAdmittedThreadAgentSessionBinding(coreDb, { workspaceId, threadId: a })
       ).toEqual({ agentSessionId: first.session.id });
@@ -17908,22 +18133,29 @@ describe('createConfiguredTurnExecutor', () => {
             : {}),
         },
       });
-      const priorAttemptProbe =
-        binding === 'idle-after-no-effect' || binding === 'idle-after-unknown-send';
       const { identityId } = await enrollAdmittedTestNanoHost(
         coreDb,
         await openAdmittedTestNanoHost(coreDb)
       );
       const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+      const authority = createNanoHostTransportSessionAuthority();
+      const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+      const enqueue = dispatch.effect.bind(dispatch);
       const native = await createNativeTaskAdmissionFixture(coreDb, store, {
         readRuntimeConfig: () => configuration,
         vaultBackend: () => vaultUnlockState.backend(),
+        nanoHostSessionDispatch: dispatch,
       });
-      if (priorAttemptProbe)
-        native.sessionDispatch.effect = modelNativeTaskVolumeInspection(
-          native.sessionDispatch,
-          target.connectionGeneration
-        );
+      const connected = Promise.withResolvers<object>();
+      const server = createHttp2Server((incoming, response) => {
+        connected.resolve(readNanoHostPhysicalConnectionContext(incoming)!);
+        response.writeHead(204).end();
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Revocation peer has no port.');
+      const client = connectHttp2(`http://127.0.0.1:${address.port}`);
       // Revocation must commit its Sandbox admission drain through the admitted Native owner.
       const nativeOwner = currentAdmittedTestNanoHostOwner(coreDb)!;
       const harnessLifecycle = nativeOwner.harnessLifecycle.bind(nativeOwner);
@@ -17934,10 +18166,21 @@ describe('createConfiguredTurnExecutor', () => {
             .prepare(
               `SELECT sandbox_binding_ref AS sandboxBindingRef,
                       origin_host_epoch_id AS originPhysicalEpoch, drain_state AS drainState
-               FROM sandbox_runtime_records ORDER BY sandbox_runtime_id`
+               FROM sandbox_runtime_records WHERE release_proof_ref IS NULL ORDER BY sandbox_runtime_id`
             )
             .all()
         );
+      const expectRetired = async (sandboxBindingRef: string) => {
+        expect(await sandboxDrains()).toEqual([]);
+        expect(
+          await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+            sqlite
+              .prepare(`SELECT release_proof_ref AS releaseProofRef FROM sandbox_runtime_records
+                WHERE sandbox_binding_ref=? AND origin_host_epoch_id=?`)
+              .get(sandboxBindingRef, target.physicalEpoch)
+          )
+        ).toEqual({ releaseProofRef: expect.any(String) });
+      };
       // The durable Native rows right after each admitted drain ACK. A zero-row UPDATE also returns.
       const drainReadbacks: unknown[] = [];
       const drains = vi.spyOn(nativeOwner, 'harnessLifecycle').mockImplementation(async (input) => {
@@ -17976,6 +18219,23 @@ describe('createConfiguredTurnExecutor', () => {
       let admitted: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
       let originalBackendSessionId: string | undefined;
       try {
+        const stream = client.request({ ':method': 'POST', ':path': '/' });
+        const ended = once(stream, 'end');
+        stream.resume();
+        stream.end();
+        const physical = await connected.promise;
+        await ended;
+        authority.admit({
+          identityId,
+          connectionGeneration: target.connectionGeneration,
+          physicalConnection: physical,
+        });
+        await dispatch.readiness(
+          physical,
+          factoryLoginProviderReadiness(target.physicalEpoch),
+          admittedReadinessTarget({ ...target, coreDb })
+        );
+        installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, new Map());
         const entry = await createTestQueueEntry(coreDb, {
           backendId: 'nanohost',
           queueEntryId: `queue:${label}`,
@@ -18094,9 +18354,7 @@ describe('createConfiguredTurnExecutor', () => {
               expect(
                 [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
               ).toEqual([expect.objectContaining({ state: 'closed' })]);
-              expect(
-                readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-              ).toEqual({ count: 0 });
+              await expectRetired(exposed!.sandboxBindingRef);
             } else {
               expect(response.status, await response.clone().text()).toBe(409);
               await expect(response.clone().json()).resolves.toMatchObject({
@@ -18358,9 +18616,7 @@ describe('createConfiguredTurnExecutor', () => {
             expect(
               [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
             ).toEqual([expect.objectContaining({ state: 'closed' })]);
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-            ).toEqual({ count: 0 });
+            await expectRetired(storage.currentSandboxBindingRef!);
             for (const ownerAttemptId of [attemptId])
               expect(
                 attempts.requireSchedulerExecutionAttempt(coreDb, ownerAttemptId)
@@ -18608,22 +18864,16 @@ describe('createConfiguredTurnExecutor', () => {
           expect(
             [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
           ).toEqual([expect.objectContaining({ state: 'closed' })]);
-          expect(native.effects.some((effect) => effect.kind === 'sandbox.delete')).toBe(true);
-          if (binding === 'idle-after-no-effect') {
-            // The active resident is gone, but the exact C1 placement history must remain readable.
-            expect(readAdmittedTestNanoHost(coreDb, (sqlite) => ({
-              active: sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records WHERE release_proof_ref IS NULL').get(),
-              original: storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId }),
-              binding: getWorkerStorageBinding({ sqlite }, retainedStorage),
-            }))).toMatchObject({
-              active: { count: 0 }, original: { releaseProofRef: expect.any(String) },
-              binding: { state: 'idle', currentSandboxBindingRef: null },
-            });
-          } else {
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-            ).toEqual({ count: 0 });
-          }
+          expect(native.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(1);
+          await expectRetired(storageBefore.currentSandboxBindingRef!);
+          // Assert the original C1 record separately from active residency.
+          expect(readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+            original: storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId }),
+            binding: getWorkerStorageBinding({ sqlite }, retainedStorage),
+          }))).toMatchObject({
+            original: { releaseProofRef: expect.any(String) },
+            binding: { state: 'idle', currentSandboxBindingRef: null },
+          });
           await admitted.execution.catch(() => undefined);
           expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
             phase: 'closed',
@@ -18651,6 +18901,11 @@ describe('createConfiguredTurnExecutor', () => {
         await admitted?.cleanup();
         commands.mockRestore();
         drains.mockRestore();
+        dispatch.close?.();
+        client.destroy();
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve()))
+        );
         await native.restore();
         await shutdownControlStoreWorkerClient();
         coreDb.sqlite.close();
@@ -18660,7 +18915,8 @@ describe('createConfiguredTurnExecutor', () => {
   for (const fixture of revocationCases) {
     if (
       !fixture.cleanupUnknown &&
-      (fixture.route !== 'grant' || !['launching', 'idle-contradiction'].includes(fixture.binding))
+      (fixture.route !== 'grant' ||
+        !['launching', 'idle-contradiction', 'idle-after-unknown-send'].includes(fixture.binding))
     ) continue;
     it.each([fixture])(
       'closes runtime-env exposure through public $route revocation ($binding, unknown cleanup: $cleanupUnknown)',
@@ -21261,7 +21517,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  // CARRIED(release-min)
+  // CARRIED(release-min): proof retention and handoff; same-Epoch cleanup must not release.
   it.skipIf(process.env.OPENKIT_CARRIED_SESSION_OPEN_RELEASE !== '1')(
     'keeps a ready codex session.open proof when recording fails, then hands it off before cleanup',
     async () => {
@@ -21433,10 +21689,23 @@ describe('createConfiguredTurnExecutor', () => {
           recordedDigests.push(digest);
         });
         expect(recordedDigests).toEqual([readyDigest]);
-        await backend.cleanupSession(identity);
-        expect(backend.sessions.has(environmentPackage.snapshotId)).toBe(false);
-        expect(effects.map((effect) => effect.kind)).toContain('bridge.close');
-        expect(effects.map((effect) => effect.kind)).toContain('sandbox.delete');
+        // Handoff alone is not release proof: in the same Epoch, with no qualified writer absence,
+        // the original binding and slot stay held (NanoHost Runtime § Provider absence proof).
+        // Later-Epoch release is proved by `retires a handed-off unsubmitted ready proof ...`.
+        const originalBinding = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
+          .prepare(`SELECT agent_session_runtime_binding_id AS bindingId,
+            native_handle_digest AS digest FROM agent_session_runtime_bindings`)
+          .all());
+        const held = originalBinding();
+        expect(held).toEqual([{ bindingId: expect.any(String), digest: readyDigest }]);
+        await expect(backend.cleanupSession(identity)).rejects.toThrow();
+        expect(originalBinding()).toEqual(held);
+        expect(
+          readAdmittedTestNanoHost(coreDb, (sqlite) => storageOwners.getWorkerStoragePlacement(
+            { sqlite },
+            { createAttemptId: testEntityId('attempt', 'lease_ready_open') }
+          ))
+        ).toMatchObject({ releaseProofRef: null });
         expect(recordedDigests).toEqual([readyDigest]);
       } finally {
         coreDb.sqlite.close();
@@ -21444,7 +21713,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
   );
 
-  // CARRIED(release-min)
+  // CARRIED(release-min): only check of a recorder that throws during restoration.
   it.skipIf(process.env.OPENKIT_CARRIED_SESSION_OPEN_RELEASE !== '1')('keeps a restored ready proof when recording fails, then hands it off before cleanup', async () => {
     const coreDb = await createFactoryCoreDb();
     const effects: string[] = [];
@@ -21622,6 +21891,7 @@ describe('createConfiguredTurnExecutor', () => {
           )
           .get())
       ).toEqual({ drainState: 'draining', lifecycleState: 'failed' });
+      expect(effects).not.toContain('bridge.close');
       expect(effects).not.toContain('sandbox.delete');
       expect(restored.sessions.has(environmentPackage.snapshotId)).toBe(true);
       const recordedDigests: string[] = [];
@@ -21629,14 +21899,201 @@ describe('createConfiguredTurnExecutor', () => {
         recordedDigests.push(digest);
       });
       expect(recordedDigests).toEqual([readyDigest]);
-      await restored.cleanupSession(identity);
-      expect(restored.sessions.has(environmentPackage.snapshotId)).toBe(false);
-      expect(effects).toContain('sandbox.delete');
+      // Handoff alone is not release proof: in the same Epoch, with no qualified writer absence,
+      // the original binding and slot stay held (NanoHost Runtime § Provider absence proof).
+      const originalBinding = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
+        .prepare(`SELECT agent_session_runtime_binding_id AS bindingId,
+          native_handle_digest AS digest FROM agent_session_runtime_bindings`)
+        .all());
+      const held = originalBinding();
+      expect(held).toEqual([{ bindingId: expect.any(String), digest: readyDigest }]);
+      await expect(restored.cleanupSession(identity)).rejects.toThrow();
+      expect(originalBinding()).toEqual(held);
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) => storageOwners.getWorkerStoragePlacement(
+          { sqlite },
+          { createAttemptId: testEntityId('attempt', 'lease-snapshot_restored_proof') }
+        ))
+      ).toMatchObject({ releaseProofRef: null });
       expect(recordedDigests).toEqual([readyDigest]);
     } finally {
       coreDb.sqlite.close();
     }
   });
+
+  for (const restoreRecorder of [false, true]) it(
+    `retires a handed-off unsubmitted ready proof only after the applied later Epoch (restored=${restoreRecorder})`,
+    async () => {
+      let coreDb = await createFactoryCoreDb();
+      const dataRoot = coreDb.dataRoot;
+      let store = await createDemoStore({ dataRoot });
+      const actorId = ensureLocalUser(coreDb);
+      const workspaceId = DEMO_WORKSPACE_ID;
+      recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: actorId });
+      const setup = createTestAgentSetup({ requiredCapabilities: ['trusted-worker-inference-relay'] });
+      const config = createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(dataRoot), agentManifests: [setup.manifest],
+        gatewayConfig: createTestGatewayConfig(), providerRegistry: new ProviderRegistry([{
+          id: 'agent-openrouter', displayName: 'Recorder proof peer', kind: 'local', models: ['openai/gpt-5.2'],
+        }]),
+      });
+      const options = { readRuntimeConfig: () => config };
+      const { identityId } = await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb));
+      const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+      const native = await createNativeTaskAdmissionFixture(coreDb, store, options);
+      const digest = 'a'.repeat(64);
+      const attemptId = testEntityId('attempt', `early-ready-${restoreRecorder}`);
+      const agentSessionId = testEntityId('as', `early-ready-${restoreRecorder}`);
+      const turnId = testEntityId('tu', `early-ready-${restoreRecorder}`);
+      const scope = { workspaceId, threadId: DEMO_THREAD_ID, turnId };
+      const originalBinding = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(`SELECT
+        agent_session_runtime_binding_id AS bindingId, native_handle_digest AS digest
+        FROM agent_session_runtime_bindings WHERE agent_session_id=?`).get(agentSessionId));
+      const record = store.updateAgentSession.bind(store);
+      let refused = 0;
+      const recorder = vi.spyOn(store, 'updateAgentSession').mockImplementation(async (id, update) => {
+        if (id === agentSessionId && update.nativeHandleDigest === digest) {
+          refused++;
+          throw new Error('Controlled Workspace recorder refusal.');
+        }
+        return record(id, update);
+      });
+      onTestFinished(async () => {
+        recorder.mockRestore();
+        await native.restore();
+        await shutdownControlStoreWorkerClient();
+        if (coreDb.sqlite.open) coreDb.sqlite.close();
+      });
+      const entry = await createTestQueueEntry(coreDb, {
+        ...scope, backendId: 'nanohost', queueEntryId: `queue:${attemptId}`, requestId: turnId.slice(3),
+        requestedAgentId: setup.manifest.id, text: 'Retain the original ready proof.',
+        triggerActor: { kind: 'user', id: actorId },
+      });
+      await publishFactoryAdmission(store, entry);
+      void native.executionFor(turnId).execution.catch(() => undefined);
+      await expect(native.admitTurn(entry, { attemptId, agentSessionId, candidateAgentSessionId: agentSessionId })).rejects.toThrow();
+      expect(refused).toBeGreaterThan(0);
+      expect(store.getTurnById(turnId).status).toBe('failed');
+      const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))!;
+      expect(anchor).toMatchObject({ state: 'materialized', workspaceHandoffState: 'complete' });
+      const before = originalBinding();
+      expect(before).toMatchObject({ bindingId: expect.any(String), digest });
+      expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
+        phase: 'closing', deadline: null, fenceRef: null,
+      });
+      recorder.mockRestore();
+      if (restoreRecorder) {
+        const restored = createConfiguredWorkerLifecycleRuntime({ ...options, coreDb, store, env: {},
+          nanoHostSessionDispatch: createFactoryNanoHostDispatch(native.effects),
+          workerControlGateway: new WorkerControlGateway(), releaseIdentity: TEST_WORKER_RELEASE_IDENTITY });
+        await restored.restoreBackendSession(anchor);
+      } else {
+        const workspace = openWorkspaceDb(dataRoot, workspaceId);
+        try {
+          const pkg = requireAgentEnvironmentPackageSnapshot(workspace, workspaceId, anchor.packageSnapshotId).snapshot;
+          await (native.runtime.turnExecutor as WorkerGovernanceTurnExecutor).bindNativeHandleRecorder(store, pkg);
+        } finally {
+          workspace.sqlite.close();
+        }
+      }
+      expect(store.getAgentSession(agentSessionId).nativeHandleDigest).toBe(digest);
+      await native.restore();
+      await shutdownControlStoreWorkerClient();
+      coreDb.sqlite.close();
+      coreDb = openCoreDb(dataRoot);
+      store = new FsStore({ dataRoot });
+      const storage = await openAdmittedTestNanoHost(coreDb);
+      const workspace = openWorkspaceDb(dataRoot, workspaceId);
+      try { await openTestNativeWorkspace(workspace); } finally { workspace.sqlite.close(); }
+      const owner = storage.value.owner;
+      const peer = createFactoryNanoHostDispatch(native.effects);
+      const effect = peer.effect.bind(peer);
+      const binding = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBindingForSandbox({ sqlite }, anchor))!;
+      const inspections: string[] = [];
+      peer.effect = async (raw, carried) => {
+        const request = carried ?? raw as NanoHostSessionEffectRequest;
+        if (request.kind !== 'storage.inspect') return carried ? effect(raw, carried) : effect(request);
+        const actual = readAdmittedTestNanoHost(coreDb, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, target.targetId));
+        if (!actual?.physicalEpoch || !request.consumeResult) throw new Error('No admitted detached inspection.');
+        expect(actual.physicalEpoch).not.toBe(anchor.originPhysicalEpoch);
+        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({phase: 'closing', fenceRef: expect.any(String)});
+        expect(request.input).toEqual({ storageRef: binding.storageRef, attachmentGeneration: binding.attachmentGeneration });
+        const check = await request.beforeDelivery?.();
+        expect(typeof check === 'function' && check().kind).toBe('valid');
+        const result = { storageRef: binding.storageRef, state: 'available', attachment: null,
+          scopeDigest: binding.scopeDigest, layoutDigest: binding.layoutDigest,
+          targets: binding.targets.map(({ initialized, target, volumeRef }) => ({ initialized, target, volumeRef })) };
+        await request.consumeResult(result, { connectionGeneration: actual.connectionGeneration });
+        expect(originalBinding()).toEqual(before);
+        inspections.push(result.storageRef);
+        return result;
+      };
+      const runtime = createConfiguredWorkerLifecycleRuntime({ ...options, coreDb, store, env: {},
+        nanoHostSessionDispatch: peer, workerControlGateway: new WorkerControlGateway(),
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY });
+      const recovery = bindBootNanoHostAttemptRecovery(owner,
+        { coreDb, reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus }, {
+          isTurnExecutionActive: runtime.isTurnExecutionActive,
+          cleanupClaimedBackendSession: runtime.cleanupClaimedBackendSession,
+          restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
+          inspectIdleCleanup: runtime.executionReconciler.inspectIdleCleanup.bind(runtime.executionReconciler),
+          commitPhysicalTransition: (transition, authorize) => owner.classifyRecovery(transition, authorize ? { authorize } : undefined),
+          commitOrphanAudit: owner.commitOrphanAudit,
+          commitOrphanRetirement: (transition, audit) => owner.classifyRecovery({ ...transition, audit }),
+        });
+      const maintenance = () => runNanoHostAttemptRecoveryMaintenance(coreDb, {
+        admittedNanoHostRecovery: { state: 'ready', value: recovery }, store,
+        executionBackend: runtime.turnExecutor.executionBackend!,
+        cleanupBackendSession: runtime.cleanupBackendSession, cleanupPreparation: runtime.cleanupPreparation,
+        releaseRecoveryScopes: runtime.releaseRecoveryScopes,
+        reconcileExecutions: () => runtime.executionReconciler.runOnce(),
+        prepareBackendCleanup: runtime.prepareBackendCleanup,
+        restoreBackendSession: runtime.restoreBackendSession,
+        reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
+        isTurnExecutionActive: runtime.isTurnExecutionActive,
+        projectRecoveredTurn: async () => {
+          expect(store.getTurnById(turnId).status).toBe('failed');
+          return { status: 'failed' as const };
+        },
+      });
+      await maintenance().catch(() => undefined);
+      expect(inspections).toEqual([]);
+      expect(originalBinding()).toEqual(before);
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closing');
+      const setEpoch = (epoch: string | null) => mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite.prepare('UPDATE nanohost_runtime_targets SET physical_epoch=? WHERE target_id=?')
+          .run(epoch, target.targetId));
+      try {
+        // Fresh-looking target metadata without the exact applied fence has no release authority.
+        setEpoch(factorySuccessorEpoch);
+        await maintenance().catch(() => undefined);
+        expect(originalBinding()).toEqual(before);
+        expect(inspections).toEqual([]);
+        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({ phase: 'closing', fenceRef: null });
+      } finally { setEpoch(target.physicalEpoch); }
+      const allocated = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+        deploymentId: target.deploymentId, targetId: target.targetId, identityId: target.identityId,
+        observedAt: new Date().toISOString(),
+      });
+      await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+        ...allocated, physicalEpoch: factorySuccessorEpoch, observedAt: new Date().toISOString(),
+        ready: true, freshEmpty: true, predecessorFenced: true,
+      });
+      try { await maintenance(); } catch (error) {
+        const detail = error instanceof AggregateError ? error.errors.map((entry) => entry instanceof Error ? entry.message : String(entry)) : [];
+        throw new Error(`Handed-off recorder recovery failed: ${detail.join('; ')}`, { cause: error });
+      }
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
+      expect(originalBinding()).toBeUndefined();
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })))
+        .toMatchObject({ releaseProofRef: expect.any(String) });
+      expect(inspections).toEqual([binding.storageRef]);
+      expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
+      await maintenance();
+      expect(inspections).toEqual([binding.storageRef]);
+    },120_000
+  );
 
   // These independent Tasks retain their original 60-second local runner budget.
   it.each([
@@ -21691,7 +22148,9 @@ describe('createConfiguredTurnExecutor', () => {
         initialSnapshot: initial,
       });
       const configRead = vi.spyOn(config, 'current').mockImplementation(() => configuration);
-      const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      const native = await (scenario === 'closeout'
+        ? createNativeTaskAdmissionFixture
+        : createFactoryRetiringPeer)(coreDb, store, {
         readRuntimeConfig: () => config.current(),
       });
       const executor = native.executor;
@@ -22240,7 +22699,7 @@ describe('createConfiguredTurnExecutor', () => {
       dataRoot: coreDb.dataRoot,
       initialSnapshot: initial,
     });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+    const native = await createFactoryRetiringPeer(coreDb, store, {
       readRuntimeConfig: () => config.current(),
     });
     const executor = native.executor;
@@ -22516,7 +22975,7 @@ describe('createConfiguredTurnExecutor', () => {
         },
       ]),
     });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+    const native = await createFactoryRetiringPeer(coreDb, store, {
       readRuntimeConfig: () => configuration,
     });
     const queue = async (
@@ -22710,7 +23169,7 @@ describe('createConfiguredTurnExecutor', () => {
         },
       ]),
     });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+    const native = await createFactoryRetiringPeer(coreDb, store, {
       readRuntimeConfig: () => configuration,
     });
     const queue = async (label: string, threadId: string) => {
@@ -22920,11 +23379,7 @@ describe('createConfiguredTurnExecutor', () => {
       if (reuseOrdinaryProof) {
         outside = seedFactoryOutside(requireOrdinaryProof().effects);
       } else {
-        const { identityId } = await enrollAdmittedTestNanoHost(
-          coreDb,
-          await openAdmittedTestNanoHost(coreDb)
-        );
-        await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+        await enrollFactoryRetirementHost(coreDb);
         native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
         outside = native.outside;
       }
@@ -22964,7 +23419,8 @@ describe('createConfiguredTurnExecutor', () => {
         });
       /** Observes every actual command, keeping credentials only as scoped equality hashes. */
       const definiteDeletes = new Set<string>();
-      const inspectPriorVolume = preNamingRecorded || scenario === 'cross-thread-old-epoch-handoff';
+      const inspectPriorVolume = preNamingRecorded || scenario === 'cross-thread-old-epoch-handoff' ||
+        scenario === 'intact' || scenario === 'image-intact';
       const observe = () => {
         if (inspectPriorVolume) installFactoryVolumeInspection(() => coreDb, native, definiteDeletes);
         const accept = native.runtime.acceptNanoHostHarnessCommand;
@@ -26131,7 +26587,7 @@ describe('createConfiguredTurnExecutor', () => {
           },
         ]),
       });
-    const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
+    const native = await createFactoryRetiringPeer(coreDb, store, { readRuntimeConfig });
     const commands = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
     const joins: Array<() => Promise<void>> = [];
     type ReleaseCommand = Extract<ControlWorkerCommand, { operation: 'nanohost-terminal-release' }>;
@@ -26235,6 +26691,19 @@ describe('createConfiguredTurnExecutor', () => {
       expect(closed).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
       return session;
     };
+    // The exact slot is owned by the Session's held participant on the current generation.
+    const heldParticipant = (
+      binding: NonNullable<ReturnType<typeof getWorkerStorageBinding>>,
+      session: { readonly id: string },
+      threadId: string
+    ) =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        storageOwners.getHeldWorkerStorageParticipant({ sqlite }, binding, {
+          workspaceId,
+          threadId,
+          agentSessionId: session.id,
+        })
+      );
     const refuse = async (
       label: string,
       threadId: string,
@@ -26416,9 +26885,12 @@ describe('createConfiguredTurnExecutor', () => {
       expect(replaced).toMatchObject({
         state: 'attached',
         targets: idleOriginal.targets,
-        currentWorkSlotRef: workSlotRef,
         attachmentGeneration: idleOriginal.attachmentGeneration + 1,
         revision: idleOriginal.revision + 2,
+      });
+      expect(heldParticipant(replaced, otherSession, r)).toMatchObject({
+        attachmentGeneration: replaced.attachmentGeneration,
+        workSlotRef,
       });
       expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, qBinding))?.state).toBe('idle');
       const sameChoice = selected(original.storageRef, workSlotRef);
@@ -26478,7 +26950,10 @@ describe('createConfiguredTurnExecutor', () => {
         'worker_storage_choice_conflict'
       );
       const invalidOther = await thread('other-invalid');
-      const otherChoice = selected(qBinding.storageRef, qBinding.currentWorkSlotRef!);
+      const otherChoice = selected(
+        qBinding.storageRef,
+        store.getAgentSession(qWork.pkg.scope.agentSessionId).retainedStorage!.workSlotRef
+      );
       await refuse(
         'other_stale',
         invalidOther,
@@ -26596,11 +27071,15 @@ describe('createConfiguredTurnExecutor', () => {
         workSlotRef: peerSlot,
         attachmentGeneration: replaced.attachmentGeneration + 1,
       });
-      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))).toMatchObject({
+      const handedAttachment = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))!;
+      expect(handedAttachment).toMatchObject({
         state: 'attached',
         targets: replaced.targets,
-        currentWorkSlotRef: peerSlot,
         attachmentGeneration: replaced.attachmentGeneration + 1,
+      });
+      expect(heldParticipant(handedAttachment, handedOff, h)).toMatchObject({
+        attachmentGeneration: handedAttachment.attachmentGeneration,
+        workSlotRef: peerSlot,
       });
       expect(
         native.effects
@@ -28915,6 +29394,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           },
           snapshotId: 'snapshot_restart_selected_previous',
         });
+        if (!missingStorage) await enrollFactoryRetirementHost(coreDb);
         await authorizeNanoHostPackage(coreDb, scopePackage);
         let store = new FsStore({ dataRoot });
         let setup = createTestAgentSetup({
@@ -29077,26 +29557,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         );
         let earned: ReturnType<typeof getWorkerStorageBinding> | undefined;
         let competing: ReturnType<typeof getWorkerStorageBinding> | undefined;
-        const releaseOwner = storageOwners.releaseWorkerStorageAttachment;
-        let originalRelease: Parameters<typeof releaseOwner> | undefined;
-        const release = vi
-          .spyOn(storageOwners, 'releaseWorkerStorageAttachment')
-          .mockImplementation(async (...args) => {
-            const result = await releaseOwner(...args);
-            if (result.storageRef === retained.storageRef) {
-              expect(args[2]).toEqual(expect.any(Function));
-              expect(args[1]).toMatchObject({
-                storageRef: retained.storageRef,
-                sandboxBindingRef: retained.currentSandboxBindingRef,
-                attachmentGeneration: retained.attachmentGeneration,
-                expectedRevision: retained.revision,
-                cleanupProved: true,
-              });
-              earned = result;
-              originalRelease = args;
-            }
-            return result;
-          });
+        // The superseded adapter stays observed only for the missing-storage no-call check.
+        const release = vi.spyOn(storageOwners, 'releaseWorkerStorageAttachment');
         restoreRelease = () => release.mockRestore();
         native = await createNativeTaskAdmissionFixture(
           coreDb,
@@ -29104,8 +29566,25 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           { readRuntimeConfig },
           outside
         );
+        // Retirement of the retained generation needs the outside peer's post-Delete inspection.
+        const inspections = missingStorage ? [] : installFactoryVolumeInspection(() => coreDb, native);
         native.peerFaults.failedFinal = false;
         const beforeEffects = outside.effects.length;
+        const readRetained = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          getWorkerStorageBinding({ sqlite }, retained));
+        if (!missingStorage) {
+          // Image inspection precedes the successor's reservation (Persistent Worker Volumes), so
+          // after the original Delete it observes the released association.
+          const peerDispatch = native.sessionDispatch;
+          const deliver = peerDispatch.effect.bind(peerDispatch);
+          peerDispatch.effect = async (connection, carried) => {
+            const request = carried ?? (connection as NanoHostSessionEffectRequest);
+            if (!earned && request.kind === 'image.inspect' &&
+              outside.effects.slice(beforeEffects).some(({ kind }) => kind === 'sandbox.delete'))
+              earned = readRetained();
+            return carried ? deliver(connection, carried) : deliver(request);
+          };
+        }
         const successor = await createTestQueueEntry(coreDb, {
           ...previous,
           queueEntryId: 'queue_restart_selected',
@@ -29143,56 +29622,14 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               testEntityId('attempt', 'lease_restart_selected_next')
             )
           ).toMatchObject({ phase: 'closed', operationId: null });
-          if (!earned || !originalRelease)
-            throw new Error('The original physical release did not acknowledge.');
+          // Startup was refused after retirement and before materialization.
+          earned = readRetained();
+          if (!earned) throw new Error('The original physical release did not acknowledge.');
           const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
             getWorkerBackendSession({ sqlite }, closed.attemptId)
           );
           if (!anchor) throw new Error('The release lost its original backend session.');
           const receipt = readConsumedIdleDelete(coreDb, anchor);
-          const deletion = outside.effects
-            .slice(beforeEffects)
-            .find(({ kind }) => kind === 'sandbox.delete');
-          if (!deletion) throw new Error('The original Sandbox deletion was not observed.');
-          expect(receipt).toMatchObject({ kind: 'idle-deleted', requestId: deletion.requestId });
-          const idle = earned;
-          competing = await withHistoryStorageAttempt(
-            coreDb,
-            {
-              label: 'restart_selected_competing',
-              runtimeTargetId: idle.runtimeTargetId,
-              threadId: scopePackage.scope.threadId,
-              workspaceId: scopePackage.scope.workspaceId,
-              keepOpen: true,
-            },
-            async (owner) => {
-              const reservation = await reserveWorkerStorageAttachment(
-                coreDb,
-                {
-                  agentSessionId: testEntityId('as', 'as_restart_selected_competing'),
-                  authorizeContributor: () => true,
-                  expectedRevision: idle.revision,
-                  layout: idle.layout,
-                  purpose: 'work',
-                  responsibleUserId: scopePackage.scope.triggerActor.id,
-                  runtimeTargetId: idle.runtimeTargetId,
-                  storageRef: idle.storageRef,
-                  threadId: scopePackage.scope.threadId,
-                  workspaceId: scopePackage.scope.workspaceId,
-                },
-                owner
-              );
-              expect(attempts.requireSchedulerExecutionAttempt(coreDb, owner.attemptId).phase).toBe(
-                'open'
-              );
-              return reservation;
-            }
-          );
-          await expect(releaseOwner(...originalRelease)).rejects.toMatchObject({
-            code: 'revision_conflict',
-          });
-          expect(readConsumedIdleDelete(coreDb, anchor)).toEqual(receipt);
-          expect(competing.attachmentGeneration).toBe(retained.attachmentGeneration + 1);
         } else {
           const admitted = await incoming;
           joins.push(admitted.cleanup);
@@ -29218,16 +29655,96 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             revision: retained.revision + 1,
             state: 'idle',
             attachmentGeneration: retained.attachmentGeneration,
+            currentSandboxBindingRef: null,
           });
-          expect(
-            release.mock.calls.filter(([, input]) => input.storageRef === retained.storageRef)
-          ).toHaveLength(1);
+          // One qualified release of the exact original generation, joined to its consumed Delete.
+          expect(inspections.map(({ input }) => input)).toEqual([
+            { storageRef: retained.storageRef, attachmentGeneration: retained.attachmentGeneration },
+          ]);
+          const released = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+            placement: storageOwners.getWorkerStoragePlacement({ sqlite }, {
+              createAttemptId: closed.attemptId,
+            }),
+            participant: storageOwners.getWorkerStorageParticipant({ sqlite }, {
+              storageRef: retained.storageRef,
+              attachmentGeneration: retained.attachmentGeneration,
+              agentSessionId: predecessor.id,
+            }),
+            anchor: getWorkerBackendSession({ sqlite }, closed.attemptId),
+          }));
+          expect(released.placement).toMatchObject({
+            storageRef: retained.storageRef,
+            writerGeneration: retained.attachmentGeneration,
+            releaseProofRef: expect.any(String),
+          });
+          expect(released.participant?.releaseProofRef).toBe(released.placement!.releaseProofRef);
+          expect(readConsumedIdleDelete(coreDb, released.anchor!)).toMatchObject({
+            kind: 'idle-deleted',
+            requestId: effects.find(({ kind }) => kind === 'sandbox.delete')!.requestId,
+          });
           expect(effects.filter(({ kind }) => kind === 'bridge.close')).toHaveLength(1);
           expect(effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
           if (concurrentRevisionAdvance) {
-            expect(competing).toMatchObject({ revision: earned!.revision + 1, state: 'reserved' });
-            expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, retained))).toEqual(competing);
+            expect(readRetained()).toEqual(earned);
             expect(creates).toEqual([]);
+            const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, closed.attemptId))!;
+            const receipt = readConsumedIdleDelete(coreDb, anchor);
+            // A later admission takes the released revision; hold it between reservation and Create.
+            const createEntered = Promise.withResolvers<void>();
+            const finishCreate = Promise.withResolvers<void>();
+            const peerDispatch = native!.sessionDispatch;
+            const deliver = peerDispatch.effect.bind(peerDispatch);
+            peerDispatch.effect = async (connection, carried) => {
+              const request = carried ?? (connection as NanoHostSessionEffectRequest);
+              if (request.kind === 'sandbox.create') {
+                createEntered.resolve();
+                await finishCreate.promise;
+              }
+              return carried ? deliver(connection, carried) : deliver(request);
+            };
+            const later = await createTestQueueEntry(coreDb, {
+              ...previous,
+              queueEntryId: 'queue_restart_selected_competing',
+              requestId: '00000000-0000-4000-8000-00000000e502',
+              turnId: testEntityId('tu', 'turn_restart_selected_competing'),
+              text: 'Take the released retained attachment.',
+              workerStorageChoice: {
+                kind: 'selected',
+                expectedRevision: earned!.revision,
+                storageRef: retained.storageRef,
+                reuseWorkSlotRef: predecessor.retainedStorage.workSlotRef,
+                purpose: 'work',
+                goalId: null,
+                taskId: null,
+              },
+            });
+            await publishFactoryAdmission(store, later);
+            const pending = native!.admitTurn(later, {
+              attemptId: testEntityId('attempt', 'lease_restart_selected_competing'),
+              agentSessionId: testEntityId('as', 'as_restart_selected_competing'),
+              candidateAgentSessionId: testEntityId('as', 'as_restart_selected_competing'),
+            });
+            try {
+              await Promise.race([
+                createEntered.promise,
+                pending.then(() => { throw new Error('Competing admission skipped its Create.'); }),
+              ]);
+              competing = readRetained();
+              expect(competing).toMatchObject({
+                revision: earned!.revision + 1,
+                state: 'reserved',
+                attachmentGeneration: retained.attachmentGeneration + 1,
+              });
+              expect(readConsumedIdleDelete(coreDb, anchor)).toEqual(receipt);
+              // Stale covering-release refusal is proved by `qualifies release rollback and replay`.
+            } finally {
+              finishCreate.resolve();
+              const admitted = await pending;
+              joins.push(admitted.cleanup);
+              await admitted.complete();
+              await joins.pop()!();
+            }
           } else {
             expect(creates).toHaveLength(1);
             // Persistent Worker Volumes: a new attachment has its own historical generation.
@@ -31957,6 +32474,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           ]),
         }),
     };
+    const { identityId } = await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb));
+    await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
     const f = await createNativeTaskAdmissionFixture(coreDb, store, {
       ...options,
       requireTerminalSessionClose: () => true,
@@ -32083,17 +32602,52 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     });
     const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))!;
     const target = readAdmittedTestNanoHost(coreDb, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, anchor.runtimeTargetId))!;
+    const owner = currentAdmittedTestNanoHostOwner(coreDb);
+    if (!owner) throw new Error('Unknown close requires the original admitted Native opening.');
+    const peer = createFactoryNanoHostDispatch(f.effects);
+    const nextEffect = peer.effect.bind(peer);
+    const originalBinding = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      sqlite.prepare(`SELECT agent_session_runtime_binding_id AS bindingId FROM agent_session_runtime_bindings
+        WHERE agent_session_id=?`).get(agentSessionId)
+    );
+    let inspections = 0;
+    peer.effect = async (requestOrConnection, carried) => {
+      const request = carried ?? requestOrConnection as NanoHostSessionEffectRequest;
+      if (request.kind !== 'storage.inspect')
+        return carried ? nextEffect(requestOrConnection, carried) : nextEffect(request);
+      const binding = retainedAttachment();
+      const current = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, anchor.runtimeTargetId));
+      if (!binding || !current || !request.consumeResult) throw new Error('Missing original detached Host inspection.');
+      expect(current.physicalEpoch).not.toBe(anchor.originPhysicalEpoch);
+      expect(request.input).toEqual({ storageRef: binding.storageRef, attachmentGeneration: binding.attachmentGeneration });
+      expect(originalBinding()).toMatchObject({ bindingId: expect.any(String) });
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({ phase: 'closing', fenceRef: expect.any(String) });
+      const check = await request.beforeDelivery?.();
+      expect(typeof check === 'function' && check().kind).toBe('valid');
+      const result = { storageRef: binding.storageRef, state: 'available', attachment: null,
+        scopeDigest: binding.scopeDigest, layoutDigest: binding.layoutDigest,
+        targets: binding.targets.map(({ initialized, target, volumeRef }) => ({ initialized, target, volumeRef })) };
+      inspections++;
+      await request.consumeResult(result, { connectionGeneration: current.connectionGeneration });
+      expect(originalBinding()).toMatchObject({ bindingId: expect.any(String) });
+      return result;
+    };
     const runtime = createConfiguredWorkerLifecycleRuntime({
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       ...options,
       coreDb,
       store,
       env: {},
-      nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects),
+      nanoHostSessionDispatch: peer,
       workerControlGateway: new WorkerControlGateway(),
+      nanoHostRecovery: {
+        owner: { state: 'ready', value: owner },
+        idleSandbox: { writeIdleHarnessDrain: owner.writeIdleHarnessDrain, releaseStorage: owner.releaseIdleSandboxStorage },
+        commitCloseout: owner.classifyRecovery,
+        releaseTerminalScopes: owner.releaseTerminalScopes,
+      },
     });
-    const owner = currentAdmittedTestNanoHostOwner(coreDb);
-    if (!owner) throw new Error('Unknown close requires the original admitted Native opening.');
     let wrongCloseAtCommit = false;
     const recovery = bindBootNanoHostAttemptRecovery(
       owner,
@@ -32227,9 +32781,58 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         wrongCloseAtCommit = false;
       }
     }
-    // No fabricated cleanup state or direct release-helper call supplies the positive proof.
-    await expect(maintenance()).resolves.toBeUndefined();
+    // Stop after the real Core release ACK, before the original Native projection command.
+    const rebootAcrossAck = failedFinal && !consumedClose;
+    type TerminalInput = Parameters<typeof inspectCoreNanoHostTerminalRelease>[1];
+    let acknowledged: TerminalInput | undefined;
+    let pendingProjection: unknown;
+    if (rebootAcrossAck) {
+      let projectionInterrupted = false;
+      const writer = getControlStoreWorkerClient() as unknown as {
+        request(command: ControlWorkerCommand, ...options: unknown[]): Promise<ControlWorkerReply>;
+      };
+      const post = writer.request.bind(writer);
+      const cut = vi.spyOn(writer, 'request').mockImplementation(async (command, ...options) => {
+        if (command.operation === 'nanohost-terminal-release' && command.input.attemptId === attemptId &&
+            'workspaceSteps' in command.input) {
+          const reply = await post(command, ...options);
+          expect(inspectCoreNanoHostTerminalRelease(coreDb, command.input)).toMatchObject({ state: 'settled' });
+          acknowledged = command.input;
+          return reply;
+        }
+        if (command.operation === 'nanohost-owner' && command.mutation.kind === 'recovery-classification' &&
+            command.mutation.input.attemptId === attemptId && command.mutation.input.expectedPhase === 'closed') {
+          expect(acknowledged).toBeDefined();
+          projectionInterrupted = true;
+          throw new Error('Controlled interruption after Core ACK and before Native projection.');
+        }
+        return post(command, ...options);
+      });
+      try {
+        await expect(maintenance()).rejects.toThrow('Native attempt recovery failed');
+      } finally {
+        cut.mockRestore();
+      }
+      expect(acknowledged).toBeDefined();
+      expect(projectionInterrupted).toBe(true);
+      pendingProjection = originalBinding();
+      expect(pendingProjection).toMatchObject({ bindingId: expect.any(String) });
+    } else {
+      // No fabricated cleanup state or direct release-helper call supplies the positive proof.
+      try {
+        await maintenance();
+      } catch (error) {
+        const reasons = error instanceof AggregateError ? error.errors.map((reason) => reason instanceof Error ? reason.message : String(reason)) : [];
+        throw new Error(`Original close recovery failed: ${reasons.join('; ')}`, { cause: error });
+      }
+    }
     if (consumedClose) expect(retainedAttachment()).toEqual(attachment);
+    else {
+      expect(inspections).toBe(1);
+      if (!rebootAcrossAck) expect(originalBinding()).toBeUndefined();
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId })))
+        .toMatchObject({ releaseProofRef: expect.any(String) });
+    }
     const released = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
     expect(released).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
     const closed = await reader.readExecution(journalRef);
@@ -32261,7 +32864,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
     cold = openCoreDb(dataRoot);
-    await openAdmittedTestNanoHost(cold);
+    const coldNative = (await openAdmittedTestNanoHost(cold)).value.owner;
     coldWorkspace = openWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);
     await openTestNativeWorkspace(coldWorkspace);
     const coldReader = createExecutionStepJournalReader(coldWorkspace, journalRef.owner);
@@ -32279,6 +32882,37 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects),
       workerControlGateway: new WorkerControlGateway(),
     });
+    if (acknowledged) {
+      const coldCore = cold;
+      const retainedBinding = () => readAdmittedTestNanoHost(coldCore, (sqlite) =>
+        sqlite.prepare(`SELECT agent_session_runtime_binding_id AS bindingId FROM agent_session_runtime_bindings
+          WHERE agent_session_id=?`).get(agentSessionId)
+      );
+      expect(retainedBinding()).toEqual(pendingProjection);
+      const originalAck = inspectCoreNanoHostTerminalRelease(cold, acknowledged);
+      expect(originalAck).toMatchObject({ state: 'settled' });
+      const bootRecovery = bindBootNanoHostAttemptRecovery(coldNative, {
+        coreDb: cold, reconcileAcceptedFinalStatus: repeated.reconcileAcceptedFinalStatus,
+      });
+      const retry = () => runNanoHostAttemptRecoveryMaintenance(coldCore, {
+        admittedNanoHostRecovery: { state: 'ready', value: bootRecovery },
+        store: coldStore,
+        executionBackend: repeated.turnExecutor.executionBackend!,
+        cleanupBackendSession: repeated.cleanupBackendSession,
+        reconcileExecutions: () => repeated.executionReconciler.runOnce(),
+        prepareBackendCleanup: repeated.prepareBackendCleanup,
+        restoreBackendSession: repeated.restoreBackendSession,
+        reconcileAcceptedFinalStatus: repeated.reconcileAcceptedFinalStatus,
+        isTurnExecutionActive: repeated.isTurnExecutionActive,
+        releaseRecoveryScopes: coldNative.releaseTerminalScopes,
+        projectRecoveredTurn: async () => { throw new Error('The acknowledged original needs only its Native projection.'); },
+      });
+      await retry();
+      expect(retainedBinding()).toBeUndefined();
+      await retry();
+      expect(inspectCoreNanoHostTerminalRelease(cold, acknowledged)).toEqual(originalAck);
+      expect(retainedBinding()).toBeUndefined();
+    }
     const reopenedSession = readAdmittedTestNanoHost(cold, (sqlite) =>
       getWorkerBackendSession({ sqlite }, attemptId)
     )!;
@@ -32339,6 +32973,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       ]),
     });
     const options = { readRuntimeConfig: () => configuration };
+    const { identityId } = await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb));
+    await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
     let f = await createNativeTaskAdmissionFixture(coreDb, store, options);
     let original: Awaited<ReturnType<typeof f.admitTurn>> | undefined;
     // Join native work and stop its sole peer before closing the caller-owned Core.
@@ -32416,6 +33052,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     const storage = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBindingForSandbox({ sqlite }, {
       sandboxBindingRef: anchor.sandboxBindingRef,
     }))!;
+    const readOriginalBinding = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      sqlite.prepare(`SELECT agent_session_runtime_binding_id AS bindingId, harness_instance_id AS harnessId
+        FROM agent_session_runtime_bindings WHERE agent_session_id=?`).get(agentSessionId)
+    );
+    const originalBinding = readOriginalBinding();
+    expect(originalBinding).toMatchObject({ bindingId: expect.any(String), harnessId: expect.any(String) });
     const beforeEffects = f.effects.length;
     const recovery = {
       executionBackend: backend,
@@ -32575,13 +33217,83 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         physicalEpoch: laterEpoch,
         observedAt: new Date(Math.max(Date.now(), nextObservationMs + 1)).toISOString(),
       });
+      const previousEffect = f.sessionDispatch.effect.bind(f.sessionDispatch);
+      let detachInspections = 0;
+      f.sessionDispatch.effect = async (requestOrConnection, carried) => {
+        const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+        if (request.kind !== 'storage.inspect')
+          return carried ? previousEffect(requestOrConnection, carried) : previousEffect(request);
+        expect(request.input).toEqual({ storageRef: storage.storageRef, attachmentGeneration: storage.attachmentGeneration });
+        const admitted = await request.beforeDelivery?.();
+        expect(typeof admitted === 'function' && admitted().kind).toBe('valid');
+        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
+          phase: 'closing', fenceRef: expect.any(String),
+        });
+        const result = {
+          storageRef: storage.storageRef,
+          state: 'available',
+          attachment: null,
+          scopeDigest: storage.scopeDigest,
+          layoutDigest: storage.layoutDigest,
+          targets: storage.targets.map(({ initialized, target, volumeRef }) => ({ initialized, target, volumeRef })),
+        };
+        if (!request.consumeResult) throw new Error('Detached Host inspection has no exact consumer.');
+        detachInspections++;
+        await request.consumeResult(result, { connectionGeneration: successor.connectionGeneration });
+        return result;
+      };
+      const next = await completeNanoHostPackage({
+        scope: {
+          ...pkg.scope,
+          workspaceId: testEntityId('ws', `disjoint_${label}`),
+          threadId: testEntityId('th', `disjoint_${label}`),
+          agentSessionId: testEntityId('as', `as_next_${label}`),
+          turnId: testEntityId('tu', `turn_next_${label}`),
+        },
+        snapshotId: `snapshot_next_${label}`,
+      });
+      await authorizeNanoHostPackage(coreDb, next);
+      const nextEffects: NanoHostSessionEffectRequest[] = [];
+      const occupied = Promise.withResolvers<void>();
+      const retry = Promise.withResolvers<void>();
+      const reservation = owner.writeStorageReservation.bind(owner);
+      const fresh = createConfiguredWorkerLifecycleRuntime({
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        coreDb,
+        env: {},
+        nanoHostSessionDispatch: createFactoryNanoHostDispatch(nextEffects),
+        workerControlGateway: new WorkerControlGateway(),
+        nanoHostRecovery: {
+          owner: { state: 'ready', value: {
+            ...owner,
+            async writeStorageReservation(input, authority) {
+              if (input.kind !== 'create-and-reserve' && input.kind !== 'reserve-existing')
+                return reservation(input, authority);
+              expect(input.workspaceId).toBe(next.scope.workspaceId);
+              expect(input.runtimeTargetId).toBe(anchor.runtimeTargetId);
+              // Keep the uncommitted caller alive while the original attempt closes; retry the same tuple.
+              await expect(reservation(input, authority)).rejects.toMatchObject({ code: 'occupied' });
+              occupied.resolve();
+              await retry.promise;
+              return reservation(input, authority);
+            },
+          } },
+          writeStorageAttachment: owner.writeStorageAttachment,
+        },
+      });
+      const native = (fresh.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend;
+      await anchorNanoHostMaterialization(coreDb, native, next);
+      let nextMaterialization: ReturnType<typeof native.materialize> | undefined;
       const actualRelease = backend.release.bind(backend);
       vi.spyOn(backend, 'release').mockImplementation(async (input) => {
         const result = await actualRelease(input);
         if (result.state === 'released') {
           expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT 1 FROM sandbox_runtime_records').get())
-          ).toBeUndefined();
+            readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+              active: sqlite.prepare('SELECT 1 FROM sandbox_runtime_records WHERE release_proof_ref IS NULL').get(),
+              original: storageOwners.getWorkerStoragePlacement({ sqlite }, { createAttemptId: attemptId }),
+            }))
+          ).toEqual({ active: undefined, original: expect.objectContaining({ releaseProofRef: expect.any(String) }) });
           expect(
             readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: storage.storageRef }))
           ).toMatchObject({
@@ -32592,16 +33304,38 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe(
             'closing'
           );
+          // Logical close owns the binding; the committed detach must not erase it.
+          expect(readOriginalBinding(), 'original Harness binding before logical close').toEqual(originalBinding);
+          // The original is detached. A disjoint Workspace must still hit Native's Host slot hold.
+          nextMaterialization = native.materialize(next, {
+            sandboxBindingRef: factoryPackageBinding(coreDb, next), workspaceRoots: [],
+          });
+          await Promise.race([occupied.promise, nextMaterialization.then(() => {
+            throw new Error('A disjoint successor claimed the Host before logical close.');
+          })]);
+          expect(nextEffects.some(({ kind }) => kind === 'sandbox.create')).toBe(false);
         }
         return result;
       });
       const beforeFreshProofWarnings = warn.mock.calls.length;
       ticks[0]!();
-      await expect(service.runOnce()).resolves.toBeUndefined();
+      try {
+        await service.runOnce().catch((failure: unknown) => {
+          const unpack = (error: unknown): string[] =>
+            error instanceof AggregateError ? error.errors.flatMap(unpack)
+              : error instanceof ControlStoreWorkerError ? [`${error.code}/${error.commit}`]
+              : error instanceof Error ? [error.message, ...unpack(error.cause)] : [];
+          throw new Error(`Fresh proof closeout failed: ${unpack(failure).join('; ')}`, { cause: failure });
+        });
+        expect(readOriginalBinding(), 'exact Native projection after logical close').toBeUndefined();
+      } finally {
+        retry.resolve();
+      }
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(nativeMaintenance).toHaveBeenCalledTimes(4);
       expect(checkpoints).toHaveBeenCalledTimes(4);
       expect(warn.mock.calls).toHaveLength(beforeFreshProofWarnings);
+      expect(detachInspections).toBe(1);
       expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
         phase: 'closed',
         terminalCause: 'worker-final-status',
@@ -32611,36 +33345,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         completed
       );
       expect(f.effects).toHaveLength(beforeEffects);
-      const next = await completeNanoHostPackage({
-        scope: {
-          ...pkg.scope,
-          agentSessionId: testEntityId('as', `as_next_${label}`),
-          turnId: testEntityId('tu', `turn_next_${label}`),
-        },
-        snapshotId: `snapshot_next_${label}`,
-      });
-      await authorizeNanoHostPackage(coreDb, next);
-      // Model only the new Epoch's materialization effects after the old peer has stopped.
-      const fresh = createConfiguredWorkerLifecycleRuntime({
-        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-        coreDb,
-        env: {},
-        nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects),
-        workerControlGateway: new WorkerControlGateway(),
-      });
-      const native = (fresh.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend;
-      await anchorNanoHostMaterialization(coreDb, native, next);
-      await expect(
-        native.materialize(next, {
-          sandboxBindingRef: factoryPackageBinding(coreDb, next),
-          workspaceRoots: [],
-        })
-      ).resolves.toMatchObject({ packageSnapshotId: next.snapshotId });
-      expect(f.effects.slice(beforeEffects).map((effect) => effect.kind)).toEqual([
-        'image.acquire',
-        'image.inspect',
-        'sandbox.create',
-      ]);
+      if (!nextMaterialization) throw new Error('No disjoint successor attempted Native reservation.');
+      await expect(nextMaterialization).resolves.toMatchObject({ packageSnapshotId: next.snapshotId });
+      expect(nextEffects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
     } finally {
       await service.stop();
       vi.restoreAllMocks();
@@ -33992,7 +34699,7 @@ async function expectHeldLoginRetirement(
 // Real Core/module composition. Image, storage and session.open are the existing external peer.
 // Initial exchange checks leave turn.start pending; departure-only tails then use the modeled peer.
 describe('inert initial private Login exchange through the concrete backend session', () => {
-  it.each([
+  const activeLoginEndings = [
     'completed',
     'duplicate',
     'cancelled-during-refresh',
@@ -34021,19 +34728,46 @@ describe('inert initial private Login exchange through the concrete backend sess
     'new-turn-account-exhaustion-other-session',
     'new-turn-account-exhaustion-different-account',
     'new-turn-account-exhaustion-after-preparation',
-    'replacement-current-release-feasibility',
     'replacement-unknown-delete-admission',
-    'replacement-grant-revoked-after-pending',
-    'replacement-cross-account-refused-before-material',
-    'replacement-skipped-preference-audit',
-  ] as const)(
+  ] as const;
+  // Replacement endings finished locally at 12560-20328ms. These cases share one
+  // per-case budget; 70000/3 is 23333.
+  const loginExchangeOptions = { timeout: 70_000 };
+  type LoginEnding =
+    | (typeof activeLoginEndings)[number]
+    | 'replacement-current-release-feasibility'
+    | 'replacement-grant-revoked-after-pending'
+    | 'replacement-cross-account-refused-before-material'
+    | 'replacement-skipped-preference-audit';
+
+  it.each(activeLoginEndings)(
     'joins authenticated acquire and complete without completing startup (%s)',
-    {
-      // Replacement endings finished locally at 12560-20328ms. This it.each
-      // shares one budget; 70000/3 is 23333.
-      timeout: 70_000,
-    },
-    async (ending) => {
+    loginExchangeOptions,
+    joinsLoginExchange
+  );
+  // Login-enabled replacement after exact departure deferred to #1043 (Login not active in v0.2.0, #604)
+  it.skipIf(process.env.OPENKIT_CARRIED_SCOPE9_LOGIN_REPLACEMENT !== '1')(
+    'joins authenticated acquire and complete without completing startup (replacement-current-release-feasibility)',
+    loginExchangeOptions,
+    () => joinsLoginExchange('replacement-current-release-feasibility')
+  );
+  it.skipIf(process.env.OPENKIT_CARRIED_SCOPE9_LOGIN_REPLACEMENT !== '1')(
+    'joins authenticated acquire and complete without completing startup (replacement-grant-revoked-after-pending)',
+    loginExchangeOptions,
+    () => joinsLoginExchange('replacement-grant-revoked-after-pending')
+  );
+  it.skipIf(process.env.OPENKIT_CARRIED_SCOPE9_LOGIN_REPLACEMENT !== '1')(
+    'joins authenticated acquire and complete without completing startup (replacement-cross-account-refused-before-material)',
+    loginExchangeOptions,
+    () => joinsLoginExchange('replacement-cross-account-refused-before-material')
+  );
+  it.skipIf(process.env.OPENKIT_CARRIED_SCOPE9_LOGIN_REPLACEMENT !== '1')(
+    'joins authenticated acquire and complete without completing startup (replacement-skipped-preference-audit)',
+    loginExchangeOptions,
+    () => joinsLoginExchange('replacement-skipped-preference-audit')
+  );
+
+  async function joinsLoginExchange(ending: LoginEnding) {
       const coreDb = await createFactoryCoreDb();
       const ownerUserId = ensureLocalUser(coreDb);
       const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -35027,6 +35761,14 @@ describe('inert initial private Login exchange through the concrete backend sess
         });
         const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
         const enqueueCreate = dispatch.effect.bind(dispatch);
+        if (ending === 'replacement-unknown-delete-admission') {
+          // Retirement needs the exact enrolled Host as placement and cleanup evidence.
+          const { identityId } = await enrollAdmittedTestNanoHost(
+            coreDb,
+            await openAdmittedTestNanoHost(coreDb)
+          );
+          await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+        }
         native = await createNativeTaskAdmissionFixture(coreDb, store, {
           readRuntimeConfig: () => (preferenceManager ?? manager).current(),
           vaultBackend: () => vault.backend(),
@@ -35883,6 +36625,75 @@ describe('inert initial private Login exchange through the concrete backend sess
             });
             const before = readLogin();
             const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
+            if (ending === 'replacement-unknown-delete-admission') {
+              // External peer only: refuse the local close, hold the real Delete, then lose its result.
+              native.peerFaults.closeRefusal = 'cleanup_required';
+              native.peerFaults.failSandboxDelete = true;
+              const deletionEntered = Promise.withResolvers<void>();
+              const releaseDeletion = Promise.withResolvers<void>();
+              const peer = native.sessionDispatch;
+              const deliver = peer.effect.bind(peer);
+              const held = vi.spyOn(peer, 'effect').mockImplementation(async (connection, carried) => {
+                const request = carried ?? (connection as NanoHostSessionEffectRequest);
+                if (request.kind === 'sandbox.delete') {
+                  deletionEntered.resolve();
+                  await releaseDeletion.promise;
+                }
+                return carried ? deliver(connection, carried) : deliver(request);
+              });
+              const effectStart = native.effects.length;
+              const physical = (kind: string) =>
+                retiringNative.effects.slice(effectStart).filter((effect) => effect.kind === kind);
+              const readPlacement = () => readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+                storage: getWorkerStorageBinding({ sqlite }, oldStorage),
+                participant: storageOwners.getWorkerStorageParticipant({ sqlite }, {
+                  storageRef: oldStorage.storageRef,
+                  attachmentGeneration: oldStorage.attachmentGeneration!,
+                  agentSessionId,
+                }),
+              }));
+              const successors = () => store.listThreadAgentSessions(DEMO_WORKSPACE_ID, thread.id)
+                .filter((session) => session.id !== agentSessionId);
+              const request = async (label: string) => {
+                const index = admissions.mock.results.length;
+                const response = await app.request(...operationRequest('turn.start', {}, {
+                  method: 'POST', headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ workspaceId: DEMO_WORKSPACE_ID, threadId: thread.id,
+                    requestId: randomUUID(), input: label, agentId: authored.id }),
+                }));
+                expect(response.status).toBe(202);
+                const admission = admissions.mock.results[index];
+                if (admission?.type !== 'return') throw new Error('Missing original public admission.');
+                return { closeout: admission.value.closeout };
+              };
+              try {
+                const first = await request('Explicit replacement with unknown A deletion');
+                const refused = expect(first.closeout).rejects.toMatchObject({ code: 'recovery_required' });
+                // The hold must come from the external Delete, not an earlier occupancy refusal.
+                expect(await Promise.race([
+                  deletionEntered.promise.then(() => 'delete-held'),
+                  first.closeout.then(() => 'returned', (error: unknown) => `refused: ${String(error)}`),
+                ])).toBe('delete-held');
+                releaseDeletion.resolve();
+                await refused;
+                const occupied = readPlacement();
+                expect(occupied.storage?.attachmentGeneration).toBe(oldStorage.attachmentGeneration);
+                expect(['attached', 'unknown']).toContain(occupied.storage?.state);
+                expect(occupied.participant).toMatchObject({ releaseProofRef: null });
+                const again = await request('A separate request cannot write beside the unknown Delete');
+                await expect(again.closeout).rejects.toMatchObject({ code: 'recovery_required' });
+                expect(readPlacement()).toEqual(occupied);
+                expect(physical('sandbox.delete')).toHaveLength(1);
+                expect(physical('sandbox.create')).toEqual([]);
+                expect(successors()).toEqual([]);
+                expect(readLogin()).toEqual(before);
+              } finally {
+                releaseDeletion.resolve();
+                held.mockRestore();
+                admissions.mockRestore();
+              }
+              return;
+            }
             try {
               await expectHeldLoginRetirement(coreDb, retiringNative, oldStorage.storageRef, async () => {
                 const response = await app.request(...operationRequest('turn.start', {}, {
@@ -36879,8 +37690,7 @@ describe('inert initial private Login exchange through the concrete backend sess
           for (const handle of userHandles) handle.close();
         }
       }
-    }
-  );
+  }
 });
 // Persistent Worker Volumes: a local close is not a fence for a shared active writer.
 // CARRIED(release-min)

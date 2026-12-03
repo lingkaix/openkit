@@ -95,6 +95,7 @@ import {
   inspectAcceptedNanoHostFinalInDb,
   type NanoHostAcceptedFinalCommitment,
   readNanoHostFinalCloseDecision,
+  readQualifiedFencedNanoHostCloseout,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import {
@@ -3683,6 +3684,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           : finished;
       })
     );
+    const removedExposure = new Set<string>();
     for (const [planId, binding] of bindingRevocations) {
       if (!this.executionBackend.revokeCredentialBinding)
         throw new Error('Placement credential revocation is unavailable.');
@@ -3695,20 +3697,55 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         receiptId: binding.receiptId,
       });
       if (result.state !== 'removed') throw new Error('Placement credential removal is unproved.');
+      // An in-flight Turn still owns its slot. Only its exact consumed Delete closes exposure.
+      const current = requireSchedulerExecutionAttempt(coreDb, binding.attemptId);
+      if (current.phase === 'closing') {
+        const proved = requireNanoHostObservation(
+          coreDb,
+          (sqlite) => {
+            const placement = getWorkerBackendSession({ sqlite }, current.attemptId);
+            const anchor = placement && cleanups.get(placement.sandboxBindingRef);
+            return anchor &&
+              placement.workspaceId === current.workspaceId &&
+              placement.threadId === current.threadId &&
+              placement.turnId === current.turnId &&
+              placement.agentSessionId === current.agentSessionId &&
+              placement.packageSnapshotId === current.inputRef &&
+              placement.sandboxBindingRef === current.bindingRef &&
+              placement.runtimeTargetId === anchor.runtimeTargetId &&
+              placement.deploymentId === anchor.deploymentId &&
+              placement.originPhysicalEpoch === anchor.originPhysicalEpoch &&
+              this.hasConsumedGrantRemovalDelete(coreDb, placement, { sqlite })
+              ? anchor.sandboxBindingRef
+              : null;
+          },
+          this.readNanoHostEnvironment
+        );
+        if (!proved) throw new Error('Credential revocation has no exact physical removal proof.');
+        await getControlStoreWorkerClient().vault(coreDb, 'binding-revoke-receipts-complete', {
+          planId,
+          receiptId: binding.receiptId,
+          removal: 'proven',
+        });
+        removedExposure.add(proved);
+      }
     }
     for (const [sandboxBindingRef, anchor] of cleanups) {
+      if (removedExposure.has(sandboxBindingRef)) continue;
       const resident = () =>
         requireNanoHostObservation(
           coreDb,
           (sqlite) =>
             sqlite
               .prepare(
-                'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_host_epoch_id=?'
+                `SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
+                 AND origin_host_epoch_id=? AND release_proof_ref IS NULL`
               )
               .get(sandboxBindingRef, anchor.originPhysicalEpoch),
           this.readNanoHostEnvironment
         );
-      // An owned closeout may already have removed this exact resident through proved cleanup.
+      // Qualified retirement removes the live resident but preserves its placement history.
+      // An owned closeout may already have retired this resident before Vault joins it.
       if (resident())
         await this.backend.cleanupSession(
           {
@@ -6286,8 +6323,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const session = lifecycle.session!;
     if (!coreDb || !read || !commit) throw nanoHostCloseoutHeld();
     const original = readRetainedNanoHostSubmission(coreDb, session.attemptId);
-    if (!original || original.lease.attempt.phase !== 'closing' || original.lease.attempt.fenceRef)
-      throw nanoHostCloseoutHeld();
+    if (!original || original.lease.attempt.phase !== 'closing') throw nanoHostCloseoutHeld();
     const { lease } = original;
     const readCurrent = () =>
       requireNanoHostObservation(
@@ -6305,11 +6341,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             throw nanoHostCloseoutHeld();
           const hasProvedCleanup = ['physical-cleaned', 'cleaned'].includes(current.session.state);
           if (
-            hasProvedCleanup
-              ? !readNanoHostPhysicalCleanupReceipt(sqlite, lease, target, (original) =>
-                  verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, original)
-                )
-              : target.physicalEpoch !== current.session.originPhysicalEpoch
+            lease.attempt.fenceRef
+              ? !readQualifiedFencedNanoHostCloseout(coreDb, sqlite, lease, target)
+              : hasProvedCleanup
+                ? !readNanoHostPhysicalCleanupReceipt(sqlite, lease, target, (original) =>
+                    verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, original)
+                  )
+                : target.physicalEpoch !== current.session.originPhysicalEpoch
           )
             throw nanoHostCloseoutHeld();
           return { ...current, target };
