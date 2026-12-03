@@ -25,6 +25,7 @@ import {
   inspectAcceptedNanoHostFinalInDb,
   type NanoHostFinalCloseDecision,
   readNanoHostFinalCloseDecision,
+  readNanoHostLostReceiver,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
@@ -675,6 +676,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
       // observation wakes that owner; the guard prevents a second physical cleanup takeover.
       if (input.isTurnExecutionActive?.(attempt.turnId)) continue;
       const workspace = openRecoveryWorkspace(coreDb, native);
+      let lostReceiver = false;
       try {
         assertEnvironmentPackageMatchesSession(workspace.environmentPackage, session);
         if (
@@ -775,6 +777,14 @@ export async function runNanoHostAttemptRecoveryMaintenance(
         );
         if (!cleaned) continue;
         session = cleaned;
+        if (finalDecision.state === 'absent' && native.disposition === 'accepted') {
+          const lease = retainedLease(coreDb, native.attemptId);
+          lostReceiver = readRecovery(
+            recovery,
+            (sqlite) =>
+              !!readNanoHostLostReceiver(coreDb, lease, { native: sqlite, workspace: workspace.db })
+          );
+        }
         const projection = await projectCleanup(
           workspace.db,
           session,
@@ -820,6 +830,22 @@ export async function runNanoHostAttemptRecoveryMaintenance(
           { kind: 'finish-cleanup' },
           now()
         );
+      if (lostReceiver) {
+        if (!settled || input.store?.getTurnById(native.turnId).status !== 'interrupted')
+          throw new Error('Lost NanoHost receiver has no interrupted Turn handoff.');
+        // The interrupted projection records no Worker result. Only governed abandonment
+        // may release the original exclusions when the collection handoffs cannot arrive.
+        await closeAdmittedAttempt(
+          coreDb,
+          recovery,
+          observeAdmittedAttempt(coreDb, recovery, native.attemptId),
+          closed.terminalCause ?? 'restart-native-recovery',
+          now(),
+          `turn:${native.turnId}:interrupted`,
+          finalDecision
+        );
+        continue;
+      }
       if (settled) {
         // Workspace evaluation prevented destructive loss of pending collection, and the
         // cleanup owner proved local destruction or an Epoch fence. Its handoff and teardown
