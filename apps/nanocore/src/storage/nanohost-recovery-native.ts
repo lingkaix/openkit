@@ -4,6 +4,7 @@ import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText, readRetainedV1, WorkspaceIdSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { readExactEffectReceiptConsumption } from '../runtime/core-journal-records.js';
 import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
 import {
   decodeExecutionJournalSpan,
@@ -23,6 +24,7 @@ import {
   createNanoHostInitialImageRequest,
   nanoHostCleanupEffectInput,
 } from '../runtime/nanohost-effect-identity.js';
+import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-harness-records.js';
 import {
   isNanoHostPhysicalEpoch,
   NanoHostPhysicalEpochSchema,
@@ -44,17 +46,20 @@ import {
 import {
   getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
+  getWorkerStorageBindingForSandbox,
   getWorkerStorageParticipant,
   getWorkerStoragePlacement,
   hasOtherHeldWorkerStorageParticipants,
 } from '../runtime/worker-storage-binding-records.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
 import { commandInputHash } from './control-store-input.js';
-import { assertControlProductWriter } from './control-store-product-records.js';
+import { assertControlProductWriter, readProduct } from './control-store-product-records.js';
 import type { ControlNanoHostOrphanRetirementInput } from './core-journal-codecs.js';
 import {
   isRetiredOriginalAgentSessionBinding,
   matchesNanoHostTerminalFence,
+  readAppliedOriginalEpochFenceRef,
+  requireCorePlacementWriterAbsence,
 } from './core-journal-native.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 
@@ -394,6 +399,204 @@ export function readNanoHostPreparationOccurrence(
   return 'sandbox-create' as const;
 }
 
+/** Qualifies only the unused original whose Provider import lost its reply before any Harness open. */
+export function readNanoHostFencedProviderImport(
+  core: CoreDb,
+  workspace: WorkspaceDb,
+  sqlite: Database.Database,
+  pkg: AgentEnvironmentPackage,
+  attempt: SchedulerExecutionAttemptRecord,
+  cleanup: NonNullable<ReturnType<typeof readNanoHostCleanupOnly>>,
+  target: NanoHostRuntimeTargetRecord
+) {
+  const { session, proof } = cleanup;
+  if (
+    attempt.terminalCause !== 'credential-effect-unproved' ||
+    attempt.deadline !== null ||
+    attempt.disposition !== 'unknown' ||
+    !attempt.operationId ||
+    !['closing', 'closed'].includes(attempt.phase) ||
+    session.backendKind !== 'openshell' ||
+    !['materializing', 'materialized', 'physical-cleaned', 'cleaned'].includes(session.state) ||
+    (session.state === 'materialized' && session.workspaceHandoffState !== 'complete') ||
+    (proof &&
+      (!proof.physicalCleanup ||
+        proof.occurrence ||
+        proof.readyBindingProof ||
+        proof.imageDecision)) ||
+    target.targetId !== session.runtimeTargetId ||
+    target.deploymentId !== session.deploymentId ||
+    !target.ready ||
+    !target.freshEmpty ||
+    !target.predecessorFenced ||
+    target.physicalEpoch === session.originPhysicalEpoch ||
+    workspace.dataRoot !== core.dataRoot ||
+    workspace.workspaceId !== attempt.workspaceId ||
+    pkg.snapshotId !== session.packageSnapshotId ||
+    pkg.scope.workspaceId !== attempt.workspaceId ||
+    pkg.scope.threadId !== attempt.threadId ||
+    pkg.scope.turnId !== attempt.turnId ||
+    pkg.scope.agentSessionId !== attempt.agentSessionId ||
+    !pkg.credentials.declarations.some(({ visibility }) => visibility === 'sandbox-provider') ||
+    core.sqlite.prepare('SELECT 1 FROM control_executions WHERE id=?').get(attempt.attemptId)
+  )
+    return;
+  const fenceRef = readAppliedOriginalEpochFenceRef(
+    core,
+    sqlite,
+    target,
+    session.originPhysicalEpoch
+  );
+  if (!fenceRef || (attempt.fenceRef !== null && attempt.fenceRef !== fenceRef)) return;
+
+  const owner = { kind: 'workspace' as const, workspaceId: attempt.workspaceId };
+  const product = readProduct(
+    workspace.sqlite,
+    owner,
+    'agent-session',
+    session.agentSessionId
+  )?.record;
+  const native = { sqlite };
+  const original = readOriginalNanoHostPlacementForAttempt(native, session, 'retained');
+  const placement = original?.placement;
+  if (
+    product?.environmentPackageSnapshotId !== pkg.snapshotId ||
+    product.nativeHandleDigest ||
+    !original ||
+    original.sandboxBindingRef !== attempt.bindingRef ||
+    !placement?.providerNativeId ||
+    placement.createAttemptId !== attempt.attemptId ||
+    // Factory can allocate a local Harness row before Bridge open. It must never have carried work.
+    sqlite
+      .prepare(`SELECT 1 FROM harness_instance_records h
+        WHERE h.sandbox_runtime_id=? AND (h.next_sequence<>0 OR h.operation IS NOT NULL
+          OR h.active_turn_count<>0 OR h.open_session_count<>0 OR EXISTS (
+            SELECT 1 FROM agent_session_runtime_bindings b WHERE b.harness_instance_id=h.harness_instance_id
+          )) LIMIT 1`)
+      .get(placement.sandboxRuntimeId)
+  )
+    return;
+
+  const roots = workspace.sqlite
+    .prepare('SELECT id FROM control_executions WHERE work_id=? LIMIT 2')
+    .pluck()
+    .all(attempt.turnId) as string[];
+  if (roots.length !== 1) return;
+  const execution = { owner, executionId: roots[0]! };
+  const root = readExecutionJournalRoot(workspace, execution);
+  if (
+    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    root.fingerprint !==
+      commandInputHash({
+        turnId: attempt.turnId,
+        attemptId: attempt.attemptId,
+        bindingRef: attempt.bindingRef,
+        packageSnapshotId: pkg.snapshotId,
+      })
+  )
+    return;
+  const stepIds = workspace.sqlite
+    .prepare(`SELECT step_id FROM control_execution_steps
+    WHERE execution_id=? AND json_extract(control_json,'$.kind')<>'consume-receipt'`)
+    .pluck()
+    .all(execution.executionId) as string[];
+  const steps = stepIds.map((stepId) =>
+    readExecutionJournalInvocation(workspace, { execution, stepId })
+  );
+  const findOnly = (operation: string, requestId?: string) => {
+    const matches = steps.filter(
+      ({ carriage }) =>
+        carriage.operation === operation &&
+        (requestId === undefined || carriage.requestId === requestId)
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const create = findOnly('sandbox.create');
+  const imported = findOnly('reference.import', attempt.operationId);
+  const materialization = findOnly('worker.materialize');
+  if (!create || !imported || !materialization) return;
+  const orderedPreparation = (step: typeof create, requestId: string, backendKind: string) =>
+    step.control.kind === 'materialize' &&
+    step.control.operationId === requestId &&
+    step.carriage.requestId === requestId &&
+    step.carriage.sequence === null &&
+    step.control.target?.backendKind === backendKind &&
+    step.control.target.targetId === target.targetId &&
+    step.control.target.allocationRef === attempt.bindingRef;
+  const generation = create.control.inputRefs[5];
+  if (
+    steps.some(
+      ({ carriage, control, state }) =>
+        carriage.bindingRef !== attempt.bindingRef ||
+        control.workId !== attempt.turnId ||
+        control.attemptId !== attempt.attemptId ||
+        (!carriage.operation.startsWith('worker.') &&
+          (![
+            'image.acquire',
+            'image.build',
+            'image.inspect',
+            'storage.inspect',
+            'sandbox.create',
+            'reference.import',
+          ].includes(carriage.operation) ||
+            (carriage.requestId !== attempt.operationId && state !== 'completed')))
+    ) ||
+    !orderedPreparation(create, placement.createOperationId, 'nanohost') ||
+    create.state !== 'completed' ||
+    !readExactEffectReceiptConsumption(
+      create,
+      readExecutionJournalLinkedInspections(workspace, create.ref)
+    ) ||
+    !generation ||
+    !/^[1-9][0-9]*$/.test(generation) ||
+    Number(generation) >= target.connectionGeneration ||
+    !isDeepStrictEqual(create.control.inputRefs, [
+      attempt.turnId,
+      pkg.snapshotId,
+      placement.storageRef,
+      String(placement.writerGeneration),
+      target.identityId,
+      generation,
+      session.originPhysicalEpoch,
+    ]) ||
+    !orderedPreparation(imported, attempt.operationId, session.backendKind) ||
+    imported.state !== 'unknown' ||
+    imported.control.outputRefs.length !== 0 ||
+    !isDeepStrictEqual(imported.control.inputRefs, [attempt.turnId, pkg.snapshotId]) ||
+    readExecutionJournalLinkedInspections(workspace, imported.ref).some(
+      ({ inspection }) => inspection.control.kind === 'consume-receipt'
+    )
+  )
+    return;
+
+  const materializationPending = materialization.state === 'intent';
+  if (placement.releaseProofRef !== null) {
+    const released = requireCorePlacementWriterAbsence(
+      core,
+      native,
+      attempt.attemptId,
+      original.sandboxBindingRef,
+      'retained'
+    );
+    if (
+      released.absence !== 'epoch' ||
+      released.proofRef !== placement.releaseProofRef ||
+      getWorkerStorageBindingForSandbox(native, { sandboxBindingRef: original.sandboxBindingRef })
+    )
+      return;
+    return { fenceRef, detached: true, materializationPending };
+  }
+  const storage = getWorkerStorageBinding(native, placement);
+  if (
+    !storage ||
+    storage.currentSandboxBindingRef !== original.sandboxBindingRef ||
+    storage.attachmentGeneration !== placement.writerGeneration ||
+    !getHeldWorkerStorageParticipant(native, storage, session)
+  )
+    return;
+  return { fenceRef, detached: false, materializationPending };
+}
+
 /** Reads the original image outcome before allowing a no-Sandbox preparation to settle. */
 export function readNanoHostInitialImageDecision(
   workspace: WorkspaceDb,
@@ -602,7 +805,8 @@ export function applyNanoHostCleanupOnlyMutation(
   observedAt: string,
   readyBindingProof?: string,
   revokedBeforeSubmit = false,
-  fencedUnactivated = false
+  fencedUnactivated = false,
+  fencedProviderImport = false
 ): WorkerBackendSessionRecord {
   assertControlProductWriter(sqlite);
   const current = readNanoHostCleanupOnly(sqlite, attempt);
@@ -717,14 +921,13 @@ export function applyNanoHostCleanupOnlyMutation(
   }
   const { result } = mutation;
   const unclaimedFence =
-    fencedUnactivated &&
     result.kind === 'fenced-absence' &&
     !proof &&
-    (session.state === 'materializing' ||
-      (session.state === 'materialized' &&
-        !!readyBindingProof &&
-        !!attempt.fenceRef &&
-        attempt.deadline === null));
+    ((fencedUnactivated && session.state === 'materializing') ||
+      (!!attempt.fenceRef &&
+        attempt.deadline === null &&
+        ((fencedProviderImport && ['materializing', 'materialized'].includes(session.state)) ||
+          (fencedUnactivated && !!readyBindingProof && session.state === 'materialized'))));
   const absent =
     result.kind === 'fenced-absence' &&
     result.originPhysicalEpoch === session.originPhysicalEpoch &&

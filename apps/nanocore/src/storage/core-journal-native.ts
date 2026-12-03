@@ -193,6 +193,7 @@ import { readProvedNanoHostPredecessorEpoch } from './nanohost-epoch-invalidatio
 import {
   type NanoHostRecoveryLease,
   readNanoHostCleanupOnly,
+  readNanoHostFencedProviderImport,
   readNanoHostInitialImageDecision,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostPreparationOccurrence,
@@ -3216,19 +3217,34 @@ function readCoreNanoHostUnsubmittedRelease(
     )
       return null;
   } else if (decision === 'sandbox-cleaned') {
-    const original = readNanoHostPreparationOccurrence(
+    const providerImport = readNanoHostFencedProviderImport(
+      db,
       workspace,
       native,
       pkg.snapshot,
       attempt,
-      session,
-      target,
       retained,
-      () => hasAppliedOriginalEpochFence(db, native, target, session.originPhysicalEpoch),
-      committedRelease ? 'committed-release' : 'current'
+      target
     );
-    // Only an unactivated Create can finish from an applied fence with no dispatch claim.
+    const original =
+      !providerImport &&
+      readNanoHostPreparationOccurrence(
+        workspace,
+        native,
+        pkg.snapshot,
+        attempt,
+        session,
+        target,
+        retained,
+        () => hasAppliedOriginalEpochFence(db, native, target, session.originPhysicalEpoch),
+        committedRelease ? 'committed-release' : 'current'
+      );
+    // Only these qualified unused originals can close with no cleanup send or result.
     const unactivated = typeof original === 'object' && original.original.state !== 'intent';
+    const detachedImport =
+      providerImport?.detached &&
+      !providerImport.materializationPending &&
+      providerImport.fenceRef === input.fenceRef;
     const originalCleanup = cleanup
       ? (original === 'sandbox-create' || unactivated) &&
         cleanup.targetId === target.targetId &&
@@ -3238,7 +3254,7 @@ function readCoreNanoHostUnsubmittedRelease(
         (receipt.physicalEpoch === cleanup.physicalEpoch
           ? receipt.connectionGeneration === cleanup.connectionGeneration
           : receipt.connectionGeneration > cleanup.connectionGeneration)
-      : unactivated && receipt.physicalEpoch !== session.originPhysicalEpoch;
+      : (unactivated || detachedImport) && receipt.physicalEpoch !== session.originPhysicalEpoch;
     if (
       !originalCleanup ||
       (target.connectionGeneration === receipt.connectionGeneration &&
@@ -4817,6 +4833,38 @@ export function reserveCoreIdleCleanupInDb(
         preparation.original.state === 'intent'
       )
         throw new CoreJournalRefusal('Unactivated retirement lacks its exact fenced preparation.');
+    }
+    if (
+      fencedPredecessor &&
+      attempt.deadline === null &&
+      attempt.terminalCause === 'credential-effect-unproved' &&
+      attempt.disposition === 'unknown'
+    ) {
+      const pkg = findNamedAgentEnvironmentPackageSnapshot(
+        workspace,
+        anchor.workspaceId,
+        anchor.agentSessionId,
+        anchor.packageSnapshotId
+      );
+      const original = readNanoHostCleanupOnly(native, attempt);
+      const providerImport =
+        pkg &&
+        original &&
+        readNanoHostFencedProviderImport(
+          db,
+          workspace,
+          native,
+          pkg.snapshot,
+          attempt,
+          original,
+          target
+        );
+      if (
+        !providerImport ||
+        providerImport.detached ||
+        attempt.fenceRef !== providerImport.fenceRef
+      )
+        throw new CoreJournalRefusal('Epoch retirement lacks the exact unknown Provider import.');
     }
     let createRead = false;
     for (const attemptId of peers) {

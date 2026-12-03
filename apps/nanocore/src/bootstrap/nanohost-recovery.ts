@@ -24,6 +24,7 @@ import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from '../runtime/worker-governance-backend.js';
+import { endWorkerTurnMaterialization } from '../runtime/worker-governance-turn-executor.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
 import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
@@ -51,6 +52,7 @@ import {
   type NanoHostUnenqueuedTurnStart,
   prepareNanoHostCleanupOccurrence,
   readNanoHostCleanupOnly,
+  readNanoHostFencedProviderImport,
   readNanoHostInitialImageDecision,
   readNanoHostOrphanCleanup,
   readNanoHostPhysicalCleanupReceipt,
@@ -248,6 +250,7 @@ export async function cleanupNanoHostPreparation(
     return acknowledged.value;
   }
   if (finish) throw new ControlProductPreconditionError();
+  let providerImport: ReturnType<typeof readNanoHostFencedProviderImport>;
   if (!readyBinding && attempt.operationId !== null && attempt.deadline === null) {
     const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, initial.session.workspaceId);
     const observedAt = now();
@@ -261,27 +264,41 @@ export async function cleanupNanoHostPreparation(
         initial.session.packageSnapshotId
       )?.snapshot;
       if (!pkg) throw new ControlProductPreconditionError();
-      const preparation = owner.readWorkerCompletion((sqlite) =>
-        readNanoHostPreparationOccurrence(
+      const preparation = owner.readWorkerCompletion((sqlite) => {
+        const provider = readNanoHostFencedProviderImport(
+          coreDb,
           workspace,
           sqlite,
           pkg,
           attempt,
-          initial.session,
-          initial.target,
           initial,
-          () =>
-            hasAppliedOriginalEpochFence(
-              coreDb,
-              sqlite,
-              initial.target,
-              initial.session.originPhysicalEpoch
-            )
-        )
-      );
+          initial.target
+        );
+        return (
+          provider ??
+          readNanoHostPreparationOccurrence(
+            workspace,
+            sqlite,
+            pkg,
+            attempt,
+            initial.session,
+            initial.target,
+            initial,
+            () =>
+              hasAppliedOriginalEpochFence(
+                coreDb,
+                sqlite,
+                initial.target,
+                initial.session.originPhysicalEpoch
+              )
+          )
+        );
+      });
       if (preparation.state !== 'ready' || !preparation.value)
         throw new ControlProductPreconditionError();
-      occurrence = preparation.value;
+      if (typeof preparation.value === 'object' && 'fenceRef' in preparation.value)
+        providerImport = preparation.value;
+      else occurrence = preparation.value;
       if (occurrence === 'image')
         decision = readNanoHostInitialImageDecision(
           workspace,
@@ -355,26 +372,28 @@ export async function cleanupNanoHostPreparation(
     }
   }
   const identity = cleanupIdentity(initial.session);
-  if (readyBinding) {
-    // A handed-off ready preparation has no same-Epoch cleanup or new dispatch right.
-    const applied = owner.readWorkerCompletion((sqlite) =>
-      initial.target.physicalEpoch !== initial.session.originPhysicalEpoch &&
-      hasAppliedOriginalEpochFence(
-        coreDb,
-        sqlite,
-        initial.target,
-        initial.session.originPhysicalEpoch
-      )
-        ? readProvedNanoHostPredecessorEpoch(sqlite, initial.target.targetId)?.receipt.intent
-            .requestId
-        : undefined
-    );
+  if (readyBinding || providerImport) {
+    // Neither a ready handoff nor an unknown Provider import grants a send on the new Epoch.
+    const applied = providerImport
+      ? { state: 'ready' as const, value: providerImport.fenceRef }
+      : owner.readWorkerCompletion((sqlite) =>
+          initial.target.physicalEpoch !== initial.session.originPhysicalEpoch &&
+          hasAppliedOriginalEpochFence(
+            coreDb,
+            sqlite,
+            initial.target,
+            initial.session.originPhysicalEpoch
+          )
+            ? readProvedNanoHostPredecessorEpoch(sqlite, initial.target.targetId)?.receipt.intent
+                .requestId
+            : undefined
+        );
     if (applied.state !== 'ready' || !applied.value || !authorize())
       throw new ControlProductPreconditionError();
     if (!attempt.fenceRef) {
       const fenced = await acceptSchedulerExecutionObservation(coreDb, {
         ...schedulerExecutionCorrelation(attempt),
-        disposition: 'accepted',
+        disposition: attempt.disposition,
         execution: 'terminal',
         fenceRef: applied.value,
         outcomeRef: null,
@@ -388,22 +407,45 @@ export async function cleanupNanoHostPreparation(
       if (!authorize() || !isDeepStrictEqual(observe(), predecessor))
         throw new ControlProductPreconditionError();
     };
-    const result = await dispatch(identity, {
-      target: predecessor.target,
-      assertCurrent,
-      cleanupOnly: true,
-      captureReadOnly: true,
-      retainFencedSandbox: true,
-      admit: () => {
-        throw new ControlProductPreconditionError();
-      },
-    });
+    // A lost publication after detach resumes from the retained Native release, not a new poll.
+    const result = providerImport?.detached
+      ? {
+          kind: 'fenced-absence' as const,
+          originPhysicalEpoch: predecessor.session.originPhysicalEpoch,
+        }
+      : await dispatch(identity, {
+          target: predecessor.target,
+          assertCurrent,
+          cleanupOnly: true,
+          captureReadOnly: true,
+          retainFencedSandbox: true,
+          admit: () => {
+            throw new ControlProductPreconditionError();
+          },
+        });
     if (
       result.kind !== 'fenced-absence' ||
       result.originPhysicalEpoch !== predecessor.session.originPhysicalEpoch
     )
       throw new ControlProductPreconditionError();
     assertCurrent();
+    if (providerImport?.materializationPending) {
+      // The Workspace obligation can remain open when the original caller lost its result.
+      // End it as unknown; neither the Create nor the fence proves successful materialization.
+      const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+      try {
+        await endWorkerTurnMaterialization(
+          store ?? new FsStore({ dataRoot: coreDb.dataRoot }),
+          workspace,
+          attempt.turnId,
+          'unknown',
+          [],
+          attempt.attemptId
+        );
+      } finally {
+        workspace.sqlite.close();
+      }
+    }
     const settled = await post(predecessor, { kind: 'result', result });
     if (settled.state !== 'ready' || settled.value.state !== 'physical-cleaned')
       throw new ControlProductPreconditionError();
