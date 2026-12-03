@@ -87,6 +87,10 @@ import {
   hasPendingWorkerCancellationFinal,
 } from './worker-control-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance-backend.js';
+import {
+  endWorkerTurnMaterialization,
+  readWorkerTurnJournalObligation,
+} from './worker-governance-turn-executor.js';
 import { isAlreadyDecidedWorkerMcpItem } from './worker-mcp-decision.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 import { hasPendingWorkspaceCapture } from './workspace-reconciliation-records.js';
@@ -1084,7 +1088,9 @@ async function cleanupOriginalPreparation(
       return true;
     const session = await cleanup(attempt, authorize, now, false, readyBinding);
     if (session === 'untouched-resident') return session;
-    if (readyBinding) attempt = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+    // A later-Epoch preparation may have committed its retirement fence before physical cleanup.
+    if (readyBinding || attempt.deadline === null)
+      attempt = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
     if (session.state !== 'cleaned') {
       const materializationNotPublished = !hasPublishedHandoff();
       if (!materializationNotPublished) {
@@ -1111,6 +1117,25 @@ async function cleanupOriginalPreparation(
     if (attempt.operationId !== null) {
       if (!input.store || !input.releaseRecoveryScopes)
         throw new Error('Unused NanoHost grant has no admitted Core release owner.');
+      if (attempt.deadline === null && !readyBinding && attempt.fenceRef && attempt.bindingRef) {
+        // Covered retirement ends the obligation, not the unknown outcome of interrupted setup.
+        const materialization = await readWorkerTurnJournalObligation(
+          workspace.db,
+          attempt.turnId,
+          'materialize',
+          { attemptId: attempt.attemptId, bindingRef: attempt.bindingRef }
+        );
+        if (materialization.invocation.state === 'intent') {
+          await endWorkerTurnMaterialization(
+            input.store,
+            workspace.db,
+            attempt.turnId,
+            'unknown',
+            [],
+            attempt.attemptId
+          );
+        }
+      }
       await input.projectRecoveredTurn({ ...session, terminalCause: attempt.terminalCause });
       const turn = input.store.getTurnById(attempt.turnId);
       if (!hasRecoveredTerminalHandoff(input.store, session, workspace.environmentPackage))
@@ -1118,7 +1143,7 @@ async function cleanupOriginalPreparation(
       if (attempt.deadline === null && !readyBinding) {
         await input.releaseRecoveryScopes(
           attempt.attemptId,
-          `worker-backend:${attempt.attemptId}:${session.physicalCleanedAt}`
+          attempt.fenceRef ?? `worker-backend:${attempt.attemptId}:${session.physicalCleanedAt}`
         );
         return true;
       }
