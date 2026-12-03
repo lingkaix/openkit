@@ -1085,6 +1085,58 @@ export function readExecutionJournalInvocation(
   };
 }
 
+/** Reads this attempt's acknowledged output prefix on the supplied Workspace snapshot. */
+export function readCompletedWorkerTurnCollection(
+  db: WorkspaceDb,
+  session: {
+    turnId: string;
+    attemptId: string;
+    sandboxBindingRef: string;
+    packageSnapshotId: string;
+  }
+): boolean {
+  const executions = db.sqlite
+    .prepare('SELECT id FROM control_executions WHERE work_id=? LIMIT 2')
+    .all(session.turnId) as { id: string }[];
+  if (executions.length !== 1)
+    throw new Error('Worker Turn requires exactly one admitted execution.');
+  const root = readRoot(db, {
+    owner: { kind: 'workspace', workspaceId: db.workspaceId },
+    executionId: executions[0]!.id,
+  });
+  if (
+    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    root.workId !== session.turnId
+  )
+    throw new Error('Worker Turn journal definition or owner conflicts.');
+  const rows = db.sqlite
+    .prepare(`SELECT step_id AS stepId FROM control_execution_steps
+    WHERE execution_id = ? AND json_extract(control_json, '$.kind') = 'collect'
+      AND json_extract(invocation_json, '$.carriage.operation') IN
+        ('worker.collect.transcript', 'worker.collect.capture', 'worker.collect.publication')
+    ORDER BY ordinal`)
+    .all(root.ref.executionId) as { stepId: string }[];
+  const operations = [
+    'worker.collect.transcript',
+    'worker.collect.capture',
+    'worker.collect.publication',
+  ];
+  let prefix = 0;
+  for (const { stepId } of rows) {
+    const invocation = readExecutionJournalInvocation(db, { execution: root.ref, stepId });
+    if (
+      invocation.state === 'completed' &&
+      invocation.control.attemptId === session.attemptId &&
+      invocation.carriage.bindingRef === session.sandboxBindingRef &&
+      invocation.control.inputRefs.includes(session.packageSnapshotId) &&
+      invocation.carriage.operation === operations[prefix]
+    )
+      prefix += 1;
+    if (prefix === operations.length) return true;
+  }
+  return false;
+}
+
 /** Reads an ended step with its original root span identity; open intents are not exportable. */
 function endedStep(db: CoreDb | WorkspaceDb, ref: ExecutionStepRef): EndedExecutionStep {
   const stored = storedStep(db, ref);

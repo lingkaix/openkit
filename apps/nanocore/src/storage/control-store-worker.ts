@@ -104,6 +104,7 @@ import {
   decodeExecutionJournalIntent,
   decodeExecutionJournalSettlement,
   encodeExecutionJournalValue,
+  readCompletedWorkerTurnCollection,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   readKernelSchedulerGrantInDb,
@@ -2521,15 +2522,18 @@ function applyNanoHostOwnerMutation(
                 (!proof.cleanupOccurrence &&
                   !withCurrentPeerRead(owner.path, owner.identity, (native) => {
                     const attemptId = lease.attempt.attemptId;
+                    const final = readNanoHostFinalCloseDecision(core, native, attemptId, session);
                     if (
-                      readNanoHostFinalCloseDecision(core, native, attemptId, session).state ===
-                      'absent'
+                      final.state === 'absent' ||
+                      (final.state === 'native-only' && input.observedAt >= lease.grant.deadline)
                     )
                       return true;
                     return (
                       !!workspace &&
-                      hasAbandonedWorkspaceCapture(workspace, session) &&
-                      inspectAcceptedNanoHostFinalInDb(core, native, attemptId).state === 'settled'
+                      inspectAcceptedNanoHostFinalInDb(core, native, attemptId).state ===
+                        'settled' &&
+                      (hasAbandonedWorkspaceCapture(workspace, session) ||
+                        readCompletedWorkerTurnCollection(workspace, session))
                     );
                   }))
               )

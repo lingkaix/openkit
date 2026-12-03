@@ -7,6 +7,7 @@ import {
   acceptSchedulerExecutionObservation,
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempts.js';
+import { readCompletedWorkerTurnCollection } from '../runtime/execution-journal.js';
 import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
 import {
   createNanoHostCleanupContinuation,
@@ -784,7 +785,10 @@ export function bindBootNanoHostAttemptRecovery(
                 target,
                 proof.cleanupUnknownAt
               ),
-              abandoned: later && hasAbandonedWorkspaceCapture(workspace, session),
+              captureSettled:
+                later &&
+                (hasAbandonedWorkspaceCapture(workspace, session) ||
+                  readCompletedWorkerTurnCollection(workspace, session)),
             };
           });
           return read.state === 'ready' ? read.value : null;
@@ -794,16 +798,22 @@ export function bindBootNanoHostAttemptRecovery(
       };
       const acceptedCleanup = proof.cleanupOccurrence ? null : inspectAcceptedCleanup();
       const close = acceptedCleanup?.close;
-      const abandoned = acceptedCleanup?.abandoned === true && !close;
-      const unclaimedNoFinal = later && !proof.cleanupOccurrence && !close && !abandoned;
-      const hasNoFinal = (sqlite: Parameters<typeof readNanoHostFinalCloseDecision>[1]) =>
-        lease.attempt.phase === 'closing' &&
-        readNanoHostFinalCloseDecision(coreDb, sqlite, lease.grant.attemptId, session).state ===
-          'absent';
-      if (unclaimedNoFinal) {
-        const decision = owner.readWorkerCompletion(hasNoFinal);
-        if (decision.state !== 'ready' || !decision.value) return hold;
-      } else if (!proof.cleanupOccurrence && !close && !abandoned) {
+      const captureSettled = acceptedCleanup?.captureSettled === true;
+      const needsFinalDecision = later && !proof.cleanupOccurrence && !close && !captureSettled;
+      const readFinalDecision = (sqlite: Parameters<typeof readNanoHostFinalCloseDecision>[1]) =>
+        readNanoHostFinalCloseDecision(coreDb, sqlite, lease.grant.attemptId, session);
+      let finalDecision: NanoHostFinalCloseDecision | undefined;
+      if (needsFinalDecision) {
+        const decision = owner.readWorkerCompletion(readFinalDecision);
+        if (
+          lease.attempt.phase !== 'closing' ||
+          decision.state !== 'ready' ||
+          decision.value.state === 'held' ||
+          (decision.value.state === 'native-only' && now() < lease.grant.deadline)
+        )
+          return hold;
+        finalDecision = decision.value;
+      } else if (!proof.cleanupOccurrence && !close && !captureSettled) {
         return hold;
       }
       // On a later Epoch, even an arrived Harness close does not release the original writer.
@@ -845,7 +855,7 @@ export function bindBootNanoHostAttemptRecovery(
             lease.attempt.phase !== 'open' &&
             (['cleanup-pending', 'cleanup-failed'].includes(current.session.state) ||
               (later && current.session.state === 'launching' && !proof.cleanupOccurrence)) &&
-            (!unclaimedNoFinal || hasNoFinal(sqlite)) &&
+            (!finalDecision || isDeepStrictEqual(readFinalDecision(sqlite), finalDecision)) &&
             isDeepStrictEqual(current.session, session) &&
             isDeepStrictEqual(current.proof, proof) &&
             isDeepStrictEqual(currentTarget, target) &&
@@ -884,6 +894,7 @@ export function bindBootNanoHostAttemptRecovery(
                 throw new ControlProductPreconditionError();
               },
               ...(lease.attempt.phase === 'closing' ? { retainFencedSandbox: true } : {}),
+              ...(finalDecision?.state === 'native-only' ? { captureReadOnly: true } : {}),
             });
       if (
         result &&

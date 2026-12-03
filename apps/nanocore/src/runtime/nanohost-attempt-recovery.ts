@@ -57,6 +57,7 @@ import {
   type SchedulerExecutionAttemptRecord,
   schedulerExecutionCorrelation,
 } from './execution-attempts.js';
+import { readCompletedWorkerTurnCollection } from './execution-journal.js';
 import {
   isNanoHostAttemptReconnectEligible,
   type NanoHostExecutionAttemptRecord,
@@ -605,10 +606,14 @@ export async function runNanoHostAttemptRecoveryMaintenance(
             currentTarget.physicalEpoch !== session.originPhysicalEpoch
           ) {
             // Ordinary final recovery still owns publication of pending capture evidence.
-            // After its original capture is disposed, absence must precede final closeout.
+            // Once collection is complete or its original capture disposed, prove absence first.
             const workspace = openRecoveryWorkspace(coreDb, native);
             try {
-              if (hasAbandonedWorkspaceCapture(workspace.db, session)) target = currentTarget;
+              if (
+                hasAbandonedWorkspaceCapture(workspace.db, session) ||
+                readCompletedWorkerTurnCollection(workspace.db, session)
+              )
+                target = currentTarget;
             } finally {
               workspace.db.sqlite.close();
             }
