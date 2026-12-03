@@ -20276,9 +20276,43 @@ describe('createConfiguredTurnExecutor', () => {
     expect(heldRoot.phase).not.toBe('closed');
     expect(heldRoot.exclusionRefs).toContain(`thread:${DEMO_THREAD_ID}`);
 
-    // (c) A successor Turn on a new Thread is admitted on the freed slot and completes.
-    const successorThreadId = testEntityId('th', 'stock_unproved_cleanup_successor');
-    await store.createThread(DEMO_WORKSPACE_ID, 'Successor after unproved cleanup', successorThreadId);
+    // (c) A successor Turn on a new Thread in a disjoint Workspace (no shared claim scope with
+    // the held original — apps/nanocore/src/runtime/execution-attempt-records.ts:353-361;
+    // docs/specs/20260703-durable_scheduler_design.md:134) is admitted on the freed slot and
+    // completes. Admit the disjoint Workspace and Thread through the same public operations used
+    // at apps/nanocore/src/runtime/turn-executor-factory.test.ts:4072-4093
+    // (apps/nanocore/src/workspace-operation-implementations.ts:104-156,262).
+    const workspaceApp = appOwner.createApp({
+      coreDb,
+      dataRoot: coreDb.dataRoot,
+      store,
+      mode: 'local',
+      localUserId: ownerUserId,
+    });
+    const createDisjoint = async (operation: string, body: Record<string, unknown>) => {
+      const requestId = randomUUID();
+      const response = await workspaceApp.request(`/api/app/operations/${operation}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-openkit-request-id': requestId,
+        },
+        body: JSON.stringify({ ...body, requestId }),
+      });
+      expect(response.ok, await response.clone().text()).toBe(true);
+      const { id } = (await response.json()) as { id: string };
+      expect(id).toEqual(expect.any(String));
+      return id;
+    };
+    const successorWorkspaceId = await createDisjoint('workspace.create', {
+      name: 'Disjoint successor workspace',
+    });
+    expect(successorWorkspaceId).not.toBe(DEMO_WORKSPACE_ID);
+    const successorThreadId = await createDisjoint('thread.create', {
+      workspaceId: successorWorkspaceId,
+      name: 'Successor after unproved cleanup',
+      visibility: 'workspace',
+    });
     const successorTurnId = testEntityId('tu', 'stock_unproved_cleanup_successor');
     const successorAttemptId = testEntityId('attempt', 'stock_unproved_cleanup_successor');
     const successorAgentSessionId = testEntityId('as', 'stock_unproved_cleanup_successor');
@@ -20290,7 +20324,7 @@ describe('createConfiguredTurnExecutor', () => {
       queueEntryId: `queue:${successorAttemptId}`,
       requestId: testEntityId('tu', 'stock_unproved_cleanup_successor_req').slice(3),
       requestedAgentId: manifest.id,
-      workspaceId: DEMO_WORKSPACE_ID,
+      workspaceId: successorWorkspaceId,
       threadId: successorThreadId,
       turnId: successorTurnId,
       text: 'Run on the freed slot.',
@@ -20445,6 +20479,33 @@ describe('createConfiguredTurnExecutor', () => {
     ).toMatchObject({ phase: 'closed', exclusionRefs: [] });
     expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
 
+    // On the one-slot stock NanoHost, the disjoint successor from (c) now occupies the slot as an
+    // incompatible idle Sandbox on Epoch 2. Returning to DEMO_WORKSPACE_ID retires that idle
+    // Sandbox through the stock lost-Delete -> fresh-Epoch -> storage.inspect path
+    // (H/epoch_coordinator.rs:3384-3397; H/persistent_volume.rs:1039-1091,1818-1839;
+    // apps/nanocore/src/runtime/turn-executor-factory.test.ts:5068-5128).
+    const evictDispatch = await runSchedulerDispatchLoop({
+      coreDb,
+      store,
+      turnExecutor: native.executor,
+      executionBackend: backend,
+      agentManifests: runtimeConfig.agentManifests,
+      gatewayConfig: runtimeConfig.gatewayConfig,
+      providerRegistry: runtimeConfig.providerRegistry,
+      workspaceConfigs: runtimeConfig.workspaceConfigs,
+      workspaceMcpServerCatalogs: runtimeConfig.workspaceMcpServerCatalogs,
+      maxDispatches: 1,
+      createAttemptId: () => testEntityId('attempt', 'stock_unproved_cleanup_evict_disjoint'),
+      createAgentSessionId: () => testEntityId('as', 'stock_unproved_cleanup_evict_disjoint'),
+    });
+    expect(evictDispatch).toMatchObject({
+      startedTurns: [],
+      terminalResult: { status: 'queued', reason: 'backend-busy' },
+    });
+    expect(stock.deletes.size).toBe(2);
+    await stock.renew();
+    await native.runtime.executionReconciler.runOnce();
+
     affected = await native.admitTurn(affectedEntry, {
       attemptId: affectedAttemptId,
       agentSessionId: affectedAgentSessionId,
@@ -20452,7 +20513,7 @@ describe('createConfiguredTurnExecutor', () => {
     });
     await affected.complete();
     expect(store.getTurnById(affectedTurnId).status).toBe('completed');
-    expect(stock.deletes.size).toBe(1);
+    expect(stock.deletes.size).toBe(2);
   });
 
   it.each([
