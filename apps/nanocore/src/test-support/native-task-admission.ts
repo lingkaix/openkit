@@ -845,6 +845,7 @@ export async function createNativeTaskAdmissionFixture(
         completion: turn.completion,
         launched: turn.launched,
         execution: turn.observed.promise,
+        reportFinal: turn.reportFinal,
         workerControlToken: turn.workerControlToken,
         launchContext: turn.context,
       };
