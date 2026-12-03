@@ -34,18 +34,20 @@ export async function openAdmittedTestNanoHost(coreDb: CoreDb) {
   return reopenAdmittedTestNanoHost(coreDb);
 }
 
-/** Enrolls a real Core-issued Host and returns its first credential only to the private fixture caller. */
+/** Enrolls a real Core-issued Host, using the supplied administrator when the fixture already has one. */
 export async function enrollAdmittedTestNanoHost(
   coreDb: CoreDb,
-  storage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>
+  storage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>,
+  existingAdministratorId?: string
 ) {
-  const administratorId = allocateEntityId('usr');
+  const administratorId = existingAdministratorId ?? allocateEntityId('usr');
   const now = Date.now();
   const expiresAt = new Date(now + 60_000).toISOString();
-  coreDb.sqlite
-    .prepare(`INSERT INTO users (id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at)
-      VALUES (?, 'Native Fixture Administrator', ?, false, NULL, ?, ?, 'human', NULL)`)
-    .run(administratorId, `${administratorId}@example.invalid`, now, now);
+  if (!existingAdministratorId)
+    coreDb.sqlite
+      .prepare(`INSERT INTO users (id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at)
+        VALUES (?, 'Native Fixture Administrator', ?, false, NULL, ?, ?, 'human', NULL)`)
+      .run(administratorId, `${administratorId}@example.invalid`, now, now);
   const admin = createOpenKitAccessTokenRecord(coreDb, {
     ownerUserId: administratorId,
     scope: 'server-admin',

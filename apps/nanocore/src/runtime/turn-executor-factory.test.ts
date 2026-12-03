@@ -1571,7 +1571,7 @@ async function admitFactoryStockConnection(
     }
   );
   if (!admitted.ok) throw new Error(`Stock transport admission: ${admitted.reason}`);
-  return admitted.connectionGeneration;
+  return admitted;
 }
 
 /** Models the stock Host's loss of Delete, renewed readiness, and exact retained Volume read. */
@@ -1599,54 +1599,66 @@ function createStockRetirementPeer(
   const lost = new Map<string, ReturnType<typeof readTarget>>();
   const isLostDelete = (error: unknown): boolean =>
     error === lostDelete || (error instanceof AggregateError && error.errors.some(isLostDelete));
+  /** Opens an authenticated Host connection and sends its first provider observation. */
+  async function connect(targetId: string) {
+    const coreDb = readCoreDb();
+    await live.get(targetId)?.close();
+    const authority = createNanoHostTransportSessionAuthority();
+    const receiver = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+    const epoch = testEntityId('hepoch', randomUUID());
+    const ready = Promise.withResolvers<number>();
+    const server = createHttp2Server((incoming, response) => {
+      const connection = readNanoHostPhysicalConnectionContext(incoming)!;
+      response.on('error', ready.reject);
+      void (async () => {
+        const { connectionGeneration, deploymentId } = await admitFactoryStockConnection(
+          coreDb, authority, connection, targetId
+        );
+        const body: Buffer[] = [];
+        for await (const chunk of incoming) body.push(chunk);
+        await receiver.readiness(connection, Buffer.concat(body),
+          admittedReadinessTarget({ targetId, deploymentId, coreDb }));
+        response.end();
+        ready.resolve(connectionGeneration);
+      })().catch(ready.reject);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Stock peer has no test address.');
+    const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+    const request = client.request({
+      ':method': 'POST', ':path': '/fixture/readiness', 'content-type': 'application/json',
+    });
+    request.resume();
+    // Stock sends only the live Epoch and provider facts after the provider health probe.
+    // H/main.rs:1444–1466; H/nanocore_session.rs:1589–1597,1946.
+    request.end(factoryProviderReadiness(epoch));
+    const closed = once(client, 'close');
+    request.on('error', ready.reject);
+    let closing: Promise<void> | undefined;
+    const close = () => closing ??= (async () => {
+      receiver.close();
+      client.destroy();
+      await closed;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    })();
+    onTestFinished(close);
+    const generation = await ready.promise;
+    const target = readTarget(targetId);
+    expect(target.connectionGeneration).toBe(generation);
+    live.set(targetId, { generation, close, isOpen: () => !client.closed && !client.destroyed });
+    return target;
+  }
   return {
+    connect,
     deletes,
     lostDelete,
     isLostDelete,
     /** Sends the authenticated readiness of a replacement, not a caller-written fence receipt. */
     async renew(targetId = 'target_local', original = lost.get(targetId) ?? readTarget(targetId)) {
-      const coreDb = readCoreDb();
-      await live.get(targetId)?.close();
-      const authority = createNanoHostTransportSessionAuthority();
-      const receiver = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
-      const epoch = testEntityId('hepoch', randomUUID());
-      const ready = Promise.withResolvers<number>();
-      const server = createHttp2Server((incoming, response) => {
-        const connection = readNanoHostPhysicalConnectionContext(incoming)!;
-        response.on('error', ready.reject);
-        void (async () => {
-          const generation = await admitFactoryStockConnection(coreDb, authority, connection, targetId);
-          // Stock sends its Epoch and provider facts only, after the provider monitor and probe are healthy.
-          // H/main.rs:1444–1466; H/nanocore_session.rs:1589–1597,1946.
-          await receiver.readiness(connection, factoryProviderReadiness(epoch),
-            admittedReadinessTarget({ ...original, coreDb }));
-          response.end();
-          ready.resolve(generation);
-        })().catch(ready.reject);
-      });
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      const address = server.address();
-      if (!address || typeof address === 'string') throw new Error('Stock peer has no test address.');
-      const client = connectHttp2(`http://127.0.0.1:${address.port}`);
-      const request = client.request({ ':path': '/fixture/readiness' });
-      request.resume();
-      request.end();
-      const closed = once(client, 'close');
-      request.on('error', ready.reject);
-      let closing: Promise<void> | undefined;
-      const close = () => closing ??= (async () => {
-        receiver.close();
-        client.destroy();
-        await closed;
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-      })();
-      onTestFinished(close);
-      const generation = await ready.promise;
-      const successor = readTarget(targetId);
-      expect(successor.connectionGeneration).toBe(generation);
+      const successor = await connect(targetId);
       verifyCoverage(original.physicalEpoch, successor);
-      live.set(targetId, { generation, close, isOpen: () => !client.closed && !client.destroyed });
       return successor;
     },
     /** Replaces only the peer answers, including after a controller reopen. */
@@ -3977,7 +3989,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   const authority = createNanoHostTransportSessionAuthority();
   let dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
   const enqueueCreate = dispatch.effect.bind(dispatch);
-  const { identityId: hostId } = await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb));
+  const { identityId: hostId } = await enrollAdmittedTestNanoHost(
+    coreDb, await openAdmittedTestNanoHost(coreDb), localUserId
+  );
   const coldLostDelete = scenario === 'cold lost Delete after a completed Turn' || scenario === 'cold lost Delete after a failed Turn';
   let target: Awaited<ReturnType<typeof recordTestNativeRuntimeTarget>>;
   const coldHostEffects: NanoHostSessionEffectRequest[] = [];
@@ -4028,11 +4042,11 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   async function reconnectPeer(physical: object, physicalEpoch: string) {
     await retirePeer(physical);
     const connection = await openPeer();
-    const generation = await admitFactoryStockConnection(coreDb, authority, connection, target.targetId);
+    const { connectionGeneration } = await admitFactoryStockConnection(coreDb, authority, connection, target.targetId);
     // H/main.rs:1444–1466; H/nanocore_session.rs:1589–1597,1946: live provider probe and Epoch.
     await dispatch.readiness(connection, factoryLoginProviderReadiness(physicalEpoch), admittedReadinessTarget({ ...target, coreDb }));
     const ready = readAdmittedTestNanoHost(coreDb, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, target.targetId));
-    if (ready?.connectionGeneration !== generation || !ready.ready || ready.physicalEpoch !== physicalEpoch)
+    if (ready?.connectionGeneration !== connectionGeneration || !ready.ready || ready.physicalEpoch !== physicalEpoch)
       throw new Error('Replacement readiness did not commit on its own connection.');
     return { ready: { ...ready, physicalEpoch }, connection };
   }
@@ -23705,7 +23719,7 @@ describe('createConfiguredTurnExecutor', () => {
       const preNamingRecorded = scenario === 'cross-thread-pre-naming-recorded';
       const ignored = scenario.startsWith('ignored-package');
       const historicalFirst = preNaming || ignored;
-      // The eviction case also needs its own live transport enrollment, not an aged template token.
+      // Eviction opens a live original Host and retains its unexpired transport enrollment.
       const reuseOrdinaryProof = ![
         'eviction',
         'handoff',
@@ -23758,8 +23772,18 @@ describe('createConfiguredTurnExecutor', () => {
         });
       let native!: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>>;
       let outside: FactoryOutside;
+      let stock: ReturnType<typeof createStockRetirementPeer> | null = null;
       if (reuseOrdinaryProof) {
         outside = seedFactoryOutside(requireOrdinaryProof().effects);
+      } else if (scenario === 'eviction') {
+        outside = seedFactoryOutside([]);
+        await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb), ownerUserId);
+        stock = createStockRetirementPeer(() => coreDb, outside.effects);
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          getNanoHostRuntimeTarget({ sqlite }, 'target_local')
+        )).toBeNull();
+        expect(await stock.connect('target_local')).toMatchObject({ connectionGeneration: 1, ready: true });
+        native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig }, outside);
       } else {
         await enrollFactoryRetirementHost(coreDb);
         native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
@@ -23801,9 +23825,8 @@ describe('createConfiguredTurnExecutor', () => {
         });
       /** Observes every actual command, keeping credentials only as scoped equality hashes. */
       const definiteDeletes = new Set<string>();
-      const stock = scenario === 'eviction' || expectHeldSlot ||
-        scenario === 'cross-thread-handoff' || scenario === 'same-thread-release-readback'
-        ? createStockRetirementPeer(() => coreDb, outside.effects) : null;
+      if (!stock && (expectHeldSlot || scenario === 'cross-thread-handoff' || scenario === 'same-thread-release-readback'))
+        stock = createStockRetirementPeer(() => coreDb, outside.effects);
       const inspectPriorVolume = preNamingRecorded || scenario === 'cross-thread-old-epoch-handoff' ||
         scenario === 'intact' || scenario === 'image-intact';
       const observe = () => {
