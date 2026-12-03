@@ -169,7 +169,14 @@ export class ExecutionReconciler {
         this.invalidated = false;
         let cursor: string | null = null;
         do {
-          const page = listExecutionCandidates(this.input.coreDb, cursor, nanoHost);
+          let page: ReturnType<typeof listExecutionCandidates>;
+          try {
+            page = listExecutionCandidates(this.input.coreDb, cursor, nanoHost);
+          } catch (error) {
+            if (errors.length === 0) throw error;
+            // A reread blocked by the transport transition does not erase a leaf outcome.
+            throw new AggregateError([...errors, error], 'Execution reconciliation failed.');
+          }
           for (const candidate of page.candidates) {
             if (this.stopped) break;
             try {
@@ -242,7 +249,12 @@ export class ExecutionReconciler {
     } catch (error) {
       failure = error;
     }
-    if (await this.inspectIdleCleanup(identity)) return;
+    try {
+      if (await this.inspectIdleCleanup(identity)) return;
+    } catch (error) {
+      if (!(error instanceof NanoHostCleanupFencePendingError) || failure === undefined)
+        throw error;
+    }
     throw failure ?? new NanoHostCleanupFencePendingError();
   }
 
@@ -256,7 +268,8 @@ export class ExecutionReconciler {
     const originalSession = nanoHost.readBackendSession({
       packageSnapshotId: identity.packageSnapshotId,
     });
-    const session = originalSession.state === 'ready' ? originalSession.value : null;
+    if (originalSession.state !== 'ready') throw new NanoHostCleanupFencePendingError();
+    const session = originalSession.value;
     if (
       !session ||
       !isDeepStrictEqual(identity, {

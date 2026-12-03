@@ -74,6 +74,7 @@ import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
 } from '../storage/control-store-worker-client.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { ControlWorkerStorageReleaseSchema } from '../storage/control-store-worker-protocol.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import {
@@ -263,6 +264,7 @@ import {
 } from './nanohost-runtime-target.js';
 import { matchesNanoHostPhysicalEpoch } from './nanohost-runtime-target-records.js';
 import {
+  NanoHostAcceptedDeleteOutcomeUnknown,
   NanoHostEffectNotEnqueuedError,
   type NanoHostEffectOperation,
   type NanoHostSessionDispatch,
@@ -3424,40 +3426,29 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           input.environmentPackage.scope.triggerActor
         );
         if (!responsibleUserId) throw new Error('Idle retirement lacks requester authority.');
-        try {
-          const released = await this.evictIncompatibleIdleSandbox(
+        const released = await this.evictIncompatibleIdleSandbox(
+          input.environmentPackage,
+          input.admissionAttemptId,
+          false,
+          this.workerStorageReplacementSelection(
             input.environmentPackage,
-            input.admissionAttemptId,
-            false,
-            this.workerStorageReplacementSelection(
-              input.environmentPackage,
-              input.workerStorageChoice,
-              responsibleUserId,
-              this.workerStorageAudienceAuthorizer(input.environmentPackage)
-            )
-          );
-          if (released && input.workerStorageChoice?.kind === 'selected')
-            return {
-              disposition: 'closed',
-              storageRevisionAdvance: {
-                attachmentGeneration: released.attachmentGeneration,
-                previousRevision: input.workerStorageChoice.expectedRevision,
-                revision: released.revision,
-                storageRef: released.storageRef,
-              },
-            };
-        } catch (error) {
-          // A settled local refusal permits one no-effect deferral; failed wider cleanup must terminate it.
-          if (widerRetirement) throw error;
-          // This retirement is owned exclusively by the old resident. The incoming Turn has no Session or backend effect yet.
-          if (
-            this.inspectIncompatibleIdleSandbox(input.environmentPackage) === 'capacity-saturated'
-          )
-            throw new WorkerGovernanceCapacityUnavailableError(
-              'Resident retirement awaits definite cleanup or predecessor Epoch fencing and fresh readiness.'
-            );
-          throw error;
-        }
+            input.workerStorageChoice,
+            responsibleUserId,
+            this.workerStorageAudienceAuthorizer(input.environmentPackage)
+          ),
+          undefined,
+          !widerRetirement
+        );
+        if (released && input.workerStorageChoice?.kind === 'selected')
+          return {
+            disposition: 'closed',
+            storageRevisionAdvance: {
+              attachmentGeneration: released.attachmentGeneration,
+              previousRevision: input.workerStorageChoice.expectedRevision,
+              revision: released.revision,
+              storageRef: released.storageRef,
+            },
+          };
       }
       return 'absent';
     }
@@ -6233,7 +6224,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     provedPredecessor?: {
       readonly resident: NanoHostIdleSandboxEviction;
       readonly predecessor: WorkerStorageReplacementPredecessor;
-    }
+    },
+    deferUnknownDelete = false
   ): Promise<WorkerStorageBinding | null> {
     const inspected = this.inspectIncompatibleIdleSandbox(environmentPackage, forceRetirement);
     if (
@@ -6497,6 +6489,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ? releasedBinding
         : null;
     } catch (error) {
+      if (
+        deferUnknownDelete &&
+        !cleanupProved &&
+        this.holdsContinuityOnUnknownDelete(
+          error,
+          eviction,
+          admissionAttemptId,
+          environmentPackage.scope
+        )
+      ) {
+        this.forgetSharedSandbox(eviction.sandboxCompatibilityKey);
+        throw new WorkerGovernanceCapacityUnavailableError(
+          'Resident retirement awaits definite cleanup or predecessor Epoch fencing and fresh readiness.'
+        );
+      }
       // A drain claim is reversible when no uncertain cleanup or failed Harness owns a fence.
       // The effect owner fences its exact target after dispatch; a pre-dispatch failure cannot.
       if (
@@ -6520,6 +6527,90 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.forgetSharedSandbox(eviction.sandboxCompatibilityKey);
       throw error;
     }
+  }
+
+  /** Defers only the no-effect successor of an exact, still unresolved accepted Delete. */
+  private holdsContinuityOnUnknownDelete(
+    error: unknown,
+    eviction: NanoHostIdleSandboxEviction,
+    admissionAttemptId: string,
+    scope: AgentEnvironmentPackagePreview['scope']
+  ): boolean {
+    const causes: unknown[] = error instanceof AggregateError ? error.errors : [error];
+    const pending = causes.filter((cause) => !(cause instanceof NanoHostCleanupFencePendingError));
+    const [unknown] = pending;
+    const resident = eviction.retirementOwner;
+    if (
+      pending.length !== 1 ||
+      !(unknown instanceof NanoHostAcceptedDeleteOutcomeUnknown) ||
+      !resident ||
+      resident.attemptId === admissionAttemptId ||
+      resident.originPhysicalEpoch !== eviction.originPhysicalEpoch ||
+      unknown.originPhysicalEpoch !== eviction.originPhysicalEpoch
+    )
+      return false;
+    const original = requireSchedulerExecutionAttempt(this.coreDb, resident.attemptId);
+    const request = createNanoHostEffectRequest(
+      resident,
+      resident.attemptId,
+      'sandbox.delete',
+      nanoHostCleanupEffectInput(resident, resident.attemptId)
+    );
+    if (
+      original.phase !== 'closed' ||
+      original.disposition !== 'accepted' ||
+      original.bindingRef !== resident.sandboxBindingRef ||
+      original.inputRef !== resident.packageSnapshotId ||
+      request.requestId !== unknown.requestId ||
+      !this.hasUnsubmittedRetirementClaim(admissionAttemptId, scope)
+    )
+      return false;
+    const journal = readExecutionJournalInvocation(this.coreDb, {
+      execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${unknown.requestId}` },
+      stepId: `effect:${unknown.requestId}`,
+    });
+    if (
+      (journal.state !== 'intent' && journal.state !== 'unknown') ||
+      journal.control.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
+      journal.control.attemptId !== original.attemptId ||
+      journal.control.operationId !== unknown.requestId ||
+      journal.control.outputRefs.length !== 0 ||
+      journal.carriage.operation !== 'sandbox.delete' ||
+      journal.carriage.requestId !== unknown.requestId ||
+      journal.carriage.bindingRef !== eviction.sandboxBindingRef ||
+      journal.control.target?.targetId !== resident.runtimeTargetId ||
+      journal.control.target.allocationRef !== eviction.sandboxBindingRef ||
+      !journal.control.physicalFenceRefs.includes(eviction.originPhysicalEpoch)
+    )
+      return false;
+
+    // Unavailable readback cannot prove release. A readable contradictory or released claim fails closed.
+    const owner = this.nanoHostOwner;
+    if (!owner) return false;
+    const placement =
+      owner.state === 'ready' &&
+      owner.value.read((sqlite) => {
+        try {
+          return getWorkerStoragePlacement({ sqlite }, eviction);
+        } catch {
+          // A bad claim is not an unavailable owner. Do not turn a lineage error into capacity.
+          return null;
+        }
+      });
+    if (
+      placement &&
+      placement.state === 'ready' &&
+      (placement.value?.originHostEpochId !== eviction.originPhysicalEpoch ||
+        placement.value.releaseProofRef !== null)
+    )
+      return false;
+    const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
+    return (
+      store.getTurnById(scope.turnId).status === 'pending' &&
+      !store
+        .listThreadAgentSessions(scope.workspaceId, scope.threadId)
+        .some((session) => session.id === scope.agentSessionId && session.status === 'busy')
+    );
   }
 
   /** Settles old commands as unknown and rejects waiters after fresh Epoch absence proof. */
@@ -11367,11 +11458,27 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           error.operation === operation &&
           error.requestId === request.requestId);
       if (!notEnqueued && cleanupTarget) {
-        await fenceNanoHostSandboxRuntime(this.harnessWriter(), {
-          sandboxBindingRef: cleanupTarget.sandboxBindingRef,
-          timestamp: new Date().toISOString(),
-        });
-        await this.fenceWorkerStorageForSandbox(cleanupTarget.sandboxBindingRef);
+        try {
+          await fenceNanoHostSandboxRuntime(this.harnessWriter(), {
+            sandboxBindingRef: cleanupTarget.sandboxBindingRef,
+            timestamp: new Date().toISOString(),
+          });
+          await this.fenceWorkerStorageForSandbox(cleanupTarget.sandboxBindingRef);
+        } catch (failure) {
+          // The accepted idle Delete already owns the Core hold. An unavailable Native post
+          // neither resolves it nor replaces the transport's exact unknown-outcome evidence.
+          if (
+            !workspaceScope &&
+            error instanceof NanoHostAcceptedDeleteOutcomeUnknown &&
+            error.requestId === request.requestId &&
+            error.originPhysicalEpoch === originPhysicalEpoch &&
+            failure instanceof ControlStoreWorkerError &&
+            failure.commit === 'not-committed' &&
+            (failure.code === 'busy' || failure.code === 'unavailable')
+          )
+            throw error;
+          throw failure;
+        }
       }
       // Only the dispatch owner's correlated pre-enqueue refusal proves this operation absent.
       // Earlier effects still require the ordinary cleanup fence; arbitrary failures stay unknown.

@@ -4063,7 +4063,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'equal-time readiness after current close', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'failed activation exit', 'interrupted Create exit', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery', 'unmarked fenced Epoch cold cleanup', 'cold lost Delete after a completed Turn', 'cold lost Delete after a failed Turn', 'golden W2 after same-Epoch Core reopen'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'equal-time readiness after current close', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'failed activation exit', 'interrupted Create exit', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery', 'unmarked fenced Epoch cold cleanup', 'cold lost Delete after a completed Turn', 'cold lost Delete after a failed Turn', 'golden W2 after same-Epoch Core reopen', 'golden W2 with unrelated observation 503', 'golden W2 with unrelated observation 409'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -4108,7 +4108,9 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     coreDb, await openAdmittedTestNanoHost(coreDb), localUserId
   );
   const coldLostDelete = scenario === 'cold lost Delete after a completed Turn' || scenario === 'cold lost Delete after a failed Turn';
-  const goldenW2 = scenario === 'golden W2 after same-Epoch Core reopen';
+  const observationStatus = scenario === 'golden W2 with unrelated observation 503' ? 503
+    : scenario === 'golden W2 with unrelated observation 409' ? 409 : undefined;
+  const goldenW2 = scenario === 'golden W2 after same-Epoch Core reopen' || observationStatus !== undefined;
   const restartsWithAuthenticatedTransport = [
     'fenced Epoch recovery',
     'twice-fenced Epoch recovery',
@@ -5107,10 +5109,16 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       const modeled = dispatch.effect.bind(dispatch);
       const deletes: string[] = [];
       const lostDelete = Promise.withResolvers<void>();
+      const observationFailure = observationStatus === undefined ? undefined : new OperationError(
+        observationStatus === 503 ? 'operation_storage_unavailable' : 'recovery_required',
+        'Unrelated Native observation failed before Delete delivery.', observationStatus
+      );
+      const refuseObservation = observationFailure && vi.fn(() => { throw observationFailure; });
       dispatch.effect = async (connection: object, carried?: NanoHostSessionEffectRequest) => {
         const effect = carried ?? (connection as NanoHostSessionEffectRequest);
         if (effect.kind !== 'sandbox.delete')
           return carried ? modeled(connection, carried) : modeled(effect);
+        if (refuseObservation) return refuseObservation();
         const client = sockets.get(physical);
         if (!client) throw new Error('W2 Delete needs a live Host connection.');
         const pending = enqueue(effect);
@@ -5157,6 +5165,20 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         (result) => ({ result, error: null }),
         (error: unknown) => ({ result: null, error })
       );
+      if (refuseObservation) {
+        await work;
+        expect(refuseObservation).toHaveBeenCalledOnce();
+        expect(store.getTurnById(entry.turnId)).toMatchObject({
+          status: 'failed', error: { code: 'worker_preparation_failed' },
+        });
+        expect(deletes).toHaveLength(0);
+        expect(providerCreates).toHaveLength(1);
+        expect(readFence(same.ready)).toBeNull();
+        expect(readOriginalRelease()).toMatchObject({
+          claim: { releaseProofRef: null }, participant: { releaseProofRef: null },
+        });
+        return;
+      }
       await Promise.race([
         lostDelete.promise,
         work.then(() => {
@@ -5192,7 +5214,11 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       expect(result).toMatchObject({ startedTurns: [], terminalResult: { status: 'queued', reason: 'backend-busy' } });
       expect(attemptActionOwners.listSchedulerAdmissionEntriesForWorkspace(coreDb, {
         workspaceId: workspaceB, statuses: ['queued'],
-      })).toContainEqual(expect.objectContaining({ turnId: entry.turnId }));
+      })).toContainEqual(expect.objectContaining({ queueEntryId: entry.queueEntryId, turnId: entry.turnId }));
+      expect(attempts.requireSchedulerExecutionAttempt(
+        coreDb, testEntityId('attempt', 'golden-w2-before-renewal')
+      )).toMatchObject({ phase: 'closed', disposition: 'not_accepted', operationId: null });
+      expect(readOriginalRelease().claim?.releaseProofRef).toBeNull();
       volumes!.get(placement.storageRef)!.attachment = null;
       if (poll.error) {
         // A 409 closes only the new connection; the same physical Epoch may reconnect again.
@@ -5875,10 +5901,13 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     }));
   } finally {
     admissions.mockRestore();
-    dispatch.close();
+    if (goldenW2) await native?.runtime.executionReconciler.stop();
+    if (!goldenW2) dispatch.close();
     try {
       await authority.closeAllPhysicalConnections();
     } finally {
+      // The Host close must finish before shutdown rejects result-only waiters and wakes their fences.
+      if (goldenW2) dispatch.close();
       for (const client of clients) client.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await native?.restore();

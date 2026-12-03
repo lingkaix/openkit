@@ -2074,10 +2074,20 @@ export function createNanoHostSessionDispatch(
             matchesCleanupTarget(original.cleanupTarget, pollingReadiness)
               ? original.consumeUnknown
               : undefined;
+          const outcome =
+            candidateOperation === 'sandbox.delete' &&
+            candidate.state === 'accepted' &&
+            candidate.originPhysicalEpoch !== undefined
+              ? new NanoHostAcceptedDeleteOutcomeUnknown(
+                  candidate.requestId,
+                  candidate.originPhysicalEpoch,
+                  unknown.message
+                )
+              : unknown;
           await pendingEffects.complete(
             candidateOperation,
             candidate,
-            { error: unknown },
+            { error: outcome },
             true,
             consumeUnknown
               ? async () => {
@@ -6072,6 +6082,17 @@ class NanoHostEffectTransportError extends Error {
     readonly pollFact?: PollDenialFact
   ) {
     super(message);
+  }
+}
+
+/** An accepted Delete lost its result on transport replacement, not on first-write refusal. */
+export class NanoHostAcceptedDeleteOutcomeUnknown extends NanoHostEffectTransportError {
+  constructor(
+    readonly requestId: string,
+    readonly originPhysicalEpoch: string,
+    message: string
+  ) {
+    super(409, message);
   }
 }
 
