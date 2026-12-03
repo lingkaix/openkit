@@ -66,6 +66,14 @@ export interface ThreadScreenProps {
   mode: 'chat' | 'task';
 }
 
+/** Focuses the one Composer text control owned by this Thread screen. */
+function focusComposerMessage(): void {
+  const textarea = document.querySelector<HTMLTextAreaElement>(
+    'textarea[name="message"], textarea'
+  );
+  textarea?.focus();
+}
+
 /**
  * Thread screen (WP-4) — boards 02/03 (chat) and 04 (task).
  *
@@ -679,6 +687,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       replace: historyModeForHref(location.pathname, href) === 'replace',
                     })
                   }
+                  onFollowUp={focusComposerMessage}
                   sheets={sheets}
                   updatesHost={updatesHost}
                   chromeHost={chromeHost}

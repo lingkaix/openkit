@@ -158,6 +158,8 @@ export interface ItemViewProps {
   pendingDecision?: 'granted' | 'denied' | 'withdraw';
   /** Stale or unknown state. The control stays visible and explains why it is off. */
   holdReason?: string;
+  /** Focus the existing Composer for a text follow-up to a saved output. */
+  onFollowUp?: () => void;
 }
 
 /** Properties for one protocol user-input request's bounded inline form. */
@@ -388,6 +390,7 @@ export function ItemView({
   emphasizePrimary,
   pendingDecision,
   holdReason,
+  onFollowUp,
 }: ItemViewProps) {
   const bodyRef = useDisplayedMessageBody(item.id);
   const withholdReceipt = (text: string) => outputExceedsInlineOutputCap(utf8ByteLength(text));
@@ -497,6 +500,7 @@ export function ItemView({
         <ArtifactReference
           key={`${item.owner.kind === 'workspace' ? item.owner.workspaceId : 'server'}:${item.id}`}
           item={item}
+          onFollowUp={onFollowUp}
         />
       );
 

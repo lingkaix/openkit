@@ -6,6 +6,7 @@ import { ApiCallError } from '@openkit/core-client';
 import type { Item } from '@openkit/protocol';
 import { Link } from 'react-router-dom';
 import {
+  ActionButton,
   Button,
   Dialog,
   DialogFooter,
@@ -22,31 +23,67 @@ import { useArtifactVersion } from './data';
 /** Recorded Artifact reference carried by a Thread Item. */
 type ArtifactReferenceItem = Extract<Item, { type: 'artifact-reference' }>;
 
+/** Exact retained-version address in the existing Artifact viewer. */
+function exactArtifactHref(
+  workspaceId: string,
+  artifactId: string,
+  artifactVersion: number
+): string {
+  const params = new URLSearchParams();
+  params.set('workspaceId', workspaceId);
+  params.set('artifact', artifactId);
+  params.set('version', String(artifactVersion));
+  return `/artifacts?${params.toString()}`;
+}
+
 /** Opens a Thread's exact Artifact reference from either the stream or its side index. */
-export function ArtifactReference({ item }: { item: ArtifactReferenceItem }) {
+export function ArtifactReference({
+  item,
+  onFollowUp,
+}: {
+  item: ArtifactReferenceItem;
+  /** Focus the owning Thread's existing Composer for a text follow-up. */
+  onFollowUp?: () => void;
+}) {
+  const itemWorkspaceId = item.owner.kind === 'workspace' ? item.owner.workspaceId : null;
   return (
     <ItemCard
       kind="neutral"
       title={item.title}
       meta={`Saved output · Version ${item.artifactVersion}`}
       actions={
-        <Modal
-          size="L"
-          trigger={
-            <Button size="sm" variant="secondary">
-              View content
-            </Button>
-          }
-        >
-          <Dialog title={item.title}>
-            <ArtifactContent item={item} />
-            <DialogFooter>
-              <Button slot="close" variant="secondary">
-                Close
+        <>
+          {itemWorkspaceId ? (
+            <Link
+              to={exactArtifactHref(itemWorkspaceId, item.artifactId, item.artifactVersion)}
+              className="inline-flex items-center text-sm font-bold text-accent underline"
+            >
+              Open version {item.artifactVersion}
+            </Link>
+          ) : null}
+          <Modal
+            size="L"
+            trigger={
+              <Button size="sm" variant="secondary">
+                View content
               </Button>
-            </DialogFooter>
-          </Dialog>
-        </Modal>
+            }
+          >
+            <Dialog title={item.title}>
+              <ArtifactContent item={item} />
+              <DialogFooter>
+                <Button slot="close" variant="secondary">
+                  Close
+                </Button>
+              </DialogFooter>
+            </Dialog>
+          </Modal>
+          {onFollowUp ? (
+            <ActionButton size="sm" isQuiet onPress={onFollowUp}>
+              Follow up
+            </ActionButton>
+          ) : null}
+        </>
       }
     >
       {item.summary ? (
@@ -96,11 +133,7 @@ function ArtifactContent({ item }: { item: ArtifactReferenceItem }) {
   }
   const artifact = exact.data.artifact;
   const { content } = artifact;
-  const openParams = new URLSearchParams();
-  openParams.set('workspaceId', itemWorkspaceId);
-  openParams.set('artifact', item.artifactId);
-  openParams.set('version', String(item.artifactVersion));
-  const openHref = `/artifacts?${openParams.toString()}`;
+  const openHref = exactArtifactHref(itemWorkspaceId, item.artifactId, item.artifactVersion);
   let review = null;
   if (artifact.kind === 'diff' && content.format === 'json') {
     try {
