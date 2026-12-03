@@ -34046,7 +34046,9 @@ describe('retired Workspace resident isolation', () => {
     const origin = placement.originHostEpochId;
     expect(target.physicalEpoch).toBe(origin);
     const stock = createStockRetirementPeer(() => coreDb, native.outside.effects);
-    stock.install(native.sessionDispatch);
+    // This row admits its own live successor. Leave inspection to that peer, not the helper's socket map.
+    installFactoryVolumeInspection(() => coreDb, native);
+    stock.install(native.sessionDispatch, true);
     const firstEffect = native.effects.length;
     const post = NativeWorker.prototype.postMessage;
     const posted = vi.spyOn(NativeWorker.prototype, 'postMessage');
@@ -34061,6 +34063,19 @@ describe('retired Workspace resident isolation', () => {
           expect(replacement?.closed).toBe(false);
           expect(replacement?.destroyed).toBe(false);
           if (cut === 'no-detachment') throw new Error('Outside peer has no detached observation.');
+          const consumeResult = request.consumeResult;
+          if (consumeResult) {
+            // apps/nanohost/src/persistent_volume.rs:1039–1091,1818–1839: an available reply includes readable capacity.
+            const inspection: NanoHostSessionEffectRequest = {
+              ...request,
+              consumeResult: (result, connection) =>
+                consumeResult(
+                  { ...result, capacity: { availableBytes: 65_536, totalBytes: 131_072 } },
+                  connection
+                ),
+            };
+            return carried ? stockEffect(first, inspection) : stockEffect(inspection);
+          }
         }
         if (request.kind === 'sandbox.create') {
           expect(readPlacement().releaseProofRef).toEqual(expect.any(String));
