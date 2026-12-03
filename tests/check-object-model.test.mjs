@@ -95,3 +95,12 @@ test('rejects a broken citation fixture without printing counts as success', () 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /exceeds scripts\/check-object-model\.mjs length/);
 });
+
+test('rejects a malformed writer citation without printing counts', () => {
+  const broken = fixture();
+  broken.objects[0].facts[0].writers[0].citation = { path: 'missing-writer.ts' };
+  const result = runChecker(broken);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /must include path, lineStart, and lineEnd/);
+  assert.equal(result.stdout, '');
+});

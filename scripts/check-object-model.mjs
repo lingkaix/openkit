@@ -21,49 +21,41 @@ function validateString(value, label) {
   if (typeof value !== 'string' || value.length === 0) fail(`${label} must be a non-empty string`);
 }
 
-function validateCitation(value, label, seen = new WeakSet()) {
+function validateCitation(value, label) {
   if (!isObject(value)) {
     fail(`${label} must be an object`);
     return;
   }
-  if (seen.has(value)) return;
-  seen.add(value);
   if (
-    typeof value.path === 'string' &&
-    Number.isInteger(value.lineStart) &&
-    Number.isInteger(value.lineEnd)
+    typeof value.path !== 'string' ||
+    value.path.length === 0 ||
+    !Number.isInteger(value.lineStart) ||
+    !Number.isInteger(value.lineEnd)
   ) {
-    const { path: citedPath, lineStart, lineEnd } = value;
-    if (lineStart < 1 || lineEnd < lineStart) {
-      fail(`${label}: invalid line range ${lineStart}-${lineEnd} in ${citedPath}`);
-      return;
-    }
-    if (path.isAbsolute(citedPath)) {
-      fail(`${label}: citation path must be repository-relative: ${citedPath}`);
-      return;
-    }
-    const absolute = path.resolve(repoRoot, citedPath);
-    if (!absolute.startsWith(repoRoot + path.sep)) {
-      fail(`${label}: citation path escapes the repository: ${citedPath}`);
-      return;
-    }
-    if (!fs.existsSync(absolute)) {
-      fail(`${label}: cited path does not exist: ${citedPath}`);
-      return;
-    }
-    const lineCount = fs.readFileSync(absolute, 'utf8').split('\n').length;
-    if (lineEnd > lineCount) {
-      fail(`${label}: line range ${lineStart}-${lineEnd} exceeds ${citedPath} length ${lineCount}`);
-    }
+    fail(`${label} must include path, lineStart, and lineEnd`);
     return;
   }
-  for (const [key, nested] of Object.entries(value)) {
-    if (isObject(nested)) validateCitation(nested, `${label}.${key}`, seen);
-    else if (Array.isArray(nested)) {
-      nested.forEach((item, index) => {
-        if (isObject(item)) validateCitation(item, `${label}.${key}[${index}]`, seen);
-      });
-    }
+  const { path: citedPath, lineStart, lineEnd } = value;
+  if (lineStart < 1 || lineEnd < lineStart) {
+    fail(`${label}: invalid line range ${lineStart}-${lineEnd} in ${citedPath}`);
+    return;
+  }
+  if (path.isAbsolute(citedPath)) {
+    fail(`${label}: citation path must be repository-relative: ${citedPath}`);
+    return;
+  }
+  const absolute = path.resolve(repoRoot, citedPath);
+  if (!absolute.startsWith(repoRoot + path.sep)) {
+    fail(`${label}: citation path escapes the repository: ${citedPath}`);
+    return;
+  }
+  if (!fs.existsSync(absolute)) {
+    fail(`${label}: cited path does not exist: ${citedPath}`);
+    return;
+  }
+  const lineCount = fs.readFileSync(absolute, 'utf8').split('\n').length;
+  if (lineEnd > lineCount) {
+    fail(`${label}: line range ${lineStart}-${lineEnd} exceeds ${citedPath} length ${lineCount}`);
   }
 }
 

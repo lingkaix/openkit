@@ -11,7 +11,7 @@ The JSON uses fact granularity rather than one entry for every scalar column. A 
 
 State machines are recorded in the vocabulary used by the implementation. Some objects use one enum, while others use orthogonal lifecycle, health, drain, cleanup, operation, readiness, or proof fields; those entries use composite state names. If a declared state or transition has no found writer, the JSON says so rather than inventing one. Holds name the waiting condition and the public exit operation where one was found. `exit: null` means no ordinary exit was found in current production evidence; it does not mean the hold is acceptable.
 
-The current ratchet counts are `factsWithMultipleWriters: 27` and `holdsWithoutExit: 6`. These counts are diagnostics only. The checker exits nonzero only for malformed JSON, malformed citations, missing files, or line ranges outside the cited files.
+The current ratchet counts are `factsWithMultipleWriters: 29` and `holdsWithoutExit: 5`. These counts are diagnostics only. The checker exits nonzero only for malformed JSON, malformed citations, missing files, or line ranges outside the cited files.
 
 ## Boundaries
 

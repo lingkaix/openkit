@@ -1128,6 +1128,15 @@
                 "lineStart": 572,
                 "lineEnd": 596
               }
+            },
+            {
+              "module": "M3",
+              "operation": "portable staging insert",
+              "citation": {
+                "path": "apps/nanocore/src/lib/store.ts",
+                "lineStart": 1931,
+                "lineEnd": 1944
+              }
             }
           ],
           "citations": [
@@ -1788,11 +1797,20 @@
           "writers": [
             {
               "module": "M7",
-              "operation": "begin or settle epoch retirement fence",
+              "operation": "begin epoch retirement and initialize the fence",
               "citation": {
                 "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
-                "lineStart": 364,
-                "lineEnd": 387
+                "lineStart": 362,
+                "lineEnd": 374
+              }
+            },
+            {
+              "module": "M7",
+              "operation": "compare-and-set the fence for staging and settlement",
+              "citation": {
+                "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
+                "lineStart": 385,
+                "lineEnd": 393
               }
             }
           ],
@@ -3801,7 +3819,7 @@
               "lineStart": 450,
               "lineEnd": 495
             },
-            "note": "production writes issuance target; imported-history is a retained vocabulary value"
+            "note": "production writes issuance target; imported-history is a retained vocabulary value and never regains live issuance"
           },
           {
             "from": "active",
@@ -3811,7 +3829,7 @@
               "lineStart": 518,
               "lineEnd": 518
             },
-            "note": "the reference-level bulk revocation path also writes revoked"
+            "note": "revoked is terminal; a non-active grant receives a definite refusal, and the reference-level bulk path also writes revoked"
           },
           {
             "from": "active",
@@ -3821,23 +3839,11 @@
               "lineStart": 1281,
               "lineEnd": 1286
             },
-            "note": "expired is evaluated dynamically against expiresAt; no durable status writer was found"
+            "note": "expired is terminal and is evaluated dynamically against expiresAt; no durable status writer was found, and use of an expired grant receives a definite refusal"
           }
         ]
       },
-      "holds": [
-        {
-          "id": "unusable-grant-terminal-refusal",
-          "state": "revoked, expired, or issuance imported-history",
-          "exit": null,
-          "evidence": {
-            "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
-            "lineStart": 18,
-            "lineEnd": 22
-          },
-          "note": "revocation and expiry are terminal for the grant, and imported-history never regains live issuance; a caller must create a distinct target grant"
-        }
-      ],
+      "holds": [],
       "links": [
         {
           "to": "control_agent_sessions",
