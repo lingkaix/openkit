@@ -9006,10 +9006,19 @@ describe('createConfiguredTurnExecutor', () => {
         await enrollAdmittedTestNanoHost(coreDb, await openAdmittedTestNanoHost(coreDb), ownerUserId);
         exactNative = await createNativeTaskAdmissionFixture(coreDb, store, {
           hostReportsReadiness: true,
+          // Stock fresh Codex session.open and first turn.start reply pending/null before supply
+          // bind creates the thread: packages/worker-shim/src/adapters/codex.ts:466-467,654-677,758-815,1313-1346;
+          // packages/worker-shim/src/harness.ts:493-516,763-767,906-933.
+          freshCodexStart: true,
           readRuntimeConfig: () => configuration,
           vaultBackend: () => exactVault.backend(),
           policyInterception: () => new PolicyInterception(),
+          // Stock failed Codex session.inspect after unexpected child exit (childState: 'absent',
+          // cleanupState: 'clean', nativeHandleState: 'unknown', nativeHandleDigest: null):
+          // packages/worker-shim/src/harness.ts:506-509,540-560,725,913-920;
+          // packages/worker-shim/src/adapters/codex.ts:620-632,654-657.
           requireTerminalSessionClose: () => true,
+          terminalInspectHandleState: 'unknown',
         });
         const exactStock = createStockRetirementPeer(() => coreDb, exactNative.outside.effects);
         await exactStock.connect('target_local');
@@ -9154,6 +9163,9 @@ describe('createConfiguredTurnExecutor', () => {
         } finally {
           wsDb.sqlite.close();
         }
+        // Stock session.close refusal when Codex child exited without a proved flush boundary:
+        // packages/worker-shim/src/harness.ts:863-877;
+        // packages/worker-shim/src/adapters/codex.ts:688-705,733-755.
         exactNative.peerFaults.closeRefusal = 'cleanup_required';
         await expect(active.complete()).rejects.toThrow();
         expect(exactStock.deletes.size).toBe(1);

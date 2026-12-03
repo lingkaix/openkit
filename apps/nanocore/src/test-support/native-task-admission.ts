@@ -77,6 +77,13 @@ export async function createNativeTaskAdmissionFixture(
     /** Overrides `session.inspect` `childState` for rows modeling a live resident proof. */
     terminalInspectChildState?: 'absent' | 'running';
     /**
+     * Overrides `session.inspect` handle state for rows modeling an exited Codex child
+     * (`childState: 'absent'`, `state: 'failed'` -> `nativeHandleState: 'unknown', nativeHandleDigest: null`,
+     * packages/worker-shim/src/harness.ts:506-509,540-560,725,913-920;
+     * packages/worker-shim/src/adapters/codex.ts:620-632,654-657).
+     */
+    terminalInspectHandleState?: 'ready' | 'unknown';
+    /**
      * Models a fresh Codex session where `session.open` and the first `turn.start` reply
      * `nativeHandleState: 'pending'` with `nativeHandleDigest: null` before supply bind creates
      * the native thread (packages/worker-shim/src/adapters/codex.ts:466-467,654-677,758-815,1313-1346;
@@ -339,8 +346,9 @@ export async function createNativeTaskAdmissionFixture(
               }
             : {}),
         };
-      // Stock reply: apps/nanohost/src/main.rs:1047-1053, workspace_collect.rs:990-996;
-      // guard: epoch_coordinator.rs:3947-3954 (live ready Sandbox in current Epoch).
+      // Stock replies: baseline apps/nanohost/src/main.rs:1047-1053, workspace_collect.rs:990-996;
+      // non-baseline no_new_head workspace_collect.rs:1024-1037;
+      // guard: resolve_collection at epoch_coordinator.rs:2777-2789 (called from workspace_collect.rs:491).
       if (request.kind === 'workspace.collect')
         return request.input.mode === 'baseline'
           ? {
@@ -678,11 +686,13 @@ export async function createNativeTaskAdmissionFixture(
                 {
                   // Stock reply: packages/worker-shim/src/harness.ts:540-560,906-933;
                   // Codex guard: packages/worker-shim/src/adapters/codex.ts:620-632,654-677
-                  // (ready requires a live running child; callers pass terminalInspectChildState: 'running').
+                  // (ready requires a live running child; exited child reports absent/unknown/null).
                   state: options.requireTerminalSessionClose?.() ? 'failed' : 'open',
                   childState: options.terminalInspectChildState ?? 'absent',
                   cleanupState: 'clean',
-                  ...ready,
+                  ...(options.terminalInspectHandleState === 'unknown'
+                    ? { nativeHandleState: 'unknown', nativeHandleDigest: null }
+                    : ready),
                 },
               ],
               'session.close': [
