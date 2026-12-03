@@ -735,6 +735,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                 ) : (
                   <SendFailure
                     error={submission.error}
+                    threadVisibility={thread.data?.visibility}
                     requestId={submission.variables?.draft.requestId}
                     onRetry={() => {
                       const draft = submission.variables?.draft;

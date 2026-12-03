@@ -758,6 +758,40 @@ describe('conversation failure identity', () => {
     ).not.toBeInTheDocument();
     expect(document.body).not.toHaveTextContent('Private');
   });
+
+  it('names the administrator route when Policy refuses a private reply', async () => {
+    const user = userEvent.setup();
+    const submitConversation = vi.fn().mockRejectedValue(
+      new ApiCallError(403, 'Conversation context permission is unavailable.', {
+        code: 'context_permission_denied',
+      })
+    );
+    renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      makeClient(
+        {
+          'thread.read': vi.fn().mockResolvedValue({
+            ...THREAD,
+            entryPath: 'conversation',
+            visibility: 'private',
+            privateOwnerUserId: 'usr_00000000-0000-7609-aed5-db4b5c95e76c',
+          }),
+        },
+        { 'conversation.submit': submitConversation }
+      )
+    );
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'First private reply');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(
+      await screen.findByText(
+        "OpenKit can't reply in this private conversation because the owner-direct context preset is unavailable. An administrator can review and apply Policy in Settings → Administration."
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Couldn't send that message. Try again.")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('Conversation context permission is unavailable.')
+    ).not.toBeInTheDocument();
+  });
 });
 
 describe('chat starter (board 01)', () => {
