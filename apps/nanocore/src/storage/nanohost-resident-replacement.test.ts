@@ -10,6 +10,7 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import {
+  currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
@@ -20,10 +21,14 @@ import {
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
+import {
+  admitTestNativeEnvironmentForRoot,
+  recordTestNativeRuntimeTarget,
+} from '../test-support/native-environment.js';
 import {
   createNativeCommandTurn,
   createNativeTaskAdmissionFixture,
+  modelNativeTaskVolumeInspection,
 } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -44,6 +49,7 @@ async function assertJoinsOrdinarySameThreadResident(
   const root = mkdtempSync(join(tmpdir(), 'resident-replacement-'));
   const coreDb = openCoreDb(root);
   let native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>> | undefined;
+  let restoreVolumePeer: (() => void) | undefined;
   try {
     applyMigrations(coreDb);
     const userId = ensureLocalUser(coreDb);
@@ -62,6 +68,22 @@ async function assertJoinsOrdinarySameThreadResident(
     const threadId = DEMO_THREAD_ID;
     const store = await createDemoStore({ dataRoot: root, knowledge: [] });
     await shutdownControlStoreWorkerClient();
+    const identityId = testEntityId('host', 'resident-replacement');
+    const target = await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId });
+    const owner = currentAdmittedTestNanoHostOwner(coreDb);
+    if (!owner) throw new Error('Replacement fixture requires the admitted NanoHost writer.');
+    await owner.enrollTransport({
+      kind: 'enroll',
+      actor: { kind: 'local', userId },
+      record: {
+        tokenId: testEntityId('nhtok', 'resident-replacement'),
+        tokenHash: `sha256:${'e'.repeat(64)}`,
+        ownerNanoHostIdentityId: identityId,
+        deploymentId: target.deploymentId,
+        responsibleServerAdminActorId: userId,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+    });
     recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
     const configuration = createInMemoryRuntimeConfigSnapshot({
       ...loadRuntimeConfig(root),
@@ -79,6 +101,12 @@ async function assertJoinsOrdinarySameThreadResident(
     native = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () => configuration,
     });
+    const inspect = modelNativeTaskVolumeInspection(
+      native.sessionDispatch,
+      target.connectionGeneration
+    );
+    const volumePeer = vi.spyOn(native.sessionDispatch, 'effect').mockImplementation(inspect);
+    restoreVolumePeer = () => volumePeer.mockRestore();
 
     const publish = async (label: string, agentId: string) => {
       const text = `Ordinary ${label} Turn in the same Thread.`;
@@ -251,6 +279,7 @@ async function assertJoinsOrdinarySameThreadResident(
       commandSpy.mockRestore();
     }
   } finally {
+    restoreVolumePeer?.();
     await native?.restore();
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
@@ -263,15 +292,9 @@ it.each([
   'claim mismatch',
   'binding mismatch',
   'attachment generation changed',
+  'switch agent',
+  'unknown close',
 ] as const)(
-  'joins ordinary same-Thread admission to the original resident: %s',
-  assertJoinsOrdinarySameThreadResident
-);
-
-// CARRIED(t-release-min): held Work Slot release
-it
-  .skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')
-  .each(['switch agent', 'unknown close'] as const)(
   'joins ordinary same-Thread admission to the original resident: %s',
   assertJoinsOrdinarySameThreadResident
 );

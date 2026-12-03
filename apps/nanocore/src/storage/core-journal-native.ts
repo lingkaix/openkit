@@ -35,6 +35,8 @@ import {
   isSandboxReleaseRefusalFenced,
   localCoreJournalIntent,
   readCoreHarnessConsumption,
+  readCorePlacementRetirement,
+  readExactEffectReceiptConsumption,
   readSandboxReleaseRefusalFence,
   readSandboxReleaseRefusalOrder,
   sandboxReleaseRefusalExecutionId,
@@ -75,6 +77,8 @@ import {
   releaseKernelExecutionScopesInDb,
   schedulerPreparationClockAllowsOperation,
   settleExecutionJournalStep,
+  type VerifiedCorePlacementClosure,
+  verifiedCorePlacementClosure,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
@@ -100,6 +104,11 @@ import {
   readOriginalNanoHostPlacementForAttempt,
 } from '../runtime/nanohost-harness-records.js';
 import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
+import {
+  createNanoHostPlacementRetirementReceipt,
+  encodeNanoHostPlacementRetirementRef,
+  requireNanoHostPlacementRetirementReceipt,
+} from '../runtime/nanohost-placement-retirement.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   listWorkspaceRuntimeEvidence,
@@ -128,7 +137,6 @@ import {
   getHeldWorkerStorageParticipant,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
-  getWorkerStoragePlacement,
   hasOtherHeldWorkerStorageParticipants,
   releaseWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
@@ -138,7 +146,10 @@ import {
   requireSchedulerAdmissionEntry,
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
-import { readNanoHostEpochFenceRecord } from './command-request-records.js';
+import {
+  hasSettledNanoHostEpochFenceBefore,
+  readNanoHostEpochFenceRecord,
+} from './command-request-records.js';
 import type {
   ExecutionGrant,
   ExecutionHandoff,
@@ -186,6 +197,7 @@ import {
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostPreparationOccurrence,
   readNanoHostRecoveryLease,
+  readUnactivatedNanoHostCreate,
   verifyNanoHostPreparationCleanupPlacement,
   verifyNanoHostTerminalDrainAndRevocation,
 } from './nanohost-recovery-native.js';
@@ -3130,7 +3142,7 @@ function readCoreNanoHostUnsubmittedRelease(
   const cleanup = retained?.proof?.occurrence;
   const decision = retained?.proof?.readyBindingProof
     ? 'binding-cleaned'
-    : (retained?.proof?.imageDecision ?? (cleanup ? 'sandbox-cleaned' : undefined));
+    : (retained?.proof?.imageDecision ?? (receipt ? 'sandbox-cleaned' : undefined));
   if (
     !session ||
     !receipt ||
@@ -3195,28 +3207,33 @@ function readCoreNanoHostUnsubmittedRelease(
     )
       return null;
   } else if (decision === 'sandbox-cleaned') {
-    // The cleanup ACK is keyed to the original create and target, before the Workspace release.
+    const original = readNanoHostPreparationOccurrence(
+      workspace,
+      native,
+      pkg.snapshot,
+      attempt,
+      session,
+      target,
+      retained,
+      () => hasAppliedOriginalEpochFence(db, native, target, session.originPhysicalEpoch),
+      committedRelease ? 'committed-release' : 'current'
+    );
+    // Only an unactivated Create can finish from an applied fence with no dispatch claim.
+    const unactivated = typeof original === 'object' && original.original.state !== 'intent';
+    const originalCleanup = cleanup
+      ? (original === 'sandbox-create' || unactivated) &&
+        cleanup.targetId === target.targetId &&
+        cleanup.identityId === target.identityId &&
+        cleanup.deploymentId === target.deploymentId &&
+        cleanup.physicalEpoch === session.originPhysicalEpoch &&
+        (receipt.physicalEpoch === cleanup.physicalEpoch
+          ? receipt.connectionGeneration === cleanup.connectionGeneration
+          : receipt.connectionGeneration > cleanup.connectionGeneration)
+      : unactivated && receipt.physicalEpoch !== session.originPhysicalEpoch;
     if (
-      !cleanup ||
-      cleanup.targetId !== target.targetId ||
-      cleanup.identityId !== target.identityId ||
-      cleanup.deploymentId !== target.deploymentId ||
-      cleanup.physicalEpoch !== session.originPhysicalEpoch ||
-      (receipt.physicalEpoch === cleanup.physicalEpoch
-        ? receipt.connectionGeneration !== cleanup.connectionGeneration
-        : receipt.connectionGeneration <= cleanup.connectionGeneration) ||
+      !originalCleanup ||
       (target.connectionGeneration === receipt.connectionGeneration &&
         target.physicalEpoch !== receipt.physicalEpoch) ||
-      readNanoHostPreparationOccurrence(
-        workspace,
-        native,
-        pkg.snapshot,
-        attempt,
-        session,
-        target,
-        retained,
-        committedRelease ? 'committed-release' : 'current'
-      ) !== 'sandbox-create' ||
       !listWorkspaceRuntimeEvidence(workspace, attempt.workspaceId).some(
         (evidence) =>
           evidence.id === workerBackendTeardownEvidenceId(session.packageSnapshotId) &&
@@ -4120,11 +4137,17 @@ function appendContainmentEvidenceHandoff(
 }
 
 type IdleCleanupIntent = Extract<ControlCoreJournalInput, { kind: 'idle-intent' }>;
+type IdleCleanupLineage = Pick<
+  IdleCleanupIntent,
+  'attemptId' | 'identity' | 'originPhysicalEpoch' | 'sandboxBindingRef'
+> & {
+  readonly package: Pick<IdleCleanupIntent['package'], 'triggerActor'>;
+};
 
 /** Finds the sole original retirement effect, not its linked consumption or the latest result. */
 function readOriginalIdleCleanup(
   db: CoreDb,
-  input: IdleCleanupIntent,
+  input: IdleCleanupLineage,
   operation: 'bridge.close' | 'sandbox.delete'
 ) {
   const rows = db.sqlite
@@ -4198,16 +4221,158 @@ function requireIdleDeletePredecessor(
   ];
 }
 
-/** Reserves the original closed resident's physical scope against one pinned Native snapshot. */
+/** Joins current fresh readiness to the applied fence for the exact original Epoch. */
+export function hasAppliedOriginalEpochFence(
+  core: CoreDb,
+  native: CoreDb['sqlite'],
+  target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>,
+  originalEpoch: string
+): boolean {
+  const fence = readProvedNanoHostPredecessorEpoch(native, target.targetId);
+  const receipt = fence && readNanoHostEpochFenceRecord(core, fence.receipt.intent.requestId);
+  if (
+    !fence ||
+    fence.successor.identityId !== target.identityId ||
+    fence.successor.deploymentId !== target.deploymentId ||
+    fence.successor.connectionGeneration !== target.connectionGeneration ||
+    fence.successor.physicalEpoch !== target.physicalEpoch ||
+    receipt?.state !== 'settled' ||
+    !isDeepStrictEqual(receipt.receipt, fence.receipt)
+  )
+    return false;
+  if (fence.predecessor.physicalEpoch === originalEpoch) return true;
+  // Native cannot replace a retiring generation until it applies that generation's exact Core
+  // receipt. Keep the original fence readable in Core; the latest Native proof pins readiness.
+  return hasSettledNanoHostEpochFenceBefore(core, {
+    deploymentId: target.deploymentId,
+    runtimeTargetId: target.targetId,
+    physicalEpoch: originalEpoch,
+    generation: Number(fence.predecessor.generation),
+  });
+}
+
+/** Qualifies covering Host absence for one v1-marked placement; it does not prove Volume detachment. */
+export function requireCorePlacementWriterAbsence(
+  core: CoreDb,
+  native: { readonly sqlite: CoreDb['sqlite'] },
+  attemptId: string,
+  sandboxBindingRef: string
+) {
+  const session = getWorkerBackendSession(native, attemptId);
+  const original = session && readOriginalNanoHostPlacementForAttempt(native, session, 'held');
+  const target = session && getNanoHostRuntimeTarget(native, session.runtimeTargetId);
+  if (
+    !session ||
+    !original ||
+    original.sandboxBindingRef !== sandboxBindingRef ||
+    !target?.ready ||
+    !target.freshEmpty ||
+    !target.predecessorFenced ||
+    target.deploymentId !== session.deploymentId ||
+    !target.physicalEpoch ||
+    !isEntityId('host', target.identityId)
+  )
+    throw new CoreJournalRefusal('Placement writer absence has no admitted original Host.');
+  const { placement } = original;
+  const closure = readCorePlacementRetirement(core, sandboxBindingRef, placement.sandboxRuntimeId);
+  const operation = closure?.carriage.operation;
+  if (
+    !closure ||
+    (operation !== 'sandbox.delete' && operation !== 'bridge.close') ||
+    !closure.control.authorityRefs.includes(target.identityId) ||
+    !closure.control.physicalFenceRefs.includes(placement.originHostEpochId)
+  )
+    throw new CoreJournalRefusal('Placement writer absence requires exact permanent closure.');
+  requireNanoHostPlacementRetirementReceipt(closure.carriage.placementRetirement, {
+    placement,
+    operation,
+    requestId: closure.carriage.requestId,
+    hostId: target.identityId,
+    deploymentId: target.deploymentId,
+  });
+  const proofRef = encodeNanoHostPlacementRetirementRef(closure.ref);
+  if (target.physicalEpoch !== placement.originHostEpochId) {
+    if (!hasAppliedOriginalEpochFence(core, native.sqlite, target, placement.originHostEpochId))
+      throw new CoreJournalRefusal('Placement writer absence has no applied original Epoch fence.');
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    const unactivated =
+      placement.providerNativeId === null &&
+      attempt.phase === 'closed' &&
+      session.state === 'cleaned' &&
+      readUnactivatedNanoHostCreate(native.sqlite, attempt, session);
+    return {
+      original,
+      target,
+      proofRef,
+      absence: unactivated ? ('unactivated-epoch' as const) : ('epoch' as const),
+    };
+  }
+  const admission = requireSchedulerExecutionAttemptAdmissionContext(core, attemptId);
+  const deleteStep = readOriginalIdleCleanup(
+    core,
+    {
+      attemptId,
+      identity: { ...session, backendKind: 'openshell' },
+      originPhysicalEpoch: placement.originHostEpochId,
+      sandboxBindingRef,
+      package: { triggerActor: admission.triggerActor },
+    },
+    'sandbox.delete'
+  );
+  const deleteId = createNanoHostEffectRequest(
+    session,
+    attemptId,
+    'sandbox.delete',
+    nanoHostCleanupEffectInput(session, attemptId)
+  ).requestId;
+  if (
+    !deleteStep ||
+    deleteStep.root.phase !== 'closed' ||
+    deleteStep.invocation.state !== 'completed' ||
+    deleteStep.invocation.carriage.requestId !== deleteId ||
+    !placement.providerNativeId ||
+    ![
+      target.identityId,
+      placement.sandboxRuntimeId,
+      placement.storageRef,
+      placement.createOperationId,
+    ].every((ref) => deleteStep.invocation.control.authorityRefs.includes(ref)) ||
+    (operation === 'sandbox.delete'
+      ? !isDeepStrictEqual(closure.ref, deleteStep.ref)
+      : ![
+          closure.ref.execution.executionId,
+          closure.ref.stepId,
+          closure.control.invocationId,
+        ].every((ref) => deleteStep.invocation.control.authorityRefs.includes(ref))) ||
+    readExactEffectReceiptConsumption(
+      deleteStep.invocation,
+      readExecutionJournalLinkedInspections(core, deleteStep.ref)
+    ) !== commandInputHash({ sandboxId: placement.providerAddress, state: 'deleted' })
+  )
+    throw new CoreJournalRefusal(
+      'Placement writer absence requires the exact consumed physical Delete.'
+    );
+  return { original, target, proofRef, absence: 'delete' as const };
+}
+
+/** A committed release fence ends the attempt's ability to act before its bookkeeping closes. */
+function hasRetirementAttemptFence(attempt: SchedulerExecutionAttemptRecord): boolean {
+  return !!attempt.fenceRef && (attempt.phase === 'closing' || attempt.phase === 'closed');
+}
+
+/** Reserves the original fenced resident's physical scope against one pinned Native snapshot. */
 export function reserveCoreIdleCleanupInDb(
   db: CoreDb,
   input: IdleCleanupIntent,
-  native: CoreDb['sqlite'] | undefined
+  native: CoreDb['sqlite'] | undefined,
+  workspace?: WorkspaceDb
 ): string {
   if (!db.sqlite.inTransaction || db.sqlite.readonly || !native?.readonly || !native.inTransaction)
     throw new CoreJournalRefusal('Idle cleanup requires an original Core scope reservation.');
 
   const intent = decodeExecutionJournalIntent(input.intentJson);
+  if (intent.carriage.placementRetirement !== undefined)
+    throw new Error('Placement retirement receipt requires verified Core ingress closure.');
   const attempt = requireSchedulerExecutionAttempt(db, input.attemptId);
   const admission = requireSchedulerExecutionAttemptAdmissionContext(db, input.attemptId);
   const nanoHost = { sqlite: native };
@@ -4234,8 +4399,15 @@ export function reserveCoreIdleCleanupInDb(
       input.originPhysicalEpoch,
       attempt.attemptId
     );
+  const fencedPredecessor =
+    operation === 'sandbox.delete' &&
+    !refusal &&
+    !input.predecessor &&
+    target?.physicalEpoch != null &&
+    target.physicalEpoch !== input.originPhysicalEpoch &&
+    hasAppliedOriginalEpochFence(db, native, target, input.originPhysicalEpoch);
   if (
-    (!refusal && (attempt.phase !== 'closed' || !attempt.fenceRef)) ||
+    (!refusal && !hasRetirementAttemptFence(attempt)) ||
     attempt.backendId !== input.backendId ||
     !anchor ||
     !isDeepStrictEqual(identity, input.identity) ||
@@ -4250,7 +4422,7 @@ export function reserveCoreIdleCleanupInDb(
     !target.ready ||
     !target.freshEmpty ||
     target.deploymentId !== anchor.deploymentId ||
-    target.physicalEpoch !== input.originPhysicalEpoch ||
+    (target.physicalEpoch !== input.originPhysicalEpoch && !fencedPredecessor) ||
     !isNanoHostPhysicalEpoch(input.originPhysicalEpoch)
   )
     throw new CoreJournalRefusal(
@@ -4320,8 +4492,11 @@ export function reserveCoreIdleCleanupInDb(
   const retained = cleanup ? readOriginalIdleCleanup(db, input, operation) : null;
   if (retained) {
     const originalPredecessor =
-      operation === 'sandbox.delete' ? requireIdleDeletePredecessor(db, input, provenance) : [];
+      operation === 'sandbox.delete' && !fencedPredecessor
+        ? requireIdleDeletePredecessor(db, input, provenance)
+        : [];
     if (
+      (fencedPredecessor && !retained.invocation.carriage.placementRetirement) ||
       !originalPredecessor.every((ref) =>
         retained.invocation.control.authorityRefs.includes(ref)
       ) ||
@@ -4352,7 +4527,12 @@ export function reserveCoreIdleCleanupInDb(
     .all(target.targetId, placement.originHostEpochId) as string[];
   const live = peers.some((attemptId) => {
     const current = requireSchedulerExecutionAttempt(db, attemptId);
-    if (current.phase === 'closed' || (refusal && attemptId === attempt.attemptId)) return false;
+    if (
+      current.phase === 'closed' ||
+      hasRetirementAttemptFence(current) ||
+      (refusal && attemptId === attempt.attemptId)
+    )
+      return false;
     const session = getWorkerBackendSession(nanoHost, attemptId);
     if (
       !session ||
@@ -4387,17 +4567,142 @@ export function reserveCoreIdleCleanupInDb(
     (refusal && (originalDrain?.state !== 'ready' || !originalDrain.value?.refusalDrained)) ||
     live ||
     (!refusal &&
+      // The qualified predecessor cannot produce another effect. Its unknown outcome stays unknown.
       native
         .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ?
         AND (h.schema_version <> 1 OR h.active_turn_count <> 0
-          OR h.operation_state NOT IN ('idle', 'settled')
+          OR (h.operation_state NOT IN ('idle', 'settled')
+            AND NOT (? = 1 AND h.operation_state = 'unknown'))
           OR EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
             WHERE b.harness_instance_id = h.harness_instance_id
             AND (b.schema_version <> 1 OR b.current_turn_id IS NOT NULL
               OR b.current_attempt_id IS NOT NULL))) LIMIT 1`)
-        .get(resident.id))
+        .get(resident.id, fencedPredecessor ? 1 : 0))
   )
     throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
+
+  let closure: VerifiedCorePlacementClosure | undefined;
+  const storage = cleanup && !refusal ? getWorkerStorageBinding(nanoHost, placement) : null;
+  const unactivated =
+    fencedPredecessor &&
+    anchor.state === 'cleaned' &&
+    readUnactivatedNanoHostCreate(native, attempt, anchor);
+  if (
+    fencedPredecessor &&
+    (!storage ||
+      (!unactivated &&
+        ((storage.state !== 'attached' && storage.state !== 'unknown') ||
+          storage.currentSandboxBindingRef !== original.sandboxBindingRef)) ||
+      storage.attachmentGeneration !== placement.writerGeneration)
+  )
+    throw new CoreJournalRefusal('Epoch retirement has no exact held original attachment.');
+  if (cleanup && (storage?.state === 'attached' || fencedPredecessor)) {
+    if (
+      workspace?.workspaceId !== anchor.workspaceId ||
+      workspace.dataRoot !== db.dataRoot ||
+      !workspace.sqlite.readonly ||
+      !workspace.sqlite.inTransaction
+    )
+      throw new CoreJournalRefusal('Placement retirement has no pinned original Workspace.');
+    if (unactivated) {
+      const pkg = findNamedAgentEnvironmentPackageSnapshot(
+        workspace,
+        anchor.workspaceId,
+        anchor.agentSessionId,
+        anchor.packageSnapshotId
+      );
+      const settled = readNanoHostCleanupOnly(native, attempt);
+      const receipt = settled?.proof?.physicalCleanup;
+      const preparation =
+        pkg &&
+        readNanoHostPreparationOccurrence(
+          workspace,
+          native,
+          pkg.snapshot,
+          attempt,
+          anchor,
+          target,
+          settled,
+          () => fencedPredecessor
+        );
+      if (
+        !receipt ||
+        receipt.physicalEpoch === placement.originHostEpochId ||
+        !preparation ||
+        typeof preparation !== 'object' ||
+        preparation.original.state === 'intent'
+      )
+        throw new CoreJournalRefusal('Unactivated retirement lacks its exact fenced preparation.');
+    }
+    let createRead = false;
+    for (const attemptId of peers) {
+      const session = getWorkerBackendSession(nanoHost, attemptId)!;
+      const peer = readOriginalNanoHostPlacementForAttempt(nanoHost, session, 'held');
+      if (peer?.placement.sandboxRuntimeId !== placement.sandboxRuntimeId) continue;
+      const originalAttempt = requireSchedulerExecutionAttempt(db, attemptId);
+      const noEffect =
+        originalAttempt.phase === 'closed' &&
+        !originalAttempt.fenceRef &&
+        originalAttempt.disposition === 'not_accepted' &&
+        originalAttempt.operationId === null &&
+        originalAttempt.deadline === null &&
+        attemptId !== placement.createAttemptId &&
+        !db.sqlite.prepare('SELECT 1 FROM control_executions WHERE id=?').get(attemptId);
+      if (
+        originalAttempt.backendId !== input.backendId ||
+        (!hasRetirementAttemptFence(originalAttempt) && !noEffect) ||
+        originalAttempt.workspaceId !== workspace.workspaceId ||
+        originalAttempt.workspaceId !== session.workspaceId ||
+        originalAttempt.threadId !== session.threadId ||
+        originalAttempt.turnId !== session.turnId ||
+        originalAttempt.agentSessionId !== session.agentSessionId ||
+        originalAttempt.inputRef !== session.packageSnapshotId ||
+        originalAttempt.bindingRef !== session.sandboxBindingRef
+      )
+        throw new CoreJournalRefusal('Placement retirement has an unresolved prior attempt.');
+      const originalCreateRequest =
+        attemptId === placement.createAttemptId ? placement.createOperationId : undefined;
+      requirePlacementSendCensus(
+        db,
+        workspace,
+        originalAttempt,
+        originalCreateRequest,
+        noEffect ? 'no-effect' : fencedPredecessor ? 'epoch' : 'receipts'
+      );
+      createRead ||= originalCreateRequest !== undefined;
+    }
+    if (!createRead)
+      throw new CoreJournalRefusal('Placement retirement has no original Create census.');
+    const prior = readCorePlacementRetirement(
+      db,
+      original.sandboxBindingRef,
+      placement.sandboxRuntimeId
+    );
+    if (prior) {
+      requireNanoHostPlacementRetirementReceipt(prior.carriage.placementRetirement, {
+        operation: prior.carriage.operation as 'bridge.close' | 'sandbox.delete',
+        requestId: prior.carriage.requestId,
+        hostId: target.identityId,
+        deploymentId: target.deploymentId,
+        placement,
+      });
+    } else {
+      closure = {
+        [verifiedCorePlacementClosure]: true,
+        core: db,
+        workspace,
+        native,
+        requestId,
+        receipt: createNanoHostPlacementRetirementReceipt({
+          requestId,
+          operation,
+          hostId: target.identityId,
+          deploymentId: target.deploymentId,
+          placement,
+        }),
+      };
+    }
+  }
 
   const expectedKind =
     operation === 'bridge.close'
@@ -4440,7 +4745,9 @@ export function reserveCoreIdleCleanupInDb(
       'idle_cleanup_result_only'
     );
   const predecessorRefs =
-    operation === 'sandbox.delete' ? requireIdleDeletePredecessor(db, input, provenance) : [];
+    operation === 'sandbox.delete' && !fencedPredecessor
+      ? requireIdleDeletePredecessor(db, input, provenance)
+      : [];
   if (
     operation !== 'sandbox.delete' &&
     input.predecessor &&
@@ -4470,21 +4777,139 @@ export function reserveCoreIdleCleanupInDb(
       throw new CoreJournalRefusal('Incoming retirement claim changed before idle cleanup.');
   }
 
-  return encodeExecutionJournalValue(
-    writeExecutionJournalIntent(
-      db,
-      {
-        ...intent,
-        control: {
-          ...intent.control,
-          authorityRefs: [
-            ...new Set([...intent.control.authorityRefs, ...provenance, ...predecessorRefs]),
-          ],
-        },
+  if (fencedPredecessor && !closure)
+    throw new CoreJournalRefusal('Epoch retirement already has an original closure.');
+  const admitted = writeExecutionJournalIntent(
+    db,
+    {
+      ...intent,
+      control: {
+        ...intent.control,
+        authorityRefs: [
+          ...new Set([...intent.control.authorityRefs, ...provenance, ...predecessorRefs]),
+        ],
       },
-      input.processWitness
-    )
+    },
+    input.processWitness,
+    closure
   );
+  if (!fencedPredecessor) return encodeExecutionJournalValue(admitted);
+
+  // The applied fence is the proof, not a Delete result. Cancel this original before any carriage.
+  const root = readExecutionJournalRoot(db, admitted.ref.execution);
+  let endedAt = BigInt(Date.now()) * 1_000_000n;
+  if (endedAt < intent.span.startTimeUnixNano) endedAt = intent.span.startTimeUnixNano;
+  settleExecutionJournalStep(db, {
+    ref: admitted.ref,
+    expectedExecutionRevision: root.revision,
+    state: 'cancelled',
+    outputRefs: [],
+    span: {
+      ...intent.span,
+      endTimeUnixNano: endedAt,
+      status: { code: 'OK' },
+    },
+    nextPhase: 'closed',
+    terminalCause: 'Original predecessor Epoch fenced before delivery.',
+    exclusionRefs: [],
+  });
+  return encodeExecutionJournalValue(readExecutionJournalInvocation(db, admitted.ref));
+}
+
+/** Checks original Workspace sends for definite no effect, exact outcomes, or qualified Epoch coverage. */
+function requirePlacementSendCensus(
+  core: CoreDb,
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  originalCreateRequest: string | undefined,
+  coverage: 'receipts' | 'epoch' | 'no-effect'
+): void {
+  const ids = workspace.sqlite
+    .prepare('SELECT id FROM control_executions WHERE work_id=? LIMIT 2')
+    .pluck()
+    .all(attempt.turnId) as string[];
+  if (ids.length !== 1)
+    throw new CoreJournalRefusal(
+      'Placement retirement has no unique original Workspace execution.'
+    );
+  const execution = {
+    owner: { kind: 'workspace' as const, workspaceId: workspace.workspaceId },
+    executionId: ids[0]!,
+  };
+  const root = readExecutionJournalRoot(workspace, execution);
+  const fingerprint = (original: SchedulerExecutionAttemptRecord) =>
+    commandInputHash({
+      turnId: attempt.turnId,
+      attemptId: original.attemptId,
+      bindingRef: original.bindingRef,
+      packageSnapshotId: original.inputRef,
+    });
+  const predecessor =
+    root.fingerprint === fingerprint(attempt) || coverage === 'no-effect'
+      ? null
+      : readReleasedSandboxRefusalPredecessor(core, attempt, attempt.attemptId);
+  if (
+    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    root.workId !== attempt.turnId ||
+    (coverage === 'receipts' &&
+      (root.phase !== 'closed' ||
+        root.openSteps.length !== 0 ||
+        root.exclusionRefs.length !== 0)) ||
+    root.fingerprint !== fingerprint(predecessor ?? attempt)
+  )
+    throw new CoreJournalRefusal('Placement retirement has an unresolved Workspace execution.');
+  const stepIds = workspace.sqlite
+    .prepare('SELECT step_id FROM control_execution_steps WHERE execution_id=?')
+    .pluck()
+    .all(execution.executionId) as string[];
+  let createMatches = 0;
+  for (const stepId of stepIds) {
+    const step = readExecutionJournalInvocation(workspace, { execution, stepId });
+    const { control, carriage } = step;
+    if (coverage === 'no-effect') {
+      // The no-effect close can precede local Workspace release. No Host intent or receipt may exist.
+      if (
+        control.attemptId !== attempt.attemptId ||
+        carriage.bindingRef !== attempt.bindingRef ||
+        carriage.operation !== `worker.${control.kind}` ||
+        !['materialize', 'terminal-publication', 'release'].includes(control.kind)
+      )
+        throw new CoreJournalRefusal('Placement retirement has an unresolved prior send.');
+      continue;
+    }
+    if (control.kind === 'consume-receipt' || carriage.operation.startsWith('worker.')) continue;
+    const sendOwner =
+      control.attemptId === attempt.attemptId
+        ? attempt
+        : predecessor?.attemptId === control.attemptId
+          ? predecessor
+          : null;
+    if (
+      !sendOwner ||
+      control.workId !== attempt.turnId ||
+      (carriage.sequence === null && carriage.bindingRef !== sendOwner.bindingRef) ||
+      (coverage === 'receipts' &&
+        ((step.state !== 'completed' && step.state !== 'failed') ||
+          readExactEffectReceiptConsumption(
+            step,
+            readExecutionJournalLinkedInspections(workspace, step.ref)
+          ) === null))
+    )
+      throw new CoreJournalRefusal('Placement retirement has an unresolved prior send.');
+    if (
+      sendOwner === attempt &&
+      carriage.operation === 'sandbox.create' &&
+      carriage.requestId === originalCreateRequest &&
+      (step.state === 'completed' || coverage === 'epoch')
+    )
+      createMatches += 1;
+  }
+  if (originalCreateRequest !== undefined && createMatches !== 1)
+    throw new CoreJournalRefusal(
+      coverage === 'epoch'
+        ? 'Epoch retirement has no exact original Create occurrence.'
+        : 'Placement retirement has no exact original Create consumption.'
+    );
 }
 
 /** Finds the sole possible pre-submission handoff owner of the exact physical Sandbox. */
