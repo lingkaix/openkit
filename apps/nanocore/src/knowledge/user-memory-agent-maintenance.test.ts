@@ -709,7 +709,7 @@ describe('User-private bounded Memory maintenance', () => {
           paths
         ),
     };
-    const pending = createUserMemoryProposal(
+    const pending = await createUserMemoryProposal(
       proposalContext,
       {
         requestId: randomUUID(),
