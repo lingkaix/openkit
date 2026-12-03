@@ -189,7 +189,10 @@ import {
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
-import { readProvedNanoHostPredecessorEpoch } from './nanohost-epoch-invalidation-native.js';
+import {
+  readNanoHostReadyEpochFence,
+  readProvedNanoHostPredecessorEpoch,
+} from './nanohost-epoch-invalidation-native.js';
 import {
   type NanoHostRecoveryLease,
   readNanoHostCleanupOnly,
@@ -4272,10 +4275,11 @@ export function readAppliedOriginalEpochFenceRef(
   target: NonNullable<ReturnType<typeof getNanoHostRuntimeTarget>>,
   originalEpoch: string
 ): string | null {
-  const fence = readProvedNanoHostPredecessorEpoch(native, target.targetId);
+  const fence = readNanoHostReadyEpochFence(native, target.targetId);
   const receipt = fence && readNanoHostEpochFenceRecord(core, fence.receipt.intent.requestId);
   if (
     !fence ||
+    target.physicalEpoch === originalEpoch ||
     fence.successor.identityId !== target.identityId ||
     fence.successor.deploymentId !== target.deploymentId ||
     fence.successor.connectionGeneration !== target.connectionGeneration ||
@@ -4285,8 +4289,9 @@ export function readAppliedOriginalEpochFenceRef(
   )
     return null;
   if (fence.predecessor.physicalEpoch === originalEpoch) return fence.receipt.intent.requestId;
-  // Native cannot replace a retiring generation until it applies that generation's exact Core
-  // receipt. Keep the original fence readable in Core; the latest Native proof pins readiness.
+  // Native cannot advance past a retiring generation until it applies that generation's exact
+  // Core receipt. A same-Epoch reconnect pins current readiness and bounds the historical lookup.
+  // Only the older receipt for the original physical Epoch can prove that Epoch's absence.
   return findSettledNanoHostEpochFenceBefore(core, {
     deploymentId: target.deploymentId,
     runtimeTargetId: target.targetId,

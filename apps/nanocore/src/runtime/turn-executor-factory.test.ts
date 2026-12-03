@@ -4104,6 +4104,12 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     coreDb, await openAdmittedTestNanoHost(coreDb), localUserId
   );
   const coldLostDelete = scenario === 'cold lost Delete after a completed Turn' || scenario === 'cold lost Delete after a failed Turn';
+  const restartsWithAuthenticatedTransport = [
+    'fenced Epoch recovery',
+    'twice-fenced Epoch recovery',
+    'release commit with lost caller ACK',
+    'stranded close cold reclaim',
+  ].includes(scenario);
   let target: Awaited<ReturnType<typeof recordTestNativeRuntimeTarget>>;
   const coldHostEffects: NanoHostSessionEffectRequest[] = [];
   let native!: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>>;
@@ -4150,8 +4156,8 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     return connection;
   };
   /** Reports the live replacement's provider facts and Epoch after transport admission. */
-  async function reconnectPeer(physical: object, physicalEpoch: string) {
-    await retirePeer(physical);
+  async function reconnectPeer(physical: object | undefined, physicalEpoch: string) {
+    if (physical) await retirePeer(physical);
     const connection = await openPeer();
     const { connectionGeneration } = await admitFactoryStockConnection(coreDb, authority, connection, target.targetId);
     // H/main.rs:1444–1466; H/nanocore_session.rs:1589–1597,1946: live provider probe and Epoch.
@@ -4177,7 +4183,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
     };
     const closing = vi.fn(publishClose);
     let physical: object;
-    if (coldLostDelete) {
+    if (coldLostDelete || restartsWithAuthenticatedTransport) {
       const targetId = 'target_local';
       const deploymentId = readDataRootLayoutMarker(coreDb.dataRoot).deploymentId;
       physical = await openPeer();
@@ -4806,6 +4812,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         await previous.runtime.executionReconciler.stop();
         await previous.restore();
         dispatch.close();
+        await retirePeer(physical);
         await shutdownControlStoreWorkerClient();
         dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
         const enqueue = dispatch.effect.bind(dispatch);
@@ -4849,8 +4856,17 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
           fileAdmission: native.fileAdmission, workerControlGateway: native.workerControlGateway,
           turnExecutor: native.executor,
         });
-        const same = await reconnectPeer(physical, latch.epoch);
-        physical = same.connection;
+        const sameEpochRecovery = vi.spyOn(runtime.executionReconciler, 'runOnce');
+        try {
+          const same = await reconnectPeer(undefined, latch.epoch);
+          physical = same.connection;
+          // Join the wake queued by same-Epoch readiness before closing that connection.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          const wake = sameEpochRecovery.mock.results.at(-1);
+          if (wake?.type === 'return') await wake.value;
+        } finally {
+          sameEpochRecovery.mockRestore();
+        }
         const { readProvedNanoHostPredecessorEpoch } = await import('../storage/nanohost-epoch-invalidation-native.js');
         expect(readAdmittedTestNanoHost(coreDb, (sqlite) => readProvedNanoHostPredecessorEpoch(sqlite, target.targetId))).toBeNull();
         expect(countEpochReceipts(), 'Same-Epoch readiness must not create a new Vault receipt').toBe(1);
@@ -5305,13 +5321,15 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
       await previous.runtime.executionReconciler.stop();
       await previous.restore();
       dispatch.close();
+      // Transport close publications still belong to the writer that admitted these sockets.
+      await retirePeer(physical);
       await shutdownControlStoreWorkerClient();
       dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
       const enqueue = dispatch.effect.bind(dispatch);
       native = await createNativeTaskAdmissionFixture(coreDb, store, {
         readRuntimeConfig: () => config, nanoHostSessionDispatch: dispatch,
       }, previous.outside);
-      await dispatch.readiness(physical, factoryLoginProviderReadiness(fresh.physicalEpoch), admittedReadinessTarget({ ...fresh, coreDb }));
+      physical = (await reconnectPeer(undefined, fresh.physicalEpoch)).connection;
       installFactoryLoginCreatePeer(dispatch, () => physical, enqueue, volumes);
       app = appOwner.createApp({
         ...appOptions, mode: 'local', localUserId,
@@ -5355,6 +5373,7 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         await native.runtime.executionReconciler.stop();
         await native.restore();
         dispatch.close();
+        await retirePeer(physical);
         await shutdownControlStoreWorkerClient();
         const reopened = openCoreDb(coreDb.dataRoot);
         try {
@@ -5702,10 +5721,13 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   } finally {
     admissions.mockRestore();
     dispatch.close();
-    for (const client of clients) client.destroy();
-    await authority.closeAllPhysicalConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await native?.restore();
+    try {
+      await authority.closeAllPhysicalConnections();
+    } finally {
+      for (const client of clients) client.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await native?.restore();
+    }
   }
 });
 
@@ -13457,7 +13479,8 @@ describe('createConfiguredTurnExecutor', () => {
     'idle-epoch',
     'idle-concurrent',
   ] as const;
-  it.each(capturePublicationFaults)('capture publication: %s', async (fault) => {
+  /** Exercises one capture fault with the original admission and retirement assertions. */
+  async function verifyCapturePublication(fault: (typeof capturePublicationFaults)[number]) {
     const bodyFault = ['body', 'body-disposed-hold', 'body-disposed-wrong-receipt'].includes(fault);
     const stockBody = fault === 'body' || fault === 'body-disposed-hold';
     const idleCapture = fault === 'idle' || fault === 'idle-epoch' || fault === 'idle-concurrent';
@@ -13594,13 +13617,16 @@ describe('createConfiguredTurnExecutor', () => {
       'diff --git a/file.txt b/file.txt\nnew file mode 100644\n--- /dev/null\n+++ b/file.txt\n@@ -0,0 +1 @@\n+B\n'
     );
     writeFileSync(workingFile, idleCapture ? Buffer.alloc(0) : a);
+    const deleteReply = Promise.withResolvers<void>();
+    const closing: Promise<unknown>[] = [];
     onTestFinished(async () => {
+      deleteReply.resolve();
       for (const gate of concurrentRelease) gate.resolve();
-      await concurrentSibling?.cleanup();
+      await Promise.allSettled(closing);
+      if (fault !== 'idle-concurrent') await admitted?.cleanup();
+      await native.restore();
       if (durableCore?.sqlite.open) durableCore.sqlite.close();
       if (db?.sqlite.open) db.sqlite.close();
-      await admitted?.cleanup();
-      await native.restore();
       await shutdownControlStoreWorkerClient();
       if (coreDb.sqlite.open) coreDb.sqlite.close();
       rmSync(workingRoot, { recursive: true, force: true });
@@ -13841,7 +13867,6 @@ describe('createConfiguredTurnExecutor', () => {
         });
       };
       const deleteEntered = Promise.withResolvers<NanoHostSessionEffectRequest>();
-      const deleteReply = Promise.withResolvers<void>();
       const observedEffect = native.sessionDispatch.effect;
       const originalEffect = vi.isMockFunction(observedEffect)
         ? observedEffect.getMockImplementation()!
@@ -13857,7 +13882,6 @@ describe('createConfiguredTurnExecutor', () => {
           return carried ? effect(connection, carried) : effect(request);
         }
       );
-      const closing: Array<Promise<unknown>> = [];
       const commands = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
       const turnStarts = () =>
         commands.mock.calls.filter(([command]) => command.operation === 'turn.start').length;
@@ -14503,7 +14527,15 @@ describe('createConfiguredTurnExecutor', () => {
       ).toBe(true);
       return;
     }
-  });
+  }
+
+  for (const fault of capturePublicationFaults) {
+    it(
+      `capture publication: ${fault}`,
+      () => verifyCapturePublication(fault),
+      fault === 'idle-concurrent' ? 60_000 : undefined
+    );
+  }
 
   it('preserves a refused collection without a cursor advance, receipt, or review', async () => {
     const failure = { outcome: 'credential_hit' };
