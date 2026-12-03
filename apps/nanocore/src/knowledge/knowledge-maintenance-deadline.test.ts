@@ -345,13 +345,12 @@ describe.each(['workspace', 'server', 'user'] as const)('%s notebook editor dead
   });
 });
 
-it.each([
+for (const testCase of [
   { scope: 'workspace', tellContent: undefined },
   { scope: 'user', tellContent: undefined },
   { scope: 'workspace', tellContent: 'Keep the cobalt label for the focused fixture.' },
-] as const)(
-  'returns the owned timeout in $scope maintenance with tellContent=$tellContent',
-  async ({ scope, tellContent }) => {
+] as const) {
+  async function verifyOwnedTimeout({ scope, tellContent }: typeof testCase) {
     const f = await fixture(scope);
     const metadata = { tool_call: true, limit: { context: 64_000, output: 2_000 } };
     const snapshot = createInMemoryRuntimeConfigSnapshot({
@@ -552,7 +551,13 @@ it.each([
     expect(resumed.outcome).toBe('no-change');
     expect(f.store.listKnowledgeSources(f.workspace.id).map(({ id }) => id)).toEqual([source.id]);
   }
-);
+
+  it.each([testCase])(
+    'returns the owned timeout in $scope maintenance with tellContent=$tellContent',
+    verifyOwnedTimeout,
+    testCase.tellContent === undefined ? undefined : 120_000
+  );
+}
 
 it('returns the owned timeout code in the Server maintenance summary without publication or retry', async () => {
   const f = await fixture('server');

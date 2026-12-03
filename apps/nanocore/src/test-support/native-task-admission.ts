@@ -181,7 +181,8 @@ export async function createNativeTaskAdmissionFixture(
     return turn;
   };
   let stopped = false;
-  let restored = false;
+  let restoration: Promise<void> | undefined;
+  const pendingAdmissions = new Map<Promise<void>, (reason: Error) => void>();
   let peerFailure: unknown;
   // The outside peer retains accepted facts across sequential stopped Core controllers.
   const { bindings, transcripts, effects, peerFaults } = outside;
@@ -868,6 +869,7 @@ export async function createNativeTaskAdmissionFixture(
       entry: ReturnType<typeof createSchedulerAdmissionEntry>,
       input: { attemptId: string; agentSessionId: string; candidateAgentSessionId: string }
     ) {
+      if (restoration) throw new Error('Native peer is stopping.');
       const configuration = options.readRuntimeConfig?.();
       if (!configuration) throw new Error('Native admission requires its runtime configuration.');
       const { workspaceId, threadId, turnId } = entry;
@@ -886,12 +888,24 @@ export async function createNativeTaskAdmissionFixture(
         createAttemptId: () => input.attemptId,
         createAgentSessionId: () => input.candidateAgentSessionId,
       });
-      const cleanup = async () => {
-        turn.completion.resolve();
+      const join = async () => {
         await dispatch.catch(() => undefined);
         // Native acceptance owns observed; a refused call still owns its invocation join.
         await turn.execution?.catch(() => undefined);
       };
+      const cleanup = async () => {
+        turn.completion.resolve();
+        await join();
+      };
+      // Teardown owns the dispatch even if the case stops before receiving its launch handle.
+      const admissionSettled = Promise.withResolvers<void>();
+      const tracked = Promise.all([join(), admissionSettled.promise]).then(() => {
+        pendingAdmissions.delete(tracked);
+      });
+      pendingAdmissions.set(tracked, (reason) => {
+        turn.launched.reject(reason);
+        turn.completion.resolve();
+      });
       try {
         await Promise.race([
           turn.launched.promise,
@@ -933,20 +947,29 @@ export async function createNativeTaskAdmissionFixture(
       } catch (error) {
         await cleanup();
         throw error;
+      } finally {
+        admissionSettled.resolve();
       }
     },
-    /** Wakes and joins the stopped peer; repeated old cleanup cannot restore a successor's observers. */
+    /** Closes admission, drains entered dispatches, and joins the peer before writer shutdown. */
     restore() {
-      stopped = true;
-      available.resolve();
-      if (restored) return peer;
-      restored = true;
-      restoreWakeObservations();
-      startObservation.mockRestore();
-      releaseSpy.mockRestore();
-      journalObservation.mockRestore();
-      startup.restore();
-      return peer;
+      restoration ??= (async () => {
+        if (pendingAdmissions.size) {
+          const reason = new Error('Native peer is stopping.');
+          for (const release of pendingAdmissions.values()) release(reason);
+          // The peer still serves commands needed to finish already-entered work.
+          await Promise.all(pendingAdmissions.keys());
+        }
+        stopped = true;
+        available.resolve();
+        restoreWakeObservations();
+        startObservation.mockRestore();
+        releaseSpy.mockRestore();
+        journalObservation.mockRestore();
+        startup.restore();
+        await peer;
+      })();
+      return restoration;
     },
   };
 }
