@@ -218,8 +218,7 @@ export async function finishStrandedNanoHostClose(
   attemptId: string
 ): Promise<boolean> {
   const { attempt, session, proof } = observeAdmittedAttempt(coreDb, recovery, attemptId);
-  if (attempt.phase !== 'closing' || !recovery.settleClaimAbsence || proof.cleanupOccurrence)
-    return false;
+  if (attempt.phase !== 'closing' || !recovery.settleClaimAbsence) return false;
   const lease = retainedLease(coreDb, attemptId);
   const target = requireRecoveryTarget(recovery, session);
   if (!target || target.physicalEpoch === session.originPhysicalEpoch) return false;
