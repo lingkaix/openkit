@@ -1,9 +1,19 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import type { AssistantHandoff } from '@openkit/protocol';
 import { useQuery } from '@tanstack/react-query';
+import { useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useCoreClient } from '../../app/core-client';
-import { type ThreadItem, threadPath, threadRouteState, useWorkspaceSummaries } from './data';
+import { InlineAlert, Skeleton } from '../../primitives';
+import { useAgents } from '../workspace/data';
+import {
+  type ThreadItem,
+  threadPath,
+  threadRouteState,
+  useConversationTargets,
+  useWorkspaceSummaries,
+  useWorkspaces,
+} from './data';
 
 type StatusItem = Extract<ThreadItem, { type: 'status' }>;
 type UserInputResponseItem = Extract<ThreadItem, { type: 'user-input-response' }>;
@@ -18,25 +28,37 @@ function isNotFound(error: unknown): boolean {
   return error instanceof ApiCallError && error.status === 404;
 }
 
+/** The reserved Worker Turn can be named before Core admits it. A 404 is not proof it is absent. */
+class UnprovenReceivingTurn extends Error {
+  constructor() {
+    super('The receiving Turn is not readable yet.');
+    this.name = 'UnprovenReceivingTurn';
+  }
+}
+
 /** Finds the child Thread that actually contains the handoff's first worker Turn. */
 async function findReceivingThread(
   client: CoreClient,
   workspaceId: string,
   parentThreadId: string,
   turnId: string
-): Promise<AssistantHandoffTarget | null> {
+): Promise<{ target: AssistantHandoffTarget | null; turnMissing: boolean }> {
   const threads = await client.operations['thread.list']({ workspaceId });
+  let turnMissing = false;
   for (const thread of threads.items) {
     if (thread.parentThreadId !== parentThreadId || thread.threadSource !== 'worker') continue;
     try {
       await client.operations['turn.read']({ workspaceId, threadId: thread.id, turnId });
-      return { workspaceId, threadId: thread.id };
+      return { target: { workspaceId, threadId: thread.id }, turnMissing: false };
     } catch (error) {
-      if (isNotFound(error)) continue;
+      if (isNotFound(error)) {
+        turnMissing = true;
+        continue;
+      }
       throw error;
     }
   }
-  return null;
+  return { target: null, turnMissing };
 }
 
 /** Reads every narrative outcome row in the exact outcome Turn through the bounded public window. */
@@ -125,10 +147,21 @@ export async function resolveAssistantTaskHandoffTarget(
     item.threadId,
     item.causationId
   );
-  if (local) return local;
+  if (local.target) return local.target;
   const targetWorkspaceId = await readConfirmedTargetWorkspace(client, originWorkspaceId, item);
-  if (!targetWorkspaceId || targetWorkspaceId === originWorkspaceId) return null;
-  return findReceivingThread(client, targetWorkspaceId, item.threadId, item.causationId);
+  if (!targetWorkspaceId || targetWorkspaceId === originWorkspaceId) {
+    if (local.turnMissing) throw new UnprovenReceivingTurn();
+    return null;
+  }
+  const remote = await findReceivingThread(
+    client,
+    targetWorkspaceId,
+    item.threadId,
+    item.causationId
+  );
+  if (remote.target) return remote.target;
+  if (local.turnMissing || remote.turnMissing) throw new UnprovenReceivingTurn();
+  return null;
 }
 
 /** Immutable public-read resolution for one rendered handoff status item. */
@@ -143,22 +176,104 @@ function useAssistantTaskHandoffTarget(item: StatusItem) {
       item.id,
     ],
     queryFn: () => resolveAssistantTaskHandoffTarget(client, item),
+    retry: (failureCount, error) =>
+      error instanceof UnprovenReceivingTurn ? failureCount < 3 : failureCount < 1,
+    retryDelay: 0,
     staleTime: Number.POSITIVE_INFINITY,
   });
 }
 
-/** Plain language rendering of the structured Assistant handoff confirmation. */
-export function AssistantHandoffQuestion({ handoff }: { handoff: AssistantHandoff }) {
-  const workspaces = useWorkspaceSummaries();
-  const workspaceName = workspaces.data?.find(
-    (entry) => entry.workspace.id === handoff.targetWorkspaceId
-  )?.workspace.name;
+/** Names already published for this Workspace. Absent selections stay unnamed. */
+function useRecordedHandoffNames(handoff: AssistantHandoff) {
+  const summaries = useWorkspaceSummaries();
+  const workspaces = useWorkspaces();
+  const workspaceId = handoff.targetWorkspaceId;
+  const workspaceName =
+    summaries.data?.find((entry) => entry.workspace.id === workspaceId)?.workspace.name ??
+    workspaces.data?.find((workspace) => workspace.id === workspaceId)?.name;
+  const agentId = handoff.kind === 'task' ? handoff.agentId : undefined;
+  const modelId = handoff.kind === 'task' ? handoff.modelId : undefined;
+  const agents = useAgents(agentId ? workspaceId : null);
+  const targets = useConversationTargets(modelId ? workspaceId : null);
+  const agentName =
+    agentId && agents.kind === 'observed'
+      ? agents.data.find((agent) => agent.id === agentId)?.name
+      : undefined;
+  const modelName =
+    modelId && targets.data
+      ? targets.data.targets
+          .flatMap((target) => target.logicalModels)
+          .find((model) => model.id === modelId)?.label
+      : undefined;
+  const workspaceLoading = !workspaceName && workspaces.isPending;
+  const agentLoading = Boolean(agentId) && !agentName && agents.kind === 'loading';
+  const modelLoading = Boolean(modelId) && !modelName && targets.isPending;
+  let retryMessage: string | null = null;
+  if (!workspaceName && !workspaceLoading) retryMessage = "Couldn't load workspaces.";
+  else if (agentId && !agentName && !agentLoading) retryMessage = "Couldn't load agents.";
+  else if (modelId && !modelName && !modelLoading) {
+    retryMessage = "Couldn't load conversation agents.";
+  }
+  const ready =
+    Boolean(workspaceName) && (!agentId || Boolean(agentName)) && (!modelId || Boolean(modelName));
+  const retry = () => {
+    if (!workspaceName) void workspaces.refetch();
+    if (agentId && !agentName) void agents.refetch();
+    if (modelId && !modelName) void targets.refetch();
+  };
+  return { workspaceName, agentName, modelName, ready, retryMessage, retry };
+}
+
+function confirmationSentence(
+  handoff: AssistantHandoff,
+  workspaceName: string,
+  agentName: string | undefined,
+  modelName: string | undefined
+): string {
   const action = handoff.kind === 'task' ? 'task' : 'goal';
+  const recorded = [
+    agentName ? `the ${agentName} Agent` : null,
+    modelName ? `the ${modelName} model` : null,
+  ].filter((part): part is string => part !== null);
+  const using = recorded.length > 0 ? ` using ${recorded.join(' and ')}` : '';
+  return `Confirm this ${action} for ${workspaceName}${using}.`;
+}
+
+/** Plain language rendering of the structured Assistant handoff confirmation. */
+export function AssistantHandoffQuestion({
+  handoff,
+  onReady,
+}: {
+  handoff: AssistantHandoff;
+  /** Confirm stays unavailable until this reports that every recorded name resolved. */
+  onReady?: (ready: boolean) => void;
+}) {
+  const recorded = useRecordedHandoffNames(handoff);
+  useEffect(() => {
+    onReady?.(recorded.ready);
+  }, [onReady, recorded.ready]);
   const work = handoff.kind === 'task' ? handoff.input : handoff.intent;
+  if (!recorded.ready || !recorded.workspaceName) {
+    return (
+      <div className="flex flex-col gap-2">
+        {recorded.retryMessage ? (
+          <InlineAlert message={recorded.retryMessage} onRetry={recorded.retry} />
+        ) : (
+          <Skeleton lines={2} />
+        )}
+        <p className="whitespace-pre-wrap">{work}</p>
+      </div>
+    );
+  }
   return (
     <div className="flex flex-col gap-2">
       <p>
-        Confirm this {action} for {workspaceName ?? 'the selected workspace'}.
+        {confirmationSentence(
+          handoff,
+          recorded.workspaceName,
+          recorded.agentName,
+          recorded.modelName
+        )}
       </p>
       <p className="whitespace-pre-wrap">{work}</p>
     </div>
@@ -172,7 +287,12 @@ export function AssistantTaskHandoffLink({ item }: { item: StatusItem }) {
     return <p className="ok-meta">Finding the receiving Thread…</p>;
   }
   if (target.isError) {
-    return <p>Couldn’t find the receiving Thread. Reload this conversation to try again.</p>;
+    return (
+      <InlineAlert
+        message="Couldn't find the receiving Thread."
+        onRetry={() => void target.refetch()}
+      />
+    );
   }
   if (!target.data) return null;
   return (

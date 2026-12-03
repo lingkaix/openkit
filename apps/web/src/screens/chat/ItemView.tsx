@@ -195,6 +195,7 @@ function UserInputRequestView({
   emphasizePrimary,
 }: UserInputRequestViewProps) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [handoffReady, setHandoffReady] = useState(() => !item.assistantHandoff);
   const containsSecret = item.questions.some((question) => question.isSecret);
   const complete = item.questions.every((question) => Boolean(answers[question.id]?.trim()));
 
@@ -224,7 +225,7 @@ function UserInputRequestView({
             className="flex flex-col gap-4"
             onSubmit={(event) => {
               event.preventDefault();
-              if (readOnly || pending || !complete || !onSubmit) return;
+              if (readOnly || pending || !complete || !handoffReady || !onSubmit) return;
               const completeAnswers = Object.fromEntries(
                 item.questions.map((question) => [question.id, [answers[question.id] as string]])
               ) as Record<string, [string]>;
@@ -234,7 +235,10 @@ function UserInputRequestView({
             {item.questions.map((question) => (
               <div key={question.id} className="flex flex-col gap-2">
                 {item.assistantHandoff ? (
-                  <AssistantHandoffQuestion handoff={item.assistantHandoff} />
+                  <AssistantHandoffQuestion
+                    handoff={item.assistantHandoff}
+                    onReady={setHandoffReady}
+                  />
                 ) : (
                   <p className="text-xs text-fg-muted">{question.question}</p>
                 )}
@@ -298,7 +302,7 @@ function UserInputRequestView({
                 <Button
                   type="submit"
                   className="self-start"
-                  isDisabled={!complete || pending}
+                  isDisabled={!complete || pending || !handoffReady}
                   aria-describedby={
                     pending || !complete ? `answer-wait-${item.id}` : `answer-why-${item.id}`
                   }

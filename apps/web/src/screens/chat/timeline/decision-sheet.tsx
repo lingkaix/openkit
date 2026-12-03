@@ -62,6 +62,8 @@ export function DecisionSheet({
   const denyId = `sheet-deny-${item.id}`;
   const missingId = `sheet-missing-${item.id}`;
   const holdId = `sheet-hold-${item.id}`;
+  const handoff = question ? item.assistantHandoff : undefined;
+  const [handoffReady, setHandoffReady] = useState(!handoff);
   const answerState = useQuestionAnswers(question ? item : null);
   return (
     <PhoneSheetFrame
@@ -88,6 +90,7 @@ export function DecisionSheet({
               held={held}
               holdId={holdId}
               state={answerState}
+              confirmationReady={handoffReady}
               onSubmit={onSubmitAnswers}
             />
           ) : null}
@@ -127,7 +130,13 @@ export function DecisionSheet({
           secret ? (
             <SecretRefusal item={item} />
           ) : (
-            <QuestionBody item={item} pending={Boolean(pending)} held={held} state={answerState} />
+            <QuestionBody
+              item={item}
+              pending={Boolean(pending)}
+              held={held}
+              state={answerState}
+              onHandoffReady={setHandoffReady}
+            />
           )
         ) : (
           <p className="text-base font-medium text-fg">
@@ -251,11 +260,13 @@ function QuestionBody({
   pending,
   held,
   state,
+  onHandoffReady,
 }: {
   item: QuestionItem;
   pending: boolean;
   held: boolean;
   state: { answers: Record<string, string>; setAnswers: (value: Record<string, string>) => void };
+  onHandoffReady: (ready: boolean) => void;
 }) {
   const seen = new Set<string>();
   const prompt = item.prompt.trim();
@@ -271,7 +282,7 @@ function QuestionBody({
         return (
           <div key={entry.id} className="flex flex-col gap-2">
             {item.assistantHandoff ? (
-              <AssistantHandoffQuestion handoff={item.assistantHandoff} />
+              <AssistantHandoffQuestion handoff={item.assistantHandoff} onReady={onHandoffReady} />
             ) : showText ? (
               <p className="text-base font-medium text-fg">{entry.question}</p>
             ) : null}
@@ -327,6 +338,7 @@ function QuestionSubmit({
   held,
   holdId,
   state,
+  confirmationReady,
   onSubmit,
 }: {
   item: QuestionItem;
@@ -334,10 +346,12 @@ function QuestionSubmit({
   held: boolean;
   holdId: string;
   state: { answers: Record<string, string> };
+  confirmationReady: boolean;
   onSubmit?: (userInputRequestId: string, answers: Record<string, [string]>) => void;
 }) {
   const complete = item.questions.every((entry) => Boolean(state.answers[entry.id]?.trim()));
   const why = `sheet-answer-${item.id}`;
+  const canSubmit = complete && confirmationReady;
   return (
     <>
       {!complete && !pending && !held ? (
@@ -345,10 +359,10 @@ function QuestionSubmit({
       ) : null}
       <Button
         className="self-start"
-        isDisabled={!complete || pending || held || !onSubmit}
+        isDisabled={!canSubmit || pending || held || !onSubmit}
         aria-describedby={held ? holdId : !complete || pending ? `${why}-wait` : why}
         onPress={() => {
-          if (!onSubmit || !complete || held) return;
+          if (!onSubmit || !canSubmit || held) return;
           onSubmit(
             item.userInputRequestId,
             Object.fromEntries(

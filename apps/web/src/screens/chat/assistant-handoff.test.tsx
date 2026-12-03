@@ -30,6 +30,33 @@ const handoff = {
   input: 'Compare notebook prices and report the best option',
 };
 
+const selectedHandoff = {
+  ...handoff,
+  agentId: 'agent_scout',
+  modelId: 'model_reasoning',
+};
+
+const RESEARCH_ADMISSION = {
+  membershipStatus: 'active',
+  accessCause: 'membership',
+  isOwner: true,
+  membershipRevision: 1,
+  ownerUserId: USER,
+  registryRevision: 1,
+  workspace: {
+    id: TARGET_WORKSPACE,
+    name: 'Research workspace',
+    kind: 'research',
+    status: 'active',
+    counts: { threadCount: 2, artifactCount: 0, knowledgeEntryCount: 0 },
+    createdAt: '2026-07-21T00:00:00.000Z',
+    updatedAt: '2026-07-21T00:00:00.000Z',
+  },
+};
+
+const SELECTION_SENTENCE =
+  'Confirm this task for Research workspace using the Scout Agent and the Reasoning model.';
+
 const requestItem = ItemSchema.parse({
   id: REQUEST_ITEM,
   owner: { kind: 'workspace', workspaceId: ORIGIN_WORKSPACE },
@@ -92,34 +119,49 @@ const statusItem = ItemSchema.parse({
   completedAt: '2026-07-21T00:00:04.000Z',
 });
 
-function queryClientWithWorkspaces() {
+function queryClientWithWorkspaces(seedWorkspace = true) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  queryClient.setQueryData(chatKeys.workspaceSummaries, [
-    {
-      membershipStatus: 'active',
-      accessCause: 'membership',
-      isOwner: true,
-      membershipRevision: 1,
-      ownerUserId: USER,
-      registryRevision: 1,
-      workspace: {
-        id: TARGET_WORKSPACE,
-        name: 'Research workspace',
-        kind: 'research',
-        status: 'active',
-        counts: { threadCount: 2, artifactCount: 0, knowledgeEntryCount: 0 },
-        createdAt: '2026-07-21T00:00:00.000Z',
-        updatedAt: '2026-07-21T00:00:00.000Z',
-      },
-    },
-  ]);
+  if (seedWorkspace) queryClient.setQueryData(chatKeys.workspaceSummaries, [RESEARCH_ADMISSION]);
   return queryClient;
 }
 
-function renderWithQuery(node: React.ReactNode) {
+function handoffClient(operations?: object): CoreClient {
+  return {
+    operations: {
+      'workspace.list': vi.fn(async () => ({ items: [RESEARCH_ADMISSION] })),
+      'workspace.resources': vi.fn(async () => ({ agents: [] })),
+      'conversation.targets': vi.fn(async () => ({
+        workspaceId: TARGET_WORKSPACE,
+        threadId: null,
+        targets: [],
+        defaultTargetRef: 'new-task-worker',
+      })),
+      ...operations,
+    },
+  } as unknown as CoreClient;
+}
+
+function renderWithQuery(
+  node: React.ReactNode,
+  options?: { seedWorkspace?: boolean; operations?: object }
+) {
   return render(
-    <QueryClientProvider client={queryClientWithWorkspaces()}>{node}</QueryClientProvider>
+    <QueryClientProvider client={queryClientWithWorkspaces(options?.seedWorkspace !== false)}>
+      <CoreClientProvider client={handoffClient(options?.operations)}>{node}</CoreClientProvider>
+    </QueryClientProvider>
   );
+}
+
+function requestWithHandoff(next: typeof handoff | typeof selectedHandoff) {
+  if (requestItem.type !== 'user-input-request') throw new Error('request fixture');
+  return ItemSchema.parse({
+    ...requestItem,
+    questions: requestItem.questions.map((question) => ({
+      ...question,
+      question: `Confirm this exact shared work and receiving Workspace: ${JSON.stringify(next)}`,
+    })),
+    assistantHandoff: next,
+  });
 }
 
 describe('Assistant handoff presentation', () => {
@@ -249,5 +291,133 @@ describe('Assistant handoff presentation', () => {
     expect(turnRead).toHaveBeenCalledWith(
       expect.objectContaining({ threadId: WRONG_THREAD, turnId: WORKER_TURN })
     );
+  });
+
+  it('shows a handoff that carries both an Agent and a model by name', async () => {
+    const item = requestWithHandoff(selectedHandoff);
+    if (item.type !== 'user-input-request') throw new Error('request fixture');
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    const operations = {
+      'workspace.resources': vi.fn(async () => ({
+        agents: [{ id: 'agent_scout', name: 'Scout' }],
+      })),
+      'conversation.targets': vi.fn(async () => ({
+        workspaceId: TARGET_WORKSPACE,
+        threadId: null,
+        targets: [
+          {
+            targetRef: 'new-task-worker',
+            logicalModels: [{ id: 'model_reasoning', label: 'Reasoning', capabilities: ['chat'] }],
+          },
+        ],
+        defaultTargetRef: 'new-task-worker',
+      })),
+    };
+    const phone = renderWithQuery(
+      <DecisionSheet
+        item={item}
+        actor="Assistant"
+        blocking={false}
+        effectText={null}
+        more={0}
+        onSubmitAnswers={submit}
+        onClose={() => {}}
+      />,
+      { operations }
+    );
+
+    expect(await screen.findByText(SELECTION_SENTENCE)).toBeInTheDocument();
+    expect(screen.queryByText('agent_scout')).not.toBeInTheDocument();
+    expect(screen.queryByText('model_reasoning')).not.toBeInTheDocument();
+    expect(screen.queryByText(TARGET_WORKSPACE)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'Confirm exact handoff' }));
+    await user.click(screen.getByRole('button', { name: 'Submit answers' }));
+    expect(submit).toHaveBeenCalledWith('uir_handoff', { handoff: ['Confirm exact handoff'] });
+    phone.unmount();
+
+    submit.mockClear();
+    const laptop = renderWithQuery(<ItemView item={item} onSubmitAnswers={submit} />, {
+      operations,
+    });
+    expect(await screen.findByText(SELECTION_SENTENCE)).toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'Confirm exact handoff' }));
+    await user.click(screen.getByRole('button', { name: 'Submit answers' }));
+    expect(submit).toHaveBeenCalledWith('uir_handoff', { handoff: ['Confirm exact handoff'] });
+    laptop.unmount();
+
+    renderWithQuery(<ItemView item={item} onSubmitAnswers={submit} />, {
+      seedWorkspace: false,
+      operations: {
+        'workspace.list': vi.fn(() => new Promise(() => {})),
+        'workspace.resources': vi.fn(() => new Promise(() => {})),
+        'conversation.targets': vi.fn(() => new Promise(() => {})),
+      },
+    });
+    expect(screen.queryByText(/the selected workspace/)).not.toBeInTheDocument();
+    expect(screen.queryByText(TARGET_WORKSPACE)).not.toBeInTheDocument();
+    expect(screen.queryByText('agent_scout')).not.toBeInTheDocument();
+    expect(screen.queryByText('model_reasoning')).not.toBeInTheDocument();
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'Confirm exact handoff' }));
+    expect(screen.getByRole('button', { name: 'Submit answers' })).toBeDisabled();
+  });
+
+  it('shows the receiving Thread link after a 404 Turn read becomes readable', async () => {
+    if (statusItem.type !== 'status') throw new Error('status fixture');
+    let proved = false;
+    const turnRead = vi.fn(async (input: { threadId: string; turnId: string }) => {
+      if (!proved) throw new ApiCallError(404, 'Turn not found.');
+      if (input.threadId === RECEIVING_THREAD && input.turnId === WORKER_TURN) return {};
+      throw new ApiCallError(404, 'Turn not found.');
+    });
+    const client = {
+      operations: {
+        'thread.timeline': vi.fn(async () => ({
+          items: [],
+          beforeCursor: null,
+          afterCursor: null,
+        })),
+        'thread.list': vi.fn(async (input: { workspaceId: string }) => ({
+          items:
+            input.workspaceId === ORIGIN_WORKSPACE
+              ? [
+                  {
+                    id: RECEIVING_THREAD,
+                    parentThreadId: ORIGIN_THREAD,
+                    threadSource: 'worker',
+                    status: 'active',
+                  },
+                ]
+              : [],
+        })),
+        'turn.read': turnRead,
+      },
+    } as unknown as CoreClient;
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <MemoryRouter>
+            <ItemView item={statusItem} />
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    expect(
+      screen.queryByRole('link', { name: 'Open the receiving Thread' })
+    ).not.toBeInTheDocument();
+    const refresh = await screen.findByRole('button', { name: 'Try again' });
+    expect(
+      screen.queryByRole('link', { name: 'Open the receiving Thread' })
+    ).not.toBeInTheDocument();
+    expect(turnRead.mock.calls.length).toBeGreaterThan(1);
+    proved = true;
+    await user.click(refresh);
+    const link = await screen.findByRole('link', { name: 'Open the receiving Thread' });
+    expect(link).toHaveAttribute('href', `/w/${ORIGIN_WORKSPACE}/t/${RECEIVING_THREAD}`);
   });
 });
