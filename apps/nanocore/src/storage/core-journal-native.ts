@@ -4455,13 +4455,23 @@ export function isRetiredOriginalAgentSessionBinding(
   // placement contradictions without decoding them through this history-only reader.
   if (
     !native
-      .prepare(`SELECT 1 FROM sandbox_runtime_records
-        WHERE sandbox_binding_ref = ? AND release_proof_ref IS NOT NULL LIMIT 1`)
-      .get(session.sandboxBindingRef)
+      .prepare(`SELECT 1 FROM agent_session_runtime_bindings b
+        JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
+        WHERE b.agent_session_runtime_binding_id=? AND s.release_proof_ref IS NOT NULL LIMIT 1`)
+      .get(bindingId)
   )
     return false;
   const original = readOriginalNanoHostPlacementForAttempt({ sqlite: native }, session, 'retained');
   if (!original?.placement.releaseProofRef || !original.placement.providerNativeId) return false;
+  // An earlier closed Turn can share this AgentSession and Sandbox. Its late ACK does not own
+  // the projection kept for the attempt named by the original retirement reservation.
+  const closure = readCorePlacementRetirement(
+    core,
+    original.sandboxBindingRef,
+    original.placement.sandboxRuntimeId
+  );
+  if (closure?.control.attemptId !== attempt.attemptId) return false;
   const belongs = native
     .prepare(`SELECT 1 FROM agent_session_runtime_bindings b
     JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id

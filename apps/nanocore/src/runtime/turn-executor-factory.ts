@@ -177,6 +177,7 @@ import type {
   ExecutionInvocation,
   ExecutionJournalIntent,
   ExecutionStepJournalReader,
+  ExecutionStepRef,
 } from './execution-step-journal.js';
 import { type HarnessLoginContext, requireHarnessLoginBinding } from './harness-login-authority.js';
 import { commandInputHash } from './idempotent-command.js';
@@ -2434,6 +2435,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ),
         {
           ...(typeof reason === 'string' ? { reasonCode: reason } : {}),
+          ...(pending.operation === 'session.close' &&
+          result.disposition === 'refused' &&
+          reason === 'cleanup_required' &&
+          pending.journal?.consumerReceipt &&
+          pending.journal.child
+            ? {
+                refusedClose: {
+                  execution: pending.journal.child.execution.ref,
+                  stepId: pending.journal.child.stepId,
+                },
+              }
+            : {}),
           ...(startup.success && startup.data.explanation
             ? { explanation: startup.data.explanation }
             : {}),
@@ -4178,6 +4191,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         !!agentSessionId &&
         session.sharedHarness.bindings.has(agentSessionId);
       let widenCleanup = abandonedCapture || options?.wholeSandbox === true;
+      let refusedClose: ExecutionStepRef | undefined;
       if (!widenCleanup && (closeUnprovedOwner || closeInspectedBinding) && session) {
         try {
           await this.collectWorkspaceSnapshot(session, 'release');
@@ -4196,7 +4210,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           if (!isCleanupRequiredRefusal(error)) {
             throw error;
           }
-          // The still-live owner issues the first wider delete. A conflict stays a refusal.
+          // Only this consumed refusal can name the first wider Delete in its Workspace journal.
+          refusedClose = error.refusedClose;
           widenCleanup = true;
         }
       } else if (!(session?.turnStarted && session.terminalInspectionComplete)) {
@@ -4260,7 +4275,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               !session || session.sharedHarness.sandbox.bridgeOpen,
               durableSandbox?.originPhysicalEpoch,
               recovery?.carriage,
-              options?.resumeAbandonedCapture
+              options?.resumeAbandonedCapture,
+              undefined,
+              refusedClose
             );
             if (proof) recovery?.prove(proof);
             if (
@@ -4970,7 +4987,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     retiringSandboxOrigin?: string,
     cleanupCarriage?: NanoHostCleanupCarriage,
     resumeAbandonedCapture?: true,
-    incomingRetirementClaim?: IncomingRetirementClaim
+    incomingRetirementClaim?: IncomingRetirementClaim,
+    refusedClose?: ExecutionStepRef
   ): Promise<NanoHostClaimedCleanupResult | undefined> {
     const anchor = this.readNanoHost((native) =>
       getWorkerBackendSession(native, cleanupInput.attemptId)
@@ -5017,7 +5035,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         undefined,
         undefined,
         cleanupCarriage,
-        resumeAbandonedCapture
+        resumeAbandonedCapture,
+        undefined,
+        operation === 'sandbox.delete' ? refusedClose : undefined
       );
       if (cleanupCarriage && operation === 'sandbox.delete') {
         const { requestId } = createNanoHostEffectRequest(
@@ -10321,7 +10341,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     grantDeadlineUnixMs?: number,
     cleanupCarriage?: NanoHostCleanupCarriage,
     requireMatchingDeletion?: true,
-    incomingRetirementClaim?: IncomingRetirementClaim
+    incomingRetirementClaim?: IncomingRetirementClaim,
+    refusedClose?: ExecutionStepRef
   ): Promise<Record<string, unknown>> {
     if (!this.sessionDispatch) {
       throw new Error('NanoHost fixed-effect dispatcher is not configured.');
@@ -10558,6 +10579,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           {
             operationId: request.requestId!,
             deadline: new Date(deadlineUnixMs).toISOString(),
+            ...(refusedClose ? { inspectedStep: refusedClose } : {}),
             ...createPreparation,
           }
         )
@@ -10939,6 +10961,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       await consumption;
     };
     let result: Record<string, unknown>;
+    let issued = false;
     try {
       const assertBeforeEnqueue = await beforeDelivery();
       const original = assertBeforeEnqueue();
@@ -10950,6 +10973,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ...(cleanupCarriage ? { cleanupCarriage } : {}),
         signal: effectSignal,
         beforeDelivery,
+        ...(refusedClose
+          ? {
+              observeFirstWrite: () => {
+                issued = true;
+              },
+            }
+          : {}),
         consumeResult,
         deliveryDeadlineUnixMs: Math.min(deadlineUnixMs, grantDeadlineUnixMs ?? Infinity),
       };
@@ -10975,14 +11005,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (fingerprint === undefined) {
         const prior = await reader.readInvocation(ref);
         if (prior.state === 'intent') {
-          if (workspaceScope)
-            await endWorkerTurnJournalStep(
-              store,
-              workspaceScope,
-              journal,
-              notEnqueued ? 'failed' : 'unknown'
-            );
-          else await this.settleIdleCleanupJournal(journal, notEnqueued ? 'failed' : 'unknown');
+          if (workspaceScope) {
+            // A refusal-linked Delete without its first-write observation stays held as intent.
+            // Only its own issued attempt can become the unknown occurrence used on later coverage.
+            if (!refusedClose || notEnqueued || issued)
+              await endWorkerTurnJournalStep(
+                store,
+                workspaceScope,
+                journal,
+                notEnqueued ? 'failed' : 'unknown'
+              );
+          } else await this.settleIdleCleanupJournal(journal, notEnqueued ? 'failed' : 'unknown');
         }
       }
       if (recorded && notEnqueued)
@@ -12485,7 +12518,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 }
 
 /** Whether a Harness refusal asked the live owner to widen cleanup. */
-function isCleanupRequiredRefusal(error: unknown): boolean {
+function isCleanupRequiredRefusal(error: unknown): error is Error & {
+  readonly reasonCode: 'cleanup_required';
+  readonly refusedClose?: ExecutionStepRef;
+} {
   return (
     error instanceof Error &&
     'reasonCode' in error &&

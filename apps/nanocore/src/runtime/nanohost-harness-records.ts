@@ -29,6 +29,7 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import {
   hasAppliedOriginalEpochFence,
+  inspectAcceptedNanoHostFinalInDb,
   isRetiredOriginalAgentSessionBinding,
   readAppliedOriginalEpochFenceRef,
   requireCorePlacementWriterAbsence,
@@ -60,6 +61,7 @@ import {
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
+  readExecutionJournalRoot,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
 import type { ExecutionInvocation, LinkedExecutionInspection } from './execution-step-journal.js';
@@ -71,7 +73,11 @@ import {
   nanoHostHarnessCompatibilityKey,
   nanoHostSandboxCompatibilityKey,
 } from './nanohost-compatibility.js';
-import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostCleanupEffectInput,
+  nanoHostSandboxIdFromBackendSessionId,
+} from './nanohost-effect-identity.js';
 import {
   isNanoHostPhysicalEpoch,
   matchesNanoHostPhysicalEpoch,
@@ -3075,7 +3081,6 @@ export function readNanoHostRecoveredHarnessClose(
           session.originPhysicalEpoch
         ) !== attempt.fenceRef)) ||
     !['cleanup-pending', 'cleanup-failed'].includes(session.state) ||
-    !sandbox ||
     harness.operation !== 'session.close' ||
     !operationId ||
     sequence === null ||
@@ -3129,18 +3134,20 @@ export function readNanoHostRecoveredHarnessClose(
     return null;
 
   if (harness.operation_state === 'settled') {
-    if (
-      close.state !== 'completed' ||
-      !receipt ||
-      target.connectionGeneration !== Number(grant.generation) ||
-      target.physicalEpoch !== session.originPhysicalEpoch
-    )
-      return null;
+    if (!receipt) return null;
     const result = requireHarnessResult('session.close', receipt.result, harness.max_active_turns);
+    const widened =
+      result.disposition === 'refused' && result.body.reasonCode === 'cleanup_required';
     if (
-      result.disposition !== 'succeeded' ||
-      result.body.state !== 'closed' ||
-      result.body.privateState !== 'absent' ||
+      (widened
+        ? close.state !== 'failed'
+        : !sandbox ||
+          close.state !== 'completed' ||
+          result.disposition !== 'succeeded' ||
+          result.body.state !== 'closed' ||
+          result.body.privateState !== 'absent' ||
+          target.connectionGeneration !== Number(grant.generation) ||
+          target.physicalEpoch !== session.originPhysicalEpoch) ||
       !isDeepStrictEqual(receipt.retained.consumerContext, {
         workspaceId: attempt.workspaceId,
         threadId: attempt.threadId,
@@ -3151,12 +3158,13 @@ export function readNanoHostRecoveredHarnessClose(
     const consumption = requireConsumedHarnessResult(coreDb, harness);
     if (!consumption) return null;
     const consumer = harnessConsumerSchema.parse(readJsonObject(consumption));
+    const linked = readExecutionJournalLinkedInspections(workspace, close.ref);
     if (
       !('turnId' in consumer) ||
       consumer.turnId !== attempt.turnId ||
       consumer.workspaceId !== attempt.workspaceId ||
       consumer.executionId !== executionId ||
-      !readExecutionJournalLinkedInspections(workspace, close.ref).some(
+      !linked.some(
         ({ inspection }) =>
           inspection.ref.execution.executionId === executionId &&
           inspection.ref.stepId === consumer.stepId &&
@@ -3178,12 +3186,72 @@ export function readNanoHostRecoveredHarnessClose(
       )
     )
       return null;
-    return { operationId, sequence, absence: false };
+    if (!widened) return { operationId, sequence, absence: false };
+
+    // A refusal never proves absence. Join the original issued Delete to this exact refusal;
+    // only applied coverage of its old domain can finish the unknown Delete and pending sends.
+    const placement = readOriginalNanoHostPlacementForAttempt(owner, session, 'retained');
+    if (
+      placement?.placement.sandboxRuntimeId !== harness.sandbox_runtime_id ||
+      target.physicalEpoch === session.originPhysicalEpoch ||
+      target.connectionGeneration <= Number(grant.generation) ||
+      !hasAppliedOriginalEpochFence(coreDb, owner.sqlite, target, session.originPhysicalEpoch) ||
+      attempt.disposition !== 'accepted' ||
+      inspectAcceptedNanoHostFinalInDb(coreDb, owner.sqlite, attempt.attemptId).state !==
+        'settled' ||
+      harness.active_turn_count !== 0 ||
+      harness.drain_state !== 'draining' ||
+      !isDeepStrictEqual(readHarnessConsumerContext(owner, harness, command), {
+        workspaceId: attempt.workspaceId,
+        threadId: attempt.threadId,
+      })
+    )
+      return null;
+    const deletes = workspace.sqlite
+      .prepare(`SELECT step_id FROM control_execution_steps WHERE execution_id=?
+        AND json_extract(invocation_json,'$.carriage.operation')='sandbox.delete'
+        AND json_extract(control_json,'$.kind')<>'consume-receipt' LIMIT 2`)
+      .pluck()
+      .all(executionId) as string[];
+    if (deletes.length !== 1) return null;
+    const deletion = readExecutionJournalInvocation(workspace, {
+      execution: close.ref.execution,
+      stepId: deletes[0]!,
+    });
+    const { requestId } = createNanoHostEffectRequest(
+      session,
+      attempt.attemptId,
+      'sandbox.delete',
+      nanoHostCleanupEffectInput(session, attempt.attemptId)
+    );
+    const carriage = {
+      operation: 'sandbox.delete',
+      requestId,
+      sequence: null,
+      bindingRef: attempt.bindingRef,
+    };
+    return deletion.state === 'unknown' &&
+      deletion.control.outputRefs.length === 0 &&
+      linked.some(({ inspection }) => isDeepStrictEqual(inspection.ref, deletion.ref)) &&
+      isDeepStrictEqual(deletion.carriage, carriage) &&
+      deletion.control.attemptId === attempt.attemptId &&
+      deletion.control.operationId === requestId &&
+      deletion.control.kind === 'inspect-cleanup' &&
+      deletion.control.workId === attempt.turnId &&
+      deletion.control.fingerprint ===
+        commandInputHash({
+          execution: readExecutionJournalRoot(workspace, deletion.ref.execution).fingerprint,
+          kind: 'inspect-cleanup',
+          carriage,
+        })
+      ? { operationId, sequence, absence: true }
+      : null;
   }
 
   if (
-    !(harness.operation_state === 'dispatched' && close.state === 'intent') &&
-    !(harness.operation_state === 'unknown' && close.state === 'unknown')
+    !sandbox ||
+    (!(harness.operation_state === 'dispatched' && close.state === 'intent') &&
+      !(harness.operation_state === 'unknown' && close.state === 'unknown'))
   )
     return null;
   if (

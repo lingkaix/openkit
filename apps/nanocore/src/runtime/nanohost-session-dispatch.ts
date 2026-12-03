@@ -340,6 +340,8 @@ export interface NanoHostSessionEffectRequest {
   readonly beforeDelivery?:
     | (() => FirstWritePreparation | Promise<FirstWritePreparation>)
     | undefined;
+  /** Notifies the producer after the synchronous first write of its exact pending occurrence. */
+  readonly observeFirstWrite?: (() => void) | undefined;
   /** Original wall deadline of the producer supplying the bounded wait signal. */
   readonly deliveryDeadlineUnixMs?: number;
   /** Consumes the owner's outcome before acknowledgement. Live Create and storage inspection receive the authenticated connection generation. */
@@ -850,6 +852,7 @@ function snapshotEffectRequest(
     input,
     signal: request.signal,
     beforeDelivery: request.beforeDelivery,
+    observeFirstWrite: request.observeFirstWrite,
     consumeResult: request.consumeResult,
     ...(deliveryDeadlineUnixMs !== undefined ? { deliveryDeadlineUnixMs } : {}),
     ...(requestId !== undefined ? { requestId } : {}),
@@ -871,6 +874,7 @@ interface PendingEffectView {
   readonly deliveryDeadlineUnixMs?: number | undefined;
   readonly deliveryDeadlineMonotonicMs?: number | undefined;
   readonly beforeDelivery?: NanoHostSessionEffectRequest['beforeDelivery'];
+  readonly observeFirstWrite?: NanoHostSessionEffectRequest['observeFirstWrite'];
   readonly consumeResult?: NanoHostSessionEffectRequest['consumeResult'];
   /** Original owner of queued or retained result methods. */
   readonly callbackReceiver?: NanoHostSessionEffectRequest | NanoHostResultOnlyExpectation;
@@ -1818,6 +1822,7 @@ export function createNanoHostSessionDispatch(
                     ? performance.now() + LIVE_FILE_EXPORT_WAIT_MS
                     : undefined,
               beforeDelivery: request.beforeDelivery,
+              observeFirstWrite: request.observeFirstWrite,
               consumeResult: request.consumeResult,
               ...(request.beforeDelivery || request.consumeResult
                 ? { callbackReceiver: originalRequest }
@@ -2284,6 +2289,7 @@ export function createNanoHostSessionDispatch(
             createReceipts.onCreateAccepted(pending, pollingReadiness);
           completedEffectPollConnections.add(physicalConnection);
           write();
+          pending.observeFirstWrite?.();
         });
       };
       let command = { ...snapshotEffectData(originalCommand, operation === 'reference.import') };

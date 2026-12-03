@@ -673,7 +673,12 @@ export function bindBootNanoHostAttemptRecovery(
       });
     },
     settleClaimAbsence: async ({ lease: originalLease, session, proof, target, identity, now }) => {
-      if (!cleanupOwners || !isDeepStrictEqual(identity, cleanupIdentity(session))) return hold;
+      if (
+        !cleanupOwners ||
+        cleanupOwners.isTurnExecutionActive(originalLease.grant.turnId) ||
+        !isDeepStrictEqual(identity, cleanupIdentity(session))
+      )
+        return hold;
       let lease = originalLease;
       let earlyFence: string | undefined;
       const later = target.physicalEpoch !== session.originPhysicalEpoch;

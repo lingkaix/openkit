@@ -2453,13 +2453,17 @@ function applyNanoHostOwnerMutation(
                 : undefined;
             const close =
               closeResult && classification.kind === 'transition' && workspace
-                ? readNanoHostRecoveredHarnessClose(
-                    core,
-                    { sqlite },
-                    workspace,
-                    lease,
-                    classification.target,
-                    proof.cleanupUnknownAt
+                ? withCurrentPeerRead(owner.path, owner.identity, (native) =>
+                    // Read the accepted final from the pinned, committed Native snapshot.
+                    // This owner has not changed the session or its Harness in this transaction.
+                    readNanoHostRecoveredHarnessClose(
+                      core,
+                      { sqlite: native },
+                      workspace,
+                      lease,
+                      classification.target,
+                      proof.cleanupUnknownAt
+                    )
                   )
                 : null;
             // The original coverage receipt does not detach an activated writer. Read the
