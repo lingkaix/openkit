@@ -1,0 +1,828 @@
+{
+  "version": 1,
+  "sourceRoot": "apps/nanocore/src",
+  "modules": [
+    {
+      "id": "M1",
+      "name": "ProtocolAndDbKernel",
+      "ownedObjects": [],
+      "pathGlobs": [
+        "apps/nanocore/src/runtime/conversation-identity.ts",
+        "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
+        "apps/nanocore/src/storage/app-db.ts",
+        "apps/nanocore/src/storage/canonical-write-capacity.ts",
+        "apps/nanocore/src/storage/configured-file-admission.ts",
+        "apps/nanocore/src/storage/control-store.ts",
+        "apps/nanocore/src/storage/control-store-input.ts",
+        "apps/nanocore/src/storage/control-store-worker.ts",
+        "apps/nanocore/src/storage/control-store-worker-client.ts",
+        "apps/nanocore/src/storage/db.ts",
+        "apps/nanocore/src/storage/file-reserve.ts",
+        "apps/nanocore/src/storage/fs-layout.ts",
+        "apps/nanocore/src/storage/immutable-content.ts",
+        "apps/nanocore/src/storage/immutable-content-publish.ts",
+        "apps/nanocore/src/storage/immutable-content-read.ts",
+        "apps/nanocore/src/storage/migrate.ts",
+        "packages/protocol/src/**/*.ts",
+        "packages/worker-protocol/src/**/*.ts"
+      ],
+      "publicEntryPoints": [
+        {
+          "name": "canonicalJsonText",
+          "kind": "function",
+          "path": "packages/protocol/src/common/canonical-json.ts",
+          "line": 5
+        },
+        {
+          "name": "compareCodeUnits",
+          "kind": "function",
+          "path": "packages/protocol/src/common/string-order.ts",
+          "line": 2
+        },
+        {
+          "name": "createNanoHostEffectRequest",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
+          "line": 19
+        },
+        {
+          "name": "stableNanoHostEffectJson",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
+          "line": 95
+        },
+        {
+          "name": "nanoHostSandboxIdFromBackendSessionId",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
+          "line": 109
+        },
+        {
+          "name": "openCoreDb",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/db.ts",
+          "line": 440
+        },
+        {
+          "name": "openCoreDbWithIntegrityCheck",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/db.ts",
+          "line": 462
+        },
+        {
+          "name": "isSqliteBusy",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/app-db.ts",
+          "line": 190
+        }
+      ]
+    },
+    {
+      "id": "M2",
+      "name": "WorkspaceOwner",
+      "ownedObjects": [
+        "workspace_registry",
+        "control_workspaces",
+        "Workspace deletion request JSON",
+        "workspace_capture_records",
+        "workspace_quarantine_records",
+        "workspace_reconciliation_records",
+        "workspace_members",
+        "workspace_invitations"
+      ],
+      "pathGlobs": [
+        "apps/nanocore/src/workspace-*.ts",
+        "apps/nanocore/src/runtime/workspace-*.ts",
+        "apps/nanocore/src/storage/workspace-*.ts",
+        "apps/nanocore/src/storage/schema/workspace-*.ts",
+        "apps/nanocore/src/bootstrap/boot-workspace-walk.ts",
+        "apps/nanocore/src/bootstrap/readiness.ts",
+        "apps/nanocore/src/bootstrap/workspace-recovery.ts",
+        "apps/nanocore/src/lib/store.ts",
+        "apps/nanocore/src/storage/control-store-recovery.ts",
+        "apps/nanocore/src/storage/control-store-worker.ts",
+        "apps/nanocore/src/storage/control-store-worker-client.ts"
+      ],
+      "publicEntryPoints": [
+        {
+          "name": "createWorkspaceInvitation",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace-sharing.ts",
+          "line": 357
+        },
+        {
+          "name": "acceptWorkspaceInvitation",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace-sharing.ts",
+          "line": 414
+        },
+        {
+          "name": "removeWorkspaceMember",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace-sharing.ts",
+          "line": 540
+        },
+        {
+          "name": "transferWorkspaceOwnership",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace-sharing.ts",
+          "line": 592
+        },
+        {
+          "name": "recoverWorkspaceAccess",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace-sharing.ts",
+          "line": 647
+        },
+        {
+          "name": "retireQuarantinedWorkspaceRegistry",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace-sharing.ts",
+          "line": 749
+        },
+        {
+          "name": "beginWorkspaceDeletion",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace-sharing.ts",
+          "line": 765
+        },
+        {
+          "name": "completeWorkspaceDeletion",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace-sharing.ts",
+          "line": 799
+        },
+        {
+          "name": "recoverDeletedWorkspaceRegistry",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace-sharing.ts",
+          "line": 841
+        },
+        {
+          "name": "createWorkspaceSyncOperationImplementations",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/workspace-sync-operations.ts",
+          "line": 95
+        }
+      ]
+    },
+    {
+      "id": "M3",
+      "name": "TurnAndSessionOwner",
+      "ownedObjects": [
+        "control_turns",
+        "control_threads",
+        "control_agent_sessions",
+        "worker_turn_checkpoints",
+        "pending_requests",
+        "task_turn_terminal_facts",
+        "server_work_intents",
+        "recurring_schedules, recurring_occurrences & recurring_expired_ranges"
+      ],
+      "pathGlobs": [
+        "apps/nanocore/src/thread-*.ts",
+        "apps/nanocore/src/turn-*.ts",
+        "apps/nanocore/src/mode-entry-routes.ts",
+        "apps/nanocore/src/pending-request-operations.ts",
+        "apps/nanocore/src/quick-chat-agent.ts",
+        "apps/nanocore/src/goal-operation-implementations.ts",
+        "apps/nanocore/src/external-trigger-operations.ts",
+        "apps/nanocore/src/automation-operations.ts",
+        "apps/nanocore/src/runtime/goal-*.ts",
+        "apps/nanocore/src/runtime/pending-request*.ts",
+        "apps/nanocore/src/runtime/task-*.ts",
+        "apps/nanocore/src/runtime/recurring-*.ts",
+        "apps/nanocore/src/runtime/external-trigger-*.ts",
+        "apps/nanocore/src/runtime/conversation-worker-claim.ts",
+        "apps/nanocore/src/runtime/feedback.ts",
+        "apps/nanocore/src/runtime/orchestrator.ts",
+        "apps/nanocore/src/runtime/prepare-next-turn.ts",
+        "apps/nanocore/src/runtime/product-turn-start.ts",
+        "apps/nanocore/src/runtime/worker-checkpoints.ts",
+        "apps/nanocore/src/runtime/cancelled-admission-checkpoint-cleanup.ts",
+        "apps/nanocore/src/runtime/turn-executor-factory.ts",
+        "apps/nanocore/src/runtime/worker-governance-turn-executor.ts",
+        "apps/nanocore/src/storage/control-store-products.ts",
+        "apps/nanocore/src/storage/control-store-product-records.ts",
+        "apps/nanocore/src/storage/control-store-pending*.ts",
+        "apps/nanocore/src/storage/control-store-checkpoints.ts",
+        "apps/nanocore/src/storage/control-store-admission*.ts",
+        "apps/nanocore/src/storage/control-store-recovery.ts",
+        "apps/nanocore/src/storage/control-store-worker.ts",
+        "apps/nanocore/src/storage/control-store-worker-client.ts",
+        "apps/nanocore/src/storage/recurring-*.ts",
+        "apps/nanocore/src/storage/server-work-*.ts",
+        "apps/nanocore/src/storage/thread-*.ts",
+        "apps/nanocore/src/storage/agent-session-status.ts",
+        "apps/nanocore/src/storage/native-thread-login.ts",
+        "apps/nanocore/src/storage/vault-native.ts",
+        "apps/nanocore/src/storage/schema/work-product.ts",
+        "apps/nanocore/src/storage/schema/goals.ts",
+        "apps/nanocore/src/storage/schema/worker-turn-checkpoints.ts",
+        "apps/nanocore/src/lib/store.ts"
+      ],
+      "publicEntryPoints": [
+        {
+          "name": "startTurn",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/orchestrator.ts",
+          "line": 287
+        },
+        {
+          "name": "raisePendingRequest",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/pending-requests.ts",
+          "line": 708
+        },
+        {
+          "name": "denyPendingRequest",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/pending-requests.ts",
+          "line": 787
+        },
+        {
+          "name": "upsertWorkerCheckpoint",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-checkpoints.ts",
+          "line": 799
+        },
+        {
+          "name": "updateWorkerCheckpoint",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-checkpoints.ts",
+          "line": 810
+        },
+        {
+          "name": "clearWorkerCheckpointInDb",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-checkpoints.ts",
+          "line": 513
+        },
+        {
+          "name": "prepareControlEntries",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/control-store-products.ts",
+          "line": 726
+        },
+        {
+          "name": "prepareControlPublication",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/control-store-products.ts",
+          "line": 1826
+        }
+      ]
+    },
+    {
+      "id": "M4",
+      "name": "SchedulerAndAttemptOwner",
+      "ownedObjects": [
+        "scheduler_admission_entries",
+        "scheduler_execution_attempts",
+        "worker_backend_sessions",
+        "worker_start_bindings",
+        "worker_control_records",
+        "worker_control_rejected_evidence",
+        "worker_control_sequence_fingerprints",
+        "worker_image_settlements"
+      ],
+      "pathGlobs": [
+        "apps/nanocore/src/scheduler-records.ts",
+        "apps/nanocore/src/runtime/scheduler-admission-operations.ts",
+        "apps/nanocore/src/runtime/scheduler-attempt-maintenance-service.ts",
+        "apps/nanocore/src/runtime/scheduler-dispatch-frozen-input.ts",
+        "apps/nanocore/src/runtime/scheduler-dispatch-input.ts",
+        "apps/nanocore/src/runtime/scheduler-dispatch-loop.ts",
+        "apps/nanocore/src/runtime/scheduler-dispatch-service.ts",
+        "apps/nanocore/src/runtime/scheduler-input-staging.ts",
+        "apps/nanocore/src/runtime/execution-attempt*.ts",
+        "apps/nanocore/src/runtime/execution-backend.ts",
+        "apps/nanocore/src/runtime/worker-backend-*.ts",
+        "apps/nanocore/src/runtime/worker-control-*.ts",
+        "apps/nanocore/src/runtime/worker-governance-*.ts",
+        "apps/nanocore/src/runtime/worker-turn-*.ts",
+        "apps/nanocore/src/runtime/worker-stage.ts",
+        "apps/nanocore/src/runtime/cancelled-admission-checkpoint-cleanup.ts",
+        "apps/nanocore/src/runtime/turn-executor-factory.ts",
+        "apps/nanocore/src/storage/execution-attempt-*.ts",
+        "apps/nanocore/src/storage/worker-backend-session-*.ts",
+        "apps/nanocore/src/storage/worker-control-*.ts",
+        "apps/nanocore/src/storage/core-journal-native.ts",
+        "apps/nanocore/src/storage/control-store-worker.ts",
+        "apps/nanocore/src/storage/control-store-worker-client.ts",
+        "apps/nanocore/src/storage/schema/scheduler-*.ts",
+        "apps/nanocore/src/storage/schema/worker-backend-sessions.ts"
+      ],
+      "publicEntryPoints": [
+        {
+          "name": "createSchedulerAdmissionEntry",
+          "kind": "function",
+          "path": "apps/nanocore/src/scheduler-records.ts",
+          "line": 289
+        },
+        {
+          "name": "denySchedulerAdmissionEntry",
+          "kind": "function",
+          "path": "apps/nanocore/src/scheduler-records.ts",
+          "line": 375
+        },
+        {
+          "name": "retryDeniedSchedulerAdmissionEntry",
+          "kind": "function",
+          "path": "apps/nanocore/src/scheduler-records.ts",
+          "line": 402
+        },
+        {
+          "name": "cancelSchedulerAdmissionEntry",
+          "kind": "function",
+          "path": "apps/nanocore/src/scheduler-records.ts",
+          "line": 468
+        },
+        {
+          "name": "findNextDispatchableSchedulerAdmissionEntry",
+          "kind": "function",
+          "path": "apps/nanocore/src/scheduler-records.ts",
+          "line": 790
+        },
+        {
+          "name": "createSchedulerExecutionAttempt",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/execution-attempts.ts",
+          "line": 67
+        },
+        {
+          "name": "bindSchedulerExecutionAttemptSession",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/execution-attempts.ts",
+          "line": 89
+        },
+        {
+          "name": "markSchedulerExecutionAttemptClosing",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/execution-attempts.ts",
+          "line": 135
+        },
+        {
+          "name": "closeSchedulerExecutionAttemptWithFence",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/execution-attempts.ts",
+          "line": 181
+        },
+        {
+          "name": "startSchedulerDispatchRetryService",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/scheduler-dispatch-service.ts",
+          "line": 52
+        }
+      ]
+    },
+    {
+      "id": "M5",
+      "name": "CloseoutCoordinator",
+      "ownedObjects": [
+        "control_executions & control_execution_steps",
+        "idempotency_requests",
+        "Data-root kernel exclusive lock",
+        "Active Policy quarantine statements"
+      ],
+      "pathGlobs": [
+        "apps/nanocore/src/administrator-cleanup-operations.ts",
+        "apps/nanocore/src/runtime/administrator-cleanup-view.ts",
+        "apps/nanocore/src/runtime/execution-journal.ts",
+        "apps/nanocore/src/runtime/execution-reconciler.ts",
+        "apps/nanocore/src/runtime/execution-step-journal.ts",
+        "apps/nanocore/src/runtime/core-journal-*.ts",
+        "apps/nanocore/src/runtime/nanohost-attempt-recovery.ts",
+        "apps/nanocore/src/runtime/nanohost-cleanup-continuation.ts",
+        "apps/nanocore/src/runtime/scheduler-restart-recovery.ts",
+        "apps/nanocore/src/runtime/worker-recovery*.ts",
+        "apps/nanocore/src/runtime/cancelled-admission-checkpoint-cleanup.ts",
+        "apps/nanocore/src/bootstrap/nanohost-recovery.ts",
+        "apps/nanocore/src/bootstrap/lock.ts",
+        "apps/nanocore/src/storage/core-journal-*.ts",
+        "apps/nanocore/src/storage/command-request-*.ts",
+        "apps/nanocore/src/storage/nanohost-recovery-native.ts",
+        "apps/nanocore/src/storage/control-store-recovery.ts",
+        "apps/nanocore/src/storage/control-store-worker.ts",
+        "apps/nanocore/src/storage/control-store-worker-client.ts",
+        "apps/nanocore/src/storage/work-observation-recovery.ts",
+        "apps/nanocore/src/storage/schema/execution-journal.ts"
+      ],
+      "publicEntryPoints": [
+        {
+          "name": "writeExecutionJournalIntent",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/execution-journal.ts",
+          "line": 1168
+        },
+        {
+          "name": "settleExecutionJournalStep",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/execution-journal.ts",
+          "line": 1377
+        },
+        {
+          "name": "commitSchedulerAttemptLifecycleStepInDb",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/execution-journal.ts",
+          "line": 1561
+        },
+        {
+          "name": "ExecutionReconciler",
+          "kind": "class",
+          "path": "apps/nanocore/src/runtime/execution-reconciler.ts",
+          "line": 92
+        },
+        {
+          "name": "readConsumedIdleDelete",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/execution-reconciler.ts",
+          "line": 41
+        },
+        {
+          "name": "acquireDataRootLock",
+          "kind": "function",
+          "path": "apps/nanocore/src/bootstrap/lock.ts",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "id": "M6",
+      "name": "SandboxAndVolumeOwner",
+      "ownedObjects": [
+        "sandbox_runtime_records",
+        "harness_instance_records",
+        "agent_session_runtime_bindings",
+        "agent_session_runtime_binding_image_digests",
+        "worker_storage_bindings",
+        "worker_storage_contributors",
+        "worker_storage_participants"
+      ],
+      "pathGlobs": [
+        "apps/nanocore/src/runtime/nanohost-harness*.ts",
+        "apps/nanocore/src/runtime/nanohost-capture-anchors.ts",
+        "apps/nanocore/src/runtime/nanohost-compatibility.ts",
+        "apps/nanocore/src/runtime/idle-cleanup-records.ts",
+        "apps/nanocore/src/runtime/worker-storage-binding*.ts",
+        "apps/nanocore/src/runtime/worker-environment-runtime-effects.ts",
+        "apps/nanocore/src/runtime/turn-executor-factory.ts",
+        "apps/nanocore/src/runtime/worker-governance-turn-executor.ts",
+        "apps/nanocore/src/worker-environments/**/*.ts",
+        "apps/nanocore/src/storage/worker-storage-binding-*.ts",
+        "apps/nanocore/src/storage/harness-lifecycle-*.ts",
+        "apps/nanocore/src/storage/nanohost-worker-binding.ts",
+        "apps/nanocore/src/storage/core-journal-native.ts",
+        "apps/nanocore/src/storage/control-store-worker.ts",
+        "apps/nanocore/src/storage/control-store-worker-client.ts",
+        "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
+        "apps/nanocore/src/storage/schema/worker-storage-bindings.ts"
+      ],
+      "publicEntryPoints": [
+        {
+          "name": "createNanoHostHarnessRuntime",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+          "line": 588
+        },
+        {
+          "name": "drainNanoHostHarnessAdmission",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+          "line": 783
+        },
+        {
+          "name": "drainNanoHostSandboxAdmission",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+          "line": 828
+        },
+        {
+          "name": "fenceNanoHostSandboxRuntime",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-harness-records.ts",
+          "line": 848
+        },
+        {
+          "name": "createWorkerStorageBinding",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+          "line": 157
+        },
+        {
+          "name": "reserveWorkerStorageAttachment",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+          "line": 344
+        },
+        {
+          "name": "activateWorkerStorageAttachment",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+          "line": 469
+        },
+        {
+          "name": "releaseWorkerStorageAttachment",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+          "line": 520
+        },
+        {
+          "name": "markWorkerStoragePurgePending",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+          "line": 602
+        },
+        {
+          "name": "settleWorkerStoragePurge",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+          "line": 638
+        }
+      ]
+    },
+    {
+      "id": "M7",
+      "name": "TransportAndVaultOwner",
+      "ownedObjects": [
+        "nanohost_runtime_targets",
+        "nanohost_integration_identities",
+        "nanohost_transport_tokens",
+        "Host filesystem credential slots",
+        "vault_grants",
+        "vault_references",
+        "vault_injection_plans",
+        "vault_injection_receipts",
+        "vault_use_records",
+        "Encrypted Vault file store",
+        "openkit_access_tokens"
+      ],
+      "pathGlobs": [
+        "apps/nanocore/src/auth/access-token*.ts",
+        "apps/nanocore/src/auth/nanohost-transport-*.ts",
+        "apps/nanocore/src/vault/**/*.ts",
+        "apps/nanocore/src/vault-injection-*.ts",
+        "apps/nanocore/src/runtime/nanohost-session-dispatch.ts",
+        "apps/nanocore/src/runtime/nanohost-runtime-target*.ts",
+        "apps/nanocore/src/runtime/worker-image-settlements*.ts",
+        "apps/nanocore/src/runtime/harness-login-*.ts",
+        "apps/nanocore/src/runtime/credential-helper-exchange.ts",
+        "apps/nanocore/src/runtime/provider-credential-binding.ts",
+        "apps/nanocore/src/runtime/worker-credential-*.ts",
+        "apps/nanocore/src/runtime/turn-executor-factory.ts",
+        "apps/nanocore/src/storage/nanohost-transport-owner.ts",
+        "apps/nanocore/src/storage/nanohost-epoch-*.ts",
+        "apps/nanocore/src/storage/runtime-target-*.ts",
+        "apps/nanocore/src/storage/worker-image-*.ts",
+        "apps/nanocore/src/storage/vault-*.ts",
+        "apps/nanocore/src/storage/access-token-verification-codecs.ts",
+        "apps/nanocore/src/storage/control-store-worker.ts",
+        "apps/nanocore/src/storage/control-store-worker-client.ts",
+        "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
+        "apps/nanocore/src/storage/schema/nanohost-transport-tokens.ts",
+        "apps/nanocore/src/storage/schema/vault-*.ts",
+        "apps/nanocore/src/storage/schema/worker-image-settlements.ts",
+        "apps/nanocore/src/bootstrap/vault.ts"
+      ],
+      "publicEntryPoints": [
+        {
+          "name": "createProductionNanoHostSessionDispatch",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.ts",
+          "line": 738
+        },
+        {
+          "name": "registerNanoHostTransportAdmissionRoutes",
+          "kind": "function",
+          "path": "apps/nanocore/src/auth/nanohost-transport-admission.ts",
+          "line": 367
+        },
+        {
+          "name": "isNanoHostTransportAdmissionPath",
+          "kind": "function",
+          "path": "apps/nanocore/src/auth/nanohost-transport-admission.ts",
+          "line": 470
+        },
+        {
+          "name": "authenticateHarnessLoginRequest",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/harness-login-authority.ts",
+          "line": 130
+        },
+        {
+          "name": "requireHarnessLoginBinding",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/harness-login-authority.ts",
+          "line": 228
+        },
+        {
+          "name": "narrowVaultGrant",
+          "kind": "function",
+          "path": "apps/nanocore/src/vault/vault-grants.ts",
+          "line": 31
+        },
+        {
+          "name": "createVaultGrant",
+          "kind": "function",
+          "path": "apps/nanocore/src/vault/vault-grants.ts",
+          "line": 51
+        },
+        {
+          "name": "revokeVaultGrant",
+          "kind": "function",
+          "path": "apps/nanocore/src/vault/vault-grants.ts",
+          "line": 66
+        },
+        {
+          "name": "createVaultReference",
+          "kind": "function",
+          "path": "apps/nanocore/src/vault/vault-references.ts",
+          "line": 34
+        },
+        {
+          "name": "advanceActiveVaultReferenceVersion",
+          "kind": "function",
+          "path": "apps/nanocore/src/vault/vault-references.ts",
+          "line": 64
+        },
+        {
+          "name": "rebindWorkspaceVaultReference",
+          "kind": "function",
+          "path": "apps/nanocore/src/vault/vault-references.ts",
+          "line": 94
+        }
+      ]
+    },
+    {
+      "id": "M8",
+      "name": "HostEpochRuntime",
+      "ownedObjects": [],
+      "pathGlobs": ["apps/nanohost/src/**/*.rs"],
+      "publicEntryPoints": [
+        {
+          "name": "EpochCoordinator",
+          "kind": "class",
+          "path": "apps/nanohost/src/epoch_coordinator.rs",
+          "line": 1349
+        },
+        {
+          "name": "create_sandbox",
+          "kind": "function",
+          "path": "apps/nanohost/src/epoch_coordinator.rs",
+          "line": 2762
+        },
+        {
+          "name": "execute_lifecycle_effect",
+          "kind": "function",
+          "path": "apps/nanohost/src/epoch_coordinator.rs",
+          "line": 2901
+        }
+      ]
+    },
+    {
+      "id": "M9",
+      "name": "TableDrivenTestSupport",
+      "ownedObjects": [],
+      "pathGlobs": [
+        "apps/nanocore/src/**/test-support/**/*.ts",
+        "apps/nanocore/src/**/*.test-support.ts",
+        "apps/nanocore/src/**/*.fixture.ts"
+      ],
+      "publicEntryPoints": [
+        {
+          "name": "openAdmittedTestNanoHost",
+          "kind": "function",
+          "path": "apps/nanocore/src/test-support/admitted-nanohost.ts",
+          "line": 12
+        },
+        {
+          "name": "seedAdmittedTestNanoHost",
+          "kind": "function",
+          "path": "apps/nanocore/src/test-support/admitted-nanohost.ts",
+          "line": 146
+        },
+        {
+          "name": "createNativeTaskAdmissionFixture",
+          "kind": "function",
+          "path": "apps/nanocore/src/test-support/native-task-admission.ts",
+          "line": 46
+        },
+        {
+          "name": "createTestQueueEntry",
+          "kind": "function",
+          "path": "apps/nanocore/src/test-support/scheduler-admissions.ts",
+          "line": 25
+        },
+        {
+          "name": "createTestStore",
+          "kind": "function",
+          "path": "apps/nanocore/src/test-support/store.ts",
+          "line": 62
+        },
+        {
+          "name": "openNanoHostTestOwner",
+          "kind": "function",
+          "path": "apps/nanocore/src/test-support/nanohost-owner.ts",
+          "line": 66
+        }
+      ]
+    }
+  ],
+  "allowedDependencies": [
+    {
+      "from": "M2",
+      "to": "M1"
+    },
+    {
+      "from": "M3",
+      "to": "M1"
+    },
+    {
+      "from": "M6",
+      "to": "M1"
+    },
+    {
+      "from": "M7",
+      "to": "M1"
+    },
+    {
+      "from": "M7",
+      "to": "M3"
+    },
+    {
+      "from": "M4",
+      "to": "M1"
+    },
+    {
+      "from": "M4",
+      "to": "M2"
+    },
+    {
+      "from": "M4",
+      "to": "M3"
+    },
+    {
+      "from": "M4",
+      "to": "M6"
+    },
+    {
+      "from": "M4",
+      "to": "M7"
+    },
+    {
+      "from": "M5",
+      "to": "M1"
+    },
+    {
+      "from": "M5",
+      "to": "M2"
+    },
+    {
+      "from": "M5",
+      "to": "M3"
+    },
+    {
+      "from": "M5",
+      "to": "M4"
+    },
+    {
+      "from": "M5",
+      "to": "M6"
+    },
+    {
+      "from": "M5",
+      "to": "M7"
+    },
+    {
+      "from": "M9",
+      "to": "M1"
+    },
+    {
+      "from": "M9",
+      "to": "M2"
+    },
+    {
+      "from": "M9",
+      "to": "M3"
+    },
+    {
+      "from": "M9",
+      "to": "M4"
+    },
+    {
+      "from": "M9",
+      "to": "M5"
+    },
+    {
+      "from": "M9",
+      "to": "M6"
+    },
+    {
+      "from": "M9",
+      "to": "M7"
+    },
+    {
+      "from": "M9",
+      "to": "M8"
+    }
+  ]
+}
