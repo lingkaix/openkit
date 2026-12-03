@@ -7831,7 +7831,7 @@ export async function hasCompletedWorkerTurnCollection(
 }
 
 /** Retrieves one original planned obligation; absent or duplicate rows require recovery. */
-async function readWorkerTurnJournalObligation(
+export async function readWorkerTurnJournalObligation(
   workspaceDb: WorkspaceDb,
   turnId: string,
   kind: 'materialize' | 'terminal-publication' | 'release',
