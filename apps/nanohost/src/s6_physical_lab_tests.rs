@@ -11,6 +11,9 @@
 //!     (SHA-256 `ae8aeaf1e498ae605bc81953a941daffe0fd150c6b69ac46df90341c34f7619c`).
 //!   - `OPENKIT_S6_WORKER_ARCHIVE`: path to pinned fixture worker OCI archive
 //!     (image ID `sha256:3dd7d7dcd9b2c2211c65b801dd11e74e61080d6b4b025c30e70241100bd2fc37`).
+//!   - `OPENKIT_S6_RUNTIME_ARCHIVE`: path to pre-exported OpenShell 0.1.10 runtime images archive
+//!     containing exact `SUPERVISOR_IMAGE_ID` and `RUNTIME_IMAGE_ID` (required by Docker-backed
+//!     witnesses; no test run opens the system Docker socket).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -44,6 +47,7 @@ const LAB_HOST_MNT_ENV: &str = "OPENKIT_S6_HOST_MNT";
 const LAB_HOST_NET_ENV: &str = "OPENKIT_S6_HOST_NET";
 const GATEWAY_BIN_ENV: &str = "OPENKIT_S6_GATEWAY_BIN";
 const WORKER_ARCHIVE_ENV: &str = "OPENKIT_S6_WORKER_ARCHIVE";
+const RUNTIME_ARCHIVE_ENV: &str = "OPENKIT_S6_RUNTIME_ARCHIVE";
 
 const GATEWAY_SHA256: &str = "ae8aeaf1e498ae605bc81953a941daffe0fd150c6b69ac46df90341c34f7619c";
 const SUPERVISOR_IMAGE_ID: &str =
@@ -79,6 +83,89 @@ fn sha256_file(path: &Path) -> String {
         hasher.update(&buf[..n]);
     }
     format!("{:x}", hasher.finalize())
+}
+
+/// Verifies that a pre-exported OCI runtime archive contains exactly `SUPERVISOR_IMAGE_ID`
+/// and `RUNTIME_IMAGE_ID` (both OCI index digests and manifest blob SHA-256s) without opening
+/// the system Docker daemon.
+fn verify_runtime_archive(archive_path: &Path) {
+    assert!(
+        archive_path.is_file(),
+        "{RUNTIME_ARCHIVE_ENV} path {} does not exist or is not a regular file",
+        archive_path.display()
+    );
+    let index_out = Command::new("tar")
+        .args(["-xOf"])
+        .arg(archive_path)
+        .arg("index.json")
+        .output()
+        .unwrap_or_else(|e| panic!("tar read index.json from {}: {e}", archive_path.display()));
+    assert!(
+        index_out.status.success(),
+        "{RUNTIME_ARCHIVE_ENV} ({}) is missing readable OCI index.json: {}",
+        archive_path.display(),
+        String::from_utf8_lossy(&index_out.stderr)
+    );
+    let index: serde_json::Value = serde_json::from_slice(&index_out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{RUNTIME_ARCHIVE_ENV} ({}) contains invalid index.json: {e}",
+            archive_path.display()
+        )
+    });
+    let manifests = index["manifests"].as_array().unwrap_or_else(|| {
+        panic!(
+            "{RUNTIME_ARCHIVE_ENV} ({}) index.json missing manifests array",
+            archive_path.display()
+        )
+    });
+    let mut actual_ids: Vec<String> = manifests
+        .iter()
+        .map(|entry| {
+            entry["digest"]
+                .as_str()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{RUNTIME_ARCHIVE_ENV} ({}) manifest entry missing digest: {entry}",
+                        archive_path.display()
+                    )
+                })
+                .to_owned()
+        })
+        .collect();
+    actual_ids.sort();
+    let mut expected_ids = vec![SUPERVISOR_IMAGE_ID.to_owned(), RUNTIME_IMAGE_ID.to_owned()];
+    expected_ids.sort();
+    assert_eq!(
+        actual_ids,
+        expected_ids,
+        "{RUNTIME_ARCHIVE_ENV} ({}) image IDs mismatch: expected {expected_ids:?}, got {actual_ids:?}",
+        archive_path.display()
+    );
+    for expected_id in &expected_ids {
+        let hex = expected_id
+            .strip_prefix("sha256:")
+            .expect("pinned image ID must start with sha256:");
+        let member = format!("blobs/sha256/{hex}");
+        let blob_out = Command::new("tar")
+            .args(["-xOf"])
+            .arg(archive_path)
+            .arg(&member)
+            .output()
+            .unwrap_or_else(|e| panic!("tar read {member} from {}: {e}", archive_path.display()));
+        assert!(
+            blob_out.status.success(),
+            "{RUNTIME_ARCHIVE_ENV} ({}) missing manifest blob {member}: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&blob_out.stderr)
+        );
+        let computed = format!("sha256:{}", sha256_bytes(&blob_out.stdout));
+        assert_eq!(
+            computed,
+            *expected_id,
+            "{RUNTIME_ARCHIVE_ENV} ({}) manifest blob digest mismatch for {member}",
+            archive_path.display()
+        );
+    }
 }
 
 fn capture_host_digest() -> HostDigest {
@@ -197,6 +284,17 @@ fn run_in_s0_lab(
     let worker_archive = std::env::var(WORKER_ARCHIVE_ENV).unwrap_or_else(|_| {
         panic!("{WORKER_ARCHIVE_ENV} must point to pinned worker-stage.tar archive")
     });
+    let runtime_archive = if needs_docker {
+        let path = std::env::var(RUNTIME_ARCHIVE_ENV).unwrap_or_else(|_| {
+            panic!(
+                "{RUNTIME_ARCHIVE_ENV} must point to a pre-exported OpenShell 0.1.10 runtime image archive (missing; refusing to contact system Docker)"
+            )
+        });
+        verify_runtime_archive(Path::new(&path));
+        Some(path)
+    } else {
+        std::env::var(RUNTIME_ARCHIVE_ENV).ok()
+    };
     let host_mnt = fs::read_link("/proc/self/ns/mnt")
         .expect("readlink host mnt ns")
         .to_string_lossy()
@@ -226,56 +324,42 @@ fn run_in_s0_lab(
     let trial = lab_base.join(&trial_id);
     fs::create_dir_all(&trial).expect("create lab trial dir on SSD");
 
-    if needs_docker {
-        let archive = trial.join("runtime-images.tar");
-        let file = File::create(&archive).expect("create runtime-images.tar");
-        let status = Command::new("docker")
-            .args([
-                "--host",
-                "unix:///var/run/docker.sock",
-                "image",
-                "save",
-                SUPERVISOR_IMAGE_ID,
-                RUNTIME_IMAGE_ID,
-            ])
-            .stdout(Stdio::from(file))
-            .status()
-            .expect("docker image save pinned OpenShell 0.1.10 images");
-        assert!(status.success(), "docker image save failed");
-    }
-
     let exact_test = format!(
         "epoch_rebuild_tests::s6_incarnation_witness_tests::s6_physical_lab_tests::{test_filter}"
     );
     let exe = std::env::current_exe().expect("current test binary");
-    let mut child = Command::new("setsid")
-        .args([
-            "-w",
-            "nice",
-            "-n",
-            "19",
-            "sudo",
-            "-n",
-            "--",
-            "unshare",
-            "--mount",
-            "--propagation",
-            "private",
-            "--net",
-            "--pid",
-            "--fork",
-            "--mount-proc",
-            "env",
-            &format!("{LAB_OPT_IN_ENV}=1"),
-            &format!("{LAB_INNER_ENV}=1"),
-            &format!("{LAB_TRIAL_ENV}={}", trial.display()),
-            &format!("{LAB_HOST_MNT_ENV}={host_mnt}"),
-            &format!("{LAB_HOST_NET_ENV}={host_net}"),
-            &format!("{GATEWAY_BIN_ENV}={gateway_bin}"),
-            &format!("{WORKER_ARCHIVE_ENV}={worker_archive}"),
-            "LC_ALL=C",
-            "OTEL_SDK_DISABLED=true",
-        ])
+    let mut cmd = Command::new("setsid");
+    cmd.args([
+        "-w",
+        "nice",
+        "-n",
+        "19",
+        "sudo",
+        "-n",
+        "--",
+        "unshare",
+        "--mount",
+        "--propagation",
+        "private",
+        "--net",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+        "env",
+        &format!("{LAB_OPT_IN_ENV}=1"),
+        &format!("{LAB_INNER_ENV}=1"),
+        &format!("{LAB_TRIAL_ENV}={}", trial.display()),
+        &format!("{LAB_HOST_MNT_ENV}={host_mnt}"),
+        &format!("{LAB_HOST_NET_ENV}={host_net}"),
+        &format!("{GATEWAY_BIN_ENV}={gateway_bin}"),
+        &format!("{WORKER_ARCHIVE_ENV}={worker_archive}"),
+        "LC_ALL=C",
+        "OTEL_SDK_DISABLED=true",
+    ]);
+    if let Some(ref archive) = runtime_archive {
+        cmd.arg(format!("{RUNTIME_ARCHIVE_ENV}={archive}"));
+    }
+    let mut child = cmd
         .arg(&exe)
         .args([&exact_test, "--ignored", "--exact", "--nocapture"])
         .stdout(Stdio::inherit())
@@ -512,9 +596,13 @@ impl S0LabEnv {
         );
 
         if needs_docker {
-            let runtime_archive = trial.join("runtime-images.tar");
-            env.docker(&["load", "--input", runtime_archive.to_str().unwrap()]);
-            let _ = fs::remove_file(&runtime_archive);
+            let runtime_archive = std::env::var(RUNTIME_ARCHIVE_ENV).unwrap_or_else(|_| {
+                panic!(
+                    "{RUNTIME_ARCHIVE_ENV} must point to a pre-exported OpenShell 0.1.10 runtime image archive"
+                )
+            });
+            verify_runtime_archive(Path::new(&runtime_archive));
+            env.docker(&["load", "--input", &runtime_archive]);
             env.docker(&[
                 "tag",
                 SUPERVISOR_IMAGE_ID,

@@ -833,10 +833,22 @@ async fn run_scripted_host_session(
                                 }
                             };
                             if let Some(cmd) = next {
-                                if let Ok(mut stream) = respond.send_response(
-                                    http::Response::builder().status(200).body(()).unwrap(),
-                                    false,
-                                ) {
+                                let mut resp = http::Response::builder().status(200);
+                                if path == "/api/nanohost/transport/effects/sandbox.create"
+                                    && let Some(origin_epoch) = ready_req
+                                        .lock()
+                                        .unwrap()
+                                        .last()
+                                        .and_then(|r| r.get("physicalEpoch"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                {
+                                    resp = resp
+                                        .header("x-openkit-origin-physical-epoch", origin_epoch);
+                                }
+                                if let Ok(mut stream) =
+                                    respond.send_response(resp.body(()).unwrap(), false)
+                                {
                                     let _ = stream.send_data(
                                         bytes::Bytes::from(serde_json::to_vec(&cmd).unwrap()),
                                         true,
@@ -856,7 +868,7 @@ async fn run_scripted_host_session(
     });
 
     let inputs = crate::tests::loopback_session_inputs(&root.0, &url);
-    let host = crate::run_sessions(
+    let host = crate::run_sessions_fixture(
         inputs,
         coordinator,
         None,
@@ -1013,7 +1025,7 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                     slot_paths,
                     selection_context,
                 };
-                let host = crate::run_sessions(
+                let host = crate::run_sessions_fixture(
                     inputs,
                     coordinator,
                     None,
