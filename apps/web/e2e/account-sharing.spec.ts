@@ -19,6 +19,7 @@ const admissionConsoleError =
   'Failed to load resource: the server responded with a status of 401 (Unauthorized)';
 const deniedConsoleError =
   'Failed to load resource: the server responded with a status of 403 (Forbidden)';
+const deniedInvitationPath = '/api/app/operations/workspace.invitation-create';
 const frozenConsoleError =
   'Failed to load resource: the server responded with a status of 409 (Conflict)';
 
@@ -35,6 +36,9 @@ async function watchRuntimeErrors(page: Page) {
   const observation = {
     admission401Ids: new Set<string>(),
     logged401Ids: new Set<string>(),
+    denied403Ids: new Set<string>(),
+    denied403Paths: new Map<string, string>(),
+    logged403Ids: new Set<string>(),
     frozen409Ids: new Set<string>(),
     logged409Ids: new Set<string>(),
     consoleErrors: [] as string[],
@@ -53,9 +57,11 @@ async function watchRuntimeErrors(page: Page) {
     const target =
       text === admissionConsoleError
         ? observation.logged401Ids
-        : text === frozenConsoleError
-          ? observation.logged409Ids
-          : null;
+        : text === deniedConsoleError
+          ? observation.logged403Ids
+          : text === frozenConsoleError
+            ? observation.logged409Ids
+            : null;
     if (!target) return;
     target.add(entry?.networkRequestId ?? `unattached-${target.size}`);
   });
@@ -72,6 +78,12 @@ async function watchRuntimeErrors(page: Page) {
       observation.admission401Ids.add(requestId);
       return;
     }
+    if (response.status === 403) {
+      const deniedId = received.requestId ?? `unattached-${observation.denied403Ids.size}`;
+      observation.denied403Ids.add(deniedId);
+      observation.denied403Paths.set(deniedId, new URL(response.url).pathname);
+      return;
+    }
     if (response.status !== 409) return;
     const retryAfter = headerValue(response.headers, 'retry-after');
     const context = headerValue(response.headers, 'x-openkit-retry-context');
@@ -85,6 +97,20 @@ async function watchRuntimeErrors(page: Page) {
 /** Stable request-identity list for an admission assertion. */
 function admissionRequestIds(ids: ReadonlySet<string>): string[] {
   return [...ids].sort();
+}
+
+/** Each denied call is one request, and the stale invitation is one of those requests. */
+function expectEachDenialOnce(
+  loggedIds: ReadonlySet<string>,
+  deniedIds: ReadonlySet<string>,
+  paths: ReadonlyMap<string, string>
+): void {
+  expect(admissionRequestIds(loggedIds)).toEqual(admissionRequestIds(deniedIds));
+  const deniedPaths = [...paths.values()].sort();
+  expect(deniedPaths).toEqual([...new Set(deniedPaths)].sort());
+  expect(deniedPaths.filter((path) => path === deniedInvitationPath)).toEqual([
+    deniedInvitationPath,
+  ]);
 }
 
 /** Reads one response header from either CDP shape. */
@@ -407,9 +433,12 @@ test('proves server accounts, cross-actor isolation, sharing boundaries, and saf
       { allowSelectedWorkspaceId: workspaceId }
     );
     expect(staleRuntimeErrors.pageErrors).toEqual([]);
-    expect(
-      staleRuntimeErrors.consoleErrors.filter((message) => message === deniedConsoleError)
-    ).toHaveLength(1);
+    // invitation-create and the Needs-you attention.list poll are different requests. Both may be denied; each request is denied once and logged once.
+    expectEachDenialOnce(
+      staleRuntimeErrors.logged403Ids,
+      staleRuntimeErrors.denied403Ids,
+      staleRuntimeErrors.denied403Paths
+    );
     expect(admissionRequestIds(staleRuntimeErrors.logged401Ids)).toEqual(
       admissionRequestIds(staleRuntimeErrors.admission401Ids)
     );
