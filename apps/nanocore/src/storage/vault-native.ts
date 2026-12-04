@@ -40,20 +40,17 @@ import {
 } from './command-request-records.js';
 import {
   ControlProductPreconditionError,
-  decode,
   openControlStoreProductReadHandle,
   readProduct,
 } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import {
+  assertControlProductWriter,
+  writeControlThreadLoginProjection,
+} from './control-store-products.js';
 import { bindCoreSqlite, bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
-import {
-  NATIVE_THREAD_LOGIN_FEATURE,
-  NativeThreadLoginSchema,
-  nextNativeThreadLogin,
-} from './native-thread-login.js';
-import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
+import { NativeThreadLoginSchema } from './native-thread-login.js';
 import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
 import { type StorageDecision, storageRequestId } from './storage-owner.js';
 import {
@@ -1930,22 +1927,16 @@ function applyHarnessLoginRemoval(
   if ((previous?.referenceId ?? null) !== input.record.expectedReferenceId)
     throw new Error('Native Login removal affinity changed.');
   if (!previous?.referenceId) return null;
-  const raw = db.sqlite
-    .prepare('SELECT record_json FROM control_threads WHERE id=? AND revision=?')
-    .get(input.record.threadId, thread.revision) as { record_json: string } | undefined;
-  if (!raw) throw new Error('Native Login removal revision changed.');
-  const replacement = {
-    ...JSON.parse(raw.record_json),
-    login: nextNativeThreadLogin(previous, null, now),
-    requiredFeatures: [...THREAD_REQUIRED_FEATURES, NATIVE_THREAD_LOGIN_FEATURE],
-  };
-  decode('thread', replacement, owner);
-  const changed = db.sqlite
-    .prepare(
-      'UPDATE control_threads SET revision=revision+1,record_json=? WHERE id=? AND revision=?'
-    )
-    .run(JSON.stringify(replacement), input.record.threadId, thread.revision);
-  if (changed.changes !== 1) throw new Error('Native Login removal revision changed.');
+  if (
+    !writeControlThreadLoginProjection(db, {
+      threadId: input.record.threadId,
+      revision: thread.revision,
+      expectedReferenceId: input.record.expectedReferenceId,
+      referenceId: null,
+      now,
+    })
+  )
+    throw new Error('Native Login removal revision changed.');
   return null;
 }
 
@@ -2115,22 +2106,16 @@ function applyHarnessLoginNativeEffect(
     if (previous?.referenceId === reference.referenceId) return null; // A same-family refresh is not a departure.
     const left = previous?.lastLeftAt[reference.referenceId];
     if (left && Date.parse(record.now) - Date.parse(left) < 60_000) return refuse();
-    const raw = workspaceDb.sqlite
-      .prepare('SELECT record_json FROM control_threads WHERE id=? AND revision=?')
-      .get(context.threadId, thread.revision) as { record_json: string } | undefined;
-    if (!raw) return refuse();
-    const replacement = {
-      ...JSON.parse(raw.record_json),
-      login: nextNativeThreadLogin(previous, reference.referenceId, record.now),
-      requiredFeatures: [...THREAD_REQUIRED_FEATURES, NATIVE_THREAD_LOGIN_FEATURE],
-    };
-    decode('thread', replacement, owner);
-    const result = workspaceDb.sqlite
-      .prepare(
-        'UPDATE control_threads SET revision=revision+1,record_json=? WHERE id=? AND revision=?'
-      )
-      .run(JSON.stringify(replacement), context.threadId, thread.revision);
-    if (result.changes !== 1) return refuse();
+    if (
+      !writeControlThreadLoginProjection(workspaceDb, {
+        threadId: context.threadId,
+        revision: thread.revision,
+        expectedReferenceId: input.record.expectedReferenceId,
+        referenceId: reference.referenceId,
+        now: record.now,
+      })
+    )
+      return refuse();
     return null;
   } finally {
     // Replacement borrows the preparation-owned Core RO; the worker's close lifecycle owns it.

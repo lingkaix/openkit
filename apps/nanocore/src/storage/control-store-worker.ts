@@ -183,10 +183,12 @@ import {
 } from './app-db.js';
 import { applyAutomationScannerInDb } from './automation-scanner-native.js';
 import {
+  deleteWorkspaceTriggerReceipts,
   inspectChannelInboundReceipt,
   inspectNanoHostEpochFenceReceipt,
   inspectPairingAuditReceipt,
   inspectServerWorkReceipt,
+  recordWorkspaceDeletionReceiptInDb,
 } from './command-request-records.js';
 import { inspectPendingDecision } from './communication-inbound.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
@@ -419,6 +421,7 @@ import {
 } from './nanohost-worker-binding.js';
 import { PrivateWorkspaceMessageSchema } from './private-workspace-codecs.js';
 import { applyControlPrivateWorkspaceInDb } from './private-workspace-native.js';
+import { deleteWorkspaceRecurringChildren } from './recurring-records.js';
 import {
   applyResolvedAgentSetupInDb,
   type PreparedResolvedAgentSetup,
@@ -4794,7 +4797,11 @@ function flush(owner: OwnedDatabase): void {
             };
           } else if (request.operation === 'workspace-deletion') {
             if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlWorkspaceDeletion(owner.scopeDb, request.input);
+            const result = applyControlWorkspaceDeletion(owner.scopeDb, request.input, {
+              deleteTriggerReceipts: deleteWorkspaceTriggerReceipts,
+              deleteRecurringChildren: deleteWorkspaceRecurringChildren,
+              recordReceipt: recordWorkspaceDeletionReceiptInDb,
+            });
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,

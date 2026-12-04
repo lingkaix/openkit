@@ -42,6 +42,7 @@ import {
   type ControlTerminalTransition,
   type PreparedControlTerminal,
   prepareControlTerminal,
+  remapControlThreadOwners,
 } from './control-store-products.js';
 import type { WorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
@@ -274,18 +275,7 @@ export function applyControlRecoveryCleanup(
     const pairs = new Map(
       input.preparation.memberMappings.map((pair) => [pair.sourceAccountId, pair.targetAccountId])
     );
-    const threads = db.sqlite
-      .prepare(
-        "SELECT id,json_extract(record_json,'$.privateOwnerUserId') AS owner FROM control_threads"
-      )
-      .all() as { id: string; owner: string | null }[];
-    const update = db.sqlite.prepare(
-      "UPDATE control_threads SET revision=revision+1,record_json=json_set(record_json,'$.privateOwnerUserId',?) WHERE id=?"
-    );
-    for (const thread of threads) {
-      const target = thread.owner ? pairs.get(thread.owner) : undefined;
-      if (target) update.run(target, thread.id);
-    }
+    remapControlThreadOwners(db, pairs);
   }
   recoverRunningCapabilityCalls({ workspaceDb: db });
   const captures = db.sqlite

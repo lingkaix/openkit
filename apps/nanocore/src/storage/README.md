@@ -1,5 +1,7 @@
 # Storage
 
+The M3 product writer persists born-terminal Turns, private observation revisions, Thread Login projections and private MOVE remaps within their admitted Workspace transactions. The Native dispatcher binds the Workspace deletion coordinator to the M5 trigger receipt and M3 recurring-record writers in the original Core transaction. The receipt writer removes the original trigger joins before the recurring schedules are removed.
+
 Attempt-addressed Workspace writes enter ordinary counted admission before a cold writer can open. The caller verifies the active Core registry, the exact physical Workspace file and the admitted writer binding. Retirement drains an earlier admitted write. Closed admission and retired registry state refuse serving openings. Historical cleanup uses the existing query-only path.
 
 Workspace product metadata, MOVE marker publication and source reactivation share the Workspace revision writer. Reactivation checks the original backup identifier, captured manifest digest and the marker's captured revision before revoking the seal and again in the product transaction. The private restore candidate has its own staging boundary.

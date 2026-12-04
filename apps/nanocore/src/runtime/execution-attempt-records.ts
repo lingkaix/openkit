@@ -16,6 +16,7 @@ import {
   listQueuedSchedulerAdmissionEntries,
   requireSchedulerAdmissionEntry,
   schedulerAdmissionInputHash,
+  transitionClaimedSchedulerAdmission,
 } from '../scheduler-records.js';
 import type { ExecutionGrant } from '../storage/control-kernel-port.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -419,12 +420,7 @@ export function createSchedulerExecutionAttempt(
           timestamp,
           writeRetainedV1({}).schemaVersion
         );
-      const acquired = coreDb.sqlite
-        .prepare(
-          "UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ? AND status = 'queued'"
-        )
-        .run(entry.queueEntryId);
-      if (acquired.changes !== 1)
+      if (!transitionClaimedSchedulerAdmission(coreDb, entry.queueEntryId, 'claim'))
         throw new ExecutionAttemptRefusal('Admission ownership changed before preparation.');
       recordLifecycle(
         coreDb,
@@ -832,11 +828,7 @@ export function closeSchedulerExecutionAttemptWithoutEffects(
         )
         .run(input.cause, attempt.attemptId);
       if (input.requeue)
-        coreDb.sqlite
-          .prepare(
-            "UPDATE scheduler_admission_entries SET status = 'queued' WHERE queue_entry_id = ? AND status = 'admitted'"
-          )
-          .run(attempt.queueEntryId);
+        transitionClaimedSchedulerAdmission(coreDb, attempt.queueEntryId, 'requeue');
       recordLifecycle(coreDb, attempt, {
         kind: 'release',
         timestamp,

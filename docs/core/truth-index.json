@@ -285,6 +285,12 @@
       ],
       "tests": [
         {
+          "path": "apps/nanocore/src/storage/work-observations.test.ts",
+          "lineStart": 1697,
+          "lineEnd": 1697,
+          "name": "S4P W4 — interleaves private observation append and terminal publication across two Threads and preserves required features, cutoff, revisions, event count and unaffected sibling across reopen"
+        },
+        {
           "path": "apps/nanocore/src/storage/control-store-terminal.test.ts",
           "lineStart": 751,
           "lineEnd": 751,
@@ -320,6 +326,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/storage/policy-bridge-entry.test.ts",
+          "lineStart": 1198,
+          "lineEnd": 1198,
+          "name": "S4P W4 — drives Login activate and remove with matching proof, same-family replay, changed affinity/revision and foreign scope refusal, exact departure time, unchanged sibling and zero material resolutions"
+        },
         {
           "path": "apps/nanocore/src/lib/store-native-products.test.ts",
           "lineStart": 164,
@@ -471,6 +483,12 @@
       ],
       "tests": [
         {
+          "path": "apps/nanocore/src/storage/server-work-call.test.ts",
+          "lineStart": 309,
+          "lineEnd": 309,
+          "name": "S4P W8 — enforces single server contact CAS, inspect-original replay on duplicate contact, and prevents receipt recording from granting another contact while keeping sibling calls untouched"
+        },
+        {
           "path": "apps/nanocore/src/storage/kernel-server-work-receipts.test.ts",
           "lineStart": 24,
           "lineEnd": 24,
@@ -500,6 +518,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/scheduler-records.test.ts",
+          "lineStart": 1905,
+          "lineEnd": 1905,
+          "name": "S4P W5 — arbitrates cancel vs claim and requeue vs later pass with a single transition, typed loser and no partial journal"
+        },
         {
           "path": "apps/nanocore/src/scheduler-records.test.ts",
           "lineStart": 363,
@@ -734,6 +758,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
+          "lineStart": 5139,
+          "lineEnd": 5139,
+          "name": "S4P W5 — isolates slot turnover A to B across reused provider address, stale drain/restore, env-check, Harness result and foreign storage participant"
+        },
         {
           "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
           "lineStart": 1906,
@@ -1093,6 +1123,12 @@
       "tests": [
         {
           "path": "apps/nanocore/src/storage/command-request-records.test.ts",
+          "lineStart": 741,
+          "lineEnd": 741,
+          "name": "S4P W8 — replays a born-terminal receipt while another admission runs, expires a different scoped key and preserves permanent joins"
+        },
+        {
+          "path": "apps/nanocore/src/storage/command-request-records.test.ts",
           "lineStart": 551,
           "lineEnd": 551,
           "name": "reads retained v1 and the owned receipt without a repair write"
@@ -1405,6 +1441,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/storage/recurring-records.test.ts",
+          "lineStart": 412,
+          "lineEnd": 412,
+          "name": "S4P W8 — exercises recurring schedules, occurrences and expired ranges through original owners while leaving an adjacent Workspace untouched"
+        },
         {
           "path": "apps/nanocore/src/storage/recurring-records.test.ts",
           "lineStart": 193,

@@ -210,6 +210,8 @@
         "apps/nanocore/src/runtime/cancelled-admission-checkpoint-cleanup.ts",
         "apps/nanocore/src/runtime/turn-executor-factory.ts",
         "apps/nanocore/src/runtime/worker-governance-turn-executor.ts",
+        "apps/nanocore/src/storage/work-observations.ts",
+        "apps/nanocore/src/storage/automation-definition-native.ts",
         "apps/nanocore/src/storage/control-store-products.ts",
         "apps/nanocore/src/storage/control-store-product-records.ts",
         "apps/nanocore/src/storage/control-store-pending*.ts",
@@ -230,6 +232,18 @@
         "apps/nanocore/src/lib/store.ts"
       ],
       "publicEntryPoints": [
+        {
+          "name": "deleteWorkspaceRecurringChildren",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/recurring-records.ts",
+          "line": 175
+        },
+        {
+          "name": "writeControlThreadLoginProjection",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/control-store-products.ts",
+          "line": 147
+        },
         {
           "name": "startTurn",
           "kind": "function",
@@ -325,6 +339,24 @@
         "apps/nanocore/src/storage/schema/worker-backend-sessions.ts"
       ],
       "publicEntryPoints": [
+        {
+          "name": "transitionClaimedSchedulerAdmission",
+          "kind": "function",
+          "path": "apps/nanocore/src/scheduler-records.ts",
+          "line": 71
+        },
+        {
+          "name": "compareAndSetWorkerBackendRecovery",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+          "line": 30
+        },
+        {
+          "name": "compareAndSetWorkerBackendUpdatedAt",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+          "line": 46
+        },
         {
           "name": "createSchedulerAdmissionEntry",
           "kind": "function",
@@ -429,6 +461,30 @@
         "apps/nanocore/src/runtime/nanohost-create-journal.ts"
       ],
       "publicEntryPoints": [
+        {
+          "name": "insertNativeAdmissionReceipt",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/command-request-records.ts",
+          "line": 1267
+        },
+        {
+          "name": "pruneControlAdmissionReceipts",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/command-request-records.ts",
+          "line": 1240
+        },
+        {
+          "name": "deleteWorkspaceTriggerReceipts",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/command-request-records.ts",
+          "line": 1302
+        },
+        {
+          "name": "recordWorkspaceDeletionReceiptInDb",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/command-request-records.ts",
+          "line": 1311
+        },
         {
           "name": "writeExecutionJournalIntent",
           "kind": "function",
