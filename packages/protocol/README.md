@@ -11,6 +11,8 @@ Ordinary product SSE adds `item-preview` with at most 4 KiB of exact UTF-8 body 
 
 The TypeScript and Zod schemas in this package are the machine-readable source of truth for stable shared protocol records. Generated JSON Schema files are same-release projections that preserve representable structural constraints; when standard JSON Schema cannot express a Zod cross-field refinement, the generated artifact documents that boundary and consumers must use the canonical Zod schema for authoritative validation. App-specific read models, transport routes, and runtime-native payloads remain projections outside the package.
 
+An AgentSession has a required, non-null Thread ID for its lifetime. The Workspace owner verifies that the Thread exists in the selected Workspace.
+
 ## Scope
 
 - Core protocol records, commands, events, errors, and conformance fixtures.
