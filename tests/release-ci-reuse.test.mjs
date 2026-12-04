@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { findReusableJob } from '../scripts/release-ci-reuse.mjs';
+import { findReusableJob, findRunArtifactIds } from '../scripts/release-ci-reuse.mjs';
 
 const sha = 'a'.repeat(40);
 const options = {
@@ -49,6 +49,90 @@ function fixture(runOverride = {}, jobOverride = {}) {
     [jobsUrl]: { body: { total_count: 1, jobs: [{ ...job, ...jobOverride }] } },
   });
 }
+
+const artifactOptions = { repositoryId: 1295205734, runId: run.id, attempt: 2, sha };
+const evidenceRunUrl = `https://api.github.com/repositories/${artifactOptions.repositoryId}/actions/runs/${run.id}`;
+const artifactJobs = new Map([
+  ['nanocore-1', 'L0-L2 shard (nanocore-1)'],
+  ['nanocore-4', 'L0-L2 shard (nanocore-4)'],
+  ['nanocore-coverage', 'L0-L2 coverage (nanocore)'],
+]);
+
+/** Represents a run-wide artifact under the workflow's attempt-scoped naming rule. */
+function runArtifact(shard, attempt, id, overrides = {}) {
+  return {
+    name: `l0-l2-${shard}-attempt-${attempt}`,
+    id,
+    expired: false,
+    workflow_run: { id: run.id, head_sha: sha },
+    ...overrides,
+  };
+}
+
+/** Represents a job as returned by an attempt-specific API endpoint. */
+function shardJob(shard, attempt, overrides = {}) {
+  return {
+    name: artifactJobs.get(shard),
+    run_id: run.id,
+    run_attempt: attempt,
+    head_sha: sha,
+    status: 'completed',
+    conclusion: 'success',
+    ...overrides,
+  };
+}
+
+/** Serves an artifact list split across pages and jobs from both attempts. */
+function runArtifacts(first, second, earlierJobs, latestJobs) {
+  const firstUrl = `${evidenceRunUrl}/artifacts?per_page=100&page=1`;
+  const next = firstUrl.replace('&page=1', '&page=2');
+  const attemptJobsUrl = (attempt) =>
+    `${evidenceRunUrl}/attempts/${attempt}/jobs?per_page=100&page=1`;
+  const total_count = first.length + second.length;
+  return http({
+    [firstUrl]: {
+      body: { total_count, artifacts: first },
+      headers: { link: `<${next}>; rel="next"` },
+    },
+    [next]: { body: { total_count, artifacts: second } },
+    [attemptJobsUrl(1)]: { body: { total_count: earlierJobs.length, jobs: earlierJobs } },
+    [attemptJobsUrl(2)]: { body: { total_count: latestJobs.length, jobs: latestJobs } },
+  });
+}
+
+test('failed-job rerun selects the newest successful artifact per shard and merge', async () => {
+  const request = runArtifacts(
+    [runArtifact('nanocore-4', 1, 41), runArtifact('nanocore-coverage', 1, 51)],
+    [
+      runArtifact('nanocore-1', 1, 11),
+      runArtifact('nanocore-4', 2, 42),
+      runArtifact('nanocore-coverage', 2, 52),
+    ],
+    [
+      shardJob('nanocore-1', 1),
+      shardJob('nanocore-4', 1, { conclusion: 'failure' }),
+      shardJob('nanocore-coverage', 1),
+    ],
+    [shardJob('nanocore-1', 2), shardJob('nanocore-4', 2), shardJob('nanocore-coverage', 2)]
+  );
+  assert.deepEqual(await findRunArtifactIds(artifactOptions, artifactJobs, request), [11, 42, 52]);
+});
+
+test('failed, expired, foreign, or missing evidence fails closed and names every missing job', async () => {
+  const request = runArtifacts(
+    [runArtifact('nanocore-1', 1, 11), runArtifact('nanocore-4', 1, 41, { expired: true })],
+    [
+      runArtifact('nanocore-4', 2, 42, { workflow_run: { id: run.id, head_sha: 'b'.repeat(40) } }),
+      runArtifact('nanocore-coverage', 2, 52, { workflow_run: { id: 99, head_sha: sha } }),
+    ],
+    [shardJob('nanocore-1', 1, { conclusion: 'failure' }), shardJob('nanocore-4', 1)],
+    [shardJob('nanocore-1', 2), shardJob('nanocore-4', 2), shardJob('nanocore-coverage', 2)]
+  );
+  await assert.rejects(
+    findRunArtifactIds(artifactOptions, artifactJobs, request),
+    /Missing successful L0-L2 artifacts: nanocore-1, nanocore-4, nanocore-coverage.*Re-run all jobs/u
+  );
+});
 
 test('exact successful job in a completed dispatch latest attempt is reusable', async () => {
   assert.deepEqual(await findReusableJob(options, fixture()), { runId: 10, attempt: 2, jobId: 20 });
