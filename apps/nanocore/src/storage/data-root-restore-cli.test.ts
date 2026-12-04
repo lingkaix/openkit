@@ -217,6 +217,23 @@ describe('data-root restore operator cli', () => {
     expect(JSON.stringify(summary)).not.toContain(backupRoot);
   });
 
+  it('leaves a missing target absent when a restore predecessor requires recovery', async () => {
+    const { backupRoot, dataRoot, seal } = restoreFixture();
+    seal('drb_0190f4c8-0000-7000-8000-000000000012');
+    const previousRoot = `${dataRoot}.restore-previous`;
+    const predecessorFile = join(previousRoot, 'previous.txt');
+    mkdirSync(previousRoot);
+    writeFileSync(predecessorFile, 'preserved bytes\n');
+
+    await expect(
+      runDataRootRestoreCli(['--backup-root', backupRoot, '--data-root', dataRoot], () => {})
+    ).rejects.toThrow(/Recovery is required/);
+
+    expect(readFileSync(predecessorFile, 'utf8')).toBe('preserved bytes\n');
+    expect(existsSync(dataRoot)).toBe(false);
+    expect(existsSync(join(dataRoot, 'server', 'runtime'))).toBe(false);
+  });
+
   it('restores into an absent child of a writable parent', async () => {
     const { backupRoot, dataRoot, seal } = restoreFixture();
     const stdout: string[] = [];

@@ -3,8 +3,13 @@ import { dirname } from 'node:path';
 
 import { ensureCanonicalDirectory } from '@openkit/storage';
 
-import { acquireDataRootLock, DataRootLockError, dataRootLockPath } from '../bootstrap/lock.js';
-import { restoreDataRootBackup } from './data-root-backup.js';
+import {
+  acquireDataRootLock,
+  DataRootLockError,
+  dataRootLockPath,
+  releaseReplacedDataRootLock,
+} from '../bootstrap/lock.js';
+import { assertDataRootRestoreRecoveryClear, restoreDataRootBackup } from './data-root-backup.js';
 
 /** Parsed arguments for the stopped-server data-root restore CLI. */
 export interface DataRootRestoreCliArgs {
@@ -59,6 +64,7 @@ export async function runDataRootRestoreCli(
   write: (line: string) => void = (line) => process.stdout.write(line)
 ): Promise<DataRootRestoreCliSummary> {
   const args = parseDataRootRestoreArgs(argv);
+  assertDataRootRestoreRecoveryClear(args.dataRoot);
   const lockPath = dataRootLockPath(args.dataRoot);
   ensureCanonicalDirectory(dirname(lockPath), 0o777, 'retry-creation');
   let lock: ReturnType<typeof acquireDataRootLock>;
@@ -74,7 +80,7 @@ export async function runDataRootRestoreCli(
   }
 
   try {
-    const restored = await restoreDataRootBackup(args);
+    const restored = await restoreDataRootBackup({ ...args, targetLock: lock });
     const summary: DataRootRestoreCliSummary = {
       backupId: restored.manifest.id,
       backupMode: restored.manifest.backupMode,
@@ -86,21 +92,7 @@ export async function runDataRootRestoreCli(
     write(`${JSON.stringify(summary, null, 2)}\n`);
     return summary;
   } finally {
-    releaseRestoreLock(lock);
-  }
-}
-
-/**
- * Releases the restore lock after whole-root replacement may have removed its diagnostic entry.
- *
- * @param lock Acquired restore lock.
- * @throws Error when diagnostic metadata removal fails for a reason other than prior replacement.
- */
-function releaseRestoreLock(lock: ReturnType<typeof acquireDataRootLock>): void {
-  try {
-    lock.release();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    releaseReplacedDataRootLock(lock);
   }
 }
 

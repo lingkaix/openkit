@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -33,6 +33,13 @@ import {
   syncCanonicalTree,
 } from '@openkit/storage';
 import Database from 'better-sqlite3';
+import {
+  acquireDataRootLock,
+  type DataRootLock,
+  dataRootLockPath,
+  releaseReplacedDataRootLock,
+  retainDataRootLock,
+} from '../bootstrap/lock.js';
 import { writeFileAtomic } from './canonical-write-capacity.js';
 import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import {
@@ -98,6 +105,8 @@ export interface RestoreDataRootBackupInput {
   dataRoot: string;
   /** Optional same-filesystem staging root. Defaults beside `dataRoot`. */
   stagingRoot?: string;
+  /** Exclusive target lock whose ownership restore extends to the staged publication inode. */
+  targetLock?: DataRootLock;
 }
 
 /** Result returned by data-root backup verification. */
@@ -480,9 +489,28 @@ function verifyDataRootBackupInventory(
 }
 
 /**
+ * Fails closed when an unfinished restored predecessor requires operator recovery.
+ *
+ * @param dataRoot Target data root whose predecessor entry must be absent.
+ * @throws Error when the predecessor entry exists.
+ */
+export function assertDataRootRestoreRecoveryClear(dataRoot: string): void {
+  assertNoRestorePredecessor(dirname(resolve(dataRoot)), `${dataRoot}.restore-previous`);
+}
+
+/** Fails closed when the target parent already contains the restore predecessor leaf. */
+function assertNoRestorePredecessor(targetParent: string, previousRoot: string): void {
+  if (readLayoutDirectory(targetParent).some((entry) => entry.name === basename(previousRoot))) {
+    throw new Error(
+      `Restore predecessor already exists at ${previousRoot}. Recovery is required. See Recover A Stopped Restore Hold in the NanoCore operations guide.`
+    );
+  }
+}
+
+/**
  * Restores one verified backup by replacing the target data root.
  *
- * @param input Backup root, target data root, and optional staging root.
+ * @param input Backup root, target data root, optional staging root, and optional exclusive target lock.
  * @returns Parsed backup manifest plus checked inventory paths.
  * @throws Error when backup verification or staged replacement fails.
  */
@@ -505,56 +533,75 @@ export async function restoreDataRootBackup(
     input.dataRoot,
     previousRoot
   );
-  if (readLayoutDirectory(targetParent).some((entry) => entry.name === basename(previousRoot))) {
-    throw new Error(
-      `Restore predecessor already exists at ${previousRoot}. Recovery is required. See Recover A Stopped Restore Hold in the NanoCore operations guide.`
-    );
-  }
-
-  ensureCanonicalDirectory(targetParent, 0o777, 'retry-creation');
-  if (stagingParent !== targetParent)
-    ensureCanonicalDirectory(stagingParent, 0o777, 'retry-creation');
-  rmSync(stagingRoot, { recursive: true, force: true });
-  copyBackupTree(backupRoot, stagingRoot);
+  assertNoRestorePredecessor(targetParent, previousRoot);
 
   let predecessor: 'original' | 'unacknowledged' | 'moved' = 'original';
+  let publicationLock: DataRootLock | undefined;
+  let releaseTargetLockRetention: (() => void) | undefined;
   try {
-    if (readDataRootLayoutMarker(stagingRoot).deploymentId !== verified.manifest.sourceDeploymentId)
-      throw new Error('Backup manifest deployment does not match the staged Data Root.');
-    await assertSupportedRestoreDatabases(
-      stagingRoot,
-      verified.manifest.contentInventory,
-      input.dataRoot
-    );
-    closeWorkspaceProductReadHandles(input.dataRoot);
-    syncCanonicalTree(stagingRoot);
-    syncCanonicalDirectory(stagingParent);
-    if (existsSync(input.dataRoot)) {
-      renameSync(input.dataRoot, previousRoot);
-      predecessor = 'unacknowledged';
-      syncCanonicalDirectory(targetParent);
-      predecessor = 'moved';
+    if (input.targetLock) {
+      const retention = retainDataRootLock(input.targetLock, input.dataRoot);
+      if (!retention) throw new Error('Restore target lock does not match the target data root.');
+      releaseTargetLockRetention = retention;
     }
-    renameSync(stagingRoot, input.dataRoot);
-  } catch (error) {
-    // A failed rename sync leaves both trees for stopped recovery.
-    if (predecessor === 'unacknowledged') throw error;
-    if (predecessor === 'moved') {
-      renameSync(previousRoot, input.dataRoot);
-      syncCanonicalDirectory(targetParent);
-    }
-    rmSync(stagingRoot, { recursive: true, force: true });
-    throw error;
-  }
 
-  // Either parent sync can fail after publication. Keep the predecessor until both succeed.
-  syncCanonicalDirectory(targetParent);
-  if (stagingParent !== targetParent) syncCanonicalDirectory(stagingParent);
-  if (predecessor === 'moved') {
-    rmSync(previousRoot, { recursive: true, force: true });
+    ensureCanonicalDirectory(targetParent, 0o777, 'retry-creation');
+    if (stagingParent !== targetParent)
+      ensureCanonicalDirectory(stagingParent, 0o777, 'retry-creation');
+    rmSync(stagingRoot, { recursive: true, force: true });
+    copyBackupTree(backupRoot, stagingRoot);
+
+    try {
+      if (
+        readDataRootLayoutMarker(stagingRoot).deploymentId !== verified.manifest.sourceDeploymentId
+      )
+        throw new Error('Backup manifest deployment does not match the staged Data Root.');
+      await assertSupportedRestoreDatabases(
+        stagingRoot,
+        verified.manifest.contentInventory,
+        input.dataRoot
+      );
+      if (input.targetLock) {
+        const publicationLockPath = dataRootLockPath(stagingRoot);
+        ensureCanonicalDirectory(dirname(publicationLockPath), 0o777, 'retry-creation');
+        publicationLock = acquireDataRootLock(stagingRoot, { bootId: randomUUID() });
+      }
+      closeWorkspaceProductReadHandles(input.dataRoot);
+      syncCanonicalTree(stagingRoot);
+      syncCanonicalDirectory(stagingParent);
+      if (existsSync(input.dataRoot)) {
+        renameSync(input.dataRoot, previousRoot);
+        predecessor = 'unacknowledged';
+        syncCanonicalDirectory(targetParent);
+        predecessor = 'moved';
+      }
+      renameSync(stagingRoot, input.dataRoot);
+    } catch (error) {
+      // A failed rename sync leaves both trees for stopped recovery.
+      if (predecessor === 'unacknowledged') throw error;
+      if (predecessor === 'moved') {
+        renameSync(previousRoot, input.dataRoot);
+        syncCanonicalDirectory(targetParent);
+      }
+      rmSync(stagingRoot, { recursive: true, force: true });
+      throw error;
+    }
+
+    // Either parent sync can fail after publication. Keep the predecessor until both succeed.
     syncCanonicalDirectory(targetParent);
+    if (stagingParent !== targetParent) syncCanonicalDirectory(stagingParent);
+    if (predecessor === 'moved') {
+      rmSync(previousRoot, { recursive: true, force: true });
+      syncCanonicalDirectory(targetParent);
+    }
+    return verified;
+  } finally {
+    try {
+      if (publicationLock) releaseReplacedDataRootLock(publicationLock);
+    } finally {
+      releaseTargetLockRetention?.();
+    }
   }
-  return verified;
 }
 
 /**
