@@ -13,6 +13,7 @@ import { timelineJump } from './window';
 export function CatchUpDivider({
   digest = null,
   recorded,
+  onActivate,
 }: {
   /** Accepted so existing callers still typecheck. It does not paint a count. */
   count?: number;
@@ -24,6 +25,8 @@ export function CatchUpDivider({
   earlierUnreadUnresolved?: boolean;
   /** Server earlier-unread object from the current timeline window. */
   recorded?: ThreadTimelineResponse['earlierUnread'];
+  /** Marks the visible jump so focus lands on this divider after navigation. */
+  onActivate?: () => void;
 }) {
   const shown = digest;
   const location = useLocation();
@@ -48,6 +51,8 @@ export function CatchUpDivider({
           to={{ pathname: catchUp.pathname, search: catchUp.search }}
           replace
           className="inline-flex items-center"
+          aria-keyshortcuts="Control+Shift+3"
+          onClick={onActivate}
         >
           {timelineCopy.newSinceHere}
         </Link>

@@ -23,7 +23,6 @@ import {
   EmptyState,
   InlineAlert,
   Skeleton,
-  ToggleButton,
   TurnSeparator,
   toastQueue,
 } from '../../primitives';
@@ -70,6 +69,7 @@ import { NeedsYouBar, useTimelineAttention } from './timeline/NeedsYouBar';
 import { NowLine } from './timeline/NowLine';
 import { readTimelineHistory, writeTimelineHistory } from './timeline/navigation-state';
 import {
+  activateNeedsYouRow,
   attentionWalk,
   barDecisionTarget,
   focusTimelineItem,
@@ -86,6 +86,8 @@ import { shortenProgress } from './timeline/phone';
 import { isStepItem, plainActorName, runDurationMs, taskSpecObjective } from './timeline/present';
 import { selectAgentProfile } from './timeline/profiles';
 import { RunEntry } from './timeline/RunEntry';
+import { ShortcutActionButton, ShortcutToggleButton } from './timeline/shortcut-controls';
+import { type TimelineShortcutId, timelineShortcutForEvent } from './timeline/shortcuts';
 import {
   captureCopy,
   coverageCopy,
@@ -101,6 +103,7 @@ import {
   TimelineScroll,
   type VisibleTextAnchor,
 } from './timeline/TimelineScroll';
+import { TimelineShortcutHelp } from './timeline/TimelineShortcutHelp';
 import { TimelineTime } from './timeline/TimelineTime';
 import {
   durationDateTime,
@@ -134,6 +137,7 @@ import {
   showCatchUpDivider,
   showJumpToLatest,
   type TimelineAnchorRequest,
+  timelineJump,
 } from './timeline/window';
 
 /** Seconds since a running Turn started. Zero when the timestamp cannot be read. */
@@ -252,8 +256,13 @@ function focusEntry(turnId: string): boolean {
     `[data-timeline-entry="${CSS.escape(turnId)}"]`
   );
   if (!element) return false;
+  return focusTimelineElement(element, 'center');
+}
+
+/** Move keyboard focus to a timeline target and expose it as a temporary stop. */
+function focusTimelineElement(element: HTMLElement, block: ScrollLogicalPosition): boolean {
   element.tabIndex = -1;
-  element.scrollIntoView?.({ block: 'center' });
+  element.scrollIntoView?.({ block });
   element.focus();
   return document.activeElement === element || element.contains(document.activeElement);
 }
@@ -376,6 +385,8 @@ export interface ThreadStreamProps {
   panelHost?: RefObject<HTMLDivElement | null>;
   /** Header-owned lens. When omitted, the stream shows the switch and remembers it. */
   lens?: LensName;
+  /** Controlled lens change. The parent applies the same behavior as its visible switch. */
+  onLensChange?: (lens: LensName) => void;
   /** Chat, task, or goal framing. Task adds the alignment header. */
   mode?: 'chat' | 'task' | 'goal';
   /** Stop was pressed and the run has not reached a final state. */
@@ -392,6 +403,8 @@ export interface ThreadStreamProps {
   onJumpToLatest?: () => void;
   /** Replace-history jump to one loaded item. Parents own the router. */
   onJumpToItem?: (itemId: string) => void;
+  /** Router-owned catch-up navigation, matching the other visible jump controls. */
+  onJumpToCatchUp?: () => void;
   /** Profile opening is still measuring the tail. The parent owns the anchor. */
   measureOpening?: boolean;
   /** Settles the opening read on catch-up or latest. */
@@ -440,6 +453,7 @@ export function ThreadStream({
   focusTurnId,
   panelHost,
   lens: lensProp,
+  onLensChange,
   mode,
   stopPending,
   focusItemId,
@@ -447,6 +461,7 @@ export function ThreadStream({
   running,
   pending,
   onJumpToLatest,
+  onJumpToCatchUp,
   measureOpening,
   onOpeningSettle,
   onOpen,
@@ -527,6 +542,14 @@ export function ThreadStream({
     writeTimelineHistory(window.history, { expandedRunIds: turnId ? [turnId] : [] });
   }
   const [followRequest, setFollowRequest] = useState(0);
+  const timelineRoot = useRef<HTMLDivElement>(null);
+  const shortcutActions = useRef<Partial<Record<TimelineShortcutId, () => boolean>>>({});
+  const pendingTimelineFocus = useRef<'latest' | 'divider' | null>(null);
+  const pendingLensFocus = useRef(false);
+  const shortcutReturnFocus = useRef<{ element: HTMLElement; selector: string | null } | null>(
+    null
+  );
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [inspectedTurnId, setInspectedTurnId] = useState<string | null>(null);
   const activeInspectId = phone ? phoneInspectId : inspectedTurnId;
   const aepSnapshots = useAepSnapshots(workspaceId, Boolean(workspaceId && activeInspectId));
@@ -558,6 +581,53 @@ export function ThreadStream({
     running: Boolean(running),
     pending: Boolean(pending),
   });
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const shortcut = timelineShortcutForEvent(event);
+      if (!shortcut) return;
+      const action = shortcutActions.current[shortcut];
+      if (!action) return;
+      if (action() !== false) event.preventDefault();
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!pendingLensFocus.current) return;
+    const control = document.querySelector<HTMLElement>(
+      `[data-timeline-lens-choice="${CSS.escape(lens)}"]`
+    );
+    if (!control) return;
+    pendingLensFocus.current = false;
+    control.focus();
+  });
+
+  useLayoutEffect(() => {
+    const pending = pendingTimelineFocus.current;
+    if (!pending) return;
+    const root = timelineRoot.current;
+    if (!root) return;
+    if (pending === 'latest') {
+      if (
+        timelineOn &&
+        (timelineWindow.isPlaceholderData || timelineWindow.data?.afterCursor != null)
+      ) {
+        return;
+      }
+      const entries = root.querySelectorAll<HTMLElement>('[data-timeline-entry]');
+      const target = entries.item(entries.length - 1);
+      if (!target) return;
+      pendingTimelineFocus.current = null;
+      focusTimelineElement(target, 'end');
+      return;
+    }
+    const divider = root.querySelector<HTMLElement>('[data-catch-up-divider]');
+    if (!divider) return;
+    pendingTimelineFocus.current = null;
+    focusTimelineElement(divider, 'start');
+  });
+
   useLayoutEffect(() => {
     const ticket = publishDisplayedTimeline({
       workspaceId: workspaceId ?? '',
@@ -686,6 +756,8 @@ export function ThreadStream({
     setLocalSettled(null);
     localJumped.current = false;
     openingMeasured.current = false;
+    pendingTimelineFocus.current = null;
+    pendingLensFocus.current = false;
   }
   useEffect(() => {
     if (!timelineOn) return;
@@ -1279,6 +1351,7 @@ export function ThreadStream({
     return bindScrollPadding(node, 'top');
   }, [chromeHost, holdContent, narrativeOnly, phone]);
 
+  shortcutActions.current = {};
   if (holdContent) {
     return (
       <div className="flex min-h-dvh flex-col gap-5" aria-busy="true">
@@ -1452,6 +1525,138 @@ export function ThreadStream({
     ? decisionWalk.find((entry) => entry.key === remainingDecisions.nextKey)
     : undefined;
   const barTarget = barDecisionTarget(decisionWalk, openDecisionItemIds);
+
+  function openShortcutHelp() {
+    if (!shortcutHelpOpen && document.activeElement instanceof HTMLElement) {
+      const element = document.activeElement;
+      const item = element.closest<HTMLElement>('[id^="timeline-item-"]');
+      const entry = element.closest<HTMLElement>('[data-timeline-entry]');
+      const selector = item?.id
+        ? `#${CSS.escape(item.id)}`
+        : entry?.dataset.timelineEntry
+          ? `[data-timeline-entry="${CSS.escape(entry.dataset.timelineEntry)}"]`
+          : null;
+      shortcutReturnFocus.current = { element, selector };
+    }
+    setShortcutHelpOpen(true);
+    return true;
+  }
+
+  function changeShortcutHelp(open: boolean) {
+    setShortcutHelpOpen(open);
+    if (open) return;
+    const restore = shortcutReturnFocus.current;
+    shortcutReturnFocus.current = null;
+    if (!restore) return;
+    requestAnimationFrame(() => {
+      const target = restore.element.isConnected
+        ? restore.element
+        : restore.selector
+          ? document.querySelector<HTMLElement>(restore.selector)
+          : null;
+      target?.focus();
+    });
+  }
+
+  function applyLens(choice: LensName) {
+    if (lensProp === undefined) {
+      setInternalLens(choice);
+      writeStoredLens(choice);
+      if (phone && choice === 'full' && latestTurnId) openSheet('steps', latestTurnId);
+    }
+    onLensChange?.(choice);
+  }
+
+  function activateDecision(entry: (typeof decisionWalk)[number]): boolean {
+    const row = scoped.find((candidate) => candidate.id === entry.rowId);
+    if (row) return activateNeedsYouRow(row, { threadId, onOpen });
+    return entry.itemId ? focusTimelineItem(entry.itemId) : false;
+  }
+
+  function focusNextDecision() {
+    if (decisionWalk.length === 0) return false;
+    const active = document.activeElement;
+    const itemElement = active instanceof Element ? active.closest('[id^="timeline-item-"]') : null;
+    const itemId = itemElement?.id.startsWith('timeline-item-')
+      ? itemElement.id.slice('timeline-item-'.length)
+      : null;
+    const open = new Set(openDecisionItemIds);
+    const openWalk = decisionWalk.filter((entry) => entry.item == null || open.has(entry.item.id));
+    const current = itemId
+      ? openWalk.findIndex((entry) => entry.itemId === itemId || entry.key === itemId)
+      : -1;
+    const next = openWalk[(current + 1) % openWalk.length];
+    return next ? activateDecision(next) : false;
+  }
+
+  function jumpToLatestEntry() {
+    if (!timelineRoot.current?.querySelector('[data-timeline-entry]')) return false;
+    localJumped.current = true;
+    setLocalSettled({ kind: 'latest' });
+    setAnchorOverride({ kind: 'latest' });
+    setFollowNew({ count: 0, decision: false });
+    following.current = true;
+    pendingTimelineFocus.current = 'latest';
+    setFollowRequest((current) => current + 1);
+    onJumpToLatest?.();
+    return true;
+  }
+
+  function jumpToCatchUpDivider() {
+    if (!showCatchUpDivider({ profile: profileId, catchUp, hasUnreadAnswer })) return false;
+    const existing = timelineRoot.current?.querySelector<HTMLElement>('[data-catch-up-divider]');
+    if (existing) {
+      pendingTimelineFocus.current = null;
+      return focusTimelineElement(existing, 'start');
+    }
+    pendingTimelineFocus.current = 'divider';
+    frozenDivider.current = null;
+    setAnchorOverride({ kind: 'catch-up' });
+    if (onJumpToCatchUp) {
+      onJumpToCatchUp();
+    } else {
+      const target = timelineJump({
+        pathname: window.location.pathname,
+        search: window.location.search,
+        jump: { kind: 'catch-up' },
+      });
+      onOpen?.(`${target.pathname}${target.search}`);
+    }
+    return true;
+  }
+
+  function toggleLensFromShortcut() {
+    pendingLensFocus.current = true;
+    applyLens(lens === 'work' ? 'full' : 'work');
+    return true;
+  }
+
+  shortcutActions.current = {
+    'next-decision': focusNextDecision,
+    'latest-entry': jumpToLatestEntry,
+    'catch-up-divider': jumpToCatchUpDivider,
+    'toggle-lens': toggleLensFromShortcut,
+    help: openShortcutHelp,
+  };
+
+  const shortcutHelp = (
+    <>
+      {timelineWindow.data?.catchUpAnchor ? (
+        <ShortcutActionButton
+          isQuiet
+          size="sm"
+          aria-keyshortcuts="Control+Shift+3"
+          onPress={jumpToCatchUpDivider}
+        >
+          {timelineCopy.newSinceHere}
+        </ShortcutActionButton>
+      ) : null}
+      <ShortcutActionButton isQuiet size="sm" aria-keyshortcuts="?" onPress={openShortcutHelp}>
+        {timelineCopy.shortcutHelpTitle}
+      </ShortcutActionButton>
+      <TimelineShortcutHelp isOpen={shortcutHelpOpen} onOpenChange={changeShortcutHelp} />
+    </>
+  );
   const chromeOutside = Boolean(phone && chromeHost);
   const chrome = narrativeOnly ? null : (
     <div
@@ -1511,34 +1716,38 @@ export function ThreadStream({
     return (
       <TimelineNowProvider now={clock}>
         {placedChrome}
-        <div className="ok-timeline flex flex-col gap-5" data-timeline-lens={lens}>
-          {lensProp === undefined ? (
-            <ActionGroup aria-label={timelineCopy.lensName} size="sm">
-              <ToggleButton
-                size="sm"
-                aria-label={timelineCopy.lensWorkName}
-                isSelected={lens === 'work'}
-                onPress={() => {
-                  setInternalLens('work');
-                  writeStoredLens('work');
-                }}
-              >
-                {timelineCopy.lensWork}
-              </ToggleButton>
-              <ToggleButton
-                size="sm"
-                aria-label={timelineCopy.lensFullName}
-                isSelected={lens === 'full'}
-                onPress={() => {
-                  setInternalLens('full');
-                  writeStoredLens('full');
-                  if (phone && latestTurnId) openSheet('steps', latestTurnId);
-                }}
-              >
-                {timelineCopy.lensFull}
-              </ToggleButton>
-            </ActionGroup>
-          ) : null}
+        <div
+          ref={timelineRoot}
+          className="ok-timeline flex flex-col gap-5"
+          data-timeline-lens={lens}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {lensProp === undefined ? (
+              <ActionGroup aria-label={timelineCopy.lensName} size="sm">
+                <ShortcutToggleButton
+                  size="sm"
+                  aria-label={timelineCopy.lensWorkName}
+                  aria-keyshortcuts="Control+Shift+4"
+                  data-timeline-lens-choice="work"
+                  isSelected={lens === 'work'}
+                  onPress={() => applyLens('work')}
+                >
+                  {timelineCopy.lensWork}
+                </ShortcutToggleButton>
+                <ShortcutToggleButton
+                  size="sm"
+                  aria-label={timelineCopy.lensFullName}
+                  aria-keyshortcuts="Control+Shift+4"
+                  data-timeline-lens-choice="full"
+                  isSelected={lens === 'full'}
+                  onPress={() => applyLens('full')}
+                >
+                  {timelineCopy.lensFull}
+                </ShortcutToggleButton>
+              </ActionGroup>
+            ) : null}
+            {shortcutHelp}
+          </div>
           <EmptyState
             icon="chat"
             title={
@@ -1841,6 +2050,7 @@ export function ThreadStream({
         disabled={controlsReadOnly || live.isError}
       >
         <div
+          ref={timelineRoot}
           className="ok-timeline flex flex-col gap-5"
           data-timeline-lens={lens}
           data-opening-layout={openingLayout ? '' : undefined}
@@ -1864,33 +2074,33 @@ export function ThreadStream({
               {fresh ?? retainedStale}
             </p>
           ) : null}
-          {lensProp === undefined ? (
-            <ActionGroup aria-label={timelineCopy.lensName} size="sm">
-              <ToggleButton
-                size="sm"
-                aria-label={timelineCopy.lensWorkName}
-                isSelected={lens === 'work'}
-                onPress={() => {
-                  setInternalLens('work');
-                  writeStoredLens('work');
-                }}
-              >
-                {timelineCopy.lensWork}
-              </ToggleButton>
-              <ToggleButton
-                size="sm"
-                aria-label={timelineCopy.lensFullName}
-                isSelected={lens === 'full'}
-                onPress={() => {
-                  setInternalLens('full');
-                  writeStoredLens('full');
-                  if (phone && latestTurnId) openSheet('steps', latestTurnId);
-                }}
-              >
-                {timelineCopy.lensFull}
-              </ToggleButton>
-            </ActionGroup>
-          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            {lensProp === undefined ? (
+              <ActionGroup aria-label={timelineCopy.lensName} size="sm">
+                <ShortcutToggleButton
+                  size="sm"
+                  aria-label={timelineCopy.lensWorkName}
+                  aria-keyshortcuts="Control+Shift+4"
+                  data-timeline-lens-choice="work"
+                  isSelected={lens === 'work'}
+                  onPress={() => applyLens('work')}
+                >
+                  {timelineCopy.lensWork}
+                </ShortcutToggleButton>
+                <ShortcutToggleButton
+                  size="sm"
+                  aria-label={timelineCopy.lensFullName}
+                  aria-keyshortcuts="Control+Shift+4"
+                  data-timeline-lens-choice="full"
+                  isSelected={lens === 'full'}
+                  onPress={() => applyLens('full')}
+                >
+                  {timelineCopy.lensFull}
+                </ShortcutToggleButton>
+              </ActionGroup>
+            ) : null}
+            {shortcutHelp}
+          </div>
           {!windowRuns && earlierCursor ? (
             <ActionButton
               isQuiet
@@ -1923,15 +2133,7 @@ export function ThreadStream({
             onEarlier={timelineWindow.pageEarlier}
             onLater={timelineWindow.pageLater}
             showJump={showJumpToLatest(windowAnchor, timelineWindow.data?.afterCursor ?? null)}
-            onJump={() => {
-              localJumped.current = true;
-              setLocalSettled({ kind: 'latest' });
-              setAnchorOverride({ kind: 'latest' });
-              setFollowNew({ count: 0, decision: false });
-              following.current = true;
-              setFollowRequest((current) => current + 1);
-              onJumpToLatest?.();
-            }}
+            onJump={jumpToLatestEntry}
             newCount={followNew.count}
             decisionNew={followNew.decision}
             updatesHost={updatesHost ?? null}
@@ -1939,15 +2141,7 @@ export function ThreadStream({
               following.current = next;
               if (next) setFollowNew({ count: 0, decision: false });
             }}
-            onCatchUp={() => {
-              localJumped.current = true;
-              setLocalSettled({ kind: 'latest' });
-              setAnchorOverride({ kind: 'latest' });
-              setFollowNew({ count: 0, decision: false });
-              following.current = true;
-              setFollowRequest((current) => current + 1);
-              onJumpToLatest?.();
-            }}
+            onCatchUp={jumpToLatestEntry}
             followRequest={followRequest}
             reserveStickyScroll={phone}
             pinDivider={windowAnchor.kind === 'catch-up' && restoredNavigation.current == null}
@@ -2044,6 +2238,7 @@ export function ThreadStream({
                     <CatchUpDivider
                       digest={timelineWindow.data?.digest ?? null}
                       recorded={timelineWindow.data?.earlierUnread}
+                      onActivate={jumpToCatchUpDivider}
                     />
                   ) : null}
                   <RunEntry
@@ -2091,6 +2286,7 @@ export function ThreadStream({
                             <CatchUpDivider
                               digest={timelineWindow.data?.digest ?? null}
                               recorded={timelineWindow.data?.earlierUnread}
+                              onActivate={jumpToCatchUpDivider}
                             />
                           ) : null}
                         </>
