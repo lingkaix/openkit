@@ -1,5 +1,6 @@
 import { act, cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ThreadStream } from '../ThreadStream';
 import {
@@ -50,9 +51,14 @@ function ownedCache() {
   return cache;
 }
 
-function renderChat(operations: Record<string, unknown>, cache: ReturnType<typeof ownedCache>) {
+function renderChat(
+  operations: Record<string, unknown>,
+  cache: ReturnType<typeof ownedCache>,
+  leading?: ReactNode
+) {
   render(
     <Frame api={client(operations)} cache={cache} entry={`/w/${WS}/t/${THREAD}`}>
+      {leading}
       <ThreadStream workspaceId={WS} threadId={THREAD} mode="chat" anchor={{ kind: 'catch-up' }} />
     </Frame>
   );
@@ -149,6 +155,46 @@ it('keeps the Unread mark and catch-up divider while an earlier page is still re
   });
   expect(screen.getByText('Unread')).not.toHaveAttribute('aria-hidden', 'true');
   expect(screen.getByRole('group', { name: dividerName })).toBeInTheDocument();
+});
+
+it('focuses a retained catch-up divider after Mark read', async () => {
+  const user = userEvent.setup();
+  const cache = ownedCache();
+  let unread = [B];
+  renderChat(
+    {
+      'thread.timeline': async () => page([run([note('Boundary note B')])]),
+      'thread.read-state': async () => ({
+        scope: 'window',
+        readItemIds: [],
+        unreadItemIds: unread,
+      }),
+      'thread.mark-read': async () => {
+        unread = [];
+        return { scope: 'thread', acknowledgedCount: 0 };
+      },
+    },
+    cache,
+    <button type="button">Outside action</button>
+  );
+  await screen.findByText('Boundary note B');
+  const link = await screen.findByRole('link', { name: dividerName });
+  const divider = link.closest('[data-catch-up-divider]');
+  expect(divider).not.toBeNull();
+  const origin = screen.getByRole('button', { name: 'Outside action' });
+  origin.focus();
+  await user.keyboard('{Control>}{Shift>}3{/Shift}{/Control}');
+  expect(divider).toHaveFocus();
+
+  await user.click(await screen.findByRole('button', { name: 'Mark read' }));
+  await screen.findByText('All replies read');
+  expect(link).toBeVisible();
+  expect(link).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+3');
+  expect(screen.queryByRole('button', { name: dividerName })).not.toBeInTheDocument();
+
+  origin.focus();
+  await user.keyboard('{Control>}{Shift>}3{/Shift}{/Control}');
+  expect(divider).toHaveFocus();
 });
 
 it('does not add a catch-up divider after the thread opened without one', async () => {

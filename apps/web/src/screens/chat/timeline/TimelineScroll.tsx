@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ActionButton } from '../../../primitives';
 import { fillCopy, timelineCopy } from './copy';
 import { writeTimelineHistory } from './navigation-state';
+import { ShortcutActionButton } from './shortcut-controls';
 import { isFollowing, scrollCorrection, sentinelDistancePx, shouldPageEdge } from './window';
 
 /**
@@ -740,15 +741,16 @@ export function TimelineScroll({
       ) : null}
       <div ref={bottomSentinel} aria-hidden="true" />
       {showJump ? (
-        <ActionButton
+        <ShortcutActionButton
           ref={jumpRef}
           isQuiet
           size="sm"
           className="sticky bottom-3 z-10 self-center"
           onPress={onJump}
+          aria-keyshortcuts="Control+Shift+2"
         >
           {timelineCopy.jumpToLatest}
-        </ActionButton>
+        </ShortcutActionButton>
       ) : null}
       {newUpdates}
     </div>

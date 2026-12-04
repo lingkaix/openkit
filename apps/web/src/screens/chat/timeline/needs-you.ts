@@ -128,6 +128,37 @@ export function timelineItemElement(itemId: string): HTMLElement | null {
   return document.querySelector<HTMLElement>(`[data-preview="${CSS.escape(itemId)}"]`);
 }
 
+/** Activate one row exactly as its visible control does. True means a target accepted the jump. */
+export function activateNeedsYouRow(
+  row: NeedsYouRow,
+  {
+    threadId,
+    onOpen,
+  }: {
+    threadId?: string;
+    onOpen?: (href: string) => void;
+  }
+): boolean {
+  const action = needsYouActivation(row);
+  if (
+    action.type === 'anchor' &&
+    action.threadId === threadId &&
+    focusTimelineItem(action.itemId)
+  ) {
+    return true;
+  }
+  if (action.type === 'anchor' && row.surfaceHref) {
+    const href = `${row.surfaceHref}${row.surfaceHref.includes('?') ? '&' : '?'}item=${encodeURIComponent(action.itemId)}`;
+    onOpen?.(href);
+    return onOpen !== undefined;
+  }
+  if (action.type === 'surface') {
+    onOpen?.(action.href);
+    return onOpen !== undefined;
+  }
+  return false;
+}
+
 /** Scroll to the card and move focus to it. False when that card is not loaded. */
 export function focusTimelineItem(itemId: string): boolean {
   return focusElement(timelineItemElement(itemId));
