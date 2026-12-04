@@ -10,6 +10,7 @@ import {
 } from '@tanstack/react-query';
 import { useCallback } from 'react';
 import { useCoreClient } from '../../app/core-client';
+import { useObservedQuery } from '../../primitives';
 import { accountAdmissionKey } from '../account/session';
 import {
   chatKeys,
@@ -293,6 +294,7 @@ export interface RuntimeEvidenceRow {
 /** Product-safe Agent Environment Package snapshot list identity. */
 export interface AepSnapshotListRow {
   snapshotId: string;
+  turnId: string;
 }
 
 /** Product-safe Agent Environment Package snapshot detail. */
@@ -476,13 +478,14 @@ export function projectRuntimeEvidence(
  * Projects Agent Environment Package snapshot list identities.
  *
  * @param snapshots Workspace AEP snapshot list response.
- * @returns Snapshot ids only; detail bodies stay unloaded.
+ * @returns Snapshot and owning Turn identities only; detail bodies stay unloaded.
  */
 export function projectAepSnapshots(
   snapshots: Awaited<ReturnType<CoreClient['operations']['environment.snapshot-list']>>
 ): AepSnapshotListRow[] {
   return snapshots.items.map((item) => ({
     snapshotId: projectSafeValue(item.snapshotId) as string,
+    turnId: projectSafeValue(item.turnId) as string,
   }));
 }
 
@@ -1139,18 +1142,24 @@ export function useRuntimeEvidence(workspaceId: string | null) {
  * Loads selected-Workspace Agent Environment Package snapshot identities for Diagnostics.
  *
  * @param workspaceId Validated selected Workspace identity, or null before discovery resolves.
- * @returns TanStack query for snapshot ids only.
+ * @param enabled Whether the caller's exact detail need is currently open.
+ * @returns Observed query for snapshot and owning Turn identities only.
  */
-export function useAepSnapshots(workspaceId: string | null) {
+export function useAepSnapshots(workspaceId: string | null, enabled = true) {
   const client = useCoreClient();
-  return useQuery({
-    queryKey: settingsKeys.aepSnapshots(workspaceId ?? ''),
-    queryFn: async () =>
-      projectAepSnapshots(
-        await client.operations['environment.snapshot-list']({ workspaceId: workspaceId as string })
-      ),
-    enabled: Boolean(workspaceId),
-  });
+  return useObservedQuery(
+    {
+      queryKey: settingsKeys.aepSnapshots(workspaceId ?? ''),
+      queryFn: async () =>
+        projectAepSnapshots(
+          await client.operations['environment.snapshot-list']({
+            workspaceId: workspaceId as string,
+          })
+        ),
+      enabled: enabled && Boolean(workspaceId),
+    },
+    { staleAfterMs: 60_000 }
+  );
 }
 
 /**
@@ -1158,21 +1167,24 @@ export function useAepSnapshots(workspaceId: string | null) {
  *
  * @param workspaceId Validated selected Workspace identity, or null before discovery resolves.
  * @param snapshotId Selected snapshot identity, or null before selection.
- * @returns TanStack query for the product-safe snapshot summary.
+ * @returns Observed query for the product-safe snapshot summary.
  */
 export function useAepSnapshotDetail(workspaceId: string | null, snapshotId: string | null) {
   const client = useCoreClient();
-  return useQuery({
-    queryKey: settingsKeys.aepSnapshot(workspaceId ?? '', snapshotId ?? ''),
-    queryFn: async () =>
-      projectAepSnapshotDetail(
-        await client.operations['environment.snapshot-read']({
-          workspaceId: workspaceId as string,
-          snapshotId: snapshotId as string,
-        })
-      ),
-    enabled: Boolean(workspaceId && snapshotId),
-  });
+  return useObservedQuery(
+    {
+      queryKey: settingsKeys.aepSnapshot(workspaceId ?? '', snapshotId ?? ''),
+      queryFn: async () =>
+        projectAepSnapshotDetail(
+          await client.operations['environment.snapshot-read']({
+            workspaceId: workspaceId as string,
+            snapshotId: snapshotId as string,
+          })
+        ),
+      enabled: Boolean(workspaceId && snapshotId),
+    },
+    { staleAfterMs: 60_000 }
+  );
 }
 
 /**

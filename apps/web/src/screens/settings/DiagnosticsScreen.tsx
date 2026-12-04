@@ -42,6 +42,8 @@ export function DiagnosticsScreen() {
   const selectedSnapshotId =
     selection && workspaceId && selection.workspaceId === workspaceId ? selection.snapshotId : null;
   const snapshotDetail = useAepSnapshotDetail(workspaceId, selectedSnapshotId);
+  const snapshotsRefreshFailed = snapshots.kind === 'observed' && snapshots.retained;
+  const snapshotDetailRefreshFailed = snapshotDetail.kind === 'observed' && snapshotDetail.retained;
   const { state } = useLocation();
   const movedFromDebug = (state as { movedFrom?: string } | null)?.movedFrom === '/settings/debug';
 
@@ -116,12 +118,14 @@ export function DiagnosticsScreen() {
             title="Package snapshots"
             emptyTitle="No package snapshots"
             emptyHint="Agent Environment Package snapshots will appear here when recorded."
-            isLoading={snapshots.isLoading}
-            isError={snapshots.isError}
+            isLoading={snapshots.kind === 'loading'}
+            isError={
+              snapshots.kind === 'failed' || snapshots.kind === 'denied' || snapshotsRefreshFailed
+            }
             errorMessage="Couldn't load package snapshots."
             onRetry={() => void snapshots.refetch()}
           >
-            {(snapshots.data ?? []).map((snapshot) => (
+            {(snapshots.kind === 'observed' ? snapshots.data : []).map((snapshot) => (
               <SnapshotRow
                 key={snapshot.snapshotId}
                 snapshot={snapshot}
@@ -136,14 +140,16 @@ export function DiagnosticsScreen() {
           </DiagnosticsList>
 
           {selectedSnapshotId ? (
-            snapshotDetail.isLoading ? (
+            snapshotDetail.kind === 'loading' ? (
               <Skeleton lines={2} />
-            ) : snapshotDetail.isError ? (
+            ) : snapshotDetail.kind === 'failed' ||
+              snapshotDetail.kind === 'denied' ||
+              snapshotDetailRefreshFailed ? (
               <InlineAlert
                 message="Couldn't load package snapshot."
                 onRetry={() => void snapshotDetail.refetch()}
               />
-            ) : snapshotDetail.data ? (
+            ) : snapshotDetail.kind === 'observed' ? (
               <SnapshotDetail detail={snapshotDetail.data} />
             ) : null
           ) : null}

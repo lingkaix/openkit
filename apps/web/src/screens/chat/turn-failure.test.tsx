@@ -1,7 +1,7 @@
-import type { CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { ItemSchema, ProductTurnSchema, workspaceIdForOwner } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { testEntityId } from '../../../../nanocore/src/test-support/entity-ids.js';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { settingsKeys } from '../settings/data';
 import { useWorkspaceStore } from '../workspace-store';
 
 const FAILURE_MESSAGE =
@@ -233,7 +234,7 @@ function renderTask(
     </QueryClientProvider>
   );
   render(wrapper(<AppRoutes />));
-  return client;
+  return { client, queryClient };
 }
 
 beforeEach(() => {
@@ -387,9 +388,190 @@ describe('task runtime activity', () => {
   );
 });
 
+describe('inspected Turn Skill supply', () => {
+  const workspaceId = workspaceIdForOwner(THREAD.owner);
+  const skillDigest = `sha256:${'b'.repeat(64)}`;
+  const otherDigest = `sha256:${'c'.repeat(64)}`;
+  const baseSnapshot = {
+    workspaceId,
+    threadId: THREAD.id,
+    agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+    agentId: 'agent_codex',
+    packageId: 'aepkg_test',
+    runtimeKind: 'opencode',
+    backendKind: 'openshell',
+    contentDigest: `sha256:${'d'.repeat(64)}`,
+    createdAt: '2026-09-16T05:20:00.000Z',
+  };
+  const otherSnapshot = {
+    ...baseSnapshot,
+    snapshotId: 'aepsnap_other_turn',
+    turnId: 'tu_00000000-0000-780c-a2d1-635989a81c43',
+    snapshot: {
+      supply: {
+        skills: [
+          {
+            id: 'other-turn-skill',
+            integrity: { sha256: otherDigest },
+            selectionSource: 'current',
+          },
+        ],
+      },
+    },
+  };
+  const matchingSnapshot = {
+    ...baseSnapshot,
+    snapshotId: 'aepsnap_matching_turn',
+    turnId: FAILED_DASHBOARD_TURN.id,
+    snapshot: {
+      supply: {
+        skills: [
+          {
+            id: 'openkit-ops',
+            integrity: { sha256: skillDigest },
+            selectionSource: 'pin',
+            target: '/private/worker/path',
+          },
+        ],
+      },
+    },
+  };
+
+  it('shows the Skills supplied by the exact inspected Turn environment snapshot', async () => {
+    const user = userEvent.setup();
+    const list = vi.fn().mockResolvedValue({ items: [otherSnapshot, matchingSnapshot] });
+    const read = vi.fn().mockResolvedValue(matchingSnapshot);
+    const catalogRead = vi.fn();
+    renderTask(
+      makeClient({
+        'environment.snapshot-list': list,
+        'environment.snapshot-read': read,
+        'catalog.read': catalogRead,
+      })
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    const supply = await within(inspector).findByRole('region', { name: 'Skills supplied' });
+
+    expect(within(supply).getByText('openkit-ops')).toBeInTheDocument();
+    expect(within(supply).getByText(skillDigest)).toBeInTheDocument();
+    expect(within(supply).getByText('Selection source: pin')).toBeInTheDocument();
+    expect(within(supply).queryByText('other-turn-skill')).not.toBeInTheDocument();
+    expect(within(supply).queryByText(/rules/i)).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('/private/worker/path');
+    expect(list).toHaveBeenCalledWith({ workspaceId });
+    expect(read).toHaveBeenCalledWith({ workspaceId, snapshotId: 'aepsnap_matching_turn' });
+    expect(catalogRead).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      name: 'snapshot list',
+      operation: 'environment.snapshot-list' as const,
+      queryKey: () => settingsKeys.aepSnapshots(workspaceId),
+    },
+    {
+      name: 'exact snapshot detail',
+      operation: 'environment.snapshot-read' as const,
+      queryKey: () => settingsKeys.aepSnapshot(workspaceId, 'aepsnap_matching_turn'),
+    },
+  ])(
+    'keeps supplied Skills hidden after $name denial until a fresh authorized read',
+    async ({ operation, queryKey }) => {
+      const user = userEvent.setup();
+      let phase: 'authorized' | 'denied' | 'unavailable' = 'authorized';
+      const respond = <T,>(value: T): Promise<T> => {
+        if (phase === 'denied') {
+          return Promise.reject(
+            new ApiCallError(403, 'Snapshot access denied.', { code: 'workspace_access_denied' })
+          );
+        }
+        if (phase === 'unavailable') {
+          return Promise.reject(new ApiCallError(503, 'Snapshot read unavailable.'));
+        }
+        return Promise.resolve(value);
+      };
+      const list = vi.fn(() =>
+        operation === 'environment.snapshot-list'
+          ? respond({ items: [matchingSnapshot] })
+          : Promise.resolve({ items: [matchingSnapshot] })
+      );
+      const read = vi.fn(() =>
+        operation === 'environment.snapshot-read'
+          ? respond(matchingSnapshot)
+          : Promise.resolve(matchingSnapshot)
+      );
+      const target = operation === 'environment.snapshot-list' ? list : read;
+      const { queryClient } = renderTask(
+        makeClient({
+          'environment.snapshot-list': list,
+          'environment.snapshot-read': read,
+        })
+      );
+
+      await user.click(await screen.findByRole('button', { name: 'Inspect' }));
+      const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+      expect(
+        await within(inspector).findByRole('region', { name: 'Skills supplied' })
+      ).toBeInTheDocument();
+
+      phase = 'denied';
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: queryKey() });
+      });
+      expect(target).toHaveBeenCalledTimes(2);
+      await waitFor(() =>
+        expect(within(inspector).queryByRole('region', { name: 'Skills supplied' })).toBeNull()
+      );
+      expect(within(inspector).queryByText('openkit-ops')).not.toBeInTheDocument();
+
+      phase = 'unavailable';
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: queryKey() });
+      });
+      expect(target).toHaveBeenCalledTimes(3);
+      expect(queryClient.getQueryState(queryKey())?.error).toMatchObject({ status: 503 });
+      // Let the settled 503 observer update render before asserting continued absence.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(within(inspector).queryByRole('region', { name: 'Skills supplied' })).toBeNull();
+      expect(within(inspector).queryByText('openkit-ops')).not.toBeInTheDocument();
+
+      phase = 'authorized';
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: queryKey() });
+      });
+      expect(target).toHaveBeenCalledTimes(4);
+      expect(await within(inspector).findByText('openkit-ops')).toBeInTheDocument();
+    }
+  );
+
+  it('shows no Skill supply section when the inspected Turn has no snapshot', async () => {
+    const user = userEvent.setup();
+    const list = vi.fn().mockResolvedValue({ items: [otherSnapshot] });
+    const read = vi.fn();
+    renderTask(
+      makeClient({
+        'environment.snapshot-list': list,
+        'environment.snapshot-read': read,
+      })
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await waitFor(() => expect(list).toHaveBeenCalledWith({ workspaceId }));
+
+    expect(within(inspector).queryByRole('region', { name: 'Skills supplied' })).toBeNull();
+    expect(within(inspector).queryByText('other-turn-skill')).not.toBeInTheDocument();
+    expect(read).not.toHaveBeenCalled();
+  });
+});
+
 describe('task turn failure (dashboard reload)', () => {
   it('shows the dashboard failed Turn error on a fresh Task route without retrying', async () => {
-    const client = renderTask(makeClient());
+    const { client } = renderTask(makeClient());
 
     expect(await screen.findByText(FAILURE_MESSAGE)).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent(FAILURE_MESSAGE);
