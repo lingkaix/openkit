@@ -83,8 +83,8 @@ export function GenerativePresentationView({
       draft.current = readDraft(surface, snapshot.messages);
       setRefreshError(null);
       setRefreshed(true);
-      // A command-denial clear or a newer verification ends this older writer's authority.
-      if (queryClient.getQueryData(presentationKey) === snapshot) {
+      // A pending Save owns the next committed revision; a clear or replacement ends this writer.
+      if (!submit.isPending && queryClient.getQueryData(presentationKey) === snapshot) {
         queryClient.setQueryData(presentationKey, {
           ...snapshot,
           messages: [...snapshot.messages.slice(0, 2), ...result.messages],
