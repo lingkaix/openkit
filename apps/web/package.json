@@ -28,6 +28,7 @@
     "@openkit/core-client": "workspace:*",
     "@openkit/knowledge-ui": "workspace:*",
     "@openkit/protocol": "workspace:*",
+    "@tanstack/query-core": "5.107.1",
     "@tanstack/react-query": "5.107.1",
     "jsonc-parser": "^3.3.1",
     "markdown-it": "15.0.3",

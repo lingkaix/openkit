@@ -4,7 +4,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactNode } from 'react';
+import { StrictMode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
@@ -1091,16 +1091,18 @@ function overviewConversation(input: {
   };
 }
 
-function renderApp(path: string, client: CoreClient) {
+function renderApp(path: string, client: CoreClient, options?: { strict?: boolean }) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const wrapper = (children: ReactNode) => (
+  const tree = (
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>{children}</MemoryRouter>
+        <MemoryRouter initialEntries={[path]}>
+          <AppRoutes />
+        </MemoryRouter>
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  render(wrapper(<AppRoutes />));
+  render(options?.strict ? <StrictMode>{tree}</StrictMode> : tree);
   return queryClient;
 }
 
@@ -2983,6 +2985,113 @@ describe('Needs you (board 07)', () => {
           expect.objectContaining({ workspaceId: WORKSPACE_B.id })
         )
       );
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
+    });
+
+    it('keeps row focus when Workspace discovery adds another Workspace under StrictMode', async () => {
+      const first = admissions([WORKSPACE_A]);
+      const both = admissions([WORKSPACE_A, WORKSPACE_B]);
+      const listWorkspaces = vi.fn().mockResolvedValue(first);
+      const task = workingTask(WORKSPACE_A.id, A_TASK_THREAD, 'Pricing analysis');
+      const navigation = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+          workspaceId === WORKSPACE_A.id ? { items: [task] } : { items: [] }
+        );
+      const client = makeClient({
+        operations: {
+          'workspace.list': listWorkspaces,
+          'conversation.navigation': navigation,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client, { strict: true });
+      const open = await screen.findByRole('link', { name: 'Open task' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      listWorkspaces.mockResolvedValue(both);
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      await waitFor(() =>
+        expect(navigation).toHaveBeenCalledWith(
+          expect.objectContaining({ workspaceId: WORKSPACE_B.id })
+        )
+      );
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
+    });
+
+    it('keeps an Open thread focused when Workspace discovery adds another Workspace under StrictMode', async () => {
+      const first = admissions([WORKSPACE_A]);
+      const both = admissions([WORKSPACE_A, WORKSPACE_B]);
+      const listWorkspaces = vi.fn().mockResolvedValue(first);
+      const listAttention = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+          workspaceId === WORKSPACE_A.id ? { items: [OPEN_ONLY_ROW] } : { items: [] }
+        );
+      const client = makeClient({
+        operations: {
+          'workspace.list': listWorkspaces,
+          'attention.list': listAttention,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client, { strict: true });
+      const open = await screen.findByRole('link', { name: 'Open thread' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      listWorkspaces.mockResolvedValue(both);
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      await waitFor(() =>
+        expect(listAttention).toHaveBeenCalledWith(
+          expect.objectContaining({ workspaceId: WORKSPACE_B.id })
+        )
+      );
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
+    });
+
+    it("shows Workspace B's next navigation page without dropping focus", async () => {
+      const nextThread = 'th_00000000-0000-7c00-b9fc-382312fdf4b4';
+      const navigation = vi
+        .fn()
+        .mockImplementation(
+          async ({ workspaceId, cursor }: { workspaceId: string; cursor?: string }) => {
+            if (workspaceId !== WORKSPACE_B.id) {
+              return {
+                items: [workingTask(WORKSPACE_A.id, A_TASK_THREAD, 'Pricing analysis')],
+                nextCursor: null,
+              };
+            }
+            if (cursor === 'page-2') {
+              return {
+                items: [workingTask(WORKSPACE_B.id, nextThread, 'Vendor follow-up')],
+                nextCursor: null,
+              };
+            }
+            return {
+              items: [workingTask(WORKSPACE_B.id, B_TASK_THREAD, 'Vendor audit')],
+              nextCursor: 'page-2',
+            };
+          }
+        );
+      renderApp(
+        '/needs-you',
+        makeClient({
+          operations: {
+            'workspace.list': vi.fn().mockResolvedValue(admissions([WORKSPACE_A, WORKSPACE_B])),
+            'conversation.navigation': navigation,
+          },
+        })
+      );
+      await screen.findByRole('heading', { name: 'Pricing analysis' });
+      const open = within(rowOf('Pricing analysis')).getByRole('link', { name: 'Open task' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Load more in Second workspace' }));
+      expect(await screen.findByRole('heading', { name: 'Vendor follow-up' })).toBeInTheDocument();
       expect(open.isConnected).toBe(true);
       expect(document.activeElement).toBe(open);
     });

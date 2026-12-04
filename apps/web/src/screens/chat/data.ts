@@ -585,36 +585,54 @@ function nextNavigationCursor(
   return nextCursor;
 }
 
-/** Refresh visible conversation activity while the Web app is in the foreground. */
-export function useConversationNavigation(workspaceId: string | null) {
-  const client = useCoreClient();
-  const query = useInfiniteQuery({
+/** Options for one Workspace's conversation.navigation read. Shared by the hook and Needs you. */
+export function conversationNavigationQuery(client: CoreClient, workspaceId: string | null) {
+  return {
     queryKey: [...chatKeys.navigation(workspaceId ?? ''), 'pages'],
     initialPageParam: undefined as string | undefined,
-    queryFn: async ({ pageParam, signal }) => {
+    queryFn: async ({ pageParam, signal }: { pageParam: unknown; signal: AbortSignal }) => {
       signal.throwIfAborted();
+      const cursor = typeof pageParam === 'string' ? pageParam : undefined;
       const page = await client.operations['conversation.navigation']({
         workspaceId: workspaceId as string,
         limit: CONVERSATION_NAVIGATION_PAGE_LIMIT,
-        ...(pageParam ? { cursor: pageParam } : {}),
+        ...(cursor ? { cursor } : {}),
       });
       signal.throwIfAborted();
       return page;
     },
-    getNextPageParam: (last, pages, pageParam) =>
+    getNextPageParam: (
+      last: ConversationNavigationResponse,
+      pages: ConversationNavigationResponse[],
+      pageParam: unknown
+    ) =>
       nextNavigationCursor(
         last.nextCursor,
-        pageParam,
+        typeof pageParam === 'string' ? pageParam : undefined,
         pages.slice(0, -1).map((page) => page.nextCursor)
       ),
     enabled: Boolean(workspaceId),
     refetchInterval: 5_000,
     refetchIntervalInBackground: false,
-  });
+  };
+}
+
+/** Flattens infinite navigation pages into the item list the screens render. */
+export function presentConversationNavigation<
+  T extends { data?: { pages: readonly ConversationNavigationResponse[] } },
+>(query: T) {
   return {
     ...query,
     data: query.data?.pages.flatMap((page) => page.items),
   };
+}
+
+/** Refresh visible conversation activity while the Web app is in the foreground. */
+export function useConversationNavigation(workspaceId: string | null) {
+  const client = useCoreClient();
+  return presentConversationNavigation(
+    useInfiniteQuery(conversationNavigationQuery(client, workspaceId))
+  );
 }
 
 /** Load one thread record. */

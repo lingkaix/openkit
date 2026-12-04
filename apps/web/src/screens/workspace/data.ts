@@ -5,11 +5,20 @@ import {
   type WorkspaceRecord,
 } from '@openkit/core-client';
 import { parseReferenceScope } from '@openkit/protocol';
-import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { InfiniteQueryObserver, QueryObserver } from '@tanstack/query-core';
+import {
+  type QueryClient,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { useObservedQuery } from '../../primitives';
 import {
   chatKeys,
+  conversationNavigationQuery,
   threadPath,
   useCurrentWorkspaceId,
   useMemberWorkspaces,
@@ -184,7 +193,7 @@ export function sortByWaitingTime(rows: AttentionRow[]): AttentionRow[] {
 }
 
 /** The one Needs-you attention read of a Workspace, shared by every observer of that Workspace. */
-function humanAttentionQuery(client: CoreClient, workspaceId: string | null) {
+export function humanAttentionQuery(client: CoreClient, workspaceId: string | null) {
   return {
     queryKey: workspaceKeys.attention(workspaceId ?? ''),
     queryFn: async () =>
@@ -235,16 +244,164 @@ export type WorkspaceDashboard = Awaited<
   ReturnType<CoreClient['operations']['workspace.dashboard']>
 >;
 
-/** Read the existing Workspace dashboard projection while the Home screen is in the foreground. */
-export function useWorkspaceDashboard(workspaceId: string | null) {
-  const client = useCoreClient();
-  return useQuery({
+/** Options for one Workspace dashboard read. Shared by the hook and Needs you. */
+export function workspaceDashboardQuery(client: CoreClient, workspaceId: string | null) {
+  return {
     queryKey: workspaceKeys.dashboard(workspaceId ?? ''),
     queryFn: () => client.operations['workspace.dashboard']({ workspaceId: workspaceId as string }),
     enabled: Boolean(workspaceId),
     refetchInterval: 15_000,
     refetchIntervalInBackground: false,
-  });
+  };
+}
+
+/** Read the existing Workspace dashboard projection while the Home screen is in the foreground. */
+export function useWorkspaceDashboard(workspaceId: string | null) {
+  const client = useCoreClient();
+  return useQuery(workspaceDashboardQuery(client, workspaceId));
+}
+
+/** One attention, navigation, and dashboard observer, built from the shared option factories. */
+function createOverviewObservers(queryClient: QueryClient, core: CoreClient, workspaceId: string) {
+  return {
+    attention: new QueryObserver(queryClient, humanAttentionQuery(core, workspaceId)),
+    navigation: new InfiniteQueryObserver(
+      queryClient,
+      conversationNavigationQuery(core, workspaceId)
+    ),
+    dashboard: new QueryObserver(queryClient, workspaceDashboardQuery(core, workspaceId)),
+  };
+}
+
+type OverviewObservers = ReturnType<typeof createOverviewObservers>;
+
+/** Current results of the three Needs you observers for one Workspace. Not a copy of their fields. */
+export type WorkspaceOverviewObservation = {
+  workspaceId: string;
+  attention: ReturnType<OverviewObservers['attention']['getCurrentResult']>;
+  navigation: ReturnType<OverviewObservers['navigation']['getCurrentResult']>;
+  dashboard: ReturnType<OverviewObservers['dashboard']['getCurrentResult']>;
+};
+
+/**
+ * Subscribes Needs you to one attention, navigation, and dashboard observer per Workspace.
+ * The map holds observers. The snapshot holds their current result objects.
+ */
+function createOverviewReadStore() {
+  const observers = new Map<string, OverviewObservers>();
+  let snapshot: readonly WorkspaceOverviewObservation[] = [];
+  let order: string[] = [];
+  let syncing = false;
+  const listeners = new Set<() => void>();
+
+  const publish = () => {
+    const next: WorkspaceOverviewObservation[] = [];
+    let unchanged = snapshot.length === order.length;
+    for (let index = 0; index < order.length; index += 1) {
+      const workspaceId = order[index]!;
+      const held = observers.get(workspaceId);
+      if (!held) {
+        unchanged = false;
+        continue;
+      }
+      const attention = held.attention.getCurrentResult();
+      const navigation = held.navigation.getCurrentResult();
+      const dashboard = held.dashboard.getCurrentResult();
+      const previous = snapshot[index];
+      if (
+        previous &&
+        previous.workspaceId === workspaceId &&
+        previous.attention === attention &&
+        previous.navigation === navigation &&
+        previous.dashboard === dashboard
+      ) {
+        next.push(previous);
+      } else {
+        unchanged = false;
+        next.push({ workspaceId, attention, navigation, dashboard });
+      }
+    }
+    if (unchanged) return;
+    snapshot = next;
+    for (const listener of listeners) listener();
+  };
+
+  const onResult = () => {
+    if (!syncing) publish();
+  };
+
+  return {
+    sync(workspaces: readonly WorkspaceRecord[], queryClient: QueryClient, core: CoreClient) {
+      const live = new Set(workspaces.map((workspace) => workspace.id));
+      for (const [id, held] of observers) {
+        if (live.has(id)) continue;
+        held.attention.destroy();
+        held.navigation.destroy();
+        held.dashboard.destroy();
+        observers.delete(id);
+      }
+      order = workspaces.map((workspace) => workspace.id);
+      syncing = true;
+      try {
+        for (const workspace of workspaces) {
+          const existing = observers.get(workspace.id);
+          if (!existing) {
+            const held = createOverviewObservers(queryClient, core, workspace.id);
+            observers.set(workspace.id, held);
+            held.attention.subscribe(onResult);
+            held.navigation.subscribe(onResult);
+            held.dashboard.subscribe(onResult);
+          } else {
+            existing.attention.setOptions(humanAttentionQuery(core, workspace.id));
+            existing.navigation.setOptions(conversationNavigationQuery(core, workspace.id));
+            existing.dashboard.setOptions(workspaceDashboardQuery(core, workspace.id));
+          }
+        }
+      } finally {
+        syncing = false;
+      }
+      publish();
+    },
+    destroyAll() {
+      for (const held of observers.values()) {
+        held.attention.destroy();
+        held.navigation.destroy();
+        held.dashboard.destroy();
+      }
+      observers.clear();
+      order = [];
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot() {
+      return snapshot;
+    },
+  };
+}
+
+type OverviewReadStore = ReturnType<typeof createOverviewReadStore>;
+
+/** Observes the existing per-Workspace reads for every member Workspace. */
+export function useWorkspaceOverviewReads(workspaces: readonly WorkspaceRecord[]) {
+  const queryClient = useQueryClient();
+  const core = useCoreClient();
+  const storeRef = useRef<OverviewReadStore | null>(null);
+  if (storeRef.current === null) storeRef.current = createOverviewReadStore();
+  const store = storeRef.current;
+
+  useEffect(() => {
+    store.sync(workspaces, queryClient, core);
+  }, [core, queryClient, store, workspaces]);
+
+  useEffect(() => {
+    return () => store.destroyAll();
+  }, [store]);
+
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 }
 
 /** List product-visible agents for one selected Workspace. */

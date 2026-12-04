@@ -1,5 +1,5 @@
 import { ApiCallError, createRequestId, type WorkspaceRecord } from '@openkit/core-client';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
@@ -22,9 +22,10 @@ import {
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 import { plainApprovalEffect } from '../chat/approval-effect';
 import {
+  presentConversationNavigation,
   threadPath,
   threadRouteState,
-  useConversationNavigation,
+  type useConversationNavigation,
   useThreadDashboard,
   useThreadDashboards,
 } from '../chat/data';
@@ -42,11 +43,11 @@ import {
   openHrefForRow,
   sortByWaitingTime,
   useDecideAttention,
-  useHumanAttention,
   useMemberWorkspaces,
-  useWorkspaceDashboard,
+  useWorkspaceOverviewReads,
   useWorkspaces,
   type WorkspaceDashboard,
+  type WorkspaceOverviewObservation,
   waitingLabel,
   withoutDeniedReadData,
 } from './data';
@@ -85,176 +86,55 @@ export function OverviewScreen() {
   const workspaceDiscovery = useWorkspaces();
   const workspaces = useMemberWorkspaces();
   // The decision mutation and this page stay mounted while member Workspaces arrive
-  // or leave. Keyed readers observe the existing per-Workspace queries beside the page.
+  // or leave. The observers live beside the page; the queue is derived while rendering.
   const decide = useDecideAttention();
   const { failed: disconnected } = useConnection();
   const memberWorkspaces = workspaces ?? [];
-  const readsRef = useRef(new Map<string, WorkspaceOverviewRead>());
-  const [readVersion, setReadVersion] = useState(0);
-  const refreshReads = useCallback(() => {
-    setReadVersion((version) => version + 1);
-  }, []);
+  const observed = useWorkspaceOverviewReads(memberWorkspaces);
+  const observedById = new Map(observed.map((item) => [item.workspaceId, item] as const));
   const reads = memberWorkspaces.flatMap((workspace) => {
-    void readVersion;
-    const read = readsRef.current.get(workspace.id);
-    return read ? [read] : [];
+    const current = observedById.get(workspace.id);
+    return current ? [overviewRead(workspace, current)] : [];
   });
+  const waitingForObservers = memberWorkspaces.length > 0 && observed.length === 0;
 
   return (
-    <>
-      {memberWorkspaces.map((workspace) => (
-        <WorkspaceOverviewReadSlot
-          key={workspace.id}
-          workspace={workspace}
-          readsRef={readsRef}
-          onReadChange={refreshReads}
-        />
-      ))}
-      <OverviewBody
-        workspaces={memberWorkspaces}
-        reads={reads}
-        discoveryPending={workspaces === null && !workspaceDiscovery.isError}
-        discoveryError={workspaceDiscovery.isError}
-        retryDiscovery={() => void workspaceDiscovery.refetch()}
-        decide={decide}
-        disconnected={disconnected}
-      />
-    </>
+    <OverviewBody
+      workspaces={memberWorkspaces}
+      reads={reads}
+      discoveryPending={(workspaces === null && !workspaceDiscovery.isError) || waitingForObservers}
+      discoveryError={workspaceDiscovery.isError}
+      retryDiscovery={() => void workspaceDiscovery.refetch()}
+      decide={decide}
+      disconnected={disconnected}
+    />
   );
 }
 
 type WorkspaceOverviewRead = {
   workspace: WorkspaceRecord;
-  attention: ReturnType<typeof useHumanAttention>;
-  navigation: ReturnType<typeof useConversationNavigation>;
-  workspaceDashboard: ReturnType<typeof useWorkspaceDashboard>;
+  attention: ReturnType<typeof withoutDeniedReadData<WorkspaceOverviewObservation['attention']>>;
+  navigation: ReturnType<
+    typeof presentConversationNavigation<WorkspaceOverviewObservation['navigation']>
+  >;
+  workspaceDashboard: ReturnType<
+    typeof withoutDeniedReadData<WorkspaceOverviewObservation['dashboard']>
+  >;
 };
 
-/**
- * The page stays mounted beside one observer per Workspace. Displayed values are that
- * observer's current results. A result's identity refreshes the page; a shared timestamp does not.
- */
-function WorkspaceOverviewReadSlot({
-  workspace,
-  readsRef,
-  onReadChange,
-}: {
-  workspace: WorkspaceRecord;
-  readsRef: { current: Map<string, WorkspaceOverviewRead> };
-  onReadChange: () => void;
-}) {
-  const attention = withoutDeniedReadData(useHumanAttention(workspace.id));
-  const navigationQuery = withoutDeniedReadData(useConversationNavigation(workspace.id));
+/** Projects one observer snapshot through the same denied-read wrappers as the hooks. */
+function overviewRead(
+  workspace: WorkspaceRecord,
+  current: WorkspaceOverviewObservation
+): WorkspaceOverviewRead {
+  const attention = withoutDeniedReadData(current.attention);
+  const navigationQuery = withoutDeniedReadData(presentConversationNavigation(current.navigation));
   const navigation =
     navigationQuery.isError && isDeniedRead(navigationQuery.error)
       ? { ...navigationQuery, hasNextPage: false }
       : navigationQuery;
-  const workspaceDashboard = withoutDeniedReadData(useWorkspaceDashboard(workspace.id));
-  readsRef.current.set(workspace.id, { workspace, attention, navigation, workspaceDashboard });
-  const revision = readRevision(workspace, attention, navigation, workspaceDashboard);
-  const seen = useRef<ReadRevision | null>(null);
-  const changed = seen.current === null || !sameRevision(seen.current, revision);
-  seen.current = revision;
-  useEffect(() => {
-    if (changed) onReadChange();
-  }, [changed, onReadChange]);
-  useEffect(() => {
-    const reads = readsRef.current;
-    const workspaceId = workspace.id;
-    return () => {
-      reads.delete(workspaceId);
-      onReadChange();
-    };
-  }, [onReadChange, readsRef, workspace.id]);
-  return null;
-}
-
-type ReadRevision = {
-  workspaceId: string;
-  workspaceName: string;
-  workspaceKind: WorkspaceRecord['kind'];
-  attentionData: unknown;
-  attentionError: unknown;
-  attentionFetchStatus: string;
-  attentionFetching: boolean;
-  attentionStatus: string;
-  navigationItems: readonly unknown[] | undefined;
-  navigationError: unknown;
-  navigationFetchStatus: string;
-  navigationFetching: boolean;
-  navigationHasNextPage: boolean;
-  navigationFetchingNextPage: boolean;
-  navigationStatus: string;
-  dashboardData: unknown;
-  dashboardError: unknown;
-  dashboardFetchStatus: string;
-  dashboardFetching: boolean;
-  dashboardStatus: string;
-};
-
-function readRevision(
-  workspace: WorkspaceRecord,
-  attention: WorkspaceOverviewRead['attention'],
-  navigation: WorkspaceOverviewRead['navigation'],
-  workspaceDashboard: WorkspaceOverviewRead['workspaceDashboard']
-): ReadRevision {
-  return {
-    workspaceId: workspace.id,
-    workspaceName: workspace.name,
-    workspaceKind: workspace.kind,
-    attentionData: attention.data,
-    attentionError: attention.error,
-    attentionFetchStatus: attention.fetchStatus,
-    attentionFetching: attention.isFetching,
-    attentionStatus: attention.status,
-    navigationItems: navigation.data,
-    navigationError: navigation.error,
-    navigationFetchStatus: navigation.fetchStatus,
-    navigationFetching: navigation.isFetching,
-    navigationHasNextPage: navigation.hasNextPage,
-    navigationFetchingNextPage: navigation.isFetchingNextPage,
-    navigationStatus: navigation.status,
-    dashboardData: workspaceDashboard.data,
-    dashboardError: workspaceDashboard.error,
-    dashboardFetchStatus: workspaceDashboard.fetchStatus,
-    dashboardFetching: workspaceDashboard.isFetching,
-    dashboardStatus: workspaceDashboard.status,
-  };
-}
-
-/** Navigation flattens pages into a new array each render; the items themselves stay put. */
-function sameItems(
-  left: readonly unknown[] | undefined,
-  right: readonly unknown[] | undefined
-): boolean {
-  if (left === right) return true;
-  if (!left || !right || left.length !== right.length) return false;
-  return left.every((item, index) => item === right[index]);
-}
-
-function sameRevision(left: ReadRevision, right: ReadRevision): boolean {
-  return (
-    left.workspaceId === right.workspaceId &&
-    left.workspaceName === right.workspaceName &&
-    left.workspaceKind === right.workspaceKind &&
-    left.attentionData === right.attentionData &&
-    left.attentionError === right.attentionError &&
-    left.attentionFetchStatus === right.attentionFetchStatus &&
-    left.attentionFetching === right.attentionFetching &&
-    left.attentionStatus === right.attentionStatus &&
-    sameItems(left.navigationItems, right.navigationItems) &&
-    left.navigationError === right.navigationError &&
-    left.navigationFetchStatus === right.navigationFetchStatus &&
-    left.navigationFetching === right.navigationFetching &&
-    left.navigationHasNextPage === right.navigationHasNextPage &&
-    left.navigationFetchingNextPage === right.navigationFetchingNextPage &&
-    left.navigationStatus === right.navigationStatus &&
-    left.dashboardData === right.dashboardData &&
-    left.dashboardError === right.dashboardError &&
-    left.dashboardFetchStatus === right.dashboardFetchStatus &&
-    left.dashboardFetching === right.dashboardFetching &&
-    left.dashboardStatus === right.dashboardStatus
-  );
+  const workspaceDashboard = withoutDeniedReadData(current.dashboard);
+  return { workspace, attention, navigation, workspaceDashboard };
 }
 
 /** Compares text in descending code-unit order for ISO instants and durable identifiers. */
