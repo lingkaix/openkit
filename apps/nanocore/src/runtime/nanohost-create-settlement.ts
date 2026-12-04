@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { compareCodeUnits } from '@openkit/protocol';
+import { compareCodeUnits, isSealedTurnTerminal, TurnStatusSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { FsStore } from '../lib/store.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
@@ -16,6 +16,7 @@ import {
   schedulerExecutionCorrelation,
 } from './execution-attempts.js';
 import {
+  hasGovernedWorkerTurnCleanup,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   readRetainedExecutionJournalIntent,
@@ -431,6 +432,20 @@ export async function retainCreateEpochHold(
     throw new Error('NanoHost Create attempt fence could not be read back.');
 }
 
+/** Resolves a retired key only from the exact consumed receipt or governed cleanup. */
+function hasRetainedCreateDisposition(
+  workspace: WorkspaceDb,
+  occurrence: CreateOccurrence['original']
+): boolean {
+  return (
+    readCreateSettlementDecision(workspace, occurrence) !== null ||
+    (occurrence.state === 'unknown' &&
+      occurrence.control.outputRefs.length === 0 &&
+      !readConsumption(workspace, readRetainedExecutionJournalIntent(workspace, occurrence.ref)) &&
+      hasGovernedWorkerTurnCleanup(workspace, occurrence.ref))
+  );
+}
+
 /** Holds a granted occurrence without promoting absence or retirement to an effect outcome. */
 async function holdUnprovedCreate(
   coreDb: CoreDb,
@@ -446,14 +461,7 @@ async function holdUnprovedCreate(
   let undecided: ExecutionJournalIntent | undefined;
   try {
     const original = readExecutionJournalInvocation(workspace, ref);
-    if (
-      status === 'retired' &&
-      (readCreateSettlementDecision(workspace, original) ||
-        (original.state === 'unknown' &&
-          original.control.outputRefs.length === 0 &&
-          readExecutionJournalRoot(workspace, ref.execution).phase === 'closed'))
-    )
-      return;
+    if (status === 'retired' && hasRetainedCreateDisposition(workspace, original)) return;
     if (
       original.state === 'intent' &&
       readExecutionJournalRoot(workspace, ref.execution).phase !== 'closed'
@@ -485,26 +493,25 @@ export function mayRetireCreateReceipt(
     const occurrence = subject.create.original;
     const owner = occurrence.ref.execution.owner;
     const root = readExecutionJournalRoot(workspace, occurrence.ref.execution);
-    const turn = readProduct(workspace.sqlite, owner, 'turn', attempt.turnId)?.record;
+    const status = TurnStatusSchema.safeParse(
+      readProduct(workspace.sqlite, owner, 'turn', attempt.turnId)?.record.status
+    );
     if (
       root.phase !== 'closed' ||
-      !turn ||
-      !['completed', 'failed', 'interrupted'].includes(String(turn.status)) ||
+      !status.success ||
+      !isSealedTurnTerminal(status.data) ||
       getWorkerCheckpoint(workspace, attempt.workspaceId, attempt.threadId, attempt.turnId)
     )
       return false;
-    if (
-      !readCreateSettlementDecision(workspace, occurrence) &&
-      (occurrence.state !== 'unknown' ||
-        occurrence.control.outputRefs.length !== 0 ||
-        readConsumption(workspace, readRetainedExecutionJournalIntent(workspace, occurrence.ref)))
-    )
-      return false;
+    if (!hasRetainedCreateDisposition(workspace, occurrence)) return false;
     const binding = readNative((sqlite) =>
       getWorkerStorageBinding({ sqlite }, { storageRef: subject.create.storageRef })
     );
     return (
       !!binding &&
+      binding.workspaceId === subject.anchor.workspaceId &&
+      binding.deploymentId === subject.anchor.deploymentId &&
+      binding.runtimeTargetId === subject.anchor.runtimeTargetId &&
       (binding.attachmentGeneration > subject.create.generation ||
         (binding.attachmentGeneration === subject.create.generation &&
           binding.state !== 'reserved' &&

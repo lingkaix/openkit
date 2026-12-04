@@ -7631,6 +7631,125 @@ describe('S3 Create receipt witnesses: Core restart', () => {
 });
 
 describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
+  for (const variant of ['cancelled', 'skew'])
+    s3Witness(
+      `FIX-1 W11: receipt retirement with ${variant === 'skew' ? 'a closed parent and unproved Q' : 'a sealed cancelled Turn'}`,
+      async () => {
+        const f = await faultFixture({
+          wireCreate: true,
+          receiptStoreId: S3_STORE_ID,
+          useLayoutDeploymentId: true,
+        });
+        let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+        try {
+          const q = await s3PollCreate(f.post);
+          cold = await s3CompleteFailedCreate(f, q);
+          const retained = [{ requestId: q.requestId, attemptId: q.leaseId }];
+          expect((await s3DrainReceipts(cold.post, retained)).ackRequestIds).toContain(q.requestId);
+          const ws = openBootVerifiedWorkspaceDb(
+            cold.db.dataRoot,
+            'ws_00000000-0000-7000-8000-000000000001'
+          );
+          try {
+            if (variant === 'cancelled') {
+              const id = testEntityId('tu', 'fault-turn');
+              expect(
+                ws.sqlite
+                  .prepare(
+                    "UPDATE control_turns SET status='cancelled',record_json=json_set(record_json,'$.status','cancelled') WHERE id=?"
+                  )
+                  .run(id).changes
+              ).toBe(1);
+              expect(
+                (await s3DrainReceipts(cold.post, retained)).ackRequestIds,
+                'sealed cancelled Turn and all GC prerequisites'
+              ).toContain(q.requestId);
+            } else {
+              const step = await s3ReadCreateStep(cold.db.dataRoot);
+              expect(step.inspections).toHaveLength(1);
+              const ref = step.step.ref.stepId;
+              const readStep = ws.sqlite.prepare(
+                'SELECT * FROM control_execution_steps WHERE step_id=?'
+              );
+              const consumed = readStep.get(step.inspections[0].ref.stepId);
+              const row = readStep.get(ref);
+              const ctrl = JSON.parse(row.control_json);
+              ctrl.outputRefs = [];
+              row.control_json = JSON.stringify(ctrl);
+              row.state = 'unknown';
+              const cols = Object.keys(row);
+              const restoreStep = ws.sqlite.prepare(
+                `INSERT INTO control_execution_steps (${cols.join(',')})
+                 VALUES (${cols.map(() => '?').join(',')})`
+              );
+              ws.sqlite.transaction(() => {
+                ws.sqlite
+                  .prepare('DELETE FROM control_execution_steps WHERE step_id=?')
+                  .run(consumed.step_id);
+                ws.sqlite.prepare('DELETE FROM control_execution_steps WHERE step_id=?').run(ref);
+                restoreStep.run(...Object.values(row));
+              })();
+              const after = await s3ReadCreateStep(cold.db.dataRoot);
+              expect(after.step.state).toBe('unknown');
+              expect(after.inspections).toHaveLength(0);
+              expect(
+                (await s3DrainReceipts(cold.post, retained)).ackRequestIds,
+                'closed root but missing exact Q disposition and governed inspection'
+              ).not.toContain(q.requestId);
+
+              // Restore the governed proof against the retained release and vary its fence only.
+              const released = ws.sqlite
+                .prepare(`
+                SELECT control_json FROM control_execution_steps
+                WHERE execution_id=? AND json_extract(control_json,'$.kind')='release'
+                  AND state='completed'
+              `)
+                .all(row.execution_id) as { control_json: string }[];
+              expect(released).toHaveLength(1);
+              const [fence] = JSON.parse(released[0]!.control_json).outputRefs as string[];
+              expect(fence).toBeDefined();
+              const proofControl = JSON.parse(consumed.control_json);
+              const proofInvocation = JSON.parse(consumed.invocation_json);
+              proofInvocation.carriage.operation = 'worker.release-inspection';
+              proofInvocation.carriage.requestId = fence;
+              const restoreInspection = (proof: string) =>
+                restoreStep.run(
+                  ...cols.map((column) =>
+                    column === 'control_json'
+                      ? JSON.stringify({
+                          ...proofControl,
+                          kind: 'inspect-cleanup',
+                          operationId: fence,
+                          inputRefs: [],
+                          outputRefs: [proof],
+                        })
+                      : column === 'invocation_json'
+                        ? JSON.stringify(proofInvocation)
+                        : consumed[column]
+                  )
+                );
+              restoreInspection('unrelated-fence');
+              expect((await s3DrainReceipts(cold.post, retained)).ackRequestIds).not.toContain(
+                q.requestId
+              );
+              ws.sqlite
+                .prepare('DELETE FROM control_execution_steps WHERE step_id=?')
+                .run(consumed.step_id);
+              restoreInspection(fence!);
+              expect((await s3DrainReceipts(cold.post, retained)).ackRequestIds).toContain(
+                q.requestId
+              );
+            }
+          } finally {
+            ws.sqlite.close();
+          }
+        } finally {
+          await cold?.close();
+          await s3Close(f);
+        }
+      }
+    );
+
   s3Witness(
     'W9 and closure 5 (open): a created receipt reported from a successor Epoch closes the live attempt, marks the Volume unknown without a transient attachment, and withholds the ACK',
     async () => {

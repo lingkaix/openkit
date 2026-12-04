@@ -1114,6 +1114,66 @@ export function readExecutionJournalLinkedInspections(
   }));
 }
 
+/** Checks the linked cleanup inspection that lets a Worker release cover an unknown step. */
+function hasLinkedWorkerCleanupInspection(
+  db: CoreDb | WorkspaceDb,
+  original: ExecutionStepRef,
+  attemptId: string | null,
+  releaseRefs: readonly string[]
+): boolean {
+  const proofs = db.sqlite
+    .prepare(`SELECT step_id FROM control_execution_steps
+      WHERE execution_id=? AND inspected_execution_id=? AND inspected_step_id=?
+        AND state='completed'`)
+    .all(original.execution.executionId, original.execution.executionId, original.stepId) as {
+    step_id: string;
+  }[];
+  return proofs.some(({ step_id }) => {
+    const proof = storedStep(db, { execution: original.execution, stepId: step_id });
+    return (
+      proof.control.kind === 'inspect-cleanup' &&
+      proof.control.attemptId === attemptId &&
+      isDeepStrictEqual(proof.control.outputRefs, releaseRefs)
+    );
+  });
+}
+
+/** Verifies the retained release and linked cleanup for one unknown Worker Turn occurrence. */
+export function hasGovernedWorkerTurnCleanup(db: WorkspaceDb, ref: ExecutionStepRef): boolean {
+  const original = storedStep(db, ref);
+  if (
+    original.row.state !== 'unknown' ||
+    original.root.phase !== 'closed' ||
+    original.root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION
+  )
+    return false;
+  if (
+    original.row.state !== 'unknown' ||
+    original.root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    original.root.phase !== 'closed'
+  )
+    return false;
+  const rows = db.sqlite
+    .prepare(`SELECT step_id AS stepId FROM control_execution_steps
+      WHERE execution_id=? AND json_extract(control_json,'$.attemptId')=?
+        AND json_extract(invocation_json,'$.carriage.operation')='worker.release'
+        AND state='completed' LIMIT 2`)
+    .all(ref.execution.executionId, original.control.attemptId) as { stepId: string }[];
+  if (rows.length !== 1) return false;
+  const release = storedStep(db, { execution: ref.execution, stepId: rows[0]!.stepId });
+  return (
+    release.control.kind === 'release' &&
+    release.control.outputRefs.length === 1 &&
+    release.invocation.carriage.bindingRef === original.invocation.carriage.bindingRef &&
+    hasLinkedWorkerCleanupInspection(
+      db,
+      ref,
+      original.control.attemptId,
+      release.control.outputRefs
+    )
+  );
+}
+
 /**
  * Creates a read-only view over the caller's existing owning connection; it opens no database or timer.
  * @param db Existing connection selected under current scope admission.
@@ -1473,21 +1533,12 @@ export function settleExecutionJournalStep(
         if (release.control.outputRefs.length !== 1) return false;
         originalReleaseRefs = [...release.control.outputRefs];
       }
-      const proofs = db.sqlite
-        .prepare(
-          "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND inspected_execution_id = ? AND inspected_step_id = ? AND state = 'completed'"
-        )
-        .all(input.ref.execution.executionId, input.ref.execution.executionId, unknown.step_id) as {
-        step_id: string;
-      }[];
-      return proofs.some((proof) => {
-        const observed = storedStep(db, { execution: input.ref.execution, stepId: proof.step_id });
-        return (
-          observed.control.kind === 'inspect-cleanup' &&
-          observed.control.attemptId === original.control.attemptId &&
-          isDeepStrictEqual(observed.control.outputRefs, originalReleaseRefs)
-        );
-      });
+      return hasLinkedWorkerCleanupInspection(
+        db,
+        { execution: input.ref.execution, stepId: unknown.step_id },
+        original.control.attemptId,
+        originalReleaseRefs
+      );
     });
   if (
     hasUnknown &&
