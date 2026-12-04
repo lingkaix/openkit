@@ -10,7 +10,7 @@ and are not listed here.
 
 - `docs/change-execution.md` — Owns coordination for material repository work: preserving user intent, selecting and revising a method, composing agent capabilities, retaining enough…
 - `docs/documentation-model.md` — Owns OpenKit's documentation rules: the closed set of families and types, each type's scope, authority, lifecycle, naming, and location, precedence, the…
-- `docs/verification-instruments.md` — `docs/verification-instruments.md` owns the evidence layer: which evidence to go and get and what it costs, and whether the verdict it yields can be believed.
+- `docs/verification-instruments.md` — `docs/verification-instruments.md` owns what evidence to obtain, its cost, and verdict reliability.
 
 ## Role Contracts
 
