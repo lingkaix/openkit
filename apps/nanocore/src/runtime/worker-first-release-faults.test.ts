@@ -6462,38 +6462,44 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
 });
 
 describe('S3 Create receipt witnesses: Core restart', () => {
-  s3Witness.each(['live', 'reopened'] as const)(
-    'FIX-1 W4: an exact receipt restored on the existing %s Core connection settles once',
-    async (coreState) => {
-      const f = await faultFixture({
-        wireCreate: true,
-        receiptStoreId: S3_STORE_ID,
-        useLayoutDeploymentId: true,
-      });
-      let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
-      try {
-        const q = await s3PollCreate(f.post);
-        if (coreState === 'reopened') {
-          cold = await s3ColdCore(f);
-          await cold.boot();
-          expect((await cold.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
-        } else {
-          await f.connectFreshEpoch(DIGEST);
-        }
-        const post = cold?.post ?? f.post;
-        const pin = {
-          storeInstanceId: S3_STORE_ID,
-          currentPhysicalEpoch: DIGEST,
-          lastReadinessGeneration: cold?.generation() ?? f.connectionGeneration(),
-        };
-        expect((await s3DrainReceipts(post, [])).queries).toContain(q.requestId);
-        expect(
-          await post(
-            s3Paths.receiptsReport,
-            s3Report(pin, [{ requestId: q.requestId, status: 'unknown', record: null }])
-          )
-        ).toEqual({ status: 204, body: '' });
-        if (!cold) await expect(f.running).rejects.toThrow();
+  /** Exercises exact recovery with a newly advertised or continuously advertised receipt. */
+  async function settleRestoredReceipt(
+    coreState: 'live' | 'reopened',
+    continuouslyAdvertised: boolean
+  ) {
+    const f = await faultFixture({
+      wireCreate: true,
+      receiptStoreId: S3_STORE_ID,
+      useLayoutDeploymentId: true,
+    });
+    let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+    try {
+      const q = await s3PollCreate(f.post);
+      if (coreState === 'reopened') {
+        cold = await s3ColdCore(f);
+        await cold.boot();
+        expect((await cold.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+      } else {
+        await f.connectFreshEpoch(DIGEST);
+      }
+      const post = cold?.post ?? f.post;
+      const pin = {
+        storeInstanceId: S3_STORE_ID,
+        currentPhysicalEpoch: DIGEST,
+        lastReadinessGeneration: cold?.generation() ?? f.connectionGeneration(),
+      };
+      const retained = [{ requestId: q.requestId, attemptId: q.leaseId }];
+      expect(
+        (await s3DrainReceipts(post, continuouslyAdvertised ? retained : [])).queries
+      ).toContain(q.requestId);
+      expect(
+        await post(
+          s3Paths.receiptsReport,
+          s3Report(pin, [{ requestId: q.requestId, status: 'unknown', record: null }])
+        )
+      ).toEqual({ status: 204, body: '' });
+      if (!cold) await expect(f.running).rejects.toThrow();
+      if (!continuouslyAdvertised) {
         expect(
           (
             await s3DrainReceipts(post, [
@@ -6501,35 +6507,45 @@ describe('S3 Create receipt witnesses: Core restart', () => {
             ])
           ).queries
         ).not.toContain(q.requestId);
-        const retained = [{ requestId: q.requestId, attemptId: q.leaseId }];
-        expect((await s3DrainReceipts(post, retained)).queries).toContain(q.requestId);
-        const failure = s3FailureOutcome('not_touched');
-        const report = s3Report(pin, [
-          {
-            requestId: q.requestId,
-            status: 'settled',
-            record: s3Record(q, s3Host(f, DIGEST), failure.outcome),
-          },
-        ]);
-        expect(await post(s3Paths.receiptsReport, report)).toEqual({ status: 204, body: '' });
-        expect(await post(s3Paths.receiptsReport, report)).toEqual({ status: 204, body: '' });
-        const occurrence = await s3ReadCreateStep(f.coreDb.dataRoot);
-        expect(occurrence?.inspections).toEqual([
-          expect.objectContaining({
-            state: 'completed',
-            control: expect.objectContaining({
-              kind: 'consume-receipt',
-              outputRefs: [failure.outcome.outcomeDigest],
-            }),
-          }),
-        ]);
-        expect((await s3DrainReceipts(post, retained)).queries).not.toContain(q.requestId);
-        await s3ExpectNoCreate(post);
-      } finally {
-        await cold?.close();
-        await s3Close(f);
       }
-    },
+      expect((await s3DrainReceipts(post, retained)).queries).toContain(q.requestId);
+      const failure = s3FailureOutcome('not_touched');
+      const report = s3Report(pin, [
+        {
+          requestId: q.requestId,
+          status: 'settled',
+          record: s3Record(q, s3Host(f, DIGEST), failure.outcome),
+        },
+      ]);
+      expect(await post(s3Paths.receiptsReport, report)).toEqual({ status: 204, body: '' });
+      expect(await post(s3Paths.receiptsReport, report)).toEqual({ status: 204, body: '' });
+      const occurrence = await s3ReadCreateStep(f.coreDb.dataRoot);
+      expect(occurrence?.inspections).toEqual([
+        expect.objectContaining({
+          state: 'completed',
+          control: expect.objectContaining({
+            kind: 'consume-receipt',
+            outputRefs: [failure.outcome.outcomeDigest],
+          }),
+        }),
+      ]);
+      expect((await s3DrainReceipts(post, retained)).queries).not.toContain(q.requestId);
+      await s3ExpectNoCreate(post);
+    } finally {
+      await cold?.close();
+      await s3Close(f);
+    }
+  }
+
+  s3Witness.each(['live', 'reopened'] as const)(
+    'FIX-1 W4: an exact receipt restored on the existing %s Core connection settles once',
+    (coreState) => settleRestoredReceipt(coreState, false),
+    60_000
+  );
+
+  s3Witness.each(['live', 'reopened'] as const)(
+    'FIX-2 W4: an exact receipt stays advertised on the %s Core connection and settles once',
+    (coreState) => settleRestoredReceipt(coreState, true),
     60_000
   );
 

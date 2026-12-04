@@ -793,7 +793,6 @@ export function createNanoHostSessionDispatch(
   type ReceiptQuery = {
     readonly lookup: CreateReceiptRecoveryLookup | PendingNanoHostEffect;
     readonly attemptId: string;
-    advertised: boolean;
     unresolved: boolean;
     settled: boolean;
   };
@@ -1782,28 +1781,28 @@ export function createNanoHostSessionDispatch(
         poll.data.retained.map(({ requestId, attemptId }) => [requestId, attemptId])
       );
       const queries: string[] = [];
-      for (const [requestId, item] of prior) {
-        if (!item.unresolved || item.settled) continue;
-        if (retained.get(requestId) !== item.attemptId) {
-          item.advertised = false;
-        } else if (!item.advertised && queries.length < 8) {
-          if (!('accept' in item.lookup) && input.readCreateReceiptRecovery) {
-            // A rejected live producer no longer owns storage settlement. Select its journal owner.
+      if (input.readCreateReceiptRecovery) {
+        for (const [requestId, attemptId] of retained) {
+          const item = prior.get(requestId);
+          // Re-select the journal owner after the original live producer has ended.
+          if (
+            item?.unresolved &&
+            !item.settled &&
+            item.attemptId === attemptId &&
+            !('accept' in item.lookup)
+          )
             prior.delete(requestId);
-            continue;
-          }
-          // Reuse the same consumption guard when fresh inventory supplies the missing key.
-          item.advertised = true;
-          item.unresolved = false;
-          queries.push(requestId);
         }
       }
+      const retries = [...prior].filter(
+        ([requestId, item]) =>
+          item.unresolved && !item.settled && retained.get(requestId) === item.attemptId
+      );
       const addLookup = (lookup: ReceiptQuery['lookup'], attemptId: string) => {
         if (prior.has(lookup.requestId)) return;
         prior.set(lookup.requestId, {
           lookup,
           attemptId,
-          advertised: retained.get(lookup.requestId) === attemptId,
           unresolved: false,
           settled: false,
         });
@@ -1826,9 +1825,18 @@ export function createNanoHostSessionDispatch(
           readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) => read(sqlite)),
         retained: poll.data.retained,
         seen,
-        budget: 8 - queries.length,
+        budget: 8 - queries.length - Number(retries.length > 0),
       });
       for (const lookup of recovered?.queries ?? []) addLookup(lookup, lookup.attemptId);
+      for (const [requestId, item] of retries) {
+        if (queries.length >= 8) break;
+        if (!item.unresolved || item.settled) continue;
+        item.unresolved = false;
+        // Rotate the retry queue so a repeatedly unreadable key cannot starve the next one.
+        prior.delete(requestId);
+        prior.set(requestId, item);
+        queries.push(requestId);
+      }
       const ackRequestIds = recovered?.ackRequestIds ?? [];
       assertCurrentCarriage(physicalConnection, readiness);
       return queries.length || ackRequestIds.length
